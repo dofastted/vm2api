@@ -22,7 +22,6 @@ fn ingress_keepalive_reuses_the_same_parsed_request() {
             api_key: ApiKeyAuthRecord::default(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let mut ingress = UnifiedIngress::from(ctx);
         let routing = serde_json::json!({});
@@ -49,7 +48,6 @@ fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
         api_key: ApiKeyAuthRecord::default(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let large = Bytes::from(
         serde_json::to_vec(&json!({
@@ -99,7 +97,6 @@ fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let parsed = ParsedInbound::from_raw(
         ctx.endpoint_kind.clone(),
@@ -1400,7 +1397,6 @@ pub(super) async fn anthropic_raw_sse_pre_commit_ping_then_error_silently_fails_
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1640,7 +1636,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1701,7 +1696,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1746,7 +1740,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1777,7 +1770,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();

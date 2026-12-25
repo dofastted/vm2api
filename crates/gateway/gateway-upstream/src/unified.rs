@@ -4,8 +4,7 @@
 //! `Gemini`) across all 4 target node types (`ClaudeVm`, `CodexVm`, `GeminiEnv`, `ApiEndpoint`):
 //!
 //! 1. **Step 1**: `InboundParser::extract_facts` (zero full-history allocation, bounded 8KB tail)
-//!    -> Fail-Closed model/pool routing -> Platform cutover check (`FallbackToNode` when target
-//!    platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS`) -> `PreDispatchGate` (with live
+//!    -> Fail-Closed model/pool routing -> `PreDispatchGate` (with live
 //!    `RemoteHttpJevClassifier`, zero slot hold) -> Token-counting endpoints short-circuit.
 //! 2. **Step 2 & Failover Loop**: `SchedulerEngine::acquire` / `switch` with RAII `LeaseGuard` ->
 //!    post-acquire `SlotContext` assembly (C1 `slot_switched` / `fixed_official` / `redaction` /
@@ -273,9 +272,6 @@ use billing_and_logging::{
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
     target_channel_via,
 };
-#[cfg(test)]
-pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
-pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
     Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
@@ -291,10 +287,14 @@ use failure_and_retry::{
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
+pub use failure_and_retry::{
+    CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
+    summarize_schedule_error,
+};
 #[cfg(test)]
 use failure_and_retry::{
-    CLIENT_POOL_UNAVAILABLE_MESSAGE, emit_unified_pre_commit_attempt,
-    is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
+    emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
+    resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
@@ -308,8 +308,8 @@ pub use lifecycle::{
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
-    EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
-    UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
+    GeminiTransportOverride, UnifiedExecutionOutcome, UnifiedRequestContext,
+    apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
     is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
@@ -319,12 +319,13 @@ use request_prep::{
     apply_pool_prompt_policy_to_draft, build_health_probe_target, draft_has_video,
     eager_tool_streaming_enabled, effective_api_direct_cache_ttl, effective_target_model_family,
     estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
-    gemini_attempt_is_zero_mode, inbound_body_has_tools, pool_chain_supports_model_family,
-    populate_acp_extra_fields, proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
-    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
-    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
-    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
-    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
+    gemini_attempt_is_zero_mode, inbound_body_has_tools, is_verified_client_background,
+    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
+    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
+    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
+    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
+    third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -675,6 +676,11 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        let exempt_refusal_writeback = is_auto_mode_classifier
+            || is_verified_client_background(
+                inbound_body_json,
+                facts.client_origin.is_verified_official_cc(),
+            );
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         // Lives until this function returns; streaming tasks keep it through `inflight_token`.
@@ -1253,12 +1259,6 @@ impl FailoverRunner {
                     )
                 };
             let mut target_channel = initial_target_channel;
-            // If the selected target channel belongs to a platform not enabled in
-            // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
-            if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
-                drop(active_lease);
-                return Ok(UnifiedExecutionOutcome::FallbackToNode);
-            }
             if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
                 && target_channel != TargetChannel::GeminiCrag
             {
@@ -3569,7 +3569,7 @@ impl FailoverRunner {
                         && !audio_unsupported
                         && !crag_local_validation
                         && !skip_gap_refusal
-                        && !is_auto_mode_classifier
+                        && !exempt_refusal_writeback
                         && let Some(risk_platform) = risk_platform
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -4030,7 +4030,7 @@ impl FailoverRunner {
                                             target_channel,
                                             is_official_aux,
                                             risk_platform: risk_platform
-                                                .filter(|_| !is_auto_mode_classifier),
+                                                .filter(|_| !exempt_refusal_writeback),
                                             attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                             effective_pre_session_id: &effective_pre_session_id,
                                             effective_client_session_id:
@@ -4242,7 +4242,7 @@ impl FailoverRunner {
                                         is_ephemeral_probe,
                                         is_gemini_compact,
                                         risk_platform: risk_platform
-                                            .filter(|_| !is_auto_mode_classifier),
+                                            .filter(|_| !exempt_refusal_writeback),
                                         session_id: &session_id,
                                         attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                         effective_pre_session_id: &effective_pre_session_id,
@@ -5164,7 +5164,7 @@ impl FailoverRunner {
                                 quota_hdrs,
                                 pending_read,
                                 raw_persona_hide,
-                                risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                                risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                                 pre_dispatch,
                                 risk_principal,
                                 inbound_json,
@@ -5766,7 +5766,7 @@ impl FailoverRunner {
                             history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
-                            risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                            risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                             pre_dispatch,
                             risk_principal,
                             inbound_json,

@@ -711,7 +711,7 @@ async fn verify_locked(
 
 #[tokio::test]
 async fn gateway_verifies_full_scheduler_ledger() {
-    let Ok(url) = std::env::var("TEST_PG_URL") else {
+    let Some(url) = gateway_store::test_pg_url() else {
         return;
     };
     let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)

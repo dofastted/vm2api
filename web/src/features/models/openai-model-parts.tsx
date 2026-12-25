@@ -13,7 +13,7 @@ import {
 /** Card metrics for a GPT model: upstream catalog facts, not Claude thinking / max_tokens knobs. */
 export function OpenaiCardMetrics({ facts }: { facts: CatalogFacts }) {
   return (
-    <div className='grid gap-2 text-xs sm:grid-cols-3'>
+    <div className='grid gap-2 text-xs max-md:grid-cols-2 sm:grid-cols-3'>
       <Metric label='上下文' value={facts.context} strong />
       <Metric label='推理' value={facts.defaultEffort} />
       <Metric label='档位' value={facts.tierNames} />

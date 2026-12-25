@@ -5159,12 +5159,7 @@ mod tests {
         };
 
         let mut pg_schema_cleanup: Option<(String, String)> = None;
-        let sched_store = if let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
-            .ok()
-            .or_else(|| std::env::var("TEST_PG_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
+        let sched_store = if let Some(base_pg) = gateway_store::test_pg_url() {
             let schema = format!(
                 "t_wire_topo_{}_{}",
                 std::process::id(),
@@ -7576,14 +7571,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_pg18_topology_load_pg_all_12_queries_succeed_and_sync() {
-        let Some(base_url) = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!(
-                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: TEST_PG_URL / VM2API_TEST_PG_URL unset"
+                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: VM2API_TEST_PG_URL unset"
             );
             return;
         };
@@ -7699,6 +7689,8 @@ mod tests {
 
                 INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
                 VALUES ('ep-pg18-1', 'PG18 Endpoint', 'https://api.example.com', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+                INSERT INTO api_endpoints (id, name, base_url, max_concurrency, created_at, updated_at)
+                VALUES ('ep-pg18-cap', 'PG18 Capped', 'https://api.example.com', 7, '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
                 INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, created_at)
                 VALUES ('epk-pg18-1', 'ep-pg18-1', 'sk-test-placeholder', '2026-12-19T00:00:00Z');
                 INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias)
@@ -7759,9 +7751,9 @@ mod tests {
                     validated.account_snaps.len()
                 ));
             }
-            if validated.api_endpoints.len() != 1 {
+            if validated.api_endpoints.len() != 2 {
                 return Err(format!(
-                    "expected 1 api_endpoint, got {}",
+                    "expected 2 api_endpoints, got {}",
                     validated.api_endpoints.len()
                 ));
             }
@@ -7829,6 +7821,23 @@ mod tests {
                         .map(|n| n.node_key.as_str())
                         .collect::<Vec<_>>()
                 ));
+            }
+            // A channel's configured cap bounds both requests and sessions, and a saved change
+            // reaches the running engine on the resync that a save wakes.
+            let endpoint_caps = |id: &str| {
+                let snap = engine.config_snapshot();
+                snap.get_node(&format!("api_endpoint:{id}"))
+                    .map(|n| (n.capacity.max_concurrency, n.capacity.max_sessions))
+            };
+            let before = (endpoint_caps("ep-pg18-cap"), endpoint_caps("ep-pg18-1"));
+            if before != (Some((7, 7)), Some((20, 20))) {
+                return Err(format!("unexpected channel capacities: {before:?}"));
+            }
+            admin.get().await.map_err(|e| e.to_string())?
+                .batch_execute(&format!("UPDATE \"{schema}\".api_endpoints SET max_concurrency = 9 WHERE id = 'ep-pg18-cap'"))
+                .await.map_err(|e| e.to_string())?;
+            if !ctrl.sync_topology("resync_wake").await || endpoint_caps("ep-pg18-cap") != Some((9, 9)) {
+                return Err(format!("channel cap not applied live: {:?}", endpoint_caps("ep-pg18-cap")));
             }
             // The VM page must publish a committed recovery before the next topology read.
             let store = vm2_store::Store::from_gateway(&gw);

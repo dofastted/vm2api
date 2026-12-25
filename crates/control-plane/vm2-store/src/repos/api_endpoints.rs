@@ -42,6 +42,7 @@ pub struct ApiEndpointRecord {
     pub headers: Map<String, Value>,
     pub disable_cooling: bool,
     pub priority: i32,
+    pub max_concurrency: i32,
     pub kind: String,
     pub protocol: String,
     pub risk_review_enabled: bool,
@@ -87,6 +88,7 @@ fn row_ep(row: &tokio_postgres::Row) -> ApiEndpointRecord {
         headers,
         disable_cooling: row.get::<_, i32>("disable_cooling") != 0,
         priority: row.get("priority"),
+        max_concurrency: row.get("max_concurrency"),
         kind: kind
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "custom".into()),
@@ -153,7 +155,7 @@ impl ApiEndpointsRepo {
             .query(
                 "SELECT id, name, disabled, prefix, base_url, headers_json, disable_cooling, \
                  priority, kind, protocol, risk_review_enabled, body_policy, owner_user_id, \
-                 created_at, updated_at \
+                 created_at, updated_at, max_concurrency \
                  FROM api_endpoints ORDER BY priority DESC, created_at, id",
                 &[],
             )
@@ -206,7 +208,7 @@ impl ApiEndpointsRepo {
             .query_opt(
                 "SELECT id, name, disabled, prefix, base_url, headers_json, disable_cooling, \
                  priority, kind, protocol, risk_review_enabled, body_policy, owner_user_id, \
-                 created_at, updated_at \
+                 created_at, updated_at, max_concurrency \
                  FROM api_endpoints WHERE id = $1",
                 &[&id],
             )
@@ -252,8 +254,8 @@ impl ApiEndpointsRepo {
             "INSERT INTO api_endpoints ( \
                id, name, disabled, prefix, base_url, headers_json, disable_cooling, \
                priority, kind, protocol, risk_review_enabled, body_policy, owner_user_id, \
-               created_at, updated_at \
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+               created_at, updated_at, max_concurrency \
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
             &[
                 &rec.id,
                 &rec.name,
@@ -270,6 +272,7 @@ impl ApiEndpointsRepo {
                 &rec.owner_user_id,
                 &rec.created_at,
                 &rec.updated_at,
+                &rec.max_concurrency,
             ],
         )
         .await?;
@@ -300,8 +303,8 @@ impl ApiEndpointsRepo {
                    name = $1, disabled = $2, prefix = $3, base_url = $4, headers_json = $5, \
                    disable_cooling = $6, priority = $7, kind = $8, protocol = $9, \
                    risk_review_enabled = $10, body_policy = $11, owner_user_id = $12, \
-                   created_at = $13, updated_at = $14 \
-                 WHERE id = $15",
+                   created_at = $13, updated_at = $14, max_concurrency = $15 \
+                 WHERE id = $16",
                 &[
                     &rec.name,
                     &disabled,
@@ -317,6 +320,7 @@ impl ApiEndpointsRepo {
                     &rec.owner_user_id,
                     &rec.created_at,
                     &rec.updated_at,
+                    &rec.max_concurrency,
                     &rec.id,
                 ],
             )

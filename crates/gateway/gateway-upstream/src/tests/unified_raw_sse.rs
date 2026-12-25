@@ -187,7 +187,6 @@ fn raw_request(request_id: &str) -> UnifiedRequestContext {
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 

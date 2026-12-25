@@ -12,6 +12,7 @@ import {
   type ClusterMachine,
   type Meter,
 } from '@/features/cluster/model'
+import { CardMore } from '@/features/mobile/card-more'
 
 const PRESSURE_TEXT = {
   ok: '',
@@ -44,7 +45,7 @@ function MeterCell({
   return (
     <div className='min-w-0' title={title}>
       <div className='flex items-center gap-2'>
-        <span className='h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-muted'>
+        <span className='h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-muted max-md:min-w-0 max-md:shrink'>
           <span
             className='block h-full rounded-full'
             style={{
@@ -54,7 +55,7 @@ function MeterCell({
           />
         </span>
         <span
-          className='field-metric text-[13px] font-semibold'
+          className='field-metric text-[13px] font-semibold max-md:whitespace-nowrap'
           style={hot ? { color: meterColor(pct) } : undefined}
         >
           {Math.round(pct)}%
@@ -143,7 +144,7 @@ export function MachineTable({
     >
       <div
         className={cn(
-          'grid gap-x-3',
+          'm-cards grid gap-x-3',
           showCreator
             ? `min-w-[1092px] ${GRID_WITH_CREATOR}`
             : `min-w-[980px] ${GRID}`
@@ -194,7 +195,7 @@ export function MachineTable({
                     'bg-accent/50 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary hover:bg-accent/60'
                 )}
               >
-                <div role='cell' className='min-w-0'>
+                <div role='cell' data-m='head' className='min-w-0'>
                   <button
                     type='button'
                     aria-pressed={sel}
@@ -216,13 +217,15 @@ export function MachineTable({
                 {showCreator ? (
                   <div
                     role='cell'
+                    data-m='more'
+                    data-label='添加人'
                     className='min-w-0 truncate text-[13px]'
                     title={machineCreatorLabel(m)}
                   >
                     {machineCreatorLabel(m)}
                   </div>
                 ) : null}
-                <div role='cell' className='min-w-0'>
+                <div role='cell' data-m='end' className='min-w-0'>
                   <StatusMark tone={m.tone} />
                   <div
                     className='field-metric mt-0.5 truncate text-[11px] text-muted-foreground'
@@ -231,7 +234,7 @@ export function MachineTable({
                     {m.linkSub}
                   </div>
                 </div>
-                <div role='cell'>
+                <div role='cell' data-label='负载'>
                   {m.cpu ? (
                     <MeterCell
                       pct={m.cpu.pct}
@@ -242,7 +245,7 @@ export function MachineTable({
                     <Dash />
                   )}
                 </div>
-                <div role='cell'>
+                <div role='cell' data-label='内存'>
                   {m.mem ? (
                     <MeterCell
                       pct={m.mem.pct}
@@ -266,7 +269,7 @@ export function MachineTable({
                     <Dash />
                   )}
                 </div>
-                <div role='cell'>
+                <div role='cell' data-label='磁盘'>
                   {m.disk ? (
                     <MeterCell
                       pct={m.disk.pct}
@@ -281,7 +284,7 @@ export function MachineTable({
                     <Dash sub={m.cpu ? '没读到' : undefined} />
                   )}
                 </div>
-                <div role='cell'>
+                <div role='cell' data-m='more' data-label='槽位'>
                   <span className='field-metric text-[13px] font-semibold'>
                     {m.slots.length}
                   </span>
@@ -289,7 +292,7 @@ export function MachineTable({
                     {tierSummary(m.slots)}
                   </div>
                 </div>
-                <div role='cell'>
+                <div role='cell' data-m='more' data-label='还能放'>
                   {fit == null ? (
                     <Dash />
                   ) : (
@@ -308,7 +311,12 @@ export function MachineTable({
                     </div>
                   )}
                 </div>
-                <div role='cell' className='text-right'>
+                <div
+                  role='cell'
+                  data-m='more'
+                  data-label='今日花费'
+                  className='text-right'
+                >
                   <span
                     className={cn(
                       'field-metric text-[13px] font-semibold',
@@ -318,6 +326,7 @@ export function MachineTable({
                     {fmtUsd(m.todayUsd, 2)}
                   </span>
                 </div>
+                <CardMore as='div' label={m.name} />
               </div>
             )
           })}

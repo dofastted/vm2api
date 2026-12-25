@@ -35,6 +35,7 @@ use vm2_panel::handlers::RequestMeta;
 use vm2_panel::response::json as panel_json;
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
+use vm2_schedcfg::api::{DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY};
 use vm2_store::repos::api_endpoints::{
     ApiEndpointKeyPatch, ApiEndpointKeyRecord, ApiEndpointModelRecord, ApiEndpointRecord,
 };
@@ -305,6 +306,23 @@ fn key_suffix(key: &str) -> String {
     chars[start..].iter().collect()
 }
 
+/// `max_concurrency` of a write body: `None` when absent, 400 unless an integer in range.
+fn parse_max_concurrency(body: &Value) -> Result<Option<i32>, Response> {
+    let Some(raw) = body.get("max_concurrency") else {
+        return Ok(None);
+    };
+    match raw.as_u64() {
+        Some(n) if (1..=u64::from(MAX_MAX_CONCURRENCY)).contains(&n) => Ok(Some(n as i32)),
+        _ => Err(panel_json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": {
+                "message": format!("max_concurrency must be an integer from 1 to {MAX_MAX_CONCURRENCY}"),
+                "code": "invalid_max_concurrency",
+            } }),
+        )),
+    }
+}
+
 pub fn public_endpoint_view(ep: &ApiEndpointRecord, reveal: bool) -> Value {
     let preset = resolve_preset(Some(&ep.kind), Some(&ep.protocol), Some(&ep.base_url), None);
     let base_url = if preset.base_url.is_empty() {
@@ -356,6 +374,7 @@ pub fn public_endpoint_view(ep: &ApiEndpointRecord, reveal: bool) -> Value {
         "auth_scheme": endpoint_auth_scheme(ep),
         "disable_cooling": ep.disable_cooling,
         "priority": ep.priority,
+        "max_concurrency": ep.max_concurrency,
         "owner_user_id": ep.owner_user_id,
         "created_at": ep.created_at,
         "updated_at": ep.updated_at,
@@ -1161,6 +1180,11 @@ async fn create_endpoint(
         }
     };
 
+    let max_concurrency = match parse_max_concurrency(&body) {
+        Ok(cap) => cap.unwrap_or(DEFAULT_MAX_CONCURRENCY as i32),
+        Err(response) => return response,
+    };
+
     let preset = match resolve_request_preset(&body, None, None, None) {
         Ok(preset) => preset,
         Err(response) => return response,
@@ -1203,6 +1227,7 @@ async fn create_endpoint(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         priority: body.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
+        max_concurrency,
         kind: preset.kind,
         protocol: preset.protocol,
         risk_review_enabled: body
@@ -1419,6 +1444,11 @@ async fn update_endpoint(
     }
     if let Some(p) = body.get("priority").and_then(Value::as_i64) {
         rec.priority = p as i32;
+    }
+    match parse_max_concurrency(&body) {
+        Ok(Some(cap)) => rec.max_concurrency = cap,
+        Ok(None) => {}
+        Err(response) => return response,
     }
     if body
         .as_object()
@@ -2576,4 +2606,77 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
         "mode": "direct",
         "items": items,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cp_routes::integration_v1::tests::{dispatch_store, test_pg_url};
+
+    #[tokio::test]
+    async fn max_concurrency_accepts_only_integers_in_range() {
+        assert_eq!(parse_max_concurrency(&json!({})).unwrap(), None);
+        for ok in [1, 2, 20, 1024] {
+            let body = json!({ "max_concurrency": ok });
+            assert_eq!(parse_max_concurrency(&body).unwrap(), Some(ok));
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1025),
+            json!(i64::MAX),
+            json!(2.5),
+            json!("5"),
+            json!(true),
+            Value::Null,
+        ] {
+            let res = parse_max_concurrency(&json!({ "max_concurrency": bad })).unwrap_err();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], "invalid_max_concurrency", "{bad}");
+        }
+    }
+
+    /// Create, read, update and an update that leaves the field alone, over a migrated schema.
+    #[tokio::test]
+    async fn max_concurrency_round_trips_through_the_store_and_public_view() {
+        let Some(url) = test_pg_url() else { return };
+        let (store, pool, cleanup) = dispatch_store(&url, "ep_cap").await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO api_endpoints (id, name, base_url) VALUES ('ep_old', 'old', 'http://a.test')",
+            )
+            .await
+            .unwrap();
+        let repo = store.api_endpoints();
+        let old = repo.get_hydrated("ep_old").await.unwrap().unwrap();
+        assert_eq!(public_endpoint_view(&old, false)["max_concurrency"], 20);
+
+        let mut rec = ApiEndpointRecord {
+            id: "ep_new".into(),
+            max_concurrency: 7,
+            ..old
+        };
+        let created = repo.insert_endpoint(&rec).await.unwrap();
+        assert_eq!(created.value().max_concurrency, 7);
+        rec.max_concurrency = 9;
+        let _ = repo.update_endpoint(&rec).await.unwrap();
+        let mut saved = repo.get_hydrated("ep_new").await.unwrap().unwrap();
+        assert_eq!(public_endpoint_view(&saved, false)["max_concurrency"], 9);
+        saved.name = "renamed".into();
+        let _ = repo.update_endpoint(&saved).await.unwrap();
+        let caps: Vec<(String, i32)> = repo
+            .list_hydrated()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.max_concurrency))
+            .collect();
+        assert!(caps.contains(&("renamed".into(), 9)), "{caps:?}");
+        assert!(caps.contains(&("old".into(), 20)), "{caps:?}");
+        cleanup.await;
+    }
 }

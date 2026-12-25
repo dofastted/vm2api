@@ -77,6 +77,7 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_notify::monitor::Monitor as NotifyMonitor;
 use vm2_notify::noise::PgAudit;
 use vm2_panel::PanelState;
+use vm2_panel::handlers::proxies::EgressRunner as _;
 use vm2_panel::handlers::slots::cache::ListCache;
 use vm2_panel::handlers::slots::list::prewarm_admin_list;
 use vm2_panel::lifecycle::HandoverRole;
@@ -541,6 +542,28 @@ impl ControlPlaneRuntime {
                 Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
             ),
         );
+        #[cfg(unix)]
+        if let Ok(limit) = crate::fd_limit::raise_nofile_limit() {
+            let svc = Arc::clone(&notify_svc);
+            crate::fd_limit::spawn_fd_monitor(limit, move |open, limit| {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move {
+                    let cfg = svc.config();
+                    if cfg.get("enabled") != Some(&Value::Bool(true)) {
+                        return;
+                    }
+                    let message = vm2_panel::notify::NotifyMessage {
+                        kind: "fd_limit".into(),
+                        title: "网关打开文件数接近上限".into(),
+                        text: format!("当前 {open}，上限 {limit}。耗尽后会出现大面积失败。"),
+                    };
+                    let result = svc.dispatch(&cfg, &message).await;
+                    if result.get("ok") != Some(&Value::Bool(true)) {
+                        warn!(result = %result, "fd limit alert not delivered");
+                    }
+                });
+            });
+        }
         let routing_hooks = Arc::new(ProcessRoutingHooks::new(
             Arc::clone(&engine),
             Arc::clone(&wired.store),
@@ -1309,9 +1332,28 @@ impl ControlPlaneRuntime {
         //     `restore_slot_relays`, `crag` `subscription.recover(false)`, `panel-vms-prewarm`).
         if is_leader {
             rt.spawn_leader_activation_tasks(true);
+            // A blue/green install has no post-upgrade `fleet-services` run; a colour that
+            // boots as leader (`bg-deploy.sh --restart`) refreshes its helpers here.
+            if rt.handover.bluegreen_enabled() {
+                rt.spawn_egress_refresh();
+            }
         }
 
         rt
+    }
+
+    /// Not an activation task: a demotion must not abort a rebuild halfway.
+    fn spawn_egress_refresh(&self) {
+        let egress = Arc::clone(&self.slots.egress_runner);
+        tokio::spawn(async move {
+            let report = egress.refresh_helpers().await;
+            // `bg-deploy.sh` waits for this message and copies the line into its deploy log.
+            if report["ok"] == true {
+                info!(report = %report, "[egress] exit helper refresh finished");
+            } else {
+                warn!(report = %report, "[egress] exit helper refresh finished with a failure");
+            }
+        });
     }
 
     fn spawn_leader_activation_tasks(&self, start_cluster: bool) {
@@ -1566,6 +1608,8 @@ impl ControlPlaneRuntime {
     pub async fn mark_exclusive_pass(&self) -> Vec<String> {
         let done = self.role.mark_exclusive().await;
         self.cluster.run_deferred_gates().await;
+        // The old colour has exited: nothing else is using or rebuilding the exit helpers.
+        self.spawn_egress_refresh();
         done
     }
 

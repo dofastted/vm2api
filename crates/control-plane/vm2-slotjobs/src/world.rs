@@ -101,10 +101,26 @@ pub struct Ensured {
     pub error: Option<String>,
 }
 
+/// Keep transport failures distinct without passing socket paths to the action log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthError {
+    Timeout,
+    Connect,
+    Reset,
+    TooLarge,
+}
+
 /// The slot kernel (kin-kernel / CRAG gateway) over its socket.
 pub trait KernelPort: Send + Sync {
     /// `rustKernelHealth(exec, { timeoutMs })`; `None` when the socket is gone / unreachable.
-    fn health<'a>(&'a self, vm: &'a JsObject, timeout_ms: u64) -> BoxFut<'a, Option<Value>>;
+    fn health<'a>(&'a self, vm: &'a JsObject, timeout_ms: u64) -> BoxFut<'a, Option<Value>> {
+        Box::pin(async move { self.probe(vm, timeout_ms).await.ok() })
+    }
+    fn probe<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        timeout_ms: u64,
+    ) -> BoxFut<'a, Result<Value, HealthError>>;
     /// `ensureRustKernel`; `Err` = it threw.
     fn ensure<'a>(
         &'a self,

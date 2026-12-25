@@ -93,6 +93,8 @@ struct SelectionProbeBudget {
     pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
     deferred_seats: usize,
     snapshot_changed: bool,
+    spill_waited: bool,
+    queue_on_snapshot_change: bool,
     carried: Option<reserve::ReplanPermit>,
     has_alternative: bool,
     exhausted: bool,

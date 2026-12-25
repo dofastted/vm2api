@@ -359,6 +359,53 @@ export function isGeminiHostBundleOutdated(
   return cmp !== null && cmp < 0
 }
 
+export type GeminiHostUpgradeHint =
+  | { kind: 'outdated'; hostVersion: string | null; command: string | null }
+  | { kind: 'unknown'; reason: 'service' | 'status' | 'version' }
+
+/**
+ * What the panel upgrade result has to say about the Google host: nothing when
+ * it is current or was never installed, and never "run this" on a guess.
+ */
+export function geminiHostUpgradeHint(
+  status: MaintenanceStatus | undefined,
+  failed: boolean
+): GeminiHostUpgradeHint | null {
+  if (!status) return failed ? { kind: 'unknown', reason: 'status' } : null
+  if (!status.available) {
+    // No field: an older control plane (rollback), or a failure other than a
+    // missing service on a host that does not say whether it was installed.
+    if (status.host_installed === undefined) {
+      return status.code === 'gemini_maintenance_unavailable' ||
+        status.code === 'maintenance_endpoint_missing' ||
+        status.code === 'gemini_maintenance_unsupported_platform'
+        ? null
+        : { kind: 'unknown', reason: 'status' }
+    }
+    return status.host_installed === false
+      ? null
+      : { kind: 'unknown', reason: 'service' }
+  }
+  const { host_bundle_version: host, control_plane_version: control } = status
+  if (!status.service.installed && status.payload.state === 'not_configured') {
+    return null
+  }
+  if (isGeminiHostBundleOutdated(status)) {
+    return {
+      kind: 'outdated',
+      hostVersion: host ?? null,
+      // Without the real directory there is no command to copy. With it, an
+      // image install downloads the matching installer before running it.
+      command: status.install_dir
+        ? buildGeminiHostUpgradeCommand(control, status.install_dir)
+        : null,
+    }
+  }
+  return compareGeminiVersions(host, control) === null
+    ? { kind: 'unknown', reason: 'version' }
+    : null
+}
+
 export const maintenanceActionLabels = {
   diagnose: '诊断宿主',
   install: '安装运行环境',
@@ -431,7 +478,13 @@ export type MaintenanceSnapshot = {
 
 export type MaintenanceStatus =
   | MaintenanceSnapshot
-  | { available: false; bootstrap_required: boolean; code: string }
+  | {
+      available: false
+      bootstrap_required: boolean
+      code: string
+      /** Only with `gemini_maintenance_unavailable`; `null` = unreadable. */
+      host_installed?: boolean | null
+    }
 
 export const maintenanceQueryOptions = queryOptions({
   queryKey: ['panel', 'gemini-maintenance'] as const,

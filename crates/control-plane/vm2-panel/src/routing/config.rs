@@ -1039,9 +1039,63 @@ pub fn merge_min_max_tokens(previous: Option<&Value>, patch: &Value) -> Result<V
     Ok(result)
 }
 
+/// Shared by panel saves, migration and the Google AI Plan endpoint. Hold only
+/// across synchronous file operations, never while awaiting hot-apply hooks.
+pub static ROUTING_FILE_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Only a missing file permits bootstrapping from memory. Overwriting an unreadable
+/// document would silently discard settings owned by the other writer.
+pub fn read_routing_for_update(path: &std::path::Path) -> std::io::Result<Option<Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(doc @ Value::Object(_)) => Ok(Some(doc)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid routing.json",
+        )),
+    }
+}
+
+/// The normalized panel view also feeds responses, logs and Gemini hosts. Keep
+/// gateway-only settings out of it; restore them only for disk and receipt comparison.
+pub(super) fn with_gateway_gemini(doc: &Value, raw: &Value) -> Value {
+    let mut full = doc.clone();
+    let gemini = &raw["gemini"];
+    for key in [
+        "official_forward",
+        "acp_policy",
+        "target_protocol_capabilities",
+        "protocol_capabilities",
+        "capabilities",
+        "acp_admission_v1",
+        "acp_custom_agent_v1",
+    ] {
+        if let Some(value) = gemini.get(key) {
+            full["gemini"][key] = value.clone();
+        }
+    }
+    if let Some(value) = gemini["acp_overrides"].get("acp_admission_v1") {
+        full["gemini"]["acp_overrides"]["acp_admission_v1"] = value.clone();
+    }
+    full
+}
+
+pub(super) fn persist_panel_routing(path: &std::path::Path, doc: &Value) -> std::io::Result<()> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
+    let current = read_routing_for_update(path)?;
+    let full = with_gateway_gemini(doc, current.as_ref().unwrap_or(&Value::Null));
+    let text = vm2_core::routing::serialize_routing(&full);
+    vm2_core::routing::atomic_write(path, text.as_bytes(), 0o600)
+}
+
 /// Only the owner of routing.json writes the migration. Preserve the original
 /// sections before any panel allow-list can discard rollback-only keys.
 pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;

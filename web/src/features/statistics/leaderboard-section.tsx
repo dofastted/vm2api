@@ -165,18 +165,23 @@ const COLUMNS: Column[] = [
 ]
 
 const RANK_STYLES = [
-  [Trophy, 'text-yellow-500', 'default', 'bg-yellow-500 hover:bg-yellow-600'],
+  [
+    Trophy,
+    'text-yellow-500',
+    'default',
+    'bg-yellow-500 hover:bg-yellow-600 max-md:text-black',
+  ],
   [
     Medal,
     'text-gray-400',
     'secondary',
-    'bg-gray-400 text-white hover:bg-gray-500',
+    'bg-gray-400 text-white hover:bg-gray-500 max-md:text-black',
   ],
   [
     Award,
     'text-orange-600',
     'secondary',
-    'bg-orange-600 text-white hover:bg-orange-700',
+    'bg-orange-600 text-white hover:bg-orange-700 max-md:bg-orange-700',
   ],
 ] as const
 

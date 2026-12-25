@@ -766,6 +766,7 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
 }
 
 function Section({
+  id,
   title,
   hint,
   action,
@@ -773,6 +774,7 @@ function Section({
   summaryCaution = false,
   children,
 }: {
+  id?: string
   title: string
   hint?: ReactNode
   action?: ReactNode
@@ -816,7 +818,10 @@ function Section({
   )
   if (summary == null) {
     return (
-      <section className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'>
+      <section
+        id={id}
+        className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'
+      >
         <div className='space-y-0.5'>
           {head}
           {hint ? (
@@ -831,6 +836,7 @@ function Section({
   }
   return (
     <Collapsible
+      id={id}
       open={open}
       onOpenChange={setOpen}
       className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'
@@ -892,7 +898,11 @@ export function CreateVmForm({
         if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
-      <Section title='平台' hint='决定槽里跑哪种账号，创建后不能改。'>
+      <Section
+        id='jump-slot-platform'
+        title='平台'
+        hint='决定槽里跑哪种账号，创建后不能改。'
+      >
         <ChoiceTiles
           label='槽位平台'
           value={d.platform}
@@ -1029,6 +1039,7 @@ export function CreateVmForm({
       {!isHostCodex ? (
         <>
           <Section
+            id='jump-slot-os'
             title='系统'
             hint='客体操作系统，决定槽里的发行版与包管理器。'
           >
@@ -1085,6 +1096,7 @@ export function CreateVmForm({
           {d.platform === 'anthropic' ? <ComputerSourceSection d={d} /> : null}
 
           <Section
+            id='jump-slot-size'
             title='规格'
             summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
             summaryCaution={d.memory === '256m' || d.memory === '512m'}
@@ -1097,7 +1109,7 @@ export function CreateVmForm({
               d.isAdmin ? (
                 <Link
                   to='/specs'
-                  className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
+                  className='m-tap text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
                 >
                   修改默认值
                 </Link>
@@ -1173,6 +1185,7 @@ export function CreateVmForm({
       ) : null}
 
       <Section
+        id='jump-slot-env'
         title='环境'
         hint='写进槽位的地区标签与系统语言（LANG）。时区不在这里选：绑定出口并完成地理探测后自动写入。'
       >
@@ -1218,7 +1231,7 @@ export function CreateVmForm({
         </Section>
       ) : null}
 
-      <Section title='名称'>
+      <Section id='jump-slot-name' title='名称'>
         <Input
           aria-label='槽位名称'
           aria-describedby='slot-name-help'
@@ -1321,7 +1334,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
       action={
         <Link
           to='/specs'
-          className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
+          className='m-tap text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
         >
           管理共享规格
         </Link>

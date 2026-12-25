@@ -168,6 +168,8 @@ jobs:
           python3 -B -m unittest discover -s test/deploy -v
           # The Gemini profile checks need a root-owned profile and skip otherwise.
           sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_unified_token.py -v
+          # So do the maintenance restore checks: the broker only trusts root-owned paths.
+          sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_maintenance_restore.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
         run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
@@ -237,6 +239,8 @@ jobs:
     services:
       postgres:
         image: postgres:18-alpine
+        # Every test builds its own migrated schema; the default 64 runs out of shared memory.
+        command: -c max_locks_per_transaction=512
         env:
           POSTGRES_USER: vm2api
           POSTGRES_PASSWORD: testpass
@@ -254,18 +258,17 @@ jobs:
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
       - *rust-cache
-      - run: cargo test --workspace --locked
-        env: *rust-env
-      - name: Gateway integration tests with PostgreSQL 18
+      # One run for the whole workspace: tests that need PostgreSQL panic in CI without the address.
+      - name: workspace tests with PostgreSQL 18
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
-          TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
         run: |
-          psql "${TEST_PG_URL:?}" -X -c 'SELECT version()'
-          # Reuse the workspace feature set, limiting concurrent schema creation and teardown.
-          cargo test --workspace --locked --no-fail-fast \
-            --test e2e_gateway_integration --test ws_quota_and_completions --test migration_guard_pg -- --test-threads=2
-          psql "$TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
+          echo "max_locks_per_transaction=$locks"
+          test "$locks" = 512
+          cargo test --workspace --locked --no-fail-fast
+          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
 
   rust-gateway:

@@ -9,14 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 /// A schema holding `api_keys` with 15 rows, and a project root for the migration files.
 struct Fixture {
@@ -100,7 +93,7 @@ impl Fixture {
 #[tokio::test]
 async fn migration_guard_separates_blue_green_from_downtime_on_live_postgres() {
     let Some(base_url) = test_pg_url() else {
-        eprintln!("skipped: TEST_PG_URL is not set");
+        eprintln!("skipped: VM2API_TEST_PG_URL is not set");
         return;
     };
     let pg = Fixture::open(base_url).await;

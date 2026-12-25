@@ -53,31 +53,24 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 grep '^VM2API_ADMIN_PASSWORD=' .env
 ```
 
-## 3. 蓝绿部署先更新脚本再升级
+## 3. 蓝绿部署：脚本要和目标版本一致
 
-`deploy/install.sh upgrade` **不会**下发 `deploy/bluegreen/`。旧版 `bg-deploy.sh --restart` 会先停当前颜色再启动新版本，新版本如果因为旧设置拒绝启动，服务就会中断；新版脚本会在停之前检查。
+旧版 `bg-deploy.sh --restart` 会先停当前颜色再启动新版本，新版本如果因为旧设置拒绝启动，服务就会中断；新版脚本会在停之前检查。所以切换前要先把 `deploy/bluegreen/` 换成目标版本的脚本。
 
-升级前把这两个文件换成目标版本（源码部署用 `git checkout <版本>`；镜像部署从同一版本的仓库里复制）：
-
-- `deploy/bluegreen/bg-deploy.sh`
-- `deploy/bluegreen/compose.bluegreen.yml`
+镜像部署用 curl 下载 `main` 上的 `install.sh` 来升级，它会把 `bg-deploy.sh`、`compose.bluegreen.yml`、`migration-guard.mjs` 换成目标版本的，原文件备份为 `.bak`；回滚（`upgrade --version <旧版本>`）时同样换回该版本的脚本：
 
 ```bash
-TAG=v2.0.254   # 换成要升级到的版本
-for f in bg-deploy.sh compose.bluegreen.yml; do
-  curl -fsSL "https://raw.githubusercontent.com/dofastted/vm2api/$TAG/deploy/bluegreen/$f" -o "deploy/bluegreen/$f.new" &&
-    mv "deploy/bluegreen/$f.new" "deploy/bluegreen/$f"
-done
-chmod +x deploy/bluegreen/bg-deploy.sh
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 ```
 
-本机改过这两个文件的，先备份并把改动合进新版。站点自己的挂载和环境放在 `bluegreen/override.yml`，不受影响。
+部署目录里较早的 `deploy/install.sh` 不下发这些脚本。源码部署由 `git checkout` 一起更新。
+
+本机改过这三个文件的，升级后把 `.bak` 里的改动合进新版。站点自己的挂载和环境放在 `bluegreen/override.yml`、`bluegreen/bg.env`，haproxy 配置在 `/etc/haproxy/`，升级都不会改。
 
 如果没换脚本就用 `--restart` 升级，而 `.env` 里还有第 1 节的设置，当前颜色会反复重启（`docker logs vm2api-blue` 或 `vm2api-green` 能看到原因），haproxy 后面没有可用实例。删掉那些设置，或把 `VM2API_IMAGE_TAG` 改回 `v2.0.253`，再执行 `bash deploy/bluegreen/bg-deploy.sh --restart` 即可恢复。
 
-另外两点：
+另外：
 
-- 蓝绿部署执行 `deploy/install.sh upgrade` 时，它更新完文件和 `.env` 的镜像标签后，会在 CRAG 步骤报 `控制面容器 vm2api 未运行` 并以非零状态退出。这是已有行为，和本次改动无关；接着执行 `bg-deploy.sh` 切换即可。
 - `bg-deploy.sh` 发现新版本带有不能与旧版本并存的数据库迁移时，会拒绝蓝绿切换并提示改用 `--restart`，旧实例继续服务。从 v2.0.251 升级就属于这种情况。
 
 ## 4. 有 Google 账号（Gemini 宿主）的机器

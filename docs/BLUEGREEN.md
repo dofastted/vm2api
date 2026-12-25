@@ -31,7 +31,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 | 5 激活 | 新实例收到 `SIGUSR2`：拿锁、跑后台任务。重叠期间会破坏旧实例在途请求的维护先推迟（重建出口容器/远端 gate、重启槽内核、备份） |
 | 6 切流量 | haproxy 新 `ready`、旧 `drain`（不断已有连接） |
 | 7 排空 | 旧实例收到 `SIGTERM`，在后台跑完剩下的流后退出；正在跑的备份会被中止 |
-| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`）。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
+| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`），再把仍跑旧程序（Go，或旧版 Rust）的出口代理逐个换成当前程序（每个断一次连接，程序没变的不动），结果记进 `bluegreen/deploy.log`。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
 
 重叠期间的保证：
 
@@ -86,6 +86,8 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | `BG_PROJECT_DIR` / `BG_STATE_DIR` | 脚本上两级 / `$BG_PROJECT_DIR/bluegreen` | 安装目录 / 状态目录 |
 
 站点自己的额外挂载、环境（补丁、调试开关）放 `bluegreen/override.yml`，存在就叠在最后。`bluegreen/` 下的 `active`、`container`、`deploy.log` 由脚本维护。
+
+`deploy/bluegreen/` 里的脚本和 overlay 跟版本走：镜像部署执行 `install.sh upgrade` 时换成目标版本的（原文件备份为 `.bak`），不要在里面写站点设置。已有的 `haproxy.cfg.example` 不覆盖。
 
 ## 失败与恢复
 
