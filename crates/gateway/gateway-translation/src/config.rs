@@ -60,6 +60,16 @@ impl Mode {
     pub const fn is_local(self) -> bool {
         matches!(self, Mode::S2t | Mode::T2s)
     }
+
+    /// #4058's `reverse` map: the direction a reply is translated in.
+    pub const fn reverse(self) -> Self {
+        match self {
+            Mode::ZhEn => Mode::EnZh,
+            Mode::EnZh => Mode::ZhEn,
+            Mode::S2t => Mode::T2s,
+            Mode::T2s => Mode::S2t,
+        }
+    }
 }
 
 impl std::fmt::Display for Mode {
@@ -232,6 +242,12 @@ pub struct TranslationConfig {
     pub reply_reserve_ms: u64,
     pub max_retries: u32,
     pub on_failure: OnFailure,
+    /// Translate Claude's replies back (#4058's `translate_replies`): the response-side half
+    /// of the bilingual transcript. Off by default; only meaningful with `mode: zh-en`.
+    pub translate_replies: bool,
+    /// With `s2t`/`t2s` (script-only modes), first translate the English reply into Simplified
+    /// Chinese and then convert (#4058's `english_fallback`).
+    pub english_fallback: bool,
     /// Estimated price per million tokens, for the panel's cost line only.
     pub input_price: f64,
     pub output_price: f64,
@@ -257,6 +273,8 @@ impl Default for TranslationConfig {
             reply_reserve_ms: 15_000,
             max_retries: 1,
             on_failure: OnFailure::Forward,
+            translate_replies: false,
+            english_fallback: false,
             input_price: 0.0,
             output_price: 0.0,
         }
@@ -280,15 +298,17 @@ impl TranslationConfig {
 
     /// Whether any request can take a direction that needs the provider, and so a key.
     pub fn needs_provider(&self) -> bool {
+        let needs_cloud =
+            |mode: Mode| !mode.is_local() || (self.translate_replies && self.english_fallback);
         let rules = match self.rule_scope {
-            RuleScope::Global => return !self.mode.is_local(),
+            RuleScope::Global => return needs_cloud(self.mode),
             RuleScope::ApiKey => &self.api_key_rules,
             RuleScope::Account => &self.account_rules,
         };
-        (self.rule_fallback == RuleFallback::Global && !self.mode.is_local())
+        (self.rule_fallback == RuleFallback::Global && needs_cloud(self.mode))
             || rules
                 .values()
-                .any(|rule| matches!(rule, RuleAction::Translate(mode) if !mode.is_local()))
+                .any(|rule| matches!(rule, RuleAction::Translate(mode) if needs_cloud(*mode)))
     }
 
     /// The lenient load of `createTranslation`: a stored object never fails to load. Only a literal
@@ -348,6 +368,8 @@ impl TranslationConfig {
         cfg.output_price = price(obj, "output_price").unwrap_or(cfg.output_price);
         cfg.adaptive_prompt = flag(obj, "adaptive_prompt") == Some(true);
         cfg.split_prompt = flag(obj, "split_prompt") == Some(true);
+        cfg.translate_replies = flag(obj, "translate_replies") == Some(true);
+        cfg.english_fallback = flag(obj, "english_fallback") == Some(true);
         cfg
     }
 }
@@ -398,9 +420,11 @@ fn price(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
 /// A boolean field of [`TranslationConfig`], addressed by its JSON key for patching and loading.
 type BoolField = (&'static str, fn(&mut TranslationConfig) -> &mut bool);
 
-const BOOL_FIELDS: [BoolField; 2] = [
+const BOOL_FIELDS: [BoolField; 4] = [
     ("adaptive_prompt", |c| &mut c.adaptive_prompt),
     ("split_prompt", |c| &mut c.split_prompt),
+    ("translate_replies", |c| &mut c.translate_replies),
+    ("english_fallback", |c| &mut c.english_fallback),
 ];
 
 fn patch_rules(
