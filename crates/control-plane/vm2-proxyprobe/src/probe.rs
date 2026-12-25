@@ -50,6 +50,8 @@ pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 30 * 60_000;
 pub const GEO_AUTO_REFRESH_MAX_AGE_MS: i64 = 6 * 3_600_000;
 /// Cap how many stale proxies are geo-refreshed per `ProbeLoop::tick()` to avoid hammering geo APIs.
 pub const GEO_AUTO_REFRESH_MAX_PER_TICK: usize = 20;
+/// Total wall-clock / clock-source budget per background `refresh_stale_geo` sweep (90 seconds).
+pub const GEO_AUTO_REFRESH_BUDGET_MS: i64 = 90_000;
 pub const GEO_SAVE_BATCH_SIZE: usize = 50;
 const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 const LATENCY_KIND_DIRECT: &str = "direct";
@@ -1384,21 +1386,62 @@ impl ProbeLoop {
         json!({ "ok": true, "probed": probed })
     }
 
-    /// `startScheduler` tick: health first, then informational Anthropic refresh, then low-frequency
-    /// stale geo refresh for enabled healthy proxies to detect exit IP drift and collisions.
-    pub async fn tick(&self) {
+    /// `startScheduler` tick: health first, then informational Anthropic refresh, then spawn a
+    /// non-blocking background stale geo refresh (guarded against re-entrancy and bounded by a
+    /// per-sweep time budget) so slow geo APIs never stall `ProbeLoop::tick()`.
+    pub async fn tick(self: &Arc<Self>) {
         let _ = self.probe_all(true).await;
         let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
-        let _ = self
-            .refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, GEO_AUTO_REFRESH_MAX_PER_TICK)
-            .await;
+        self.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, GEO_AUTO_REFRESH_MAX_PER_TICK);
+    }
+
+    /// Spawn a non-blocking background `refresh_stale_geo` task if no sweep is already running.
+    /// Returns `true` if a new background sweep was spawned, `false` if skipped due to re-entrancy
+    /// or `max_per_tick == 0`.
+    pub fn spawn_refresh_stale_geo(
+        self: &Arc<Self>,
+        max_age_ms: i64,
+        max_per_tick: usize,
+    ) -> bool {
+        if max_per_tick == 0 {
+            return false;
+        }
+        {
+            let st = self.state.lock();
+            if st.geo_sweeping {
+                return false;
+            }
+        }
+        let lp = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = lp
+                .refresh_stale_geo_with_budget(
+                    max_age_ms,
+                    max_per_tick,
+                    GEO_AUTO_REFRESH_BUDGET_MS,
+                )
+                .await;
+        });
+        true
     }
 
     /// Low-frequency background geo refresh for enabled, healthy (`status == "ok"`) proxies whose
-    /// `geo_checked_at` is missing or older than `max_age_ms`. Bounded by `max_per_tick`.
+    /// `geo_checked_at` is missing or older than `max_age_ms`. Bounded by `max_per_tick` and
+    /// [`GEO_AUTO_REFRESH_BUDGET_MS`].
     pub async fn refresh_stale_geo(&self, max_age_ms: i64, max_per_tick: usize) -> Value {
+        self.refresh_stale_geo_with_budget(max_age_ms, max_per_tick, GEO_AUTO_REFRESH_BUDGET_MS)
+            .await
+    }
+
+    /// Like [`Self::refresh_stale_geo`] with an explicit total time budget (`budget_ms`).
+    pub async fn refresh_stale_geo_with_budget(
+        &self,
+        max_age_ms: i64,
+        max_per_tick: usize,
+        budget_ms: i64,
+    ) -> Value {
         if max_per_tick == 0 {
-            return json!({ "ok": true, "refreshed": 0, "drifted": 0 });
+            return json!({ "ok": true, "refreshed": 0, "drifted": 0, "budget_exceeded": false });
         }
         {
             let mut st = self.state.lock();
@@ -1415,7 +1458,8 @@ impl ProbeLoop {
         }
         let _reset = Reset(self);
 
-        let now = self.now();
+        let started_ms = self.now();
+        let now = started_ms;
         let mut candidates: Vec<(i64, String)> = {
             let ctl = self.svc.ctl.lock().await;
             let v6 = ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
@@ -1455,9 +1499,18 @@ impl ProbeLoop {
         let mut refreshed = 0usize;
         let mut drifted = 0usize;
         let mut dirty = 0usize;
+        let mut budget_exceeded = false;
         for (idx, (_, id)) in candidates.into_iter().enumerate() {
+            if budget_ms > 0 && self.now().saturating_sub(started_ms) >= budget_ms {
+                budget_exceeded = true;
+                break;
+            }
             if idx > 0 && !self.deps.stagger.is_zero() {
                 tokio::time::sleep(self.deps.stagger).await;
+                if budget_ms > 0 && self.now().saturating_sub(started_ms) >= budget_ms {
+                    budget_exceeded = true;
+                    break;
+                }
             }
             let (r, mutated) = self.detect_geo(&id, true, false).await;
             refreshed += 1;
@@ -1475,7 +1528,12 @@ impl ProbeLoop {
         if dirty > 0 {
             self.save().await;
         }
-        json!({ "ok": true, "refreshed": refreshed, "drifted": drifted })
+        json!({
+            "ok": true,
+            "refreshed": refreshed,
+            "drifted": drifted,
+            "budget_exceeded": budget_exceeded
+        })
     }
 
     // ------------------------------------------------------------------ geo
@@ -1508,7 +1566,9 @@ impl ProbeLoop {
         let v4_cached = !force
             && is_fresh("geo_checked_at")
             && s.row.get("geo_ip").is_some_and(JsValue::truthy);
-        let v6_cached = !force && is_fresh("geo_v6_checked_at");
+        // When IPv6 is disabled (`ipv6_enabled == false`), treat IPv6 geo as satisfied/cached
+        // so IPv4-only proxies never repeatedly probe IPv6 or bypass the v4 cache hit.
+        let v6_cached = !s.ipv6 || (!force && is_fresh("geo_v6_checked_at"));
         if v4_cached && v6_cached {
             return (
                 json!({ "ok": true, "cached": true, "with_proxy": true,
@@ -2041,6 +2101,7 @@ mod geo_drift_tests {
     struct ScriptedGeo {
         by_host: HashMap<String, String>,
         calls: AtomicUsize,
+        v6_calls: AtomicUsize,
     }
     #[async_trait]
     impl GeoLookup for ScriptedGeo {
@@ -2066,6 +2127,7 @@ mod geo_drift_tests {
             })
         }
         async fn v6(&self, _proxy_url: &str, _timeout_ms: Option<f64>) -> Value {
+            self.v6_calls.fetch_add(1, Ordering::SeqCst);
             json!({ "ok": false, "error": "no_v6" })
         }
     }
@@ -2140,6 +2202,7 @@ mod geo_drift_tests {
         let geo = Arc::new(ScriptedGeo {
             by_host,
             calls: AtomicUsize::new(0),
+            v6_calls: AtomicUsize::new(0),
         });
         let warnings: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let warnings_sink = Arc::clone(&warnings);
@@ -2166,16 +2229,24 @@ mod geo_drift_tests {
             },
         );
 
-        // Fresh proxy hits cache on non-forced detect_geo.
-        let (cached_res, _) = lp.detect_geo("px-active", false, false).await;
+        // Fresh IPv4-only proxy hits cache on non-forced detect_geo without calling v4 or v6.
+        let (cached_res, mutated) = lp.detect_geo("px-active", false, false).await;
         assert_eq!(cached_res["ok"], json!(true));
+        assert_eq!(cached_res["cached"], json!(true));
+        assert!(!mutated);
         assert_eq!(geo.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(geo.v6_calls.load(Ordering::SeqCst), 0);
 
         // Refresh with cap=1 processes only the first stale healthy proxy (`px-drift`).
         let sweep = lp.refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 1).await;
         assert_eq!(sweep["refreshed"], json!(1));
         assert_eq!(sweep["drifted"], json!(1));
         assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            geo.v6_calls.load(Ordering::SeqCst),
+            0,
+            "ipv6_enabled=false must skip v6 geo probes"
+        );
 
         // Verify drift metadata persisted on row + state and both drift & collision warnings fired.
         {
@@ -2199,5 +2270,99 @@ mod geo_drift_tests {
             logs.iter().any(|m| m.contains("[proxy-geo-collision]") && m.contains("px-active") && m.contains("203.0.113.50")),
             "expected collision warning, got: {logs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_stale_geo_respects_budget_and_spawn_reentrancy_guard() {
+        let now_ms = Arc::new(AtomicI64::new(1_800_000_000_000_i64));
+        let stale_iso =
+            iso_from_ms(now_ms.load(Ordering::SeqCst) - GEO_AUTO_REFRESH_MAX_AGE_MS - 60_000);
+        let rows = vec![
+            js_obj(json!({
+                "id": "px-1",
+                "host": "10.0.1.1",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "198.18.1.1",
+                "geo_checked_at": stale_iso
+            })),
+            js_obj(json!({
+                "id": "px-2",
+                "host": "10.0.1.2",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "198.18.1.2",
+                "geo_checked_at": stale_iso
+            })),
+        ];
+
+        struct AdvancingClockGeo {
+            clock: Arc<AtomicI64>,
+            step_ms: i64,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl GeoLookup for AdvancingClockGeo {
+            async fn v4(&self, _proxy_url: &str, _timeout_ms: Option<f64>) -> Value {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.clock.fetch_add(self.step_ms, Ordering::SeqCst);
+                json!({ "ok": true, "geo": { "ip": "198.51.100.9" } })
+            }
+            async fn v6(&self, _proxy_url: &str, _timeout_ms: Option<f64>) -> Value {
+                json!({ "ok": false, "error": "no_v6" })
+            }
+        }
+
+        let svc = Arc::new(ProxyService::new(
+            Pool::load(&rows, None, 0),
+            SharedSlots::new(Box::new(MemSlots::default()), Arc::new(|| 0)),
+            Arc::new(NoopPersist),
+            Arc::new(NoopEgress),
+            Arc::new(NoopNet),
+            Arc::new(NoopNodes),
+        ));
+        let geo = Arc::new(AdvancingClockGeo {
+            clock: Arc::clone(&now_ms),
+            step_ms: 5_000,
+            calls: AtomicUsize::new(0),
+        });
+        let clock_ref = Arc::clone(&now_ms);
+        let lp = ProbeLoop::new(
+            svc,
+            ProbeDeps {
+                dialer: Arc::new(FailDialer),
+                trust: Trust::system(),
+                latency: Arc::new(DummyLatency),
+                geo: geo.clone(),
+                egress: Arc::new(NoEgress),
+                nodes: Arc::new(NoNodes),
+                vm_site: Arc::new(|_| Some(None)),
+                uses_host_egress: Arc::new(|_, _| false),
+                anthropic_target: Target::default(),
+                dns_id: Arc::new(|| 1),
+                now: Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+                stagger: Duration::ZERO,
+                on_change: Arc::new(|| {}),
+                warn: Arc::new(|_| {}),
+                on_cascade: Arc::new(|_| {}),
+            },
+        );
+
+        // Budget of 4_000 ms: first proxy advances clock by 5_000 ms, so second proxy is skipped.
+        let res = lp
+            .refresh_stale_geo_with_budget(GEO_AUTO_REFRESH_MAX_AGE_MS, 10, 4_000)
+            .await;
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["refreshed"], json!(1));
+        assert_eq!(res["budget_exceeded"], json!(true));
+        assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
+
+        // Re-entrancy guard prevents spawning while a sweep is active.
+        lp.state.lock().geo_sweeping = true;
+        assert!(!lp.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 5));
+        lp.state.lock().geo_sweeping = false;
+        assert!(lp.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 5));
     }
 }

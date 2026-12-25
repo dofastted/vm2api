@@ -9,7 +9,15 @@
 //! through [`HostNet`], every process fact/action through [`HostProcs`], so a
 //! test can record the exact sequence and compare it with Node's.
 
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Process-wide async mutex serializing `start_proxy_egress` and `stop_proxy_egress`
+/// to eliminate TOCTOU races on on-disk `egress.json` port allocation and cleanup.
+fn egress_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 use super::config::{
     EgressConfigInput, egress_config_body, egress_config_for, proxy_dns_empty_types,
@@ -284,6 +292,7 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         proxy: &JsValue,
         ports: Option<PortPair>,
     ) -> Result<Started, String> {
+        let _lifecycle_guard = egress_lifecycle_lock().lock().await;
         let v6 = ipv6_enabled(self.pool_config);
         if let Some(b) = proxy_blocked_reason(Some(proxy), v6) {
             return Err(b.into());
@@ -724,23 +733,26 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
         if local_egress_node_id(proxy_id).is_some() {
             return Ok(false);
         }
+        let _lifecycle_guard = egress_lifecycle_lock().lock().await;
         let net = self.inspect_egress_network(proxy_id).await;
         let persisted = persisted_egress_ports(self.project_root, proxy_id);
-        let (ports, skip_input_port_rules) = match persisted {
-            Some(p) => (p, false),
+        let (ports, tcp_collides, dns_collides) = match persisted {
+            Some(p) => (p, false, false),
             None => {
                 let fallback = ports_for_proxy(proxy_id);
                 let used = allocated_egress_ports(self.project_root, proxy_id);
-                let collides = used.contains(&fallback.tcp) || used.contains(&fallback.dns);
-                if collides {
+                let tcp_c = used.contains(&fallback.tcp);
+                let dns_c = used.contains(&fallback.dns);
+                if tcp_c || dns_c {
                     eprintln!(
-                        "[egress] stop_proxy_egress({proxy_id}): persisted egress.json missing and fallback ports ({}/{}) collide with another active proxy; skipping port-specific INPUT rule deletions",
+                        "[egress] stop_proxy_egress({proxy_id}): persisted egress.json missing and fallback ports ({}/{}) collide (tcp={tcp_c}, dns={dns_c}) with another active proxy; using bridge-scoped INPUT cleanup for collided rules",
                         fallback.tcp, fallback.dns
                     );
                 }
-                (fallback, collides)
+                (fallback, tcp_c, dns_c)
             }
         };
+        let bridge = bridge_name(proxy_id);
         let subnet = subnet
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -752,17 +764,52 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             .unwrap_or_else(|| "0.0.0.0/0".to_string());
         let mut plan: IptablesPlan = iptables_plan(&PlanInput {
             chain: &chain_name(proxy_id),
-            bridge: &bridge_name(proxy_id),
+            bridge: &bridge,
             subnet: &subnet,
             tcp_port: ports.tcp,
             dns_port: ports.dns,
         });
-        if skip_input_port_rules {
-            // Only remove bridge/chain-scoped NAT & FORWARD rules; never delete port-keyed
-            // INPUT rules using collided fallback ports.
-            plan.del.retain(|args| !args.iter().any(|a| a == "INPUT"));
+        if tcp_collides || dns_collides {
+            // Skip only the specific port-keyed INPUT rule(s) whose fallback port collides:
+            // - TCP multiport rule (`--dports {tcp},{dns}`) depends on both tcp & dns
+            // - UDP rule (`--dport {dns}`) depends only on dns
+            plan.del.retain(|args| {
+                if !args.iter().any(|a| a == "INPUT") {
+                    return true;
+                }
+                let is_udp = args.windows(2).any(|w| w[0] == "-p" && w[1] == "udp");
+                if is_udp {
+                    !dns_collides
+                } else {
+                    !(tcp_collides || dns_collides)
+                }
+            });
         }
         remove_iptables(&plan, self.host).await;
+        if tcp_collides || dns_collides {
+            // Bridge-scoped exact cleanup: inspect `filter/INPUT` and delete only rules bound to
+            // this proxy's unique bridge interface (`-i <bridge>`), preventing host rule residue
+            // without ever touching another proxy's rules.
+            let list_args: Vec<String> = ["-t", "filter", "-S", "INPUT"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let listed = self.host.iptables(&list_args).await;
+            if listed.ok && !listed.stdout.is_empty() {
+                for line in listed.stdout.lines() {
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if tokens.first() == Some(&"-A")
+                        && tokens.get(1) == Some(&"INPUT")
+                        && tokens.windows(2).any(|w| w[0] == "-i" && w[1] == bridge)
+                    {
+                        let mut del_args =
+                            vec!["-t".to_string(), "filter".to_string(), "-D".to_string()];
+                        del_args.extend(tokens[1..].iter().map(|s| (*s).to_string()));
+                        let _ = self.host.iptables(&del_args).await;
+                    }
+                }
+            }
+        }
         let _ = self.stop_egress_process(proxy_id).await;
         if let Some(n) = net {
             let _ = self.docker.network_remove(&n.name).await;
@@ -973,13 +1020,19 @@ mod stop_proxy_egress_tests {
     #[derive(Default)]
     struct RecordingHostNet {
         calls: Mutex<Vec<Vec<String>>>,
+        input_rules_stdout: Mutex<String>,
     }
     impl HostNet for RecordingHostNet {
         async fn iptables(&self, args: &[String]) -> CmdOut {
             self.calls.lock().unwrap().push(args.to_vec());
+            let is_list_input = args.windows(2).any(|w| w[0] == "-S" && w[1] == "INPUT");
             CmdOut {
                 ok: true,
-                stdout: String::new(),
+                stdout: if is_list_input {
+                    self.input_rules_stdout.lock().unwrap().clone()
+                } else {
+                    String::new()
+                },
                 stderr: String::new(),
             }
         }
@@ -1072,9 +1125,70 @@ mod stop_proxy_egress_tests {
             "chain/PREROUTING/FORWARD cleanup should still run"
         );
         assert!(
-            calls.iter().all(|args| !args.iter().any(|a| a == "INPUT")),
-            "INPUT port deletions must be skipped when fallback ports collide: {calls:?}"
+            calls
+                .iter()
+                .all(|args| !(args.iter().any(|a| a == "-D") && args.iter().any(|a| a == "INPUT"))),
+            "port-keyed INPUT -D deletions must be skipped when fallback ports collide: {calls:?}"
         );
+
+        // Partial collision: only TCP collides, DNS does not -> UDP INPUT rule is still deleted.
+        std::fs::write(
+            jspath::join(&[&other_dir, "egress.json"]),
+            format!(
+                r#"{{"listen_tcp":"172.24.0.1:{}","listen_dns":"172.24.0.1:65432"}}"#,
+                fallback.tcp
+            ),
+        )
+        .unwrap();
+        host.calls.lock().unwrap().clear();
+        assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
+        let partial_calls = host.calls.lock().unwrap().clone();
+        assert!(
+            partial_calls.iter().any(|args| args.iter().any(|a| a == "-D")
+                && args.iter().any(|a| a == "INPUT")
+                && args.windows(2).any(|w| w[0] == "-p" && w[1] == "udp")),
+            "non-colliding UDP INPUT rule must still be deleted: {partial_calls:?}"
+        );
+        assert!(
+            partial_calls.iter().all(|args| !(args.iter().any(|a| a == "-D")
+                && args.iter().any(|a| a == "INPUT")
+                && args.windows(2).any(|w| w[0] == "-p" && w[1] == "tcp"))),
+            "colliding TCP INPUT rule must be skipped: {partial_calls:?}"
+        );
+
+        // Bridge-scoped exact cleanup when `-S INPUT` reports live rules for both target & other.
+        let target_bridge = bridge_name(target_id);
+        let other_bridge = bridge_name(other_id);
+        *host.input_rules_stdout.lock().unwrap() = format!(
+            "-P INPUT ACCEPT\n\
+             -A INPUT -i {target_bridge} -s 172.24.1.0/24 -d 172.24.1.0/24 -p tcp -m multiport --dports 31001,31002 -j ACCEPT\n\
+             -A INPUT -i {other_bridge} -s 172.24.2.0/24 -d 172.24.2.0/24 -p tcp -m multiport --dports {},{} -j ACCEPT\n",
+            fallback.tcp, fallback.dns
+        );
+        std::fs::write(
+            jspath::join(&[&other_dir, "egress.json"]),
+            format!(
+                r#"{{"listen_tcp":"172.24.0.1:{}","listen_dns":"172.24.0.1:{}"}}"#,
+                fallback.tcp, fallback.dns
+            ),
+        )
+        .unwrap();
+        host.calls.lock().unwrap().clear();
+        assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
+        let bridge_calls = host.calls.lock().unwrap().clone();
+        assert!(
+            bridge_calls.iter().any(|args| args.iter().any(|a| a == "-D")
+                && args.iter().any(|a| a == "INPUT")
+                && args.windows(2).any(|w| w[0] == "-i" && w[1] == target_bridge)),
+            "target bridge rule must be deleted via -S INPUT inspection: {bridge_calls:?}"
+        );
+        assert!(
+            bridge_calls
+                .iter()
+                .all(|args| !args.windows(2).any(|w| w[0] == "-i" && w[1] == other_bridge)),
+            "other bridge rule must never be deleted: {bridge_calls:?}"
+        );
+        host.input_rules_stdout.lock().unwrap().clear();
 
         // Remove the colliding proxy's config -> fallback no longer collides, INPUT rules deleted.
         std::fs::remove_dir_all(&other_dir).unwrap();
@@ -1082,10 +1196,75 @@ mod stop_proxy_egress_tests {
         assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
         let calls2 = host.calls.lock().unwrap().clone();
         assert!(
-            calls2.iter().any(|args| args.iter().any(|a| a == "INPUT")),
+            calls2
+                .iter()
+                .any(|args| args.iter().any(|a| a == "-D") && args.iter().any(|a| a == "INPUT")),
             "INPUT port deletions should run when no collision exists: {calls2:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn egress_lifecycle_lock_serializes_concurrent_stop_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConcurrencyProbeHostNet {
+            active: AtomicUsize,
+            max_seen: AtomicUsize,
+        }
+        impl HostNet for ConcurrencyProbeHostNet {
+            async fn iptables(&self, _args: &[String]) -> CmdOut {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                CmdOut::ok("")
+            }
+            async fn ip(&self, _args: &[String]) -> CmdOut {
+                CmdOut::ok("")
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-egress-lock-{}",
+            crate::util::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.to_string_lossy().to_string();
+        let docker = DummyDocker::default();
+        let host = ConcurrencyProbeHostNet {
+            active: AtomicUsize::new(0),
+            max_seen: AtomicUsize::new(0),
+        };
+        let procs = DummyProcs;
+        let egress = Egress {
+            docker: &docker,
+            host: &host,
+            procs: &procs,
+            project_root: &root,
+            pool_config: None,
+            runtime: Runtime::Process,
+            bin: "/bin/true",
+            engine_go: true,
+            internal_probe_env: false,
+            host_root: &root,
+            platform: "",
+            self_container: "vm2api",
+            poll: Duration::ZERO,
+        };
+
+        let (r1, r2) = tokio::join!(
+            egress.stop_proxy_egress("px-lock-a", None),
+            egress.stop_proxy_egress("px-lock-b", None),
+        );
+        assert!(r1.unwrap());
+        assert!(r2.unwrap());
+        assert_eq!(
+            host.max_seen.load(Ordering::SeqCst),
+            1,
+            "egress lifecycle mutex must serialize concurrent egress operations"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

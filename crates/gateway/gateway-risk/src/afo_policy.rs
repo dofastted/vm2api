@@ -80,22 +80,33 @@ pub fn detect_safety_classifier_pollution(body: Option<&serde_json::Value>) -> b
     false
 }
 
+fn text_contains_wrapped_marker(text: &str, markers: &[&str]) -> bool {
+    const OPEN_TAG: &str = "<system-reminder>";
+    let lower = text.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find(OPEN_TAG) {
+        let after_tag = &rest[idx + OPEN_TAG.len()..];
+        let trimmed = after_tag.trim_start();
+        if markers.iter().any(|m| trimmed.starts_with(m)) {
+            return true;
+        }
+        rest = after_tag;
+    }
+    false
+}
+
 fn value_contains_any_marker(val: Option<&serde_json::Value>, markers: &[&str], depth: u8) -> bool {
     if depth > 4 {
         return false;
     }
     match val {
-        Some(serde_json::Value::String(s)) => {
-            let lower = s.to_ascii_lowercase();
-            markers.iter().any(|m| lower.contains(m))
-        }
+        Some(serde_json::Value::String(s)) => text_contains_wrapped_marker(s, markers),
         Some(serde_json::Value::Array(parts)) => parts
             .iter()
             .any(|part| value_contains_any_marker(Some(part), markers, depth + 1)),
         Some(serde_json::Value::Object(obj)) => {
             if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
-                let lower = t.to_ascii_lowercase();
-                if markers.iter().any(|m| lower.contains(m)) {
+                if text_contains_wrapped_marker(t, markers) {
                     return true;
                 }
             }
@@ -382,6 +393,16 @@ mod tests {
             ]
         });
         assert!(!detect_safety_classifier_pollution(Some(&normal)));
+
+        // Plain-text audit / debugging discussion quoting the marker without `<system-reminder>`
+        // wrapper structure must NOT trigger false positives.
+        let audit_discussion = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "排查日志时看到 Your response above was stopped by a safety classifier，帮我看下 afo_policy.rs 里的判断逻辑"},
+                {"role": "assistant", "content": "我们检查了 \"a message from the user stood here. a safety check blocked\" 和 <system-reminder> 标签的处理逻辑"}
+            ]
+        });
+        assert!(!detect_safety_classifier_pollution(Some(&audit_discussion)));
     }
 
     #[test]

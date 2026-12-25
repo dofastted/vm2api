@@ -984,6 +984,7 @@ struct CodexRefreshFailure {
 }
 
 pub(crate) const CODEX_REFRESH_BACKOFF_BASE_429_MS: i64 = 5_000;
+pub(crate) const CODEX_REFRESH_BACKOFF_BASE_403_408_MS: i64 = 5_000;
 pub(crate) const CODEX_REFRESH_BACKOFF_BASE_5XX_MS: i64 = 2_000;
 pub(crate) const CODEX_REFRESH_BACKOFF_MAX_MS: i64 = 60_000;
 const CODEX_REFRESH_BACKOFF_MIN_MS: i64 = 1_000;
@@ -1024,8 +1025,10 @@ impl CodexRefreshBackoff {
         }
     }
 
-    /// Record a transient refresh failure (`status == 429 || status >= 500 || status == 0`)
-    /// and return the applied backoff duration in milliseconds. Non-transient statuses return 0.
+    /// Record a transient refresh failure (`status == 403 || status == 408 || status == 429 ||
+    /// status >= 500 || status == 0`) and return the applied backoff duration in milliseconds.
+    /// Non-transient statuses (e.g. 400 / 401) return 0. Callers must exclude permanent grant-dead
+    /// revocations before invoking this method.
     pub(crate) fn record_transient_failure(
         &self,
         vm_id: &str,
@@ -1034,7 +1037,7 @@ impl CodexRefreshBackoff {
         now_ms: i64,
     ) -> i64 {
         let key = vm_id.trim();
-        if key.is_empty() || !(status == 429 || status >= 500 || status == 0) {
+        if key.is_empty() || !(matches!(status, 0 | 403 | 408 | 429) || status >= 500) {
             return 0;
         }
         let mut guard = self.slots.lock();
@@ -1063,10 +1066,10 @@ impl CodexRefreshBackoff {
         }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_status = status;
-        let base = if status == 429 {
-            CODEX_REFRESH_BACKOFF_BASE_429_MS
-        } else {
-            CODEX_REFRESH_BACKOFF_BASE_5XX_MS
+        let base = match status {
+            429 => CODEX_REFRESH_BACKOFF_BASE_429_MS,
+            403 | 408 => CODEX_REFRESH_BACKOFF_BASE_403_408_MS,
+            _ => CODEX_REFRESH_BACKOFF_BASE_5XX_MS,
         };
         let shift = entry.consecutive_failures.saturating_sub(1).min(5);
         let exp_delay = base.saturating_mul(1_i64 << shift);
@@ -1475,7 +1478,7 @@ impl GatewaySlotCredRuntime {
                     message: "GPT OAuth 刷新失败，请重新导入".to_owned(),
                     description,
                     revoked: false,
-                    retry_after_ms: None,
+                    retry_after_ms: if status == 403 { retry_after_ms } else { None },
                 });
             }
             return Err(CodexRefreshFailure {
@@ -4528,7 +4531,23 @@ pub(crate) mod tests {
 
         // Non-transient 400/401 does not trigger backoff.
         assert_eq!(backoff.record_transient_failure("vm-a", 400, None, t0), 0);
+        assert_eq!(backoff.record_transient_failure("vm-a", 401, None, t0), 0);
         assert!(backoff.remaining_ms("vm-a", t0).is_none());
+
+        // Non-revoked transient 403 (e.g. WAF block) and 408 timeout trigger 5s backoff and scale.
+        assert_eq!(
+            backoff.record_transient_failure("vm-waf", 403, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS
+        );
+        assert_eq!(backoff.remaining_ms("vm-waf", t0 + 1_000), Some(4_000));
+        assert_eq!(
+            backoff.record_transient_failure("vm-waf", 403, None, t0 + 5_000),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS * 2
+        );
+        assert_eq!(
+            backoff.record_transient_failure("vm-timeout", 408, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS
+        );
 
         // First 429 triggers 5s base backoff.
         assert_eq!(
