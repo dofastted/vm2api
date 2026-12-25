@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use gateway_ir::FlatItem;
 use parking_lot::{Mutex, RwLock};
@@ -12,7 +13,9 @@ use vm2_jscompat::string::{self, JsString};
 
 use crate::budget::{Budget, BudgetPolicy, Piece, plan_pieces, prompt_budget};
 use crate::cancel::{Cancel, now_ms};
-use crate::config::{Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch};
+use crate::config::{
+    MAX_ATTEMPT_MS, Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch,
+};
 use crate::error::TranslationError;
 use crate::memory::{self, Memory, SentStore, Slot};
 use crate::prompt::{
@@ -309,6 +312,9 @@ pub struct ReplyHandle {
     /// `remaining = 8`: attempts budgeted per request; the first failure stops the whole
     /// response-side translation.
     remaining: AtomicUsize,
+    /// Milliseconds this request has waited for reply translations. Retries and blocks add up
+    /// while the slot is held, so the whole request gets [`MAX_ATTEMPT_MS`].
+    spent_ms: AtomicU64,
     /// The slot's data boundary for the reply direction too: a block the deployment's
     /// redactor would mask is not sent to the provider (#4058 judges replies with the same
     /// rule as prompts). The block then passes through untranslated.
@@ -390,11 +396,24 @@ impl ReplyHandle {
             return None;
         }
         self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n > 0).then_some(n - 1)
-            })
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .ok()?;
-        match translate_reply_one(self, text, cancel).await {
+        let left_ms = MAX_ATTEMPT_MS.saturating_sub(self.spent_ms.load(Ordering::Relaxed));
+        let start = now_ms();
+        // Dropping the attempt on timeout aborts its provider request.
+        let result = if left_ms == 0 {
+            Err(TranslationError::new("translation_timeout"))
+        } else {
+            tokio::time::timeout(
+                Duration::from_millis(left_ms),
+                translate_reply_one(self, text, cancel),
+            )
+            .await
+            .unwrap_or_else(|_| Err(TranslationError::new("translation_timeout")))
+        };
+        self.spent_ms
+            .fetch_add((now_ms() - start).max(0.0).ceil() as u64, Ordering::Relaxed);
+        match result {
             Ok(translated) => {
                 // A skipped block (nothing to translate) spends no attempt: the tool loop
                 // keeps its budget for the blocks that need it.
@@ -972,6 +991,7 @@ impl Engine {
                 english_fallback: config.english_fallback,
                 echo,
                 remaining: AtomicUsize::new(8),
+                spent_ms: AtomicU64::new(0),
                 redaction,
                 stats: Arc::clone(&self.reply_stats),
             }));
@@ -1481,6 +1501,48 @@ mod tests {
         assert_eq!(text_at(&items, 0), "Continue");
         assert!(result.changed && result.reply.is_none());
         assert_eq!(s.mock.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_blocks_share_one_time_limit_per_request() {
+        let s = service(
+            TranslationConfig {
+                translate_replies: true,
+                timeout_ms: MAX_ATTEMPT_MS,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![
+                Step::Ok("Continue"),
+                Step::Delayed {
+                    ms: 30_000,
+                    content: string::w("检查日志"),
+                    finish: Some("stop"),
+                },
+                Step::Stall,
+            ],
+        );
+        let reply = run(&s.engine, &mut talk(&["继续"]))
+            .await
+            .unwrap()
+            .reply
+            .unwrap();
+        let cancel = Cancel::new();
+        let start = now_ms();
+        assert_eq!(
+            reply.translate_block("Check logs", &cancel).await,
+            "检查日志"
+        );
+        assert_eq!(reply.translate_block("Read files", &cancel).await, "");
+        let waited = now_ms() - start;
+        assert!(
+            (waited - MAX_ATTEMPT_MS as f64).abs() < 10.0,
+            "waited {waited} ms"
+        );
+        assert_eq!(reply.translate_block("Run tests", &cancel).await, "");
+        assert_eq!(now_ms() - start, waited);
+        assert_eq!(s.mock.calls().len(), 3);
+        assert_eq!(stat(&s.engine, "reply_fallbacks"), 1);
     }
 
     #[tokio::test(start_paused = true)]
