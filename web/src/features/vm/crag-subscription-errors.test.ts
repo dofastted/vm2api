@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   cragCredentialRecoveryFaults,
   cragSubscriptionErrors,
+  describeCragCreditSyncFailure,
   describeCragOrderActivationFailure,
 } from './crag-subscription-errors'
 
@@ -57,6 +58,21 @@ describe('cragCredentialRecoveryFaults', () => {
       expect(text).toContain('device_uuid')
       expect(text).toContain('crag-shop-private/receipt.key')
       expect(text).not.toContain('请先完成兑换')
+    }
+  })
+
+  it('tells buyers of a direct credit to retry here, without naming a target slot', () => {
+    for (const errorCode of [
+      undefined,
+      'crag_subscription_authority_unavailable',
+      'crag_subscription_sync_pending',
+      'auth_forbidden',
+      'constructor',
+    ]) {
+      const text = describeCragCreditSyncFailure({ errorCode })
+      expect(text).toContain('付款和订单都已保留')
+      expect(text).toContain('不要重复购买')
+      expect(text).not.toMatch(/目标槽|已停止|native code/)
     }
   })
 })
