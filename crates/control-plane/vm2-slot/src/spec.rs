@@ -673,6 +673,180 @@ pub struct SlotFacts {
     pub custom: CustomFacts,
     /// The computer is an Apple persona (`macos_persona.json`): a Docker slot shows it as a Mac.
     pub macos: Option<MacosFacts>,
+    /// Read-only physical-machine persona overrides (`/sys/devices/virtual/dmi/id`, `/proc/cpuinfo`, etc.).
+    pub physical_persona: PhysicalPersonaFacts,
+}
+
+/// Which physical-machine persona files/dirs exist and should be mounted read-only into a Docker slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicalPersonaFacts {
+    pub sys_dmi_id: bool,
+    pub usr_lib_os_release: bool,
+    pub utc_localtime: bool,
+    pub etc_timezone: bool,
+    pub proc_cpuinfo: bool,
+    pub proc_meminfo: bool,
+    pub host_alias: bool,
+}
+
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_atomic_0644(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Materialize per-slot bare-metal `system/proc/{cpuinfo,meminfo}` from `system/hardware/*`.
+/// Never emits a `hypervisor` CPUID flag. Returns `(cpuinfo_ready, meminfo_ready)`.
+pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bool) {
+    let hw = fingerprint_dir.join("system").join("hardware");
+    if !hw.is_dir() {
+        return (false, false);
+    }
+    let proc_dir = fingerprint_dir.join("system").join("proc");
+    if std::fs::create_dir_all(&proc_dir).is_err() {
+        return (false, false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&proc_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let brand = read_trimmed(&hw.join("cpu_brand"))
+        .unwrap_or_else(|| "12th Gen Intel(R) Core(TM) i5-12400".into());
+    let is_amd = brand.to_ascii_lowercase().contains("amd")
+        || brand.to_ascii_lowercase().contains("ryzen");
+    let vendor_id = if is_amd { "AuthenticAMD" } else { "GenuineIntel" };
+    let logical = read_trimmed(&hw.join("logical_cpus"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(8)
+        .clamp(1, 128);
+    let cores = read_trimmed(&hw.join("physical_cores"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or((logical / 2).max(1))
+        .clamp(1, logical);
+    let family = read_trimmed(&hw.join("cpu_family"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if is_amd { 25 } else { 6 });
+    let model = read_trimmed(&hw.join("cpu_model"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if is_amd { 80 } else { 154 });
+    let stepping = read_trimmed(&hw.join("cpu_stepping"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let (mhz, cache_kb, bogomips, flags, bugs) = if is_amd {
+        (
+            "3400.000",
+            "512 KB",
+            "7785.40",
+            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm",
+            "sysret_ss_attrs spectre_v1 spectre_v2 spec_store_bypass srso",
+        )
+    } else {
+        (
+            "2600.000",
+            "18432 KB",
+            "5200.00",
+            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities",
+            "spectre_v1 spectre_v2 spec_store_bypass swapgs eibrs_pbrsb bhi",
+        )
+    };
+    let mut cpuinfo = String::new();
+    for i in 0..logical {
+        let core_id = i % cores;
+        cpuinfo.push_str(&format!(
+            "processor	: {i}
+vendor_id	: {vendor_id}
+cpu family	: {family}
+model		: {model}
+model name	: {brand}
+stepping	: {stepping}
+microcode	: 0xa50000d
+cpu MHz		: {mhz}
+cache size	: {cache_kb}
+physical id	: 0
+siblings	: {logical}
+core id		: {core_id}
+cpu cores	: {cores}
+apicid		: {i}
+initial apicid	: {i}
+fpu		: yes
+fpu_exception	: yes
+cpuid level	: 22
+wp		: yes
+flags		: {flags}
+bugs		: {bugs}
+bogomips	: {bogomips}
+TLB size	: 2560 4K pages
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 48 bits physical, 48 bits virtual
+power management:
+
+"
+        ));
+    }
+
+    let ram_bytes = read_trimmed(&hw.join("ram_bytes"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(16u64 * 1024 * 1024 * 1024)
+        .max(4u64 * 1024 * 1024 * 1024);
+    let total_kb = ram_bytes / 1024;
+    let seed_byte = read_trimmed(&fingerprint_dir.join("system").join("etc").join("machine-id"))
+        .and_then(|s| s.bytes().next())
+        .unwrap_or(7) as u64;
+    let free_pct = 54 + (seed_byte % 14);
+    let free_kb = total_kb * free_pct / 100;
+    let buffers_kb = total_kb * 3 / 100;
+    let cached_kb = total_kb * 18 / 100;
+    let avail_kb = (free_kb + buffers_kb + cached_kb).min(total_kb * 92 / 100);
+    let active_kb = total_kb * 22 / 100;
+    let inactive_kb = total_kb * 16 / 100;
+    let slab_kb = total_kb * 4 / 100;
+    let meminfo = format!(
+        "MemTotal:       {total_kb:>8} kB
+MemFree:        {free_kb:>8} kB
+MemAvailable:   {avail_kb:>8} kB
+Buffers:        {buffers_kb:>8} kB
+Cached:         {cached_kb:>8} kB
+SwapCached:            0 kB
+Active:         {active_kb:>8} kB
+Inactive:       {inactive_kb:>8} kB
+SwapTotal:       8388608 kB
+SwapFree:        8388608 kB
+Dirty:                64 kB
+Writeback:             0 kB
+AnonPages:      {active_kb:>8} kB
+Mapped:           524288 kB
+Shmem:            131072 kB
+Slab:           {slab_kb:>8} kB
+Hugepagesize:       2048 kB
+"
+    );
+
+    let cpu_path = proc_dir.join("cpuinfo");
+    let mem_path = proc_dir.join("meminfo");
+    let cpu_ok = write_atomic_0644(&cpu_path, &cpuinfo).is_ok() && cpu_path.is_file();
+    let mem_ok = write_atomic_0644(&mem_path, &meminfo).is_ok() && mem_path.is_file();
+    (cpu_ok, mem_ok)
 }
 
 /// What a macOS computer directory offers for the Docker projection.
@@ -1200,6 +1374,41 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 ));
             }
         }
+    } else {
+        if s.physical_persona.usr_lib_os_release {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "os-release"])),
+                "/usr/lib/os-release",
+                true,
+            ));
+        }
+        if s.physical_persona.utc_localtime {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "localtime"])),
+                "/usr/share/zoneinfo/Etc/UTC",
+                true,
+            ));
+        }
+        if s.physical_persona.etc_timezone {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "timezone"])),
+                "/etc/timezone",
+                true,
+            ));
+        }
+    }
+    if s.physical_persona.sys_dmi_id {
+        a.push(vol(
+            h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
+            "/sys/devices/virtual/dmi/id",
+            true,
+        ));
+    }
+    if s.physical_persona.host_alias && !js_trim(&s.computer_hostname).is_empty() {
+        a.push(RunArg::AddHost(format!(
+            "{}:127.0.1.1",
+            js_trim(&s.computer_hostname)
+        )));
     }
     // cragCustomOsDockerMountArgs (custom OS — not used in production)
     if is_v4_custom_os_docker_slot(vm, routing, caps, env) {
@@ -1261,6 +1470,21 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             a.push(vol(
                 h.host_of(&format!("{LXCFS_PROC_DIR}/{f}")),
                 &format!("/proc/{f}"),
+                true,
+            ));
+        }
+    } else {
+        if s.physical_persona.proc_cpuinfo {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, "system", "proc", "cpuinfo"])),
+                "/proc/cpuinfo",
+                true,
+            ));
+        }
+        if s.physical_persona.proc_meminfo {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, "system", "proc", "meminfo"])),
+                "/proc/meminfo",
                 true,
             ));
         }
@@ -2002,5 +2226,103 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("PATH=") || e.starts_with("CLAUDE_CODE_HOST_PLATFORM="))
         );
+    }
+
+    #[test]
+    fn physical_persona_proc_and_ro_mounts() {
+        let tmp = std::env::temp_dir().join(format!("vm2-persona-{}", std::process::id()));
+        let hw = tmp.join("system/hardware");
+        let etc = tmp.join("system/etc");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&hw).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(hw.join("cpu_brand"), "AMD Ryzen 5 5600G with Radeon Graphics").unwrap();
+        std::fs::write(hw.join("cpu_family"), "25").unwrap();
+        std::fs::write(hw.join("cpu_model"), "80").unwrap();
+        std::fs::write(hw.join("cpu_stepping"), "0").unwrap();
+        std::fs::write(hw.join("logical_cpus"), "12").unwrap();
+        std::fs::write(hw.join("physical_cores"), "6").unwrap();
+        std::fs::write(hw.join("ram_bytes"), "34359738368").unwrap();
+        std::fs::write(etc.join("machine-id"), "149b5019514b4fc7eb9ccfa604361d85").unwrap();
+
+        let (cpu_ok, mem_ok) = ensure_persona_proc_files(&tmp);
+        assert!(cpu_ok && mem_ok);
+        let cpuinfo = std::fs::read_to_string(tmp.join("system/proc/cpuinfo")).unwrap();
+        assert_eq!(cpuinfo.matches("processor	:").count(), 12);
+        assert!(cpuinfo.contains("AMD Ryzen 5 5600G with Radeon Graphics"));
+        assert!(!cpuinfo.contains("hypervisor"));
+        let meminfo = std::fs::read_to_string(tmp.join("system/proc/meminfo")).unwrap();
+        assert!(meminfo.contains("33554432 kB"));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "gpt-slot-10")
+                .with("platform", "openai")
+                .with("family", "codex")
+                .with("runtime_type", "docker")
+                .with("kernel", "debian-12")
+                .with(
+                    "proxy",
+                    JsObject::new()
+                        .with("id", "px-1")
+                        .with("kind", "local"),
+                ),
+        );
+        let env = SlotEnv::empty();
+        let host = HostFacts {
+            project_root: "/srv/vm2".into(),
+            cwd: "/srv/vm2".into(),
+            linux: true,
+            ..host()
+        };
+        let slot = SlotFacts {
+            computer_mac: "70:85:c2:47:51:1b".into(),
+            computer_hostname: "deskmini-x300-series-149b50".into(),
+            physical_persona: PhysicalPersonaFacts {
+                sys_dmi_id: true,
+                usr_lib_os_release: true,
+                utc_localtime: true,
+                etc_timezone: true,
+                proc_cpuinfo: true,
+                proc_meminfo: true,
+                host_alias: true,
+            },
+            ..SlotFacts::default()
+        };
+        let routing = JsValue::Object(JsObject::new());
+        let spec = build_spec(&SpecInput {
+            vm: &vm,
+            routing: &routing,
+            env: &env,
+            host: &host,
+            slot: &slot,
+            zone: "America/Denver",
+            image: ImageChoice {
+                image: "ghcr.io/dofastted/kin-os-debian:12".into(),
+                source: ImageSource::Catalog,
+            },
+        })
+        .unwrap();
+        for target in [
+            "/sys/devices/virtual/dmi/id",
+            "/usr/lib/os-release",
+            "/usr/share/zoneinfo/Etc/UTC",
+            "/etc/timezone",
+            "/proc/cpuinfo",
+            "/proc/meminfo",
+        ] {
+            assert!(
+                spec.args.iter().any(|a| matches!(
+                    a,
+                    RunArg::Volume { target: t, readonly: true, .. } if t == target
+                )),
+                "missing ro bind for {target}"
+            );
+        }
+        assert!(spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::AddHost(h) if h == "deskmini-x300-series-149b50:127.0.1.1"
+        )));
     }
 }
