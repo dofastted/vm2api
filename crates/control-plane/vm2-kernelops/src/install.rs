@@ -7,7 +7,7 @@
 //! Every target runs as one job on the slot's serial queue (vm2-slot `SlotExecutor`, Node's
 //! `withVmLock`). Record writes go through `SlotLifecycle::patch_record` (vm.json + PG
 //! write-through); the journal `kernel_operation` uses vm2-slot's [`kernel_op`] functions (the same
-//! journal `resume_pending_kernel_installs` reads). The execution layer (stop, start, layout,
+//! journal `resume_decision` reads). The execution layer (stop, start, layout,
 //! seed, kernel config, health, rollback, catalogue, license, subscription) is [`InstallOps`].
 //!
 //! Hard rules kept here:
@@ -973,9 +973,18 @@ impl Installer {
             ));
         }
         let op = vm.get("kernel_operation").cloned().unwrap_or(Value::Null);
-        if s(&vm, "status") != Some("running")
-            && !(resume_id.is_some() && op.get("was_running") == Some(&Value::Bool(true)))
-        {
+        let status = s(&vm, "status");
+        let update_existing = is_true(&target, "update_existing");
+        // A running slot may already have been stopped by the interrupted install.
+        let keep_stopped = update_existing
+            && if resume_id.is_some() {
+                is_true(&op, "keep_stopped")
+            } else {
+                status == Some("stopped")
+            };
+        let resume_running = resume_id.is_some() && is_true(&op, "was_running");
+        let update_stopped = status == Some("stopped") && keep_stopped;
+        if status != Some("running") && !resume_running && !update_stopped {
             return Ok(
                 json!({ "id": id, "kernel": target.get("kernel"), "ok": true, "skipped": true, "code": "slot_stopped_preserved", "stopped": true }),
             );
@@ -989,19 +998,18 @@ impl Installer {
             }
             run.operation_id = Some(rid.to_string());
             run.operation_persisted = true;
-            run.stopped = s(&vm, "status") == Some("stopped");
+            run.stopped = status == Some("stopped");
             run.stopped_persisted = run.stopped;
         }
         if let Some((code, error)) = placement_failure(ops.as_ref(), &vm, &kernel) {
             return Ok(failure(&target, code, error, false));
         }
-        let update_existing = is_true(&target, "update_existing");
         let has_tag = truthy(target.get("expected_tag")) || truthy(target.get("payload_tag"));
         if update_existing
             && (kernel != "crag"
                 || !has_tag
                 || ops.dataplane(&vm).as_deref() != Some("crag")
-                || !matches!(s(&vm, "status"), Some("running" | "stopped")))
+                || !matches!(status, Some("running" | "stopped")))
         {
             return Ok(failure(
                 &target,
@@ -1010,12 +1018,6 @@ impl Installer {
                 false,
             ));
         }
-        let keep_stopped = update_existing
-            && if resume_id.is_some() {
-                op.get("keep_stopped") == Some(&Value::Bool(true))
-            } else {
-                s(&vm, "status") == Some("stopped")
-            };
         if has_tag {
             let r = self.registry.reserve_cache(&self.project_root, &kernel);
             *active.release_cache.lock() = Some(r);
@@ -1826,7 +1828,7 @@ fn check_pin(target: &Value, entry: &Value, stopped: bool) -> Option<Value> {
 }
 
 /// The journal written before the switch (kernel-install.mjs:587-605): vm2-slot's
-/// `begin_journal` (the same journal `resume_pending_kernel_installs` reads), after Node's
+/// `begin_journal` (the same journal `resume_decision` reads), after Node's
 /// `migrateScheduleRecord`.
 fn begin_journal_node(
     record: &mut JsObject,

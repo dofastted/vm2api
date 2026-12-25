@@ -3,12 +3,14 @@ import type { Vm } from '@/types/panel-vm'
 import { statusColorForPct } from '@/lib/fable-status'
 import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { BottomSheet } from '@/features/mobile/bottom-sheet'
 import { PanelCard } from '@/features/overview/panel-card'
 
 /**
@@ -80,6 +82,89 @@ function SegBar({
   )
 }
 
+/**
+ * 手机上的分段条：一根条只有几像素宽，手指点不准，所以整组是一个按钮，
+ * 点开按账号列出用量和重置时间。
+ */
+function MobileSegs({ win, now }: { win: PoolWindow; now: number }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <button
+        type='button'
+        className='mt-2 flex w-full flex-col gap-1 text-[color:var(--primary)]'
+        onClick={() => setOpen(true)}
+      >
+        <span
+          aria-hidden
+          className='flex h-9 w-full items-stretch gap-[2px] overflow-hidden'
+        >
+          {win.segs.map((s) => (
+            <i
+              key={s.id}
+              className={
+                s.probed
+                  ? 'relative min-w-0.5 flex-1 overflow-hidden rounded-[2px] bg-muted'
+                  : 'min-w-0.5 flex-1 rounded-[2px] border border-dashed border-[color:var(--status-none)]'
+              }
+              style={{ maxWidth: 18 }}
+            >
+              {s.probed ? (
+                <i
+                  className='absolute inset-x-0 bottom-0'
+                  style={{
+                    height: `${Math.max(0, Math.min(100, s.usedPct))}%`,
+                    background: statusColorForPct(s.usedPct),
+                  }}
+                />
+              ) : null}
+            </i>
+          ))}
+        </span>
+        <span className='py-1 text-start text-xs font-medium'>
+          看每个账号的用量
+          <span className='sr-only'>：{win.label}</span>
+        </span>
+      </button>
+      <BottomSheet
+        open={open}
+        onOpenChange={setOpen}
+        title={win.label}
+        description={`${win.capacity} 个账号，用得多的排前面`}
+      >
+        <ul className='m-body divide-y'>
+          {win.segs.map((s) => (
+            <li key={s.id} className='py-2.5 text-sm'>
+              <div className='flex items-baseline justify-between gap-3'>
+                <b className='min-w-0 font-medium break-all'>{s.name}</b>
+                <span
+                  className='shrink-0 font-semibold tabular-nums'
+                  style={
+                    s.probed
+                      ? { color: statusColorForPct(s.usedPct) }
+                      : undefined
+                  }
+                >
+                  {s.probed ? `已用 ${s.usedPct.toFixed(0)}%` : '未探测'}
+                </span>
+              </div>
+              <p className='mt-0.5 text-xs text-muted-foreground tabular-nums'>
+                {[
+                  s.resetAt > now && `${fmtCountdown(s.resetAt - now)} 后重置`,
+                  s.lifetimeCost > 0 &&
+                    `全周期总消耗 ${fmtUsd(s.lifetimeCost, 2)}`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || '没有重置时间'}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </BottomSheet>
+    </>
+  )
+}
+
 function WindowCell({
   win,
   live,
@@ -90,6 +175,7 @@ function WindowCell({
   now: number
 }) {
   const [resetTipOpen, setResetTipOpen] = useState(false)
+  const isMobile = useIsMobile()
   const usedPoolPct = 100 - win.remainPct
   // 最早的未来重置 = 池容量下一次回血的时刻。已到点未刷新的不选，
   // 免得倒计时钉死在 0；后端刷新窗口后自然跳到下一张。
@@ -138,7 +224,9 @@ function WindowCell({
         <>
           <div className='mt-0.5 flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground tabular-nums'>
             <span>已耗 {win.usedAccounts.toFixed(1)} 账号当量</span>
-            {next ? (
+            {next && isMobile ? (
+              <span>{resetText}</span>
+            ) : next ? (
               <Tooltip open={resetTipOpen} onOpenChange={setResetTipOpen}>
                 <TooltipTrigger asChild>
                   <button
@@ -156,27 +244,31 @@ function WindowCell({
               </Tooltip>
             ) : null}
           </div>
-          <div
-            role='group'
-            aria-label={`${win.label} 剩余 ${win.remainPct.toFixed(0)}%，已耗 ${win.usedAccounts.toFixed(1)} / ${win.capacity} 账号`}
-            className='mt-2 flex h-9 items-stretch gap-[2px]'
-          >
-            {win.segs.map((s, i) => (
-              <SegBar
-                key={s.id}
-                usedPct={s.usedPct}
-                probed={s.probed}
-                lifetimeCost={s.lifetimeCost}
-                name={
-                  s.resetAt > now
-                    ? `${s.name} · 重置 ${fmtCountdown(s.resetAt - now)}`
-                    : s.name
-                }
-                live={live}
-                delayMs={Math.min(i * 5, 50)}
-              />
-            ))}
-          </div>
+          {isMobile ? (
+            <MobileSegs win={win} now={now} />
+          ) : (
+            <div
+              role='group'
+              aria-label={`${win.label} 剩余 ${win.remainPct.toFixed(0)}%，已耗 ${win.usedAccounts.toFixed(1)} / ${win.capacity} 账号`}
+              className='mt-2 flex h-9 items-stretch gap-[2px]'
+            >
+              {win.segs.map((s, i) => (
+                <SegBar
+                  key={s.id}
+                  usedPct={s.usedPct}
+                  probed={s.probed}
+                  lifetimeCost={s.lifetimeCost}
+                  name={
+                    s.resetAt > now
+                      ? `${s.name} · 重置 ${fmtCountdown(s.resetAt - now)}`
+                      : s.name
+                  }
+                  live={live}
+                  delayMs={Math.min(i * 5, 50)}
+                />
+              ))}
+            </div>
+          )}
         </>
       ) : (
         <>

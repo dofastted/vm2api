@@ -6,8 +6,7 @@
 //!   (single shared catalog with the data plane; zero `vm2-dataplane` dependency);
 //! - [`OutboundProfile`]: backed by `gateway_proto::spec::SpecRegistry`;
 //! - [`PersonaPreviewVars`]: backed by `vm2_sched_helpers::dataplane::persona_preview`;
-//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters;
-//! - [`slot_engine`]: Codex-aware (`"codex"` for Codex slots, `"rust"` otherwise).
+//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters.
 
 use gateway_proto::spec::SpecRegistry;
 use gateway_store::GatewayStore;
@@ -859,15 +858,6 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
     }
 }
 
-/// `slotEngine(vm, routing)`: Codex slots answer `"codex"`, Claude slots answer `"rust"`.
-pub fn slot_engine(vm: &Value, _routing: &Value) -> &'static str {
-    if vm2_schedcfg::codex::is_codex_vm(vm) {
-        "codex"
-    } else {
-        "rust"
-    }
-}
-
 /// Leader startup hydration: backfill missing lifecycle owner IDs and bootstrap the env admin
 /// (`KIN_ADMIN_USER` / `KIN_ADMIN_PASSWORD`) into PG `users` before anyone signs in.
 pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
@@ -1079,7 +1069,7 @@ mod tests {
     use vm2_store::jscompat_local::json_stringify;
 
     async fn with_price_store(test: impl AsyncFnOnce(&PanelPrices)) {
-        let base = std::env::var("TEST_PG_URL").unwrap();
+        let base = gateway_store::test_pg_url().unwrap();
         let schema = format!(
             "prices_{}_{}",
             std::process::id(),
@@ -1119,7 +1109,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1151,7 +1141,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_override_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1188,7 +1178,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_models_dev_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(
@@ -1234,7 +1224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_unavailable_blocking_bridge_cannot_publish() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1245,7 +1235,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_concurrent_updates_preserve_both_layers() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(

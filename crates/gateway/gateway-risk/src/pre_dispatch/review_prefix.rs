@@ -21,16 +21,36 @@ const CONTEXT: &[&str] = &[
 pub(super) fn limited(body: &Value) -> Option<Value> {
     let mut remaining = LIMIT;
     let mut clipped = false;
-    let prefix = project(body, &mut remaining, &mut clipped, true);
+    let prefix = project::<true>(body, &mut remaining, &mut clipped, true);
     clipped.then_some(prefix)
 }
 
-fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool) -> Value {
+// The OpenAI bridge needs only the clipping decision. Walk the exact same
+// fields and Unicode budget without constructing a second review document.
+pub(super) fn would_clip(body: &Value) -> bool {
+    let mut remaining = LIMIT;
+    let mut clipped = false;
+    project::<false>(body, &mut remaining, &mut clipped, true);
+    clipped
+}
+
+fn project<const BUILD: bool>(
+    value: &Value,
+    remaining: &mut usize,
+    clipped: &mut bool,
+    root: bool,
+) -> Value {
     match value {
         Value::String(s) => {
-            if s.len() <= *remaining && s.is_ascii() {
-                *remaining -= s.len();
-                return value.clone();
+            let head = s.len().min(*remaining);
+            if s.as_bytes()[..head].is_ascii() {
+                *remaining -= head;
+                *clipped |= head < s.len();
+                return if BUILD {
+                    Value::String(s[..head].to_owned())
+                } else {
+                    Value::Null
+                };
             }
             let mut chars = s.chars();
             // Chars::take avoids walking a multi-megabyte suffix.
@@ -38,7 +58,11 @@ fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool)
             *remaining -= used;
             let end = s.len() - chars.as_str().len();
             *clipped |= end != s.len();
-            Value::String(s[..end].to_owned())
+            if BUILD {
+                Value::String(s[..end].to_owned())
+            } else {
+                Value::Null
+            }
         }
         Value::Array(items) => {
             let mut prefix = Vec::new();
@@ -47,7 +71,10 @@ fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool)
                     *clipped = true;
                     break;
                 }
-                prefix.push(project(item, remaining, clipped, false));
+                let part = project::<BUILD>(item, remaining, clipped, false);
+                if BUILD {
+                    prefix.push(part);
+                }
             }
             Value::Array(prefix)
         }
@@ -55,10 +82,11 @@ fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool)
             let mut prefix = Map::new();
             // Structural labels must survive a cut inside a text block.
             for key in ["type", "role"] {
-                if let Some(s) = obj
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() <= 64)
+                if BUILD
+                    && let Some(s) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() <= 64)
                 {
                     prefix.insert(key.into(), Value::String(s.to_owned()));
                 }
@@ -70,27 +98,33 @@ fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool)
                             *clipped = true;
                             break;
                         }
-                        prefix.insert(
-                            key.into(),
-                            project(child, remaining, clipped, key == "request"),
-                        );
+                        let part = project::<BUILD>(child, remaining, clipped, key == "request");
+                        if BUILD {
+                            prefix.insert(key.into(), part);
+                        }
                     }
                 }
             } else {
                 for (key, child) in obj {
-                    if prefix.contains_key(key) {
+                    if matches!(key.as_str(), "role" | "type")
+                        && child.as_str().is_some_and(|s| s.len() <= 64)
+                    {
                         continue;
                     }
                     if *remaining == 0 {
                         *clipped = true;
                         break;
                     }
-                    prefix.insert(key.clone(), project(child, remaining, clipped, false));
+                    let part = project::<BUILD>(child, remaining, clipped, false);
+                    if BUILD {
+                        prefix.insert(key.clone(), part);
+                    }
                 }
             }
             Value::Object(prefix)
         }
-        _ => value.clone(),
+        _ if BUILD => value.clone(),
+        _ => Value::Null,
     }
 }
 
@@ -98,6 +132,23 @@ fn project(value: &Value, remaining: &mut usize, clipped: &mut bool, root: bool)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clipping_probe_matches_projection_at_multibyte_boundaries() {
+        for n in [LIMIT - 1, LIMIT, LIMIT + 1] {
+            for prefix in ["a", "界", "😀"] {
+                let text = prefix.repeat(n);
+                for body in [
+                    json!({"request":{"instructions":text,"input":["a"]}}),
+                    json!({"input":[{"role":"user","type":"message","content":text}]}),
+                    json!({"messages":[{"type":"x".repeat(65),"content":text}]}),
+                    json!({"input":format!("{text}界")}),
+                ] {
+                    assert_eq!(would_clip(&body), limited(&body).is_some());
+                }
+            }
+        }
+    }
 
     #[test]
     fn one_budget_preserves_protocol_roles_without_tail_or_split_codepoints() {

@@ -1,7 +1,7 @@
 /**
  * Write <dir>/budgets.json for scripts/run-isolated-tests.mjs from saved timings.
  *
- *   node scripts/test-budgets.mjs legacy/node/test/unit [timings.json]
+ *   node scripts/test-budgets.mjs test/unit [timings.json]
  *
  * Timings default to node_modules/.cache/vm2api/test-timings.json, which every run of the
  * runner updates; take them from a full run on an otherwise quiet machine. A file gets its

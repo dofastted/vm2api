@@ -10,15 +10,15 @@ export function GeminiMaintenanceLink() {
       {me.data?.role === 'admin' ? (
         <Link
           to='/settings/$tab'
-          params={{ tab: 'gemini' }}
+          params={{ tab: 'google-host' }}
           hash={GEMINI_MAINTENANCE_SECTION_ID}
           className='text-primary underline underline-offset-4'
         >
-          设置 → Gemini 维护：诊断与维护
+          设置 › Google › 宿主
         </Link>
       ) : (
         <span className='text-muted-foreground'>
-          请联系管理员在「设置 → Gemini 维护」诊断与维护。
+          请管理员到「设置 › Google › 宿主」处理。
         </span>
       )}
     </span>

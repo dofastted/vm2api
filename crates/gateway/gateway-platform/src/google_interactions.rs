@@ -1466,21 +1466,6 @@ fn normalize_interactions_tool_schema(schema: &Value) -> Value {
 // Direct `pi` / Native Google Interactions Pass-through + Rewrite Helper
 // ============================================================================
 
-/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
-/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
-/// - Validates model against the 4-model catalog (normalizing aliases).
-/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
-/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
-/// - Clamps `generation_config.thinking_level` to the model's supported range.
-/// - Enforces 100 MiB body limit and 3,600 inline image limit.
-pub fn rewrite_native_interactions_request(
-    raw_body: &[u8],
-    config: &GoogleAiPlanConfig,
-) -> Result<(Vec<u8>, &'static GoogleAiPlanModelSpec, bool), String> {
-    let request = prepare_native_interactions_request(raw_body, config)?;
-    Ok((request.body, request.spec, request.stream))
-}
-
 pub struct NativeInteractionsRequest {
     pub body: Vec<u8>,
     pub spec: &'static GoogleAiPlanModelSpec,
@@ -1488,6 +1473,13 @@ pub struct NativeInteractionsRequest {
     pub caller_system: Option<String>,
 }
 
+/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
+/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
+/// - Validates model against the 4-model catalog (normalizing aliases).
+/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
+/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
+/// - Clamps `generation_config.thinking_level` to the model's supported range.
+/// - Enforces 100 MiB body limit and 3,600 inline image limit.
 pub fn prepare_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
@@ -2061,10 +2053,26 @@ impl GoogleInteractionsUpstreamEventDecoder {
                     .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("google_stream_error");
+                let err_code_lower = err_code.to_ascii_lowercase();
+                let err_msg_lower = err_msg.to_ascii_lowercase();
                 let status = if err_code == "invalid_request" {
                     400
                 } else if err_code == "too_many_requests" {
                     429
+                } else if matches!(
+                    err_code_lower.as_str(),
+                    "unavailable"
+                        | "service_unavailable"
+                        | "overloaded"
+                        | "overloaded_error"
+                        | "model_capacity_exhausted"
+                ) || err_msg_lower.contains("high demand")
+                    || err_msg_lower.contains("currently unavailable")
+                    || err_msg_lower.contains("temporarily unavailable")
+                    || err_msg_lower.contains("service unavailable")
+                    || err_msg_lower.contains("overloaded")
+                {
+                    503
                 } else {
                     502
                 };
@@ -2772,9 +2780,54 @@ mod tests {
         trunc.finish(&mut trunc_events).unwrap();
         assert!(
             trunc_events.iter().any(
-                |e| matches!(e, FlatStreamEvent::Error(err) if err.code == "truncated_stream")
+                |e| matches!(e, FlatStreamEvent::Error(err) if err.code == "truncated_stream" && err.status == 502)
             )
         );
+    }
+
+    #[test]
+    fn google_interactions_sse_error_maps_unavailable_and_overload_to_503() {
+        for (payload, expected_status, expected_retryable) in [
+            (
+                r#"{"event_type":"error","error":{"code":"unavailable","message":"Upstream busy"}}"#,
+                503,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"internal_error","message":"This model is currently experiencing high demand."}}"#,
+                503,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"invalid_request","message":"Bad input"}}"#,
+                400,
+                false,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"too_many_requests","message":"Rate limited"}}"#,
+                429,
+                true,
+            ),
+            (
+                r#"{"event_type":"error","error":{"code":"internal_error","message":"Unexpected backend failure"}}"#,
+                502,
+                true,
+            ),
+        ] {
+            let mut dec = GoogleInteractionsUpstreamEventDecoder::new("gemini-4-hydrogen");
+            let mut events = Vec::new();
+            dec.decode_chunk(Some("error"), payload, &mut events)
+                .unwrap();
+            let err = events
+                .into_iter()
+                .find_map(|e| match e {
+                    FlatStreamEvent::Error(err) => Some(err),
+                    _ => None,
+                })
+                .expect("expected decoded SSE error event");
+            assert_eq!(err.status, expected_status, "payload={payload}");
+            assert_eq!(err.retryable, expected_retryable, "payload={payload}");
+        }
     }
 
     #[test]
@@ -2917,12 +2970,12 @@ mod tests {
             },
             "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "hi" }] }]
         });
-        let (encoded, spec, client_stream) =
-            rewrite_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
+        let request =
+            prepare_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
                 .unwrap();
-        assert_eq!(spec.id, "gemini-4-carbon");
-        assert!(!client_stream);
-        let out: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(request.spec.id, "gemini-4-carbon");
+        assert!(!request.stream);
+        let out: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(out["model"], "gemini-4-carbon");
         assert_eq!(out["store"], false);
         assert_eq!(out["stream"], true);

@@ -1016,7 +1016,9 @@ fn evaluate_anthropic_gates(
         let is_fable = req.is_fable_model || req.model.to_ascii_lowercase().contains("fable");
         if is_fable
             && policy.quota.fable_requires_max
-            && !AnthropicQuotaPolicy::is_max_plan(effective_plan_tier)
+            && !effective_override
+                .and_then(|o| o.fable_plan_eligible)
+                .unwrap_or_else(|| AnthropicQuotaPolicy::is_max_plan(effective_plan_tier))
         {
             out.dispatchable_now = false;
             out.exclude_reason = Some(ExcludeReason::ModelUnsupported);
@@ -1705,7 +1707,11 @@ pub fn classify_node_with_state(
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
                 let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
-                let hit7 = block7 && metrics.quota_util_7d_pct >= lim7;
+                let spent = codex_week_spent(node, metrics.quota_util_7d_pct);
+                let hit7 = spent || (block7 && metrics.quota_util_7d_pct >= lim7);
+                if spent {
+                    cls.push_restrict(RestrictReason::Quota7dExhausted);
+                }
                 if let Some(st) = st_opt {
                     if hit5 {
                         if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
@@ -1969,6 +1975,15 @@ pub fn classify_node_with_state(
     {
         cls.probe_eligible_until_ms = None;
     }
+    // Live status (including seat frames) needs the weekly reset, not the first short
+    // cooldown to expire. Request retries keep their normal earliest wakeup.
+    if req_opt.is_none()
+        && cls
+            .restrict_reasons
+            .contains(&RestrictReason::Quota7dExhausted)
+    {
+        cls.restriction_until_ms = st_opt.and_then(NodeMutable::effective_quota_7d_reset_at_ms);
+    }
     (cls, metrics)
 }
 
@@ -2157,7 +2172,7 @@ pub fn filter_members_for<'a>(
 }
 
 /// Detailed Stage 0 filter returning `(admitted, excluded, earliest_restricted_until_ms)`.
-/// Uses `PoolCompiledIndex` pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
+/// Uses the snapshot's pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_members_detailed<'a>(
     snap: &'a IndexedSnapshot,
@@ -3100,6 +3115,11 @@ fn quota_soft_exhausted_at(
     quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
+/// Per-slot thresholds control early cutoffs. A spent plan still needs spendable credits.
+pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool {
+    node.node_type == NodeType::CodexVm && used_pct >= 100.0
+}
+
 fn quota_soft_exhausted_with_state(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
@@ -3114,7 +3134,9 @@ fn quota_soft_exhausted_with_state(
         return false;
     }
     let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
-    (block5 && metrics.quota_util_5h_pct >= lim5) || (block7 && metrics.quota_util_7d_pct >= lim7)
+    codex_week_spent(node, metrics.quota_util_7d_pct)
+        || (block5 && metrics.quota_util_5h_pct >= lim5)
+        || (block7 && metrics.quota_util_7d_pct >= lim7)
 }
 
 fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) -> Option<String> {
@@ -3261,7 +3283,7 @@ mod fable_7d_gate_tests {
             provider: Provider::Anthropic,
             protocol: None,
             owner_id: None,
-            plan_tier: None,
+            plan_tier: Some(CompactString::const_new("max")),
             weight_tier_mode: WeightTierMode::Manual,
             weight_tier: 5,
             auto_weight_tier: None,

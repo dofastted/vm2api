@@ -10,7 +10,6 @@ description = "vm2d background job framework: single-flight, leader-only, stagge
 [dependencies]
 parking_lot.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 vm2-core.workspace = true

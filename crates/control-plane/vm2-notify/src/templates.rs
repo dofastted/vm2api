@@ -310,13 +310,18 @@ pub fn render_report_message(
             .filter(|x| truthy(Some(x)))
             .unwrap_or(&empty);
         lines.push(format!(
-            "• <b>{}</b>: <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code>",
+            "• <b>{}</b>: <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code> / <code>{}</code>{}",
             plat_label(k),
             fmt_int(p.get("valid")),
             fmt_int(p.get("limited")),
             fmt_int(p.get("invalid")),
             fmt_int(p.get("today_revoked")),
-            fmt_int(p.get("recoverable"))
+            fmt_int(p.get("recoverable")),
+            [("故障", "fault"), ("已关闭", "inactive")]
+                .into_iter()
+                .filter(|(_, k)| num0(p.get(k)) > 0.0)
+                .map(|(label, k)| format!(" · {label} {}", fmt_int(p.get(k))))
+                .collect::<String>()
         ));
     }
     let pool_lines = pool_overview_lines(snap.get("pools_summary"));
@@ -559,19 +564,13 @@ pub fn render_incident_message(events: &[Value], cfg: &Value, base_url: &str) ->
             lines.push(String::new());
         }
     }
-    let cd = {
-        let c = cfg.get("cooldown_sec");
-        let v = if truthy(c) { to_number(c) } else { 300.0 };
-        round(v / 60.0).max(1.0)
-    };
     let esc = {
         let c = cfg.pointer("/anti_noise/escalation_multiplier");
         if truthy(c) { to_number(c) } else { 1.5 }
     };
     lines.push(String::new());
     lines.push(format!(
-        "<i>指纹已去重 · 冷却期 {}m（恶化 ≥{}× 或升 P0 将升级重推）</i>",
-        number_to_string(cd),
+        "<i>同一状态只通知一次；恶化 ≥{}× 或级别升高时才会再发</i>",
         number_to_string(esc)
     ));
     let link = build_dashboard_link(cfg, base_url);

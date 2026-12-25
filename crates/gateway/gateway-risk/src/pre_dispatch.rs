@@ -9,9 +9,9 @@ use crate::minhash::{
     normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
 };
 use crate::rules::{
-    CompiledRegexCache, DistillRulesConfig, detect_blocked_client, detect_blocked_risk_tool,
-    is_jailbreak_force_ban_hard_rule, is_openai_platform_model, key_allows_model,
-    match_distill_rules, match_hard_policy_scoped, same_platform_model, system_rewrite,
+    CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
+    detect_blocked_risk_tool, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
+    key_allows_model, same_platform_model, system_rewrite,
 };
 use crate::text_prepare::{
     JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
@@ -70,7 +70,6 @@ const DEFAULT_MODEL_MARGIN: f64 = 0.05;
 const TIER2_HARD_RULES_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
 pub const MAX_SESSION_BLOCK_MINUTES: u64 = 525_600;
-pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = DEFAULT_SESSION_BLOCK_MINUTES * 60_000;
 pub const UPSTREAM_400_BLOCK_SETTING: &str = "refusal_upstream_400_block_enabled";
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
 const DEFAULT_COMMERCIAL_400_PRESET: &str = "commercial_warn";
@@ -745,6 +744,10 @@ pub trait PreDispatchGate: Send + Sync {
     /// Whether the fused `vm2-admission`/`vm2-review`/`vm2-gate`/`vm2-risk` engine is active.
     fn has_vm2_engine(&self) -> bool {
         false
+    }
+
+    fn needs_openai_flat(&self, _body: &serde_json::Value, _raw_len: usize) -> bool {
+        self.has_vm2_engine()
     }
 
     /// Evaluate with optional full-body, raw-bytes, and `gateway-ir` context for multi-protocol
@@ -1743,7 +1746,6 @@ fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
 
 pub const GEMINI_429_REFUSAL_REASON: &str = "upstream:gemini_429_refusal";
 pub const GEMINI_429_SESSION_REASON: &str = "upstream:gemini_429_session";
-pub const GEMINI_429_SESSION_BLOCK_MS: u64 = 10 * 60_000;
 pub const GEMINI_429_BLOCK_MESSAGE: &str =
     "此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟";
 
@@ -2318,6 +2320,7 @@ pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
                 | "gemini_pool_overloaded"
                 | "gemini_no_account"
                 | "pool_exhausted"
+                | "pool_overloaded"
                 | "session_queue_timeout"
         )
     })
@@ -2743,13 +2746,9 @@ fn truncate_utf8_bytes_safe(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
     &text[..end]
 }
@@ -2873,8 +2872,13 @@ fn extract_tier2_hard_rules_text(
         return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
             .to_owned();
     }
-    let joined = sections.join("\n\n");
-    truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).to_owned()
+    let mut joined = if sections.len() == 1 {
+        sections.remove(0)
+    } else {
+        sections.join("\n\n")
+    };
+    joined.truncate(truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).len());
+    joined
 }
 
 fn resolve_jev_borderline_downgrade(
@@ -3397,15 +3401,7 @@ impl UnifiedPreDispatchGate {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 if block_sys_rewrite {
-                    let prepared_keep_reminders = prepare_intercept_text(
-                        &tier2_text,
-                        PrepareOptions {
-                            strip_reminders: false,
-                            strip_environment: false,
-                            expand_base64: false,
-                        },
-                    );
-                    if system_rewrite(&prepared_keep_reminders).is_some() {
+                    if system_rewrite(tier2_text.trim()).is_some() {
                         return Ok(PreDispatchDecision::Block {
                             http_status: 400,
                             code: CompactString::const_new("system_prompt_rewrite_blocked"),
@@ -3417,10 +3413,9 @@ impl UnifiedPreDispatchGate {
 
             // ② NSFW & ③ Malicious content hard rules (jailbreak, malware, crack)
             tracing::debug!(target: "gateway_dispatch::tier2_rewrite", request_id = %input.request_id);
+            let scan = PolicyScan::new(&tier2_text, &snapshot.jev_config);
             if hard_policy.is_nsfw_active() || hard_policy.is_malicious_active() {
-                if let Some(hit) = match_hard_policy_scoped(
-                    &tier2_text,
-                    &snapshot.jev_config,
+                if let Some(hit) = scan.hard(
                     &self.regex_cache,
                     false,
                     hard_policy.is_nsfw_active(),
@@ -3475,13 +3470,7 @@ impl UnifiedPreDispatchGate {
             if hard_policy.is_distill_active() && !skip_standalone_distill {
                 let distill_cfg =
                     DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
-                if let Some(hit) = match_distill_rules(
-                    &input.model,
-                    &tier2_text,
-                    &distill_cfg,
-                    &snapshot.jev_config,
-                    &self.regex_cache,
-                ) {
+                if let Some(hit) = scan.distill(&distill_cfg, &self.regex_cache) {
                     return Ok(PreDispatchDecision::Block {
                         http_status: hit.http_status,
                         code: hit.code,
@@ -3497,17 +3486,34 @@ impl UnifiedPreDispatchGate {
             // `previous_response_id`, Gemini `functionResponse`), multi-turn history growth, and
             // distinct multimodal attachments never collide on the initial user prompt.
             tracing::debug!(target: "gateway_dispatch::tier2_distill", request_id = %input.request_id);
-            if !is_master_key {
+            if !is_master_key && hard_policy.is_duplicate_active() {
+                tracing::debug!(target: "gateway_dispatch::duplicate_start", request_id = %input.request_id);
                 let dup_fallback = original_input
                     .refusal_text
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&original_input.messages_tail_text);
-                if let Err(rej) = self.traffic_guard.check_duplicate_request_at(
+                let digest = if prefix.is_some() || tier2_text.len() >= 64 * 1024 {
+                    // A cooperative budget rarely expires in a CPU-only poll.
+                    // Yield between policy and fingerprint work even on fallback.
+                    tokio::task::yield_now().await;
+                    if let (Some(vm2), Some(body), Some(raw)) = (
+                        &self.vm2_engine,
+                        original_body,
+                        body_ctx.and_then(|c| c.raw_body),
+                    ) && raw.len() <= 2 * 1024 * 1024
+                    {
+                        vm2.duplicate_cpu.digest(body, dup_fallback).await
+                    } else {
+                        crate::traffic_guard::duplicate_digest(original_body, dup_fallback)
+                    }
+                } else {
+                    crate::traffic_guard::duplicate_digest(original_body, dup_fallback)
+                };
+                if let Err(rej) = self.traffic_guard.apply_duplicate_at(
                     &principal,
                     &input.model,
-                    original_body,
-                    dup_fallback,
+                    digest,
                     &hard_policy,
                     now_u64,
                 ) {
@@ -3548,6 +3554,7 @@ impl UnifiedPreDispatchGate {
                     body_ctx,
                 )
                 .await;
+            tracing::debug!(target: "gateway_dispatch::gate_done", request_id = %input.request_id);
             if outcome.is_block() {
                 if jev_profile == JevProfile::DowngradeOnly && outcome.decision.is_jev_violation() {
                     let cat = outcome.decision.category.as_deref().unwrap_or("safety");
@@ -3796,6 +3803,13 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
 
     fn has_vm2_engine(&self) -> bool {
         self.vm2_engine.is_some()
+    }
+
+    fn needs_openai_flat(&self, body: &serde_json::Value, raw_len: usize) -> bool {
+        // evaluate_inner deliberately drops the full IR for a clipped review.
+        // Use the same Unicode projection, never a byte-length approximation.
+        self.has_vm2_engine()
+            && (raw_len < review_prefix::LIMIT || !review_prefix::would_clip(body))
     }
 
     fn evaluate_admission(&self, input: &PreDispatchInput<'_>) -> Option<PreDispatchDecision> {

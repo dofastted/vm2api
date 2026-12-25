@@ -23,7 +23,6 @@ gateway-ir.workspace = true
 gateway-store.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-hmac.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true

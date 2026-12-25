@@ -11,7 +11,7 @@ use super::js::{num, number, string, trim, truthy};
 use super::summary::normalize_owner;
 use super::view::{ListInputs, enrich_vm};
 use crate::acl::PanelRole;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, AuthKind};
 use crate::handlers::RequestMeta;
 use crate::response::{JsonBody, json};
 use crate::state::PanelState;
@@ -296,12 +296,34 @@ pub fn build_vm_list(
         let summary = super::summary::summarize_vm_with_routing(raw, now, Some(&inputs.routing));
         enrich_vm(&summary, inputs, role_s, now)
     };
-    // Each slot's view is independent: project large lists on a few scoped threads (order kept).
+    // Pre-build shared lookup indices once before fan-out so scoped workers probe O(1) maps
+    // instead of racing on OnceLock initialization or scanning proxies/accounts per slot.
+    if let Some(accs) = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .account_index
+            .get_or_init(|| super::view::AccountIndex::new(accs));
+    }
+    if let Some(proxies) = inputs
+        .proxy_pool
+        .as_ref()
+        .and_then(|s| s.get("proxies"))
+        .and_then(Value::as_array)
+    {
+        let _ = inputs
+            .proxy_index
+            .get_or_init(|| super::view::ProxyIndex::new(proxies));
+    }
+    // Each slot's view is independent: project medium/large lists on scoped threads (order kept).
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    let mut items: Vec<Value> = if listed.len() >= 64 && workers > 1 {
+    let mut items: Vec<Value> = if listed.len() >= 16 && workers > 1 {
         let chunk = listed.len().div_ceil(workers);
         std::thread::scope(|scope| {
             let handles: Vec<_> = listed
@@ -337,7 +359,8 @@ pub fn build_vm_list(
     let queue_max = match pq.and_then(|p| p.get("queue_max")) {
         Some(v) if !v.is_null() => v.clone(),
         _ => {
-            let raw = inputs.routing.get("pool").and_then(|p| p.get("queue_max"));
+            let raw = vm2_core::routing::vendors::scheduler(&inputs.routing, "anthropic")
+                .and_then(|p| p.get("queue_max"));
             let n = number(raw);
             if raw.is_none_or(|r| r.is_null() || r.as_str() == Some("")) || !n.is_finite() {
                 json!(50)
@@ -481,6 +504,11 @@ pub async fn list_vms(
     let (built, status) = match loaded {
         Ok(v) => v,
         Err(_) => return crate::response::internal_error(),
+    };
+    let status = if built.refresh_failed && matches!(auth.kind, AuthKind::Integration) {
+        "stale-error"
+    } else {
+        status
     };
     if filter_owner.is_none() && filter_supplier.is_none() {
         return send_cached(&meta, built.body.clone(), &built.etag, status);

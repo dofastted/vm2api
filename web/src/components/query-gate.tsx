@@ -1,5 +1,4 @@
 import { ApiError } from '@/lib/api'
-import { handleServerError } from '@/lib/handle-server-error'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -115,8 +114,4 @@ export function QueryGate({
       )}
     </div>
   )
-}
-
-export function toastQueryError(error: unknown) {
-  handleServerError(error)
 }

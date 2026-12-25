@@ -7,9 +7,10 @@ use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
-    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
-    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
-    parse_retry_after_sec, to_scheduler_quota_headers_with_context,
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent,
+    apply_upstream_attempt_response_telemetry, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event, parse_retry_after_sec,
+    to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -142,6 +143,15 @@ fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 impl FailoverConfig {
+    /// Before reading the model only the ingress ceiling is known. The selected
+    /// vendor's deadline includes time already spent reading and authenticating.
+    pub fn before_classification(&self, routing: &serde_json::Value) -> Self {
+        if routing.get("vendors").is_some() {
+            self.clone()
+        } else {
+            self.resolve_with_routing(routing)
+        }
+    }
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
@@ -185,7 +195,7 @@ impl FailoverConfig {
         }
         if let Some(n) = fo
             .get("same_account_retry_max_hop_ms")
-            .and_then(json_positive_u64)
+            .and_then(json_nonneg_u64)
         {
             out.same_account_retry_max_hop_ms = n;
         }
@@ -328,7 +338,19 @@ pub type CodexPerSlotRefreshHook = Arc<
         + Sync,
 >;
 
+pub type LiveProbe = dyn Fn(
+        &HeaderMap,
+        &serde_json::Value,
+        gateway_proto::health_probe::HealthProbeProtocol,
+        Option<bool>,
+        &str,
+    ) -> Result<Option<gateway_proto::health_probe::HealthProbeDecision>, ()>
+    + Send
+    + Sync;
+
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
+    pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -362,6 +384,9 @@ pub struct FailoverRunner {
 }
 
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -411,6 +436,8 @@ impl FailoverRunner {
             Arc::clone(&api_direct_client),
         ));
         Self {
+            live_probe: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,
@@ -761,8 +788,14 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
             let now_ms = engine.now_ms();
-            let _ =
-                apply_upstream_response_telemetry(&engine, node_key.clone(), status, headers, None);
+            let _ = apply_upstream_attempt_response_telemetry(
+                &engine,
+                node_key.clone(),
+                status,
+                headers,
+                None,
+                request_started_at_ms,
+            );
             if let Some(hook) = hook.as_ref()
                 && let Some(ev) = extract_anthropic_quota_persist_event(
                     &vm_id,
@@ -1088,11 +1121,11 @@ pub(crate) fn is_zero_execution_slot_busy(
         })
 }
 
-/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+/// Builds the `429 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
 pub(crate) fn build_session_home_slot_busy_payload(
     attempt_count: u32,
 ) -> (StatusCode, HeaderMap, Bytes) {
-    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let status = StatusCode::TOO_MANY_REQUESTS;
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -1105,7 +1138,7 @@ pub(crate) fn build_session_home_slot_busy_payload(
             "error": {
                 "type": "overloaded_error",
                 "code": "pool_overloaded",
-                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "message": crate::unified::CLIENT_POOL_BUSY_MESSAGE,
                 "details": {
                     "reason": "session_home_slot_busy",
                     "attempt_count": attempt_count,
@@ -1185,7 +1218,11 @@ pub fn emit_sideband_observability(
                 error_code: row.error_code.clone(),
                 error_class: error_class.map(str::to_owned),
                 summary_json,
-                inbound_body_json: body.clone(),
+                inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
+                    crate::codex_degraded::redact_probe_audio(body)
+                } else {
+                    body.clone()
+                },
                 created_at: row.created_at.clone(),
             });
         }
@@ -1392,7 +1429,7 @@ mod keep_session_home_tests {
         ));
 
         let (status, headers, body) = build_session_home_slot_busy_payload(3);
-        assert_eq!(status.as_u16(), 529);
+        assert_eq!(status.as_u16(), 429);
         assert_eq!(
             headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
             Some("1")

@@ -1,7 +1,8 @@
 //! Rust `CodexKernelSupervisor` — 1:1 port of:
 //! - `src/lib/transport/codex-kernel-selection.mjs`
 //! - `src/lib/transport/codex-kernel-supervisor.mjs`
-//! - `scripts/codex-kernel-owner.py` detached ownership transfer / stop helper
+//! - `scripts/codex-kernel-owner.py` detached ownership transfer / stop helper, now
+//!   [`crate::cli_ops::codex_kernel_owner`]
 //! - `src/server.mjs:3757-3792` startup verified shared ABI 2 account reconciliation
 //!
 //! Directly reuses `gateway_upstream::codex_uds::{codex_uds_json_request, is_codex_per_slot_mode, read_codex_token_file}`
@@ -45,10 +46,9 @@ use self::config::{
 #[cfg(test)]
 use self::config::{local_egress_proxy_url_from, looks_like_uuid};
 pub use self::selection::{
-    CODEX_KERNEL_ARCH, CODEX_KERNEL_BIN, CODEX_KERNEL_PLATFORM, CodexKernelSelectionState,
-    bundled_codex_kernel_path, codex_kernel_bin_path, codex_maintenance_dir,
-    codex_maintenance_supported, codex_selection_path, installed_codex_path, is_codex_digest,
-    selected_codex_kernel_state, write_codex_selection,
+    CODEX_KERNEL_BIN, CodexKernelSelectionState, bundled_codex_kernel_path, codex_kernel_bin_path,
+    codex_maintenance_dir, codex_maintenance_supported, codex_selection_path, installed_codex_path,
+    is_codex_digest, selected_codex_kernel_state, write_codex_selection,
 };
 
 // ============================================================================
@@ -70,6 +70,16 @@ const DEFAULT_SHARED_MAX_ACCOUNTS: usize = 1024;
 const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
 const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 8;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) const NODE_EGRESS_MESSAGE: &str = "节点 SOCKS5 出口不可用，请检查节点连接";
+
+fn account_upsert_error(error: String) -> CodexKernelOpError {
+    // The credential importer treats a generic upsert failure as permission to write locally.
+    if error == "node_egress_unavailable" {
+        return CodexKernelOpError::new(503, error, NODE_EGRESS_MESSAGE);
+    }
+    CodexKernelOpError::new(502, "codex_account_upsert_failed", error)
+}
 
 // ============================================================================
 // File & Process Utilities
@@ -230,7 +240,7 @@ fn cas_unlink_socket(path: &Path, expected: (u64, u64)) -> bool {
     fs::remove_file(path).is_ok()
 }
 
-/// Parse `scripts/codex-kernel-owner.py` output (`P1-I`): the helper exits with status 0 even on
+/// Parse `codex-kernel-owner` output (`P1-I`): the helper exits with status 0 even on
 /// `{"ok": false, "reason": "..."}`, so BOTH exit status 0 AND JSON `{"ok": true}` are strictly
 /// required. Malformed JSON, missing `ok`, or `ok: false` all return `false` (fail closed).
 fn parse_codex_owner_helper_output(out: &std::process::Output) -> bool {
@@ -564,6 +574,8 @@ pub struct CodexKernelSupervisor {
     #[cfg(test)]
     bin_override: Option<PathBuf>,
     #[cfg(test)]
+    owner_stub: Option<PathBuf>,
+    #[cfg(test)]
     oauth_token_url: Option<String>,
 }
 
@@ -588,6 +600,8 @@ impl CodexKernelSupervisor {
             stats: SupervisorStats::default(),
             #[cfg(test)]
             bin_override: None,
+            #[cfg(test)]
+            owner_stub: None,
             #[cfg(test)]
             oauth_token_url: None,
         }
@@ -844,12 +858,6 @@ impl CodexKernelSupervisor {
         None
     }
 
-    /// True when this supervisor tracks either a live per-slot child or a shared registration for
-    /// `vm_id`.
-    pub fn is_slot_tracked(&self, vm_id: &str) -> bool {
-        self.slot_owner(vm_id).is_some()
-    }
-
     /// Diagnosis probe (#4550): which kernel actually serves `vm_id`, and its health. In shared
     /// mode an account the shared daemon does not know (`404`) may still be served by a per-slot
     /// kernel ([`Self::ensure_codex_kernel`] falls back to ABI 1); a live one is probed and
@@ -1043,7 +1051,7 @@ impl CodexKernelSupervisor {
         }
         self.upsert_shared_codex_account(vm, routing)
             .await
-            .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))
+            .map_err(account_upsert_error)
     }
 
     /// `credential_generation` of the account's credential file as the kernel sees it
@@ -1217,7 +1225,7 @@ impl CodexKernelSupervisor {
                 env_generation = self
                     .upsert_shared_codex_account(vm, routing)
                     .await
-                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                    .map_err(account_upsert_error)?;
                 last = Some(err);
                 continue;
             }
@@ -1247,11 +1255,26 @@ impl CodexKernelSupervisor {
             .unwrap_or("")
             .trim()
             .to_owned();
+        // A live registration may predate the control plane's current loopback listener.
+        let node_local = vm2_hostports::host::node_id(vm).is_some()
+            && crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
+        let node_generation = if node_local {
+            Some(
+                self.upsert_shared_codex_account(vm, routing)
+                    .await
+                    .map_err(account_upsert_error)?,
+            )
+        } else {
+            None
+        };
         let handle = self
             .ensure_shared_codex_kernel()
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
-        let mut env_generation = self.registered_generation(vm, routing).await?;
+        let mut env_generation = match node_generation {
+            Some(generation) => generation,
+            None => self.registered_generation(vm, routing).await?,
+        };
         let path = format!(
             "/internal/v1/accounts/{}/ops/refresh",
             encode_path_segment(&vm_id)
@@ -1279,7 +1302,11 @@ impl CodexKernelSupervisor {
                 });
             }
             let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
-            if attempt == 0 && resp.status == 409 && err.code == "account_generation_mismatch" {
+            if !node_local
+                && attempt == 0
+                && resp.status == 409
+                && err.code == "account_generation_mismatch"
+            {
                 if let Some(g) = self.live_shared_generation(&vm_id).await {
                     env_generation = g;
                     continue;
@@ -1289,7 +1316,7 @@ impl CodexKernelSupervisor {
                 env_generation = self
                     .upsert_shared_codex_account(vm, routing)
                     .await
-                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                    .map_err(account_upsert_error)?;
                 continue;
             }
             return Err(err);
@@ -1302,7 +1329,7 @@ impl CodexKernelSupervisor {
     }
 
     // ------------------------------------------------------------------------
-    // Single-Writer Red Line & Detached Process Stopping (`codex-kernel-owner.py`)
+    // Single-Writer Red Line & Detached Process Stopping (`codex-kernel-owner`)
     // ------------------------------------------------------------------------
 
     /// True if a live per-slot `kin-codex-kernel` is still serving `<vm_id>/run/codex-kernel.sock`.
@@ -1350,7 +1377,25 @@ impl CodexKernelSupervisor {
         Ok(())
     }
 
-    /// Stop a detached `kin-codex-kernel` process via `scripts/codex-kernel-owner.py` when we did
+    /// Runs `kin-gateway codex-kernel-owner`. `/proc/self/exe` stays this build even after the
+    /// file under `bin/` has been replaced by an upgrade.
+    #[cfg(not(test))]
+    fn owner_helper(&self) -> Option<Command> {
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg0("kin-gateway")
+            .arg(crate::cli_ops::codex_kernel_owner::NAME);
+        Some(cmd)
+    }
+
+    /// The test binary is not `kin-gateway`: tests supply a stub, or nothing is signalled.
+    #[cfg(test)]
+    fn owner_helper(&self) -> Option<Command> {
+        let mut cmd = Command::new("sh");
+        cmd.arg(self.owner_stub.as_ref()?);
+        Some(cmd)
+    }
+
+    /// Stop a detached `kin-codex-kernel` process via `codex-kernel-owner` when we did
     /// not spawn it directly (e.g., adopted across handover or blue-green switch).
     async fn stop_detached_kernel(
         &self,
@@ -1359,30 +1404,19 @@ impl CodexKernelSupervisor {
         term_ms: u64,
         kill_ms: u64,
     ) -> bool {
-        let helper = self
-            .project_root
-            .join("scripts")
-            .join("codex-kernel-owner.py");
-        if !helper.is_file() {
+        let Some(mut cmd) = self.owner_helper() else {
             return false;
-        }
-        let sock_s = sock_path.to_string_lossy().into_owned();
-        let cfg_s = cfg_path.to_string_lossy().into_owned();
-        let helper_s = helper.to_string_lossy().into_owned();
+        };
+        cmd.arg(sock_path.to_string_lossy().as_ref())
+            .arg(cfg_path.to_string_lossy().as_ref())
+            .arg(term_ms.to_string())
+            .arg(kill_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let timeout_dur =
             Duration::from_millis(term_ms.saturating_add(kill_ms).saturating_add(3000));
-        let fut = tokio::task::spawn_blocking(move || {
-            Command::new("python3")
-                .arg(&helper_s)
-                .arg(&sock_s)
-                .arg(&cfg_s)
-                .arg(term_ms.to_string())
-                .arg(kill_ms.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-        });
+        let fut = tokio::task::spawn_blocking(move || cmd.output());
         match tokio::time::timeout(timeout_dur, fut).await {
             Ok(Ok(Ok(out))) => parse_codex_owner_helper_output(&out),
             _ => false,
@@ -1391,7 +1425,7 @@ impl CodexKernelSupervisor {
 
     /// Gracefully stop a verified locally-owned child (SIGTERM -> wait -> SIGKILL) and clean up
     /// its owned socket. Returns `true` if teardown succeeded (or nothing remained to stop),
-    /// `false` if termination failed or `codex-kernel-owner.py` rejected/failed to verify owner.
+    /// `false` if termination failed or `codex-kernel-owner` rejected/failed to verify owner.
     ///
     /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11` / `P1-I`):
     /// - Signals ONLY a verified locally-owned `Child` handle (`!mc.adopted && mc.child.is_some()`).
@@ -1404,7 +1438,7 @@ impl CodexKernelSupervisor {
     ///   shutdown / Standby), never signals detached processes or unlinks `sock_path`.
     /// - When `allow_detached_stop` is `true` (explicit exclusive-Leader stale recycle or
     ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which requires BOTH
-    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner.py`) and only CAS-unlinks
+    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner`) and only CAS-unlinks
     ///   `sock_path` if termination succeeded AND the inode still matches `pre_key`.
     async fn finish_codex_recycle(
         &self,
@@ -1766,7 +1800,16 @@ impl CodexKernelSupervisor {
     }
 
     /// Build the shared ABI 2 `AccountEnv` payload for a Codex VM (`buildSharedAccountEnv`).
-    pub fn build_shared_account_spec(&self, vm: &Value, routing: &Value) -> Value {
+    pub fn build_shared_account_spec(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<Value, &'static str> {
+        let (proxy_url, proxy_required) =
+            match crate::cp_routes::vm_codex::node_credential_proxy(vm)? {
+                Some(url) => (url, true),
+                None => resolve_slot_proxy(vm),
+            };
         let vm_id = vm
             .get("id")
             .and_then(Value::as_str)
@@ -1776,16 +1819,18 @@ impl CodexKernelSupervisor {
         let ps = self.per_slot_paths(&vm_id);
         let identity = resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
         let device_id = identity.device_id;
-        let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
-        let max_concurrency = vm
-            .get("max_concurrency")
-            .or_else(|| vm.get("codex").and_then(|c| c.get("max_concurrency")))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(DEFAULT_ACCOUNT_CONCURRENCY);
+        // The kernel answers 429 above this number, so it must hold everything the
+        // scheduler may admit. The default leaves room for requests outside it, such as a
+        // cancelled turn that has given its slot back and still waits for its final usage.
+        let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
+        let max_concurrency = limits
+            .max_concurrency()
+            .as_f64()
+            .map_or(0, |n| n as u32)
+            .saturating_add(limits.sticky_overflow())
+            .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
 
         let env_generation = vm
             .get("slot_epoch")
@@ -1811,7 +1856,7 @@ impl CodexKernelSupervisor {
         spec.insert("proxy_required".into(), json!(proxy_required));
         spec.insert("max_request_bytes".into(), json!(max_request_bytes));
         spec.insert("max_concurrency".into(), json!(max_concurrency));
-        Value::Object(spec)
+        Ok(Value::Object(spec))
     }
 
     async fn fetch_shared_registry_snapshot(
@@ -1859,7 +1904,7 @@ impl CodexKernelSupervisor {
         Some((revision, state, gens))
     }
 
-    /// Refresh live ABI 2 registrations on a request-size change. A routing save must
+    /// Refresh live ABI 2 registrations on a request-size or capacity change. A save must
     /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
     pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) {
         use futures_util::{StreamExt, stream};
@@ -1902,7 +1947,13 @@ impl CodexKernelSupervisor {
                     let Some(next) = generation.checked_add(1) else {
                         return;
                     };
-                    let mut spec = self.build_shared_account_spec(&vm, routing);
+                    let mut spec = match self.build_shared_account_spec(&vm, routing) {
+                        Ok(spec) => spec,
+                        Err(code) => {
+                            warn!(vm_id = %id, code, "shared Codex request limit reload failed");
+                            return;
+                        }
+                    };
                     spec["expected_env_generation"] = json!(generation);
                     spec["env_generation"] = json!(next);
                     // Single CAS only: unlike a start, don't retry past a concurrent
@@ -1963,9 +2014,9 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
+        let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel().await?;
-        let mut spec = self.build_shared_account_spec(vm, routing);
         let floor = self.generation_floors.lock().get(&vm_id).copied();
         if let Some(obj) = spec.as_object_mut() {
             let base = obj
@@ -2161,8 +2212,16 @@ impl CodexKernelSupervisor {
                 }
                 continue;
             }
-            expected_refs.push(id.to_owned());
-            specs.push(self.build_shared_account_spec(vm, routing));
+            match self.build_shared_account_spec(vm, routing) {
+                Ok(spec) => {
+                    expected_refs.push(id.to_owned());
+                    specs.push(spec);
+                }
+                Err(code) => {
+                    blocked_refs.push(id.to_owned());
+                    blocked_error = Some(code.to_owned());
+                }
+            }
         }
 
         let total_attempted = expected_refs.len() + blocked_refs.len();
@@ -3606,7 +3665,8 @@ async fn acquire_shared_socket_flock_bounded(
 /// Serializes `UnixListener::drop()` + `connect()` probes in `handover_tests` (write lock)
 /// against subprocess `fork()`/`execve()` in `cli_contract_tests` (read lock) so a sibling
 /// child between `fork()` and `execve()` never transiently keeps the dropped listener FD open.
-static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(crate) static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> =
+    tokio::sync::RwLock::const_new(());
 
 #[cfg(test)]
 mod handover_tests {
@@ -4615,13 +4675,12 @@ mod diagnose_kernel_tests {
     async fn p1_i_codex_owner_helper_requires_json_ok_true_not_just_exit_0() {
         let root =
             std::env::temp_dir().join(format!("vm2-codex-p1i-{}-{}", std::process::id(), now_ms()));
-        let scripts_dir = root.join("scripts");
         let vms_dir = root.join("vms");
-        fs::create_dir_all(&scripts_dir).unwrap();
         fs::create_dir_all(&vms_dir).unwrap();
-        let helper = scripts_dir.join("codex-kernel-owner.py");
+        let helper = root.join("owner-stub.sh");
 
-        let sup = CodexKernelSupervisor::new(root.clone());
+        let mut sup = CodexKernelSupervisor::new(root.clone());
+        sup.owner_stub = Some(helper.clone());
         let ps_paths = sup.per_slot_paths("vm-helper-1");
         fs::create_dir_all(&ps_paths.run_dir).unwrap();
         // Even a stale socket file (without an active listener) MUST NOT be unlinked if helper
@@ -4632,7 +4691,7 @@ mod diagnose_kernel_tests {
         // closed, NOT unlink socket, and return Err from `stop_per_slot_codex_kernel`!
         fs::write(
             &helper,
-            "import sys\nprint('{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}')\nsys.exit(0)\n",
+            "echo '{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}'\n",
         )
         .unwrap();
         assert!(
@@ -4650,11 +4709,7 @@ mod diagnose_kernel_tests {
         );
 
         // 2. Helper exits 0 with malformed non-JSON stdout -> MUST fail closed & NOT unlink socket!
-        fs::write(
-            &helper,
-            "import sys\nprint('not-json-output')\nsys.exit(0)\n",
-        )
-        .unwrap();
+        fs::write(&helper, "echo not-json-output\n").unwrap();
         assert!(
             !sup.stop_detached_kernel(&ps_paths.sock_path, &ps_paths.cfg_path, 200, 100)
                 .await
@@ -4671,11 +4726,7 @@ mod diagnose_kernel_tests {
 
         // 3. Helper exits 0 with `{"ok": true}` (after listener drops) -> succeeds & unlinks socket!
         drop(_listener);
-        fs::write(
-            &helper,
-            "import sys\nprint('{\"ok\":true,\"pid\":123}')\nsys.exit(0)\n",
-        )
-        .unwrap();
+        fs::write(&helper, "echo '{\"ok\":true,\"pid\":123}'\n").unwrap();
         assert!(
             sup.stop_per_slot_codex_kernel("vm-helper-1").await.is_ok(),
             "exit 0 with ok:true should succeed"
@@ -4692,10 +4743,8 @@ mod diagnose_kernel_tests {
     async fn p2_2_stale_binary_readoption_keeps_replacement_pending_and_reports_recycled_false() {
         let root =
             std::env::temp_dir().join(format!("vm2-codex-p22-{}-{}", std::process::id(), now_ms()));
-        let scripts_dir = root.join("scripts");
         let vms_dir = root.join("vms");
         let fake_bin = root.join("bin/kin-codex-kernel");
-        fs::create_dir_all(&scripts_dir).unwrap();
         fs::create_dir_all(&vms_dir).unwrap();
         fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
         fs::write(&fake_bin, b"#!/bin/sh\necho new-binary-v2\n").unwrap();
@@ -4706,13 +4755,14 @@ mod diagnose_kernel_tests {
         }
         // Helper refuses detached stop so stale binary cannot be stopped!
         fs::write(
-            scripts_dir.join("codex-kernel-owner.py"),
-            "import sys\nprint('{\"ok\":false,\"reason\":\"still_owned_by_peer\"}')\nsys.exit(0)\n",
+            root.join("owner-stub.sh"),
+            "echo '{\"ok\":false,\"reason\":\"still_owned_by_peer\"}'\n",
         )
         .unwrap();
 
         let mut sup = CodexKernelSupervisor::new(root.clone());
         sup.mode = CodexKernelMode::Shared;
+        sup.owner_stub = Some(root.join("owner-stub.sh"));
         sup.bin_override = Some(fake_bin.clone());
         sup.startup_reconcile_incomplete
             .store(true, Ordering::Release);

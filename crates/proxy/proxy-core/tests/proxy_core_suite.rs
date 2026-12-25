@@ -7,15 +7,15 @@ use proxy_core::dns::{
 };
 use proxy_core::socket_opts::validate_original_dst;
 use proxy_core::{
-    BufferPool, Clock, Config, DnsCache, DomainTable, EngineOptions, ExitFsm, ExitHealthState,
-    FailureKind, FleetCircuitBreaker, FsmConfig, MAX_CONNECT_HEAD_BYTES, ManualClock,
-    OAUTH_BLOCK_BANNER, ProbeConfig, ProbeRequest, ProxyDialer, ProxyEngine, ProxyError, Route,
-    RouteDeltaRequest, RouteRemoveSelector, forward_tcp_direct, load_snapshot, run_probe_pass,
-    start_data_plane,
+    AdmissionPermit, BufferPool, Clock, Config, DnsCache, DomainTable, EngineOptions, ExitFsm,
+    ExitHealthState, FailureKind, FleetCircuitBreaker, FsmConfig, MAX_CONNECT_HEAD_BYTES,
+    ManualClock, OAUTH_BLOCK_BANNER, ProbeConfig, ProbeEligibility, ProbeRequest, ProxyDialer,
+    ProxyEngine, ProxyError, Route, RouteDeltaRequest, RouteRemoveSelector, forward_tcp_direct,
+    load_snapshot, run_probe_pass, start_data_plane,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -349,6 +349,16 @@ async fn spawn_mock_dns_tcp(
         }
     });
     addr
+}
+
+/// A loopback port that refuses connections while the returned socket lives: bound, never
+/// listening. A port that was only released can be handed to another test's mock.
+fn refusing_port() -> (socket2::Socket, SocketAddr) {
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    let addr = sock.local_addr().unwrap().as_socket().unwrap();
+    (sock, addr)
 }
 
 // ---------- 1. Config compatibility & ExitState deduplication ----------
@@ -701,10 +711,8 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
 
 #[tokio::test]
 async fn pre_connect_zero_byte_transport_error_retries_at_most_once() {
-    // Bind and immediately drop to obtain a closed loopback port (ECONNREFUSED before any bytes sent).
-    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = ln.local_addr().unwrap();
-    drop(ln);
+    // ECONNREFUSED before any bytes are sent.
+    let (_held, closed_port) = refusing_port();
 
     let dialer = ProxyDialer::new(
         &format!("socks5h://{closed_port}"),
@@ -1511,9 +1519,7 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     )
     .await;
     // Closed port as primary DNS upstream -> forces fallback to good_dns and sticks!
-    let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_dns = dead_ln.local_addr().unwrap();
-    drop(dead_ln);
+    let (_held, dead_dns) = refusing_port();
 
     let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
     let engine = ProxyEngine::new(Config {
@@ -1599,6 +1605,8 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
         quarantine_threshold: 4,
         cooldown_base_ms: 10_000,
         cooldown_max_ms: 60_000,
+        // Sticky quarantine for this walk-through; the timed recheck has its own test below.
+        quarantine_recheck_ms: 0,
         fleet_window_ms: 60_000,
         fleet_threshold_pct: 25,
         fleet_min_active: 4,
@@ -1687,6 +1695,121 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     ftls.record_success(7_000, false);
     ftls.set_policy_blocked(true);
     assert_eq!(ftls.check_admissible(8_000), Err("policy_blocked"));
+}
+
+#[test]
+fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() {
+    let cfg = FsmConfig {
+        boot_grace_ms: 0,
+        cooldown_threshold: 1,
+        quarantine_threshold: 2,
+        quarantine_recheck_ms: 60_000,
+        ..Default::default()
+    };
+    // Upstream outage: the exit trips into QUARANTINED.
+    let fsm = ExitFsm::new(0, cfg.clone(), false, false);
+    fsm.record_failure(1_000, FailureKind::Transport, "conn refused", false);
+    fsm.record_failure(2_000, FailureKind::Transport, "conn refused", false);
+    assert_eq!(
+        fsm.snapshot().health,
+        ExitHealthState::Quarantined {
+            reason: FailureKind::Transport
+        }
+    );
+
+    // Before the wait: traffic and the active prober are both turned away.
+    assert_eq!(fsm.check_admissible(61_999), Err("quarantined"));
+    assert_eq!(
+        fsm.try_claim_active_probe(61_999, 0),
+        ProbeEligibility::Skip("quarantined")
+    );
+
+    // After the wait: exactly one trial goes through as HALF_OPEN.
+    assert_eq!(
+        fsm.check_admissible(62_000),
+        Ok(AdmissionPermit {
+            acquired_half_open: true
+        })
+    );
+    assert_eq!(fsm.snapshot().health, ExitHealthState::HalfOpen);
+    assert_eq!(fsm.check_admissible(62_001), Err("half_open_busy"));
+
+    // Upstream still down: the trial fails, the exit is quarantined again and the wait restarts.
+    fsm.record_failure(62_500, FailureKind::Timeout, "still down", false);
+    assert_eq!(
+        fsm.snapshot().health,
+        ExitHealthState::Quarantined {
+            reason: FailureKind::Timeout
+        }
+    );
+    assert_eq!(fsm.check_admissible(122_499), Err("quarantined"));
+
+    // Upstream back: the next trial (here the active prober) passes and the exit is HEALTHY.
+    assert_eq!(
+        fsm.try_claim_active_probe(122_500, 0),
+        ProbeEligibility::Proceed {
+            acquired_half_open: true
+        }
+    );
+    fsm.record_success(123_000, false);
+    assert_eq!(fsm.snapshot().health, ExitHealthState::Healthy);
+    assert_eq!(fsm.snapshot().consecutive_failures, 0);
+    assert_eq!(
+        fsm.check_admissible(123_001),
+        Ok(AdmissionPermit {
+            acquired_half_open: false
+        })
+    );
+
+    // 407 and TLS-verify (suspected MITM) quarantines still need an operator.
+    for kind in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
+        let f = ExitFsm::new(0, cfg.clone(), false, false);
+        f.record_failure(1_000, kind, "operator needed", false);
+        assert_eq!(f.check_admissible(10_000_000), Err("quarantined"));
+        assert_eq!(
+            f.try_claim_active_probe(10_000_000, 0),
+            ProbeEligibility::Skip("quarantined")
+        );
+    }
+
+    // quarantine_recheck_ms = 0 keeps the old sticky behaviour.
+    let sticky = ExitFsm::new(
+        0,
+        FsmConfig {
+            quarantine_recheck_ms: 0,
+            ..cfg
+        },
+        false,
+        false,
+    );
+    sticky.record_failure(1_000, FailureKind::Transport, "conn refused", false);
+    sticky.record_failure(2_000, FailureKind::Transport, "conn refused", false);
+    assert_eq!(sticky.check_admissible(10_000_000), Err("quarantined"));
+}
+
+#[test]
+fn late_network_failure_cannot_make_auth_or_tls_quarantine_retryable() {
+    let cfg = FsmConfig {
+        quarantine_threshold: 2,
+        ..Default::default()
+    };
+    for reason in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
+        let fsm = ExitFsm::new(0, cfg.clone(), false, false);
+        // Both requests passed admission before the first one quarantined the exit.
+        fsm.check_admissible(1).unwrap();
+        fsm.check_admissible(2).unwrap();
+        fsm.record_failure(3, reason, "operator needed", false);
+        fsm.record_failure(4, FailureKind::Transport, "late dial error", false);
+        assert_eq!(fsm.check_admissible(600_000), Err("quarantined"));
+        assert_eq!(
+            fsm.snapshot().health,
+            ExitHealthState::Quarantined { reason }
+        );
+        assert_eq!(
+            fsm.try_claim_active_probe(600_000, 0),
+            ProbeEligibility::Skip("quarantined")
+        );
+    }
 }
 
 #[test]
@@ -1873,6 +1996,93 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
             .health,
         ExitHealthState::ManuallyDisabled
     );
+}
+
+#[tokio::test]
+async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_probes() {
+    // Shared helper shape (more than one exit; a sole exit is covered by the `sole_exit_*`
+    // tests): no control port, active probing off. One exit's upstream went down long
+    // enough to quarantine it and is now back. Before the timed trial existed, every DNS
+    // query and connection kept failing with `exit_unavailable … quarantined` until restart.
+    let dns_hits = Arc::new(AtomicUsize::new(0));
+    let dns_srv = spawn_mock_dns_tcp(
+        Ipv4Addr::new(198, 51, 100, 45),
+        120,
+        Duration::ZERO,
+        Arc::clone(&dns_hits),
+    )
+    .await;
+    let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            routes: [("10.0.0.1", "a"), ("10.0.0.2", "b")]
+                .map(|(ip, id)| Route {
+                    vm_ip: ip.to_owned(),
+                    proxy_url: format!("socks5h://{socks}"),
+                    proxy_id: Some(id.to_owned()),
+                    ..Default::default()
+                })
+                .to_vec(),
+            dns_upstream: dns_srv.to_string(),
+            allow_loopback_targets: true,
+            fsm: FsmConfig {
+                boot_grace_ms: 0,
+                quarantine_threshold: 2,
+                quarantine_recheck_ms: 60_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exit = engine.snapshot().exits.get("a").unwrap().clone();
+    let src = Some(IpAddr::from([10, 0, 0, 1]));
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    assert!(matches!(
+        exit.fsm.snapshot().health,
+        ExitHealthState::Quarantined { .. }
+    ));
+
+    let q = build_dns_query(
+        0x4242,
+        &[("platform.claude.com.", DNS_TYPE_A)],
+        false,
+        false,
+    );
+    match engine.resolve_dns(&q, src).await {
+        Err(ProxyError::ExitUnavailable { reason, .. }) => assert_eq!(reason, "quarantined"),
+        other => panic!("expected quarantined refusal, got {other:?}"),
+    }
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 0);
+
+    clock.advance(Duration::from_secs(61));
+    let reply = engine
+        .resolve_dns(&q, src)
+        .await
+        .expect("trial query after quarantine_recheck_ms must go through");
+    let parsed = parse_dns_message(&reply).unwrap();
+    assert_eq!(parsed.header.id, 0x4242);
+    assert_eq!(parsed.answers.len(), 1);
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
+
+    // EDNS padding bypasses the cache and cold-miss singleflight path.
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
+    clock.advance(Duration::from_secs(61));
+    let mut padded = build_dns_query(0x4243, &[("example.com.", DNS_TYPE_A)], false, true);
+    padded.truncate(padded.len() - 2); // Replace empty OPT RDLENGTH.
+    padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]); // One byte of padding (option 12).
+    engine.resolve_dns(&padded, src).await.unwrap();
+    assert_eq!(dns_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
 }
 
 // ---------- 7. Atomic 0600 snapshot recovery + offline_renew_only ----------
@@ -3553,4 +3763,652 @@ async fn default_dns_upstreams_include_domain_doh_and_fallback_when_socks5_refus
         1,
         "expected fallback to hostname DoH via ATYP 0x03"
     );
+}
+
+// ---------- Sole exit: recover quickly after the upstream proxy comes back ----------
+
+const PROXY_UP: u8 = 0;
+/// Accept and close before answering (upstream down / relay mode `early eof`).
+const PROXY_DOWN: u8 = 1;
+/// HTTP 407, or SOCKS5 "no acceptable auth method".
+const PROXY_DENY: u8 = 2;
+/// Hold the handshake until `release` gets a permit, then close (blackhole).
+const PROXY_HANG: u8 = 3;
+
+struct SwitchProxy {
+    addr: SocketAddr,
+    mode: Arc<AtomicU8>,
+    hits: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl SwitchProxy {
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+    async fn wait_hits(&self, want: usize) {
+        while self.hits() < want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// One proxy answering both SOCKS5 and HTTP CONNECT; a successful tunnel echoes.
+async fn spawn_switch_proxy() -> SwitchProxy {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = SwitchProxy {
+        addr: ln.local_addr().unwrap(),
+        mode: Arc::new(AtomicU8::new(PROXY_UP)),
+        hits: Arc::new(AtomicUsize::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (mode, hits, release) = (
+        Arc::clone(&proxy.mode),
+        Arc::clone(&proxy.hits),
+        Arc::clone(&proxy.release),
+    );
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = ln.accept().await {
+            let now = mode.load(Ordering::SeqCst);
+            hits.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let Ok(n) = c.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 || now == PROXY_DOWN {
+                    return;
+                }
+                if now == PROXY_HANG {
+                    if let Ok(permit) = release.acquire().await {
+                        permit.forget();
+                    }
+                    return;
+                }
+                if buf[0] == 0x05 {
+                    if now == PROXY_DENY {
+                        let _ = c.write_all(&[0x05, 0xff]).await;
+                        return;
+                    }
+                    let _ = c.write_all(&[0x05, 0x00]).await;
+                    if !matches!(c.read(&mut buf).await, Ok(n) if n > 0) {
+                        return;
+                    }
+                    let _ = c
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 1])
+                        .await;
+                } else if now == PROXY_DENY {
+                    let _ = c
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await;
+                    return;
+                } else {
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                }
+                let (mut r, mut w) = c.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    proxy
+}
+
+fn sole_engine(proxy_url: String, clock: &Arc<ManualClock>, fsm: FsmConfig) -> Arc<ProxyEngine> {
+    ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url,
+            allow_loopback_targets: true,
+            fsm,
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// One transparent client connection; `Ok` only if bytes made it through the tunnel and back.
+async fn connect_from(engine: &Arc<ProxyEngine>, src: [u8; 4]) -> Result<(), ProxyError> {
+    let (mut client, server) = tcp_pair().await;
+    let engine = Arc::clone(engine);
+    let task = tokio::spawn(async move {
+        forward_tcp_direct(&engine, server, IpAddr::from(src), "203.0.113.10:80").await
+    });
+    let _ = client.write_all(b"ping").await;
+    let mut pong = [0u8; 4];
+    let echoed = client.read_exact(&mut pong).await.is_ok();
+    drop(client);
+    let res = task.await.unwrap();
+    if echoed {
+        return Ok(());
+    }
+    res
+}
+
+async fn connect(engine: &Arc<ProxyEngine>) -> Result<(), ProxyError> {
+    connect_from(engine, [10, 0, 0, 1]).await
+}
+
+fn only_exit(engine: &Arc<ProxyEngine>) -> Arc<proxy_core::ExitState> {
+    engine.snapshot().exits.values().next().unwrap().clone()
+}
+
+#[tokio::test]
+async fn sole_exit_is_usable_one_second_after_outage_407_or_socks_auth_failure_ends() {
+    for (scheme, broken) in [
+        ("http", PROXY_DOWN),
+        ("http", PROXY_DENY),
+        ("socks5h", PROXY_DENY),
+        ("socks5h", PROXY_DOWN),
+    ] {
+        let proxy = spawn_switch_proxy().await;
+        let clock = Arc::new(ManualClock::new(100_000));
+        let engine = sole_engine(
+            format!("{scheme}://{}", proxy.addr),
+            &clock,
+            FsmConfig::default(),
+        );
+        connect(&engine).await.unwrap();
+
+        proxy.set(broken);
+        // Twenty minutes of steady traffic, enough to reach every old penalty tier.
+        for _ in 0..120 {
+            assert!(connect(&engine).await.is_err());
+            clock.advance(Duration::from_secs(10));
+        }
+        proxy.set(PROXY_UP);
+        clock.advance(Duration::from_secs(1));
+        connect(&engine)
+            .await
+            .unwrap_or_else(|e| panic!("{scheme} mode {broken}: still refused: {e}"));
+        assert_eq!(
+            only_exit(&engine).fsm.snapshot().health,
+            ExitHealthState::Healthy
+        );
+    }
+}
+
+#[tokio::test]
+async fn sole_exit_retries_about_once_a_second_while_down() {
+    let proxy = spawn_switch_proxy().await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = sole_engine(
+        format!("http://{}", proxy.addr),
+        &clock,
+        FsmConfig::default(),
+    );
+    proxy.set(PROXY_DOWN);
+    assert!(connect(&engine).await.is_err());
+    assert!(connect(&engine).await.is_err());
+
+    let before = proxy.hits();
+    // 100 requests over 10 seconds of clock time.
+    for _ in 0..100 {
+        assert!(connect(&engine).await.is_err());
+        clock.advance(Duration::from_millis(100));
+    }
+    let attempts = proxy.hits() - before;
+    assert!((8..=11).contains(&attempts), "attempts = {attempts}");
+}
+
+#[tokio::test]
+async fn sole_exit_counts_a_concurrent_burst_once_and_ignores_late_failures() {
+    let proxy = spawn_switch_proxy().await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = sole_engine(
+        format!("http://{}", proxy.addr),
+        &clock,
+        FsmConfig::default(),
+    );
+    proxy.set(PROXY_HANG);
+    let burst: Vec<_> = (0..8)
+        .map(|_| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { connect(&engine).await })
+        })
+        .collect();
+    proxy.wait_hits(8).await;
+    proxy.release.add_permits(8);
+    for task in burst {
+        assert!(task.await.unwrap().is_err());
+    }
+    let snap = only_exit(&engine).fsm.snapshot();
+    assert_eq!(snap.consecutive_failures, 1, "one outage round: {snap:?}");
+    assert_eq!(snap.health, ExitHealthState::Degraded);
+
+    // A request admitted before the upstream recovered fails after another one succeeded.
+    let late = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { connect(&engine).await })
+    };
+    proxy.wait_hits(9).await;
+    proxy.set(PROXY_UP);
+    connect(&engine).await.unwrap();
+    proxy.release.add_permits(1);
+    assert!(late.await.unwrap().is_err());
+    let snap = only_exit(&engine).fsm.snapshot();
+    assert_eq!(snap.health, ExitHealthState::Healthy, "{snap:?}");
+    assert_eq!(snap.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn sole_exit_hanging_retry_does_not_hold_back_the_next_one() {
+    let proxy = spawn_switch_proxy().await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = sole_engine(
+        format!("http://{}", proxy.addr),
+        &clock,
+        FsmConfig::default(),
+    );
+    proxy.set(PROXY_DOWN);
+    assert!(connect(&engine).await.is_err());
+    assert!(connect(&engine).await.is_err());
+
+    proxy.set(PROXY_HANG);
+    clock.advance(Duration::from_secs(1));
+    let hanging = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { connect(&engine).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), proxy.wait_hits(3))
+        .await
+        .expect("retry must reach the upstream one second after the failure");
+    proxy.set(PROXY_UP);
+    clock.advance(Duration::from_secs(1));
+    connect(&engine).await.unwrap();
+    hanging.abort();
+}
+
+#[tokio::test]
+async fn sole_exit_keeps_tls_disable_policy_and_panel_thresholds() {
+    let proxy = spawn_switch_proxy().await;
+    let url = format!("http://{}", proxy.addr);
+    let clock = Arc::new(ManualClock::new(100_000));
+
+    let tls = sole_engine(url.clone(), &clock, FsmConfig::default());
+    tls.record_exit_failure(&only_exit(&tls), FailureKind::TlsVerifyFailed, "bad cert");
+
+    let disabled = sole_engine(url.clone(), &clock, FsmConfig::default());
+    only_exit(&disabled).fsm.manual_disable(clock.now_ms());
+
+    let blocked = sole_engine(url.clone(), &clock, FsmConfig::default());
+    only_exit(&blocked).fsm.set_policy_blocked(true);
+
+    clock.advance(Duration::from_secs(3_600));
+    for (engine, want) in [
+        (&tls, "quarantined"),
+        (&disabled, "manually_disabled"),
+        (&blocked, "policy_blocked"),
+    ] {
+        match connect(engine).await {
+            Err(ProxyError::ExitUnavailable { reason, .. }) => assert_eq!(reason, want),
+            other => panic!("expected {want}, got {other:?}"),
+        }
+    }
+    assert_eq!(proxy.hits(), 0);
+
+    // Panel `max_failures` = 3 and `boot_grace_min` = 10 keep their meaning.
+    let panel = sole_engine(
+        url,
+        &clock,
+        FsmConfig {
+            cooldown_threshold: 3,
+            boot_grace_ms: 600_000,
+            ..Default::default()
+        },
+    );
+    let exit = only_exit(&panel);
+    for _ in 0..5 {
+        panel.record_exit_failure(&exit, FailureKind::Timeout, "within boot grace");
+    }
+    assert_eq!(exit.fsm.snapshot().consecutive_failures, 0);
+    // Those timeouts pace attempts until something gets through.
+    panel.record_exit_success(&exit, false);
+    panel.record_exit_failure(&exit, FailureKind::Transport, "1");
+    panel.record_exit_failure(&exit, FailureKind::Transport, "2");
+    assert!(exit.fsm.check_admissible(clock.now_ms()).is_ok());
+    panel.record_exit_failure(&exit, FailureKind::Transport, "3");
+    assert_eq!(exit.fsm.check_admissible(clock.now_ms()), Err("cooldown"));
+}
+
+#[tokio::test]
+async fn sole_exit_rules_follow_the_exit_count_across_reloads() {
+    let a = spawn_switch_proxy().await;
+    let b = spawn_switch_proxy().await;
+    let route = |ip: &str, id: &str, p: &SwitchProxy| Route {
+        vm_ip: ip.to_owned(),
+        proxy_url: format!("http://{}", p.addr),
+        proxy_id: Some(id.to_owned()),
+        ..Default::default()
+    };
+    let cfg = |routes: Vec<Route>| Config {
+        listen_tcp: "127.0.0.1:0".to_owned(),
+        allow_loopback_targets: true,
+        routes,
+        ..Default::default()
+    };
+    let one = vec![route("10.0.0.1", "a", &a)];
+    let two = vec![route("10.0.0.1", "a", &a), route("10.0.0.2", "b", &b)];
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = ProxyEngine::with_options(
+        cfg(two.clone()),
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Two exits: a 407 stays quarantined until an operator acts.
+    a.set(PROXY_DENY);
+    assert!(connect(&engine).await.is_err());
+    a.set(PROXY_UP);
+    clock.advance(Duration::from_secs(3_600));
+    assert!(connect(&engine).await.is_err());
+
+    // Down to one exit: the same quarantined exit is retried and recovers.
+    engine.apply_full_config(cfg(one)).unwrap();
+    connect(&engine).await.unwrap();
+
+    // Sole exit in an auth cooldown, then back to two exits: the old rules apply again.
+    a.set(PROXY_DENY);
+    assert!(connect(&engine).await.is_err());
+    assert!(connect(&engine).await.is_err());
+    engine.apply_full_config(cfg(two)).unwrap();
+    clock.advance(Duration::from_secs(30));
+    assert!(connect(&engine).await.is_err());
+    a.set(PROXY_UP);
+    clock.advance(Duration::from_secs(3_600));
+    assert!(connect(&engine).await.is_err());
+}
+
+#[tokio::test]
+async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slot() {
+    // Transport failures on the DNS path are not counted, but a failed retry still spends the slot.
+    let proxy = spawn_switch_proxy().await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = sole_engine(
+        format!("socks5h://{}", proxy.addr),
+        &clock,
+        FsmConfig::default(),
+    );
+    proxy.set(PROXY_DOWN);
+    assert!(connect(&engine).await.is_err());
+    assert!(connect(&engine).await.is_err());
+    clock.advance(Duration::from_secs(1));
+    let q = build_dns_query(0x1111, &[("example.com.", DNS_TYPE_A)], false, false);
+    assert!(engine.resolve_dns(&q, None).await.is_err());
+    let after_first = proxy.hits();
+    for _ in 0..10 {
+        assert!(engine.resolve_dns(&q, None).await.is_err());
+    }
+    assert_eq!(proxy.hits(), after_first);
+
+    // A cached answer does not reach the upstream, so it must not spend the retry slot.
+    let dns_srv = spawn_mock_dns_tcp(
+        Ipv4Addr::new(198, 51, 100, 46),
+        120,
+        Duration::ZERO,
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("socks5h://{socks}"),
+            dns_upstream: dns_srv.to_string(),
+            allow_loopback_targets: true,
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    engine.resolve_dns(&q, None).await.unwrap();
+    let exit = only_exit(&engine);
+    engine.record_exit_failure(&exit, FailureKind::Transport, "1");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "2");
+    clock.advance(Duration::from_secs(1));
+    engine.resolve_dns(&q, None).await.unwrap();
+    // Engine metrics, not the mock's hit count: a port another test just closed can be handed
+    // to this mock, and that test's queries then land here.
+    assert_eq!(
+        engine.metrics.dns_cache_hits.load(Ordering::Relaxed),
+        1,
+        "served from cache"
+    );
+
+    // The retry slot is still free; a successful uncached query restores the exit.
+    let mut padded = build_dns_query(0x1112, &[("example.org.", DNS_TYPE_A)], false, true);
+    padded.truncate(padded.len() - 2);
+    padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]);
+    engine.resolve_dns(&padded, None).await.unwrap();
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
+}
+
+#[tokio::test]
+async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
+    // A stale cache hit takes the retry slot, so its background refresh must report back.
+    let dns_srv = spawn_mock_dns_tcp(
+        Ipv4Addr::new(198, 51, 100, 47),
+        1,
+        Duration::ZERO,
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("socks5h://{socks}"),
+            dns_upstream: dns_srv.to_string(),
+            allow_loopback_targets: true,
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q = build_dns_query(0x1113, &[("example.net.", DNS_TYPE_A)], false, false);
+    engine.resolve_dns(&q, None).await.unwrap();
+    let exit = only_exit(&engine);
+    engine.record_exit_failure(&exit, FailureKind::Transport, "1");
+    engine.record_exit_failure(&exit, FailureKind::Transport, "2");
+
+    clock.advance(Duration::from_secs(600));
+    engine.resolve_dns(&q, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while exit.fsm.snapshot().health != ExitHealthState::Healthy {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("successful refresh must restore the sole exit");
+    // Engine metrics for the same reason as in the cache-hit test above.
+    assert_eq!(
+        engine.metrics.dns_cache_stale_hits.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sole_exit_paces_attempts_after_repeated_boot_grace_timeouts_without_penalising() {
+    let proxy = spawn_switch_proxy().await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    // Default boot grace is 10 minutes and `max_failures` 2.
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("http://{}", proxy.addr),
+            allow_loopback_targets: true,
+            dial_timeout_ms: 2_000,
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exit = only_exit(&engine);
+    let admitted = |n: usize| {
+        (0..n)
+            .filter(|_| exit.fsm.check_admissible(clock.now_ms()).is_ok())
+            .count()
+    };
+
+    // One concurrent batch of dial timeouts is one round: not paced yet.
+    proxy.set(PROXY_HANG);
+    let batch: Vec<_> = (0..4)
+        .map(|_| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { connect(&engine).await })
+        })
+        .collect();
+    for task in batch {
+        let err = task.await.unwrap().unwrap_err();
+        assert!(err.is_timeout(), "got {err:?}");
+    }
+    assert_eq!(proxy.hits(), 4);
+    assert_eq!(admitted(3), 3);
+
+    // A success in between resets the count.
+    proxy.set(PROXY_UP);
+    connect(&engine).await.unwrap();
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "slow target");
+    assert_eq!(admitted(3), 3);
+
+    // Second consecutive round: paced to one attempt, state and counters untouched.
+    let before = exit.fsm.snapshot().health;
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "upstream silent");
+    let snap = exit.fsm.snapshot();
+    assert_eq!(snap.consecutive_failures, 0);
+    assert_eq!(snap.health, before);
+    assert_eq!(snap.last_error.as_deref(), Some("upstream silent"));
+    assert!(exit.fsm.is_active());
+
+    clock.advance(Duration::from_secs(1));
+    proxy.set(PROXY_HANG);
+    let hits = proxy.hits();
+    let hanging = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { connect(&engine).await })
+    };
+    proxy.wait_hits(hits + 1).await;
+    for _ in 0..8 {
+        match connect(&engine).await {
+            Err(ProxyError::ExitUnavailable { reason, .. }) => assert_eq!(reason, "cooldown"),
+            other => panic!("expected cooldown, got {other:?}"),
+        }
+    }
+    assert_eq!(proxy.hits(), hits + 1);
+
+    proxy.set(PROXY_UP);
+    clock.advance(Duration::from_secs(1));
+    connect(&engine).await.unwrap();
+    connect(&engine).await.unwrap();
+    hanging.abort();
+}
+
+#[tokio::test]
+async fn boot_grace_pacing_survives_the_end_of_grace_and_is_off_with_two_exits() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let fsm = FsmConfig {
+        boot_grace_ms: 5_000,
+        ..Default::default()
+    };
+    let engine = sole_engine("http://127.0.0.1:1".to_owned(), &clock, fsm);
+    let exit = only_exit(&engine);
+    clock.advance(Duration::from_millis(4_500));
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "1");
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "2");
+
+    // Grace ends while paced: still one attempt per second, no extra penalty, nothing carried.
+    clock.advance(Duration::from_secs(1));
+    assert!(exit.fsm.check_admissible(clock.now_ms()).is_ok());
+    assert!(exit.fsm.check_admissible(clock.now_ms()).is_err());
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "3");
+    assert_eq!(exit.fsm.snapshot().consecutive_failures, 1);
+    assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Degraded);
+
+    let two = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            routes: [("10.0.0.1", "a"), ("10.0.0.2", "b")]
+                .map(|(ip, id)| Route {
+                    vm_ip: ip.to_owned(),
+                    proxy_url: "http://198.51.100.1:8080".to_owned(),
+                    proxy_id: Some(id.to_owned()),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = two.snapshot().exits.get("a").unwrap().clone();
+    for _ in 0..5 {
+        two.record_exit_failure(&a, FailureKind::Timeout, "within boot grace");
+    }
+    assert_eq!(a.fsm.snapshot().consecutive_failures, 0);
+    for _ in 0..3 {
+        assert!(a.fsm.check_admissible(clock.now_ms()).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn sole_exit_uncached_dns_success_resets_the_boot_grace_timeout_count() {
+    let dns_srv = spawn_mock_dns_tcp(
+        Ipv4Addr::new(198, 51, 100, 48),
+        120,
+        Duration::ZERO,
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("socks5h://{socks}"),
+            dns_upstream: dns_srv.to_string(),
+            allow_loopback_targets: true,
+            ..Default::default()
+        },
+        EngineOptions {
+            clock: Arc::clone(&clock) as Arc<dyn proxy_core::Clock>,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exit = only_exit(&engine);
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "slow target");
+
+    // EDNS padding bypasses the cache and singleflight path.
+    let mut padded = build_dns_query(0x1114, &[("example.com.", DNS_TYPE_A)], false, true);
+    padded.truncate(padded.len() - 2);
+    padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]);
+    engine.resolve_dns(&padded, None).await.unwrap();
+
+    engine.record_exit_failure(&exit, FailureKind::Timeout, "slow target");
+    for _ in 0..3 {
+        assert!(exit.fsm.check_admissible(clock.now_ms()).is_ok());
+    }
 }

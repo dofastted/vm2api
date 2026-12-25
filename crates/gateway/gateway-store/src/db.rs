@@ -213,15 +213,6 @@ pub fn parse_pg_connection(
     })
 }
 
-/// Parse a PostgreSQL URL into a `tokio_postgres::Config` hardened with connect timeout,
-/// TCP keepalive, and `application_name`.
-pub fn configure_pg_client_config(
-    database_url: &str,
-    opts: &PgPoolOptions,
-) -> Result<tokio_postgres::Config, StoreError> {
-    Ok(parse_pg_connection(database_url, opts)?.pg_config)
-}
-
 #[derive(Debug)]
 struct RequireEncryptedVerifier {
     supported: WebPkiSupportedAlgorithms,
@@ -622,26 +613,27 @@ impl StoreDatabase {
         let st = self.pool().status();
         Some((st.size, st.available))
     }
+}
 
-    pub fn as_postgres(&self) -> Option<&PgPool> {
-        Some(self.pool())
-    }
+/// Database address for the tests that need PostgreSQL, shared by every crate's tests. Without it
+/// they skip, except in CI, where a skipped test would be reported as passed.
+pub fn test_pg_url() -> Option<String> {
+    let url = std::env::var("VM2API_TEST_PG_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    assert!(
+        url.is_some() || std::env::var_os("CI").is_none(),
+        "VM2API_TEST_PG_URL is required when CI is set"
+    );
+    url
 }
 
 #[cfg(test)]
 pub(crate) mod test_pg {
     use super::*;
 
-    pub(crate) fn test_pg_url() -> Option<String> {
-        ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            })
-    }
+    pub(crate) use super::test_pg_url;
 
     pub(crate) fn with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };

@@ -1,0 +1,506 @@
+use super::*;
+use gateway_store::{FleetSnapshotStore, RoutingSnapshot, RuntimeViewConfig, RuntimeViewStore};
+
+struct TestGateway(Arc<RuntimeViewStore>);
+
+#[async_trait]
+impl RoutingHooks for TestGateway {
+    fn scheduler_reload(&self, _: &Value, _: &Value) {
+        self.0.reload_routing_now();
+    }
+    async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
+        Some(self.0.routing())
+    }
+    async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
+        if self.0.routing().raw["vendors"]["google"]["scheduler"]["strategy"] == "cache_first" {
+            assert_eq!(policy["pool"]["strategy"], "balanced");
+        }
+        Ok((1., 1.))
+    }
+}
+
+fn alternate(key: &str, value: &Value) -> Value {
+    match key {
+        "strategy" => json!("fill"),
+        "credential_health" => json!("shadow"),
+        "delivery_mode" => json!("verified"),
+        "outbound_session" => json!("passthrough"),
+        "session_overflow_policy" => json!("strict"),
+        "reject_foreign_session" => json!("observe"),
+        "foreign_session_retention_days" => json!(30),
+        "prompt_policy" => json!({"preset":"zero"}),
+        "acp_spec" => json!({"acp_admission_v1":true}),
+        "side_request_block_list" => json!(["/v1internal:example"]),
+        "rules" => json!([{"kind":"local","prefix":"abcd","regex":""}]),
+        "words" | "allow" | "prompts" | "cache_models" | "models" | "vm_ids" => json!(["sample"]),
+        "kinds" => json!({"home":true}),
+        "sticky_escape_error_rate" => json!(0.3),
+        "cancel_drain_timeout_ms" => json!(3000),
+        "outbound_mode" => json!("unofficial"),
+        _ if value.is_boolean() => json!(value == false),
+        _ if value.is_null() => json!(2),
+        _ if value.is_string() => json!("example"),
+        _ => json!(value.as_f64().unwrap() as u64 + 1),
+    }
+}
+
+fn leaves(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(obj) = value.as_object().filter(|_| {
+        !prefix.ends_with("/kinds")
+            && !prefix.ends_with("/acp_spec")
+            && !prefix.ends_with("/prompt_policy")
+    }) {
+        for (key, v) in obj {
+            leaves(v, &format!("{prefix}/{key}"), out);
+        }
+    } else {
+        out.push(prefix.into());
+    }
+}
+
+#[tokio::test]
+async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
+    let template =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
+    let doc = serde_json::from_slice(&std::fs::read(template).unwrap()).unwrap();
+    let (rt, _) = routing_fixture("routing", doc);
+    for invalid in [
+        json!({"enabled":1}),
+        json!({"value":0}),
+        json!({"value":4097}),
+        json!({"value":2.5}),
+        json!({"mode":"no_raise"}),
+        json!({"mode":"raise"}),
+        json!({"no_raise":true}),
+    ] {
+        assert_eq!(
+            rt.put(json!({"compatibility":{"min_max_tokens":invalid}}))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+    for patch in [
+        json!({"enabled":false}),
+        json!({"value":256}),
+        json!({"mode":"preserve"}),
+    ] {
+        rt.put(json!({"compatibility":{"min_max_tokens":patch}}))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        rt.current()["compatibility"]["min_max_tokens"],
+        json!({"enabled":false,"value":256,"mode":"preserve"})
+    );
+    for vendor in vendors::NAMES {
+        assert_eq!(rt.put(json!({"vendors":{(vendor):{"scheduler":{"unbound_idle_first_window_seconds":120}}}})).await.unwrap_err().status, 400);
+        for section in ["vendors", "health_probe"] {
+            let mut paths = Vec::new();
+            leaves(&rt.current()[section][vendor], "", &mut paths);
+            paths.sort_by_key(|path| path != "/redaction/words");
+            for path in paths {
+                let old = rt.view().await["data"].clone();
+                let previous = old[section][vendor].pointer(&path).unwrap();
+                let key = path.rsplit('/').next().unwrap();
+                let value = alternate(key, previous);
+                let mut patch = value.clone();
+                for field in path[1..].split('/').rev() {
+                    patch = json!({(field):patch});
+                }
+                let response = rt
+                    .put(json!({(section):{(vendor):patch}}))
+                    .await
+                    .unwrap_or_else(|e| panic!("{section}/{vendor}{path}: {e:?}"));
+                assert_eq!(response["applied"], true, "{section}/{vendor}{path}");
+                let current = response[section][vendor].pointer(&path).unwrap();
+                assert_ne!(current, previous, "{section}/{vendor}{path}");
+                for other in vendors::NAMES.into_iter().filter(|&other| other != vendor) {
+                    assert_eq!(
+                        response[section][other], old[section][other],
+                        "{section}/{vendor}{path} changed {other}"
+                    );
+                }
+            }
+        }
+        let presets = rt.view().await["data"]["capacity_presets"][vendor].clone();
+        let mut custom = presets["high_concurrency"].clone();
+        let plan = custom.as_object().unwrap().keys().next().unwrap().clone();
+        custom[&plan]["max_concurrency"] = json!(1);
+        for (expected, values) in [
+            ("high_concurrency", &presets["high_concurrency"]),
+            ("custom", &custom),
+            ("standard", &presets["standard"]),
+        ] {
+            let result=rt.put(json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":values})).await.unwrap();
+            for other in vendors::NAMES {
+                assert_eq!(
+                    result["capacity_presets"][other]["current"],
+                    if vendor == other {
+                        expected
+                    } else {
+                        "standard"
+                    }
+                );
+            }
+        }
+    }
+    assert_eq!(
+        rt.current()["vendors"]["google"]["scheduler"]["strategy"],
+        "fill"
+    );
+    let receipt = rt
+        .put(json!({"vendors":{"google":{"scheduler":{"strategy":"cache_first"}}}}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["gemini_sync"]["ok"], true);
+    assert_eq!(
+        receipt["vendors"]["google"]["scheduler"]["strategy"],
+        "cache_first"
+    );
+    assert_eq!(
+        rt.put(json!({"health_probe":{"google":{"fail_closed":true}}}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_once() {
+    let path = std::env::temp_dir().join(format!("vendor-migration-{}.json", std::process::id()));
+    let sample = json!({"pool":{"strategy":"cache_first","queue_max":17,"session_busy_wait_ms":0},"failover":{"total_retry_deadline_ms":155000,"same_account_retry_max_hop_ms":0},"codex":{"pool":{"strategy":"fill","queue_timeout_ms":3300},"quota":{"account_max_concurrency":7}},"sticky":{"enabled":false},"gemini":{"attach_native_side_requests":false,"pool":{"strategy":null,"max_queue":0},"sticky":{"enabled":true,"ttl_seconds":90}},"health_probe":{"realtime_probe":false,"match":{"max_tokens":20}}});
+    let mut sample = sample;
+    sample["compatibility"]["min_max_tokens"] = json!({"mode":"no_raise","enabled":false});
+    sample["pool"]["unbound_idle_first_window_seconds"] = json!(75);
+    std::fs::write(&path, sample.to_string()).unwrap();
+    let doc = config::load_vendor_routing(&path).unwrap();
+    assert_eq!(
+        doc["compatibility"]["min_max_tokens"],
+        json!({"mode":"preserve","enabled":false,"value":128})
+    );
+    assert_eq!(
+        config::min_max_tokens(Some(&json!({"mode":"raise"})))["mode"],
+        "floor"
+    );
+    assert_eq!(doc["pool"]["unbound_idle_first_window_seconds"], 75);
+    assert!(
+        doc["mixed_pool_defaults"]
+            .get("unbound_idle_first_window_seconds")
+            .is_none()
+    );
+    let first = std::fs::read(&path).unwrap();
+    assert_eq!(doc, config::load_vendor_routing(&path).unwrap());
+    assert_eq!(first, std::fs::read(&path).unwrap());
+    for (name, strategy, queue, sticky, deadline) in [
+        ("anthropic", "cache_first", 17, false, 60000),
+        ("openai", "fill", 17, false, 155000),
+        ("google", "cache_first", 0, true, 60000),
+    ] {
+        let policy = &doc["vendors"][name];
+        assert_eq!(policy["scheduler"]["strategy"], strategy);
+        assert_eq!(policy["scheduler"]["queue_max"], queue);
+        assert_eq!(policy["scheduler"]["same_account_retry_max_hop_ms"], 10000);
+        assert_eq!(policy["session"]["enabled"], sticky);
+        assert_eq!(policy["session"]["session_queue_timeout_ms"], deadline);
+        assert_eq!(
+            policy["session"]["session_overflow_policy"],
+            "spill_immediately"
+        );
+        assert_eq!(doc["health_probe"][name]["realtime_probe"], false);
+        assert_eq!(
+            doc["health_probe"][name]["match"]["max_tokens"].as_f64(),
+            Some(20.)
+        );
+    }
+    assert_eq!(
+        doc["vendors"]["openai"]["scheduler"]["account_max_concurrency"],
+        7
+    );
+    assert_eq!(
+        doc["vendors"]["openai"]["scheduler"]["queue_timeout_ms"],
+        3300
+    );
+    assert_eq!(
+        doc["vendors"]["google"]["scheduler"]["attach_native_side_requests"],
+        false
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+fn routing_fixture(name: &str, doc: Value) -> (RoutingRuntime, Arc<TestGateway>) {
+    let root = std::env::temp_dir().join(format!("vendor-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("routing.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let gateway = Arc::new(TestGateway(
+        RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root,
+                routing_file: path.clone(),
+                mtime_fallback_interval: std::time::Duration::ZERO,
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .unwrap(),
+    ));
+    let rt = RoutingRuntime::load(path, gateway.clone()).unwrap();
+    gateway.0.reload_routing_now();
+    (rt, gateway)
+}
+
+#[tokio::test]
+async fn routing_saves_preserve_private_google_config_only_on_disk() {
+    let initial = json!({"oauth_client_secret":"synthetic-old", "enabled":true});
+    let (rt, gateway) = routing_fixture(
+        "google-private",
+        json!({"gemini":{"official_forward":initial,"capabilities":["acp_admission_v1"]}}),
+    );
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&rt.path).unwrap()).unwrap();
+    let put = rt
+        .put(json!({"quota":{"exhaustion_guard":true}}))
+        .await
+        .unwrap();
+    let mut disk = read();
+    assert_eq!(disk["gemini"]["official_forward"], initial);
+    assert_eq!(put["applied"], true);
+
+    // The dedicated Google endpoint updates the file and gateway, not the panel document.
+    let updated = json!({"oauth_client_secret":"synthetic-new", "future":{"keep":true}});
+    disk["gemini"]["official_forward"] = updated.clone();
+    std::fs::write(&rt.path, disk.to_string()).unwrap();
+    gateway.0.reload_routing_now();
+    let changed = rt
+        .put(json!({"gemini":{"default_google_search":false,"official_forward":initial}}))
+        .await
+        .unwrap();
+    assert_eq!(changed["applied"], true);
+    assert_eq!(read()["gemini"]["official_forward"], updated);
+    let capacity = rt
+        .put(json!({
+            "capacity_action":"save", "capacity_vendor":"google",
+            "capacity_defaults":rt.view().await["data"]["capacity_presets"]["google"]["standard"]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(capacity["applied"], true);
+    let disk = read();
+    assert_eq!(disk["gemini"]["official_forward"], updated);
+    assert_eq!(disk["gemini"]["capabilities"], json!(["acp_admission_v1"]));
+    assert_eq!(disk["gemini"]["default_google_search"], false);
+    let fallback = RoutingRuntime::new(rt.path.clone(), disk, gateway);
+    for value in [
+        rt.view().await,
+        put,
+        changed,
+        capacity,
+        json!(rt.apply_log()),
+        config::public_routing_config(&fallback.current()),
+    ] {
+        assert!(!value.to_string().contains("official_forward"));
+        assert!(!value.to_string().contains("synthetic-"));
+    }
+    std::fs::write(&rt.path, b"{").unwrap();
+    assert_eq!(
+        rt.put(json!({"quota":{"exhaustion_guard":false}}))
+            .await
+            .unwrap_err()
+            .status,
+        503
+    );
+    assert_eq!(std::fs::read(&rt.path).unwrap(), b"{");
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them() {
+    let (rt, _) = routing_fixture("omitted", json!({}));
+    let get = rt.view().await;
+    let put = rt
+        .put(json!({"vendors":{"google":{"scheduler":{"queue_max":5}}}}))
+        .await
+        .unwrap();
+    let file: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    for (key, expected) in [
+        ("/quota/exhaustion_guard", json!(false)),
+        ("/quota/exhaustion_guard_new_session", json!(0.85)),
+        ("/quota/exhaustion_guard_stop", json!(0.95)),
+        ("/inference/prewarm_enabled", json!(false)),
+        ("/codex/quota/daily_session_limit", json!(0)),
+        ("/codex/quota/new_session_ratio", json!(0.0)),
+        ("/gemini/default_google_search", json!(true)),
+        ("/failover/max_request_mib", json!(32)),
+        ("/compatibility/claude_code_only", json!(false)),
+        ("/compatibility/detect_proxied_official_cc", json!(true)),
+        ("/compatibility/blocked_clients/openclaw", json!(false)),
+        ("/compatibility/blocked_clients/t3_code", json!(false)),
+        ("/compatibility/official_cc_passthrough", json!(false)),
+        ("/compatibility/cc_entrypoint", json!("cli")),
+    ] {
+        for data in [&get["data"], &put] {
+            assert_eq!(data.pointer(key), Some(&expected), "{key}");
+        }
+        assert!(file.pointer(key).is_none(), "persisted {key}");
+    }
+    let changed = rt
+        .put(json!({"gemini":{"default_google_search":false}}))
+        .await
+        .unwrap();
+    assert_eq!(changed["gemini"]["default_google_search"], false);
+    assert_eq!(rt.current()["gemini"]["default_google_search"], false);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn quota_only_save_waiting_for_scheduler_is_not_applied() {
+    struct Stale(Arc<RoutingSnapshot>);
+    #[async_trait]
+    impl RoutingHooks for Stale {
+        async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
+            Some(self.0.clone())
+        }
+    }
+    let (mut rt, gateway) = routing_fixture("stale", json!({}));
+    rt.put(json!({"quota":{"exhaustion_guard":false}}))
+        .await
+        .unwrap();
+    rt.hooks = Arc::new(Stale(gateway.0.routing()));
+    let pending = rt
+        .put(json!({"quota":{"exhaustion_guard":true}}))
+        .await
+        .unwrap();
+    assert_eq!(rt.current()["quota"]["exhaustion_guard"], true);
+    assert_eq!(pending["applied"], false);
+    assert_eq!(rt.view().await["data"]["applied"], false);
+    assert_eq!(pending["quota"]["exhaustion_guard"], false);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_code_only_switch_replaces_the_global_client_policy() {
+    let (rt, gateway) = routing_fixture(
+        "policy",
+        json!({"compatibility":{"claude_client_policy":"claude_code_or_omp"}}),
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["claude_code_only"],
+        true
+    );
+    for enabled in [false, true] {
+        let result = rt
+            .put(json!({"compatibility":{"claude_code_only":enabled}}))
+            .await
+            .unwrap();
+        assert_eq!(result["compatibility"]["claude_code_only"], enabled);
+        let loaded = gateway.0.routing();
+        assert!(
+            loaded
+                .raw
+                .pointer("/compatibility/claude_client_policy")
+                .is_none()
+        );
+        let policy = vm2_admission::AdmissionRouting::from_routing(&loaded.raw);
+        let outcome = vm2_admission::admit_claude_client(
+            &vm2_admission::NodeHeaders::new(),
+            &json!({}),
+            &policy,
+            false,
+            || vm2_admission::RelayVerdict::Absent,
+        );
+        assert_eq!(outcome.allowed, !enabled);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+/// Tables saved before `sticky_overflow` existed, with and without the vendor policies.
+#[tokio::test]
+async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor() {
+    use vm2_core::routing::capacity::STANDARD;
+    let template =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
+    let mut older: Value = serde_json::from_slice(&std::fs::read(template).unwrap()).unwrap();
+    older.as_object_mut().unwrap().remove("vendors");
+    older["pool"]["max_primary_sessions"] = json!(4);
+    let mut table = STANDARD.clone();
+    let rows = table.as_object_mut().unwrap();
+    rows.retain(|key, _| !key.contains("premium"));
+    for row in rows.values_mut() {
+        row.as_object_mut().unwrap().remove("sticky_overflow");
+    }
+    rows["anthropic_pro"]["session_slots"] = json!(5);
+    rows["openai_plus"]["max_concurrency"] = json!(9);
+    rows["gemini_starter"]["max_sessions"] = json!(17);
+    older["capacity_defaults"] = table.clone();
+    let mut split = older.clone();
+    vendors::migrate(&mut split).unwrap();
+
+    for (name, saved) in [("older", older), ("split", split)] {
+        let (rt, gateway) = routing_fixture(name, saved);
+        let doc = rt.current();
+        let loaded = &doc["capacity_defaults"];
+        for (key, row) in table.as_object().unwrap() {
+            for (field, value) in row.as_object().unwrap() {
+                assert_eq!(&loaded[key][field], value, "{name} {key}.{field}");
+            }
+        }
+        for (key, row) in STANDARD.as_object().unwrap() {
+            assert_eq!(
+                loaded[key]["sticky_overflow"], row["sticky_overflow"],
+                "{name} {key}"
+            );
+        }
+        assert_eq!(loaded["anthropic_team_premium"]["session_slots"], 5);
+        assert_eq!(loaded["openai_business_premium"]["max_concurrency"], 9);
+        for vendor in vendors::NAMES {
+            assert_eq!(
+                doc["vendors"][vendor]["scheduler"]["max_primary_sessions"],
+                4
+            );
+        }
+        let bytes = std::fs::read(&rt.path).unwrap();
+        assert_eq!(*doc, config::load_vendor_routing(&rt.path).unwrap());
+        assert_eq!(bytes, std::fs::read(&rt.path).unwrap(), "{name}");
+
+        for (vendor, plan) in [
+            ("anthropic", "anthropic_team_premium"),
+            ("openai", "openai_pro_ultra"),
+            ("google", "gemini_teams_premium"),
+        ] {
+            let before = rt.current()["capacity_defaults"].clone();
+            let mut next = before.clone();
+            for row in next.as_object_mut().unwrap().values_mut() {
+                row["sticky_overflow"] = json!(0);
+            }
+            next[plan]["sticky_overflow"] = json!(20);
+            rt.put(
+                json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}),
+            )
+            .await
+            .unwrap();
+            let live = gateway.0.routing().raw["capacity_defaults"].clone();
+            let prefix = vm2_core::routing::capacity::prefix(vendor).unwrap();
+            for key in STANDARD.as_object().unwrap().keys() {
+                let from = if key.starts_with(prefix) {
+                    &next
+                } else {
+                    &before
+                };
+                assert_eq!(live[key], from[key], "{name} {vendor} {key}");
+            }
+            next[plan]["sticky_overflow"] = json!(21);
+            assert_eq!(
+                rt.put(json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}))
+                    .await
+                    .unwrap_err()
+                    .status,
+                400
+            );
+        }
+        std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+    }
+}

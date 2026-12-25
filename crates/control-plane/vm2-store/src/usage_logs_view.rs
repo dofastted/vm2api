@@ -1479,11 +1479,13 @@ impl UsageLogsView {
                     "(request_id IS NULL OR request_id <> ALL({p}::text[]))"
                 ));
             }
-            let want: i64 = if b.filters_in_rust() {
-                SCAN_CHUNK
-            } else {
-                (limit + 1 - matches.len()) as i64
-            };
+            let want: i64 = list_scan_chunk_size(
+                limit,
+                matches.len(),
+                scanned,
+                b.filters_in_rust(),
+                b.sql_only_summary(),
+            );
             if let Some((ts, id)) = &cursor {
                 let pt = b.bind(ts.clone());
                 if scanned == 0 && id.starts_with(INFLIGHT_CURSOR) {
@@ -1930,6 +1932,28 @@ impl UsageLogsView {
     }
 }
 
+/// Adaptive scan chunk size for `list_batch_excluding`.
+///
+/// When default `auth`-only muting is pushed down to SQL (`sql_only_summary == true`), the vast
+/// majority of rows survive Rust's exact `enrich_log_row` classification check. Fetch `limit + 1`
+/// plus a small 16-row cushion on the first pass instead of over-fetching `SCAN_CHUNK` (500) full
+/// rows; fall back to `SCAN_CHUNK` if a second pass is ever needed.
+pub(crate) fn list_scan_chunk_size(
+    limit: usize,
+    matched: usize,
+    scanned: usize,
+    filters_in_rust: bool,
+    sql_only_summary: bool,
+) -> i64 {
+    if !filters_in_rust {
+        return (limit + 1).saturating_sub(matched).max(1) as i64;
+    }
+    if sql_only_summary && scanned == 0 {
+        return ((limit + 1) as i64 + 16).min(SCAN_CHUNK);
+    }
+    SCAN_CHUNK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1998,12 +2022,7 @@ mod tests {
 
     #[tokio::test]
     async fn p0_usage_logs_view_refusal_evidence_and_owner_reuse_connection_under_pool_cap_4() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -2202,5 +2221,21 @@ mod tests {
                 c as u32
             );
         }
+    }
+
+    #[test]
+    fn list_scan_chunk_size_adapts_first_pass_for_sql_only_default_auth_mute() {
+        // Pure SQL (no Rust filtering): exact remaining count.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, false, true), 51);
+        assert_eq!(list_scan_chunk_size(50, 20, 20, false, true), 31);
+        assert_eq!(list_scan_chunk_size(50, 51, 51, false, true), 1);
+
+        // Default auth-only mute: first pass uses small cushion, subsequent pass widens to SCAN_CHUNK.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, true, true), 67);
+        assert_eq!(list_scan_chunk_size(100, 0, 0, true, true), 117);
+        assert_eq!(list_scan_chunk_size(50, 40, 67, true, true), SCAN_CHUNK);
+
+        // Non-SQL-exact filters (e.g. error_class or model_mismatch): full SCAN_CHUNK from pass 1.
+        assert_eq!(list_scan_chunk_size(50, 0, 0, true, false), SCAN_CHUNK);
     }
 }

@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils'
 import { useDirection } from '@/context/direction-provider'
 import { type Collapsible, useLayout } from '@/context/layout-provider'
 import { useTheme } from '@/context/theme-provider'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
   Sheet,
@@ -32,11 +33,14 @@ export function ConfigDrawer() {
   const { resetDir } = useDirection()
   const { resetTheme } = useTheme()
   const { resetLayout } = useLayout()
+  // 侧栏和布局只有电脑版在用；手机上不显示，也不能顺手重置掉。
+  const isMobile = useIsMobile()
 
   const handleReset = () => {
-    setOpen(true)
     resetDir()
     resetTheme()
+    if (isMobile) return
+    setOpen(true)
     resetLayout()
   }
 
@@ -57,13 +61,19 @@ export function ConfigDrawer() {
         <SheetHeader className='pb-0 text-start'>
           <SheetTitle>界面外观设置</SheetTitle>
           <SheetDescription>
-            仅调整当前浏览器的主题、侧栏与布局偏好，不会修改网关系统配置。
+            仅调整当前浏览器的
+            {isMobile ? '主题和排版方向' : '主题、侧栏与布局偏好'}
+            ，不会修改网关系统配置。
           </SheetDescription>
         </SheetHeader>
         <div className='space-y-6 overflow-y-auto px-4'>
           <ThemeConfig />
-          <SidebarConfig />
-          <LayoutConfig />
+          {isMobile ? null : (
+            <>
+              <SidebarConfig />
+              <LayoutConfig />
+            </>
+          )}
           <DirConfig />
         </div>
         <SheetFooter className='gap-2'>
@@ -97,7 +107,7 @@ function SectionTitle({
   return (
     <div
       className={cn(
-        'mb-2 flex items-center gap-2 text-sm font-semibold text-muted-foreground',
+        'mb-2 flex items-center gap-2 text-sm font-semibold text-muted-foreground max-md:mb-3',
         className
       )}
     >

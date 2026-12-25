@@ -24,18 +24,48 @@ if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
 local limit=redis.call('HGET',KEYS[2],'limit')
 if limit and limit ~= ARGV[2] then return -2 end
 if redis.call('HEXISTS',KEYS[2],ARGV[3]) == 1 then return 1 end
-if redis.call('HLEN',KEYS[2]) > tonumber(ARGV[2]) then return 0 end
+if redis.call('HLEN',KEYS[2]) > tonumber(ARGV[2])+tonumber(ARGV[4] or 0) then return 0 end
 if #ARGV[3]==64 then
     local request=string.sub(ARGV[3],1,32)
     if redis.call('HSETNX',KEYS[3],request,ARGV[3]) == 0 then return -3 end
 end
-redis.call('HSET',KEYS[2],'limit',ARGV[2],ARGV[3],1)
-if ARGV[4] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
-    if ARGV[4] == 'last' then return 2 end
-    redis.call('PUBLISH',ARGV[4],ARGV[2]..':'..ARGV[5])
+-- The limit is immutable while owners remain. Journal it once per
+-- nonempty interval, retaining the epoch, cap and owner checks above.
+if limit then
+    redis.call('HSET',KEYS[2],ARGV[3],1)
+else
+    redis.call('HSET',KEYS[2],'limit',ARGV[2],ARGV[3],1)
+end
+if ARGV[5] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
+    if ARGV[5] == 'last' then return 2 end
+    redis.call('PUBLISH',ARGV[5],ARGV[2]..':'..ARGV[6])
 end
 return 1
 "#;
+// A missing or replaced owner is never authority to claim again. Only
+// the exact nonce, generation, capacity and request index prove success.
+const READ_CLAIM: &str = r#"
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('HGET',KEYS[2],'limit') ~= ARGV[2] then return 0 end
+if redis.call('HGET',KEYS[2],ARGV[3]) ~= '1' then return 0 end
+if #ARGV[3] == 64 and redis.call('HGET',KEYS[3],string.sub(ARGV[3],1,32)) ~= ARGV[3] then return 0 end
+if redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then return 2 end
+return 1
+"#;
+
+fn read_claim(board: &str, epoch: &str, node: &str, capacity: u32, owner: &str) -> redis::Cmd {
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(READ_CLAIM)
+        .arg(3)
+        .arg(format!("{board}:epoch"))
+        .arg(format!("{board}:{node}"))
+        .arg(format!("{board}:owners"))
+        .arg(epoch)
+        .arg(capacity)
+        .arg(owner);
+    cmd
+}
+
 const RELEASE: &str = r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
 local released = 0
@@ -277,7 +307,27 @@ impl Drop for Board {
     }
 }
 
+// A response and its board claims can finish on different tasks. Carry
+// ownership across the release queue itself, including cancelled EVALs.
+// The permit is Send but its FnOnce drop callback is not Sync.
+type Admission = Arc<Mutex<gateway_store::ConcurrencyPermit>>;
+tokio::task_local! {
+    static ADMISSION: Admission;
+}
+
+pub(crate) fn with_admission<F: std::future::Future>(
+    permit: gateway_store::ConcurrencyPermit,
+    exec: F,
+) -> (Admission, impl std::future::Future<Output = F::Output>) {
+    let response = Arc::new(Mutex::new(permit));
+    let scoped = ADMISSION.scope(response.clone(), exec);
+    (response, scoped)
+}
+
 struct Release {
+    // Keep renewing until both the HTTP body and every release finish.
+    // On unavailable Redis the existing durable PG handoff is the fallback.
+    _admission: Option<Admission>,
     node: NodeKey,
     owner: String,
     queued: Option<Instant>,
@@ -354,6 +404,11 @@ impl ExecutionPermit for Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         if !self.authorized {
+            if let Some((_, msg)) = &self.pending {
+                tracing::debug!(target:"gateway_execution::unconfirmed",node=%msg.node,
+                    request_prefix=msg.owner.get(..32).filter(|_|msg.owner.len()==64),
+                    "returning unconfirmed claim");
+            }
             self.enqueue();
         } else if let Some((_, msg)) = &self.pending {
             // Lease expiry or shutdown is not proof of upstream completion.
@@ -393,17 +448,21 @@ impl ExecutionBoard for Board {
     }
 
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a> {
-        self.claim_for_request(node, capacity, "")
+        self.claim_for_request(node, capacity, 0, "")
     }
 
     fn claim_for_request<'a>(
         &'a self,
         node: &'a NodeKey,
         capacity: u32,
+        overflow: u32,
         request_id: &'a str,
     ) -> Claim<'a> {
         Box::pin(async move {
-            let version = {
+            // Hints only know the ordinary limit. A returning session always asks Redis.
+            let version = if overflow > 0 {
+                Some(0)
+            } else {
                 let mut hints = self.hints.lock();
                 let version = hints.begin(node, capacity);
                 if version.is_none() && hints.nodes.get(node).is_some_and(|h| h.saturated) {
@@ -435,6 +494,7 @@ impl ExecutionBoard for Board {
                         node: node.clone(),
                         owner: owner.clone(),
                         queued: None,
+                        _admission: ADMISSION.try_with(Arc::clone).ok(),
                         ack: None,
                     },
                 )),
@@ -451,7 +511,8 @@ impl ExecutionBoard for Board {
                 .arg(format!("{}:owners", self.namespace))
                 .arg(&self.epoch)
                 .arg(capacity)
-                .arg(&owner);
+                .arg(&owner)
+                .arg(overflow);
             if let Some(topic) = &self.full_topic {
                 cmd.arg(topic).arg(node.as_str());
             } else if self.last_grant {
@@ -462,11 +523,20 @@ impl ExecutionBoard for Board {
             let mut changes = self.events.subscribe();
             let reply = timeout(self.command_timeout, async {
                 loop {
-                    let result = cmd
-                        .query_async::<i32>(&mut conn)
-                        .await
-                        .map_err(|_| unavailable())?;
+                    let verify = async {
+                        let mut reader = self.conn.clone();
+                        let n = read_claim(&self.namespace, &self.epoch, node.as_str(), capacity, &owner)
+                            .query_async::<i32>(&mut reader).await?;
+                        Ok(matches!(n, 1 | 2).then_some(n))
+                    };
+                    let (result,recovered) = gateway_store::confirm_redis_write(
+                        self.command_timeout,cmd.query_async::<i32>(&mut conn),verify,
+                    ).await.map_err(|_|unavailable())?;
                     if result != -3 {
+                        if recovered {
+                            tracing::debug!(target:"gateway_execution::recovered",%node,%request_id);
+                            return Ok(if self.last_grant {result} else {1});
+                        }
                         return Ok::<_, ExecutionUnavailable>(result);
                     }
                     if matches!(
@@ -553,6 +623,47 @@ fn release_db_error(err: impl std::fmt::Display) -> StoreError {
     StoreError::Database(format!("execution release recovery: {err}"))
 }
 
+// If both stores are unavailable, keep ownership of this bounded batch in
+// the existing writer. Never turn journal success into a Redis release ACK.
+// No detached retries per request: the bounded sender applies backpressure.
+async fn retain_failed_releases(
+    pool: &gateway_store::PgPool,
+    board: &str,
+    epoch: &str,
+    batch: &[Release],
+    cmd: &redis::Cmd,
+    writer: &mut ConnectionManager,
+    command_timeout: Duration,
+) -> bool {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        if matches!(
+            timeout(
+                Duration::from_secs(2),
+                save_releases(pool, board, epoch, batch)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(
+                batch = batch.len(),
+                "execution releases journaled for recovery"
+            );
+            return false;
+        }
+        tracing::error!(
+            batch = batch.len(),
+            "release journal unavailable, retaining fenced owners"
+        );
+        tokio::time::sleep(delay).await;
+        let response = timeout(command_timeout, cmd.query_async::<i32>(writer)).await;
+        if matches!(response, Ok(Ok(n)) if n >= 0 && n as usize <= batch.len()) {
+            return true;
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
 async fn retry_releases(
     pool: &gateway_store::PgPool,
     conn: &mut ConnectionManager,
@@ -583,6 +694,7 @@ async fn retry_releases(
             owner: row.get(0),
             node: NodeKey::from(row.get::<_, String>(1)),
             queued: None,
+            _admission: None,
             ack: None,
         })
         .collect();
@@ -624,6 +736,60 @@ fn spawn_release_recovery(
             }
         }
     })
+}
+
+// PG remembers the first Redis generation, including when both gateways
+// restart. Serialise initial registration, never restore a missing epoch
+// from PG: doing so would re-enable stale owners on an empty board.
+async fn pinned_epoch(
+    pool: &gateway_store::PgPool,
+    conn: &mut ConnectionManager,
+    ns: &str,
+) -> Result<String, StoreError> {
+    let mut db = pool.get().await.map_err(release_db_error)?;
+    let tx = db.transaction().await.map_err(release_db_error)?;
+    tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='2s'")
+        .await
+        .map_err(release_db_error)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&ns],
+    )
+    .await
+    .map_err(release_db_error)?;
+    let saved = tx
+        .query_opt(
+            "SELECT epoch FROM execution_board_epochs WHERE board=$1",
+            &[&ns],
+        )
+        .await
+        .map_err(release_db_error)?;
+    let key = format!("{ns}:epoch");
+    if saved.is_none() {
+        let _: bool = conn
+            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
+            .await
+            .map_err(|_| startup_error())?;
+    }
+    let epoch: Option<String> = conn.get(&key).await.map_err(|_| startup_error())?;
+    let mismatch = || {
+        StoreError::Redis("execution board generation missing or changed; reconcile outstanding owners before restart".into())
+    };
+    let epoch = epoch.filter(|v| !v.is_empty()).ok_or_else(mismatch)?;
+    if let Some(row) = saved {
+        if row.get::<_, String>(0) != epoch {
+            return Err(mismatch());
+        }
+    } else {
+        tx.execute(
+            "INSERT INTO execution_board_epochs(board,epoch) VALUES ($1,$2)",
+            &[&ns, &epoch],
+        )
+        .await
+        .map_err(release_db_error)?;
+    }
+    tx.commit().await.map_err(release_db_error)?;
+    Ok(epoch)
 }
 
 pub(crate) async fn connect(
@@ -670,12 +836,7 @@ pub(crate) async fn connect(
                 return Err(startup_error());
             }
         }
-        let key = format!("{ns}:epoch");
-        let _: bool = conn
-            .set_nx(&key, uuid::Uuid::new_v4().simple().to_string())
-            .await
-            .map_err(|_| startup_error())?;
-        let epoch: String = conn.get(&key).await.map_err(|_| startup_error())?;
+        let epoch = pinned_epoch(&pool, &mut conn, &ns).await?;
         let sub = subscribe(&client, &channel, full_topic.as_deref())
             .await
             .map_err(|_| startup_error())?;
@@ -752,6 +913,13 @@ pub(crate) async fn connect(
             let cmd = release_command(&prefix, &generation, &channel, &batch);
             let mut released = false;
             for delay in [0, 50, 250, 1000] {
+                if delay == 50 {
+                    // Only the first unconfirmed attempt, and never the nonce.
+                    for msg in &batch {
+                        tracing::debug!(target: "gateway_execution::release_unconfirmed",
+                            request_prefix = msg.owner.get(..32).filter(|_| msg.owner.len() == 64));
+                    }
+                }
                 if delay != 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
@@ -762,19 +930,16 @@ pub(crate) async fn connect(
                 }
             }
             if !released {
-                if !matches!(
-                    timeout(
-                        Duration::from_secs(2),
-                        save_releases(&pool, &prefix, &generation, &batch)
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::error!("could not persist release retries");
-                }
-                for msg in &batch {
-                    tracing::error!(node=%msg.node,owner=%msg.owner,"shared execution needs reconciliation");
-                }
+                released = retain_failed_releases(
+                    &pool,
+                    &prefix,
+                    &generation,
+                    &batch,
+                    &cmd,
+                    &mut writer,
+                    command_timeout,
+                )
+                .await;
             }
             // An epoch-checked script returning zero also confirms absence:
             // a previous attempt may already have deleted this exact owner.
@@ -807,6 +972,102 @@ pub(crate) async fn connect(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "isolated migrated PG and state Redis on loopback"]
+    async fn cold_peers_share_epoch_and_reject_lost_or_replaced_board() {
+        let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+        let pg = std::env::var("VM2API_TEST_PG_URL").unwrap();
+        assert!(url.starts_with("redis://127.0.0.1:"));
+        assert!(pg.starts_with("postgres://postgres@127.0.0.1:"));
+        let pool = gateway_store::build_pg_pool(&pg, 2).unwrap();
+        let client = Client::open(url).unwrap();
+        let mut a = client.get_connection_manager().await.unwrap();
+        let mut b = client.get_connection_manager().await.unwrap();
+        let ns = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+        let key = format!("{ns}:epoch");
+        let (x, y) = tokio::join!(
+            pinned_epoch(&pool, &mut a, &ns),
+            pinned_epoch(&pool, &mut b, &ns)
+        );
+        let original = x.unwrap();
+        assert_eq!(original, y.unwrap());
+        let _: usize = a.del(&key).await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        assert!(!a.exists::<_, bool>(&key).await.unwrap());
+        let _: () = a.set(&key, "other").await.unwrap();
+        assert!(pinned_epoch(&pool, &mut b, &ns).await.is_err());
+        let _: () = a.set(&key, &original).await.unwrap();
+        assert_eq!(pinned_epoch(&pool, &mut b, &ns).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated migrated PG and state Redis on loopback"]
+    async fn ambiguous_claim_is_verified_without_a_second_grant() {
+        let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+        assert!(url.starts_with("redis://127.0.0.1:"));
+        let client = Client::open(url).unwrap();
+        let mut c = client.get_connection_manager().await.unwrap();
+        let mut reader = client.get_connection_manager().await.unwrap();
+        let board = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+        let epoch = format!("{board}:epoch");
+        let key = format!("{board}:A");
+        let owner = execution_owner(&uuid::Uuid::new_v4().to_string());
+        let _: () = c.set_ex(&epoch, "e1", 120).await.unwrap();
+        let lost = async {
+            let reply = redis::cmd("EVAL")
+                .arg(CLAIM)
+                .arg(3)
+                .arg(&epoch)
+                .arg(&key)
+                .arg(format!("{board}:owners"))
+                .arg("e1")
+                .arg(1)
+                .arg(&owner)
+                .query_async::<i32>(&mut c)
+                .await?;
+            assert_eq!(reply, 1);
+            Err::<i32, _>(redis::RedisError::from(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )))
+        };
+        let proof = async {
+            let n = read_claim(&board, "e1", "A", 1, &owner)
+                .query_async::<i32>(&mut reader)
+                .await?;
+            Ok((n == 2).then_some(n))
+        };
+        let result = timeout(
+            Duration::from_secs(2),
+            gateway_store::confirm_redis_write(Duration::from_secs(2), lost, proof),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, (2, true));
+        assert_eq!(c.hlen::<_, usize>(&key).await.unwrap(), 2);
+        let batch = [Release {
+            node: NodeKey::from("A"),
+            owner: owner.clone(),
+            queued: None,
+            _admission: None,
+            ack: None,
+        }];
+        assert_eq!(
+            release_command(&board, "e1", "test:available", &batch)
+                .query_async::<i32>(&mut c)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            read_claim(&board, "e1", "A", 1, &owner)
+                .query_async::<i32>(&mut reader)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     #[tokio::test]
     #[ignore = "isolated migrated PG and state Redis on loopback"]
     async fn competing_nodes_and_persisted_release_recovery() {
@@ -848,13 +1109,43 @@ mod tests {
             (-3, 1) => ("B", b),
             other => panic!("unexpected authorization {other:?}"),
         };
+        // Model a lost reply. The other client sees exactly the original
+        // grant. No new EVAL of CLAIM is needed or permitted.
+        let different = execution_owner(&request);
+        for (generation, cap, token, expected) in [
+            ("e1", 2, &owner, 1),
+            ("e2", 2, &owner, 0),
+            ("e1", 1, &owner, 0),
+            ("e1", 2, &different, 0),
+        ] {
+            assert_eq!(
+                read_claim(&board, generation, node, cap, token)
+                    .query_async::<i32>(&mut other)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
         let batch = [Release {
             node: NodeKey::from(node),
             owner,
             queued: None,
+            _admission: None,
             ack: None,
         }];
-        save_releases(&pool, &board, "e1", &batch).await.unwrap();
+        let cmd = release_command(&board, "e1", "test:available", &batch);
+        assert!(
+            !retain_failed_releases(
+                &pool,
+                &board,
+                "e1",
+                &batch,
+                &cmd,
+                &mut c,
+                Duration::from_secs(1)
+            )
+            .await
+        );
         save_releases(&pool, &board, "e1", &batch).await.unwrap();
         drop(pool);
         let _: () = c.set(&epoch, "e2").await.unwrap();
@@ -905,19 +1196,76 @@ mod tests {
                 .unwrap(),
             -3
         );
-        let second = [Release {
-            node: NodeKey::from("B"),
-            owner: replacement,
-            queued: None,
-            ack: None,
-        }];
+        let extra = execution_owner(&uuid::Uuid::new_v4().to_string());
         assert_eq!(
-            release_command(&board, "e1", &format!("{board}:available"), &second)
-                .query_async::<i32>(&mut c)
+            grant("B", &extra)
+                .query_async::<i32>(&mut other)
                 .await
                 .unwrap(),
             1
         );
+        assert_eq!(
+            grant("B", &extra).query_async::<i32>(&mut c).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            grant("B", &execution_owner(&uuid::Uuid::new_v4().to_string()))
+                .query_async::<i32>(&mut c)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.hget::<_, _, String>(format!("{board}:B"), "limit")
+                .await
+                .unwrap(),
+            "2"
+        );
+        let extra_release = [Release {
+            node: NodeKey::from("B"),
+            owner: extra,
+            queued: None,
+            _admission: None,
+            ack: None,
+        }];
+        assert_eq!(
+            release_command(&board, "e1", "test:available", &extra_release)
+                .query_async::<i32>(&mut other)
+                .await
+                .unwrap(),
+            1
+        );
+        let second = [Release {
+            node: NodeKey::from("B"),
+            owner: replacement,
+            queued: None,
+            _admission: None,
+            ack: None,
+        }];
+        // Lose both release routes, then restore Redis while PG is still
+        // unavailable. A stale epoch can never free the replacement owner.
+        let unavailable_pg = gateway_store::build_pg_pool(&pg, 1).unwrap();
+        unavailable_pg.close();
+        let _: () = c.set(&epoch, "e2").await.unwrap();
+        let cmd = release_command(&board, "e1", &format!("{board}:available"), &second);
+        let recovery = retain_failed_releases(
+            &unavailable_pg,
+            &board,
+            "e1",
+            &second,
+            &cmd,
+            &mut other,
+            Duration::from_secs(1),
+        );
+        tokio::pin!(recovery);
+        assert!(
+            timeout(Duration::from_millis(400), &mut recovery)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.hlen::<_, usize>(format!("{board}:B")).await.unwrap(), 2);
+        let _: () = c.set(&epoch, "e1").await.unwrap();
+        assert!(timeout(Duration::from_secs(3), recovery).await.unwrap());
         assert!(
             !c.exists::<_, bool>(format!("{board}:owners"))
                 .await
@@ -941,6 +1289,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admission_survives_disconnect_and_out_of_order_board_releases() {
+        for disconnect_first in [true, false] {
+            let (done, mut returned) = oneshot::channel();
+            let permit = gateway_store::ConcurrencyPermit::new(
+                "key",
+                "token",
+                Some(Box::new(move || {
+                    let _ = done.send(());
+                })),
+            );
+            let (body, exec) = with_admission(permit, async {
+                let claim = || Release {
+                    node: NodeKey::from("node"),
+                    owner: String::new(),
+                    queued: None,
+                    _admission: ADMISSION.try_with(Arc::clone).ok(),
+                    ack: None,
+                };
+                (claim(), claim())
+            });
+            let (first, second) = tokio::spawn(exec).await.unwrap();
+            drop(second);
+            if disconnect_first {
+                drop(body);
+                assert!(matches!(
+                    returned.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                drop(first);
+            } else {
+                drop(first);
+                assert!(matches!(
+                    returned.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                drop(body);
+            }
+            assert_eq!(returned.try_recv(), Ok(()));
+        }
+    }
+
+    #[tokio::test]
     async fn unbound_release_needs_positive_ack_and_survives_waiter_cancellation() {
         for reply in [Some(true), Some(false), None] {
             let (tx, mut rx) = mpsc::channel(1);
@@ -953,6 +1343,7 @@ mod tests {
                         owner: "old".into(),
                         node: NodeKey::from("node"),
                         queued: None,
+                        _admission: None,
                         ack: None,
                     },
                 )),
@@ -1116,6 +1507,7 @@ mod tests {
                 node,
                 owner,
                 queued: None,
+                _admission: None,
                 ack: None,
             });
         }

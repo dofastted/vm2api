@@ -101,8 +101,8 @@ pub fn build_gemini_node(
     };
     let owner =
         normalize_owner_id(owner_src).unwrap_or_else(|| crate::PLATFORM_OWNER_SENTINEL.to_owned());
-    let defaults = &vm2_core::routing::capacity::table(ctx.routing)
-        [vm2_core::routing::capacity::gemini_key(env)];
+    let defaults =
+        vm2_core::routing::capacity::row(ctx.routing, vm2_core::routing::capacity::gemini_key(env));
     let limit = |key: &str, marker: &str, max| {
         let own = prop(e, key).filter(|_| prop(e, marker) != Some(&Value::Bool(false)));
         clamp_int(
@@ -176,6 +176,7 @@ pub fn build_gemini_node(
             "max_primary_sessions": opt_num(ctx.default_primary_sessions),
             "max_subagents_per_session": opt_num(ctx.default_subagents),
             "max_rpm": null,
+            "sticky_overflow": vm2_core::routing::capacity::overflow(&defaults),
         }),
     );
     node.insert("enabled".into(), json!(enabled));

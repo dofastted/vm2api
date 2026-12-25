@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
+use vm2_schedcfg::api::{DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -1535,14 +1536,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
-    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
-        match self.resolve_proxy_by_id(proxy_id).await? {
-            ProxyIdLookup::Url(url) => Ok(Some(url)),
-            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
-        }
-    }
-
     /// Resolve `(proxy_id, proxy_url)` for an account bound in `proxies.bound_vm_id`.
     pub async fn load_proxy_for_bound_targets(
         &self,
@@ -1832,6 +1825,11 @@ impl SchedulerPersistenceStore {
                 models_set.into_iter().map(CompactString::from).collect();
             supported_models.sort();
 
+            let max_concurrency = ep
+                .max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .clamp(1, MAX_MAX_CONCURRENCY);
+
             nodes.push(BackendNodeConfig {
                 node_key: node_key.clone(),
                 node_type: NodeType::ApiEndpoint,
@@ -1846,8 +1844,8 @@ impl SchedulerPersistenceStore {
                 sub_weight: 10,
                 supported_models,
                 capacity: NodeCapacityConfig {
-                    max_concurrency: 20,
-                    max_sessions: 20,
+                    max_concurrency,
+                    max_sessions: max_concurrency,
                     ..Default::default()
                 },
                 enabled: ep.enabled,
@@ -1880,6 +1878,7 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
+        let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw);
 
         let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
         let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
@@ -2021,8 +2020,7 @@ impl SchedulerPersistenceStore {
             .collect();
 
         // Use the same virtual pool policy during PG startup and control-plane refresh.
-        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
-            .virtual_pools(vec![], vec![], vec![], vec![]);
+        let virtual_pools = defaults.virtual_pools(vec![], vec![], vec![], vec![]);
         for value in virtual_pools {
             let settings: PoolConfig = serde_json::from_value(value)
                 .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
@@ -2035,26 +2033,8 @@ impl SchedulerPersistenceStore {
             };
             // Capacity waits follow Settings even before the first control-plane sync.
             let vp = PoolConfig {
-                id: settings.id,
-                slug: settings.slug,
-                name: settings.name,
-                enabled: true,
-                exclusive_members: false,
-                provider_scope: settings.provider_scope,
-                main_pool: MainPoolKind::from_provider_scope(settings.provider_scope),
-                sort_order: 10_000,
-                intra_tier_strategy: settings.intra_tier_strategy,
-                queue_max: settings.queue_max,
-                queue_wait_ms: settings.queue_wait_ms,
-                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-                reject_foreign_session: None,
-                unbound_idle_first_window_seconds: settings.unbound_idle_first_window_seconds,
-                system_prompt_mode: settings.system_prompt_mode,
-                machine_sticky_enabled: settings.provider_scope != ProviderScope::Google,
-                session_sticky_enabled: settings.session_sticky_enabled,
-                session_ttl_seconds: settings.session_ttl_seconds,
                 members,
-                ..Default::default()
+                ..settings
             };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
@@ -2194,6 +2174,7 @@ async fn query_scheduler_pool_rows(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResolvedRoutingStrategies {
+    mixed: IntraTierStrategy,
     global: IntraTierStrategy,
     codex: IntraTierStrategy,
     gemini: IntraTierStrategy,
@@ -2211,18 +2192,30 @@ fn parse_main_pool_strategy(raw: Option<&Value>) -> Option<IntraTierStrategy> {
 }
 
 fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
-    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
-        .unwrap_or(IntraTierStrategy::Balanced);
-    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
-    let gemini =
-        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     let idle_first_window_seconds = routing
         .pointer("/pool/unbound_idle_first_window_seconds")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
         .unwrap_or(300);
+    if routing.get("vendors").is_some() {
+        let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(routing);
+        let strategy = |scope| parse_intra_tier_strategy(defaults.strategy_for_scope(scope));
+        return ResolvedRoutingStrategies {
+            global: strategy("anthropic"),
+            codex: strategy("openai"),
+            gemini: strategy("google"),
+            mixed: strategy("mixed"),
+            idle_first_window_seconds,
+        };
+    }
+    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
+        .unwrap_or(IntraTierStrategy::Balanced);
+    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
+    let gemini =
+        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     ResolvedRoutingStrategies {
+        mixed: global,
         global,
         codex,
         gemini,
@@ -2240,9 +2233,8 @@ fn resolve_db_pool_intra_tier_strategy(
         return match scope {
             ProviderScope::Openai => strategies.codex,
             ProviderScope::Google => strategies.gemini,
-            ProviderScope::Anthropic | ProviderScope::Api | ProviderScope::Mixed => {
-                strategies.global
-            }
+            ProviderScope::Anthropic => strategies.global,
+            ProviderScope::Api | ProviderScope::Mixed => strategies.mixed,
         };
     }
     parse_intra_tier_strategy(raw)
@@ -2359,6 +2351,8 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
 /// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
 /// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
 pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
+    let projected = vm2_core::routing::vendors::project(routing, "anthropic");
+    let routing = &projected;
     let raw = routing.get("credential_health").and_then(Value::as_object);
     let parse_mode = |key: &str| -> CredentialHealthMode {
         match raw

@@ -61,8 +61,8 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 
 本地只跑改动涉及的检查：
 
-- Rust（`scheduler/`，主线优先）：`npm run test:rust`（启用 `mise` + `mr-boxington` 后自动按 `scheduler/mise.toml` 锁定 `1.86.0` 并复用共享缓存，勿设 `CARGO_TARGET_DIR`；未装 `mise` 时用 `cargo +1.86.0`）。
-- 后端（Node 控制面）：`npm run test:ci`（6 文件核心集）、`npm run test:contracts`（契约与归属门禁）、`npm run test:db`（PG18 + Redis 数据层），加上本次改动的测试文件（`npm run test:unit -- <名称>`）。
+- Rust（`crates/`，主线）：`npm run test:rust`，或只跑改动的包 `cargo test --locked -p <包名>`（用 `mise` 时自动复用共享缓存，勿设 `CARGO_TARGET_DIR`）。
+- 脚本、契约、镜像与 Python 宿主：`npm run test:repo`（跑 `test/unit/` 整个目录）和 `npm run test:contracts`（契约与归属门禁）；单个文件用 `node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称>`。
 - 前端：`pnpm -C web test:ci`（5 文件核心集），加上改动的测试文件；改了类型或构建配置时跑 `pnpm -C web build`。
 - Go：只在改动的模块里跑 `go test ./...`。
 - 只改文档时不跑业务测试。格式化只处理改过的文件，见 [FORMAT.md](FORMAT.md)。
@@ -114,7 +114,7 @@ hotfix 发版时把第 1–2 步换成 `hotfix/<slug>` → `main`，第 3 步之
 
 **改动范围**
 - 只改任务需要的文件，不顺手重构、改名或格式化无关代码。
-- **架构演进边界**：Node 旧调度残余、协议转换与整流链、旧风控前置及控制面本地缓存业务代码已归为 Legacy（计划在 `1.5.15` / `v1.5.150` 系列版本之后下线），早期 Legacy 实验 `protofront/` 已从仓库移除；Go `worker/`（`kin-worker`/`kin-egress`/`kin-slot-gate`）为长期保留的基础设施模块，新核心能力优先在 Rust 侧演进。
+- **架构演进边界**：控制面与推理数据面只有 Rust 实现（`crates/`）；Node 实现只保留在 `legacy-node` 分支；Go `worker/`（`kin-worker`/`kin-egress`/`kin-slot-gate`）仍在使用，新能力在 Rust 侧实现。
 - 新抽象至少被复用两次才建；不写没人要求的配置项或防御代码。
 - 修 bug 先复现、再修根因；不靠重试、默认值、吞异常或改测试让检查变绿。
 

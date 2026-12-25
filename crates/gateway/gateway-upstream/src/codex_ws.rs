@@ -28,9 +28,7 @@ use crate::error::GatewayError;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use bytes::{BufMut, Bytes, BytesMut};
-use gateway_platform::codex_oauth::{
-    CodexKernelEnvelope, assemble_codex_outbound_headers, is_managed_codex_header,
-};
+use gateway_platform::codex_oauth::{CodexKernelEnvelope, assemble_codex_outbound_headers};
 use http::header::{CONNECTION, HOST, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::Empty;
@@ -133,7 +131,6 @@ struct SessionTransport {
 enum TransportState {
     WebSocket { failures: u32 },
     Cooldown { since: Instant, duration: Duration },
-    Http,
 }
 
 impl SessionTransport {
@@ -206,12 +203,6 @@ impl CodexSessionTransportRecovery {
             }
             true
         })
-    }
-
-    pub fn disable_websocket(&self, key: &str) {
-        self.update_at(key, Instant::now(), |session| {
-            session.state = TransportState::Http;
-        });
     }
 
     pub fn websocket_succeeded(&self, key: &str) {
@@ -1552,92 +1543,6 @@ impl CodexDirectWsHttpTransport {
             HeaderValue::from_static("http-sse"),
         );
         let body = spawn_reqwest_channel_stream(resp, stream_idle_timeout, cancel);
-        Ok(CodexUpstreamResponse {
-            status,
-            headers,
-            body,
-        })
-    }
-
-    /// Dispatches `/v1/images/generations` or `/v1/images/edits` directly (JSON or `stream: true` SSE),
-    /// stripping managed downstream headers and preserving image quota headers verbatim.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct WS/HTTP transport dispatch takes explicit URL, credentials, envelope, timeouts, and cancel token"
-    )]
-    pub async fn dispatch_images_direct(
-        &self,
-        base_url: &str,
-        path: &str,
-        access_token: Option<&str>,
-        chatgpt_account_id: Option<&str>,
-        inbound_headers: &HeaderMap,
-        body_bytes: Bytes,
-        first_byte_timeout: Duration,
-        stream_idle_timeout: Duration,
-    ) -> Result<CodexUpstreamResponse, GatewayError> {
-        let base = base_url.trim_end_matches('/');
-        let rel = if path.starts_with('/') {
-            path
-        } else {
-            "/v1/images/generations"
-        };
-        let url = format!("{base}{rel}");
-        let mut req = self
-            .http
-            .post(&url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::USER_AGENT,
-                gateway_platform::codex_oauth::DEFAULT_CODEX_USER_AGENT,
-            )
-            .header(
-                "originator",
-                gateway_platform::codex_oauth::DEFAULT_CODEX_ORIGINATOR,
-            )
-            .header(
-                "version",
-                gateway_platform::codex_oauth::DEFAULT_CODEX_VERSION,
-            )
-            .body(body_bytes);
-
-        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let auth = if tok.starts_with("Bearer ") {
-                tok.to_owned()
-            } else {
-                format!("Bearer {tok}")
-            };
-            req = req.header(http::header::AUTHORIZATION, auth);
-        }
-        if let Some(acct) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header("chatgpt-account-id", acct);
-        }
-        for (name, value) in inbound_headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if is_managed_codex_header(&lower)
-                || matches!(
-                    lower.as_str(),
-                    "host" | "content-length" | "content-type" | "connection" | "transfer-encoding"
-                )
-            {
-                continue;
-            }
-            if matches!(
-                lower.as_str(),
-                "x-codex-image-turn-id" | "x-codex-turn-metadata" | "accept"
-            ) {
-                req = req.header(name.clone(), value.clone());
-            }
-        }
-
-        let resp = timeout(first_byte_timeout, req.send())
-            .await
-            .map_err(|_| GatewayError::Upstream("codex images first-byte timeout".to_owned()))?
-            .map_err(|e| GatewayError::Upstream(format!("codex images send: {e}")))?;
-
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = spawn_reqwest_channel_stream(resp, stream_idle_timeout, None);
         Ok(CodexUpstreamResponse {
             status,
             headers,

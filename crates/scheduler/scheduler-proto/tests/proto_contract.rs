@@ -822,6 +822,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         (RestrictReason::KernelBusy, r#""kernel_busy""#),
         (RestrictReason::RateLimited429, r#""rate_limited_429""#),
         (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
+        (RestrictReason::Quota7dExhausted, r#""quota_7d_exhausted""#),
         (
             RestrictReason::NewSessionsBlocked,
             r#""new_sessions_blocked""#,
@@ -920,6 +921,9 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     assert_eq!(omitted.quota_override, None);
     assert_eq!(omitted.active_hours_window, None);
     assert_eq!(omitted.model_allowlist, None);
+    // A sender that predates the OAuth-rotation fields must still parse.
+    assert_eq!(omitted.credential_rotated_at_ms, None);
+    assert_eq!(omitted.attempt_started_at_ms, None);
     let omitted_val = serde_json::to_value(&omitted).unwrap();
     for k in [
         "quota_reset_5h_at_ms",
@@ -1372,4 +1376,31 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
     )
     .unwrap();
     assert_eq!(legacy_live.quota_reset_7d_at_ms, None);
+}
+
+#[test]
+fn oauth_rotation_fields_round_trip_and_omit_when_unset() {
+    let unset: NodeTelemetryUpdate =
+        serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    let unset_val = serde_json::to_value(&unset).unwrap();
+    for k in ["credential_rotated_at_ms", "attempt_started_at_ms"] {
+        assert!(
+            unset_val.get(k).is_none(),
+            "unset key {k} must not serialize"
+        );
+    }
+
+    let set: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "credential_rotated_at_ms": 1798045266581,
+            "attempt_started_at_ms": 1798045244722
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(set.credential_rotated_at_ms, Some(1_798_045_266_581));
+    assert_eq!(set.attempt_started_at_ms, Some(1_798_045_244_722));
+    let set_val = serde_json::to_value(&set).unwrap();
+    assert_eq!(set_val["credential_rotated_at_ms"], 1_798_045_266_581u64);
+    assert_eq!(set_val["attempt_started_at_ms"], 1_798_045_244_722u64);
 }

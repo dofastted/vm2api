@@ -1334,15 +1334,14 @@ pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fres
     );
 }
 
-pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot()
- {
+pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
     use scheduler_core::ManualClock;
 
     let clock = Arc::new(ManualClock::new(1_790_000_000_000));
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
 
     let pool = PoolConfig {
-        id: CompactString::const_new("p_held_seats"),
+        id: CompactString::const_new("p_idle"),
         intra_tier_strategy: IntraTierStrategy::Balanced,
         session_sticky_enabled: true,
         session_ttl_seconds: 3_600,
@@ -1358,7 +1357,7 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         ..Default::default()
     };
     eng.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep_held"),
+        controller_epoch: CompactString::const_new("ep_idle"),
         role: Role::Leader,
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
@@ -1380,17 +1379,12 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         ..Default::default()
     });
 
-    // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
+    // 1. Three serial sessions finish on a1, a2 and a3.
     let mut assigned = Vec::new();
     for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
         clock.advance_ms(1_000);
         let acq = eng
-            .acquire(req(
-                &format!("r_{idx}"),
-                "p_held_seats",
-                "claude-sonnet-4-6",
-                sid,
-            ))
+            .acquire(req(&format!("r_{idx}"), "p_idle", "claude-sonnet-4-6", sid))
             .await
             .unwrap();
         assigned.push((sid.to_string(), acq.selected_node.node_key.clone()));
@@ -1399,32 +1393,18 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         });
         release_ok(&eng, &acq.lease_id);
     }
-    let unique_nodes: std::collections::HashSet<_> =
-        assigned.iter().map(|(_, nk)| nk.clone()).collect();
-    assert_eq!(
-        unique_nodes.len(),
-        3,
-        "each session must take a distinct free seat"
-    );
-    assert!(!unique_nodes.contains("claude_vm:t7"));
-
-    // live_snapshot MUST report all 3 held seats (active_sessions=1, inflight=0, held_until_ms=Some).
-    let snap = eng.live_snapshot();
-    for (_, nk) in &assigned {
-        let node_live = snap.nodes.iter().find(|n| n.node_key == *nk).unwrap();
-        assert_eq!(
-            node_live.active_sessions, 1,
-            "held seat must count as occupied"
-        );
-        assert_eq!(node_live.sessions.len(), 1);
-        assert_eq!(node_live.sessions[0].inflight, 0);
-        assert!(node_live.sessions[0].held_until_ms.is_some());
+    let homes: std::collections::HashSet<_> = assigned.iter().map(|(_, nk)| nk.clone()).collect();
+    assert_eq!(homes.len(), 3);
+    assert!(!homes.contains("claude_vm:t7"));
+    for node in &eng.live_snapshot().nodes {
+        assert_eq!(node.active_sessions, 0, "an idle session takes no seat");
+        assert!(node.sessions.is_empty());
     }
 
-    // 2. Refresh s1 so s2 becomes the oldest idle held seat (LRU).
+    // 2. s1 returns to its home.
     clock.advance_ms(1_000);
     let s1_turn2 = eng
-        .acquire(req("r_s1_t2", "p_held_seats", "claude-sonnet-4-6", "s1"))
+        .acquire(req("r_s1_t2", "p_idle", "claude-sonnet-4-6", "s1"))
         .await
         .unwrap();
     assert_eq!(s1_turn2.selected_node.node_key, assigned[0].1);
@@ -1434,64 +1414,47 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
     });
     release_ok(&eng, &s1_turn2.lease_id);
 
-    // 3. 4th fresh session arrives while all Tier-10 seats are idle-held:
-    //    MUST evict s2's seat (oldest idle held seat in Tier 10), NEVER spilling to Tier 7!
-    clock.advance_ms(1_000);
-    let s4 = eng
-        .acquire(req("r_s4", "p_held_seats", "claude-sonnet-4-6", "s4"))
-        .await
-        .unwrap();
-    assert_eq!(
-        s4.selected_node.node_key, assigned[1].1,
-        "4th session must evict global LRU idle held seat (s2's node) inside Tier 10"
+    // 3. New sessions use the free seats of tier 10, never tier 7.
+    let mut held = Vec::new();
+    for sid in ["s4", "s5"] {
+        clock.advance_ms(1_000);
+        let lease = eng
+            .acquire(req(&format!("r_{sid}"), "p_idle", "claude-sonnet-4-6", sid))
+            .await
+            .unwrap();
+        assert!(homes.contains(&lease.selected_node.node_key));
+        held.push(lease);
+    }
+    assert_ne!(
+        held[0].selected_node.node_key,
+        held[1].selected_node.node_key
     );
-    eng.commit(CommitRequest {
-        lease_id: s4.lease_id.clone(),
-    });
-    // Keep s4 IN-FLIGHT! Now s4's seat is actively in-flight and MUST NOT be evicted.
 
-    // 4. 5th fresh session arrives while s4 is in-flight: must evict s3's idle held seat (oldest remaining).
+    // 4. An old session whose home is busy borrows another account and keeps its pin.
+    let (sid, home) = assigned
+        .iter()
+        .find(|(_, nk)| *nk == held[0].selected_node.node_key)
+        .unwrap();
     clock.advance_ms(1_000);
-    let s5 = eng
-        .acquire(req("r_s5", "p_held_seats", "claude-sonnet-4-6", "s5"))
+    let spill = eng
+        .acquire(req("r_spill", "p_idle", "claude-sonnet-4-6", sid))
         .await
         .unwrap();
-    assert_eq!(
-        s5.selected_node.node_key, assigned[2].1,
-        "active in-flight seat must never be evicted; must evict next oldest idle seat (s3's node)"
-    );
+    assert_ne!(spill.selected_node.node_key, *home);
+    assert!(spill.keep_session_pin);
     eng.commit(CommitRequest {
-        lease_id: s5.lease_id.clone(),
+        lease_id: spill.lease_id.clone(),
     });
-    release_ok(&eng, &s5.lease_id);
-
-    // 5. While s4 still occupies s2's original home node in-flight, s2 returns:
-    //    transient busy spill MUST borrow a stand-in WITHOUT overwriting s2's home pin (`keep_session_pin=true`).
+    release_ok(&eng, &spill.lease_id);
+    release_ok(&eng, &held[0].lease_id);
     clock.advance_ms(1_000);
-    let s2_busy_spill = eng
-        .acquire(req("r_s2_spill", "p_held_seats", "claude-sonnet-4-6", "s2"))
+    let back = eng
+        .acquire(req("r_home", "p_idle", "claude-sonnet-4-6", sid))
         .await
         .unwrap();
-    assert_ne!(s2_busy_spill.selected_node.node_key, assigned[1].1);
-    assert!(
-        s2_busy_spill.keep_session_pin,
-        "transient busy spill must keep home pin as temporary stand-in"
-    );
-    eng.commit(CommitRequest {
-        lease_id: s2_busy_spill.lease_id.clone(),
-    });
-    release_ok(&eng, &s2_busy_spill.lease_id);
-
-    // Once s4 finishes, s2's next turn returns to its home node (evicting s4's idle hold)!
-    release_ok(&eng, &s4.lease_id);
-    clock.advance_ms(1_000);
-    let s2_home = eng
-        .acquire(req("r_s2_home", "p_held_seats", "claude-sonnet-4-6", "s2"))
-        .await
-        .unwrap();
-    assert_eq!(s2_home.selected_node.node_key, assigned[1].1);
-    assert_eq!(s2_home.explain.affinity.why, Some(AffinityWhy::SessionHit));
-    release_ok(&eng, &s2_home.lease_id);
+    assert_eq!(back.selected_node.node_key, *home);
+    assert_eq!(back.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &back.lease_id);
 }
 
 // ---------------------------------------------------------------------------------------------

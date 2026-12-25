@@ -103,7 +103,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let crag_usage = gateway_ir::FlatUsage {
         input_tokens: Some(120),
@@ -169,7 +168,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     record_usage_and_billing_standalone(
         Some(&test_engine),
@@ -233,7 +231,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     record_usage_and_billing_standalone(
         Some(&test_engine),
@@ -1189,7 +1186,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1259,7 +1255,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1302,7 +1297,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1350,7 +1344,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: pt_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1408,7 +1401,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1448,7 +1440,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1489,7 +1480,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1584,7 +1574,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1818,7 +1807,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1963,7 +1951,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -2069,7 +2056,6 @@ pub(super) fn client_cancel_drop_guard_persists_499_only_when_armed_and_dispatch
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Disarmed guard must NOT emit a 499 row.
@@ -2403,7 +2389,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2465,7 +2450,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2587,7 +2571,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2634,7 +2617,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2672,7 +2654,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2839,7 +2820,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -3192,7 +3172,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -3297,7 +3276,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3429,7 +3407,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
         raw_body: Bytes::from_static(b"{}"),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Disconnected AFTER observing real non-zero usage + persona hide deduction.
@@ -3720,7 +3697,6 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
         raw_body: Bytes::from(serde_json::to_vec(&inbound).unwrap()),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let mut extra = ExtraBillingUsage::default();
     extra.merge_from_json(&json!({
@@ -3836,7 +3812,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
         raw_body: Bytes::from_static(b"{}"),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Observed usage + persona_hide deducted & billed on Drop.
@@ -4195,7 +4170,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     let wait_for_delta = |auth_store: &Arc<CaptureBillingAuthStore>| {
@@ -4758,7 +4732,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5206,7 +5179,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1a. Non-streaming (native Anthropic JSON) -> persists PASS_INTERCEPT
@@ -5240,7 +5212,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5285,7 +5256,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5395,7 +5365,6 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let usage = FlatUsage {
         input_tokens: Some(100_000),

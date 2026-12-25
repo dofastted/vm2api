@@ -58,12 +58,12 @@ use scheduler_proto::{
 use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::mpsc;
+use vm2_panel::routing::config::{ROUTING_FILE_WRITE_LOCK, read_routing_for_update};
 
 const MAX_PANEL_BODY_BYTES: usize = 2 * 1024 * 1024;
-static ROUTING_FILE_WRITE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
 /// True when `path` belongs to the standalone `/v1/google-ai-plan/*` (or `/google-ai-plan/*`) prefix.
 pub fn is_standalone_google_ai_plan_path(path: &str) -> bool {
@@ -655,7 +655,9 @@ async fn handle_native_interactions_inner(
         );
     };
 
-    let routing_snap = dp.fleet_store.routing();
+    let routing_snap = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "google");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let req_deadline =
@@ -768,7 +770,31 @@ async fn handle_native_interactions_inner(
             return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
         }
     };
-    let rewritten_body = Bytes::from(rewritten_bytes);
+    let (mut redaction, rewritten_body) =
+        match crate::native_redaction::NativeRedaction::prepare_bytes(
+            &routing_snap.raw,
+            rewritten_bytes,
+        ) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    503,
+                    "redaction_failed_closed",
+                    "Google Interactions redaction failed",
+                );
+            }
+        };
 
     if !api_key.allows_model(spec.id) {
         if let Some(reservation) = rpm_reservation {
@@ -1000,13 +1026,20 @@ async fn handle_native_interactions_inner(
                         }
                     }
                     let (summary, _) = summarize_schedule_error(&sched_err);
-                    let msg = strict_pool_google_ai_plan_exhausted_hint(
+                    let hint = strict_pool_google_ai_plan_exhausted_hint(
                         dp,
                         pool_binding_mode,
                         &sched_err,
-                    )
-                    .map(|hint| format!("{hint} ({summary})"))
-                    .unwrap_or(summary);
+                    );
+                    if hint.is_none()
+                        && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                    {
+                        tracing::warn!(error_code = sched_err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+                        return crate::proxy::pool_busy_response(WireProtocol::Gemini, sec);
+                    }
+                    let msg = hint
+                        .map(|hint| format!("{hint} ({summary})"))
+                        .unwrap_or(summary);
                     return localized_error_response(
                         WireProtocol::Gemini,
                         sched_err.http_status_code(),
@@ -1204,6 +1237,9 @@ async fn handle_native_interactions_inner(
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
                                         if let Some(inter) = ev.get_mut("interaction") {
+                                            // Prompt masking must also see injected text that
+                                            // matched a vendor redaction rule on the way out.
+                                            redaction.restore(inter);
                                             prompt_mask.interaction(inter);
                                             *usage_tuple = extract_interactions_usage(inter);
                                             *final_interaction = Some(inter.clone());
@@ -1448,7 +1484,15 @@ async fn handle_native_interactions_inner(
                     let mut downstream_closed = false;
 
                     'stream: loop {
-                        let chunk = up_resp.body.next_chunk().await;
+                        // A silent upstream must not keep the lease of a client that left.
+                        let chunk = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                downstream_closed = true;
+                                break;
+                            }
+                            chunk = up_resp.body.next_chunk() => chunk,
+                        };
                         let eof = chunk.is_none();
                         let batch = match chunk {
                             Some(Ok(bytes)) => frames.push(&bytes),
@@ -1462,7 +1506,7 @@ async fn handle_native_interactions_inner(
                             upstream_chunk_err = true;
                             break;
                         };
-                        for frame in batch {
+                        for frame in batch.into_iter().flat_map(|frame| redaction.frames(frame)) {
                             let Ok(bytes) = prompt_mask.frame(frame, |ev| {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
@@ -2218,20 +2262,24 @@ async fn handle_panel_put_config(
     // Serialize routing.json read-modify-write and target the authoritative `routing.json`
     // (`RuntimeViewStore::routing_file_path()` -> `KIN_ROUTING_FILE` -> `<project_root>/config/routing.json`,
     // falling back to legacy `<project_root>/src/config/routing.json` when only the legacy file exists).
-    let _write_guard = ROUTING_FILE_WRITE_LOCK.lock().await;
+    let _write_guard = ROUTING_FILE_WRITE_LOCK.lock();
     let routing_path = resolve_routing_file_path(state, dp);
-    let mut root = if routing_path.is_file() {
-        std::fs::read_to_string(&routing_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
-    } else {
-        let mem_raw = dp.fleet_store.routing().raw.clone();
-        if mem_raw.is_object() {
-            mem_raw
-        } else {
-            json!({})
+    let mut root = match read_routing_for_update(&routing_path) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            let mem_raw = dp.fleet_store.routing().raw.clone();
+            if mem_raw.is_object() {
+                mem_raw
+            } else {
+                json!({})
+            }
+        }
+        Err(e) => {
+            return panel_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("read routing.json failed: {e}"),
+            );
         }
     };
 

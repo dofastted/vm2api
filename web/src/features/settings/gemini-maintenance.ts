@@ -106,9 +106,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
   gemini_host_bundle_outdated:
-    '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 → Gemini 维护」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
-  gemini_maintenance_bundle_outdated:
-    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，同步前不能安装、修复或更新 CRAGGemini；请到「设置 › Google › 宿主」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -147,7 +145,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_google_not_tested:
     '本地自检不含 Google 账号资格与真实推理，请在下方手动试聊验证',
   gemini_oauth_tools_missing:
-    '宿主机缺少必需运行工具（node/ip/nft/setpriv/bwrap/curl/openvt 等）',
+    '宿主机缺少必需运行工具（ip/nft/setpriv/bwrap/curl/openvt 等）',
   gemini_release_redemption_required: '当前签名版本需要完成 CRAG 兑换激活',
   gemini_maintenance_downgrade_blocked:
     '目标版本低于当前已安装版本，不会自动降级；如需退回上一版请使用回滚',
@@ -208,11 +206,11 @@ export function geminiMaintenanceCodeLabel(
 
 export function geminiMaintenanceErrorMessage(code?: string | null) {
   if (!code)
-    return '宿主未返回错误代码，请前往「设置 → Gemini 维护」查看诊断结果。'
+    return '宿主未返回错误代码，请前往「设置 › Google › 宿主」查看诊断结果。'
   const label = geminiMaintenanceCodeLabel(code)
   return label
     ? `${label}。`
-    : `操作失败（${code}），请前往「设置 → Gemini 维护」查看诊断结果。`
+    : `操作失败（${code}），请前往「设置 › Google › 宿主」查看诊断结果。`
 }
 
 export type MaintenanceSubmitErrorView = {
@@ -325,8 +323,7 @@ cd ${dir}
 if [[ -e .git || -L .git ]]; then
   if ! version=$(git show HEAD:VERSION) || [[ "\${version#v}" != "${cleanVer}" ]] ||
      ! git diff --quiet HEAD -- VERSION deploy/install.sh deploy/payload.json "deploy/gemini*" \\
-       "scripts/*gemini*" scripts/fetch-artifact-grant.mjs "legacy/scripts/*gemini*" \\
-       legacy/node/src/lib/gemini src/lib/gemini src/lib/admin/artifact-grant.mjs; then
+       "scripts/*gemini*"; then
     echo "无法确认宿主源码与控制面一致，请先同步 v${cleanVer} 源码再重试。" >&2
     exit 1
   fi
@@ -350,7 +347,6 @@ export function isGeminiHostBundleOutdated(
     snapshot.checks.some(
       (item) =>
         item.code === 'gemini_host_bundle_outdated' ||
-        item.code === 'gemini_maintenance_bundle_outdated' ||
         (item.id === 'host_bundle' && item.state !== 'pass')
     )
   ) {
@@ -361,6 +357,53 @@ export function isGeminiHostBundleOutdated(
     snapshot.control_plane_version
   )
   return cmp !== null && cmp < 0
+}
+
+export type GeminiHostUpgradeHint =
+  | { kind: 'outdated'; hostVersion: string | null; command: string | null }
+  | { kind: 'unknown'; reason: 'service' | 'status' | 'version' }
+
+/**
+ * What the panel upgrade result has to say about the Google host: nothing when
+ * it is current or was never installed, and never "run this" on a guess.
+ */
+export function geminiHostUpgradeHint(
+  status: MaintenanceStatus | undefined,
+  failed: boolean
+): GeminiHostUpgradeHint | null {
+  if (!status) return failed ? { kind: 'unknown', reason: 'status' } : null
+  if (!status.available) {
+    // No field: an older control plane (rollback), or a failure other than a
+    // missing service on a host that does not say whether it was installed.
+    if (status.host_installed === undefined) {
+      return status.code === 'gemini_maintenance_unavailable' ||
+        status.code === 'maintenance_endpoint_missing' ||
+        status.code === 'gemini_maintenance_unsupported_platform'
+        ? null
+        : { kind: 'unknown', reason: 'status' }
+    }
+    return status.host_installed === false
+      ? null
+      : { kind: 'unknown', reason: 'service' }
+  }
+  const { host_bundle_version: host, control_plane_version: control } = status
+  if (!status.service.installed && status.payload.state === 'not_configured') {
+    return null
+  }
+  if (isGeminiHostBundleOutdated(status)) {
+    return {
+      kind: 'outdated',
+      hostVersion: host ?? null,
+      // Without the real directory there is no command to copy. With it, an
+      // image install downloads the matching installer before running it.
+      command: status.install_dir
+        ? buildGeminiHostUpgradeCommand(control, status.install_dir)
+        : null,
+    }
+  }
+  return compareGeminiVersions(host, control) === null
+    ? { kind: 'unknown', reason: 'version' }
+    : null
 }
 
 export const maintenanceActionLabels = {
@@ -435,7 +478,13 @@ export type MaintenanceSnapshot = {
 
 export type MaintenanceStatus =
   | MaintenanceSnapshot
-  | { available: false; bootstrap_required: boolean; code: string }
+  | {
+      available: false
+      bootstrap_required: boolean
+      code: string
+      /** Only with `gemini_maintenance_unavailable`; `null` = unreadable. */
+      host_installed?: boolean | null
+    }
 
 export const maintenanceQueryOptions = queryOptions({
   queryKey: ['panel', 'gemini-maintenance'] as const,

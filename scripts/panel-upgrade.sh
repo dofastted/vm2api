@@ -57,7 +57,8 @@ SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
   echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
   echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
-  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Migrate to PG18 + Redis 8, step 1: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251" >&2
+  echo "  step 2: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade" >&2
   echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
   exit 78
 fi
@@ -67,9 +68,59 @@ compose() {
     --project-directory "$ROOT" --project-name "$PROJECT" "$@"
 }
 
+# The ops subcommands of kin-gateway replace the Node helpers. An older binary boots a whole
+# gateway on an unknown word, so look for a marker in it instead of trying one. Ask again after
+# the container is replaced: either side of an upgrade (or a downgrade) may be the old one.
+GATEWAY_CLI=/opt/vm2api/image-bin/kin-gateway
+has_ops_cli() {
+  docker exec "$CONTAINER" sh -c "test -x $GATEWAY_CLI && LC_ALL=C grep -qaF KIN_UPDATE_CRAG_CORE_WAIT_MS $GATEWAY_CLI" >/dev/null 2>&1
+}
+
+# A target image without Node carries node-free. Ask it, with this deployment's environment,
+# whether a setting still asks for Node, before the running control plane is replaced. Images
+# that ship Node are not asked, and only the refusal (78) stops the upgrade.
+NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
+node_preflight() {
+  rc=0
+  compose run --rm --no-deps -T --entrypoint sh vm2api -c "$NODE_PREFLIGHT" </dev/null || rc=$?
+  [ "$rc" != 78 ] || exit 78
+  [ "$rc" = 0 ] || echo "Could not check the target image for old Node settings (exit $rc); continuing" >&2
+}
+
+# The .mjs helper of an image that predates the subcommands. Delete once switching to or from
+# v2.0.253 and older is no longer supported.
+ops_script() {
+  for script in "/opt/vm2api/legacy/scripts/$1.mjs" "/opt/vm2api/scripts/$1.mjs"; do
+    if docker exec "$CONTAINER" test -f "$script" >/dev/null 2>&1; then
+      echo "$script"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The command that runs a helper in the container (split on purpose: no part has a space).
+ops_command() {
+  if [ "$OPS_CLI" = yes ]; then
+    echo "$GATEWAY_CLI $1"
+  else
+    script=$(ops_script "$1") || return 1
+    echo "node $script"
+  fi
+}
+
 # Use the HTTP server's kernel client, so this also catches auth/protocol regressions.
 # Busy kernels may have no idle slots; process health still has to survive the update.
 probe() {
+  if has_ops_cli; then
+    docker exec "$CONTAINER" "$GATEWAY_CLI" upgrade-probe "$@"
+  else
+    node_probe "$@"
+  fi
+}
+
+# The same check for an image without `upgrade-probe`.
+node_probe() {
   docker exec "$CONTAINER" node --input-type=module -e '
     const [mode, target, baseline = "[]"] = process.argv.slice(1)
     const port = process.env.PORT || "8787"
@@ -321,6 +372,7 @@ if [ -e .git ]; then
     fi
     compose build vm2api
   )
+  node_preflight
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
@@ -328,18 +380,18 @@ else
   # Stage the target for Compose without pinning a failed upgrade in .env.
   export VM2API_IMAGE_TAG="$IMAGE_TAG"
   compose pull vm2api
+  node_preflight
   # Image upgrades do not refresh Compose files. Add only the bind missing
   # from the effective configuration; leave operator files and mounts alone.
   CONFIG=$(compose config --format json vm2api)
-  HAS_CRAG_BIND=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" node -e '
-    try {
-      const { volumes = [] } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).services.vm2api
-      console.log(volumes.some(({ target }) => target === "/run/crag-host-machine-id") ? "yes" : "no")
-    } catch {
-      console.error("Could not inspect the vm2api Compose mounts")
-      process.exit(1)
-    }
-  ')
+  HAS_CRAG_BIND=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" python3 -c '
+import json, sys
+try:
+    volumes = json.load(sys.stdin)["services"]["vm2api"].get("volumes") or []
+    print("yes" if any(v.get("target") == "/run/crag-host-machine-id" for v in volumes) else "no")
+except Exception:
+    sys.exit("Could not inspect the vm2api Compose mounts")
+')
   unset CONFIG
   if [ "$HAS_CRAG_BIND" = no ]; then
     # Keep the overlay on disk: Compose records its path for later panel upgrades.
@@ -419,72 +471,65 @@ while [ "$attempt" -lt 45 ]; do
     if [ ! -e .git ]; then
       INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-dofastted/vm2api}/$TAG/deploy/install.sh"
       INSTALLER_NEW=""
-      if mkdir -p deploy && INSTALLER_NEW=$(mktemp "deploy/.install.sh.XXXXXX") && docker exec "$CONTAINER" node -e '
-        fetch(process.argv[1], { signal: AbortSignal.timeout(60000) })
-          .then(async (res) => {
-            const body = await res.text()
-            if (!res.ok || !body.startsWith("#!/usr/bin/env bash")) throw new Error(`HTTP ${res.status}`)
-            process.stdout.write(body)
-          })
-          .catch((error) => { console.error(String(error)); process.exit(1) })
-      ' "$INSTALLER_URL" > "$INSTALLER_NEW" && chmod 755 "$INSTALLER_NEW" && mv -f "$INSTALLER_NEW" deploy/install.sh; then
+      if mkdir -p deploy && INSTALLER_NEW=$(mktemp "deploy/.install.sh.XXXXXX") && docker exec "$CONTAINER" python3 -c '
+import sys, urllib.request
+try:
+    body = urllib.request.urlopen(sys.argv[1], timeout=60).read()
+    if not body.startswith(b"#!/usr/bin/env bash"):
+        raise ValueError("not an installer script")
+    sys.stdout.buffer.write(body)
+except Exception as error:
+    sys.exit(str(error))
+' "$INSTALLER_URL" > "$INSTALLER_NEW" && chmod 755 "$INSTALLER_NEW" && mv -f "$INSTALLER_NEW" deploy/install.sh; then
         echo "Refreshed deploy/install.sh to $TAG"
       else
         [ -z "$INSTALLER_NEW" ] || rm -f "$INSTALLER_NEW"
         echo "WARNING: could not refresh deploy/install.sh to $TAG; download $INSTALLER_URL before running prepare-gemini" >&2
       fi
     fi
+    OPS_CLI=no
+    ! has_ops_cli || OPS_CLI=yes
     # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
-    if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
-      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+    crag_os_sync() {
+      if [ "$OPS_CLI" = yes ]; then
+        docker exec "$CONTAINER" "$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned "$@"
+      else
+        docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned "$@"
+      fi
+    }
+    if [ "$ARCH" = amd64 ] && { [ "$OPS_CLI" = yes ] || docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; }; then
+      if ! crag_os_sync --check >/dev/null 2>&1; then
         echo "Syncing crag-debian13 OS assets..."
-        if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned; then
-          echo "WARNING: crag-debian13 OS asset sync reported an error; retry via fetch-payload.mjs --crag-debian13" >&2
+        if ! crag_os_sync; then
+          echo "WARNING: crag-debian13 OS asset sync reported an error; retry with install.sh crag-os-sync" >&2
         fi
       fi
     fi
     # Sync CRAG kernel and native Claude Code across slots (hits local cache when
     # the upgraded image already unpacked the pinned release) before fleet-services.
-    UPDATE_CRAG_SCRIPT=""
-    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/update-crag.mjs >/dev/null 2>&1; then
-      UPDATE_CRAG_SCRIPT=/opt/vm2api/legacy/scripts/update-crag.mjs
-    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
-      UPDATE_CRAG_SCRIPT=/opt/vm2api/scripts/update-crag.mjs
-    fi
-    if [ -z "$UPDATE_CRAG_SCRIPT" ]; then
+    if ! UPDATE_CRAG=$(ops_command update-crag); then
       echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
     elif [ "$ARCH" = amd64 ]; then
       echo "Syncing CRAG kernel and native Claude Code across slots..."
-      if ! docker exec "$CONTAINER" node "$UPDATE_CRAG_SCRIPT" /opt/vm2api; then
-        echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or update-crag.mjs" >&2
+      if ! docker exec "$CONTAINER" $UPDATE_CRAG /opt/vm2api; then
+        echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or install.sh crag-update" >&2
       fi
     fi
     # Slot payloads through the new server (it alone holds the cluster links):
     # local slots take the new kernel/cli-node files, node slots move onto a
-    # rebuilt slot image, then every slot restarts kin-worker/kin-egress.
+    # rebuilt slot image, then exit helpers running an older program are
+    # rebuilt one at a time.
     # Older control-plane images may not carry the helper yet; retry on the
     # next image update instead of invalidating an otherwise verified upgrade.
-    FLEET_SERVICES_SCRIPT=""
-    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
-      FLEET_SERVICES_SCRIPT=/opt/vm2api/legacy/scripts/fleet-services.mjs
-    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
-      FLEET_SERVICES_SCRIPT=/opt/vm2api/scripts/fleet-services.mjs
-    fi
-    if [ -z "$FLEET_SERVICES_SCRIPT" ]; then
+    if ! FLEET_SERVICES=$(ops_command fleet-services); then
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
-    elif ! docker exec "$CONTAINER" node "$FLEET_SERVICES_SCRIPT"; then
+    elif ! docker exec "$CONTAINER" $FLEET_SERVICES; then
       echo "Slot payload/service refresh failed; inspect the per-slot report" >&2
       exit 1
     fi
-    VM_MAINTAIN_SCRIPT=""
-    if docker exec "$CONTAINER" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      VM_MAINTAIN_SCRIPT=/opt/vm2api/legacy/scripts/vm-maintain.mjs
-    elif docker exec "$CONTAINER" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      VM_MAINTAIN_SCRIPT=/opt/vm2api/scripts/vm-maintain.mjs
-    fi
-    if [ -z "$VM_MAINTAIN_SCRIPT" ]; then
+    if ! VM_MAINTAIN=$(ops_command vm-maintain); then
       echo "VM maintenance helper is not present in the control plane; retry after the next image update" >&2
-    elif ! docker exec "$CONTAINER" node "$VM_MAINTAIN_SCRIPT" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+    elif ! docker exec "$CONTAINER" $VM_MAINTAIN /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
       echo "VM maintenance/disk remediation failed; inspect the per-VM report" >&2
       exit 1
     fi

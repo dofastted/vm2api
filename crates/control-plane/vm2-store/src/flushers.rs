@@ -4,7 +4,6 @@
 //!
 //! | writer | Node origin | interval | batch |
 //! |---|---|---|---|
-//! | [`BillingFlusher`] | `ApiKeyStore` usage dirty set → `_applyUsageBatchToPg` (admin/api-keys.mjs) | 1.5 s (Node default) | 200 keys |
 //! | [`QuotaFlusher`] | `AccountQuota.flushQuota` → `_applyQuotaBatchToPg` (pool/account-quota.mjs:497-790) | 1 s | accounts/windows by id, ≤500 allocs, 16 rounds |
 //! | [`JevUsageAccumulator`] | `JevUsageRepo.record` (5 round trips per call) | 1 s | events + summed totals |
 //! | [`LifecycleFlusher`] | `credential-lifecycle-tracker.mjs` flush (structural / deltas / events) | 2.5 s | everything pending |
@@ -15,7 +14,6 @@
 use crate::Store;
 use crate::error::Result;
 use crate::repos::accounts::{ALLOC_TRIM_EVERY, AllocationInput, WindowUpdate};
-use crate::repos::api_keys::{KeyUsageAccumulator, USAGE_FLUSH_BATCH_SIZE, UsageDelta};
 use crate::repos::credential_lifecycles::{Lifecycle, LifecycleDelta, LifecycleEvent};
 use crate::repos::jev_usage::{JevTotals, JevUsageEvent};
 use crate::time::shanghai_usage_day;
@@ -49,62 +47,6 @@ where
         }
     });
     (h, tx)
-}
-
-// ------------------------------------------------------------------ billing
-
-/// API-key usage write-back (Node's BillingCache dirty set without Redis): request handlers add
-/// deltas, the flusher writes them with one `UPDATE … FROM UNNEST` per batch and refreshes the
-/// auth cache from the returned rows. Never drops usage (failed batches are restored).
-#[derive(Clone)]
-pub struct BillingFlusher {
-    store: Store,
-    acc: Arc<KeyUsageAccumulator>,
-}
-
-impl BillingFlusher {
-    pub fn new(store: Store) -> Self {
-        Self {
-            store,
-            acc: Arc::new(KeyUsageAccumulator::default()),
-        }
-    }
-
-    pub fn record(&self, key_id: &str, delta: &UsageDelta) {
-        self.acc.add(key_id, delta);
-    }
-
-    pub fn pending(&self) -> usize {
-        self.acc.len()
-    }
-
-    /// Per-key usage not yet in the database (queued + being written): Node's `_pendingUsage`,
-    /// which `_overlayDbRecord` adds to a key row read from the database.
-    pub fn pending_usage(&self) -> HashMap<String, UsageDelta> {
-        self.acc.pending()
-    }
-
-    /// Drain everything queued (batches of 200). Returns rows written.
-    pub async fn flush(&self) -> Result<usize> {
-        let repo = self.store.api_keys();
-        let mut total = 0;
-        while !self.acc.is_empty() {
-            total += self.acc.flush(&repo, USAGE_FLUSH_BATCH_SIZE).await?;
-        }
-        Ok(total)
-    }
-
-    pub fn spawn(&self, every: Duration) -> (JoinHandle<()>, watch::Sender<bool>) {
-        let me = self.clone();
-        spawn_loop(every, move || {
-            let me = me.clone();
-            async move {
-                if let Err(e) = me.flush().await {
-                    tracing::warn!("billing flush failed: {e}");
-                }
-            }
-        })
-    }
 }
 
 // ------------------------------------------------------------------ quota

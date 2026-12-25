@@ -1,454 +1,398 @@
-import type {
-  ButtonHTMLAttributes,
-  ElementType,
-  InputHTMLAttributes,
-} from 'react'
-import type {
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import type { ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/lib/api'
 import { SettingsPage } from './index'
 import {
-  PoolLivePanel,
-  formatScheduleRankBadge,
-  isNextScheduledSeat,
-  liveSeatRows,
-  resolvePoolLiveQueueDepth,
-} from './pool-live-panel'
+  backupConfigQueryOptions,
+  backupsQueryOptions,
+  routingQueryOptions,
+} from './queries'
 
-type ReactQuery = {
-  useQueryClient: typeof useQueryClient
-  useMutation: typeof useMutation
-  useQuery: typeof useQuery
+type Click = {
+  text: string
+  label?: string
+  disabled?: boolean
+  run: () => void
+}
+type Dialog = {
+  open: boolean
+  title: ReactNode
+  desc: ReactNode
+  confirmText?: ReactNode
+  handleConfirm: () => void
 }
 
-const settingsTestState = vi.hoisted(() => ({
-  enabled: false,
-  tab: 'logs',
+/** 没有浏览器环境：自己保存 useState 的值，重新渲染就是重新画一遍。 */
+const ui = vi.hoisted(() => ({
+  tab: '',
   values: [] as unknown[],
-  refs: [] as Array<{ current: unknown }>,
   cursor: 0,
-  refCursor: 0,
-  effects: [] as Array<() => void | (() => void)>,
-  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
-  buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
-  savedBodies: [] as Array<Record<string, unknown>>,
+  clicks: [] as unknown[],
+  switches: new Map<string, (on: boolean) => void>(),
+  dialogs: [] as unknown[],
+  leave: null as null | ((to: string) => boolean),
 }))
-
-const queryMockState = {
-  tab: 'logs',
-  isLoading: false,
-  data: { logging: { mode: 'normal', retain_days: 7 } } as unknown,
-}
+const api = vi.hoisted(() => vi.fn())
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
   return {
     ...actual,
     useState: (initial: unknown) => {
-      if (!settingsTestState.enabled) return actual.useState(initial)
-      const index = settingsTestState.cursor++
-      if (index >= settingsTestState.values.length) {
-        settingsTestState.values[index] =
+      const index = ui.cursor++
+      if (index >= ui.values.length) {
+        ui.values[index] =
           typeof initial === 'function' ? (initial as () => unknown)() : initial
       }
       return [
-        settingsTestState.values[index],
+        ui.values[index],
         (next: unknown) => {
-          settingsTestState.values[index] =
+          ui.values[index] =
             typeof next === 'function'
-              ? (next as (prev: unknown) => unknown)(
-                  settingsTestState.values[index]
-                )
+              ? (next as (old: unknown) => unknown)(ui.values[index])
               : next
         },
       ]
     },
-    useRef: (initial: unknown) => {
-      if (!settingsTestState.enabled) return actual.useRef(initial)
-      const index = settingsTestState.refCursor++
-      settingsTestState.refs[index] ??= { current: initial }
-      return settingsTestState.refs[index]
-    },
-    useEffect: (effect: () => void | (() => void)) => {
-      if (!settingsTestState.enabled) return actual.useEffect(effect)
-      settingsTestState.effects.push(effect)
-    },
-  }
-})
-
-function captureSettingsInputs<Rest extends unknown[], Result>(
-  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
-) {
-  return (type: ElementType, props: unknown, ...rest: Rest) => {
-    if (settingsTestState.enabled && type === 'input') {
-      settingsTestState.inputs.push(
-        props as InputHTMLAttributes<HTMLInputElement>
-      )
-    }
-    if (settingsTestState.enabled && type === 'button') {
-      settingsTestState.buttons.push(
-        props as ButtonHTMLAttributes<HTMLButtonElement>
-      )
-    }
-    return jsx(type, props, ...rest)
-  }
-}
-
-vi.mock('react/jsx-runtime', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
-  return {
-    ...actual,
-    jsx: captureSettingsInputs(actual.jsx),
-    jsxs: captureSettingsInputs(actual.jsxs),
   }
 })
 
 vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  const textOf = (node: unknown): string =>
+    Array.isArray(node)
+      ? node.map(textOf).join('')
+      : typeof node === 'string' || typeof node === 'number'
+        ? String(node)
+        : node && typeof node === 'object' && 'props' in node
+          ? textOf((node.props as { children?: unknown }).children)
+          : ''
   return {
     ...actual,
-    jsxDEV: captureSettingsInputs(actual.jsxDEV),
+    jsxDEV: (
+      type: unknown,
+      props: Record<string, unknown>,
+      ...rest: never[]
+    ) => {
+      if (type === 'button') {
+        ui.clicks.push({
+          text: textOf(props.children),
+          label: props['aria-label'],
+          disabled: props.disabled,
+          run: props.onClick,
+        })
+      }
+      return (actual.jsxDEV as (...args: unknown[]) => unknown)(
+        type,
+        props,
+        ...rest
+      )
+    },
   }
 })
 
 vi.mock('@tanstack/react-router', () => ({
-  useParams: () => ({
-    tab: settingsTestState.enabled ? settingsTestState.tab : queryMockState.tab,
-  }),
-  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+  useParams: () => ({ tab: ui.tab }),
+  useBlocker: ({
+    shouldBlockFn,
+  }: {
+    shouldBlockFn: (to: { next: { pathname: string } }) => boolean
+  }) => {
+    ui.leave = (pathname) => shouldBlockFn({ next: { pathname } })
+    return { status: 'idle' }
+  },
+  Link: ({
+    children,
+    to,
+    params,
+    ...rest
+  }: {
+    children: ReactNode
+    to: string
+    params?: { tab: string }
+  }) => (
+    <a {...rest} href={to.replace('$tab', params?.tab ?? '')}>
+      {children}
+    </a>
+  ),
 }))
 
-vi.mock('@/features/vm/use-pool-seat-stream', () => ({
-  usePoolSeatStream: () => {},
+vi.mock('@/components/ui/switch', () => ({
+  Switch: (props: {
+    'aria-label': string
+    checked: boolean
+    onCheckedChange: (on: boolean) => void
+  }) => {
+    ui.switches.set(props['aria-label'], props.onCheckedChange)
+    return <i data-switch={props['aria-label']} data-on={props.checked} />
+  },
 }))
 
-vi.mock('@/features/settings/queries', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@/features/settings/queries')>()
-  return {
-    ...actual,
-    updatePanelRouting: vi.fn(async (body: Record<string, unknown>) => {
-      settingsTestState.savedBodies.push(body)
-      return { ok: true }
-    }),
-  }
+vi.mock('@/components/page-header', () => ({
+  PageHeader: ({ children }: { children: ReactNode }) => (
+    <main>{children}</main>
+  ),
+}))
+
+vi.mock('@/components/confirm-dialog', () => ({
+  ConfirmDialog: (props: Dialog) => {
+    ui.dialogs.push(props)
+    return null
+  },
+}))
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api,
+}))
+
+const plan = (n: number) => ({ max_concurrency: n, max_sessions: n })
+const vendor = () => ({
+  scheduler: { strategy: 'balanced', queue_max: 50, queue_timeout_ms: 30000 },
+  session: { enabled: true, session_ttl_seconds: 86400 },
+  redaction: { enabled: false, secrets: true, personal: true, kinds: {} },
 })
-
-vi.mock('@tanstack/react-query', async (importOriginal) => ({
-  ...((await importOriginal()) as ReactQuery),
-  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useMutation: (opts?: { mutationFn?: () => Promise<unknown> }) => ({
-    isPending: false,
-    mutate: () => void opts?.mutationFn?.(),
-  }),
-  useQuery: () => ({
-    data: queryMockState.data,
-    isLoading: queryMockState.isLoading,
-    isError: false,
-    error: null,
-  }),
-}))
-
-vi.mock('@/features/settings/settings-nav', () => ({
-  SettingsNav: () => <nav>设置导航</nav>,
-}))
-
-async function renderSettingsAfterLazy(node: React.ReactElement) {
-  return vi.waitFor(
-    () => {
-      const html = renderToStaticMarkup(node)
-      expect(html).not.toContain('data-slot="skeleton"')
-      return html
+const SERVER = {
+  routing_version: 4,
+  applied: true,
+  vendors: { anthropic: vendor(), openai: vendor(), google: vendor() },
+  gemini: { waf_sanitizer: { enabled: true } },
+  capacity_defaults: { openai_plus: plan(3) },
+  capacity_presets: {
+    openai: {
+      standard: { openai_plus: plan(3) },
+      high_concurrency: { openai_plus: plan(6) },
     },
-    { timeout: 5000 }
-  )
+  },
 }
 
-describe('settings log boundary', () => {
-  it('describes retention settings separately from the request log page', async () => {
-    const html = await renderSettingsAfterLazy(<SettingsPage />)
+let client: QueryClient
+/** SettingsPage 和保存流程自己的状态数；换页时其余的随页面重新开始。 */
+const PAGE_STATES = 6
 
-    expect(html).toContain(
-      '设置请求日志的记录模式、保留天数与 Debug 载荷上限。逐条记录在日志页查看。'
+function render(tab = ui.tab): string {
+  if (tab !== ui.tab) ui.values.length = Math.min(ui.values.length, PAGE_STATES)
+  ui.tab = tab
+  ui.cursor = 0
+  ui.clicks.length = 0
+  ui.switches.clear()
+  ui.dialogs.length = 0
+  return renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <SettingsPage />
+    </QueryClientProvider>
+  )
+}
+const button = (name: string) => {
+  const hit = (ui.clicks as Click[]).find(
+    (item) => item.label === name || item.text === name
+  )
+  if (!hit) throw new Error(`没有「${name}」按钮`)
+  return hit
+}
+const dialog = () => (ui.dialogs as Dialog[]).find((item) => item.open)
+async function press(name: string) {
+  button(name).run()
+  await vi.waitFor(() => expect(ui.values[3]).toBeNull())
+  return render()
+}
+const bodies = () =>
+  api.mock.calls
+    .filter(([, init]) => init?.method === 'PUT')
+    .map(([url, init]) => [url, JSON.parse(init.body)])
+
+/** 按请求改好整份配置再回，和真实接口一样。 */
+function reply(extra: Record<string, unknown> = {}) {
+  api.mockImplementation(async (_url: string, init?: { body?: string }) => {
+    const doc = structuredClone(
+      client.getQueryData(routingQueryOptions().queryKey)
     )
-    expect(html).toContain('日志保留')
-  })
-
-  it('does not block non-routing tabs like socks5 behind routing QueryGate', async () => {
-    queryMockState.tab = 'socks5'
-    queryMockState.isLoading = true
-    queryMockState.data = undefined
-    try {
-      const html = await renderSettingsAfterLazy(<SettingsPage />)
-      expect(html).toContain('bind_limit')
-      expect(html).not.toContain('data-slot="skeleton"')
-    } finally {
-      queryMockState.tab = 'logs'
-      queryMockState.isLoading = false
-      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    const merge = (
+      to: Record<string, unknown>,
+      from: Record<string, unknown>
+    ) => {
+      for (const [key, value] of Object.entries(from)) {
+        const old = to[key]
+        if (
+          value &&
+          old &&
+          typeof value === 'object' &&
+          !Array.isArray(value)
+        ) {
+          merge(
+            old as Record<string, unknown>,
+            value as Record<string, unknown>
+          )
+        } else to[key] = value
+      }
     }
+    if (init?.body) merge(doc as Record<string, unknown>, JSON.parse(init.body))
+    return { ...doc, routing_version: 5, ...extra }
   })
+}
 
-  it('renders loading skeleton with status semantics while routing is loading', () => {
-    queryMockState.tab = 'sticky'
-    queryMockState.isLoading = true
-    queryMockState.data = undefined
-    try {
-      const html = renderToStaticMarkup(<SettingsPage />)
-      expect(html).toContain('role="status"')
-      expect(html).toContain('aria-busy="true"')
-      expect(html).toContain('data-slot="skeleton"')
-      expect(html).not.toContain('<input')
-      expect(html).not.toContain('role="switch"')
-    } finally {
-      queryMockState.tab = 'logs'
-      queryMockState.isLoading = false
-      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
-    }
+beforeEach(() => {
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
+  client.setQueryData(routingQueryOptions().queryKey, structuredClone(SERVER))
+  ui.tab = ''
+  ui.values.length = 0
+  api.mockReset()
+  reply()
 })
 
-describe('PoolLivePanel queue depth deduplication and 0-based schedule_rank', () => {
-  it('does not multiply pool queue depth across every VM row and splits default vs named pool queues', () => {
-    const vms = [
-      {
-        id: 'vm-1',
-        name: 'Claude 01',
-        seats_used: 2,
-        seats_max: 2,
-        queue_depth: 3,
-        schedule_rank: 0,
-        availability_state: 'available' as const,
-      },
-      {
-        id: 'vm-2',
-        name: 'Claude 02',
-        seats_used: 2,
-        seats_max: 2,
-        queue_depth: 3,
-        schedule_rank: 1,
-        availability_state: 'available' as const,
-      },
-      {
-        id: 'vm-3',
-        name: 'Claude VIP',
-        seats_used: 2,
-        seats_max: 2,
-        queue_depth: 2,
-        schedule_rank: 2,
-        availability_state: 'available' as const,
-      },
-    ]
-    queryMockState.data = {
-      items: vms,
-      pool_queue: {
-        global_queue_depth: 3,
-        claude_queue_depth: 5,
-        queue_max: 50,
-      },
-      main_pools: {
-        anthropic: {
-          available_count: 3,
-          restricted_count: 0,
-          unavailable_count: 0,
-          queue_depth: 3,
-          queue_max: 50,
-          strategy: 'balanced',
+describe('SettingsPage', () => {
+  it('edits, saves and confirms one vendor without touching the others', async () => {
+    expect(render('openai-scheduler')).toContain('<h2>OpenAI 调度</h2>')
+    button('填充').run()
+    const edited = render()
+    expect(edited).toContain('OpenAI · 改了 1 项')
+    expect(edited.match(/有未保存的改动/g)).toHaveLength(1)
+
+    const saved = await press('保存 OpenAI')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        { vendors: { openai: { scheduler: { strategy: 'fill' } } } },
+      ],
+    ])
+    expect(saved).toContain('OpenAI 已生效')
+    expect(saved).toContain('其他厂牌没有变化。')
+    expect(saved).toContain('配置版本 5')
+    expect(saved).not.toContain('有未保存的改动')
+  })
+
+  it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
+    render('openai-scheduler')
+    expect(ui.leave?.('/overview')).toBe(false)
+    button('填充').run()
+    const google = render('google-scheduler')
+    expect(google).toContain('另有未保存')
+    expect(google).toMatch(
+      /href="\/settings\/openai-scheduler"[^>]*>OpenAI.*?1.*?项/
+    )
+    expect(ui.leave?.('/settings/google-session')).toBe(false)
+    expect(ui.leave?.('/overview')).toBe(true)
+    expect(render('openai-scheduler')).toContain('OpenAI · 改了 1 项')
+  })
+
+  it('does not claim success when the gateway has not picked the change up', async () => {
+    reply({ applied: false })
+    render('openai-scheduler')
+    button('填充').run()
+    render()
+    const html = await press('保存 OpenAI')
+    expect(html).toContain('OpenAI 已保存，但没有生效')
+    expect(html).toContain('重新检查')
+    expect(html).not.toContain('已生效')
+  })
+
+  it('still says so after a reload, but not for a vendor whose own sync failed', async () => {
+    const key = routingQueryOptions().queryKey
+    client.setQueryData(key, { ...structuredClone(SERVER), applied: false })
+    const reloaded = render('openai-scheduler')
+    expect(reloaded).toContain('最近保存的设置还没有生效')
+    expect(reloaded).toContain('重新检查')
+
+    // Google 宿主没同步是 Google 自己的事，不能写进三家共用的读取结果。
+    client.setQueryData(key, structuredClone(SERVER))
+    reply({ applied: false, gemini_sync: { ok: false } })
+    render('google-scheduler')
+    button('填充').run()
+    render()
+    await press('保存 Google')
+    expect(render('openai-scheduler')).not.toContain('还没有生效')
+  })
+
+  it('says Google only partly took effect and offers to sync again', async () => {
+    reply({
+      applied: false,
+      gemini_sync: { ok: false, shards_updated: 1, shards_total: 2 },
+    })
+    render('google-scheduler')
+    button('填充').run()
+    render()
+    const html = await press('保存 Google')
+    expect(html).toContain('Google 已保存，但没有完全生效')
+    expect(html).toContain('2 个进程中有 1 个已更新。')
+    reply({ applied: true, gemini_sync: { ok: true } })
+    expect(await press('重新同步')).toContain('Google 已生效')
+    // 重新同步交的是同样的内容。
+    expect(bodies()[1]).toEqual(bodies()[0])
+  })
+
+  it('keeps the edits and shows the reason when saving fails', async () => {
+    api.mockRejectedValue(new ApiError('queue_timeout_ms 超出范围', 400))
+    render('openai-scheduler')
+    button('填充').run()
+    render()
+    const html = await press('保存 OpenAI')
+    expect(html).toContain('OpenAI 没有保存')
+    expect(html).toContain('queue_timeout_ms 超出范围。改动还在。')
+    expect(button('重试').disabled).toBeFalsy()
+  })
+
+  it('asks before turning the Google sanitizer off', () => {
+    render('google-redaction')
+    ui.switches.get('清理容易被拦截的内容')?.(false)
+    expect(render()).not.toContain('改了 1 项')
+    expect(dialog()).toMatchObject({ title: '关闭 Google 清洗？' })
+    dialog()?.handleConfirm()
+    expect(render()).toContain('Google · 改了 1 项')
+  })
+
+  it('fills in a capacity preset, saves it alone and then offers to apply it', async () => {
+    expect(render('openai-scheduler')).toMatch(
+      /aria-checked="true"[^>]*>标准<\/button>/
+    )
+    button('高并发').run()
+    expect(render()).toContain('OpenAI · 改了 2 项')
+    reply({
+      capacity_defaults: { openai_plus: plan(6) },
+      capacity_stats: { updated: 3, skipped: 1, failed: 0 },
+    })
+    await press('保存 OpenAI')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        {
+          capacity_action: 'save',
+          capacity_vendor: 'openai',
+          capacity_defaults: { openai_plus: plan(6) },
+          expected_defaults: { openai_plus: plan(3) },
         },
-      },
-    }
-    try {
-      const html = renderToStaticMarkup(<PoolLivePanel queueMax={50} />)
-      expect(html).toContain('排队 5/50')
-      expect(html).not.toContain('排队 11/50')
-
-      const rows = liveSeatRows(vms)
-      expect(
-        resolvePoolLiveQueueDepth({
-          rows,
-          mainPools: {
-            anthropic: {
-              available_count: 3,
-              restricted_count: 0,
-              unavailable_count: 0,
-              queue_depth: 3,
-              queue_max: 50,
-            },
-          },
-          poolQueue: { global_queue_depth: 3, claude_queue_depth: 5 },
-        })
-      ).toEqual({
-        defaultPoolDepth: 3,
-        namedPoolDepth: 2,
-        queuedAll: 5,
-      })
-
-      expect(formatScheduleRankBadge(rows[0].rank)).toBe('1')
-      expect(isNextScheduledSeat(rows[0].rank)).toBe(true)
-      expect(formatScheduleRankBadge(rows[1].rank)).toBe('2')
-      expect(isNextScheduledSeat(rows[1].rank)).toBe(false)
-      expect(formatScheduleRankBadge(null)).toBe('—')
-    } finally {
-      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
-    }
-  })
-})
-
-describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-    settingsTestState.enabled = false
-    settingsTestState.tab = 'logs'
-    settingsTestState.values = []
-    settingsTestState.refs = []
-    settingsTestState.savedBodies = []
-    settingsTestState.buttons = []
-    queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+      ],
+    ])
+    expect(dialog()).toMatchObject({
+      title: '同步到现有 3 个 OpenAI 账号？',
+      desc: '跟随默认值的账号已改用新上限，同步只更新账号记录。单独改过的账号保留自己的上限。',
+      cancelBtnText: '先不同步',
+      confirmText: '立即同步',
+    })
   })
 
-  it('settles and clamps out-of-range StepperSetting draft synchronously on Cmd+S', async () => {
-    const keyListeners = new Set<(e: KeyboardEvent) => void>()
-    vi.stubGlobal('window', {
-      addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
-        if (type === 'keydown') keyListeners.add(fn)
-      },
-      removeEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
-        if (type === 'keydown') keyListeners.delete(fn)
-      },
-    })
-
-    settingsTestState.enabled = true
-    settingsTestState.tab = 'protocol'
-    queryMockState.data = {
-      inference: { session_idle_ttl_seconds: 1800 },
-    }
-
-    const renderPage = () => {
-      settingsTestState.cursor = 0
-      settingsTestState.refCursor = 0
-      settingsTestState.effects = []
-      settingsTestState.inputs = []
-      settingsTestState.buttons = []
-      const html = renderToStaticMarkup(<SettingsPage />)
-      const cleanups: Array<() => void> = []
-      for (const eff of settingsTestState.effects) {
-        const cleanup = eff()
-        if (typeof cleanup === 'function') cleanups.push(cleanup)
-      }
-      return { html, cleanups }
-    }
-
-    // 首次渲染并挂载：等待懒加载 ProtocolPane 就绪，并完成 hydration + StepperSetting committer + keydown 监听器
-    await vi.waitFor(() => {
-      const { html, cleanups: warmCleanups } = renderPage()
-      for (const c of warmCleanups) c()
-      expect(html).not.toContain('data-slot="skeleton"')
-    })
-    const { cleanups } = renderPage()
-
-    const ttlInput = settingsTestState.inputs.find(
-      (input) => input.id === 'inference-session-idle-ttl'
-    )
-    expect(ttlInput).toBeDefined()
-
-    // 逐键输入 9999 -> 99999，期间不提前提交 9999
-    ttlInput?.onChange?.({ target: { value: '9999' } } as never)
-    ttlInput?.onChange?.({ target: { value: '99999' } } as never)
-    renderPage()
-    expect(settingsTestState.savedBodies).toHaveLength(0)
-
-    // 保持焦点按 Cmd+S：统一结算并夹紧到 max=86400（而非 9999）
-    const preventDefault = vi.fn()
-    const listeners = [...keyListeners]
-    const activeListener = listeners[listeners.length - 1]
-    expect(activeListener).toBeDefined()
-    activeListener?.({
-      metaKey: true,
-      ctrlKey: false,
-      key: 's',
-      preventDefault,
-    } as never)
-
-    expect(preventDefault).toHaveBeenCalledOnce()
-    expect(settingsTestState.savedBodies).toHaveLength(1)
-    expect(settingsTestState.savedBodies[0]).toMatchObject({
-      inference: { session_idle_ttl_seconds: 86400 },
-    })
-
-    for (const c of cleanups) c()
+  it('says a field was not returned instead of showing a default', () => {
+    const html = render('openai-access')
+    expect(html).toContain('没有读到')
+    expect(html).not.toContain('data-switch="开放 OpenAI 模型"')
+    // 其他厂牌没有的能力不出现。
+    expect(render('google-probe')).not.toContain('没有可用账号时直接报错')
   })
 
-  it('passes pendingCards.gemini to GeminiConfigPane and shows 待保存 when gemini strategy draft is dirty', async () => {
-    vi.stubGlobal('window', {
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      location: { origin: 'http://localhost' },
+  it('saves settings with their own endpoint there', async () => {
+    client.setQueryData(backupConfigQueryOptions().queryKey, {
+      config: { enabled: false, interval_hours: 24, retention: 7 },
     })
-
-    settingsTestState.enabled = true
-    settingsTestState.tab = 'gemini-config'
-    queryMockState.data = {
-      pool: { strategy: 'balanced' },
-      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
-    }
-
-    const renderPage = () => {
-      settingsTestState.cursor = 0
-      settingsTestState.refCursor = 0
-      settingsTestState.effects = []
-      settingsTestState.inputs = []
-      settingsTestState.buttons = []
-      const html = renderToStaticMarkup(<SettingsPage />)
-      const cleanups: Array<() => void> = []
-      for (const eff of settingsTestState.effects) {
-        const cleanup = eff()
-        if (typeof cleanup === 'function') cleanups.push(cleanup)
-      }
-      return { html, cleanups }
-    }
-
-    const strategySectionSlice = (html: string) => {
-      const start = html.indexOf('调度策略与粘性会话')
-      const end = html.indexOf('aria-label="Gemini 调度策略"', start)
-      return html.slice(start, end)
-    }
-
-    await vi.waitFor(() => {
-      const { html, cleanups: warmCleanups } = renderPage()
-      for (const c of warmCleanups) c()
-      expect(html).not.toContain('data-slot="skeleton"')
-    })
-    const clean = renderPage()
-    expect(clean.html).toContain('调度策略与粘性会话')
-    expect(strategySectionSlice(clean.html)).not.toContain('待保存')
-
-    const cacheFirstBtn = settingsTestState.buttons.find(
-      (btn) =>
-        btn.role === 'radio' &&
-        renderToStaticMarkup(<>{btn.children}</>).includes('缓存优先')
-    )
-    expect(cacheFirstBtn).toBeDefined()
-    cacheFirstBtn?.onClick?.({} as never)
-
-    const dirty = renderPage()
-    expect(strategySectionSlice(dirty.html)).toContain('待保存')
-
-    const inheritBtn = settingsTestState.buttons.find(
-      (btn) =>
-        btn.role === 'radio' &&
-        renderToStaticMarkup(<>{btn.children}</>).includes('跟随全局')
-    )
-    expect(inheritBtn).toBeDefined()
-    inheritBtn?.onClick?.({} as never)
-
-    const reverted = renderPage()
-    expect(strategySectionSlice(reverted.html)).not.toContain('待保存')
-    for (const c of clean.cleanups) c()
-    for (const c of dirty.cleanups) c()
-    for (const c of reverted.cleanups) c()
+    client.setQueryData(backupsQueryOptions().queryKey, { items: [] })
+    render('backup')
+    ui.switches.get('自动备份')?.(true)
+    render()
+    const html = await press('保存 系统')
+    expect(bodies()).toEqual([['/api/panel/backups/config', { enabled: true }]])
+    expect(html).toContain('系统 已保存')
+    expect(html).not.toContain('已生效')
   })
 })

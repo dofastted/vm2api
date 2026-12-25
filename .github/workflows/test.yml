@@ -37,12 +37,9 @@ jobs:
       # so a rerun can measure warm caches without writing three copies per PR.
       rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
       go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
-      go_legacy: ${{ steps.filter.outputs.go_legacy == 'true' }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
-      oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
-      pg_redis: ${{ inputs.full || steps.filter.outputs.pg_redis == 'true' }}
-      unit_tests: ${{ steps.unit_tests.outputs.files || '[]' }}
+      wrap_reader: ${{ inputs.full || steps.filter.outputs.wrap_reader == 'true' }}
       web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
       web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
     steps:
@@ -59,20 +56,18 @@ jobs:
               - 'scripts/codex-video-mcp.py'
               - 'test/test_codex_video_mcp.py'
             backend:
-              - 'legacy/node/src/**'
               - 'config/**'
               - 'migrations/**'
               - 'deploy/payload.json'
-              - 'legacy/node/test/unit/**'
+              # bg-deploy.sh is tested against the handover events this file emits.
+              - 'crates/gateway/gateway-bin/src/events.rs'
               - 'test/unit/**'
               - 'test/fixtures/**'
               - 'scripts/**'
               - 'deploy/**'
               - 'docker/**'
               - 'Dockerfile'
-              - 'legacy/node/test/harness.mjs'
               - 'scripts/**/*.mjs'
-              - 'legacy/scripts/**/*.mjs'
               - 'contracts/**'
               - 'scripts/ci/**'
               - 'package.json'
@@ -88,15 +83,14 @@ jobs:
               - 'crates/**'
               - 'config/**'
               - 'migrations/**'
+              # vm2-crag tests the CRAG pin in this file against its catalogue.
+              - 'deploy/payload.json'
               - 'contracts/**'
               - 'scripts/ci/**'
               - '.github/workflows/test.yml'
             go_worker:
               - 'worker/**'
               - '.github/workflows/test.yml'
-            go_legacy:
-              - 'legacy/go/api-kernel/**'
-              - 'legacy/go/redact/**'
             web:
               - 'web/**'
               - '.github/workflows/test.yml'
@@ -106,95 +100,40 @@ jobs:
               - 'share/**'
               - 'scripts/docker-entrypoint.sh'
               - 'scripts/fetch-payload.mjs'
-              - 'legacy/scripts/seed-crag.mjs'
+              - 'scripts/lib/crag-package.mjs'
               - 'test/deploy/**'
+              # Files outside deploy/ that test/deploy loads or asserts on.
+              - 'scripts/gemini*'
+              - 'scripts/fetch-default-gemini.py'
+              - 'scripts/panel-upgrade.sh'
+              - 'test/unit/gemini-host-onboarding.py'
+              - 'docker-compose*.yml'
+              - '.env.example'
+              - 'docs/DEPLOY.md'
+              - 'crates/control-plane/vm2-panel/src/auth.rs'
+              - 'crates/control-plane/vm2-panel/src/handlers/onboarding.rs'
+              - 'crates/gateway/gateway-bin/src/cli_ops/mod.rs'
+              - 'crates/gateway/gateway-bin/src/cli_ops/update_crag.rs'
               - '.github/workflows/test.yml'
-            oauth:
+            # The backend job builds this stage, so every path here must also match backend.
+            wrap_reader:
               - 'deploy/payload.json'
-              - 'legacy/node/src/lib/oauth/**'
-              - 'legacy/node/src/lib/identity/vm-identity.mjs'
-              - 'legacy/node/test/unit/oauth-binary.test.mjs'
-              - 'scripts/fetch-payload.mjs'
+              - 'Dockerfile'
+              - 'deploy/patch-wrap-reader.mjs'
+              - 'deploy/read-ndjson.js'
               - '.github/workflows/test.yml'
-            pg_redis:
-              - 'legacy/node/src/lib/db/**'
-              - 'migrations/**'
-              - 'legacy/node/src/lib/cache/**'
-              - 'deploy/bluegreen/**'
-              - 'legacy/scripts/migrate-sqlite-to-pg.mjs'
-              - 'legacy/scripts/seed-mock-sqlite.mjs'
-              - 'legacy/scripts/verify-pg-migration-e2e.mjs'
-              - 'scripts/verify-oauth-egress.mjs'
-              - 'legacy/node/test/lib/pg-test-db.mjs'
-              - 'legacy/node/test/unit/pg-integration.test.mjs'
-              - 'legacy/node/test/unit/pg-redis-cache-e2e.test.mjs'
-              - 'legacy/node/test/unit/sqlite-to-pg-migration.test.mjs'
-              - 'legacy/node/test/unit/bg-migration-guard.test.mjs'
-              - '.github/workflows/test.yml'
-            unit_tests:
-              - added|modified: 'legacy/node/test/unit/*.test.mjs'
             web_tests:
               - added|modified: 'web/src/**/*.test.ts'
               - added|modified: 'web/src/**/*.test.tsx'
             web_src:
               - added|modified: 'web/src/**/*.ts'
               - added|modified: 'web/src/**/*.tsx'
-      - name: Resolve added or substantively modified unit tests (rename-aware)
-        id: unit_tests
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          FALLBACK_FILES: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
-        run: |
-          # dorny/paths-filter@v3 does not detect Git renames (e.g. git mv across directories),
-          # classifying pure moves as added. Filter with rename detection (-M95%) so pure moves
-          # do not trigger unrelated historical suites while keeping added, edited, and
-          # substantively rewritten (<95% similarity) unit tests in scope.
-          range=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
-            range="origin/${BASE_REF}...HEAD"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            range="${BEFORE_SHA}..HEAD"
-          fi
-          if [ -n "$range" ]; then
-            files=$(git -c diff.renameLimit=5000 diff --name-only --diff-filter=AM -M95% "$range" \
-              | jq -R -s -c 'split("\n") | map(select(test("^legacy/node/test/unit/[^/]+\\.test\\.mjs$")))')
-          else
-            files="$FALLBACK_FILES"
-          fi
-          printf 'files=%s\n' "$files" >> "$GITHUB_OUTPUT"
 
   backend:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.local_video == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.local_video == 'true' || needs.changes.outputs.packaging == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: vm2api
-          POSTGRES_PASSWORD: testpass
-          POSTGRES_DB: vm2api
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U vm2api -d vm2api"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -206,42 +145,37 @@ jobs:
         run: |
           git fetch --no-tags origin "$BASE_REF"
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+      # The patch pins the upstream reader's hash, so a new CLI payload can break the
+      # release image. Runs before the payload download, which would bloat the context.
+      - name: wrap CLI reader patch
+        if: needs.changes.outputs.wrap_reader == 'true'
+        run: docker build --progress=plain --target wrap-reader .
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true' || needs.changes.outputs.packaging == 'true'
-      - uses: actions/setup-go@v7
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/egress.test.mjs')
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: worker/go.sum
-      - uses: dtolnay/rust-toolchain@1.98.0
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/rust-kernel-health.test.mjs')
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/rust-kernel-health.test.mjs')
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.0'
-        with:
-          workspaces: .
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true'
       - name: pinned payload
         if: needs.changes.outputs.packaging == 'true'
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
-      - name: native CLI & PG installer unit tests
+      - name: deploy unit tests
         if: needs.changes.outputs.packaging == 'true'
         run: |
-          python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
-          python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
+          python3 -B -m unittest discover -s test/deploy -v
+          # The Gemini profile checks need a root-owned profile and skip otherwise.
+          sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_unified_token.py -v
+          # So do the maintenance restore checks: the broker only trusts root-owned paths.
+          sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_maintenance_restore.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
         run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test -p test_codex_video_mcp.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
-        run: find legacy/node/src scripts legacy/scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
+        run: find scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
       - name: contract gates (vendored copies, data ownership, surface registry & freeze)
         if: needs.changes.outputs.backend == 'true'
         env:
@@ -255,44 +189,10 @@ jobs:
           else
             node scripts/ci/check-surfaces.mjs
           fi
-      - name: OAuth binary contract
-        if: needs.changes.outputs.oauth == 'true' && !inputs.full
-        run: |
-          manifest="$RUNNER_TEMP/oauth-test-payload.json"
-          jq -e '.files |= map(select(.path == "bin/kin-oauth-auth")) | select(.files | length == 1)' deploy/payload.json > "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest" --check
-          node --test legacy/node/test/unit/oauth-binary.test.mjs
       - name: backend tests
         if: needs.changes.outputs.backend == 'true'
-        env:
-          FULL: ${{ inputs.full }}
-          CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: |
-          # Tests of what stays after Node: scripts, contracts, images and the Python hosts.
-          VM2API_TEST_CONCURRENCY=4 npm run test:repo
-          # egress.test.mjs spawns the real helper from bin/kin-egress.
-          if [ "$FULL" = true ] || jq -e 'index("legacy/node/test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
-          fi
-          # Only build Rust helper binaries when full sweep or changed Node tests actually spawn them.
-          # Debug profile avoids release LTO/codegen-units=1 overhead in PR CI.
-          if [ "$FULL" = true ] || jq -e 'any(.[]; . == "legacy/node/test/unit/scheduler-client.test.mjs" or . == "legacy/node/test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
-            RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p bin && cp target/debug/kin-scheduler bin/kin-scheduler && cp target/debug/kin-gateway bin/kin-gateway
-          fi
-          if [ "$FULL" = true ]; then
-            # Four workers for the four vCPUs a standard runner has.
-            VM2API_TEST_CONCURRENCY=4 npm run test:unit
-          else
-            tests=$(jq -r '.[] | split("/")[-1] | select(. != "oauth-binary.test.mjs")' <<< "$CHANGED_TESTS")
-            changed=()
-            if [ -n "$tests" ]; then
-              mapfile -t changed <<< "$tests"
-            fi
-            VM2API_TEST_CONCURRENCY=4 npm run test:ci -- "${changed[@]}"
-          fi
+        # Scripts, contracts, images and the Python hosts.
+        run: VM2API_TEST_CONCURRENCY=4 npm run test:repo
       - name: Node formatting check
         if: inputs.full
         run: npx biome format
@@ -336,13 +236,40 @@ jobs:
     if: *rust-required
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        # Every test builds its own migrated schema; the default 64 runs out of shared memory.
+        command: -c max_locks_per_transaction=512
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - *rust-checkout
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
       - *rust-cache
-      - run: cargo test --workspace --locked
-        env: *rust-env
+      # One run for the whole workspace: tests that need PostgreSQL panic in CI without the address.
+      - name: workspace tests with PostgreSQL 18
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+        run: |
+          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
+          echo "max_locks_per_transaction=$locks"
+          test "$locks" = 512
+          cargo test --workspace --locked --no-fail-fast
+          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
 
   rust-gateway:
     needs: changes
@@ -385,11 +312,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-      - run: cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+      - run: cargo build --release --locked --bin kin-gateway --bin kin-proxy
 
   go:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.go_worker == 'true' || needs.changes.outputs.go_legacy == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.go_worker == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -406,18 +333,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
-          cache-dependency-path: |
-            worker/go.sum
-            legacy/go/api-kernel/go.sum
-            legacy/go/redact/go.sum
+          cache-dependency-path: worker/go.sum
       - name: Go worker tests
         if: needs.changes.outputs.go_worker == 'true' || inputs.full
         run: (cd worker && go test -race ./...)
-      - name: Go legacy tests
-        if: needs.changes.outputs.go_legacy == 'true'
-        run: |
-          (cd legacy/go/api-kernel && go test ./...)
-          (cd legacy/go/redact && go test ./...)
       - name: Go formatting check
         if: inputs.full
         run: test -z "$(gofmt -l worker)" || { gofmt -l worker; exit 1; }
@@ -482,61 +401,8 @@ jobs:
             pnpm format:check
           fi
 
-  pg-redis-integration:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pg_redis == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: vm2api
-          POSTGRES_PASSWORD: testpass
-          POSTGRES_DB: vm2api
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U vm2api -d vm2api"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: merge current base
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: npm ci
-      - name: PostgreSQL 18 + Redis 8 integration tests
-        env:
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
-          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        # pg-integration holds the database-wide dashboard advisory lock that
-        # sqlite-to-pg-migration needs for its full rollup, even across schemas.
-        run: VM2API_TEST_CONCURRENCY=1 npm run test:db
-
   ci:
-    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, go, web, pg-redis-integration]
+    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, go, web]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -552,7 +418,6 @@ jobs:
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
-          PG_REDIS_RESULT: ${{ needs.pg-redis-integration.result }}
         run: |
           test "$CHANGES_RESULT" = success
           case "$RUST_REQUIRED" in
@@ -563,7 +428,7 @@ jobs:
           for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
             test "$r" = "$expected"
           done
-          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$PG_REDIS_RESULT"; do
+          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
 

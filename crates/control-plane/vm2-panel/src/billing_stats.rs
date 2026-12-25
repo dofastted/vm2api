@@ -168,7 +168,36 @@ struct WindowJoins {
     boundary_instants_ms: Vec<i64>,
 }
 
-/// `buildAlignedWindowValuesCte(name, cols, rows, params)`.
+/// Encodes nullable text values as a PostgreSQL `text[]` literal (`{"a",NULL,"NULL","x\"y\\z"}`).
+/// Quoted `"NULL"` stays the 4-char string `"NULL"`, while unquoted `NULL` becomes SQL NULL.
+fn pg_opt_text_array(items: &[Option<String>]) -> String {
+    let mut out = String::with_capacity(items.len() * 16 + 2);
+    out.push('{');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match item {
+            None => out.push_str("NULL"),
+            Some(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    if ch == '\\' || ch == '"' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            }
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// `buildAlignedWindowValuesCte(name, cols, rows, params)`: passes each column as one `text[]`
+/// array parameter via `unnest(...)` instead of `rows * cols` individual `$N` parameters, keeping
+/// query text and bind counts O(cols) even with hundreds of aligned account windows.
 fn values_cte(
     name: &str,
     cols: &[&str],
@@ -178,28 +207,20 @@ fn values_cte(
     if rows.is_empty() {
         return None;
     }
-    let tuples: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            let phs: Vec<String> = row
+    let col_phs: Vec<String> = (0..cols.len())
+        .map(|col_idx| {
+            let col_vals: Vec<Option<String>> = rows
                 .iter()
-                .map(|v| {
-                    let ph = p.add_opt(v.clone());
-                    if idx == 0 {
-                        format!("CAST({ph} AS TEXT)")
-                    } else {
-                        ph
-                    }
-                })
+                .map(|row| row.get(col_idx).cloned().flatten())
                 .collect();
-            format!("({})", phs.join(", "))
+            let ph = p.add(pg_opt_text_array(&col_vals));
+            format!("CAST({ph} AS TEXT[])")
         })
         .collect();
     Some(format!(
-        "{name}({}) AS MATERIALIZED (VALUES {})",
+        "{name}({}) AS MATERIALIZED (SELECT * FROM unnest({}))",
         cols.join(", "),
-        tuples.join(", ")
+        col_phs.join(", ")
     ))
 }
 
@@ -1152,9 +1173,26 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
 /// Bind every placeholder as text: `$n` → `$n::text` (node-postgres sends untyped text; the
 /// server's casts — `::timestamptz`, `CAST(… AS INTEGER)` — then parse it exactly as for Node).
 pub fn text_bound_sql(sql: &str) -> String {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"\$(\d+)").unwrap_or_else(|_| unreachable!()));
-    re.replace_all(sql, "$$$1::text").into_owned()
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            out.push_str(&sql[last..end]);
+            out.push_str("::text");
+            last = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&sql[last..]);
+    out
 }
 
 async fn run<C: deadpool_postgres::GenericClient>(c: &C, q: &Query) -> Result<Vec<Value>, String> {
@@ -2202,16 +2240,52 @@ mod tests {
         assert!(!rq.sql.contains("has_negative = 1"), "{}", rq.sql);
     }
 
+    #[test]
+    fn pg_opt_text_array_and_unnest_cte_keep_params_constant_for_hundreds_of_windows() {
+        assert_eq!(
+            pg_opt_text_array(&[
+                Some("a".into()),
+                Some(String::new()),
+                None,
+                Some("NULL".into()),
+                Some("x\"y\\z".into()),
+            ]),
+            r#"{"a","",NULL,"NULL","x\"y\\z"}"#
+        );
+        assert_eq!(
+            text_bound_sql("SELECT CAST($1 AS TEXT[]), $12, $foo, $"),
+            "SELECT CAST($1::text AS TEXT[]), $12::text, $foo, $"
+        );
+        let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
+        let sealed = parse_iso("2026-12-17T15:00:00.000Z").unwrap();
+        let windows: Vec<Value> = (0..341)
+            .map(|i| {
+                json!({
+                    "account_id": format!("acct-{i}"),
+                    "vm_id": format!("vm-{i}"),
+                    "reset_5h": iso(now + 3_600_000 + i * 1_000),
+                    "reset_7d": iso(now + 2 * 86_400_000 + i * 1_000),
+                })
+            })
+            .collect();
+        let b = Bounds {
+            windows: &windows,
+            today_start: "2026-12-16T16:00:00.000Z",
+            five_h_start: &iso(now - WINDOW_5H_MS),
+            seven_d_start: &iso(now - WINDOW_7D_MS),
+            now,
+            slot_accounts: &[],
+        };
+        let q = agg_rollup_query(&b, sealed, None).expect("rollup");
+        assert!(q.params.0.len() <= 25, "params={}", q.params.0.len());
+        assert!(q.sql.contains("SELECT * FROM unnest("), "{}", q.sql);
+    }
+
     /// Old (`split_hours` by hour), new (`split_keys` by tuple) and raw statements over one live
     /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_split_hours_rewrite_matches_raw_scan() {
-        let Some(url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

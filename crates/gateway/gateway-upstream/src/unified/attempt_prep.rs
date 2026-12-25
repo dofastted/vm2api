@@ -79,6 +79,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
 }
 
 pub(super) struct AttemptPrepInput<'a> {
+    pub(super) explicit_history_session: Option<&'a str>,
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) parsed_inbound: &'a ParsedInbound,
     pub(super) inbound_proto: WireProtocol,
@@ -109,6 +110,7 @@ pub(super) struct AttemptPrepInput<'a> {
 }
 
 pub(super) struct PreparedAttemptDraft {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) draft: AttemptDraft,
     pub(super) is_gemini_compact: bool,
     pub(super) attempt_continuation_binding: Option<GeminiToolContinuationEntry>,
@@ -135,6 +137,7 @@ impl FailoverRunner {
         pinned_anthropic_cache_ttl: &mut Option<ProtoCacheTtl>,
     ) -> Result<PreparedAttemptDraft, (&'static str, CanonicalStreamError)> {
         let AttemptPrepInput {
+            explicit_history_session,
             ctx,
             parsed_inbound,
             inbound_proto,
@@ -166,6 +169,34 @@ impl FailoverRunner {
         // Step 3: Fresh Copy-on-Write `AttemptDraft` + Pool Prompt Policy +
         // `#3106` `SanitizerPrefixCache` + Platform Pre-Sanitizer + Fail-Closed Redactor.
         let mut draft = AttemptDraft::from_shared(Arc::clone(shared_flat));
+        let compat = &routing_snap.raw["compatibility"];
+        let passthrough = slot_ctx.official_passthrough
+            || (facts.client_origin.is_verified_official_cc()
+                && compat["official_cc_passthrough"] == true);
+        if !passthrough {
+            crate::tool_history::apply_minimum(
+                &mut draft,
+                target_channel,
+                &compat["min_max_tokens"],
+            );
+        }
+        let history = if !passthrough
+            && !is_ephemeral_probe
+            && compat["preserve_pruned_tool_results"] == true
+        {
+            crate::tool_history::begin(
+                &self.tool_history,
+                &mut draft,
+                target_channel,
+                &ctx.api_key.id,
+                explicit_history_session,
+                parsed_inbound
+                    .raw_json()
+                    .unwrap_or(&serde_json::Value::Null),
+            )
+        } else {
+            None
+        };
         if let Some(ep) = ep_rec {
             if !ep.model_map.is_empty() {
                 draft.passthrough_mut().extra_fields.insert(
@@ -672,6 +703,7 @@ impl FailoverRunner {
             None
         };
         Ok(PreparedAttemptDraft {
+            history,
             draft,
             is_gemini_compact,
             attempt_continuation_binding,
@@ -909,7 +941,7 @@ impl FailoverRunner {
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
-        claude_slot: bool,
+        translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
@@ -934,11 +966,7 @@ impl FailoverRunner {
         crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
-            crate::prompt_translation::PromptTranslationScope {
-                claude_slot,
-                anthropic_inbound: parsed_inbound.endpoint_kind.wire_protocol()
-                    == WireProtocol::Anthropic,
-            },
+            translation_scope,
             crate::prompt_translation::PromptTranslationBudget {
                 deadline,
                 total_ms: eff_deadline_ms,

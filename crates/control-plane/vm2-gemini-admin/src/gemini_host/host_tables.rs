@@ -368,6 +368,11 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         "无法通过绑定代理读取 Google 账号信息，请检查代理连通性",
     ),
     (
+        "gemini_api_key_retired",
+        400,
+        "Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）",
+    ),
+    (
         "gemini_api_key_rejected",
         400,
         "Google 未接受当前 Gemini API Key，请在 Google AI Studio 核对密钥有效性、计费状态与项目权限后重新填写",

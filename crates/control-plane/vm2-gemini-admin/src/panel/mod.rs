@@ -131,6 +131,9 @@ pub struct GeminiPanelDeps {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
+    /// The deployment's install directory as this process sees it, to tell whether a Google host
+    /// was ever installed while the maintenance service cannot be reached.
+    pub install_dir: Option<std::path::PathBuf>,
     /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
@@ -181,6 +184,7 @@ impl GeminiPanelDeps {
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
             control_plane_version: None,
+            install_dir: None,
             inventory_swr_ms: None,
             clock,
         }
@@ -358,8 +362,13 @@ impl GeminiPanel {
         let _ = self.inventory_observer.set(observer);
     }
 
-    pub fn invalidate_inventory_cache(&self, _env_id: Option<&str>) {
-        self.inv.lock().invalidate();
+    pub fn invalidate_inventory_cache(&self, env_id: Option<&str>) {
+        // Global edits can change model policy, which isn't in the per-row fingerprint.
+        self.invalidate_inventory(env_id.is_some());
+    }
+
+    pub(crate) fn invalidate_inventory(&self, reuse_rows: bool) {
+        self.inv.lock().invalidate(reuse_rows);
         if let Some(observer) = self.inventory_observer.get() {
             observer();
         }
@@ -395,7 +404,7 @@ impl GeminiPanel {
             }
             return out;
         }
-        let id = resource.map(|(id, _)| id).unwrap_or_default();
+        let (id, sub) = resource.unwrap_or_default();
         let lock = self
             .env_locks
             .lock()
@@ -406,6 +415,13 @@ impl GeminiPanel {
             let _guard = lock.lock().await;
             let out = self.handle_unlocked(req).await;
             self.invalidate_inventory_cache(Some(&id));
+            if out.as_ref().is_some_and(|answer| answer.status == 200) {
+                match (req.method.as_str(), sub.as_deref()) {
+                    ("DELETE", None) => self.last_good.revoke(&id, true),
+                    ("POST", Some("/disable")) => self.last_good.revoke(&id, false),
+                    _ => {}
+                }
+            }
             out
         };
         let mut locks = self.env_locks.lock();
@@ -440,7 +456,7 @@ impl GeminiPanel {
         let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
         let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
         let maint = self.deps.maintenance.clone();
-        let answer = crate::gemini_host::maintenance::handle(
+        let mut answer = crate::gemini_host::maintenance::handle(
             &req.method,
             &req.path,
             body,
@@ -451,6 +467,9 @@ impl GeminiPanel {
             },
         )
         .await;
+        if let Some(dir) = &self.deps.install_dir {
+            crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
+        }
         PanelAnswer::json(answer.status, answer.body)
     }
 

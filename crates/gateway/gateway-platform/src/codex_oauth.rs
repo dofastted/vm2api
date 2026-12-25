@@ -62,10 +62,6 @@ pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 21] = [
     "x-responsesapi-include-timing-metrics",
 ];
 
-/// Supported active Codex reasoning effort levels (`src/lib/protocol/codex-convert.mjs`).
-pub const CODEX_ACTIVE_REASONING_EFFORTS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
-
 /// Default Codex reasoning effort when caller omits or supplies an unknown non-disabled effort.
 pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 
@@ -94,45 +90,6 @@ pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
 pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
 pub const DEFAULT_CODEX_USER_AGENT: &str =
     "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)";
-
-/// O(1) lookup set of managed identity, auth, and transport headers that MUST NEVER be forwarded
-/// verbatim from downstream callers (`codex-proxy-rs/transport/headers.rs` + `codex-kernel`).
-static MANAGED_CODEX_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    HashSet::from([
-        "authorization",
-        "x-api-key",
-        "x-openai-actor-authorization",
-        "cookie",
-        "cookie2",
-        "chatgpt-account-id",
-        "chatgpt-project-id",
-        "openai-organization",
-        "openai-project",
-        "x-codex-installation-id",
-        "x-openai-internal-codex-residency",
-        "x-openai-account-routing-override",
-        "x-oai-attestation",
-        "x-oai-is",
-        "x-oai-is-update",
-        "originator",
-        "user-agent",
-        "version",
-        "openai-beta",
-        "x-codex-routing-hint",
-    ])
-});
-
-/// Returns `true` if `name` is a gateway-managed identity/auth/transport header that must be
-/// stripped from downstream callers and synthesized strictly from the selected slot/account.
-#[inline]
-pub fn is_managed_codex_header(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    MANAGED_CODEX_HEADERS.contains(lower.as_str())
-}
 
 /// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
 ///
@@ -1259,15 +1216,6 @@ pub fn mark_unsatisfiable_tools_for_draft(
     marked
 }
 
-/// Matches the upstream 400 `invalid_json_schema` / `Unsatisfiable schema` error returned by
-/// Codex Responses when an implicit strict function schema cannot be satisfied (`handle-codex.mjs:1658`).
-pub fn is_unsatisfiable_schema_error(status: u16, code: &str, message: &str) -> bool {
-    status == 400
-        && code.trim() == "invalid_json_schema"
-        && message.starts_with("Invalid schema for 'tools[")
-        && message.contains("Unsatisfiable schema:")
-}
-
 /// Normalizes a Codex reasoning effort string:
 /// - `Some("none" | "off")` -> `None` (caller explicitly disabled reasoning)
 /// - `Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra")` -> `Some(level)`
@@ -1287,17 +1235,6 @@ pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static st
         "ultra" => Some("ultra"),
         _ => Some(DEFAULT_CODEX_REASONING_EFFORT),
     }
-}
-
-/// Builds the allowlisted `kin-codex-kernel` headers map (`13` allowlisted headers + `session-id` +
-/// `x-codex-routing-hint`).
-pub fn build_codex_kernel_headers(
-    inbound_headers: &HeaderMap,
-    extra_fields: &BTreeMap<String, Value>,
-    payload: &CodexOAuthPayload,
-    session: &CodexKernelSession,
-) -> BTreeMap<String, String> {
-    build_codex_kernel_headers_for_slot(inbound_headers, extra_fields, payload, session, None)
 }
 
 fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
@@ -1355,23 +1292,6 @@ fn has_codex_responses_lite_header(
         "x-openai-internal-codex-responses-lite",
     )
     .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-}
-
-pub fn build_codex_kernel_headers_for_slot(
-    inbound_headers: &HeaderMap,
-    extra_fields: &BTreeMap<String, Value>,
-    payload: &CodexOAuthPayload,
-    session: &CodexKernelSession,
-    slot_ctx: Option<&SlotContext>,
-) -> BTreeMap<String, String> {
-    build_codex_kernel_headers_for_slot_with_proto(
-        inbound_headers,
-        extra_fields,
-        payload,
-        session,
-        slot_ctx,
-        WireProtocol::OpenAiResponses,
-    )
 }
 
 pub fn build_codex_kernel_headers_for_slot_with_proto(
@@ -3843,7 +3763,7 @@ fn sealed_thinking_to_responses_item_for_slot(
 }
 
 mod decoder;
-pub use decoder::{CodexUpstreamEventDecoder, ResponsesUpstreamEventDecoder};
+pub use decoder::ResponsesUpstreamEventDecoder;
 
 #[cfg(test)]
 mod tests;

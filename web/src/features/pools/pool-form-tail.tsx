@@ -176,7 +176,7 @@ export function PoolFormTail({
                 节点的请求生效，OpenAI / Google 节点恒定原样透传。
               </p>
             ) : null}
-            <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='grid gap-3 max-md:grid-cols-[minmax(0,1fr)] sm:grid-cols-2'>
               <div className='space-y-1.5'>
                 <S
                   id='pool-form-prompt-mode'
@@ -305,7 +305,7 @@ export function PoolFormTail({
         <div className='text-sm font-medium'>
           粘性、溢出与成员独占参数（v4 锁定默认值）
         </div>
-        <div className='grid gap-3 sm:grid-cols-2'>
+        <div className='grid gap-3 max-md:grid-cols-[minmax(0,1fr)] sm:grid-cols-2'>
           <div className='space-y-1.5 sm:col-span-2'>
             <Label htmlFor='pool-form-machine-ttl'>
               设备粘性 TTL（默认 7 天）
@@ -356,7 +356,8 @@ export function PoolFormTail({
           />
           <div className='space-y-1.5 sm:col-span-2'>
             <Label htmlFor='pool-form-idle-first-window'>
-              会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+              会话空闲窗口（秒，0–86400，0
+              关闭）。空闲会话不占执行位；缓存优先策略下，新会话会先避开窗口内刚用过的账号
             </Label>
             <Input
               id='pool-form-idle-first-window'

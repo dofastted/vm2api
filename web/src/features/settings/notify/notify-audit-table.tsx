@@ -18,7 +18,7 @@ export type AuditFilterKey = '' | 'sent' | 'suppressed' | 'merged' | 'failed'
 const FILTER_OPTIONS: { key: AuditFilterKey; label: string }[] = [
   { key: '', label: '全部' },
   { key: 'sent', label: '已发送' },
-  { key: 'suppressed', label: '已拦截' },
+  { key: 'suppressed', label: '没有发' },
   { key: 'merged', label: '已合并' },
   { key: 'failed', label: '失败' },
 ]
@@ -29,12 +29,12 @@ const DECISION_BADGE: Record<
 > = {
   sent: { label: '已发送', tone: 'ok' },
   failed: { label: '发送失败', tone: 'bad' },
-  merged: { label: '聚合合并', tone: 'caution' },
-  suppressed_debounce: { label: '防抖拦截', tone: 'none' },
-  suppressed_dedup: { label: '去重拦截', tone: 'none' },
-  suppressed_cooldown: { label: '冷却拦截', tone: 'warn' },
-  suppressed_quiet_hours: { label: '静默拦截', tone: 'warn' },
-  skipped_healthy: { label: '健康跳过', tone: 'none' },
+  merged: { label: '合并', tone: 'caution' },
+  suppressed_debounce: { label: '很快恢复', tone: 'none' },
+  suppressed_dedup: { label: '重复', tone: 'none' },
+  suppressed_cooldown: { label: '间隔太短', tone: 'warn' },
+  suppressed_quiet_hours: { label: '免打扰', tone: 'warn' },
+  skipped_healthy: { label: '一切正常', tone: 'none' },
 }
 
 type Props = {
@@ -79,16 +79,14 @@ export function NotifyAuditTable({
     <Card>
       <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
         <div>
-          <CardTitle className='text-sm font-medium'>推送审计日志</CardTitle>
-          <p className='mt-0.5 text-xs text-muted-foreground'>
-            记录每一次告警评估的发送、拦截、聚合与恢复原因（保留 30 天）
-          </p>
+          <CardTitle className='text-sm font-medium'>发送记录</CardTitle>
+          <p className='mt-0.5 text-xs text-muted-foreground'>保留 30 天。</p>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
           <div
             className='inline-flex flex-wrap rounded-md border bg-muted/40 p-0.5'
             role='group'
-            aria-label='推送审计决策筛选'
+            aria-label='筛选'
           >
             {FILTER_OPTIONS.map((opt) => (
               <button
@@ -112,7 +110,7 @@ export function NotifyAuditTable({
                 type='button'
                 size='sm'
                 variant='outline'
-                aria-label='刷新审计日志'
+                aria-label='刷新发送记录'
                 disabled={deliveriesQuery.isFetching}
                 onClick={() => deliveriesQuery.refetch()}
               >
@@ -122,7 +120,7 @@ export function NotifyAuditTable({
                 />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>刷新审计日志</TooltipContent>
+            <TooltipContent>刷新发送记录</TooltipContent>
           </Tooltip>
         </div>
       </CardHeader>
@@ -134,7 +132,7 @@ export function NotifyAuditTable({
             className='flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
           >
             <span>
-              审计日志加载失败：
+              发送记录加载失败：
               {deliveriesQuery.error instanceof Error
                 ? deliveriesQuery.error.message
                 : '请稍后重试'}
@@ -154,7 +152,7 @@ export function NotifyAuditTable({
           <div
             role='status'
             aria-busy='true'
-            aria-label='正在加载审计日志'
+            aria-label='正在加载发送记录'
             className='space-y-2'
           >
             {[1, 2, 3, 4].map((i) => (
@@ -167,28 +165,28 @@ export function NotifyAuditTable({
           </div>
         ) : items.length === 0 ? (
           <div className='rounded-md border border-dashed px-4 py-8 text-center text-xs text-muted-foreground'>
-            当前筛选条件下暂无推送或拦截记录
+            没有记录
           </div>
         ) : (
           <div className='overflow-x-auto rounded-md border'>
-            <table className='w-full text-xs'>
-              <caption className='sr-only'>推送审计日志列表</caption>
+            <table className='m-cards w-full text-xs'>
+              <caption className='sr-only'>发送记录</caption>
               <thead>
                 <tr className='border-b bg-muted/35 text-muted-foreground'>
                   <th scope='col' className='px-3 py-2 text-left font-medium'>
                     时间
                   </th>
                   <th scope='col' className='px-3 py-2 text-left font-medium'>
-                    事件 / 标题
+                    事件
                   </th>
                   <th scope='col' className='px-2.5 py-2 text-left font-medium'>
                     级别
                   </th>
                   <th scope='col' className='px-2.5 py-2 text-left font-medium'>
-                    决策
+                    结果
                   </th>
                   <th scope='col' className='px-3 py-2 text-left font-medium'>
-                    原因说明
+                    原因
                   </th>
                   <th scope='col' className='px-3 py-2 text-right font-medium'>
                     耗时
@@ -209,10 +207,17 @@ export function NotifyAuditTable({
                         isActive ? 'bg-muted/50' : ''
                       }`}
                     >
-                      <td className='px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums'>
+                      <td
+                        data-label='时间'
+                        data-half
+                        className='px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums'
+                      >
                         {fmtExpiresAt(row.created_at)}
                       </td>
-                      <td className='max-w-[220px] truncate px-3 py-2 font-medium text-foreground'>
+                      <td
+                        data-m='head'
+                        className='max-w-[220px] truncate px-3 py-2 font-medium text-foreground'
+                      >
                         <button
                           type='button'
                           aria-expanded={isActive}
@@ -227,10 +232,16 @@ export function NotifyAuditTable({
                           {row.title || row.event_type}
                         </button>
                       </td>
-                      <td className='px-2.5 py-2 text-muted-foreground uppercase tabular-nums'>
+                      <td
+                        data-label='级别'
+                        className='px-2.5 py-2 text-muted-foreground uppercase tabular-nums'
+                      >
                         {row.severity}
                       </td>
-                      <td className='px-2.5 py-2 whitespace-nowrap'>
+                      <td
+                        data-m='end'
+                        className='px-2.5 py-2 whitespace-nowrap'
+                      >
                         <StatusMark
                           tone={{
                             key: `dec-${row.id}`,
@@ -240,10 +251,17 @@ export function NotifyAuditTable({
                           variant='pill'
                         />
                       </td>
-                      <td className='max-w-[280px] truncate px-3 py-2 text-muted-foreground'>
+                      <td
+                        data-m='full'
+                        data-label='原因'
+                        className='max-w-[280px] truncate px-3 py-2 text-muted-foreground'
+                      >
                         {row.error_message || row.reason || '—'}
                       </td>
-                      <td className='px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums'>
+                      <td
+                        data-label='耗时'
+                        className='px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums'
+                      >
                         {row.latency_ms == null ? '—' : `${row.latency_ms}ms`}
                       </td>
                     </tr>
@@ -266,7 +284,7 @@ export function NotifyAuditTable({
                 tabIndex={-1}
                 className='font-medium text-foreground focus:outline-none'
               >
-                审计详情 · {selected.title || selected.event_type}
+                详情 · {selected.title || selected.event_type}
               </div>
               <Button
                 type='button'
@@ -283,11 +301,11 @@ export function NotifyAuditTable({
             </div>
             <div className='grid gap-2 text-muted-foreground tabular-nums sm:grid-cols-3'>
               <div>
-                指纹：
+                编号：
                 <code className='text-foreground'>{selected.fingerprint}</code>
               </div>
               <div>
-                平台：
+                厂牌：
                 <code className='text-foreground'>{selected.platform}</code>
               </div>
               <div>
@@ -299,7 +317,7 @@ export function NotifyAuditTable({
             </div>
             {selected.reason && (
               <div className='mt-2 text-muted-foreground'>
-                决策原因：
+                原因：
                 <span className='text-foreground'>{selected.reason}</span>
               </div>
             )}

@@ -119,13 +119,13 @@ export function FleetActions({
     ['重装当前内核', false, () => openDialog('kernel')],
   ]
   return (
-    <div className='flex items-center gap-2'>
+    <div className='flex items-center md:gap-2'>
       <Button
         variant='outline'
         size='sm'
         aria-label='刷新'
         title='刷新'
-        className='max-md:size-8 max-md:px-0'
+        className='max-md:size-11 max-md:border-0 max-md:bg-transparent max-md:px-0 max-md:shadow-none max-md:dark:bg-transparent'
         onClick={() => refresh.mutate()}
         loading={refresh.isPending}
       >
@@ -157,7 +157,7 @@ export function FleetActions({
                 size='icon'
                 aria-label='更多全局操作'
                 title='更多全局操作'
-                className='size-8 text-base leading-none md:hidden'
+                className='size-11 border-0 bg-transparent text-base leading-none shadow-none md:hidden dark:bg-transparent'
               >
                 ⋯
               </Button>

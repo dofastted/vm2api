@@ -19,7 +19,7 @@ import {
   mergeSeatVm,
   parseSseFrames,
   patchDashboardVms,
-  patchGeminiInventorySeats,
+  updateGeminiSeats,
   patchVmList,
   isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
@@ -191,10 +191,16 @@ describe('seat snapshot merge', () => {
   })
 
   it('updates the effective Codex denominator even when only the limit changes', () => {
-    const vm: Vm = { id: 'c', platform: 'openai', sessions: { active: 1, max: 0 } }
+    const vm: Vm = {
+      id: 'c',
+      platform: 'openai',
+      sessions: { active: 1, max: 0 },
+    }
     const frame = (max: number): PoolSeatSnapshot => ({
       ...snap({}),
-      codex_seats: { c: { seats_used: 1, seats_max: max, inflight: 1, queue_depth: 0 } },
+      codex_seats: {
+        c: { seats_used: 1, seats_max: max, inflight: 1, queue_depth: 0 },
+      },
     })
     const full = mergeSeatVm(vm, frame(1))
     expect(vmSessionOccupancy(full)).toMatchObject({ max: 1, isFull: true })
@@ -203,6 +209,36 @@ describe('seat snapshot merge', () => {
     expect(expanded.session_max).toBe(2)
     expect(vmSessionOccupancy(expanded)?.isFull).toBe(false)
     expect(vmSessionOccupancy(mergeSeatVm(expanded, frame(0)))?.max).toBeNull()
+  })
+
+  it('updates and clears the weekly limit before the next Codex list poll', () => {
+    const vm: Vm = { id: 'vm-1', platform: 'openai', has_token: true }
+    const frame = (until?: number) => ({
+      ...snap({}),
+      codex_seats: {
+        'vm-1': {
+          seats_used: 0,
+          seats_max: 1,
+          queue_depth: 0,
+          restricted: !!until,
+          restrict_reasons: until ? ['quota_7d_exhausted'] : [],
+          restriction_until_ms: until,
+        },
+      },
+    })
+    const reset = Date.now() + 86_400_000
+    const spent = mergeSeatVm(vm, frame(reset))
+    expect(spent.restriction_until).toBe(reset)
+    const recovered = mergeSeatVm(
+      {
+        ...spent,
+        availability: { key: 'quota', reason: 'quota_7d_header', usable: true },
+        restriction_reason: 'quota_7d_exhausted',
+      },
+      frame()
+    )
+    expect(recovered.restriction_until).toBeNull()
+    expect(recovered.availability?.key).not.toBe('quota')
   })
 
   it('merges Codex inflight and session_active from snap.codex_seats without clobbering seats_*', () => {
@@ -408,7 +444,7 @@ it('merges Rust two-state live fields (availability_state / restricted / restric
   expect(same).toBe(next)
 })
 
-it('recovers the Google inventory after a host timeout while seats arrive every second', async () => {
+it('recovers after a timeout and keeps polling Google while seats change every second', async () => {
   const server = environmentManager.isServer()
   environmentManager.setIsServer(() => false)
   vi.useFakeTimers()
@@ -430,19 +466,19 @@ it('recovers the Google inventory after a host timeout while seats arrive every 
   try {
     await vi.advanceTimersByTimeAsync(0)
     expect(observer.getCurrentResult().data?.available).toBe(false)
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 10; i++) {
       await vi.advanceTimersByTimeAsync(1000)
-      client.setQueryData<GeminiInventory>(options.queryKey, (prev) =>
-        patchGeminiInventorySeats(prev, {
-          seats: {},
-          gemini_seats: {},
-          global_queue_depth: 0,
-          queue_max: 50,
-          ts: i,
-        })
-      )
+      updateGeminiSeats(client, {
+        seats: {},
+        gemini_seats: {
+          'gemini-1': { seats_used: i % 2, seats_max: 4, queue_depth: 0 },
+        },
+        global_queue_depth: 0,
+        queue_max: 50,
+        ts: i,
+      })
+      expect(load).toHaveBeenCalledTimes(1 + Math.floor(i / 5))
     }
-    expect(load).toHaveBeenCalledTimes(2)
     expect(observer.getCurrentResult().data?.environments[0]?.id).toBe(
       'gemini-1'
     )

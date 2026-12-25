@@ -22,11 +22,9 @@ const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
   'gemini_host_socket_missing',
 ])
 
-/** 常规推理态不再降到 1.5s；仅短时交互授权态保持 1.5s，>50 账号时退避到 10s（实时在途由 SSE 推送）。 */
+/** 仅交互授权期间加快轮询。实时在途由 SSE 推送。 */
 export const GEMINI_AUTH_POLL_MS = 1500
 export const GEMINI_NORMAL_POLL_MS = 5000
-export const GEMINI_LARGE_POOL_POLL_MS = 10_000
-export const GEMINI_LARGE_POOL_THRESHOLD = 50
 
 export function geminiInventoryRefetchInterval(
   status: string,
@@ -46,9 +44,7 @@ export function geminiInventoryRefetchInterval(
   ) {
     return GEMINI_AUTH_POLL_MS
   }
-  return inventory.environments.length > GEMINI_LARGE_POOL_THRESHOLD
-    ? GEMINI_LARGE_POOL_POLL_MS
-    : GEMINI_NORMAL_POLL_MS
+  return GEMINI_NORMAL_POLL_MS
 }
 
 export function geminiInventoryOptions() {
@@ -58,8 +54,14 @@ export function geminiInventoryOptions() {
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     retry: false,
-    refetchInterval: (query) =>
-      geminiInventoryRefetchInterval(query.state.status, query.state.data),
+    refetchInterval: ({ state }) => {
+      const interval = geminiInventoryRefetchInterval(state.status, state.data)
+      if (!interval || state.fetchStatus !== 'idle') return false
+      // React Query 每次收到席位变化都会重设计时器。按上次清单响应算剩余时间。
+      const last = Math.max(state.dataUpdatedAt, state.errorUpdatedAt)
+      const elapsed = Math.max(0, Date.now() - last)
+      return Math.max(100, interval - elapsed)
+    },
   })
 }
 
@@ -107,7 +109,7 @@ export function isGeminiProxy(
     .toLowerCase()
   const targetOwner = options?.ownerUserId?.trim() || null
   const proxyOwner = proxy.owner_user_id?.trim() || null
-  // Mirror `src/lib/gemini/routes.mjs` (`proxyFor`):
+  // Mirror `vm2-gemini-admin/src/envview.rs` (`proxy_for`):
   // - Platform Gemini environments (`targetOwner == null`) may only use platform proxies.
   // - Tenant-owned Gemini environments may use platform proxies OR their own tenant proxies.
   const ownerAllowed = targetOwner
@@ -316,8 +318,6 @@ export async function syncGeminiEnvironment(
   await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
 }
 
-export type GeminiTelemetryOverride = boolean | null
-
 export type GeminiEnvironmentMutationResponse =
   | GeminiEnvironment
   | {
@@ -353,25 +353,6 @@ export function unwrapGeminiEnvironment(
     return payload as GeminiEnvironment
   }
   return null
-}
-
-export function patchGeminiEnvironmentTelemetry(
-  id: string,
-  telemetry_enabled: GeminiTelemetryOverride
-) {
-  return api<GeminiEnvironmentMutationResponse>(geminiResource(id), {
-    method: 'PATCH',
-    body: JSON.stringify({ telemetry_enabled }),
-  })
-}
-
-export function resetGeminiEnvironmentFingerprint(id: string) {
-  return api<GeminiEnvironmentMutationResponse>(
-    `${geminiResource(id)}/fingerprint/reset`,
-    {
-      method: 'POST',
-    }
-  )
 }
 
 export function probeGeminiEnvironmentUsage(id: string) {

@@ -1,4 +1,4 @@
-"""Validate the 100 + 500 synthetic replay only. Never certifies sustained performance."""
+"""Validate short holds with a single ramp. Never certifies long streams."""
 import argparse
 from collections import Counter
 import json
@@ -14,6 +14,11 @@ from verify_p13 import trace
 
 def check(folder):
     out, run, start, events, sends, _ = capture(folder)
+    with (out / f"{run}.jsonl").open() as stream:
+        mode = json.loads(next(stream))["mode"]
+    if mode not in ("burst", "windows", "minutes", "steady"):
+        raise ValueError("expected short holds")
+    expected = {"steady": 30100, "minutes": 15100, "windows": 5100, "burst": 600}[mode]
     summary = audit(folder, None, burst=True, require_monotonic=True)
     table = unique(rows(out / "joined.csv"))
     grants = unique(rows(out / "grants.csv"))
@@ -33,7 +38,7 @@ def check(folder):
                     waits[rid] = waits.get(rid, 0) + int(fields["wait_us"])
     checks = {
         **summary["issued_checks"],
-        "plan": len(sends) == 600 and all(
+        "plan": len(sends) == expected and all(
             r["i"] == i and r["port"] == 13970 + i % 2 and r["profile"] == PROFILES[i % 5]
             and r["turn"] == 100 and r["stream"] is True
             and r["due"] == start + (120*i if i < 100 else 12000 + 12*(i-100))
@@ -45,6 +50,7 @@ def check(folder):
         "owners": owners["max_per_request"] == 1 and not owners["requests_with_overlap"],
         "handoff": ingress.keys() == waits.keys() == stamps.keys() == table.keys()
                    and all(float(x["reserved"]) <= float(x["handoff"]) for x in table.values()),
+        "board_first": slots.get("exact_bindings") == expected and slots.get("returned_before_board_free") == 0,
         "admission": admission["all"]["status"] == {1: len(sends)} and not warnings
                      and slots["INCR"] == len(sends) and slots["same_tokens"]
                      and (out / "admission-final.txt").read_text().split() == ["0"]*3
@@ -54,7 +60,7 @@ def check(folder):
     }
     groups = {}
     for name, group, lo, hi in [("ramp", sends[:100], start, start+12000),
-                                ("burst", sends[100:], start+12000, start+18000)]:
+                                (mode, sends[100:], start+12000, start+12000+12*(expected-100))]:
         ids = {r["id"] for r in group}
         cohort = [x for x in table.values() if x["id"] in ids]
         if not cohort:

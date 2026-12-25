@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import type {
   ErrorCodeBucket,
   ErrorCollection,
@@ -251,7 +251,7 @@ function ByCodeTable({
   )
 }
 
-export function ErrorCollectionPanel({
+export const ErrorCollectionPanel = memo(function ErrorCollectionPanel({
   collection,
   muted,
   activeClass,
@@ -396,4 +396,4 @@ export function ErrorCollectionPanel({
       </CollapsibleContent>
     </Collapsible>
   )
-}
+})

@@ -415,6 +415,33 @@ fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
     update
 }
 
+/// The slot count of the running kernel, and the one its next reload gives it. A
+/// kernel that reports no count is taken to run with the latter.
+fn kernel_slots(vm: &Value, routing: &Value, health: &Value) -> Option<Value> {
+    use vm2_slot::engine::{CragOpts, resolve_kernel_dataplane};
+    if !vm2_kernelops::health::process_up(health) {
+        return None;
+    }
+    let vm = vm2_slot::json_bridge::from_serde(vm);
+    let routing = vm2_slot::json_bridge::from_serde(routing);
+    let caps = health
+        .get("capabilities")
+        .map(vm2_slot::json_bridge::from_serde);
+    let opts = CragOpts {
+        headless_bridge: health["transport"] == "headless_bridge",
+        ..CragOpts::caps(caps.as_ref())
+    };
+    let (_, planned) = vm2_slot::capacity::kernel_slot_counts(
+        &vm,
+        &routing,
+        &opts,
+        &vm2_slot::env::SlotEnv::from_process(),
+        resolve_kernel_dataplane(&vm, &routing) == Some("crag"),
+    );
+    let running = super::inference::running_kernel_slots(health).unwrap_or(planned);
+    Some(serde_json::json!({ "running": running as u32, "planned": planned as u32 }))
+}
+
 impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
     fn housekeeping<'a>(&'a self) -> BoxFut<'a, ()> {
         Box::pin(async {})
@@ -456,6 +483,9 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 .record(&id, dp, value, started, now, timeout, ttl);
             let key = format!("claude_vm:{id}");
             let mut update = health_probe_update(&key, dp, &kept);
+            if let Some(slots) = kernel_slots(&v, &(self.routing)(), &kept) {
+                update["kernel_slots"] = slots;
+            }
             let window_ms = vm2_schedcfg::gate::worker_health_window_ms(ttl) as u64;
             if missed {
                 if let Some(fields) = update.as_object_mut() {
@@ -689,6 +719,27 @@ impl LiveSources {
 mod health_probe_update_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_cli_node_slot_has_no_room_for_extra_requests_and_a_small_crag_slot_has() {
+        let routing = json!({"slot_capacity":{"enabled":true}});
+        let slots = |vm: Value, health: Value| kernel_slots(&vm, &routing, &health);
+        let up = |capacity: Value| json!({"ok":true,"cli_pid":7,"pids":[7],"capacity":capacity});
+        // Pro: limit 2, one extra.
+        let wrap = json!({"id":"a","claude":{"subscription_type":"pro"},
+            "machine":{"memory":"1g","pids_limit":256}});
+        assert_eq!(
+            slots(wrap, up(json!(2))),
+            Some(json!({"running":2,"planned":2}))
+        );
+        let crag = json!({"id":"b","dataplane":"crag","runtime":{"type":"kvm"},
+            "claude":{"subscription_type":"pro"},"machine":{"memory":"512m"}});
+        assert_eq!(
+            slots(crag.clone(), up(json!(2))),
+            Some(json!({"running":2,"planned":3}))
+        );
+        assert_eq!(slots(crag, json!({"ok":false,"status":0})), None);
+    }
 
     #[test]
     fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
@@ -1202,8 +1253,8 @@ mod health_probe_update_tests {
         use compact_str::CompactString;
         use gateway_store::{ApiEndpointRecord, ApiKeyAuthRecord, FleetSnapshotStore};
         use gateway_upstream::{
-            ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner,
-            InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
+            ApiDirectClient, CragUdsClient, FailoverRunner, InboundEndpointKind,
+            UnifiedExecutionOutcome, UnifiedRequestContext,
         };
         use http::{HeaderMap, StatusCode};
         use http_body_util::BodyExt;
@@ -1508,7 +1559,6 @@ mod health_probe_update_tests {
                     api_key: api_key.clone(),
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1601,7 +1651,6 @@ mod health_probe_update_tests {
                     api_key: api_key.clone(),
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();

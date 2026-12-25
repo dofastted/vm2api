@@ -234,7 +234,14 @@ export function geminiSlot(
   proxies?: VmProxySnap[] | ReadonlyMap<string, VmProxySnap>,
   now: number = Date.now()
 ): Vm {
-  const { auth_state: auth, account, usage } = environment
+  const { auth_state: auth, account, usage, proxy_id: proxyId } = environment
+  let proxy: VmProxySnap | undefined
+  if (proxyId) {
+    const poolRow = Array.isArray(proxies)
+      ? proxies.find((p) => p.id === proxyId)
+      : proxies?.get(proxyId)
+    proxy = poolRow ?? environment.proxy_view ?? { id: proxyId }
+  }
   const quota = geminiQuotaWindows(environment, now)
   const hostBlocker = geminiHostBlocker(
     environment,
@@ -363,16 +370,10 @@ export function geminiSlot(
     ...(environment.auto_stop !== undefined
       ? { auto_stop: environment.auto_stop }
       : {}),
-    // Same pool row a normal slot carries, so ProxyChip renders one way for both.
-    proxy: (Array.isArray(proxies)
-      ? proxies.find((p) => p.id === environment.proxy_id)
-      : proxies?.get(environment.proxy_id)) ??
-      environment.proxy_view ?? {
-        id: environment.proxy_id,
-      },
+    proxy,
     ...(environment.plan_hidden === true ? { plan_hidden: true } : {}),
-    proxy_id: environment.proxy_id,
-    proxy_configured: true,
+    proxy_id: proxyId ?? undefined,
+    proxy_configured: !!proxyId,
     credential_mode: environment.auth_method === 'oauth' ? 'oauth' : 'apikey',
     has_token: auth === 'authorized' || (auth === 'disabled' && !!account),
     utilization_5h: quota.fiveHour.utilization,

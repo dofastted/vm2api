@@ -366,7 +366,7 @@ export type VmCircuit = {
 /** 槽位执行形态。Codex 宿主机首选 `host`，旧槽缺省按 `docker` 展示。 */
 export type RuntimeType = 'host' | 'docker' | 'kvm'
 
-/** 统一物理机特征档案地理信息（复用 `unified-identity.mjs` 脱敏结构）。 */
+/** 统一物理机特征档案地理信息（后端脱敏结构，见 `vm2-slot/src/identity/unified.rs`）。 */
 export type VmComputerGeo = {
   country?: string | null
   iso3166?: string | null
@@ -755,7 +755,7 @@ export type Vm = {
   auth_scheme?: string
   availability?: {
     /**
-     * 后端 `availability.mjs` 实际产出 8 种：
+     * 后端 `handlers/slots/availability.rs` 实际产出 8 种：
      * `none` / `bad` / `off` / `quota` / `cool` / `drain` / `rest` / `ok`。
      * `rest`：`policy.active_hours` 工作时段外，休息中不接单。
      * `drain`：5h/7d 进入闸线前 `critical_band` 到闸线 + `gate_overshoot` 之间，
@@ -891,7 +891,7 @@ export type Vm = {
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
   usage_has_fable?: boolean | null
-  /** 开了 pool.fable_requires_max 且本槽不是 Max：Fable 不会派到这里。 */
+  /** 套餐限制生效时，只有 Max 和 Team Premium 可以调度 Fable。 */
   fable_requires_max?: boolean
   /** 上游回「Usage credits are required」后 Fable 暂停调度到此槽，`until` 前有效。 */
   fable_credits_required?: {
@@ -1086,6 +1086,11 @@ export type Vm = {
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number
   held_sessions?: number
+  /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?:
+    'kernel_capacity' | 'kernel_not_reloaded' | 'kernel_pressure' | null
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null
@@ -1147,6 +1152,7 @@ export type ViewerUsage = {
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
+  restriction_until_ms?: number
   online_sessions?: number
   held_sessions?: number
   seats_used: number
@@ -1340,34 +1346,6 @@ export type VmSeedSettings = {
   [key: string]: unknown
 }
 
-/**
- * `GET /api/panel/vms/:id/oauth/setup-token-session`
- *
- * 永远 200，用 `active` 区分有无会话 —— **没有 404 分支**，
- * 连 vm 是否存在都不校验。`active: false` 不是错误，只是「当前没有进行中的会话」。
- */
-export type SetupTokenSession = {
-  active?: boolean
-  vm_id?: string
-  session_id?: string
-  auth_url?: string
-  /** 毫秒 epoch，TTL 30 分钟。同一响应里没有秒级字段，不要 `* 1000`。 */
-  expires_at?: number
-  /**
-   * 恒为 `'claude_setup_token'`。
-   * ⚠️ **不可原样回传给 `generate-auth-url`** —— 那边的 `normalizeOauthFlavor`
-   * 不认这个值，会静默降级成 CAI PKCE 流程且不报错。回传要用 `'setup_token'`。
-   */
-  flavor?: string
-  source?: string
-  /** `code_fed` / `token_ready` / `error` + PTY 侧的中间态，后端不做枚举校验。 */
-  status?: string
-  /** 非 null 但 `active` 仍为 true 是合法状态：会话活着但上次喂码失败，可重试。 */
-  error?: string | null
-  /** 硬编码字面量 `true`，不携带信息 —— 不要拿它做分支判断。 */
-  retryable?: boolean
-}
-
 export type OfficialCcStatus = {
   status?: string
   step?: string
@@ -1395,14 +1373,6 @@ export type OfficialCcStatus = {
 
 export type DailySessionTierKey =
   'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
-
-export type DailySessionGateConfig = {
-  enabled: boolean
-  reset_timezone: string
-  tier_limits: Record<DailySessionTierKey, number>
-  /** New sessions per rolling 60 minutes per tier (0 = unlimited). */
-  hourly_tier_limits: Record<DailySessionTierKey, number>
-}
 
 export type VmDailySessionsView = {
   enabled: boolean
@@ -1479,8 +1449,6 @@ export type OpenAIQuotaPolicy = {
   max_rpm: number
   max_sessions: number
 }
-
-export type QuotaTierKey = 'default' | 'pro' | 'max'
 
 export type QuotaTierPolicy = {
   max_concurrency?: number

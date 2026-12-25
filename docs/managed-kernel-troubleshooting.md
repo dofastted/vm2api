@@ -85,7 +85,7 @@ HTTP 200 仍可能包含失败项。必须检查 `data.ok`、`data.failed_count`
 | `license_payload_key_mismatch` | 为当前许可选择兼容包，或按明确授权取得适配当前载荷的许可 |
 | `kernel_start_failed` / `stopped: true` | 核对实际节点状态、内核错误和失败阶段，单独验收恢复启动 |
 
-源码核验入口：[下载信任与缓存](../src/lib/admin/kernel-catalog.mjs)、[安装与恢复](../src/lib/vm/kernel-install.mjs)、[远端镜像资源](../src/lib/cluster/slot-image.mjs)、[下发与凭据协调](../src/lib/cluster/remote-slot-files.mjs)、[普通终端入口](../src/lib/vm/slot-shell.mjs)。
+源码核验入口：[下载信任与缓存](../crates/control-plane/vm2-crag/src/kernel_catalog.rs)、[安装与恢复](../crates/control-plane/vm2-hostports/src/install_boot.rs)、[远端镜像资源](../crates/control-plane/vm2-cluster/src/slot_image.rs)、[下发与凭据协调](../crates/control-plane/vm2-cluster/src/node_files.rs)、[普通终端入口](../crates/control-plane/vm2-hostports/src/console.rs)。
 
 ### Windows Docker Desktop / WSL2：新 Claude Docker 槽的运行目录
 

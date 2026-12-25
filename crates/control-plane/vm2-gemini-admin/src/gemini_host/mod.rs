@@ -7,6 +7,5 @@ pub mod host_tables;
 pub mod http1;
 pub mod license_messages;
 pub mod maintenance;
-pub mod stream;
 
 pub use error::GeminiError;

@@ -1,29 +1,33 @@
 //! Built-in `openai-degraded` plugin monitor & auto proxy-rotator.
 //!
-//! Method (minimal-audio probe on `gpt-6.3-astra`, `reasoning.effort = "low"`, `stream = true`):
-//! - Sends a minimal valid 0.1s 16kHz 16-bit mono silent WAV via the Codex Responses slot test
-//!   interface (`{"type": "input_audio", "audio_url": "data:audio/wav;base64,..."}` plus
-//!   `{"type": "input_text", "text": "Reply OK"}`), pinned to each target OpenAI/Codex slot with a
-//!   fresh unique `x-session-id` (`audio-probe-<vm_id>-<uuid>`) so any upstream 400 refusal guard
-//!   stays isolated to that throwaway session.
-//! - Scheduled rounds only probe running slots that are degraded, restricted, or never probed
-//!   ([`scheduled_eligible`]); `normal` slots are probed only by manual runs (all / single).
+//! Method (audio probe on `gpt-6.3-astra`, `reasoning.effort = "low"`, `stream = true`):
+//! - Sends the clip chosen in [`OpenAiDegradedConfig::probe_audio`] via the Codex Responses slot
+//!   test interface: 0.1s of silence, a voice reading three digits (default), or one uploaded WAV.
+//!   Each attempt is pinned to one OpenAI/Codex slot with a fresh `x-session-id`
+//!   (`audio-probe-<vm_id>-<uuid>`) so any upstream 400 refusal guard stays isolated to that
+//!   throwaway session. A round keeps the clip it started with.
+//! - The verdict is never the status code: a degraded account answers 200 but drops the audio.
+//!   Spoken clips pass on what the model heard, the silent clip on whether its input tokens were
+//!   counted ([`audio`]).
+//! - Scheduled and manual "run all" rounds probe running slots that are degraded, restricted, or
+//!   never probed ([`scheduled_eligible`]); healthy slots are probed only when picked one by one.
+//!   Passive observation keeps watching them on real traffic.
 //! - Recovery requires completed audio and a correct independent answer in the same round.
 //!   Ordinary probes only ask the question when configured. Never change `schedule_level`.
-//! - Audio rejection or a wrong answer => `degraded`: increment `consecutive_degraded`;
-//!   when `consecutive_degraded >= degraded_threshold` (default 3) and `auto_switch_proxy` (default
+//! - Unsupported-audio rejection, a misheard or dropped clip, or a wrong answer => `degraded`:
+//!   increment `consecutive_degraded`; when `consecutive_degraded >= degraded_threshold` (default 3) and `auto_switch_proxy` (default
 //!   true), switch the slot to another healthy non-local proxy (preferring untried / least-loaded),
 //!   reset `consecutive_degraded` to 0 and refresh OpenAI quota (`schedule_level` unchanged).
-//! - Transient errors (429/502/503/504, `node_busy`, timeout, incomplete SSE) => retry with
-//!   backoff (default `max_busy_retries = 2`); never increment `consecutive_degraded` and never
-//!   overwrite last known `normal`/`degraded` status with error (store error detail separately).
+//! - Everything else (other 400s, auth, quota, 429/502/503/504, `node_busy`, timeout, incomplete
+//!   SSE) proves nothing: never increment `consecutive_degraded` and never overwrite the last known
+//!   `normal`/`degraded` status with error (store error detail separately). Busy and transport
+//!   errors retry with backoff (default `max_busy_retries = 2`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use base64::Engine as _;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,14 +35,18 @@ use tokio::sync::mpsc;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
+mod audio;
 mod question;
+use audio::CustomAudio;
+use audio::ProbeAudio;
+pub use audio::{AudioKind, CUSTOM_AUDIO_ID};
 pub use question::CustomQuestion;
 
 pub const PLUGIN_ID: &str = "openai-degraded";
 pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
 pub const PLUGIN_VERSION: &str = "1.0.0";
 pub const PLUGIN_CATEGORY: &str = "monitor";
-pub const PLUGIN_DESCRIPTION: &str = "通过被动流量指纹和静音 WAV 探针检测 OpenAI/Codex 降级。连续达阈值可限制调度或轮换代理。降级或受限账号须在同轮通过音频和答题才能自动恢复。";
+pub const PLUGIN_DESCRIPTION: &str = "通过被动流量指纹和音频探针检测 OpenAI/Codex 降级。连续达阈值可限制调度或轮换代理。降级或受限账号须在同轮通过音频和答题才能自动恢复。";
 
 pub const DEFAULT_INTERVAL_SEC: u64 = 3600;
 pub const MIN_INTERVAL_SEC: u64 = 60;
@@ -51,60 +59,17 @@ pub const DEFAULT_PASSIVE_DETECT_ENABLED: bool = true;
 pub const DEFAULT_RESTRICT_ON_DEGRADED: bool = true;
 pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 pub const DEFAULT_CONCURRENCY: usize = 11;
-pub const PROBE_PROMPT: &str = "Reply OK";
+/// Digits spoken in the built-in digits clip.
+const PROBE_ANSWER: &str = "742";
+/// Sessions with this prefix are graded on the final answer only; the gateway also keeps them out
+/// of passive observation.
+pub(crate) const PROBE_SESSION_PREFIX: &str = "audio-probe-";
 pub(crate) const QUESTION_SESSION_PREFIX: &str = "audio-probe-question-";
 pub const PROBE_REASONING_EFFORT: &str = "low";
 pub const RESTRICT_REASON_OPENAI_DEGRADED: &str = "openai_degraded";
 
 const MAX_TRIED_PROXIES: usize = 30;
 const MAX_SWITCH_HISTORY: usize = 20;
-
-/// Build a valid 0.1s 16kHz 16-bit mono silent WAV (3244 bytes total, identical to Python `wave`).
-pub fn build_minimal_wav_bytes() -> Vec<u8> {
-    const SAMPLE_RATE: u32 = 16_000;
-    const NUM_CHANNELS: u16 = 1;
-    const BITS_PER_SAMPLE: u16 = 16;
-    const NUM_SAMPLES: u32 = 1_600; // 0.1s @ 16kHz
-    const BLOCK_ALIGN: u16 = NUM_CHANNELS * (BITS_PER_SAMPLE / 8);
-    const BYTE_RATE: u32 = SAMPLE_RATE * BLOCK_ALIGN as u32;
-    const DATA_SIZE: u32 = NUM_SAMPLES * BLOCK_ALIGN as u32; // 3200 bytes
-    const RIFF_CHUNK_SIZE: u32 = 36 + DATA_SIZE;
-
-    let mut out = Vec::with_capacity(44 + DATA_SIZE as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&RIFF_CHUNK_SIZE.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-    out.extend_from_slice(&NUM_CHANNELS.to_le_bytes());
-    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&BYTE_RATE.to_le_bytes());
-    out.extend_from_slice(&BLOCK_ALIGN.to_le_bytes());
-    out.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&DATA_SIZE.to_le_bytes());
-    out.resize(44 + DATA_SIZE as usize, 0u8);
-    out
-}
-
-/// Cached canonical `data:audio/wav;base64,...` URL for the minimal 0.1s silent WAV probe.
-pub fn wav_data_url() -> &'static str {
-    static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| {
-        let wav = build_minimal_wav_bytes();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
-        format!("data:audio/wav;base64,{b64}")
-    })
-}
-
-/// Canonical Codex Responses audio block for the degradation probe.
-pub fn audio_probe_content_block() -> Value {
-    json!({
-        "type": "input_audio",
-        "audio_url": wav_data_url(),
-    })
-}
 
 /// Configuration for the `openai-degraded` plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +87,8 @@ pub struct OpenAiDegradedConfig {
     pub custom_question: Option<CustomQuestion>,
     pub timeout_ms: u64,
     pub concurrency: usize,
+    #[serde(default)]
+    pub probe_audio: AudioKind,
 }
 
 impl Default for OpenAiDegradedConfig {
@@ -138,6 +105,7 @@ impl Default for OpenAiDegradedConfig {
             custom_question: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             concurrency: DEFAULT_CONCURRENCY,
+            probe_audio: AudioKind::default(),
         }
     }
 }
@@ -196,6 +164,9 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("concurrency").and_then(Value::as_u64) {
             cfg.concurrency = (v as usize).clamp(1, 32);
+        }
+        if let Some(v) = obj.get("probe_audio") {
+            cfg.probe_audio = AudioKind::deserialize(v).unwrap_or_default();
         }
         cfg
     }
@@ -286,6 +257,10 @@ impl OpenAiDegradedConfig {
             }
             next.concurrency = n as usize;
         }
+        if let Some(v) = obj.get("probe_audio") {
+            next.probe_audio = AudioKind::deserialize(v)
+                .map_err(|_| "probe_audio must be minimal, digits or custom".to_owned())?;
+        }
         Ok(next)
     }
 }
@@ -309,9 +284,9 @@ pub struct OpenAiSlotInfo {
     pub plan_type: Option<String>,
 }
 
-/// Whether a slot belongs in a scheduled audio-probe round: running, and either restricted,
-/// degraded, or never conclusively probed (`unknown` / no state row). `normal` slots are probed
-/// only on manual runs.
+/// Whether a slot belongs in a batch audio-probe round (scheduled or manual "run all"): running,
+/// and either restricted, degraded, or never conclusively probed (`unknown` / no state row).
+/// Healthy slots are probed only when picked one by one.
 pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -> bool {
     vm_status == "running" && st.is_none_or(|r| r.restricted || r.status != "normal")
 }
@@ -499,17 +474,69 @@ fn char_prefix(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Classify a `run_vm_test_chat` output JSON (with `require_codex_terminal: true`) into
-/// `Normal` / `Degraded` / `TransientError`.
-pub fn classify_probe_outcome(res: &Value) -> ProbeOutcome {
+/// Whether the reply reads the spoken digits back. ASCII / full-width digits, English number words
+/// and Chinese numerals are equivalent; spaces and punctuation may separate them, any other word
+/// ends a group. Exactly one group of two or more digits must exist, so a lone numeral in prose
+/// (`三个数字`) is ignored while `74`, `741` and `7421` fail.
+fn heard_probe_digits(reply: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ];
+    let mut groups = vec![String::new()];
+    let mut word = String::new();
+    // The trailing separator flushes a final word.
+    for c in reply.chars().chain(['.']) {
+        if c.is_ascii_alphabetic() {
+            word.push(c.to_ascii_lowercase());
+            continue;
+        }
+        if !word.is_empty() {
+            match WORDS.iter().position(|w| *w == word) {
+                Some(d) => groups.last_mut().unwrap().push_str(&d.to_string()),
+                None => groups.push(String::new()),
+            }
+            word.clear();
+        }
+        let digit = c.to_digit(10).or_else(|| {
+            "零一二三四五六七八九"
+                .chars()
+                .position(|n| n == c)
+                .or_else(|| "０１２３４５６７８９".chars().position(|n| n == c))
+                .map(|d| d as u32)
+        });
+        match digit {
+            Some(d) => groups.last_mut().unwrap().push_str(&d.to_string()),
+            None if c.is_alphanumeric() => groups.push(String::new()),
+            None => {}
+        }
+    }
+    let mut runs = groups.iter().filter(|g| g.len() >= 2);
+    runs.next().is_some_and(|g| g == PROBE_ANSWER) && runs.next().is_none()
+}
+
+/// The upstream (or the gateway's short-lived exclusion standing in for it) saying outright that
+/// audio is unsupported. A bad or too short file is not this.
+fn rejects_audio(message: &str) -> bool {
+    let message = message.trim();
+    let message = message.strip_suffix(['.', '!', '?']).unwrap_or(message);
+    [
+        "audio input is not supported by this model",
+        "this model does not support audio input",
+        "no available slot supports audio input for this model",
+    ]
+    .iter()
+    .any(|known| message.eq_ignore_ascii_case(known))
+}
+
+/// Classify the `run_vm_test_chat` output (with `require_codex_terminal: true`) of an audio probe
+/// into `Normal` / `Degraded` / `TransientError`.
+fn classify_probe_outcome(res: &Value, audio: &ProbeAudio) -> ProbeOutcome {
     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = res.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
     let ms = res.get("duration_ms").and_then(Value::as_i64).unwrap_or(0);
 
     if ok && (200..300).contains(&status) {
-        return ProbeOutcome::Normal {
-            detail: format!("200/OK ({ms}ms)"),
-        };
+        return audio.grade_reply(res, ms);
     }
 
     let err_obj = res.get("error");
@@ -534,13 +561,10 @@ pub fn classify_probe_outcome(res: &Value) -> ProbeOutcome {
     let is_busy_err = lower_blob.contains("node_busy")
         || lower_blob.contains("slot_busy")
         || lower_blob.contains("node_cooldown");
-    if status == 400
-        && !is_busy_err
-        && !lower_blob.contains("rate_limit")
-        && !lower_blob.contains("timeout")
-    {
+    let audio_rejected = [err_msg, upstream_msg].into_iter().any(rejects_audio);
+    if status == 400 && audio_rejected {
         return ProbeOutcome::Degraded {
-            detail: format!("400/AUDIO_REJECT ({ms}ms)"),
+            detail: format!("400/AUDIO_REJECT · {} ({ms}ms)", audio.kind.label()),
         };
     }
 
@@ -559,17 +583,9 @@ pub fn classify_probe_outcome(res: &Value) -> ProbeOutcome {
                 is_busy: false,
             };
         }
-        let rejects_audio = [err_msg, upstream_msg].iter().any(|message| {
-            let message = message.trim();
-            let message = message.strip_suffix(['.', '!', '?']).unwrap_or(message);
-            message.eq_ignore_ascii_case("this model does not support audio input")
-        });
-        if rejects_audio
-            || lower_blob.contains("audio")
-                && (lower_blob.contains("unsupported") || lower_blob.contains("not supported"))
-        {
+        if audio_rejected {
             return ProbeOutcome::Degraded {
-                detail: format!("200/AUDIO_REJECT ({ms}ms)"),
+                detail: format!("200/AUDIO_REJECT · {} ({ms}ms)", audio.kind.label()),
             };
         }
         // A failed stream can also mean rate limiting or an upstream fault.
@@ -670,8 +686,11 @@ pub trait OpenAiDegradedWorld: Send + Sync {
         model: &'a str,
         session_id: &'a str,
         timeout_ms: u64,
-        question: Option<&'a str>,
+        prompt: &'a str,
+        audio: Option<&'a Value>,
     ) -> BoxFut<'a, Value>;
+    /// The [`CUSTOM_AUDIO_ID`] row; `save_plugin` writes it.
+    fn load_custom_audio(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>>;
     fn set_schedule_level<'a>(
         &'a self,
         vm_id: &'a str,
@@ -975,7 +994,13 @@ impl OpenAiDegradedMonitor {
             })
             .collect();
 
+        let custom_audio = self
+            .custom_audio()
+            .await
+            .map_err(PluginRunError::internal)?
+            .map(|clip| clip.meta());
         if let Some(obj) = base.as_object_mut() {
+            obj.insert("custom_audio".into(), json!(custom_audio));
             obj.insert("slots".into(), json!(slot_views));
             obj.insert("runs".into(), json!(runs));
         }
@@ -1012,6 +1037,24 @@ impl OpenAiDegradedMonitor {
                 .map_err(|msg| PluginRunError::bad_request("invalid_config", msg))?,
         };
 
+        let picks_custom = obj
+            .get("config")
+            .and_then(|c| c.get("probe_audio"))
+            .is_some()
+            && next_cfg.probe_audio == AudioKind::Custom;
+        if picks_custom
+            && self
+                .custom_audio()
+                .await
+                .map_err(PluginRunError::internal)?
+                .is_none()
+        {
+            return Err(PluginRunError::bad_request(
+                "custom_audio_missing",
+                "请先上传自定义音频并填写正确答案",
+            ));
+        }
+
         let rec = PluginRecord {
             id: PLUGIN_ID.to_owned(),
             enabled,
@@ -1024,6 +1067,71 @@ impl OpenAiDegradedMonitor {
             .save_plugin(&rec)
             .await
             .map_err(PluginRunError::internal)?;
+        self.world.on_state_changed();
+        self.detail(50).await
+    }
+
+    async fn custom_audio(&self) -> Result<Option<CustomAudio>, String> {
+        let rec = self.world.load_custom_audio().await?;
+        Ok(CustomAudio::from_stored(rec.as_ref().map(|r| &r.config)))
+    }
+
+    async fn save_custom_audio(&self, clip: Option<&CustomAudio>) -> Result<(), PluginRunError> {
+        let rec = PluginRecord {
+            id: CUSTOM_AUDIO_ID.to_owned(),
+            config: clip.map_or_else(|| json!({}), |c| json!(c)),
+            updated_at: self.now_iso(),
+            ..Default::default()
+        };
+        self.world
+            .save_plugin(&rec)
+            .await
+            .map_err(PluginRunError::internal)
+    }
+
+    /// The clip of one kind, for listening in the panel.
+    pub async fn audio_clip(&self, kind: &str) -> Result<Value, PluginRunError> {
+        let kind = AudioKind::deserialize(&json!(kind)).map_err(|_| {
+            PluginRunError::bad_request("invalid_audio_kind", "kind 须为 minimal、digits 或 custom")
+        })?;
+        let data_url = match audio::builtin_url(kind) {
+            Some(url) => url.to_owned(),
+            None => self
+                .custom_audio()
+                .await
+                .map_err(PluginRunError::internal)?
+                .ok_or_else(|| {
+                    PluginRunError::not_found("custom_audio_missing", "还没有上传自定义音频")
+                })?
+                .data_url(),
+        };
+        Ok(json!({ "kind": kind, "data_url": data_url }))
+    }
+
+    /// Upload or replace the custom clip, or edit its answer and prompt.
+    pub async fn put_custom_audio(&self, body: &Value) -> Result<Value, PluginRunError> {
+        let current = self
+            .custom_audio()
+            .await
+            .map_err(PluginRunError::internal)?;
+        let clip = CustomAudio::from_request(body, current, self.now_iso())
+            .map_err(|msg| PluginRunError::bad_request("invalid_audio", msg))?;
+        self.save_custom_audio(Some(&clip)).await?;
+        self.world.on_state_changed();
+        self.detail(50).await
+    }
+
+    /// Delete the custom clip. If it is the selected one, fall back to the digits clip first.
+    pub async fn delete_custom_audio(&self) -> Result<Value, PluginRunError> {
+        let (_, cfg, _) = self
+            .load_effective_record()
+            .await
+            .map_err(PluginRunError::internal)?;
+        if cfg.probe_audio == AudioKind::Custom {
+            self.update(&json!({ "config": { "probe_audio": AudioKind::Digits } }))
+                .await?;
+        }
+        self.save_custom_audio(None).await?;
         self.world.on_state_changed();
         self.detail(50).await
     }
@@ -1238,7 +1346,15 @@ impl OpenAiDegradedMonitor {
         &self,
         slot: &OpenAiSlotInfo,
         cfg: &OpenAiDegradedConfig,
+        audio: Option<&ProbeAudio>,
     ) -> ProbeOutcome {
+        let Some(audio) = audio else {
+            return ProbeOutcome::TransientError {
+                error: "自定义音频不存在或缺少正确答案，未发送请求".to_owned(),
+                retryable: false,
+                is_busy: false,
+            };
+        };
         let vm_id = &slot.id;
         let max_attempts = cfg.max_busy_retries.saturating_add(1);
         let mut last_outcome = ProbeOutcome::TransientError {
@@ -1253,9 +1369,16 @@ impl OpenAiDegradedMonitor {
             let sid = format!("audio-probe-{vm_id}-{}", uuid::Uuid::new_v4());
             let raw = self
                 .world
-                .probe_slot(vm_id, &cfg.model, &sid, cfg.timeout_ms, None)
+                .probe_slot(
+                    vm_id,
+                    &cfg.model,
+                    &sid,
+                    cfg.timeout_ms,
+                    &audio.prompt,
+                    Some(&audio.block),
+                )
                 .await;
-            let outcome = classify_probe_outcome(&raw);
+            let outcome = classify_probe_outcome(&raw, audio);
             match &outcome {
                 ProbeOutcome::Normal { .. } | ProbeOutcome::Degraded { .. } => return outcome,
                 ProbeOutcome::TransientError {
@@ -1284,20 +1407,24 @@ impl OpenAiDegradedMonitor {
         &self,
         slot: &OpenAiSlotInfo,
         cfg: &OpenAiDegradedConfig,
+        clip: Option<&ProbeAudio>,
     ) -> Result<ProbeRound, String> {
         let before = self.world.get_slot_state(&slot.id).await?;
-        let audio = self.probe_with_retries(slot, cfg).await;
+        let audio = self.probe_with_retries(slot, cfg, clip).await;
         if !self.world.binding_matches(slot) {
             return Err("探测期间槽位账号已变更".into());
         }
         let ask = cfg.test_question_on_normal || before.as_ref().is_some_and(needs_recovery);
-        if !ask || !matches!(audio, ProbeOutcome::Normal { .. }) {
-            return Ok(ProbeRound {
-                before,
-                outcome: audio,
-                source: "audio_probe",
-            });
-        }
+        let passed = match &audio {
+            ProbeOutcome::Normal { detail } if ask => detail.clone(),
+            _ => {
+                return Ok(ProbeRound {
+                    before,
+                    outcome: audio,
+                    source: "audio_probe",
+                });
+            }
+        };
 
         // Both isolated sessions use the gateway's passive-observation exclusion prefix.
         let sid = format!(
@@ -1309,11 +1436,11 @@ impl OpenAiDegradedMonitor {
         let prompt = question::prompt(question);
         let reply = self
             .world
-            .probe_slot(&slot.id, &cfg.model, &sid, cfg.timeout_ms, Some(&prompt))
+            .probe_slot(&slot.id, &cfg.model, &sid, cfg.timeout_ms, &prompt, None)
             .await;
         Ok(ProbeRound {
             before,
-            outcome: question::grade(question, &reply),
+            outcome: question::grade(question, &reply, &passed),
             source: "audio_question",
         })
     }
@@ -1354,8 +1481,9 @@ impl OpenAiDegradedMonitor {
                 })?;
                 vec![found]
             }
-            // Scheduled rounds re-check only degraded / restricted / never-probed slots.
-            None if trigger_kind == "scheduled" => {
+            // Scheduled and manual "run all" rounds skip healthy slots; only a single-slot
+            // probe reaches them.
+            None => {
                 let states = self
                     .world
                     .load_slot_states()
@@ -1366,11 +1494,17 @@ impl OpenAiDegradedMonitor {
                     .filter(|s| scheduled_eligible(&s.status, states.get(&s.id)))
                     .collect()
             }
-            // Manual "run all" probes every running slot, normal ones included.
-            None => all_slots
-                .into_iter()
-                .filter(|s| s.status == "running")
-                .collect(),
+        };
+
+        // Frozen for the whole round: switching or replacing the clip applies to the next one.
+        let clip = match ProbeAudio::builtin(cfg.probe_audio) {
+            Some(builtin) => Some(builtin),
+            None => self
+                .custom_audio()
+                .await
+                .map_err(PluginRunError::internal)?
+                .as_ref()
+                .map(ProbeAudio::custom),
         };
 
         let concurrency = cfg.concurrency.max(1);
@@ -1380,7 +1514,7 @@ impl OpenAiDegradedMonitor {
         let probes = async {
             stream::iter(0..targets.len())
                 .for_each_concurrent(concurrency, |index| {
-                    let probe = self.probe_round(&targets[index], &cfg);
+                    let probe = self.probe_round(&targets[index], &cfg, clip.as_ref());
                     let sender = &tx;
                     async move {
                         // The receiver lives until all probes finish or the entire run is dropped.
@@ -1418,7 +1552,13 @@ impl OpenAiDegradedMonitor {
             let config_current = self
                 .load_effective_record()
                 .await
-                .is_ok_and(|(_, latest, _)| latest == *cfg);
+                // A clip switched mid-round does not discard it: the round holds its own clip.
+                .is_ok_and(|(_, latest, _)| {
+                    OpenAiDegradedConfig {
+                        probe_audio: cfg.probe_audio,
+                        ..latest
+                    } == *cfg
+                });
             let current = self.world.get_slot_state(&slot.id).await;
             let (round, current) = match (round, current) {
                 (Ok(round), Ok(current))
@@ -1584,9 +1724,16 @@ impl OpenAiDegradedMonitor {
                     st_rec.last_probe_result = Some("error".to_owned());
                     st_rec.last_error = Some(error.clone());
                     st_rec.last_error_at = Some(ts.clone());
+                    // Results name the clip even when nothing was decided.
+                    let label = cfg.probe_audio.label();
+                    let detail = if error.contains(label) {
+                        error
+                    } else {
+                        format!("{error} · {label}")
+                    };
                     (
                         "error",
-                        error,
+                        detail,
                         "TRANSIENT_ERR (streak unchanged)".to_owned(),
                     )
                 }
@@ -1597,6 +1744,7 @@ impl OpenAiDegradedMonitor {
             st_rec.last_signals = Some(json!({
                 "decision_id": uuid::Uuid::new_v4().to_string(),
                 "source": source,
+                "audio": cfg.probe_audio,
                 "degraded": (result_label != "error").then_some(result_label == "degraded"),
                 "detail": detail_str,
             }));
@@ -1651,6 +1799,7 @@ impl OpenAiDegradedMonitor {
             .map(|r| {
                 json!({
                     "vm_id": r["vm_id"], "source": r["source"], "detail": r["detail"],
+                    "audio": cfg.probe_audio,
                 })
             })
             .collect();
@@ -1680,9 +1829,9 @@ impl OpenAiDegradedMonitor {
             summary: summary.clone(),
         };
 
-        // An empty scheduled round (every running slot is normal) only advances `last_run_at`;
-        // storing it would let 5-minute rounds push manual runs out of the 168-row history.
-        let saved_run = if trigger_kind == "scheduled" && targets.is_empty() {
+        // An empty round (every running slot is healthy) only advances `last_run_at`; storing it
+        // would push real runs out of the 168-row history and read as if everything was probed.
+        let saved_run = if targets.is_empty() {
             run_rec
         } else {
             self.world.insert_run(&run_rec).await.unwrap_or(run_rec)
@@ -1732,26 +1881,34 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn minimal_wav_matches_16khz_mono_16bit_silent_pcm_spec() {
-        let wav = build_minimal_wav_bytes();
-        assert_eq!(wav.len(), 3244);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 3236);
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[12..16], b"fmt ");
-        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
-        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
-        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000); // 16kHz
-        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16); // 16-bit
-        assert_eq!(&wav[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 3200);
-        assert!(wav[44..].iter().all(|&b| b == 0));
-
-        let url = wav_data_url();
-        assert!(url.starts_with("data:audio/wav;base64,UklGR"));
-        let blk = audio_probe_content_block();
-        assert_eq!(blk["type"], "input_audio");
-        assert_eq!(blk["audio_url"], url);
+    fn heard_digits_tolerate_spelling_but_not_wrong_answers() {
+        for reply in [
+            "742",
+            "7, 4, 2.",
+            " **742** \n",
+            "Seven four two",
+            "seven-four-two.",
+            "七四二",
+            "７４２",
+            "听到的三个数字是：7、4、2。",
+        ] {
+            assert!(heard_probe_digits(reply), "{reply}");
+        }
+        for reply in [
+            "",
+            "none",
+            "None.",
+            "OK",
+            "741",
+            "247",
+            "74",
+            "7421",
+            "7 4 2 1",
+            "742 或 724",
+            "someone often waits",
+        ] {
+            assert!(!heard_probe_digits(reply), "{reply}");
+        }
     }
 
     #[test]
@@ -1800,25 +1957,59 @@ mod tests {
 
     #[test]
     fn probe_outcome_classification_covers_normal_degraded_and_transient() {
+        let digits = ProbeAudio::builtin(AudioKind::Digits).unwrap();
+        let classify = |res: &Value| classify_probe_outcome(res, &digits);
+        let reply = |text: &str| {
+            classify(&json!({
+                "ok": true,
+                "status": 200,
+                "duration_ms": 321,
+                "text": text,
+                "usage": { "input_tokens": 88 },
+                "debug": { "upstream_model": "gpt-6.3-astra" },
+            }))
+        };
         assert_eq!(
-            classify_probe_outcome(&json!({ "ok": true, "status": 200, "duration_ms": 321 })),
+            reply("742"),
             ProbeOutcome::Normal {
-                detail: "200/OK (321ms)".into()
+                detail:
+                    "200/听写正确 · 数字音频 · 听到「742」 · 输入 88 token · gpt-6.3-astra (321ms)"
+                        .into()
             }
         );
+        // A degraded account answers 200 and never heard the clip.
         assert_eq!(
-            classify_probe_outcome(&json!({
+            reply("none"),
+            ProbeOutcome::Degraded {
+                detail:
+                    "200/听写错误 · 数字音频 · 听到「none」 · 输入 88 token · gpt-6.3-astra (321ms)"
+                        .into()
+            }
+        );
+        assert!(matches!(reply("123"), ProbeOutcome::Degraded { .. }));
+        let rejected = |message: &str| {
+            classify(&json!({
                 "ok": false,
                 "status": 400,
                 "duration_ms": 110,
-                "error": { "type": "upstream_error", "message": "audio unsupported" }
-            })),
+                "error": { "type": "invalid_request_error", "message": message }
+            }))
+        };
+        assert_eq!(
+            rejected("Audio input is not supported by this model."),
             ProbeOutcome::Degraded {
-                detail: "400/AUDIO_REJECT (110ms)".into()
+                detail: "400/AUDIO_REJECT · 数字音频 (110ms)".into()
             }
         );
+        // Our own clip being refused says nothing about the account.
+        for message in ["Audio is too short.", "Unsupported audio format", ""] {
+            assert!(
+                matches!(rejected(message), ProbeOutcome::TransientError { .. }),
+                "{message}"
+            );
+        }
         assert_eq!(
-            classify_probe_outcome(&json!({
+            classify(&json!({
                 "ok": false,
                 "status": 200,
                 "duration_ms": 210,
@@ -1831,7 +2022,7 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_probe_outcome(&json!({
+            classify(&json!({
                 "ok": false,
                 "status": 200,
                 "duration_ms": 220,
@@ -1844,7 +2035,7 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_probe_outcome(&json!({
+            classify(&json!({
                 "ok": false,
                 "status": 503,
                 "duration_ms": 40,
@@ -1857,7 +2048,7 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_probe_outcome(&json!({
+            classify(&json!({
                 "ok": false,
                 "status": 0,
                 "duration_ms": 45_000,
@@ -1940,6 +2131,10 @@ mod tests {
         probe_replies: HashMap<String, VecDeque<Value>>,
         seen_sessions: Vec<(String, String)>,
         questions: Vec<(String, String, String, u64)>,
+        custom_audio: Option<PluginRecord>,
+        /// `(prompt, audio_url)` of every audio probe.
+        clips: Vec<(String, String)>,
+        pause_audio: Option<Arc<tokio::sync::Notify>>,
         pause_question: Option<Arc<tokio::sync::Notify>>,
         pending_read: Option<(
             tokio::sync::OwnedSemaphorePermit,
@@ -1987,21 +2182,31 @@ mod tests {
             model: &'a str,
             session_id: &'a str,
             timeout_ms: u64,
-            question: Option<&'a str>,
+            prompt: &'a str,
+            audio: Option<&'a Value>,
         ) -> BoxFut<'a, Value> {
             let mut st = self.st.lock();
             st.seen_sessions
                 .push((vm_id.to_owned(), session_id.to_owned()));
-            let pause = question.and_then(|prompt| {
-                st.questions
-                    .push((vm_id.into(), model.into(), prompt.into(), timeout_ms));
-                st.pause_question.take()
-            });
+            let pause = match audio {
+                Some(block) => {
+                    let url = block["audio_url"].as_str().unwrap_or_default();
+                    st.clips.push((prompt.into(), url.into()));
+                    st.pause_audio.take()
+                }
+                None => {
+                    st.questions
+                        .push((vm_id.into(), model.into(), prompt.into(), timeout_ms));
+                    st.pause_question.take()
+                }
+            };
             let reply = st
                 .probe_replies
                 .get_mut(vm_id)
                 .and_then(VecDeque::pop_front)
-                .unwrap_or_else(|| json!({ "ok": true, "status": 200, "duration_ms": 50 }));
+                .unwrap_or_else(
+                    || json!({ "ok": true, "status": 200, "duration_ms": 50, "text": "742" }),
+                );
             Box::pin(async move {
                 if let Some(pause) = pause {
                     pause.notified().await;
@@ -2067,8 +2272,18 @@ mod tests {
         }
 
         fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>> {
-            self.st.lock().plugin = Some(rec.clone());
+            let mut st = self.st.lock();
+            if rec.id == CUSTOM_AUDIO_ID {
+                st.custom_audio = Some(rec.clone());
+            } else {
+                st.plugin = Some(rec.clone());
+            }
             Box::pin(async { Ok(()) })
+        }
+
+        fn load_custom_audio(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+            let r = self.st.lock().custom_audio.clone();
+            Box::pin(async move { Ok(r) })
         }
 
         fn update_last_run<'a>(
@@ -2093,13 +2308,21 @@ mod tests {
         fn load_slot_states(
             &self,
         ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+            Box::pin(async move { Ok(self.st.lock().slot_states.clone()) })
+        }
+
+        // A per-slot probe read, not the whole-table read that picks the targets.
+        fn get_slot_state<'a>(
+            &'a self,
+            vm_id: &'a str,
+        ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
             let pending = self.st.lock().pending_read.take();
             Box::pin(async move {
                 if let Some((connection, ready)) = pending {
                     ready.await.unwrap();
                     drop(connection);
                 }
-                Ok(self.st.lock().slot_states.clone())
+                Ok(self.st.lock().slot_states.get(vm_id).cloned())
             })
         }
 
@@ -2169,18 +2392,18 @@ mod tests {
             "vm-03".to_owned(),
             VecDeque::from(vec![
                 // Run 1: normal -> schedule_level untouched
-                json!({ "ok": true, "status": 200, "duration_ms": 100 }),
+                json!({ "ok": true, "status": 200, "duration_ms": 100, "text": "742" }),
                 // Run 2: 3 consecutive 503 node_busy (exhausts 2 retries) -> transient error, status stays normal!
                 json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
                 json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
                 json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
                 // Run 3: degraded #1 (400)
-                json!({ "ok": false, "status": 400, "duration_ms": 90, "error": { "message": "audio unsupported" } }),
+                json!({ "ok": false, "status": 400, "duration_ms": 90, "error": { "message": "Audio input is not supported by this model." } }),
                 // Run 4: degraded #2 (audio accepted, wrong answer)
-                json!({ "ok": true, "status": 200 }),
+                json!({ "ok": true, "status": 200, "text": "742" }),
                 json!({ "ok": true, "status": 200, "text": "210" }),
                 // Run 5: degraded #3 -> rotates proxy, resets streak to 0, refreshes quota (level kept)
-                json!({ "ok": false, "status": 400, "duration_ms": 95, "error": { "message": "audio unsupported" } }),
+                json!({ "ok": false, "status": 400, "duration_ms": 95, "error": { "message": "Audio input is not supported by this model." } }),
             ]),
         );
 
@@ -2234,7 +2457,7 @@ mod tests {
         );
 
         // Run 1: Normal -> status=normal, streak=0, manual schedule_level 5 untouched
-        let r1 = mon.run_now(None).await.unwrap();
+        let r1 = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(r1.run.normal_count, 1);
         {
             let st = world.st.lock();
@@ -2251,7 +2474,7 @@ mod tests {
         }
 
         // Run 2: Transient 503 busy (retries 2x -> 3 total attempts) -> status STAYS normal, error stored separately
-        let r2 = mon.run_now(None).await.unwrap();
+        let r2 = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(r2.run.error_count, 1);
         {
             let st = world.st.lock();
@@ -2274,18 +2497,18 @@ mod tests {
         }
 
         // Run 3 & 4: Degraded streak 1 and 2 (below threshold 3 -> no proxy switch yet)
-        let _ = mon.run_now(None).await.unwrap();
+        let _ = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 1);
         assert_eq!(world.st.lock().slot_states["vm-03"].status, "degraded");
         assert!(world.st.lock().switch_calls.is_empty());
 
-        let _ = mon.run_now(None).await.unwrap();
+        let _ = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 2);
         assert!(world.st.lock().switch_calls.is_empty());
 
         // Run 5: Degraded #3 -> auto switch proxy px-old -> px-new, reset streak=0, refresh quota,
         // manual schedule_level 5 kept
-        let r5 = mon.run_now(None).await.unwrap();
+        let r5 = mon.run_now(Some("vm-03")).await.unwrap();
         assert_eq!(r5.run.degraded_count, 1);
         assert_eq!(r5.run.switched_count, 1);
         {
@@ -2620,12 +2843,11 @@ mod tests {
         assert_eq!(res.run.total, 5);
         assert_eq!(probed_ids(&world), expected_scheduled);
 
-        // Manual "run all" still probes every running slot, normal included.
+        // Manual "run all" skips the healthy slot too and keeps degraded / restricted / unprobed.
         world.st.lock().seen_sessions.clear();
         let manual = mon.run_now(None).await.unwrap();
-        assert_eq!(manual.run.total, 6);
-        assert!(probed_ids(&world).contains(&"vm-normal".to_owned()));
-        assert!(!probed_ids(&world).contains(&"vm-stopped-degraded".to_owned()));
+        assert_eq!(manual.run.total, 5);
+        assert_eq!(probed_ids(&world), expected_scheduled);
 
         // Single-slot manual test probes a normal slot.
         world.st.lock().seen_sessions.clear();
@@ -2656,7 +2878,7 @@ mod tests {
                     (
                         id.to_owned(),
                         VecDeque::from([
-                            json!({"ok":true,"status":200}),
+                            json!({"ok":true,"status":200,"text":"742"}),
                             json!({"ok":true,"status":200,"text":"答案是 21 个。"}),
                         ]),
                     )
@@ -2748,18 +2970,19 @@ mod tests {
         world.st.lock().probe_replies.insert(
             "vm".into(),
             VecDeque::from([
-                json!({"ok":true,"status":200}),
+                json!({"ok":true,"status":200,"text":"742"}),
                 json!({"ok":true,"status":200,"text":"北京市"}),
-                json!({"ok":true,"status":200}),
+                json!({"ok":true,"status":200,"text":"742"}),
                 json!({"ok":true,"status":200,"text":" 北京\n"}),
             ]),
         );
-        let wrong = mon.run_now(None).await.unwrap();
+        let wrong = mon.run_now(Some("vm")).await.unwrap();
         assert_eq!(wrong.run.degraded_count, 1);
         assert_eq!(wrong.results[0]["consecutive_degraded"], 1);
-        assert_eq!(
-            wrong.run.summary["probes"][0]["detail"],
-            "音频通过 · 叮咚鸡答错"
+        let detail = wrong.run.summary["probes"][0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("音频通过 · 叮咚鸡答错 · 200/听写正确 · 数字音频 · 听到「742」"),
+            "{detail}"
         );
         assert!(world.st.lock().slot_states["vm"].restricted);
         mon.update(&json!({"config":{"test_question_on_normal":false}}))
@@ -2810,7 +3033,7 @@ mod tests {
         ] {
             world.st.lock().probe_replies.insert(
                 "vm".into(),
-                VecDeque::from([json!({"ok":true,"status":200}), reply]),
+                VecDeque::from([json!({"ok":true,"status":200,"text":"742"}), reply]),
             );
             assert_eq!(mon.run_now(None).await.unwrap().run.error_count, 1);
             let mut st = world.st.lock();
@@ -2875,7 +3098,7 @@ mod tests {
             probe_replies: HashMap::from([(
                 "vm".into(),
                 VecDeque::from([
-                    json!({"ok":true,"status":200}),
+                    json!({"ok":true,"status":200,"text":"742"}),
                     json!({"ok":true,"status":200,"text":"21"}),
                 ]),
             )]),
@@ -2925,7 +3148,7 @@ mod tests {
                 probe_replies: HashMap::from([(
                     "vm".into(),
                     VecDeque::from([
-                        json!({"ok":true,"status":200}),
+                        json!({"ok":true,"status":200,"text":"742"}),
                         json!({"ok":true,"status":200,"text":"21"}),
                     ]),
                 )]),
@@ -2978,7 +3201,7 @@ mod tests {
             probe_replies: HashMap::from([(
                 "vm-r".into(),
                 VecDeque::from([
-                    json!({"ok":true,"status":200}),
+                    json!({"ok":true,"status":200,"text":"742"}),
                     json!({"ok":true,"status":200,"text":"121"}),
                 ]),
             )]),
@@ -3006,7 +3229,7 @@ mod tests {
             probe_replies: HashMap::from([(
                 "vm-x".to_owned(),
                 VecDeque::from(vec![
-                    json!({ "ok": false, "status": 400, "duration_ms": 9 }),
+                    json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } }),
                 ]),
             )]),
             ..Default::default()
@@ -3069,5 +3292,168 @@ mod tests {
             ScheduleContext::from_record(Some(&never), now).next_run_ms,
             Some(now)
         );
+    }
+
+    fn upload(answer: &str, millis: usize) -> Value {
+        // 16 kHz mono 16-bit PCM.
+        let samples = millis * 32;
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        for part in [16u32.to_le_bytes().to_vec(), vec![1, 0, 1, 0]] {
+            wav.extend(part);
+        }
+        wav.extend(16_000u32.to_le_bytes());
+        wav.extend(32_000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((samples as u32).to_le_bytes());
+        wav.resize(wav.len() + samples, 7);
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, wav);
+        json!({ "data": data, "filename": "clip.wav", "answer": answer })
+    }
+
+    #[tokio::test]
+    async fn audio_choice_defaults_to_digits_survives_switching_and_falls_back_on_delete() {
+        // A row saved before this setting existed, and a broken value, both mean digits.
+        for stored in [json!({"interval_sec": 900}), json!({"probe_audio": "mp3"})] {
+            assert_eq!(
+                OpenAiDegradedConfig::from_stored(Some(&stored)).probe_audio,
+                AudioKind::Digits
+            );
+        }
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&Default::default(), &json!({"probe_audio": "x"}))
+                .is_err()
+        );
+
+        let world = FakeWorld::new(FakeWorldState::default());
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        let pick = |kind: &str| json!({ "config": { "probe_audio": kind } });
+        assert_eq!(
+            mon.update(&pick("custom")).await.unwrap_err().code,
+            "custom_audio_missing"
+        );
+        assert!(mon.put_custom_audio(&upload("", 1_000)).await.is_err());
+
+        let saved = mon.put_custom_audio(&upload("苹果", 1_000)).await.unwrap();
+        // Uploading does not select it, and no plugin view carries the audio bytes.
+        assert_eq!(saved["config"]["probe_audio"], "digits");
+        assert_eq!(saved["custom_audio"]["answer"], "苹果");
+        assert_eq!(saved["custom_audio"]["duration_ms"], 1_000);
+        assert!(!saved.to_string().contains("UklGR"));
+        let clip = mon.audio_clip("custom").await.unwrap();
+        assert!(
+            clip["data_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,UklGR")
+        );
+
+        mon.update(&pick("custom")).await.unwrap();
+        let other = mon.update(&pick("minimal")).await.unwrap();
+        assert_eq!(other["custom_audio"]["answer"], "苹果");
+
+        // Deleting an unselected clip leaves the choice alone; a selected one falls back.
+        let kept = mon.delete_custom_audio().await.unwrap();
+        assert_eq!(kept["config"]["probe_audio"], "minimal");
+        assert_eq!(kept["custom_audio"], Value::Null);
+        mon.put_custom_audio(&upload("香蕉", 600)).await.unwrap();
+        mon.update(&pick("custom")).await.unwrap();
+        let fallen = mon.delete_custom_audio().await.unwrap();
+        assert_eq!(fallen["config"]["probe_audio"], "digits");
+        assert_eq!(
+            mon.audio_clip("custom").await.unwrap_err().code,
+            "custom_audio_missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_round_keeps_the_clip_it_started_with() {
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-a", "running"), slot("vm-b", "running")],
+            pause_audio: Some(resume.clone()),
+            probe_replies: ["vm-a", "vm-b"]
+                .into_iter()
+                .map(|id| {
+                    let heard = json!({"ok":true,"status":200,"text":"苹果。"});
+                    (id.to_owned(), VecDeque::from([heard]))
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.put_custom_audio(&upload("苹果", 1_000)).await.unwrap();
+        mon.update(&json!({"config":{"probe_audio":"custom","concurrency":1}}))
+            .await
+            .unwrap();
+
+        let run = mon.run_now(None);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("finished while the first probe was paused"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // Replace the clip and switch away while the first slot is still in flight.
+        mon.put_custom_audio(&upload("香蕉", 2_000)).await.unwrap();
+        mon.update(&json!({"config":{"probe_audio":"digits"}}))
+            .await
+            .unwrap();
+        resume.notify_one();
+        let out = run.await.unwrap();
+
+        assert_eq!(out.run.normal_count, 2, "{:?}", out.results);
+        assert!(
+            out.results[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("自定义音频 · 听到「苹果。」")
+        );
+        let st = world.st.lock();
+        assert_eq!(st.clips.len(), 2);
+        assert_eq!(st.clips[0], st.clips[1], "the second slot got another clip");
+        assert_eq!(
+            st.slot_states["vm-b"].last_signals.as_ref().unwrap()["audio"],
+            "custom"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_round_sends_the_selected_clip() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm", "running")],
+            slot_states: HashMap::from([("vm".into(), state("vm", "degraded", true, 0))]),
+            probe_replies: HashMap::from([(
+                "vm".into(),
+                VecDeque::from([
+                    json!({"ok":true,"status":200,"text":"OK","usage":{"input_tokens":8},
+                        "debug":{"upstream_model":"gpt-6.3-astra"}}),
+                    json!({"ok":true,"status":200,"text":"OK","usage":{"input_tokens":23},
+                        "debug":{"upstream_model":"gpt-6.3-astra"}}),
+                    json!({"ok":true,"status":200,"text":"21"}),
+                ]),
+            )]),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({"enabled":true,"config":{"probe_audio":"minimal"}}))
+            .await
+            .unwrap();
+
+        let single = mon.run_now(Some("vm")).await.unwrap();
+        assert_eq!(single.run.degraded_count, 1);
+        // The scheduled recovery round needs both the audio and the question.
+        let scheduled = mon.maybe_run_scheduled().await.unwrap();
+        assert_eq!(scheduled.run.normal_count, 1, "{:?}", scheduled.results);
+        let st = world.st.lock();
+        assert!(st.clips.iter().all(|(prompt, _)| prompt == "Reply OK"));
+        assert_eq!(st.clips.len(), 2);
+        assert_eq!(st.questions.len(), 1);
+        assert!(!st.slot_states["vm"].restricted);
+        let detail = st.slot_states["vm"].last_probe_detail.clone().unwrap();
+        assert!(detail.contains("最简音频 · 回复「OK」"), "{detail}");
     }
 }

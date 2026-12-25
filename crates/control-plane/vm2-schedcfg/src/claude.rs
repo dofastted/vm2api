@@ -254,6 +254,14 @@ pub fn build_vm_runtime_capabilities(
     (!caps.is_empty()).then_some(Value::Object(caps))
 }
 
+/// Carry the seat decision in both the snapshot and live updates without changing plan_tier.
+pub(crate) fn claude_quota_override(vm: &Value) -> Value {
+    use vm2_sched_helpers::panel::slots::quota::{fable_plan_eligible, vm_quota_override_of};
+    let mut quota = vm_quota_override_of(Some(vm)).unwrap_or_else(|| json!({}));
+    quota["fable_plan_eligible"] = json!(fable_plan_eligible(vm));
+    quota
+}
+
 /// `normalizeModelAllowlist(vm)` (:747).
 pub fn normalize_model_allowlist(vm: &Value) -> Vec<String> {
     let raw = coalesce(&[
@@ -476,7 +484,6 @@ pub fn build_claude_node(
     };
     let enabled = status_lower != "deleted" && status_lower != "disabled";
     let plan_tier = resolve_claude_plan_tier(vm, acct);
-    let quota_override = vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v);
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
     let account_session_key = resolve_account_session_key(vm);
@@ -509,9 +516,7 @@ pub fn build_claude_node(
     );
     node.insert("sub_weight".into(), n(sub_weight));
     node.insert("supported_models".into(), json!([]));
-    if let Some(q) = quota_override {
-        node.insert("quota_override".into(), q);
-    }
+    node.insert("quota_override".into(), claude_quota_override(vm));
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
     }
@@ -529,6 +534,7 @@ pub fn build_claude_node(
             "max_primary_sessions": opt_num(max_primary),
             "max_subagents_per_session": opt_num(max_subagents),
             "max_rpm": opt_num(max_rpm),
+            "sticky_overflow": limits.sticky_overflow(),
         }),
     );
     node.insert("enabled".into(), json!(enabled));

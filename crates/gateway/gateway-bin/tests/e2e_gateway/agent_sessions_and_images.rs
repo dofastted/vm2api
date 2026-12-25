@@ -9,8 +9,8 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{AuthStore, FleetSnapshotStore, LogSink};
 use http_body_util::BodyExt;
@@ -37,7 +37,7 @@ use tower::ServiceExt;
 pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_switches_pre_send()
  {
     use async_trait::async_trait;
-    use gateway_bin::{DataplanePlatforms, GatewayDataPlane};
+    use gateway_bin::GatewayDataPlane;
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
     use gateway_store::{
         ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
@@ -387,15 +387,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -511,15 +506,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -621,15 +611,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -752,15 +737,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -872,15 +852,10 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             direct_dialer: Arc::new(ClusterDirectDialer::default()),
             observability: None,
         };
-        let app = build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dp),
-            )
-            .with_dataplane_platforms(DataplanePlatforms::all()),
-        );
+        let app = build_gateway_router(GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Some(dp),
+        ));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -909,7 +884,7 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
 #[cfg(unix)]
 pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_zero() {
     use async_trait::async_trait;
-    use gateway_bin::{DataplanePlatforms, GatewayDataPlane};
+    use gateway_bin::GatewayDataPlane;
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
     use gateway_store::{
         ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
@@ -1336,11 +1311,8 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         };
         let mut http_state = GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
-        .with_dataplane_platforms(DataplanePlatforms::all())
         .with_restoring(restoring);
         if let Some(limit) = max_body_bytes {
             http_state = http_state.with_max_body_bytes(limit);
@@ -1539,7 +1511,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
     }
 
     // --- Case 7d: Generic 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution` (or with conflicting
-    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to 503 ---
+    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to pool-busy ---
     for (label, status, hdrs, body) in [
         (
             "missing_phase_429",
@@ -1597,7 +1569,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(resp.status(), status, "{label}");
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1663,7 +1635,12 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("号池负载过高，稍后再试"), "{text}");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
@@ -1787,7 +1764,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 11: Non-stream 429/529 rewrite to `503 pool_capacity_exhausted` ONLY when pure pre-execution ---
+    // --- Case 11: Non-stream 429/529 rewrite to `429 pool_overloaded` ONLY when pure pre-execution ---
     // (a) Post-execution / ambiguous 429 (with usage or non-pre-execution code) MUST pass through verbatim as 429.
     for (label, body) in [
         (
@@ -1836,7 +1813,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(val["error"]["code"], body["error"]["code"], "{label}");
         assert_eq!(val["error"]["message"], body["error"]["message"], "{label}");
         assert_eq!(val.get("usage"), body.get("usage"), "{label}");
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1844,7 +1821,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 503 `pool_capacity_exhausted`.
+    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 429 `pool_overloaded`.
     {
         let tmp = TempDir::new("429_pure_pre_exec_exhausted");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1880,10 +1857,11 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(val["error"]["code"], "pool_capacity_exhausted");
+        assert_eq!(val["error"]["code"], "pool_overloaded");
+        assert_eq!(val["error"]["message"], "号池负载过高，稍后再试");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
@@ -2292,7 +2270,7 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         },
     });
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gem-img-404"),
         role: Role::Leader,
@@ -2430,15 +2408,10 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::All,
-            "127.0.0.1:1".to_owned(),
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     // 1. Failoverable 404 on genv-1 must switch to genv-2 and return 200 OK
     let (st_ok, _, body_ok) = resp_json_and_status(
@@ -2492,7 +2465,6 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
 pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_without_postgres()
  {
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
     use gateway_store::{AuthStoreConfig, GatewayAuthStore};
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
@@ -2563,11 +2535,10 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-img-bridge"),
         role: Role::Leader,
@@ -2635,11 +2606,8 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     );
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
     let app = build_gateway_router(state);
 
     // 1. Chat Completions non-streaming generation
@@ -2730,7 +2698,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
 pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
     use async_trait::async_trait;
     use axum::routing::post;
-    use gateway_bin::DataplanePlatforms;
     use gateway_store::{
         ApiKeyAuthRecord, AuthStore, AuthStoreConfig, BillingDelta, ConcurrencyPermit,
         GatewayAuthStore, StoreError,
@@ -2835,11 +2802,10 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
         routing_file: routing_path,
         database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
         pg_connect_timeout_ms: 500,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gpt-img-policy"),
         role: Role::Leader,
@@ -2916,11 +2882,8 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
     });
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    );
     let app = build_gateway_router(state);
 
     // 1-5: Disabled `gpt-image-2` and its snapshot must return 400 `model_disabled` across

@@ -5,13 +5,9 @@
 //! full-row update never wipes data Node would read after a rollback.
 
 use crate::Store;
-use crate::cache::Invalidation;
 use crate::error::{Result, StoreError};
-use crate::jscompat_local::{cmp_utf16, math_round};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -497,211 +493,6 @@ fn advisory_pool_ref(r: &ApiKeyRecord) -> Option<String> {
     }
 }
 
-const RECORD_USAGE_SQL: &str = "
-  UPDATE api_keys SET
-    requests = COALESCE(requests, 0) + $1,
-    quota_requests_used = COALESCE(quota_requests_used, 0) + $2,
-    tokens_in = COALESCE(tokens_in, 0) + $3,
-    tokens_out = COALESCE(tokens_out, 0) + $4,
-    cache_read_tokens = COALESCE(cache_read_tokens, 0) + $5,
-    cache_creation_tokens = COALESCE(cache_creation_tokens, 0) + $6,
-    quota_used = COALESCE(quota_used, 0) + $7,
-    usage_5h = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-      THEN $7
-      ELSE COALESCE(usage_5h, 0) + $7
-    END,
-    window_5h_start = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-      THEN $8::text
-      ELSE window_5h_start
-    END,
-    usage_1d = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-      THEN $7
-      ELSE COALESCE(usage_1d, 0) + $7
-    END,
-    window_1d_start = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-      THEN $8::text
-      ELSE window_1d_start
-    END,
-    usage_7d = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-      THEN $7
-      ELSE COALESCE(usage_7d, 0) + $7
-    END,
-    window_7d_start = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = ''
-        OR (EXTRACT(EPOCH FROM (($8::text)::timestamptz - NULLIF(window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-      THEN $8::text
-      ELSE window_7d_start
-    END,
-    last_used_at = CASE
-      WHEN last_used_at IS NULL OR $8::text > last_used_at THEN $8::text
-      ELSE last_used_at
-    END,
-    updated_at = $8::text
-  WHERE id = $9 AND deleted_at IS NULL
-  RETURNING *
-";
-
-const APPLY_USAGE_BATCH_SQL: &str = "
-      UPDATE api_keys AS k
-      SET
-        requests = COALESCE(k.requests, 0) + v.requests,
-        quota_requests_used = COALESCE(k.quota_requests_used, 0) + v.quota_requests_used,
-        tokens_in = COALESCE(k.tokens_in, 0) + v.tokens_in,
-        tokens_out = COALESCE(k.tokens_out, 0) + v.tokens_out,
-        cache_read_tokens = COALESCE(k.cache_read_tokens, 0) + v.cache_read_tokens,
-        cache_creation_tokens = COALESCE(k.cache_creation_tokens, 0) + v.cache_creation_tokens,
-        quota_used = COALESCE(k.quota_used, 0) + v.cost,
-        usage_5h = CASE
-          WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-          THEN v.cost
-          ELSE COALESCE(k.usage_5h, 0) + v.cost
-        END,
-        window_5h_start = CASE
-          WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
-          THEN $1::text
-          ELSE k.window_5h_start
-        END,
-        usage_1d = CASE
-          WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-          THEN v.cost
-          ELSE COALESCE(k.usage_1d, 0) + v.cost
-        END,
-        window_1d_start = CASE
-          WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
-          THEN $1::text
-          ELSE k.window_1d_start
-        END,
-        usage_7d = CASE
-          WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-          THEN v.cost
-          ELSE COALESCE(k.usage_7d, 0) + v.cost
-        END,
-        window_7d_start = CASE
-          WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
-            OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
-          THEN $1::text
-          ELSE k.window_7d_start
-        END,
-        status = CASE
-          WHEN k.status = 'active' AND COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota
-          THEN 'quota_exhausted'
-          ELSE k.status
-        END,
-        last_used_at = CASE
-          WHEN v.last_used_at IS NOT NULL AND v.last_used_at <> '' AND (k.last_used_at IS NULL OR v.last_used_at > k.last_used_at)
-          THEN v.last_used_at
-          ELSE COALESCE(k.last_used_at, $1::text)
-        END,
-        updated_at = $1::text
-      FROM UNNEST(
-        $2::text[],
-        $3::bigint[],
-        $4::bigint[],
-        $5::bigint[],
-        $6::bigint[],
-        $7::bigint[],
-        $8::bigint[],
-        $9::double precision[],
-        $10::text[]
-      ) AS v(id, requests, quota_requests_used, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cost, last_used_at)
-      WHERE k.id = v.id AND k.deleted_at IS NULL
-      RETURNING k.*
-";
-
-/// Per-request usage delta (`recordUsage` arguments / dirty-set entry).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UsageDelta {
-    pub requests: f64,
-    pub quota_requests_used: f64,
-    pub tokens_in: f64,
-    pub tokens_out: f64,
-    pub cache_read_tokens: f64,
-    pub cache_creation_tokens: f64,
-    pub cost: f64,
-    /// ISO time of the latest use (batch path); `None` = flush time.
-    pub last_used_at: Option<String>,
-}
-
-impl Default for UsageDelta {
-    fn default() -> Self {
-        Self {
-            requests: 1.0,
-            quota_requests_used: 1.0,
-            tokens_in: 0.0,
-            tokens_out: 0.0,
-            cache_read_tokens: 0.0,
-            cache_creation_tokens: 0.0,
-            cost: 0.0,
-            last_used_at: None,
-        }
-    }
-}
-
-fn round_i64(v: f64) -> i64 {
-    let n = if v.is_finite() { v } else { 0.0 };
-    math_round(n) as i64
-}
-
-fn finite_or_zero(v: f64) -> f64 {
-    if v.is_finite() { v } else { 0.0 }
-}
-
-impl UsageDelta {
-    /// `_subtractLocalPendingUsage(entry)` (api-keys.mjs:1545): each counter floored at 0; `true`
-    /// when nothing is left (the entry is deleted).
-    fn subtract(&mut self, o: &UsageDelta) -> bool {
-        self.requests = (self.requests - o.requests).max(0.0);
-        self.quota_requests_used = (self.quota_requests_used - o.quota_requests_used).max(0.0);
-        self.tokens_in = (self.tokens_in - o.tokens_in).max(0.0);
-        self.tokens_out = (self.tokens_out - o.tokens_out).max(0.0);
-        self.cache_read_tokens = (self.cache_read_tokens - o.cache_read_tokens).max(0.0);
-        self.cache_creation_tokens =
-            (self.cache_creation_tokens - o.cache_creation_tokens).max(0.0);
-        self.cost = (self.cost - o.cost).max(0.0);
-        self.requests <= 0.0
-            && self.quota_requests_used <= 0.0
-            && self.tokens_in <= 0.0
-            && self.tokens_out <= 0.0
-            && self.cache_read_tokens <= 0.0
-            && self.cache_creation_tokens <= 0.0
-            && self.cost <= 1e-12
-    }
-
-    fn merge(&mut self, o: &UsageDelta) {
-        self.requests += o.requests;
-        self.quota_requests_used += o.quota_requests_used;
-        self.tokens_in += o.tokens_in;
-        self.tokens_out += o.tokens_out;
-        self.cache_read_tokens += o.cache_read_tokens;
-        self.cache_creation_tokens += o.cache_creation_tokens;
-        self.cost += o.cost;
-        if let Some(t) = &o.last_used_at {
-            if self
-                .last_used_at
-                .as_ref()
-                .is_none_or(|cur| cmp_utf16(t, cur).is_gt())
-            {
-                self.last_used_at = Some(t.clone());
-            }
-        }
-    }
-}
-
 /// Hook order: sorted pool_ref advisory locks, pool rows, key row (or INSERT), then
 /// extension locks. Returning an error from `in_tx` rolls back both writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,18 +559,37 @@ impl ApiKeysRepo {
 
     /// Include bindings for image lists and for single-key scope checks in one MVCC snapshot.
     pub async fn panel_keys(&self, id: Option<&str>) -> Result<Vec<(ApiKeyRecord, Vec<String>)>> {
+        let start = std::time::Instant::now();
         let c = self.store.db().hot().await?;
-        c.query(
+        let acquired = std::time::Instant::now();
+        let rows = c.query(
             "SELECT k.*, ARRAY(SELECT b.pool_id FROM api_key_pool_bindings b
                     WHERE (k.key_mode='image_only' OR $1::text IS NOT NULL) AND b.api_key_id=k.id ORDER BY b.pool_id)
                     AS image_pools FROM api_keys k WHERE k.deleted_at IS NULL
                     AND ($1::text IS NULL OR k.id=$1) ORDER BY k.created_at",
             &[&id],
         )
-        .await?
-        .iter()
-        .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
-        .collect()
+        .await?;
+        let fetched = std::time::Instant::now();
+        // Buffered rows own their data. Return the hot connection before decoding the list.
+        drop(c);
+        let projection = std::time::Instant::now();
+        let result: Result<Vec<_>> = rows
+            .iter()
+            .map(|r| Ok((ApiKeyRecord::from_row(r)?, r.try_get("image_pools")?)))
+            .collect();
+        tracing::debug!(
+            target: "panel_read",
+            operation = "panel_keys",
+            single = id.is_some(),
+            rows = rows.len(),
+            pool_us = (acquired - start).as_micros() as u64,
+            query_us = (fetched - acquired).as_micros() as u64,
+            projection_us = projection.elapsed().as_micros() as u64,
+            projection_ok = result.is_ok(),
+            "panel read phases"
+        );
+        result
     }
 
     pub async fn disable_image_key(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
@@ -1471,264 +1281,7 @@ impl ApiKeysRepo {
         .await?
         .get::<_, i32>(0) as i64)
     }
-
-    /// `recordUsageAsync`: one atomic UPDATE (window roll-over computed in SQL).
-    pub async fn record_usage(&self, id: &str, d: &UsageDelta) -> Result<Option<ApiKeyRecord>> {
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                RECORD_USAGE_SQL,
-                &[
-                    &round_i64(d.requests),
-                    &round_i64(d.quota_requests_used),
-                    &round_i64(d.tokens_in),
-                    &round_i64(d.tokens_out),
-                    &round_i64(d.cache_read_tokens),
-                    &round_i64(d.cache_creation_tokens),
-                    &finite_or_zero(d.cost),
-                    &now,
-                    &id,
-                ],
-            )
-            .await?;
-        // Routine usage (`api_keys:usage`) deliberately leaves auth caches alone.
-        row.as_ref().map(ApiKeyRecord::from_row).transpose()
-    }
-
-    /// `markQuotaExhausted`: only `active` → `quota_exhausted`.
-    pub async fn mark_quota_exhausted(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                "UPDATE api_keys SET status = 'quota_exhausted', updated_at = $1::text \
-                 WHERE id = $2 AND status = 'active' AND deleted_at IS NULL RETURNING *",
-                &[&now, &id],
-            )
-            .await?;
-        drop(c);
-        match row {
-            Some(r) => {
-                self.store
-                    .cache()
-                    .invalidate(Invalidation::prefixes([crate::cache::APIKEY_PREFIX]));
-                Ok(Some(ApiKeyRecord::from_row(&r)?))
-            }
-            None => self.get_by_id(id).await,
-        }
-    }
-
-    /// After a usage write-back (`flushPendingUsage`, `admin/api-keys.mjs:1965`): keys whose quota
-    /// or a spend window is now exhausted are dropped from the auth cache (and peers are told);
-    /// the others get their fresh row cached.
-    pub fn refresh_auth_cache(&self, rows: &[ApiKeyRecord]) {
-        let caches = self.store.caches();
-        let mut dropped = Vec::new();
-        for r in rows {
-            let Some(hash) = r.key_hash.as_deref().filter(|h| !h.is_empty()) else {
-                continue;
-            };
-            if quota_or_window_cap_reached(r) {
-                let hash = hash.strip_prefix("scope:").unwrap_or(hash);
-                dropped.push(format!("{}{hash}", crate::cache::APIKEY_AUTH_PREFIX));
-            } else {
-                caches.api_key_auth.put(hash, r);
-            }
-        }
-        if !dropped.is_empty() {
-            self.store.cache().invalidate(Invalidation::keys(dropped));
-        }
-    }
-
-    /// `_applyUsageBatchToPg`: one UPDATE … FROM UNNEST for many keys, sorted by id (deadlock
-    /// avoidance across instances). Duplicate ids are merged first (PG would apply only one).
-    pub async fn apply_usage_batch(
-        &self,
-        entries: &[(String, UsageDelta)],
-    ) -> Result<Vec<ApiKeyRecord>> {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let now = self.store.now_iso();
-        let mut merged: HashMap<String, UsageDelta> = HashMap::new();
-        for (id, d) in entries {
-            match merged.get_mut(id) {
-                Some(cur) => cur.merge(d),
-                None => {
-                    merged.insert(id.clone(), d.clone());
-                }
-            }
-        }
-        let mut sorted: Vec<(String, UsageDelta)> = merged.into_iter().collect();
-        sorted.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
-        let ids: Vec<String> = sorted.iter().map(|e| e.0.clone()).collect();
-        let col = |f: fn(&UsageDelta) -> f64| -> Vec<i64> {
-            sorted.iter().map(|e| round_i64(f(&e.1))).collect()
-        };
-        let requests = col(|d| d.requests);
-        let qru = col(|d| d.quota_requests_used);
-        let tin = col(|d| d.tokens_in);
-        let tout = col(|d| d.tokens_out);
-        let cr = col(|d| d.cache_read_tokens);
-        let cc = col(|d| d.cache_creation_tokens);
-        let costs: Vec<f64> = sorted.iter().map(|e| finite_or_zero(e.1.cost)).collect();
-        let last: Vec<String> = sorted
-            .iter()
-            .map(|e| {
-                e.1.last_used_at
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| now.clone())
-            })
-            .collect();
-        let c = self.store.db().write().await?;
-        let rows = c
-            .query(
-                APPLY_USAGE_BATCH_SQL,
-                &[
-                    &now, &ids, &requests, &qru, &tin, &tout, &cr, &cc, &costs, &last,
-                ],
-            )
-            .await?;
-        Self::rows(&rows)
-    }
 }
-
-/// `_isQuotaOrWindowCapReached` (`admin/api-keys.mjs:1568`): exhausted status, or a positive
-/// USD quota, request quota or 5h/1d/7d limit that is used up.
-pub fn quota_or_window_cap_reached(r: &ApiKeyRecord) -> bool {
-    let reached = |limit: Option<f64>, used: Option<f64>| {
-        let l = limit.unwrap_or(0.0);
-        l > 0.0 && used.unwrap_or(0.0) >= l
-    };
-    r.status.as_deref() == Some("quota_exhausted")
-        || reached(r.quota, r.quota_used)
-        || reached(
-            r.quota_requests.map(|n| n as f64),
-            r.quota_requests_used.map(|n| n as f64),
-        )
-        || reached(r.rate_limit_5h, r.usage_5h)
-        || reached(r.rate_limit_1d, r.usage_1d)
-        || reached(r.rate_limit_7d, r.usage_7d)
-}
-
-/// In-process dirty set of per-key usage deltas (Node's BillingCache without Redis), drained in
-/// batches by a flusher; failed batches are put back so no usage is lost.
-#[derive(Default)]
-pub struct KeyUsageAccumulator {
-    dirty: Mutex<HashMap<String, UsageDelta>>,
-    /// Drained batches whose UPDATE has not come back yet: Node keeps an entry in `_pendingUsage`
-    /// until its flush succeeds (`_subtractLocalPendingUsage` after the write), so an auth record
-    /// read from the database in between still overlays it (FIX1, [`Self::pending`]).
-    inflight: Mutex<HashMap<String, UsageDelta>>,
-}
-
-impl KeyUsageAccumulator {
-    /// Usage recorded but not yet in the database (queued + being written), per key — the
-    /// `_pendingUsage` map `_overlayDbRecord` adds to a database row.
-    pub fn pending(&self) -> HashMap<String, UsageDelta> {
-        let mut out = self.dirty.lock().clone();
-        for (k, d) in self.inflight.lock().iter() {
-            match out.get_mut(k) {
-                Some(cur) => cur.merge(d),
-                None => {
-                    out.insert(k.clone(), d.clone());
-                }
-            }
-        }
-        out
-    }
-
-    fn settle_inflight(&self, batch: &[(String, UsageDelta)]) {
-        let mut g = self.inflight.lock();
-        for (k, d) in batch {
-            if g.get_mut(k).is_some_and(|cur| cur.subtract(d)) {
-                g.remove(k);
-            }
-        }
-    }
-
-    pub fn add(&self, key_id: &str, delta: &UsageDelta) {
-        let mut g = self.dirty.lock();
-        match g.get_mut(key_id) {
-            Some(cur) => cur.merge(delta),
-            None => {
-                g.insert(key_id.to_string(), delta.clone());
-            }
-        }
-    }
-
-    /// Remove up to `max` entries (smallest ids first, deterministic).
-    pub fn drain(&self, max: usize) -> Vec<(String, UsageDelta)> {
-        let mut g = self.dirty.lock();
-        let mut keys: Vec<String> = g.keys().cloned().collect();
-        keys.sort_by(|a, b| cmp_utf16(a, b));
-        keys.truncate(max);
-        keys.into_iter()
-            .filter_map(|k| g.remove(&k).map(|d| (k, d)))
-            .collect()
-    }
-
-    /// Put a failed batch back (merging with anything recorded meanwhile).
-    pub fn restore(&self, entries: Vec<(String, UsageDelta)>) {
-        for (k, d) in entries {
-            self.add(&k, &d);
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.dirty.lock().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// One flush step: drain, write, restore on error. Returns rows written.
-    pub async fn flush(&self, repo: &ApiKeysRepo, batch_size: usize) -> Result<usize> {
-        let batch = {
-            // Drain and mark in flight under the dirty lock, so `pending()` never misses the batch.
-            let mut dirty = self.dirty.lock();
-            let mut keys: Vec<String> = dirty.keys().cloned().collect();
-            keys.sort_by(|a, b| cmp_utf16(a, b));
-            keys.truncate(batch_size);
-            let batch: Vec<(String, UsageDelta)> = keys
-                .into_iter()
-                .filter_map(|k| dirty.remove(&k).map(|d| (k, d)))
-                .collect();
-            let mut inflight = self.inflight.lock();
-            for (k, d) in &batch {
-                match inflight.get_mut(k) {
-                    Some(cur) => cur.merge(d),
-                    None => {
-                        inflight.insert(k.clone(), d.clone());
-                    }
-                }
-            }
-            batch
-        };
-        if batch.is_empty() {
-            return Ok(0);
-        }
-        match repo.apply_usage_batch(&batch).await {
-            Ok(rows) => {
-                self.settle_inflight(&batch);
-                repo.refresh_auth_cache(&rows);
-                Ok(rows.len())
-            }
-            Err(e) => {
-                self.restore(batch.clone());
-                self.settle_inflight(&batch);
-                Err(e)
-            }
-        }
-    }
-}
-
-/// Node `DEFAULT_USAGE_FLUSH_BATCH_SIZE` / `DEFAULT_USAGE_FLUSH_INTERVAL_MS`.
-pub const USAGE_FLUSH_BATCH_SIZE: usize = 200;
-pub const USAGE_FLUSH_INTERVAL_MS: u64 = 1_500;
 
 #[cfg(test)]
 mod tests {

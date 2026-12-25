@@ -471,8 +471,8 @@ export function PoolStickyTab({
         <section className='space-y-2 rounded-xl border bg-card p-4'>
           <Label htmlFor='pool-foreign-session'>拒绝外来会话</Label>
           <p className='text-xs text-muted-foreground'>
-            仅对 Claude 订阅账号生效。全局模式和记录保留期限可在「设置 → 账号池
-            → 辅助设置」调整。
+            仅对 Claude 订阅账号生效。全局模式和记录保留期限可在「设置 ›
+            Anthropic › 会话」调整。
           </p>
           <Select
             value={foreignSession ?? 'inherit'}
@@ -615,10 +615,10 @@ export function PoolStickyTab({
         </div>
         <Alert>
           <Lock className='size-4' />
-          <AlertTitle>
+          <AlertTitle className='max-md:line-clamp-none'>
             同一 session_id 由 Rust 内核 SessionGate 强制 FIFO 串行，严禁真并发
           </AlertTitle>
-          <AlertDescription>
+          <AlertDescription className='max-md:block'>
             系统不提供关闭单会话串行的开关，以彻底杜绝同会话在同机或跨机产生并发冲突、409
             与工具调用乱序。超队列上限返 429{' '}
             <code className='font-mono'>session_queue_full</code>，超时返 429{' '}
@@ -760,7 +760,8 @@ export function PoolStickyTab({
         </div>
         <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
           <Label htmlFor='pool-idle-first-window' className='text-xs'>
-            会话空闲保留窗口（秒，0–86400，所有策略生效，0 关闭）
+            会话空闲窗口（秒，0–86400，0
+            关闭）。空闲会话不占执行位；缓存优先策略下，新会话会先避开窗口内刚用过的账号
           </Label>
           <div className='flex flex-wrap items-center gap-2'>
             <Input
@@ -937,7 +938,7 @@ export function PoolStickyTab({
             当前池无活跃粘性绑定记录
           </p>
         ) : (
-          <Table aria-label='本池活跃粘性绑定'>
+          <Table aria-label='本池活跃粘性绑定' className='m-cards'>
             <TableHeader>
               <TableRow>
                 <TableHead>维度</TableHead>
@@ -954,18 +955,27 @@ export function PoolStickyTab({
                 <TableRow
                   key={`${item.scope_kind}:${item.model_family}:${item.identity_id}`}
                 >
-                  <TableCell>
+                  <TableCell data-m='end'>
                     <Badge variant='outline' className='text-[10px]'>
                       {item.scope_kind === 'machine' ? '设备 1w' : '会话 1:1'}
                     </Badge>
                   </TableCell>
-                  <TableCell className='font-mono text-xs'>
+                  <TableCell
+                    data-label='模型家族'
+                    className='font-mono text-xs'
+                  >
                     {item.model_family}
                   </TableCell>
-                  <TableCell className='max-w-[180px] truncate font-mono text-xs'>
+                  <TableCell
+                    data-m='head'
+                    className='max-w-[180px] truncate font-mono text-xs max-md:whitespace-normal'
+                  >
                     {item.identity_id}
                   </TableCell>
-                  <TableCell className='font-mono text-xs'>
+                  <TableCell
+                    data-label='目标节点'
+                    className='font-mono text-xs'
+                  >
                     {item.node_key || `${item.node_type}:${item.node_id}`}
                     {item.stood_in ? (
                       <Badge variant='secondary' className='ml-1.5 text-[10px]'>
@@ -973,15 +983,22 @@ export function PoolStickyTab({
                       </Badge>
                     ) : null}
                   </TableCell>
-                  <TableCell className='font-mono text-xs tabular-nums'>
+                  <TableCell
+                    data-label='命中'
+                    className='font-mono text-xs tabular-nums'
+                  >
                     {item.hits ?? 0}
                   </TableCell>
-                  <TableCell className='text-xs text-muted-foreground'>
+                  <TableCell
+                    data-label='到期'
+                    data-half
+                    className='text-xs text-muted-foreground'
+                  >
                     {item.expires_at_ms
                       ? new Date(item.expires_at_ms).toLocaleString()
                       : '—'}
                   </TableCell>
-                  <TableCell className='text-right'>
+                  <TableCell data-half className='text-right'>
                     <Button
                       size='sm'
                       variant='destructive-outline'

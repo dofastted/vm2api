@@ -7,6 +7,7 @@ import type {
   PluginDetailResponse,
   PluginListResponse,
   PluginRunResponse,
+  ProbeAudioKind,
 } from '@/types/panel-plugins'
 import { api } from '@/lib/api'
 
@@ -115,4 +116,40 @@ export function recoverPluginSlot(id: string, vmId: string) {
     method: 'POST',
     body: JSON.stringify({ vm_id: vmId }),
   })
+}
+
+const audioPath = (id: string) =>
+  `/api/panel/plugins/${encodeURIComponent(id)}/audio`
+
+/** One clip as a `data:` URL, for listening. */
+export function pluginAudioQueryOptions(
+  id: string,
+  kind: ProbeAudioKind,
+  version: string
+) {
+  return queryOptions({
+    queryKey: ['panel', 'plugin-audio', id, kind, version],
+    queryFn: () => api<{ data_url: string }>(`${audioPath(id)}?kind=${kind}`),
+    staleTime: Infinity,
+  })
+}
+
+/** Upload or replace the custom clip; without `data` only answer and prompt change. */
+export function uploadPluginAudio(
+  id: string,
+  body: {
+    answer: string
+    prompt: string
+    data?: string
+    filename?: string
+  }
+) {
+  return api<PluginDetail>(audioPath(id), {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+
+export function deletePluginAudio(id: string) {
+  return api<PluginDetail>(audioPath(id), { method: 'DELETE' })
 }

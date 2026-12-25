@@ -64,7 +64,6 @@ pub struct IncrementalConfig {
     pub pieces_per_conversation: usize,
     pub ttl_hours: f64,
     pub replay_refusals: bool,
-    pub replay_hajimi: bool,
     pub replay_max_windows: usize,
 }
 
@@ -108,7 +107,6 @@ pub fn normalize_incremental_config(raw: &Value) -> IncrementalConfig {
         pieces_per_conversation: int("pieces_per_conversation", 4000.0, 50.0, 20_000.0),
         ttl_hours: clamp(get("ttl_hours"), 12.0, 0.5, 168.0),
         replay_refusals: !matches!(get("replay_refusals"), Some(Value::Bool(false))),
-        replay_hajimi: !matches!(get("replay_hajimi"), Some(Value::Bool(false))),
         replay_max_windows: int("replay_max_windows", 60.0, 1.0, 200.0),
     }
 }
@@ -130,7 +128,6 @@ impl IncrementalConfig {
         o.set("pieces_per_conversation", n(self.pieces_per_conversation));
         o.set("ttl_hours", Value::Number(self.ttl_hours));
         o.set("replay_refusals", Value::Bool(self.replay_refusals));
-        o.set("replay_hajimi", Value::Bool(self.replay_hajimi));
         o.set("replay_max_windows", n(self.replay_max_windows));
         Value::Object(o)
     }

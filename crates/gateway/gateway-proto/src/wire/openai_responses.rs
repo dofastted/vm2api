@@ -555,6 +555,15 @@ fn additional_tools(item: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
+fn has_multiple_snapshots(items: &[Value]) -> bool {
+    items
+        .iter()
+        .filter(|v| v["type"] == "additional_tools")
+        .take(2)
+        .count()
+        == 2
+}
+
 /// Codex replays old MCP catalogs and collaboration role descriptions on resume.
 /// Only roll forward function schemas across *distinct* additional_tools items.
 /// Do this before IR parsing and on the separate native Responses passthrough copy.
@@ -563,13 +572,7 @@ pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
     let Some(items) = body.get("input").and_then(Value::as_array) else {
         return;
     };
-    if items
-        .iter()
-        .filter(|v| v["type"] == "additional_tools")
-        .take(2)
-        .count()
-        < 2
-    {
+    if !has_multiple_snapshots(items) {
         return;
     }
 
@@ -726,13 +729,52 @@ fn parse_responses_full(
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
+    parse_responses_dom(root, headers)
+}
+
+// Keep the shared DOM immutable. Only envelopes and competing MCP
+// snapshots need the original owned rewrite path.
+pub(crate) fn parse_cached_responses(
+    root: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    if let Some(obj) = root.as_object()
+        && !obj.get("type").is_some_and(Value::is_string)
+        && !obj
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|a| has_multiple_snapshots(a))
+    {
+        return parse_responses_payload(
+            obj,
+            false,
+            obj.get("generate").and_then(Value::as_bool),
+            headers,
+        );
+    }
+    parse_responses_dom(root.clone(), headers)
+}
+
+fn parse_responses_dom(
+    root: Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let UnwrappedResponsesEnvelope {
         payload: mut raw_obj,
         is_ws: is_ws_envelope,
         generate: generate_flag,
     } = unwrap_responses_envelope(root)?;
     reconcile_mcp_snapshots(&mut raw_obj);
-    let merged_obj = super::merge_extra_body(&raw_obj)?;
+    parse_responses_payload(&raw_obj, is_ws_envelope, generate_flag, headers)
+}
+
+fn parse_responses_payload(
+    raw_obj: &Map<String, Value>,
+    is_ws_envelope: bool,
+    generate_flag: Option<bool>,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let merged_obj = super::merge_extra_body(raw_obj)?;
     let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let model = obj
@@ -2676,10 +2718,6 @@ impl OpenAiResponsesStreamEncoder {
     ) -> Self {
         self.namespaced_tools = tools;
         self
-    }
-
-    pub fn is_websocket_mode(&self) -> bool {
-        self.ws_bare_json
     }
 
     /// Encodes a single [`FlatStreamEvent`] into individual bare JSON strings ready to transmit

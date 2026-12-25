@@ -304,6 +304,11 @@ impl RoutingSnapshot {
     fn recompute_active_exits(&self) {
         let count = self.exits.values().filter(|e| e.fsm.is_active()).count();
         self.active_exits.store(count, Ordering::Release);
+        // Runs on every committed snapshot, so reused exits follow the new exit count.
+        let sole = self.exits.len() == 1;
+        for exit in self.exits.values() {
+            exit.fsm.set_sole_exit(sole);
+        }
     }
 
     fn adjust_active_exits(&self, was_active: bool, is_active: bool) {
@@ -983,6 +988,17 @@ impl ProxyEngine {
 
     /// Record passive or probe failure against `exit`, coordinating `FleetCircuitBreaker`.
     pub fn record_exit_failure(&self, exit: &ExitState, kind: FailureKind, message: &str) {
+        self.record_admitted_failure(exit, None, kind, message);
+    }
+
+    /// `record_exit_failure` for a request admitted at `ExitFsm::round`.
+    pub(crate) fn record_admitted_failure(
+        &self,
+        exit: &ExitState,
+        round: Option<u64>,
+        kind: FailureKind,
+        message: &str,
+    ) {
         let now_ms = self.clock.now_ms();
         let active = self.snapshot().active_exit_count();
         let (suspect, fleet_transition) = self.fleet.record_failure(&exit.exit_id, now_ms, active);
@@ -1000,7 +1016,9 @@ impl ProxyEngine {
             );
         }
 
-        let outcome = exit.fsm.record_failure(now_ms, kind, message, suspect);
+        let outcome = exit
+            .fsm
+            .record_failure_from(round, now_ms, kind, message, suspect);
         if outcome.quarantine_suppressed {
             self.metrics
                 .quarantine_suppressed_by_fleet
@@ -1117,6 +1135,7 @@ impl ProxyEngine {
                 reason: "policy_blocked".to_owned(),
             });
         }
+        let round = target.exit.fsm.round();
         let admission = match target.exit.fsm.check_admissible(now_ms) {
             Ok(p) => p,
             Err(reason) => {
@@ -1151,14 +1170,16 @@ impl ProxyEngine {
                         self.metrics
                             .dns_cache_stale_hits
                             .fetch_add(1, Ordering::Relaxed);
-                        self.spawn_dns_refresh(
+                        if self.spawn_dns_refresh(
                             Arc::clone(&target.exit),
                             key.clone(),
                             parsed.header.id,
                             query.to_vec(),
                             attempt_timeout,
                             target.domain_forward,
-                        );
+                        ) {
+                            half_open_guard.upstream_tried();
+                        }
                     } else {
                         self.metrics.dns_cache_hits.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1228,7 +1249,12 @@ impl ProxyEngine {
                                             .dial_tls_verify_failed
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
-                                    engine_ref.record_exit_failure(&exit_ref, fk, &e.to_string());
+                                    engine_ref.record_admitted_failure(
+                                        &exit_ref,
+                                        Some(round),
+                                        fk,
+                                        &e.to_string(),
+                                    );
                                 }
                             }
                             Err(e)
@@ -1237,6 +1263,9 @@ impl ProxyEngine {
                 })
                 .await;
 
+            if !coalesced {
+                half_open_guard.upstream_tried();
+            }
             if coalesced {
                 self.metrics
                     .dns_singleflight_coalesced
@@ -1268,6 +1297,7 @@ impl ProxyEngine {
         self.metrics
             .dns_cache_misses
             .fetch_add(1, Ordering::Relaxed);
+        half_open_guard.upstream_tried();
         let upstreams = target.exit.upstreams.load_full();
         let reply = resolve_upstream_chain(
             &target.exit.dialer,
@@ -1284,20 +1314,31 @@ impl ProxyEngine {
                 .dns_upstream_errors
                 .fetch_add(1, Ordering::Relaxed);
             if e.is_auth_failure() {
-                self.record_exit_failure(&target.exit, FailureKind::AuthFailed, &e.to_string());
+                self.record_admitted_failure(
+                    &target.exit,
+                    Some(round),
+                    FailureKind::AuthFailed,
+                    &e.to_string(),
+                );
                 half_open_guard.disarm();
             } else if e.is_tls_verify_failure() {
                 self.metrics
                     .dial_tls_verify_failed
                     .fetch_add(1, Ordering::Relaxed);
-                self.record_exit_failure(
+                self.record_admitted_failure(
                     &target.exit,
+                    Some(round),
                     FailureKind::TlsVerifyFailed,
                     &e.to_string(),
                 );
                 half_open_guard.disarm();
             }
         })?;
+        // A sole exit counts consecutive failures, so every success has to be reported.
+        if admission.acquired_half_open || target.exit.fsm.is_sole_exit() {
+            self.record_exit_success(&target.exit, false);
+            half_open_guard.disarm();
+        }
         if target.domain_forward {
             target
                 .exit
@@ -1315,13 +1356,13 @@ impl ProxyEngine {
         query: Vec<u8>,
         attempt_timeout: Duration,
         domain_forward: bool,
-    ) {
+    ) -> bool {
         let Ok(permit) = self.dns_inflight_sem.clone().try_acquire_owned() else {
-            return;
+            return false;
         };
         if !exit.dns_cache.begin_refresh(&key) {
             drop(permit);
-            return;
+            return false;
         }
         let engine = Arc::clone(self);
         tokio::spawn(async move {
@@ -1353,6 +1394,10 @@ impl ProxyEngine {
                     if domain_forward {
                         exit.domain_table.observe(&reply, now_ms);
                     }
+                    // The stale hit that started this may hold a sole exit's retry slot.
+                    if exit.fsm.is_sole_exit() {
+                        engine.record_exit_success(&exit, false);
+                    }
                 }
                 Ok(Err(e)) => {
                     warn!(exit_id = %exit.exit_id, qname = %key.name_lower, error = %e, "background DNS SWR refresh failed");
@@ -1363,6 +1408,7 @@ impl ProxyEngine {
             }
             exit.dns_cache.end_refresh(&key);
         });
+        true
     }
 
     pub fn health(&self) -> HealthPayload {
@@ -1812,6 +1858,14 @@ impl<'a> HalfOpenGuard<'a> {
 
     pub fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// The attempt went upstream. On a sole exit the retry slot is then spent even if no
+    /// result gets recorded (DNS does not record transport failures).
+    fn upstream_tried(&mut self) {
+        if self.exit.fsm.is_sole_exit() {
+            self.armed = false;
+        }
     }
 }
 

@@ -514,10 +514,6 @@ impl AttemptIdMap {
         self.ac_cache.get_mut().git_shas = None;
     }
 
-    pub fn to_slot_git_sha<'a>(&'a self, client_sha: &'a str) -> &'a str {
-        self.git_shas.to_upstream(client_sha)
-    }
-
     pub fn to_client_git_sha<'a>(&'a self, slot_sha: &'a str) -> &'a str {
         self.git_shas.to_client(slot_sha)
     }
@@ -649,18 +645,6 @@ impl AttemptIdMap {
         max_vp.max(max_sha)
     }
 
-    /// True if `tail` is a non-empty strict prefix of any recorded slot `git_sha` or `virtual_path`.
-    pub fn is_incomplete_slot_token_prefix(&self, tail: &str) -> bool {
-        if tail.is_empty() {
-            return false;
-        }
-        self.git_shas
-            .upstream_to_client
-            .keys()
-            .any(|k| k.len() > tail.len() && k.starts_with(tail))
-            || self.is_incomplete_virtual_path_prefix(tail)
-    }
-
     // --- Fail-Closed Redaction Placeholder Mappings ---
 
     pub fn record_redaction(
@@ -712,6 +696,16 @@ impl AttemptIdMap {
 
     pub fn has_redactions(&self) -> bool {
         !self.redaction_placeholder_to_secret.is_empty()
+    }
+
+    /// Tool argument deltas are embedded JSON fragments. Restore replacements
+    /// escaped for that inner JSON string, before the event is serialized.
+    pub fn json_redactions(&self) -> Self {
+        let mut escaped = Self::new();
+        for (placeholder, secret) in &self.redaction_placeholder_to_secret {
+            escaped.record_redaction(placeholder, escape_json_string_fragment(secret));
+        }
+        escaped
     }
 
     /// Restores all recorded redaction placeholders inside a completed text chunk.
@@ -1187,6 +1181,8 @@ pub struct AttemptDraft {
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
     pub preserve_thinking_signatures: bool,
+    /// Optional minimum applied after the paid Anthropic API resolves its thinking budget.
+    pub anthropic_output_floor: Option<u32>,
     /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
     /// or `system[]` is stripped by downstream builders.
     pub detected_caller_cwd: Option<String>,
@@ -1224,6 +1220,7 @@ impl AttemptDraft {
             semantics_override: None,
             passthrough_override: None,
             preserve_thinking_signatures: false,
+            anthropic_output_floor: None,
             detected_caller_cwd: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
@@ -1250,6 +1247,7 @@ impl AttemptDraft {
             && self.semantics_override.is_none()
             && self.passthrough_override.is_none()
             && !self.preserve_thinking_signatures
+            && self.anthropic_output_floor.is_none()
             && self.id_map.is_empty()
     }
 
@@ -1338,11 +1336,6 @@ impl AttemptDraft {
         self.semantics_override
             .as_ref()
             .unwrap_or(&self.base.semantics)
-    }
-
-    pub fn semantics_mut(&mut self) -> &mut ProtocolSemantics {
-        self.semantics_override
-            .get_or_insert_with(|| self.base.semantics)
     }
 
     pub fn passthrough(&self) -> &PlatformPassthrough {

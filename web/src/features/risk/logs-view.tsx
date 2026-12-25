@@ -376,7 +376,7 @@ export function RiskLogsView({
                 <button
                   type='button'
                   onClick={onNavigateBans}
-                  className='cursor-pointer text-[11px] text-select-fg hover:underline'
+                  className='cursor-pointer text-[11px] text-select-fg hover:underline max-md:-my-3 max-md:-mr-2.5 max-md:shrink-0 max-md:px-2.5'
                 >
                   管理
                 </button>
@@ -408,7 +408,7 @@ export function RiskLogsView({
                 <button
                   type='button'
                   onClick={onNavigateBans}
-                  className='cursor-pointer text-[11px] text-select-fg hover:underline'
+                  className='cursor-pointer text-[11px] text-select-fg hover:underline max-md:-my-3 max-md:-mr-2.5 max-md:shrink-0 max-md:px-2.5'
                 >
                   管理
                 </button>

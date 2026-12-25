@@ -255,7 +255,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -296,7 +295,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -356,7 +354,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -407,7 +404,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -470,7 +466,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -498,7 +493,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -567,7 +561,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -601,7 +594,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -672,7 +664,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -710,7 +701,6 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
             api_key: gem_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -902,7 +892,6 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
                     api_key,
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap()
@@ -1175,7 +1164,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1232,7 +1220,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1296,7 +1283,6 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1573,7 +1559,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
                     api_key: api_key.clone(),
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1613,7 +1598,6 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
                     api_key,
                     client_ip: None,
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1934,7 +1918,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2354,7 +2337,6 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }
         };
 
@@ -2745,7 +2727,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -2799,7 +2780,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2917,7 +2897,6 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3124,7 +3103,6 @@ pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
     let base_conv_id =

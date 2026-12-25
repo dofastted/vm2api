@@ -257,6 +257,13 @@ pub trait FleetSnapshotStore: Send + Sync {
         self.scope_overlay()?.resolve(key, snapshot)
     }
     fn routing(&self) -> Arc<RoutingSnapshot>;
+    fn routing_for_vendor(
+        &self,
+        snapshot: Arc<RoutingSnapshot>,
+        vendor: &str,
+    ) -> Arc<RoutingSnapshot> {
+        snapshot.for_vendor(vendor)
+    }
     /// Authoritative path to the live `routing.json` watched by this store (SSOT).
     fn routing_file_path(&self) -> Option<std::path::PathBuf> {
         None

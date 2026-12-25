@@ -392,6 +392,17 @@ fn parse_device_id_trust_input(v: Option<&Value>) -> Result<&'static str, KeyErr
     }
 }
 
+fn index_bindings(
+    bindings: &[vm2_store::repos::scheduler_pools::KeyPoolBinding],
+) -> HashMap<&str, Vec<&vm2_store::repos::scheduler_pools::KeyPoolBinding>> {
+    let mut index = HashMap::<&str, Vec<_>>::new();
+    for binding in bindings {
+        // Preserve SQL order: legacy keys fall back to the first allowed pool.
+        index.entry(&binding.api_key_id).or_default().push(binding);
+    }
+    index
+}
+
 /// `enrichApiKeyViewsWithPools(db, keys, rawById)`.
 async fn enrich_with_pools(
     data: &PanelData,
@@ -408,12 +419,14 @@ async fn enrich_with_pools(
     let pool_name: HashMap<String, String> = pools.into_iter().map(|p| (p.id, p.name)).collect();
     let snapshot = data.key_snapshot.as_ref().map(|read| read());
     let roles = resources::owner_roles(data, raw_by_id).await;
-    items
+    let start = std::time::Instant::now();
+    let by_key = index_bindings(&bindings);
+    let projected: Vec<_> = items
         .into_iter()
         .map(|mut item| {
             let id = js_string(item.get("id"));
             let raw = raw_by_id.get(&id);
-            let mine: Vec<_> = bindings.iter().filter(|b| b.api_key_id == id).collect();
+            let mine = by_key.get(id.as_str()).map(Vec::as_slice).unwrap_or_default();
             let mut allowed: Vec<String> = mine.iter().map(|b| b.pool_id.clone()).collect();
             if let Some(record) = raw {
                 let role = record["user_id"]
@@ -506,7 +519,16 @@ async fn enrich_with_pools(
             item.insert("vm_pool_name".into(), vm_pool_name);
             item
         })
-        .collect()
+        .collect();
+    tracing::debug!(
+        target: "panel_read",
+        operation = "key_pool_projection",
+        rows = projected.len(),
+        bindings = bindings.len(),
+        projection_us = start.elapsed().as_micros() as u64,
+        "panel read phases"
+    );
+    projected
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -582,13 +604,18 @@ fn is_delegated(auth: &AuthContext) -> bool {
 
 /// `panelOwnsKey(req, rec)`.
 fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
-    if rec["key_mode"] == "image_only" && !image::admin(auth) {
+    let owner = normalize_owner_id(get(rec, "user_id"));
+    panel_owns_row(auth, rec["key_mode"] == "image_only", owner.as_deref())
+}
+
+fn panel_owns_row(auth: &AuthContext, image_only: bool, owner: Option<&str>) -> bool {
+    if image_only && !image::admin(auth) {
         return false;
     }
     if is_delegated(auth) {
         return true;
     }
-    let owner = normalize_owner_id(get(rec, "user_id"));
+    let owner = owner.map(js_trim).filter(|s| !s.is_empty());
     if matches!(auth.kind, crate::auth::AuthKind::Master) {
         return owner.is_none();
     }
@@ -597,7 +624,7 @@ fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
         .as_deref()
         .map(js_trim)
         .filter(|s| !s.is_empty());
-    user.is_some() && owner.as_deref() == user
+    user.is_some() && owner == user
 }
 
 async fn load(data: &PanelData, id: &str) -> Result<Option<Value>, Box<Response>> {
@@ -1054,13 +1081,17 @@ async fn build_key_list(
         .await
         .map_err(|_| NoData)?;
     let mut legacy_names: Option<HashMap<String, String>> = None;
+    let started = std::time::Instant::now();
+    let mut legacy_wait = std::time::Duration::ZERO;
     let mut raw_by_id = HashMap::new();
     let mut mine = Vec::new();
     for (r, pools) in &rows {
-        let rec = rec_json(r);
-        if !panel_owns_key(auth, &rec) {
+        // Apply the detail endpoint's ownership rule before materializing the
+        // entire row, including the secrets of unrelated tenants, as JSON.
+        if !panel_owns_row(auth, r.key_mode == "image_only", r.user_id.as_deref()) {
             continue;
         }
+        let rec = rec_json(r);
         let mut view = public_key_view(&rec, false, data);
         if r.key_mode == "image_only" {
             image::add_policy(&mut view, r, pools);
@@ -1079,12 +1110,14 @@ async fn build_key_list(
         if let Some(pool) = view.get("vm_pool_id").filter(|v| truthy(Some(v))).cloned() {
             if legacy_names.is_none() {
                 let mut m = HashMap::new();
+                let lookup = std::time::Instant::now();
                 if let Ok(pools) = data.store.vm_pools().list().await {
                     for p in pools {
                         m.insert(p.id, p.name);
                     }
                 }
                 legacy_names = Some(m);
+                legacy_wait = lookup.elapsed();
             }
             let name = legacy_names
                 .as_ref()
@@ -1096,6 +1129,15 @@ async fn build_key_list(
         raw_by_id.insert(r.id.clone(), rec);
         mine.push(view);
     }
+    tracing::debug!(
+        target: "panel_read",
+        operation = "key_public_view",
+        rows = rows.len(),
+        matched = mine.len(),
+        legacy_lookup_us = legacy_wait.as_micros() as u64,
+        projection_us = started.elapsed().saturating_sub(legacy_wait).as_micros() as u64,
+        "panel read phases"
+    );
     let keys = enrich_with_pools(data, mine, &raw_by_id).await;
     let active = keys
         .iter()
@@ -2599,6 +2641,63 @@ mod p0_keys_cache_tests {
     use tokio::sync::Notify;
     use vm2_store::time::ManualClock;
 
+    #[test]
+    fn p1_list_owner_filter_matches_detail_for_each_scope() {
+        for (kind, role) in [
+            (AuthKind::Master, "admin"),
+            (AuthKind::Integration, "user"),
+            (AuthKind::Session, "user"),
+            (AuthKind::Session, "admin"),
+        ] {
+            let mut auth = session_auth("actor", role, "u1");
+            auth.kind = kind;
+            for owner in [None, Some(""), Some(" u1 "), Some("u2"), Some("\u{feff}")] {
+                for image_only in [false, true] {
+                    let rec = json!({"user_id":owner,"key_mode":if image_only {"image_only"} else {"standard"}});
+                    assert_eq!(
+                        panel_owns_key(&auth, &rec),
+                        panel_owns_row(&auth, image_only, owner)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p1_bindings_keep_order_and_key_isolation() {
+        let binding = |key: &str, pool: &str| vm2_store::repos::scheduler_pools::KeyPoolBinding {
+            api_key_id: key.to_owned(),
+            pool_id: pool.to_owned(),
+            is_default: pool == "z",
+            created_at: String::new(),
+        };
+        let rows = [binding("k1", "z"), binding("k2", "b"), binding("k1", "a")];
+        let index = index_bindings(&rows);
+        assert_eq!(index["k1"], vec![&rows[0], &rows[2]]);
+        assert_eq!(index["k2"], vec![&rows[1]]);
+        assert!(!index.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn p1_peer_write_and_reconnect_invalidate_key_list() {
+        let data = make_panel_data(ManualClock::new(1_760_000_000_000));
+        let auth = session_auth("alice", "user", "u1");
+        let meta = meta_with("", None);
+        let read = || {
+            list_keys_with_loader(&data, &auth, &meta, |_, _, _| async {
+                Ok(key_payload("key"))
+            })
+        };
+        assert_eq!(read_res(read().await).await.1, "miss");
+        let hub = data.store.cache();
+        hub.apply_remote(r#"{"origin":"peer","prefixes":["dash:other:"]}"#);
+        assert_eq!(read_res(read().await).await.1, "hit");
+        hub.apply_remote(r#"{"origin":"peer","prefixes":["dash:panel:"]}"#);
+        assert_eq!(read_res(read().await).await.1, "miss");
+        hub.clear_all_local("redis_recovered");
+        assert_eq!(read_res(read().await).await.1, "miss");
+    }
+
     fn make_panel_data(clock: Arc<ManualClock>) -> PanelData {
         let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 2).expect("pool");
         let store = vm2_store::Store::new(
@@ -3023,12 +3122,7 @@ mod p0_keys_cache_tests {
         use http::Request;
         use tower::ServiceExt as _;
 
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

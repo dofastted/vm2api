@@ -43,7 +43,11 @@ compose)
     esac
   done
   case \${args[0]} in
-  run) echo 001_init.sql ;;
+  run)
+    # The old-Node-settings check: 78 is kin-gateway's refusal.
+    [[ "\${args[*]}" == *node-preflight* ]] && exit \${STUB_PREFLIGHT:-0}
+    echo 001_init.sql
+    ;;
   down) rm -f "$S/running/$name" ;;
   up)
     touch "$S/running/$name"
@@ -52,11 +56,15 @@ compose)
     ;;
   esac
   ;;
-exec) echo 001_init.sql ;;
+exec)
+  if [[ "$*" == *"exit helper refresh"* ]]; then echo yes; else echo 001_init.sql; fi
+  ;;
 logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
+wait) ;;
 kill)
   sig=\${1#--signal=}
   name=$2
+  [[ $sig != HUP ]] || echo '{"msg":"[egress] exit helper refresh finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
     # Started the handover, then stuck in the final flush: no handover-released within the window.
     echo '{"event":"handover-jobs-stopped"}' >>"$S/logs-$name"
@@ -128,6 +136,36 @@ test('bg-deploy.sh wait_log finds a match followed by more than a pipe buffer of
   assert.equal(miss.stdout.trim(), 'missing', miss.stderr)
 })
 
+test('bg-deploy.sh waits for a handover event the gateway really emits', () => {
+  // A flush that outlasts the wait must still be seen as a started handover, so the old leader is restarted.
+  const script = fs.readFileSync(BG_DEPLOY, 'utf8')
+  assert.match(script, /log_has "\$\(cname "\$old"\)" "\$since" '"event":"handover-\(jobs-stopped\|released\)"'/)
+  const events = fs.readFileSync(
+    path.join(path.dirname(BG_DEPLOY), '../../crates/gateway/gateway-bin/src/events.rs'),
+    'utf8',
+  )
+  for (const name of ['handover-jobs-stopped', 'handover-released']) assert.ok(events.includes(`"${name}"`), name)
+})
+
+test('bg-deploy.sh keeps the running colour when the target refuses the old Node settings', (t) => {
+  for (const args of [[], ['--restart']]) {
+    const { state, project, env } = bgDeployStubs(t)
+    fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+    const res = spawnSync('bash', [BG_DEPLOY, ...args], {
+      env: { ...env, STUB_PREFLIGHT: '78' },
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8')
+    assert.equal(res.status, 78, `${args}: ${res.stderr}`)
+    assert.match(calls, /node-preflight/)
+    assert.doesNotMatch(calls, /^docker (stop|kill|rm)\b| up -d | down /m, `${args}`)
+    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-blue')), true)
+  }
+})
+
 test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not release in time', (t) => {
   for (const [usr1, restartsOld] of [
     ['jobs-stopped', true],
@@ -155,4 +193,19 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
       assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
     }
   }
+})
+
+test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) => {
+  const { state, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'green\n')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-green'), '')
+  // --finish also talks to the haproxy admin socket.
+  fs.writeFileSync(path.join(env.PATH.split(':')[0], 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  env.BG_HAPROXY_STATE = path.join(state, 'server-state')
+  const res = spawnSync('bash', [BG_DEPLOY, '--finish', 'blue', 'green'], { env, encoding: 'utf8', timeout: 60_000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(
+    fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'),
+    /exit helper refresh finished.*"ok":true/,
+  )
 })

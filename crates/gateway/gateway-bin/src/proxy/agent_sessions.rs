@@ -2,6 +2,7 @@ use super::agent_sessions_billing::{
     AgentSessionBillingCtx, AgentSessionExtraBilling, agent_stream_initial_first_chunk_ms,
     build_agent_session_body_stream,
 };
+use super::pool_busy_response;
 use super::{
     GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
     authenticate_and_check_quota, body_read_error_response, current_time_ms, extract_client_ip,
@@ -60,7 +61,9 @@ async fn handle_agent_sessions_http_inner(
     };
 
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "anthropic");
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
@@ -348,6 +351,20 @@ async fn handle_agent_sessions_http_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut body_json = body_json;
+    let redaction =
+        match crate::native_redaction::NativeRedaction::prepare_agent(&routing.raw, &mut body_json)
+        {
+            Ok(redaction) => redaction,
+            Err(()) => {
+                return localized_error_response(
+                    proto,
+                    503,
+                    "redaction_failed_closed",
+                    "Agent Session redaction failed",
+                );
+            }
+        };
     let mut outbound_body = body_json.clone();
     if let (Some(scoped_parent), Some(obj)) =
         (parent_session_id.as_ref(), outbound_body.as_object_mut())
@@ -391,19 +408,8 @@ async fn handle_agent_sessions_http_inner(
         0 => ErrorClass::Transport,
         _ => ErrorClass::Server5xx,
     };
-    let agent_capacity_503 = |retry_sec: Option<u64>| {
-        let sec = retry_sec.unwrap_or(5).max(1);
-        let mut resp = localized_error_response(
-            proto,
-            503,
-            "pool_capacity_exhausted",
-            "All candidate upstream capacity is currently saturated; please retry shortly.",
-        );
-        if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, hv);
-        }
-        resp
-    };
+    let agent_busy =
+        |retry_sec: Option<u64>| pool_busy_response(proto, retry_sec.unwrap_or(5).clamp(1, 60));
     let record_failed_agent_node =
         |node_key: &NodeKey,
          err_status: u16,
@@ -486,15 +492,13 @@ async fn handle_agent_sessions_http_inner(
                         ErrorClass::RateLimit429
                             | ErrorClass::QuotaExhausted
                             | ErrorClass::Overloaded529
-                    ) || matches!(fail_report.http_status, 429 | 529)
+                    ) || matches!(fail_report.http_status, 401 | 429 | 529)
                         || matches!(
                             sched_err,
                             scheduler_proto::ScheduleError::PoolQueueFull { .. }
                         );
                     if is_cap {
-                        return agent_capacity_503(
-                            retry_after_opt.or_else(|| sched_err.retry_after_sec()),
-                        );
+                        return agent_busy(retry_after_opt.or_else(|| sched_err.retry_after_sec()));
                     }
                     let term_status = if fail_report.http_status >= 400 {
                         fail_report.http_status
@@ -592,16 +596,22 @@ async fn handle_agent_sessions_http_inner(
                             ..UsageLogRow::default()
                         };
                         if log_cfg.is_debug() {
-                            let rendered = write_error_as(
-                                proto,
-                                &CanonicalStreamError {
+                            let client_error = if gateway_upstream::schedule_busy_retry_after(
+                                &sched_err,
+                            )
+                            .is_some()
+                            {
+                                gateway_upstream::pool_busy_canonical()
+                            } else {
+                                CanonicalStreamError {
                                     code: CompactString::from(code_str),
                                     message: sched_err.to_string(),
                                     status,
                                     retryable: matches!(status, 429 | 502 | 503 | 504),
                                     is_context_length_exceeded: false,
-                                },
-                            );
+                                }
+                            };
+                            let rendered = write_error_as(proto, &client_error);
                             let resp_cap = DebugResponseCapture::from_bytes(
                                 rendered.status.as_u16(),
                                 &rendered.headers,
@@ -626,12 +636,12 @@ async fn handle_agent_sessions_http_inner(
                         dp.log_sink.enqueue_usage(row);
                     }
 
+                    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+                        return agent_busy(Some(sec));
+                    }
                     let mut resp =
                         localized_error_response(proto, status, code_str, sched_err.to_string());
-                    let retry_after = sched_err
-                        .retry_after_sec()
-                        .or_else(|| is_queue_full.then_some(1));
-                    if let Some(sec) = retry_after {
+                    if let Some(sec) = sched_err.retry_after_sec() {
                         if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                             resp.headers_mut().insert(header::RETRY_AFTER, val);
                         }
@@ -836,7 +846,7 @@ async fn handle_agent_sessions_http_inner(
                     {
                         billing_ctx
                             .record_outcome(
-                                503,
+                                429,
                                 non_stream.terminal_usage.as_ref(),
                                 None,
                                 Some("pool_capacity_exhausted"),
@@ -844,7 +854,7 @@ async fn handle_agent_sessions_http_inner(
                                 None,
                             )
                             .await;
-                        return agent_capacity_503(retry_after);
+                        return agent_busy(retry_after);
                     }
                 } else {
                     let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
@@ -877,6 +887,13 @@ async fn handle_agent_sessions_http_inner(
                     )
                     .await;
 
+                let body_bytes = if !is_err && redaction.has_redactions() {
+                    let mut response = non_stream.body;
+                    redaction.restore(&mut response);
+                    serde_json::to_vec(&response).unwrap_or(body_bytes)
+                } else {
+                    body_bytes
+                };
                 let mut builder = Response::builder()
                     .status(non_stream.status)
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -963,7 +980,7 @@ async fn handle_agent_sessions_http_inner(
                     if matches!(*err_status, 429 | 529) {
                         billing_ctx
                             .record_outcome(
-                                503,
+                                429,
                                 None,
                                 None,
                                 Some("pool_capacity_exhausted"),
@@ -971,7 +988,7 @@ async fn handle_agent_sessions_http_inner(
                                 None,
                             )
                             .await;
-                        return agent_capacity_503(None);
+                        return agent_busy(None);
                     }
                     let canonical = CanonicalStreamError {
                         code: code.clone(),
@@ -1027,7 +1044,7 @@ async fn handle_agent_sessions_http_inner(
                     }
                     billing_ctx
                         .record_outcome(
-                            503,
+                            429,
                             None,
                             None,
                             Some("pool_capacity_exhausted"),
@@ -1035,7 +1052,7 @@ async fn handle_agent_sessions_http_inner(
                             None,
                         )
                         .await;
-                    return agent_capacity_503(retry_after);
+                    return agent_busy(retry_after);
                 }
 
                 let guard = active_lease.take().expect("agent lease present");
@@ -1089,7 +1106,7 @@ async fn handle_agent_sessions_http_inner(
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
                 return builder
-                    .body(stream_body)
+                    .body(redaction.stream(stream_body))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {
@@ -1241,5 +1258,5 @@ async fn handle_agent_sessions_http_inner(
         }
     }
 
-    agent_capacity_503(None)
+    agent_busy(None)
 }

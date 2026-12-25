@@ -1,4 +1,4 @@
-//! Upstream attempt dispatch (`dispatch_built_attempt`, API-direct HTTP, UDS/WS/CRAGGemini transport execution).
+//! Upstream attempt dispatch (API-direct HTTP, UDS/WS/CRAGGemini transport execution).
 
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
@@ -28,53 +28,6 @@ use super::{
 };
 
 impl FailoverRunner {
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub(super) async fn dispatch_built_attempt(
-        &self,
-        ctx: &UnifiedRequestContext,
-        inbound: &ParsedInbound,
-        draft: &AttemptDraft,
-        slot_ctx: &SlotContext,
-        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
-        ep_rec: Option<&ApiEndpointRecord>,
-        eff_cfg: &FailoverConfig,
-        routing_raw: &Value,
-    ) -> Result<
-        (
-            StatusCode,
-            HeaderMap,
-            UnifiedRawStream,
-            AnyUpstreamDecoder,
-            DispatchedAttemptMeta,
-        ),
-        GatewayError,
-    > {
-        self.dispatch_built_attempt_with_sub_key(
-            &mut None,
-            ctx,
-            inbound,
-            draft,
-            slot_ctx,
-            vm_rec,
-            None,
-            ep_rec,
-            None,
-            eff_cfg,
-            routing_raw,
-            None,
-            false,
-            0,
-            false,
-            None,
-            &ResolvedPromptPolicy::default(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_api_direct_http(
         &self,
@@ -235,8 +188,14 @@ impl FailoverRunner {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
             // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
             // below the configured value), and video turns get the 2x video weight on top.
-            let tokens =
-                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            let raw = ctx.raw_body.as_ref();
+            let tokens = if !crate::gemini_timeout_scope::needs_token_estimate(raw.len()) {
+                0
+            } else if let Some(body) = inbound.cached_json_for(raw) {
+                crate::gemini_timeout_scope::estimate_input_tokens(body)
+            } else {
+                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw)
+            };
             let adaptive_fb =
                 crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
             (
@@ -951,10 +910,9 @@ impl FailoverRunner {
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
-                    AnyUpstreamDecoder::Responses(
-                        ResponsesUpstreamEventDecoder::default()
-                            .with_account_id(slot_ctx.account_id.clone()),
-                    ),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
                     attempt_meta,
                 ))
             }

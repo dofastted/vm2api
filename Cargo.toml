@@ -5,7 +5,6 @@ members = [
     "crates/scheduler/credential-health",
     "crates/scheduler/scheduler-proto",
     "crates/scheduler/scheduler-core",
-    "crates/scheduler/scheduler-daemon",
     "crates/gateway/gateway-store",
     "crates/gateway/gateway-risk",
     "crates/gateway/gateway-ir",
@@ -55,7 +54,6 @@ publish = false
 credential-health = { path = "crates/scheduler/credential-health" }
 scheduler-proto = { path = "crates/scheduler/scheduler-proto" }
 scheduler-core = { path = "crates/scheduler/scheduler-core" }
-scheduler-daemon = { path = "crates/scheduler/scheduler-daemon" }
 gateway-store = { path = "crates/gateway/gateway-store" }
 gateway-risk = { path = "crates/gateway/gateway-risk" }
 gateway-ir = { path = "crates/gateway/gateway-ir" }

@@ -102,7 +102,8 @@ struct RuntimeViewInner {
     project_root: PathBuf,
     routing_file: PathBuf,
     vms_dir: PathBuf,
-    routing: ArcSwap<RoutingSnapshot>,
+    routing: ArcSwap<RoutingViews>,
+    scheduler_routing: arc_swap::ArcSwapOption<RoutingSnapshot>,
     routing_sig: Mutex<Option<FileStatSig>>,
     routing_version: AtomicU64,
     vms: DashMap<CompactString, Arc<VmRuntimeRecord>>,
@@ -135,7 +136,40 @@ pub struct RuntimeViewStore {
     db: Option<StoreDatabase>,
 }
 
+struct RoutingViews {
+    source: Arc<RoutingSnapshot>,
+    vendors: [Arc<RoutingSnapshot>; 3],
+}
+
+impl RoutingSnapshot {
+    pub fn for_vendor(self: &Arc<Self>, vendor: &str) -> Arc<Self> {
+        if self.raw.get("vendors").is_none() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            version: self.version,
+            loaded_at_ms: self.loaded_at_ms,
+            raw: vm2_core::routing::vendors::project(&self.raw, vendor),
+        })
+    }
+}
+
+impl RoutingViews {
+    fn new(snapshot: RoutingSnapshot) -> Self {
+        let source = Arc::new(snapshot);
+        let vendors = vm2_core::routing::vendors::NAMES.map(|name| source.for_vendor(name));
+        Self { source, vendors }
+    }
+}
+
 impl RuntimeViewStore {
+    pub fn scheduler_routing(&self) -> Option<Arc<RoutingSnapshot>> {
+        self.inner.scheduler_routing.load_full()
+    }
+
+    pub fn record_scheduler_routing(&self, snapshot: Arc<RoutingSnapshot>) {
+        self.inner.scheduler_routing.store(Some(snapshot));
+    }
     pub fn new(
         config: RuntimeViewConfig,
         db: Option<StoreDatabase>,
@@ -146,12 +180,13 @@ impl RuntimeViewStore {
             project_root: config.project_root,
             routing_file: config.routing_file,
             vms_dir,
-            routing: ArcSwap::from_pointee(RoutingSnapshot {
+            routing: ArcSwap::from_pointee(RoutingViews::new(RoutingSnapshot {
                 version: 0,
                 loaded_at_ms: current_time_ms(),
                 raw: serde_json::Value::Object(serde_json::Map::new()),
-            }),
+            })),
             routing_sig: Mutex::new(None),
+            scheduler_routing: arc_swap::ArcSwapOption::empty(),
             routing_version: AtomicU64::new(0),
             vms: DashMap::new(),
             vm_db_states: DashMap::new(),
@@ -357,13 +392,6 @@ impl RuntimeViewStore {
         self.inner.poll_mtime_fallback();
     }
 
-    /// Manually upsert an `ApiEndpointRecord` into the in-memory view.
-    pub fn upsert_api_endpoint(&self, record: ApiEndpointRecord) {
-        self.inner
-            .api_endpoints
-            .insert(record.id.clone(), Arc::new(record));
-    }
-
     /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
     pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
@@ -457,7 +485,7 @@ impl RuntimeViewStore {
                     &self.inner.project_root,
                     vm_id.as_str(),
                     overlay,
-                    &routing.raw,
+                    &routing.source.raw,
                 );
                 self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
             }
@@ -508,10 +536,6 @@ impl Drop for RuntimeViewStore {
 }
 
 impl RuntimeViewStore {
-    pub fn has_scope_accounts(&self) -> bool {
-        !self.inner.scope_accounts.load().is_empty()
-    }
-
     /// Publish the risk scope view of every slot account, keyed by node key.
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));
@@ -523,7 +547,24 @@ impl FleetSnapshotStore for RuntimeViewStore {
         self.overlay.get().map(Arc::as_ref)
     }
     fn routing(&self) -> Arc<RoutingSnapshot> {
-        self.inner.routing.load_full()
+        self.inner.routing.load().source.clone()
+    }
+
+    fn routing_for_vendor(
+        &self,
+        snapshot: Arc<RoutingSnapshot>,
+        vendor: &str,
+    ) -> Arc<RoutingSnapshot> {
+        let views = self.inner.routing.load();
+        if Arc::ptr_eq(&views.source, &snapshot)
+            && let Some(i) = vm2_core::routing::vendors::NAMES
+                .iter()
+                .position(|v| *v == vendor)
+        {
+            return views.vendors[i].clone();
+        }
+        // A save raced with classification. Keep the original request version.
+        snapshot.for_vendor(vendor)
     }
 
     fn routing_file_path(&self) -> Option<PathBuf> {
@@ -657,13 +698,15 @@ impl RuntimeViewInner {
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
         *previous = Some(sig);
-        let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
-            != inherited_kernel_dataplane(&parsed);
-        self.routing.store(Arc::new(RoutingSnapshot {
-            version,
-            loaded_at_ms: current_time_ms(),
-            raw: parsed,
-        }));
+        let inherited_dataplane_changed =
+            inherited_kernel_dataplane(&self.routing.load().source.raw)
+                != inherited_kernel_dataplane(&parsed);
+        self.routing
+            .store(Arc::new(RoutingViews::new(RoutingSnapshot {
+                version,
+                loaded_at_ms: current_time_ms(),
+                raw: parsed,
+            })));
         drop(previous);
         if inherited_dataplane_changed {
             // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
@@ -715,7 +758,7 @@ impl RuntimeViewInner {
         let text = fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
         let routing = self.routing.load();
-        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.raw)?;
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.source.raw)?;
         let id = rec.vm_id.clone();
         if let Some(overlay) = self.vm_db_states.get(&id) {
             apply_vm_db_overlay(&mut rec, overlay.value());
@@ -871,22 +914,12 @@ pub fn parse_vm_runtime_record(
             .is_some_and(|s| s.eq_ignore_ascii_case("gemini"))
         || obj.get("gemini").is_some();
 
-    let is_codex = !is_gemini_env
-        && (obj
-            .get("platform")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("openai"))
-            .unwrap_or(false)
-            || obj
-                .get("family")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("codex"))
-                .unwrap_or(false)
-            || obj
-                .get("codex_kernel")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || obj.get("codex").is_some());
+    // Delegate Codex vs Claude classification to the canonical `normalizeVmKind` logic
+    // (`vm2_schedcfg::codex::is_codex_vm`) so Claude slots that still carry a leftover
+    // `"codex": {}` / `{"installation_id": ...}` / `{"has_access": false, ...}` field
+    // (e.g. after credential clear or legacy PG mirroring) are never misclassified as Codex
+    // and pointed at a nonexistent `codex-kernel.sock`.
+    let is_codex = !is_gemini_env && vm2_schedcfg::codex::is_codex_vm(val);
 
     let node_key = if is_gemini_env {
         CompactString::from(format!("gemini_env:{id}"))
@@ -1957,9 +1990,14 @@ async fn load_api_endpoints_pg(
     } else {
         "0"
     };
+    let mc_sel = if ep_cols.contains("max_concurrency") {
+        "max_concurrency"
+    } else {
+        "NULL::integer"
+    };
     let ep_sql = format!(
         "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
-                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}, {mc_sel}
          FROM api_endpoints
          ORDER BY priority DESC, created_at, id"
     );
@@ -2038,6 +2076,7 @@ async fn load_api_endpoints_pg(
         let disabled: i32 = r.get(5);
         let prefix: Option<String> = r.get(6);
         let disable_cooling: i32 = r.get(7);
+        let max_concurrency: Option<i32> = r.get(8);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2065,6 +2104,7 @@ async fn load_api_endpoints_pg(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             model_aliases,
+            max_concurrency: max_concurrency.and_then(|n| u32::try_from(n).ok()),
         });
     }
     Ok(out)
@@ -2494,6 +2534,79 @@ mod tests {
                 "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
             ))
         );
+    }
+
+    #[test]
+    fn parse_claude_vm_with_leftover_codex_field_keeps_claude_kind_and_socket() {
+        let root = Path::new("/opt/vm2api");
+        let remote_sock = "/opt/vm2api/data/cluster/node-demo/slots/vm-claude-01/kernel.sock";
+
+        // 1. Explicit Claude slot (`platform: "anthropic"`, `family: "claude"`) carrying an
+        //    empty or stripped `codex` object (e.g. left behind by credential clear or legacy
+        //    record persistence) must stay `claude_vm` and keep `runtime.kernel_socket`.
+        for leftover_codex in [
+            serde_json::json!({}),
+            serde_json::json!({ "has_access": false, "has_refresh": false }),
+            serde_json::json!({ "installation_id": "inst-demo" }),
+            serde_json::Value::Null,
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-claude-01",
+                "status": "running",
+                "platform": "anthropic",
+                "family": "claude",
+                "codex": leftover_codex,
+                "claude": {
+                    "account_uuid": "acct-claude-01",
+                    "account_tier": "max_5x"
+                },
+                "runtime": {
+                    "type": "kvm",
+                    "node_id": "node-demo",
+                    "kernel_socket": remote_sock
+                }
+            });
+            let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({}))
+                .expect("claude vm record");
+            assert_eq!(rec.node_key.as_str(), "claude_vm:vm-claude-01");
+            assert_eq!(rec.kernel_socket.as_deref(), Some(Path::new(remote_sock)));
+            assert_eq!(rec.account_id.as_deref(), Some("acct-claude-01"));
+            assert_eq!(rec.plan_tier.as_deref(), Some("max_5x"));
+        }
+
+        // 2. Unlabeled legacy record with both `claude` and an empty `codex: {}` stays Claude,
+        //    whereas a record with only `codex: { ... }` (no `claude` / no Claude labels) stays Codex.
+        let both = serde_json::json!({
+            "id": "vm-claude-legacy",
+            "status": "running",
+            "claude": { "account_uuid": "acct-legacy" },
+            "codex": {}
+        });
+        let rec_both = parse_vm_runtime_record(root, &both, &serde_json::json!({}))
+            .expect("legacy claude vm record");
+        assert_eq!(rec_both.node_key.as_str(), "claude_vm:vm-claude-legacy");
+        assert_eq!(
+            rec_both.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-claude-legacy/run/kernel.sock"
+            ))
+        );
+
+        let codex_only = serde_json::json!({
+            "id": "vm-codex-legacy",
+            "status": "running",
+            "codex": { "chatgpt_account_id": "acct-codex-01" }
+        });
+        let rec_codex = parse_vm_runtime_record(root, &codex_only, &serde_json::json!({}))
+            .expect("legacy codex vm record");
+        assert_eq!(rec_codex.node_key.as_str(), "codex_vm:vm-codex-legacy");
+        assert_eq!(
+            rec_codex.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-legacy/run/codex-kernel.sock"
+            ))
+        );
+        assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
     }
 
     #[test]

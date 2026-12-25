@@ -408,7 +408,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -488,7 +487,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -538,7 +536,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -593,7 +590,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -616,7 +612,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -923,7 +918,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
                 api_key: gemini_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -955,7 +949,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -999,7 +992,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1045,6 +1037,7 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
     struct MemRiskStore {
         snap: Arc<RefusalPolicySnapshot>,
         bans: Mutex<Vec<BanRecord>>,
+        violations: AtomicUsize,
     }
     #[async_trait]
     impl RiskDataStore for MemRiskStore {
@@ -1061,6 +1054,7 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
             &self,
             _event: ViolationEvent,
         ) -> Result<Option<BanRecord>, StoreError> {
+            self.violations.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
         async fn record_session_ban(
@@ -1094,6 +1088,9 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
 
         /// Upstream metadata `failoverable: false` stops without a switch or ban (#3755).
         StopNoSwitch,
+
+        ImageText,
+        PolicyRefusal,
     }
 
     struct Case {
@@ -1105,6 +1102,22 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
         expect: Expect,
     }
     let cases = [
+        Case {
+            name: "image_text_only",
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json",
+            body: br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"I am unable to respond under the terms of service (image_generation_blocked).","details":[{"reason":"image_generation_blocked","metadata":{"retryable":false,"failoverable":false}}]}}"#,
+            stream_req: false,
+            expect: Expect::ImageText,
+        },
+        Case {
+            name: "image_code_in_message_only",
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json",
+            body: br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"I am unable to respond under the terms of service (image_generation_blocked).","details":[{"reason":"invalid_request","metadata":{"retryable":false,"failoverable":false}}]}}"#,
+            stream_req: false,
+            expect: Expect::PolicyRefusal,
+        },
         Case {
             name: "http_individual_quota",
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -1441,6 +1454,7 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
         let risk_store = Arc::new(MemRiskStore {
             snap: Arc::new(opt_in_snap),
             bans: Mutex::new(Vec::new()),
+            violations: AtomicUsize::new(0),
         });
         let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
             &risk_store,
@@ -1462,7 +1476,11 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
             Arc::new(ApiDirectClient::default()),
         )
         .with_observability(Arc::clone(&obs_sink) as Arc<dyn SidebandObservabilitySink>);
-        let path = if is_stream {
+        let mut headers = HeaderMap::new();
+        let path = if a_status == StatusCode::BAD_REQUEST {
+            headers.insert("x-session-id", HeaderValue::from_static("image-session"));
+            "/v1beta/models/gemini-3.1-flash-image:generateContent"
+        } else if is_stream {
             "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         } else {
             "/v1beta/models/gemini-2.5-pro:generateContent"
@@ -1475,7 +1493,7 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 },
                 method: "POST".to_owned(),
                 path: path.to_owned(),
-                headers: HeaderMap::new(),
+                headers,
                 raw_body: Bytes::from_static(
                     br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
                 ),
@@ -1487,12 +1505,48 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
 
-        if expect == Expect::FailoverOk {
+        if matches!(expect, Expect::ImageText | Expect::PolicyRefusal) {
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("{name}: expected a terminal 400");
+            };
+            let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            let upstream: serde_json::Value = serde_json::from_slice(a_body).unwrap();
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}: {body}");
+            assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}");
+            assert_eq!(b_hits.load(Ordering::SeqCst), 0, "{name}");
+            let violations = risk_store.violations.load(Ordering::SeqCst);
+            let bans = risk_store.bans.lock().unwrap();
+            let class = crate::quota_headers::classify_gemini_upstream_response(
+                a_status,
+                &HeaderMap::new(),
+                Some(std::str::from_utf8(a_body).unwrap()),
+                0,
+            );
+            if expect == Expect::ImageText {
+                assert_eq!(body["error"]["message"], upstream["error"]["message"]);
+                assert_eq!(resp.headers["x-should-retry"], "false");
+                assert_eq!(class.error_class, scheduler_proto::ErrorClass::Client4xx);
+                assert!(!class.retryable && !class.retry_same_account && !class.auth_dead);
+                assert_eq!(violations, 0);
+                assert!(bans.is_empty());
+                assert!(obs_sink.attempt_errors.lock().unwrap().is_empty());
+                assert_eq!(
+                    engine.node_health_snapshot("gemini_env:genv-a"),
+                    (0, 0, false, 0)
+                );
+                assert!(engine.live_snapshot().nodes.iter().all(|n| n.schedulable));
+            } else {
+                assert_ne!(body["error"]["message"], upstream["error"]["message"]);
+                assert_eq!(violations, 1);
+                assert_eq!(bans.len(), 1);
+                assert_eq!(bans[0].reason, "upstream:unable_to_respond");
+                assert_eq!(class.error_class, scheduler_proto::ErrorClass::PermanentBan);
+            }
+        } else if expect == Expect::FailoverOk {
             assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
             assert_eq!(
                 b_hits.load(Ordering::SeqCst),
@@ -1545,12 +1599,12 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 "{name}: must never write 10m ban on a non-failoverable 429"
             );
             let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("{name}: expected Immediate 429 pool_rate_limited");
+                panic!("{name}: expected Immediate 429 pool_overloaded");
             };
             assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
             assert!(
                 String::from_utf8_lossy(&resp.body)
-                    .contains(crate::unified::CLIENT_POOL_RATE_LIMITED_MESSAGE),
+                    .contains(crate::unified::CLIENT_POOL_BUSY_MESSAGE),
                 "{name}"
             );
             assert_eq!(
@@ -1820,7 +1874,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2117,7 +2170,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
     // (`system_prompt_mode`, `custom_agent_profile`) of the last dispatched envelope.

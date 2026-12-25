@@ -14,29 +14,12 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
-import {
-  anthropicBrandCatalogFromRouting,
-  anthropicBrandConfigFromRouting,
-  anthropicBrandConfigProblem,
-  anthropicBrandRawConfigFromRouting,
-  normalizeAnthropicBrandConfig,
-  type AnthropicBrandSanitizerConfig,
-} from '@/features/system/anthropic-brand'
-import { AnthropicBrandSanitizerPanel } from '@/features/system/anthropic-brand-panel'
 import { CragGeminiPanel } from '@/features/system/craggemini-panel'
-import {
-  cragGeminiPromptProblem,
-  geminiWafCatalogFromRouting,
-  geminiWafConfigFromRouting,
-  geminiWafConfigProblem,
-  geminiWafRawConfigFromRouting,
-  normalizeGeminiWafConfig,
-  type GeminiWafSanitizerConfig,
-} from '@/features/system/google-prompt'
+import { cragGeminiPromptProblem } from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
 import {
+  compatibilityPatch,
   mergeRoutingDraftFromServer,
-  systemPromptSaveBody,
   systemPromptSaveToast,
   type SystemPromptBrand,
 } from './compat-patch'
@@ -71,7 +54,6 @@ export function SystemPromptPage() {
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
   const [draft, setDraft] = useState<Record<string, unknown>>({})
-  const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand>('anthropic')
   const prevServerRef = useRef<Record<string, unknown> | undefined>(undefined)
@@ -97,7 +79,11 @@ export function SystemPromptPage() {
   const save = useMutation({
     mutationFn: () => {
       const submittedDraft = draft
-      const body = systemPromptSaveBody(submittedDraft, routing.data)
+      const body = compatibilityPatch(
+        (submittedDraft.compatibility as Record<string, unknown> | undefined) ??
+          {},
+        routing.data?.compatibility as Record<string, unknown> | undefined
+      )
       return api<RoutingSaveResult>('/api/panel/routing', {
         method: 'PUT',
         body: JSON.stringify(body),
@@ -169,82 +155,14 @@ export function SystemPromptPage() {
     serverJson !== null &&
     Object.keys(draft).length > 0 &&
     JSON.stringify(draft) !== serverJson
-  const anthropicBrandCatalog = anthropicBrandCatalogFromRouting(routing.data)
-  const anthropicBrandConfig = anthropicBrandConfigFromRouting(draft)
-  const wafCatalog = geminiWafCatalogFromRouting(routing.data)
-  const wafConfig = geminiWafConfigFromRouting(draft)
   const googleProblem = cragGeminiPromptProblem(
     draft.compatibility as Record<string, unknown> | undefined
   )
-  const anthropicBrandProblem = anthropicBrandConfigProblem(
-    anthropicBrandRawConfigFromRouting(draft),
-    anthropicBrandCatalog
-  )
-  const wafProblem = geminiWafConfigProblem(
-    geminiWafRawConfigFromRouting(draft),
-    wafCatalog
-  )
-  const problems = [
-    ...personaProblems,
-    ...(anthropicBrandProblem ? [anthropicBrandProblem] : []),
-    ...(googleProblem ? [googleProblem] : []),
-    ...(wafProblem ? [wafProblem] : []),
-  ]
-  const blocked = problems.length > 0
-
-  const updateSectionConfig = <T,>(
-    topKey: 'anthropic' | 'gemini',
-    subKey: 'brand_sanitizer' | 'waf_sanitizer',
-    nextValue: T,
-    normalize: (v: T) => T,
-    fromServer: (data: Record<string, unknown> | undefined) => T
-  ) => {
-    setDraft((prev) => {
-      const asObj = (v: unknown) =>
-        v && typeof v === 'object' && !Array.isArray(v)
-          ? (v as Record<string, unknown>)
-          : undefined
-      const serverSection = asObj(routing.data?.[topKey])
-      if (
-        JSON.stringify(normalize(nextValue)) ===
-        JSON.stringify(fromServer(routing.data))
-      ) {
-        if (serverSection) return { ...prev, [topKey]: serverSection }
-        const rest = { ...prev }
-        delete rest[topKey]
-        return rest
-      }
-      return {
-        ...prev,
-        [topKey]: { ...(asObj(prev[topKey]) ?? {}), [subKey]: nextValue },
-      }
-    })
-  }
-
-  const updateAnthropicBrandConfig = (
-    nextBrand: AnthropicBrandSanitizerConfig
-  ) =>
-    updateSectionConfig(
-      'anthropic',
-      'brand_sanitizer',
-      nextBrand,
-      normalizeAnthropicBrandConfig,
-      anthropicBrandConfigFromRouting
-    )
-
-  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) =>
-    updateSectionConfig(
-      'gemini',
-      'waf_sanitizer',
-      nextWaf,
-      normalizeGeminiWafConfig,
-      geminiWafConfigFromRouting
-    )
+  const blocked = Boolean(googleProblem)
 
   const discard = () => {
     pendingSaveRef.current = null
     setDraft(routing.data ?? {})
-    setPersonaProblems([])
     setDiscardKey((k) => k + 1)
   }
 
@@ -254,7 +172,7 @@ export function SystemPromptPage() {
       e.preventDefault()
       if (!dirty || save.isPending) return
       if (blocked) {
-        toast.error(problems[0])
+        toast.error(googleProblem)
         return
       }
       save.mutate()
@@ -277,18 +195,18 @@ export function SystemPromptPage() {
         />
       }
     >
-      <div className={cn('space-y-5', dirty && 'pb-16')}>
+      <div className={cn('space-y-5', dirty && 'md:pb-16')}>
         <div className='flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-muted/45 px-3.5 py-2 text-xs text-muted-foreground'>
           <Info className='size-3.5 shrink-0 text-primary' aria-hidden />
           {brand === 'anthropic' ? (
             <>
-              <span>
+              <span className='max-md:basis-[calc(100%-22px)]'>
                 全局默认策略，作用于选择「继承全局」的 Anthropic
                 分组池；池级独立策略优先。
               </span>
               <Link
                 to='/pools'
-                className='ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
+                className='m-tap ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
               >
                 分组池策略
                 <ArrowUpRight className='size-3.5' aria-hidden />
@@ -328,12 +246,6 @@ export function SystemPromptPage() {
               onChange={(next) =>
                 setDraft((prev) => ({ ...prev, compatibility: next }))
               }
-              onProblemsChange={setPersonaProblems}
-            />
-            <AnthropicBrandSanitizerPanel
-              config={anthropicBrandConfig}
-              catalog={anthropicBrandCatalog}
-              onChange={updateAnthropicBrandConfig}
             />
           </div>
           <div
@@ -355,16 +267,13 @@ export function SystemPromptPage() {
               onChange={(next) =>
                 setDraft((prev) => ({ ...prev, compatibility: next }))
               }
-              wafConfig={wafConfig}
-              wafCatalog={wafCatalog}
-              onWafConfigChange={updateWafConfig}
             />
           </div>
         </QueryGate>
       </div>
       {dirty ? (
         <SaveBar
-          blockedReason={blocked ? problems[0] : undefined}
+          blockedReason={googleProblem || undefined}
           saving={save.isPending}
           onSave={() => save.mutate()}
           onDiscard={discard}
