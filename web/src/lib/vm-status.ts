@@ -423,6 +423,12 @@ export function requestLimitNote(vm: RequestLimit): string {
     : ''
 }
 
+/** `occupied` 的会话只有排队的请求，不占位。 */
+export function seatStateLabel(state: string): string {
+  if (state === 'active') return '在线'
+  return state === 'held' ? '保留中' : '排队中'
+}
+
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
@@ -447,13 +453,9 @@ export function seatTitle(vm: Vm): string {
             id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
           const reqCount = Number(seat.inflight) || 0
           const state =
-            seat.state === 'active' || reqCount > 0
-              ? reqCount > 1
-                ? `在线 ×${reqCount}`
-                : '在线'
-              : seat.state === 'held'
-                ? '保留中'
-                : '占用'
+            reqCount > 1
+              ? `在线 ×${reqCount}`
+              : seatStateLabel(reqCount > 0 ? 'active' : seat.state)
           return `#${Number(seat.index)} ${short || '—'} ${state}`
         })
       parts.push(labels.join(' · '))
@@ -471,12 +473,7 @@ export function seatTitle(vm: Vm): string {
       .map((seat) => {
         const id = String(seat.session_id || '')
         const short = id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
-        const state =
-          seat.state === 'active'
-            ? '在线'
-            : seat.state === 'held'
-              ? '保留中'
-              : '占用'
+        const state = seatStateLabel(seat.state)
         const children =
           seat.subagents_max == null
             ? ''

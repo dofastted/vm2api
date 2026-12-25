@@ -15,6 +15,7 @@ import { isCodexVm } from '@/lib/vm-kind'
 import {
   requestLimit,
   requestLimitNote,
+  seatStateLabel,
   seatTitle,
   sessionBreakdown,
   vmSessionOccupancy,
@@ -98,11 +99,7 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
           #{Number(seat.index)}{' '}
           {shortSession(String(seat.session_id || '')) || '—'}
           <span className='ms-1 font-sans'>
-            {seat.state === 'active'
-              ? '在线'
-              : seat.state === 'held'
-                ? '保留中'
-                : '占用'}
+            {seatStateLabel(seat.state)}
             {Number(seat.inflight) > 1 ? ` ×${seat.inflight}` : ''}
             {!seat.parent_session_id &&
             (seat.subagents_max != null ||
