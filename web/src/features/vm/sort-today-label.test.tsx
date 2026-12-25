@@ -2707,6 +2707,49 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
+  it('调度配置开着时别处改过的设置，保存时不会写回旧值', async () => {
+    const h = await setupStatefulQueryHarness()
+    const patchVm = vi.fn().mockResolvedValue({ ok: true })
+    vi.doMock('@/lib/api', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('@/lib/api')>()),
+      patchVm,
+    }))
+    const { VmSchedulingEditor } = await import('./vm-scheduling')
+    const editor = (max_concurrency: number) =>
+      h.render(VmSchedulingEditor, {
+        vm: { id: 'vm-01', concurrency_override: true, max_concurrency },
+      })
+    const pick = (tree: ReactNode, label: string, value: number) =>
+      (
+        findAll(
+          tree,
+          (el) => el.props.label === label && 'options' in el.props
+        )[0].props.onChange as (next: number) => void
+      )(value)
+    try {
+      const openButton = findAll(editor(2), (el) => 'onClick' in el.props)[0]
+      ;(openButton.props.onClick as () => void)()
+      pick(editor(2), '同优先级权重常用值', 50)
+
+      findByText(editor(5), '保存').props.onClick()
+      await vi.waitFor(() => expect(patchVm).toHaveBeenCalledTimes(1))
+      expect(patchVm).toHaveBeenLastCalledWith('vm-01', { weight: 50 })
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+
+      // 再打开时以当时的值为准。
+      ;(
+        findAll(editor(5), (el) => 'onClick' in el.props)[0].props
+          .onClick as () => void
+      )()
+      pick(editor(5), '同时请求数', 2)
+      findByText(editor(5), '保存').props.onClick()
+      await vi.waitFor(() => expect(patchVm).toHaveBeenCalledTimes(2))
+      expect(patchVm).toHaveBeenLastCalledWith('vm-01', { max_concurrency: 2 })
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('restores ConfirmDialog returnFocusRef to the non-last row menu trigger for reset, remove, and recover', async () => {
     const findNodes = (
       node: ReactNode,

@@ -535,6 +535,8 @@ function KnobRow({
 export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
+  // 打开时的设置。保存只提交相对它改过的项，开着期间别处的改动不会被写回旧值。
+  const [base, setBase] = useState(vm)
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
@@ -572,7 +574,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
       toast.error('至少保留一个工作日')
       return
     }
-    const body = patchOf(vm, draft)
+    const body = patchOf(base, draft)
     if (!Object.keys(body).length) {
       setOpen(false)
       return
@@ -613,6 +615,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
         size='sm'
         className='h-7 shrink-0 cursor-pointer gap-1 px-2.5 text-xs shadow-sm'
         onClick={() => {
+          setBase(vm)
           setDraft(draftOf(vm))
           setOpen(true)
         }}
