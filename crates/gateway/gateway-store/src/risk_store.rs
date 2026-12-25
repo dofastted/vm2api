@@ -425,8 +425,11 @@ impl RiskSnapshotStore {
     async fn record_ban_hit(&self, ban: &BanRecord, now_ms: u64) {
         let now_iso_str = ms_to_iso(now_ms);
         let key = ban.key.as_str();
-        let is_session_table =
-            self.session_bans.contains_key(key) && !self.device_bans.contains_key(key);
+        let is_session_table = !self.device_bans.contains_key(key)
+            && (self.session_bans.contains_key(key)
+                || (!key.contains(':')
+                    && risk_subject_key("platform", "session", key)
+                        .is_some_and(|pk| self.session_bans.contains_key(&pk))));
         match &self.db {
             StoreDatabase::Postgres(pool) => {
                 if let Ok(client) = pool.get().await {
@@ -1529,6 +1532,32 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
+/// Normalize a row loaded from `refusal_session_blocks` into the in-memory `session_bans`
+/// lookup key and `BanRecord`.
+///
+/// Historical `refusal_session_blocks` rows created by manual platform-wide admin bans store a
+/// bare `session_id` without any `:` tenant/subject prefix (neither `risk:<sha256>` nor
+/// `user:<id>:...`). Map those legacy bare rows into the explicit `"platform"` subject scope so
+/// existing admin bans remain effective across all tenants while preserving `BanRecord.key` as
+/// the original DB primary key for `hit_count` updates. Scoped entries (containing `:`) keep
+/// their exact key so tenant-scoped bans never cross-contaminate.
+fn normalize_loaded_session_ban(sid: String, reason: Option<String>) -> (String, BanRecord) {
+    let trimmed = sid.trim();
+    let map_key = if !trimmed.is_empty() && !trimmed.contains(':') {
+        risk_subject_key("platform", "session", trimmed).unwrap_or_else(|| sid.clone())
+    } else {
+        sid.clone()
+    };
+    let rec = BanRecord {
+        scope: CompactString::const_new("session"),
+        key: CompactString::from(sid),
+        reason: reason.unwrap_or_else(|| "refusal".to_string()),
+        http_status: 400,
+        expires_at_ms: None,
+    };
+    (map_key, rec)
+}
+
 async fn load_risk_state_pg(
     pool: &deadpool_postgres::Pool,
     now_iso_str: &str,
@@ -1701,16 +1730,7 @@ async fn load_risk_state_pg(
         for r in rows {
             let sid: String = r.get(0);
             let reason: Option<String> = r.get(1);
-            session_bans.push((
-                sid.clone(),
-                BanRecord {
-                    scope: CompactString::const_new("session"),
-                    key: CompactString::from(sid),
-                    reason: reason.unwrap_or_else(|| "refusal".to_string()),
-                    http_status: 400,
-                    expires_at_ms: None,
-                },
-            ));
+            session_bans.push(normalize_loaded_session_ban(sid, reason));
         }
     }
 
@@ -2617,6 +2637,74 @@ mod tests {
             .lookup_ban_in_memory(&tenant_b, now_ms)
             .expect("explicit platform-global session ban must match tenant B");
         assert_eq!(hit_b.reason, "platform_global_ban");
+
+        // 4. Legacy bare `session_id` loaded from `refusal_session_blocks` (without `:` prefix)
+        //    is promoted to `"platform"` scope so historical admin bans remain active across
+        //    tenants while preserving the raw DB primary key in `BanRecord.key`.
+        let legacy_sess = "legacy-admin-session-999";
+        let (legacy_map_key, legacy_rec) = normalize_loaded_session_ban(
+            legacy_sess.to_string(),
+            Some("manual_admin_ban".to_string()),
+        );
+        assert_eq!(
+            legacy_map_key,
+            risk_subject_key("platform", "session", legacy_sess).unwrap()
+        );
+        assert_eq!(legacy_rec.key.as_str(), legacy_sess);
+        store.session_bans.insert(legacy_map_key, legacy_rec);
+
+        let tenant_a_legacy = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(legacy_sess)),
+            ..Default::default()
+        };
+        let tenant_b_legacy = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(legacy_sess)),
+            ..Default::default()
+        };
+        let hit_legacy_a = store
+            .lookup_ban_in_memory(&tenant_a_legacy, now_ms)
+            .expect("legacy bare refusal_session_blocks entry must match tenant A");
+        assert_eq!(hit_legacy_a.reason, "manual_admin_ban");
+        assert_eq!(hit_legacy_a.key.as_str(), legacy_sess);
+        let hit_legacy_b = store
+            .lookup_ban_in_memory(&tenant_b_legacy, now_ms)
+            .expect("legacy bare refusal_session_blocks entry must match tenant B");
+        assert_eq!(hit_legacy_b.reason, "manual_admin_ban");
+        assert_eq!(hit_legacy_b.key.as_str(), legacy_sess);
+
+        // 5. Scoped `risk:...` entry loaded from `refusal_session_blocks` keeps its exact key
+        //    and does NOT get promoted to platform scope.
+        let scoped_sess = "scoped-only-session-456";
+        let scoped_a_key = risk_subject_key("user:tenant-a", "session", scoped_sess).unwrap();
+        let (loaded_scoped_key, loaded_scoped_rec) = normalize_loaded_session_ban(
+            scoped_a_key.clone(),
+            Some("tenant_a_scoped_load".to_string()),
+        );
+        assert_eq!(loaded_scoped_key, scoped_a_key);
+        store.session_bans.insert(loaded_scoped_key, loaded_scoped_rec);
+        let tenant_a_scoped = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(scoped_sess)),
+            ..Default::default()
+        };
+        let tenant_b_scoped = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(scoped_sess)),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .lookup_ban_in_memory(&tenant_a_scoped, now_ms)
+                .expect("tenant A must match its loaded scoped ban")
+                .reason,
+            "tenant_a_scoped_load"
+        );
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b_scoped, now_ms).is_none(),
+            "loaded scoped ban for tenant A must never match tenant B"
+        );
         store.close();
     }
 }

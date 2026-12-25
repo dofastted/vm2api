@@ -1339,11 +1339,11 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
         "block": {
             "enabled": as_bool(prop(blk, "enabled"), true),
             "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
-            "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), false),
+            "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
             "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),
             "tiny_max_prompt_chars": num(clamp_pos_int(prop(blk, "tiny_max_prompt_chars"), 1.0, 512.0, 64.0)),
             "block_standard_probes": as_bool(prop(blk, "block_standard_probes"), false),
-            "skip_official": as_bool(prop(blk, "skip_official"), true),
+            "skip_official": as_bool(prop(blk, "skip_official"), false),
             "status_code": num(clamp_pos_int(prop(blk, "status_code"), 400.0, 499.0, 403.0)),
             "message": text_or(prop(blk, "message"), "Probe requests are not allowed on this endpoint.", 300),
         },

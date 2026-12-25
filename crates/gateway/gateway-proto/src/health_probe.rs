@@ -187,11 +187,11 @@ impl Default for ProbeBlockConfig {
         Self {
             enabled: true,
             block_arithmetic: true,
-            block_tiny_max_tokens: false,
+            block_tiny_max_tokens: true,
             tiny_max_tokens_threshold: DEFAULT_TINY_MAX_TOKENS_THRESHOLD,
             tiny_max_prompt_chars: DEFAULT_TINY_MAX_PROMPT_CHARS,
             block_standard_probes: false,
-            skip_official: true,
+            skip_official: false,
             status_code: DEFAULT_PROBE_BLOCK_STATUS,
             message: DEFAULT_PROBE_BLOCK_MESSAGE.to_owned(),
         }
@@ -403,7 +403,7 @@ impl HealthProbeConfig {
         if let Some(b) = src.get("block").and_then(Value::as_object) {
             block.enabled = json_bool(b.get("enabled"), true);
             block.block_arithmetic = json_bool(b.get("block_arithmetic"), true);
-            block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), false);
+            block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), true);
             block.tiny_max_tokens_threshold = json_u64_clamped(
                 b.get("tiny_max_tokens_threshold"),
                 1,
@@ -417,7 +417,7 @@ impl HealthProbeConfig {
                 DEFAULT_TINY_MAX_PROMPT_CHARS as u64,
             ) as usize;
             block.block_standard_probes = json_bool(b.get("block_standard_probes"), false);
-            block.skip_official = json_bool(b.get("skip_official"), true);
+            block.skip_official = json_bool(b.get("skip_official"), false);
             block.status_code = json_u64_clamped(
                 b.get("status_code"),
                 400,
@@ -1079,6 +1079,7 @@ pub fn decide_probe_block_with_cfg(
     }
 
     if cfg.block.block_tiny_max_tokens
+        && official_traffic != Some(true)
         && simple_or_short_system
         && max_tokens > 0
         && max_tokens <= cfg.block.tiny_max_tokens_threshold
@@ -1847,8 +1848,31 @@ mod tests {
         assert_eq!(dec.status_code, 403);
         assert_eq!(dec.max_tokens, 4);
 
-        // 2. Verified official Claude Code traffic is exempted by default (`skip_official: true`),
-        //    while explicit `skip_official: false` blocks arithmetic probes even on official traffic.
+        // 2. Arithmetic probes (`1 + 1 = ?`) are still blocked on official traffic by default
+        //    (`skip_official: false`), while explicit `skip_official: true` exempts official traffic.
+        let dec_sys = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 4,
+                "system": "You are a helpful assistant.",
+                "messages": [{"role": "user", "content": "1 + 1 = ?"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            Some(true),
+        )
+        .expect("1 + 1 = ? with max_tokens=4 must be blocked even on official traffic by default");
+        assert_eq!(dec_sys.reason, ProbeBlockReason::ArithmeticProbe);
+
+        let routing_skip_official = json!({
+            "health_probe": {
+                "block": {
+                    "enabled": true,
+                    "skip_official": true
+                }
+            }
+        });
         assert!(
             decide_probe_block(
                 &headers,
@@ -1858,35 +1882,13 @@ mod tests {
                     "system": "You are a helpful assistant.",
                     "messages": [{"role": "user", "content": "1 + 1 = ?"}]
                 }),
-                &routing_default,
+                &routing_skip_official,
                 HealthProbeProtocol::AnthropicMessages,
                 Some(true),
             )
             .is_none(),
-            "official traffic should be exempted by default (skip_official: true)"
+            "explicit skip_official=true must exempt official traffic"
         );
-        let routing_no_skip_official = json!({
-            "health_probe": {
-                "block": {
-                    "enabled": true,
-                    "skip_official": false
-                }
-            }
-        });
-        let dec_sys = decide_probe_block(
-            &headers,
-            &json!({
-                "model": "claude-opus-4-6",
-                "max_tokens": 4,
-                "system": "You are a helpful assistant.",
-                "messages": [{"role": "user", "content": "1 + 1 = ?"}]
-            }),
-            &routing_no_skip_official,
-            HealthProbeProtocol::AnthropicMessages,
-            Some(true),
-        )
-        .expect("1 + 1 = ? with max_tokens=4 must be blocked when skip_official=false");
-        assert_eq!(dec_sys.reason, ProbeBlockReason::ArithmeticProbe);
 
         // 3. Chinese arithmetic probe on OpenAI Chat without max_tokens and no system.
         let dec_zh = decide_probe_block(
@@ -1902,9 +1904,23 @@ mod tests {
         .expect("chinese arithmetic probe must be blocked");
         assert_eq!(dec_zh.reason, ProbeBlockReason::ArithmeticProbe);
 
-        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is ALLOWED by default
-        //    (`block_tiny_max_tokens: false`) to avoid false positives on yes/no classifiers,
-        //    and blocked only when explicitly opted in.
+        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is blocked by default on
+        //    non-official traffic (`block_tiny_max_tokens: true`), while official traffic is
+        //    exempted from TinyMaxTokensProbe (but still subject to ArithmeticProbe above).
+        let dec_tiny = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "say hello"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+        )
+        .expect("tiny max_tokens=4 short prompt must be blocked by default for non-official traffic");
+        assert_eq!(dec_tiny.reason, ProbeBlockReason::TinyMaxTokensProbe);
+
         assert!(
             decide_probe_block(
                 &headers,
@@ -1915,32 +1931,11 @@ mod tests {
                 }),
                 &routing_default,
                 HealthProbeProtocol::AnthropicMessages,
-                None,
+                Some(true),
             )
             .is_none(),
-            "tiny max_tokens=4 non-arithmetic prompt must be allowed by default"
+            "official traffic must be exempted from TinyMaxTokensProbe even when skip_official=false"
         );
-        let routing_tiny_on = json!({
-            "health_probe": {
-                "block": {
-                    "enabled": true,
-                    "block_tiny_max_tokens": true
-                }
-            }
-        });
-        let dec_tiny = decide_probe_block(
-            &headers,
-            &json!({
-                "model": "claude-sonnet-4-6",
-                "max_tokens": 4,
-                "messages": [{"role": "user", "content": "say hello"}]
-            }),
-            &routing_tiny_on,
-            HealthProbeProtocol::AnthropicMessages,
-            None,
-        )
-        .expect("tiny max_tokens=4 short prompt must be blocked when block_tiny_max_tokens=true");
-        assert_eq!(dec_tiny.reason, ProbeBlockReason::TinyMaxTokensProbe);
 
         // 5. Verified official Claude Code haiku ping (max_tokens=1) is exempted for warmup-intercept.
         let haiku_ping = decide_probe_block(

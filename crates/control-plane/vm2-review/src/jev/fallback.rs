@@ -106,39 +106,84 @@ fn int_in(n: f64, lo: f64, hi: f64) -> bool {
     is_integer(n) && n >= lo && n <= hi
 }
 
-fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+const ALLOW_PRIVATE_FALLBACK_ENV: &str = "VM2_JEV_FALLBACK_ALLOW_PRIVATE";
+
+fn allow_private_fallback_from_env() -> bool {
+    std::env::var(ALLOW_PRIVATE_FALLBACK_ENV)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// Addresses that must ALWAYS be rejected regardless of `VM2_JEV_FALLBACK_ALLOW_PRIVATE`
+/// (cloud metadata endpoints, link-local, unspecified, broadcast, multicast, documentation).
+fn is_always_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // Alibaba Cloud IMDS (100.100.100.200) sits inside 100.64.0.0/10
+                || oct == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_always_disallowed_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10
+                || (seg0 & 0xffc0) == 0xfec0
+                // AWS IPv6 IMDS fd00:ec2::254 sits inside fc00::/7
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+/// Private/loopback/Tailscale addresses rejected by default, optionally permitted when
+/// `VM2_JEV_FALLBACK_ALLOW_PRIVATE=1` is set for self-hosted internal relays.
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                // Carrier-grade NAT 100.64.0.0/10
+                // Carrier-grade NAT / Tailscale 100.64.0.0/10
                 || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_disallowed_ip(std::net::IpAddr::V4(v4));
+                return is_private_or_loopback_ip(std::net::IpAddr::V4(v4));
             }
             let seg0 = v6.segments()[0];
             v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
                 // Unique local fc00::/7
                 || (seg0 & 0xfe00) == 0xfc00
-                // Link-local fe80::/10
-                || (seg0 & 0xffc0) == 0xfe80
-                // Deprecated site-local fec0::/10
-                || (seg0 & 0xffc0) == 0xfec0
         }
     }
 }
 
-fn is_allowed_fallback_url(raw: &str) -> bool {
+fn is_cloud_metadata_domain(lower: &str) -> bool {
+    lower == "metadata"
+        || lower == "metadata.google.internal"
+        || lower.ends_with(".metadata.google.internal")
+        || lower == "metadata.goog"
+        || lower.ends_with(".metadata.goog")
+        || lower == "metadata.azure.internal"
+        || lower.ends_with(".metadata.azure.internal")
+}
+
+fn is_allowed_fallback_url_with_private(raw: &str, allow_private: bool) -> bool {
     let trimmed = raw.trim();
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
@@ -153,24 +198,34 @@ fn is_allowed_fallback_url(raw: &str) -> bool {
         return false;
     };
     match host {
-        url::Host::Ipv4(v4) => !is_disallowed_ip(std::net::IpAddr::V4(v4)),
-        url::Host::Ipv6(v6) => !is_disallowed_ip(std::net::IpAddr::V6(v6)),
+        url::Host::Ipv4(v4) => {
+            let ip = std::net::IpAddr::V4(v4);
+            !is_always_disallowed_ip(ip) && (allow_private || !is_private_or_loopback_ip(ip))
+        }
+        url::Host::Ipv6(v6) => {
+            let ip = std::net::IpAddr::V6(v6);
+            !is_always_disallowed_ip(ip) && (allow_private || !is_private_or_loopback_ip(ip))
+        }
         url::Host::Domain(domain) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
+            if lower.is_empty() || is_cloud_metadata_domain(&lower) {
                 return false;
             }
             if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-                return !is_disallowed_ip(ip);
+                return !is_always_disallowed_ip(ip)
+                    && (allow_private || !is_private_or_loopback_ip(ip));
             }
-            true
+            allow_private
+                || !(lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal"))
         }
     }
+}
+
+fn is_allowed_fallback_url(raw: &str) -> bool {
+    is_allowed_fallback_url_with_private(raw, allow_private_fallback_from_env())
 }
 
 fn url_ok(raw: &[u16]) -> bool {
@@ -708,37 +763,73 @@ mod tests {
     }
 
     #[test]
-    fn url_ok_rejects_ssrf_and_private_addresses() {
-        for bad in [
+    fn url_ok_rejects_ssrf_and_supports_private_escape_hatch() {
+        let always_blocked = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://[fe80::1]/v1",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://0.0.0.0/v1",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "http://sub.metadata.google.internal/v1",
+            "http://metadata.goog/v1",
+            "file:///etc/passwd",
+            "ftp://heyroute.ai/v1",
+            "https://user:pass@heyroute.ai/v1",
+        ];
+        let private_relays = [
             "http://localhost:8080/v1",
             "https://sub.localhost/v1",
-            "http://metadata.local/v1",
-            "http://metadata.google.internal/computeMetadata/v1",
+            "http://relay.local/v1",
+            "http://ollama.internal/v1",
             "http://127.0.0.1:8788/v1",
             "http://10.0.0.1/v1",
             "http://172.16.0.1/v1",
             "http://192.168.1.10/v1",
-            "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.1/v1",
-            "http://0.0.0.0/v1",
             "http://[::1]:8080/v1",
             "http://[fc00::1]/v1",
             "http://[fd12:3456::1]/v1",
-            "http://[fe80::1]/v1",
             "http://[::ffff:127.0.0.1]/v1",
-            "http://[::ffff:169.254.169.254]/v1",
-            "file:///etc/passwd",
-            "https://user:pass@heyroute.ai/v1",
-        ] {
-            assert!(!url_ok(&w(bad)), "SSRF URL must be rejected: {bad}");
-        }
-
-        for good in [
+        ];
+        let public_urls = [
             "https://heyroute.ai",
             "https://api.deepseek.com/v1",
             "http://8.8.8.8/v1",
-        ] {
-            assert!(url_ok(&w(good)), "public URL must be allowed: {good}");
+        ];
+
+        // Default (allow_private = false): reject both cloud metadata and private relays.
+        for bad in always_blocked.iter().chain(private_relays.iter()) {
+            assert!(
+                !is_allowed_fallback_url_with_private(bad, false),
+                "URL must be rejected by default: {bad}"
+            );
+        }
+        // Escape hatch (allow_private = true): cloud metadata and non-http(s) remain ALWAYS rejected.
+        for bad in always_blocked {
+            assert!(
+                !is_allowed_fallback_url_with_private(bad, true),
+                "cloud metadata / non-http(s) URL must ALWAYS be rejected even with allow_private=true: {bad}"
+            );
+        }
+        // Escape hatch (allow_private = true): RFC1918 / loopback / Tailscale / internal relays are allowed.
+        for priv_url in private_relays {
+            assert!(
+                is_allowed_fallback_url_with_private(priv_url, true),
+                "private/loopback/Tailscale URL must be allowed when allow_private=true: {priv_url}"
+            );
+        }
+        // Public URLs are always allowed.
+        for good in public_urls {
+            assert!(
+                is_allowed_fallback_url_with_private(good, false),
+                "public URL must be allowed: {good}"
+            );
+            assert!(
+                is_allowed_fallback_url_with_private(good, true),
+                "public URL must be allowed with allow_private=true: {good}"
+            );
         }
     }
 
