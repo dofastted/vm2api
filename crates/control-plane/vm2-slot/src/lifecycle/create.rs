@@ -1060,9 +1060,24 @@ impl BodyFactory<'_> {
             );
             vm.set("origin", "user_created");
         } else {
-            let o = owner_of(body.get("owner_user_id"));
-            let origin = if o.is_some() {
+            // Symmetric ownership: an explicit `owner_user_id` in the body wins (API /
+            // provision paths keep their behavior). Otherwise an admin panel session
+            // assigns the slot to the creating admin, matching how API keys created by
+            // that same admin carry its user id — a slot and a key made by the same
+            // account must not end up on opposite sides of the tenant owner match.
+            let body_owner = owner_of(body.get("owner_user_id"));
+            let o = body_owner.clone().or_else(|| {
+                self.caller
+                    .user_id
+                    .as_deref()
+                    .map(js_trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            let origin = if body_owner.is_some() {
                 "user_created"
+            } else if o.is_some() {
+                "admin_assigned"
             } else {
                 "platform"
             };
@@ -2376,6 +2391,58 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(built.record.get("target_computer_os").is_none());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert!(probe.get("target_computer_os").is_none());
+    }
+
+    /// Admin-created slots inherit the creating admin's user id (explicit body
+    /// owner still wins; master/API callers without a user id stay platform) so
+    /// slot ownership and API-key ownership made by the same account stay on the
+    /// same side of the scheduler tenant owner match.
+    #[tokio::test]
+    async fn admin_created_slot_defaults_owner_to_creator() {
+        let env = TestCreateEnv::new();
+        let build = |body: JsObject, user_id: Option<String>| {
+            let env = &env;
+            async move {
+                let f = BodyFactory {
+                    body,
+                    routing: JsValue::Object(JsObject::new()),
+                    caller: Caller {
+                        role: "admin".into(),
+                        user_id,
+                        ..Default::default()
+                    },
+                    env,
+                    now_ms: 1_700_000_000_000,
+                    defaults: CreateDefaults::default(),
+                };
+                f.build("vm-a-07", 7, &[]).await
+            }
+        };
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+
+        // Caller-assigned: no body owner, admin session carries a user id.
+        let built = build(JsObject::new(), Some("u-admin".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            s(&built.record, "owner_user_id").as_deref(),
+            Some("u-admin")
+        );
+        assert_eq!(
+            s(&built.record, "origin").as_deref(),
+            Some("admin_assigned")
+        );
+
+        // Explicit body owner wins (API / provision paths keep their behavior).
+        let body = JsObject::new().with("owner_user_id", "u-body");
+        let built = build(body, Some("u-admin".into())).await.unwrap();
+        assert_eq!(s(&built.record, "owner_user_id").as_deref(), Some("u-body"));
+        assert_eq!(s(&built.record, "origin").as_deref(), Some("user_created"));
+
+        // No caller user id (master key / API): stays platform inventory.
+        let built = build(JsObject::new(), None).await.unwrap();
+        assert!(s(&built.record, "owner_user_id").is_none());
+        assert_eq!(s(&built.record, "origin").as_deref(), Some("platform"));
     }
 
     #[tokio::test]
