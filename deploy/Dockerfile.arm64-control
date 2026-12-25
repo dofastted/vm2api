@@ -14,9 +14,7 @@ WORKDIR /src
 COPY worker/go.mod worker/go.sum ./worker/
 RUN cd worker && go mod download
 COPY worker/ ./worker/
-RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-egress ./cmd/kin-egress \
-    && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
-    && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-egress ./cmd/kin-egress \
+RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
     && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-worker ./cmd/kin-worker \
     && CGO_ENABLED=0 GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-slot-gate ./cmd/kin-slot-gate
 
@@ -114,9 +112,12 @@ RUN mkdir -p /usr/lib64 \
     && { test -e /lib64 || ln -s usr/lib64 /lib64; }
 COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 # The standard entrypoint refreshes bind-mounted helpers from image-bin on boot.
-COPY --from=helpers /out/kin-egress /out/kin-worker /opt/vm2api/image-bin/
+COPY --from=helpers /out/kin-worker /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
+# The exit proxy also keeps the file name kin-egress: an older exit container restarts onto
+# bin/kin-egress. This replaces the amd64 copy that came in with the payload.
+COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-egress
 # No Node.js here. The shim maps the `node ...` calls of upgrade scripts already on operators'
 # hosts to kin-gateway; they `test -f` a helper before running it, so empty helpers stay too.
 COPY scripts/node-shim.sh /usr/local/bin/node

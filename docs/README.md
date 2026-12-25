@@ -2,7 +2,7 @@
 
 ## 部署、构建与基础设施
 
-> 架构分层定位：控制面与数据面是 Rust（`crates/`）；Go `worker/`（`kin-worker` / `kin-egress` / `kin-slot-gate`）仍负责 OAuth TLS、出口回滚与集群门禁。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
+> 架构分层定位：控制面与数据面是 Rust（`crates/`）；Go `worker/`（`kin-worker` / `kin-slot-gate`）仍负责 OAuth TLS 与集群门禁。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
 
 - [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新、CRAG `5.0.0`、`panel-upgrade.sh` 与防火墙）
 - [BUILD.md](BUILD.md) — 版本、payload 钉选、Go/Rust 自编二进制与本机验证

@@ -704,9 +704,8 @@ pub struct EgressExec<D: EgressDocker + 'static, H: HostNet + 'static, P: HostPr
     pub procs: P,
     pub project_root: String,
     pub container: Option<HelperContainer>,
-    /// `resolveEgressBin({ projectRoot })`: (bin, Go kin-egress?).
+    /// `resolveEgressBin({ projectRoot })`.
     pub bin: PathBuf,
-    pub engine_go: bool,
     /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
     /// One sequence per exit (`runExclusiveProxyEgress`).
@@ -746,7 +745,6 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> EgressExec<D, H, P> {
                 Runtime::Process
             },
             bin,
-            engine_go: self.engine_go,
             internal_probe_env: self.internal_probe_env,
             host_root: self.container.as_ref().map_or("", |c| &c.host_root),
             platform: self.container.as_ref().map_or("", |c| &c.platform),
@@ -1557,7 +1555,6 @@ mod p1_2_egress_scan_tests {
             },
             project_root: tmp.to_string_lossy().to_string(),
             bin: PathBuf::new(),
-            engine_go: false,
             internal_probe_env: false,
             ops: NetOps::default(),
             poll: Duration::from_millis(0),
@@ -1598,7 +1595,6 @@ mod p1_2_egress_scan_tests {
             },
             project_root: tmp.to_string_lossy().to_string(),
             bin: PathBuf::new(),
-            engine_go: false,
             internal_probe_env: false,
             ops: NetOps::default(),
             poll: Duration::from_millis(0),

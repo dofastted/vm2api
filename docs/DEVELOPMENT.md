@@ -114,7 +114,7 @@ hotfix 发版时把第 1–2 步换成 `hotfix/<slug>` → `main`，第 3 步之
 
 **改动范围**
 - 只改任务需要的文件，不顺手重构、改名或格式化无关代码。
-- **架构演进边界**：控制面与推理数据面只有 Rust 实现（`crates/`）；Node 实现只保留在 `legacy-node` 分支；Go `worker/`（`kin-worker`/`kin-egress`/`kin-slot-gate`）仍在使用，新能力在 Rust 侧实现。
+- **架构演进边界**：控制面与推理数据面只有 Rust 实现（`crates/`）；Node 实现只保留在 `legacy-node` 分支；Go `worker/`（`kin-worker`/`kin-slot-gate`）仍在使用，新能力在 Rust 侧实现。
 - 新抽象至少被复用两次才建；不写没人要求的配置项或防御代码。
 - 修 bug 先复现、再修根因；不靠重试、默认值、吞异常或改测试让检查变绿。
 
