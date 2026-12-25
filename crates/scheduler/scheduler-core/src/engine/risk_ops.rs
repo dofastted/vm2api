@@ -23,7 +23,7 @@ impl Default for SubnetCascadeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            dry_run: false,
+            dry_run: true,
             min_bans_in_24h: SUBNET_CASCADE_MIN_BANS_24H,
             cooldown_ms: SUBNET_CASCADE_PAUSE_COOLDOWN_MS,
         }
@@ -32,7 +32,7 @@ impl Default for SubnetCascadeConfig {
 
 impl SubnetCascadeConfig {
     /// Load policy from environment variables:
-    /// - `KIN_SUBNET_CASCADE_MODE`: `off` | `dry_run` | `enforce` (default `enforce` with >=2 bans in 24h)
+    /// - `KIN_SUBNET_CASCADE_MODE`: `off` | `dry_run` | `enforce` (default `dry_run`)
     /// - `KIN_SUBNET_CASCADE_MIN_BANS`: minimum distinct A-class bans in 24h on the same `/24` (default 2)
     /// - `KIN_SUBNET_CASCADE_COOLDOWN_SEC`: protective pause duration in seconds (default 1800)
     pub fn from_env() -> Self {
@@ -664,8 +664,13 @@ mod tests {
         let engine = make_engine_with_claude_nodes(&ids, now);
         let peers = vec!["claude_vm:vm3".to_owned(), "claude_vm:vm4".to_owned()];
 
-        // 1. First ban on /24 stays below threshold (2) -> alert only, no pause.
-        let cfg = SubnetCascadeConfig::default();
+        // 1. Default config is dry_run=true; first ban on /24 stays below threshold (2) -> alert only.
+        let default_cfg = SubnetCascadeConfig::default();
+        assert!(default_cfg.dry_run, "subnet cascade must default to dry_run");
+        let cfg = SubnetCascadeConfig {
+            dry_run: false,
+            ..SubnetCascadeConfig::default()
+        };
         let out1 = engine.handle_claude_subnet_cascade(
             "claude_vm:vm1",
             "192.0.2.0/24",
@@ -676,17 +681,13 @@ mod tests {
         assert_eq!(out1.ban_count_24h, 1);
         assert!(out1.paused_node_keys.is_empty());
 
-        // 2. Second ban on same /24 in dry_run mode -> reaches 2, still no pause.
-        let dry_cfg = SubnetCascadeConfig {
-            dry_run: true,
-            ..SubnetCascadeConfig::default()
-        };
+        // 2. Second ban on same /24 in default dry_run mode -> reaches 2, still no pause.
         let out_dry = engine.handle_claude_subnet_cascade(
             "claude_vm:vm2",
             "192.0.2.0/24",
             &peers,
             now + 60_000,
-            &dry_cfg,
+            &default_cfg,
         );
         assert_eq!(out_dry.ban_count_24h, 2);
         assert!(out_dry.dry_run);

@@ -1208,33 +1208,57 @@ async fn evaluate_pool_risk_guards(
     }
 
     if let Ok(rows) = store.proxies().load_all().await {
-        let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
-        let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
-        for row in rows {
-            let rv = Value::Object(row);
-            let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
-            let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
-            let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
-            let bound = vm2_slot::exit::parse_bound_vm_ids(
-                rv.get("bound_vm_id")
-                    .map(vm2_slot::json_bridge::from_serde)
-                    .as_ref(),
-            );
-            for vm_id in bound {
-                if let Some(ref s) = subnet {
-                    vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
-                }
-                if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
-                    vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
-                }
-            }
-        }
-        let conflicts = vm2_slot::proxy_risk::audit_pool_member_subnets(
+        let enforce = crate::handlers::proxies::proxy_risk_enforce_enabled();
+        warnings.extend(evaluate_pool_proxy_risk(
             &pool_id,
             &pool_name,
-            &vm_subnets,
+            target_is_zero,
             &claude_ids,
+            &rows,
+            enforce,
+        )?);
+    }
+
+    Ok(warnings)
+}
+
+/// Evaluate same-pool `/24` subnet collision and zero-inject datacenter ISP risk over loaded
+/// proxy rows. Defaults to warn-only (`enforce == false`): logs structured warnings and returns
+/// them in `Ok(warnings)` so downstream UIs can highlight risk in red; returns 409 CONFLICT only
+/// when `KIN_PROXY_RISK_ENFORCE` is explicitly enabled (`enforce == true`).
+fn evaluate_pool_proxy_risk(
+    pool_id: &str,
+    pool_name: &str,
+    target_is_zero: bool,
+    claude_ids: &[String],
+    rows: &[Map<String, Value>],
+    enforce: bool,
+) -> Result<Vec<Value>, PoolErr> {
+    let mut warnings = Vec::new();
+    let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
+    for row in rows {
+        let rv = Value::Object(row.clone());
+        let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
+        let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
+        let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
+        let bound = vm2_slot::exit::parse_bound_vm_ids(
+            rv.get("bound_vm_id")
+                .map(vm2_slot::json_bridge::from_serde)
+                .as_ref(),
         );
+        for vm_id in bound {
+            if let Some(ref s) = subnet {
+                vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
+            }
+            if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+                vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
+            }
+        }
+    }
+    let conflicts =
+        vm2_slot::proxy_risk::audit_pool_member_subnets(pool_id, pool_name, &vm_subnets, claude_ids);
+    if enforce {
         if let Some(first) = conflicts.first() {
             return Err(PoolErr {
                 status: Some(StatusCode::CONFLICT.as_u16()),
@@ -1246,9 +1270,43 @@ async fn evaluate_pool_risk_guards(
                 conflicting_pools: None,
             });
         }
-        if target_is_zero {
-            for vm_id in &claude_ids {
-                if let Some((_pid, isp)) = vm_dc_isp.get(vm_id) {
+    } else {
+        for c in &conflicts {
+            let msg = format!(
+                "同池 /24 子网风控告警：活跃账号 {} 与 {} 共用 {}，存在连坐封号风险。",
+                c.vm_id, c.peer_vm_id, c.subnet
+            );
+            tracing::warn!(
+                target: "proxy_risk_warn",
+                code = "proxy_subnet_conflict",
+                severity = "danger",
+                pool_id = %c.pool_id,
+                pool_name = %c.pool_name,
+                subnet = %c.subnet,
+                vm_id = %c.vm_id,
+                peer_vm_id = %c.peer_vm_id,
+                "[proxy-risk-warn] {msg}"
+            );
+            warnings.push(json!({
+                "code": "proxy_subnet_conflict",
+                "severity": "danger",
+                "message": msg,
+                "details": {
+                    "pool_id": c.pool_id,
+                    "pool_name": c.pool_name,
+                    "subnet": c.subnet,
+                    "vm_id": c.vm_id,
+                    "peer_vm_id": c.peer_vm_id,
+                    "proxy_id": c.proxy_id,
+                    "peer_proxy_id": c.peer_proxy_id,
+                }
+            }));
+        }
+    }
+    if target_is_zero {
+        for vm_id in claude_ids {
+            if let Some((pid, isp)) = vm_dc_isp.get(vm_id) {
+                if enforce {
                     return Err(PoolErr {
                         status: Some(StatusCode::CONFLICT.as_u16()),
                         code: "proxy_datacenter_isp_forbidden".into(),
@@ -1258,10 +1316,35 @@ async fn evaluate_pool_risk_guards(
                         conflicting_pools: None,
                     });
                 }
+                let msg = format!(
+                    "零注入池机房代理风控告警：账号 {vm_id} 使用高危机房代理（{isp}），建议换绑家宽 ISP 代理。"
+                );
+                tracing::warn!(
+                    target: "proxy_risk_warn",
+                    code = "proxy_datacenter_isp_risk",
+                    severity = "danger",
+                    pool_id,
+                    pool_name,
+                    vm_id = %vm_id,
+                    proxy_id = ?pid,
+                    matched_isp = isp,
+                    "[proxy-risk-warn] {msg}"
+                );
+                warnings.push(json!({
+                    "code": "proxy_datacenter_isp_risk",
+                    "severity": "danger",
+                    "message": msg,
+                    "details": {
+                        "pool_id": pool_id,
+                        "pool_name": pool_name,
+                        "vm_id": vm_id,
+                        "proxy_id": pid,
+                        "matched_isp": isp,
+                    }
+                }));
             }
         }
     }
-
     Ok(warnings)
 }
 
@@ -3763,5 +3846,75 @@ mod saturation_attribute_tests {
         );
         assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_p1["base_weight_tier"], json!(1));
+    }
+
+    #[test]
+    fn pool_proxy_risk_warns_by_default_and_blocks_only_when_enforced() {
+        use serde_json::{Map, Value};
+        let rows: Vec<Map<String, Value>> = vec![
+            json!({
+                "id": "px-1",
+                "host": "192.0.2.10",
+                "geo_ip": "192.0.2.10",
+                "geo_isp": "Cogent Communications",
+                "bound_vm_id": "vm-a"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            json!({
+                "id": "px-2",
+                "host": "192.0.2.20",
+                "geo_ip": "192.0.2.20",
+                "geo_isp": "AT&T Enterprises, LLC",
+                "bound_vm_id": "vm-b"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+        let members = vec!["vm-a".to_owned(), "vm-b".to_owned()];
+
+        // Default warn-only mode (enforce=false): allows pool mutation and returns structured warnings.
+        let warnings = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &members,
+            &rows,
+            false,
+        )
+        .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0]["code"], json!("proxy_subnet_conflict"));
+        assert_eq!(warnings[0]["severity"], json!("danger"));
+        assert_eq!(warnings[1]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(warnings[1]["severity"], json!("danger"));
+
+        // Explicit enforce=true returns 409 CONFLICT.
+        let err_subnet = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &members,
+            &rows,
+            true,
+        )
+        .expect_err("enforce=true must reject /24 conflict with 409");
+        assert_eq!(err_subnet.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_subnet.code, "proxy_subnet_conflict");
+
+        let dc_only_members = vec!["vm-a".to_owned()];
+        let err_dc = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &dc_only_members,
+            &rows,
+            true,
+        )
+        .expect_err("enforce=true must reject DC ISP in zero_inject pool with 409");
+        assert_eq!(err_dc.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_dc.code, "proxy_datacenter_isp_forbidden");
     }
 }
