@@ -968,6 +968,10 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .get("daily_session_limit")
         .cloned()
         .unwrap_or_else(|| json!(defaults.daily_session_limit));
+    data["codex"]["quota"]["daily_image_limit"] = codex
+        .get("daily_image_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_image_limit));
     data["codex"]["quota"]["new_session_ratio"] = codex
         .get("new_session_ratio")
         .cloned()

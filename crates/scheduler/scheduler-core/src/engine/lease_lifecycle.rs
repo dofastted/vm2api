@@ -411,22 +411,6 @@ impl SchedulerEngine {
                 tz,
                 now,
             ) {
-                if let Some(acc_key) = lease_snapshot.daily_image_account_key.as_ref() {
-                    let tz = snap
-                        .raw
-                        .anthropic_quota
-                        .as_ref()
-                        .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
-                        .unwrap_or("UTC");
-                    self.daily_image_ledger.commit(
-                        acc_key,
-                        &lease_snapshot.lease_id,
-                        committed_images,
-                        tz,
-                        now,
-                    );
-                }
-
                 if !lease_snapshot.is_ephemeral_probe {
                     self.delta_ring.record_daily_session_creation(dto);
                 }

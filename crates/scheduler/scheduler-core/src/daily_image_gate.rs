@@ -7,8 +7,8 @@
 //! regular text/code traffic is completely unaffected even when an account's daily image
 //! budget is exhausted.
 //!
-//! Lock order: `DailyImageLedger` account mutexes are NEVER nested under `NodeMutable`,
-//! `DailySessionLedger`, `AccountConcurrency`, `PoolAdmissionQueue`, or `SessionGate`.
+//! Lock order: account mutexes are leaves. Admission reads them under `NodeMutable`; no other
+//! lock is ever taken while one is held.
 
 use crate::daily_gate::{DailySessionLedger, day_bucket_id};
 use compact_str::CompactString;
@@ -103,36 +103,24 @@ impl DailyImageLedger {
         st.telemetry_baseline = used;
     }
 
-    pub fn effective_used(
-        &self,
-        account_key: &str,
-        node_telemetry_used: u32,
-        reset_tz: &str,
-        now_ms: u64,
-    ) -> u32 {
+    pub fn effective_used(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> u32 {
         let bucket = day_bucket_id(now_ms, reset_tz);
         let Some(entry) = self.accounts.get(account_key) else {
-            return node_telemetry_used;
+            return 0;
         };
         let mut st = entry.lock();
         st.ensure_day(bucket);
-        st.effective_used().max(node_telemetry_used)
+        st.effective_used()
     }
 
-    pub fn usage_counts(
-        &self,
-        account_key: &str,
-        node_telemetry_used: u32,
-        reset_tz: &str,
-        now_ms: u64,
-    ) -> (u32, u32) {
+    pub fn usage_counts(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> (u32, u32) {
         let bucket = day_bucket_id(now_ms, reset_tz);
         let Some(entry) = self.accounts.get(account_key) else {
-            return (node_telemetry_used, 0);
+            return (0, 0);
         };
         let mut st = entry.lock();
         st.ensure_day(bucket);
-        let used = st.effective_used().max(node_telemetry_used);
+        let used = st.effective_used();
         let pending = st.pending_sum();
         (used, pending)
     }
@@ -142,7 +130,6 @@ impl DailyImageLedger {
         &self,
         account_key: &str,
         limit: u32,
-        node_telemetry_used: u32,
         requested_images: u32,
         exempt: bool,
         reset_tz: &str,
@@ -151,7 +138,7 @@ impl DailyImageLedger {
         if limit == 0 || exempt || requested_images == 0 {
             return true;
         }
-        let used = self.effective_used(account_key, node_telemetry_used, reset_tz, now_ms);
+        let used = self.effective_used(account_key, reset_tz, now_ms);
         used.saturating_add(requested_images) <= limit
     }
 
@@ -160,7 +147,6 @@ impl DailyImageLedger {
         &self,
         account_key: &CompactString,
         limit: u32,
-        node_telemetry_used: u32,
         lease_id: &LeaseId,
         requested_images: u32,
         exempt: bool,
@@ -177,7 +163,7 @@ impl DailyImageLedger {
             .or_insert_with(|| Mutex::new(AccountDailyImageState::default()));
         let mut st = entry.lock();
         st.ensure_day(bucket);
-        let current = st.effective_used().max(node_telemetry_used);
+        let current = st.effective_used();
         if current.saturating_add(requested_images) > limit {
             return false;
         }
@@ -247,35 +233,35 @@ mod tests {
 
         // Hydrate baseline from DB after restart (3 already generated today).
         ledger.sync_telemetry(&acc, 3, "UTC", now);
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 3);
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 3);
 
         // Limit 5: reserving 2 images fits (3 + 2 <= 5).
-        assert!(ledger.try_reserve(&acc, 5, 0, &l1, 2, false, "UTC", now));
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 5);
+        assert!(ledger.try_reserve(&acc, 5, &l1, 2, false, "UTC", now));
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 5);
         // Another image cannot fit while l1 is in flight.
-        assert!(!ledger.try_reserve(&acc, 5, 0, &l2, 1, false, "UTC", now));
+        assert!(!ledger.try_reserve(&acc, 5, &l2, 1, false, "UTC", now));
 
         // Commit l1 with actual=1 (e.g. only 1 image produced) -> effective_used becomes 4 (3 + 1)!
         assert_eq!(ledger.commit(&acc, &l1, Some(1), "UTC", now), 1);
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 4);
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
         // Stale telemetry (still 3) must NOT lower live committed count (4).
         ledger.sync_telemetry(&acc, 3, "UTC", now);
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 4);
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
         // Now 1 more image fits; rolling back restores capacity to 4.
-        assert!(ledger.try_reserve(&acc, 5, 0, &l2, 1, false, "UTC", now));
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 5);
+        assert!(ledger.try_reserve(&acc, 5, &l2, 1, false, "UTC", now));
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 5);
         ledger.rollback(&acc, &l2);
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 4);
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
         // Commit with Some(0) (e.g. upstream 400 with 0 images generated) charges 0.
-        assert!(ledger.try_reserve(&acc, 5, 0, &l3, 1, false, "UTC", now));
+        assert!(ledger.try_reserve(&acc, 5, &l3, 1, false, "UTC", now));
         assert_eq!(ledger.commit(&acc, &l3, Some(0), "UTC", now), 0);
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", now), 4);
+        assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
         // Next UTC day resets budget to 0.
         let next_day = now + 86_400_000;
-        assert_eq!(ledger.effective_used(&acc, 0, "UTC", next_day), 0);
+        assert_eq!(ledger.effective_used(&acc, "UTC", next_day), 0);
     }
 }

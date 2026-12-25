@@ -148,20 +148,9 @@ impl SchedulerEngine {
     }
 
     /// Read-only `(used, pending)` daily image generation counts for observability and tests.
-    pub fn daily_image_counts(
-        &self,
-        account_key: &str,
-        node_key: &str,
-        reset_tz: &str,
-        now_ms: u64,
-    ) -> (u32, u32) {
-        let node_used = self
-            .nodes
-            .get(node_key)
-            .map(|rt| rt.inner.lock().daily_images_used)
-            .unwrap_or(0);
+    pub fn daily_image_counts(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> (u32, u32) {
         self.daily_image_ledger
-            .usage_counts(account_key, node_used, reset_tz, now_ms)
+            .usage_counts(account_key, reset_tz, now_ms)
     }
 
     /// `(rolling-hour new sessions incl. pending, ms when the oldest one ages out)`.

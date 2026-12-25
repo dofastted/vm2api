@@ -1463,6 +1463,34 @@ pub fn classify_node_with_state(
         return (cls, metrics);
     }
 
+    // Before every cooldown: until the account's next day no recovery lets this node take the
+    // images, so it carries no recovery time to queue for and is never a probe candidate.
+    if let Some(req) = req_opt
+        && req.requested_image_count > 0
+        && !req.is_admin_diagnostic
+        && let Some(ledger) = daily_image_ledger
+    {
+        let quota_override = match st_opt {
+            Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+            _ => node.quota_override.as_ref(),
+        };
+        let limit = DailyImageLedger::resolve_limit(&snap.raw.codex_quota, node, quota_override);
+        if limit > 0 {
+            let used = ledger.effective_used(
+                &DailyImageLedger::account_key(node),
+                snap.daily_reset_timezone(),
+                now_ms,
+            );
+            if used.saturating_add(req.requested_image_count) > limit {
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                cls.exclude_detail = Some(format!("daily_image_limit={used}/{limit}"));
+                return (cls, metrics);
+            }
+        }
+    }
+
     // R1/R2 transient ban (Timeout / Server5xx, 30s): Unavailable inside the window and while the
     // expiry is held; half-open (credential-health `Recovery::Probe`) admits exactly one probe.
     // Never probeOne-eligible: the window is fixed and the half-open probe is its own channel.
@@ -1795,41 +1823,6 @@ pub fn classify_node_with_state(
             now_ms,
             &mut cls,
         );
-    }
-
-    if node.node_type == NodeType::CodexVm
-        && let Some(req) = req_opt
-        && req.requested_image_count > 0
-        && !req.is_admin_diagnostic
-    {
-        let quota_override = match st_opt {
-            Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
-            _ => node.quota_override.as_ref(),
-        };
-        let image_limit =
-            DailyImageLedger::resolve_limit(&snap.raw.codex_quota, node, quota_override);
-        if image_limit > 0 {
-            let tz = snap
-                .raw
-                .anthropic_quota
-                .as_ref()
-                .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
-                .unwrap_or("UTC");
-            let acc_key = DailyImageLedger::account_key(node);
-            let node_used = st_opt.map(|s| s.daily_images_used).unwrap_or(0);
-            let used = daily_image_ledger
-                .map(|l| l.effective_used(&acc_key, node_used, tz, now_ms))
-                .unwrap_or(node_used);
-            if used.saturating_add(req.requested_image_count) > image_limit {
-                cls.restricted_band = cls.restricted_band.max(2);
-                cls.dispatchable_now = false;
-                cls.note_until(next_day_reset_ms(now_ms, tz), now_ms);
-                if cls.exclude_reason.is_none() {
-                    cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
-                    cls.exclude_detail = Some(format!("daily_image_limit={used}/{image_limit}"));
-                }
-            }
-        }
     }
 
     // 2d. Telemetry `host_memory_pressure` & `new_sessions_blocked` (with continuing exemptions!)

@@ -539,6 +539,8 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 `codex.quota.daily_session_limit` 可选，整数 0–100000，省略或 0 关闭。各 Codex 账号独立应用同一上限；有 ChatGPT 账号 ID 的槽共享该账号账本，否则按节点分开。日界沿用 Claude 日限时区（无策略时 UTC）。按调用密钥 ID 隔离的稳定会话首次提交才计数，已知续聊沿用账本历史。随机、内容推导或未解析的响应引用不扣名额，满额时同样不能凭未知标识放行。临时探测除外。它不替代 RPM 或并发限制。多实例独立调度时不提供跨进程原子预留。
 
+`codex.quota.daily_image_limit` 可选，整数 0–100000，省略或 0 关闭：每个 Codex 账号每天最多生成多少张图，共用同一 ChatGPT 账号的槽合并计数，日界同 `daily_session_limit`。单槽用 `PATCH /api/panel/vms/:id` 的 `quota_override.daily_image_limit` 覆盖：`null` 跟随全局，`0` 不限，`>= 1` 为本槽上限。请求按 `n` 预留张数，成功后按实际张数扣，失败、取消、换号时退回；生图专用密钥在取消前已交付的图仍计入。只限制生图请求，不影响同账号的对话。没有别的账号可用时立即返回 429 `daily_image_limit`，`Retry-After` 指向日界。重启后从当天的用量记录恢复张数；请求日志关闭时没有记录可恢复。对话里用 `image_generation` 工具生成的图不计入。
+
 旧配置缺少自有 `codex.quota` 时，启动迁移先保存 OpenAI 槽的有效非默认值为覆盖，再原子保存规范化 routing；重启/中断续跑保持幂等。既有异常大对话上限保留为历史本槽值，不截断。升级前备份 routing 与 VM 记录；代码回退不自动恢复旧配置语义。不要用仓内默认配置覆盖部署上的 routing/VM/凭证数据。
 
 控制台账号池、配额、粘性均采用摘要→配置弹窗：取消/Escape/外部关闭丢弃弹窗临时改动；“应用到草稿”只合并该弹窗的字段，“保存”才持久化全局设置。保存失败保留草稿。配额切换平台保留双方草稿；VM 调度弹窗直接 PATCH，本槽保存独立于全局保存。Sticky 开关/TTL/出站 session 由两个平台共享，Claude 会话占位与 OpenAI 对话窗口不共享容量。

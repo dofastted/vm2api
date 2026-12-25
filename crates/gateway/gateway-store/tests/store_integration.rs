@@ -4501,3 +4501,37 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     drop(view);
     pg.cleanup().await;
 }
+
+#[tokio::test]
+async fn codex_images_used_today_are_restored_per_account_with_real_counts() {
+    let Some(pg) = TestPg::open("img_day").await else {
+        return;
+    };
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            r#"INSERT INTO usage_logs
+                 (id, created_at, protocol, via, status, vm_id, usage_account_id, image_usage, image_billing_snapshot)
+               VALUES
+                 ('n4', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', '{"generated_images":4,"input_tokens":1}', NULL),
+                 ('n1', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images-sse', 200, 'vm-2', 'openai:a', '{"input_tokens":1}', NULL),
+                 ('chat', '2026-02-02T01:00:00.000Z', 'openai.chat', 'codex-images', 200, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":2}'),
+                 ('cut', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 499, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":1}'),
+                 ('bad', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 502, 'vm-1', 'openai:a', NULL, NULL),
+                 ('old', '2026-02-01T23:59:59.999Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('text', '2026-02-02T01:00:00.000Z', 'openai.responses', 'codex-kernel', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('noacct', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-3', NULL, NULL, NULL)"#,
+        )
+        .await
+        .unwrap();
+    let used = SchedulerPersistenceStore::new(pg.db())
+        .load_topology_codex_daily_images_used("2026-02-02T00:00:00.000Z")
+        .await
+        .unwrap();
+    assert_eq!(used.get("openai:a"), Some(&8));
+    assert_eq!(used.get("codex_vm:vm-3"), Some(&1));
+    assert_eq!(used.len(), 2);
+    pg.cleanup().await;
+}

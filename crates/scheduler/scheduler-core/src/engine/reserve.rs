@@ -695,6 +695,24 @@ impl SchedulerEngine {
                 node.quota_override.clone()
             };
 
+            // Before the seat, RPM and eviction side effects below: a queued image request is
+            // retried on every wakeup and must not spend this account's text capacity.
+            let daily_image_limit = DailyImageLedger::resolve_limit(
+                &snap.raw.codex_quota,
+                node,
+                effective_override.as_ref(),
+            );
+            if !self.daily_image_ledger.is_available(
+                &DailyImageLedger::account_key(node),
+                daily_image_limit,
+                req.requested_image_count,
+                is_admin_pin || req.is_admin_diagnostic,
+                snap.daily_reset_timezone(),
+                now,
+            ) {
+                return None;
+            }
+
             // Live gate re-check atomically inside `NodeMutable` lock (covers queued wakeups & races!)
             let group_keys = admission::applicable_gemini_group_keys(
                 req.model_group.as_deref(),
@@ -887,12 +905,6 @@ impl SchedulerEngine {
                 }
             };
             let node_daily_used = st.daily_sessions_used;
-            let daily_image_limit = DailyImageLedger::resolve_limit(
-                &snap.raw.codex_quota,
-                node,
-                effective_override.as_ref(),
-            );
-            let node_daily_images_used = st.daily_images_used;
 
             let lease_id = if dry_run {
                 CompactString::const_new("dry_run")
@@ -937,12 +949,7 @@ impl SchedulerEngine {
             };
             (
                 lease_id,
-                (
-                    daily_limit,
-                    node_daily_used,
-                    daily_image_limit,
-                    node_daily_images_used,
-                ),
+                (daily_limit, node_daily_used, daily_image_limit),
                 root_online,
             )
         }; // `NodeMutable` lock released!
@@ -960,8 +967,7 @@ impl SchedulerEngine {
         }
 
         // 2. Atomic daily session creation gate check/reservation (outside `NodeMutable` lock!)
-        let (daily_limit, node_daily_used, daily_image_limit, node_daily_images_used) =
-            daily_check_info;
+        let (daily_limit, node_daily_used, daily_image_limit) = daily_check_info;
         let mut reserved_daily_account: Option<CompactString> = None;
         if !daily_limit.is_off() {
             let tz = snap
@@ -1055,7 +1061,6 @@ impl SchedulerEngine {
                 self.daily_image_ledger.is_available(
                     &acc_key,
                     daily_image_limit,
-                    node_daily_images_used,
                     req.requested_image_count,
                     exempt,
                     tz,
@@ -1065,7 +1070,6 @@ impl SchedulerEngine {
                 let res = self.daily_image_ledger.try_reserve(
                     &acc_key,
                     daily_image_limit,
-                    node_daily_images_used,
                     &lease_id,
                     req.requested_image_count,
                     exempt,

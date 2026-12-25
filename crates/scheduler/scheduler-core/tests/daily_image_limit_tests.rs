@@ -81,8 +81,19 @@ fn boot_engine(
     nodes: Vec<BackendNodeConfig>,
     initial_telemetry: Vec<NodeTelemetryUpdate>,
 ) -> Arc<SchedulerEngine> {
+    boot_engine_queued(clock, daily_image_limit, nodes, initial_telemetry, 0)
+}
+
+fn boot_engine_queued(
+    clock: Arc<ManualClock>,
+    daily_image_limit: u32,
+    nodes: Vec<BackendNodeConfig>,
+    initial_telemetry: Vec<NodeTelemetryUpdate>,
+    queue_wait_ms: u64,
+) -> Arc<SchedulerEngine> {
     let eng = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
-    let pool = pool_for(&nodes);
+    let mut pool = pool_for(&nodes);
+    pool.queue_wait_ms = queue_wait_ms;
     let snap = ConfigSnapshot {
         config_version: 1,
         codex_quota: CodexQuotaPolicy {
@@ -318,10 +329,7 @@ async fn atomic_concurrency_rollback_zero_commit_and_restart_hydration() {
         outcome: ReleaseOutcome::Aborted,
         ..Default::default()
     });
-    assert_eq!(
-        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
-        (3, 0)
-    );
+    assert_eq!(eng.daily_image_counts("openai:acct1", "UTC", now), (3, 0));
 
     // Non-failoverable 400 committed with actual=0 must NOT burn quota either.
     let rejected_400 = eng
@@ -334,10 +342,7 @@ async fn atomic_concurrency_rollback_zero_commit_and_restart_hydration() {
         outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
-    assert_eq!(
-        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
-        (3, 0)
-    );
+    assert_eq!(eng.daily_image_counts("openai:acct1", "UTC", now), (3, 0));
 
     // Concurrent race: 8 tasks race for 1 image each when only 2 remain -> EXACTLY 2 admitted!
     let mut handles = Vec::new();
@@ -368,10 +373,7 @@ async fn atomic_concurrency_rollback_zero_commit_and_restart_hydration() {
             ..Default::default()
         });
     }
-    assert_eq!(
-        eng.daily_image_counts("openai:acct1", "codex_vm:v1", "UTC", now),
-        (5, 0)
-    );
+    assert_eq!(eng.daily_image_counts("openai:acct1", "UTC", now), (5, 0));
 
     // Admin diagnostic pin bypasses daily_image_limit.
     let mut admin = image_req("admin-diag", 1);
@@ -386,4 +388,81 @@ async fn atomic_concurrency_rollback_zero_commit_and_restart_hydration() {
         outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
+}
+
+fn used_today(id: &str, used: u32) -> NodeTelemetryUpdate {
+    NodeTelemetryUpdate {
+        node_key: NodeKey::from(format!("codex_vm:{id}")),
+        daily_images_used: Some(used),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn all_accounts_at_the_limit_fail_at_once_instead_of_queueing() {
+    // 2026-02-02T02:40:00Z: 21h20m before the UTC day resets.
+    let clock = Arc::new(ManualClock::new(1_770_000_000_000));
+    let nodes = vec![
+        codex_node("v1", Some("openai:acct1"), None),
+        codex_node("v2", Some("openai:acct2"), None),
+    ];
+    let telemetry = vec![used_today("v1", 2), used_today("v2", 2)];
+    let eng = boot_engine_queued(clock.clone(), 2, nodes, telemetry, 30_000);
+
+    let mut req = image_req("img", 1);
+    req.no_queue = false;
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), eng.acquire(req))
+        .await
+        .expect("must not wait in the pool queue")
+        .expect_err("both accounts are at the limit");
+    assert!(err.explain().unwrap().daily_image_limit_exhausted);
+    assert_eq!(err.retry_after_sec(), Some(76_800));
+
+    // Yesterday's restored count must not outlive the day, even before the next telemetry.
+    clock.advance_ms(76_800_000);
+    eng.acquire(image_req("next-day", 1))
+        .await
+        .expect("the new day starts from zero");
+}
+
+#[tokio::test]
+async fn queued_image_request_never_spends_a_limited_accounts_text_capacity() {
+    let clock = Arc::new(ManualClock::new(1_770_000_000_000));
+    let mut limited = codex_node("v1", Some("openai:acct1"), None);
+    limited.capacity.max_rpm = Some(2);
+    let mut busy = codex_node("v2", Some("openai:acct2"), None);
+    busy.capacity.max_concurrency = 1;
+    let telemetry = vec![used_today("v1", 2)];
+    let eng = boot_engine_queued(clock, 2, vec![limited, busy], telemetry, 5_000);
+
+    let held = eng.acquire(image_req("held", 1)).await.unwrap();
+    assert_eq!(held.selected_node.node_id, "v2");
+
+    // One account is only busy, so the request queues.
+    let waiter = {
+        let eng = Arc::clone(&eng);
+        let mut req = image_req("queued", 1);
+        req.no_queue = false;
+        tokio::spawn(async move { eng.acquire(req).await })
+    };
+    // Every pass of a text turn on v1 wakes the queue against the limited account.
+    for i in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        let mut req = text_req(&format!("t{i}"));
+        req.exclude_nodes.push(NodeKey::from("codex_vm:v2"));
+        let turn = eng.acquire(req).await.expect("text RPM must stay intact");
+        eng.release(ReleaseRequest {
+            lease_id: turn.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    eng.release(ReleaseRequest {
+        lease_id: held.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let won = waiter.await.unwrap().expect("the freed account serves it");
+    assert_eq!(won.selected_node.node_id, "v2");
 }

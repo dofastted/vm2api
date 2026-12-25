@@ -536,7 +536,8 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Today's successful Codex image generation counts per `vm_id` from `usage_logs`
+    /// Today's Codex image counts per `usage_account_id` (`openai:<account id>`), or
+    /// `codex_vm:<id>` for a slot without one, from `usage_logs`
     /// starting at `day_start_iso` (UTC RFC3339 start of the gate's reset-timezone day).
     pub async fn load_topology_codex_daily_images_used(
         &self,
@@ -594,8 +595,9 @@ impl SchedulerPersistenceStore {
         };
         let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
-            if let (Ok(vm_id), Ok(used)) = (row.try_get::<_, String>(0), row.try_get::<_, i64>(1)) {
-                let k = vm_id.trim();
+            if let (Ok(account), Ok(used)) = (row.try_get::<_, String>(0), row.try_get::<_, i64>(1))
+            {
+                let k = account.trim();
                 if !k.is_empty() && used > 0 {
                     out.insert(k.to_owned(), (used as u64).min(u32::MAX as u64) as u32);
                 }
@@ -893,32 +895,33 @@ const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
      WHERE platform IN ('anthropic', 'openai') AND day_key = $1
      GROUP BY account_key";
 
-const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str = "SELECT vm_id,
-            SUM(
-                CASE
-                    WHEN image_billing_snapshot IS NOT NULL
-                     AND (image_billing_snapshot->>'count') ~ '^[0-9]+$'
-                     AND (image_billing_snapshot->>'count')::int > 0
-                    THEN (image_billing_snapshot->>'count')::bigint
-                    ELSE 1
-                END
-            )::bigint AS used
+/// Rows of image-only keys carry `delivered_images` whatever the terminal status; the other keys
+/// log `image_usage.generated_images` when a successful request made a number other than one.
+/// Grouped by the account that made the images: a slot can change accounts during the day.
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL: &str =
+    "SELECT COALESCE(NULLIF(usage_account_id, ''), 'codex_vm:' || vm_id) AS account,
+            SUM(CASE
+                WHEN image_billing_snapshot IS NOT NULL
+                THEN COALESCE((image_billing_snapshot->>'delivered_images')::bigint, 0)
+                WHEN status >= 200 AND status < 300
+                THEN COALESCE(substring(image_usage from '\"generated_images\":([0-9]+)')::bigint, 1)
+                ELSE 0
+            END)::bigint AS used
      FROM usage_logs
-     WHERE protocol = 'openai.images'
-       AND status >= 200 AND status < 300
-       AND via LIKE 'codex%'
+     WHERE via LIKE 'codex-images%'
        AND vm_id IS NOT NULL AND vm_id <> ''
        AND created_at >= $1
-     GROUP BY vm_id";
+     GROUP BY 1";
 
-const TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL: &str = "SELECT vm_id, COUNT(*)::bigint AS used
+const TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL: &str =
+    "SELECT COALESCE(NULLIF(usage_account_id, ''), 'codex_vm:' || vm_id) AS account,
+            COUNT(*)::bigint AS used
      FROM usage_logs
-     WHERE protocol = 'openai.images'
+     WHERE via LIKE 'codex-images%'
        AND status >= 200 AND status < 300
-       AND via LIKE 'codex%'
        AND vm_id IS NOT NULL AND vm_id <> ''
        AND created_at >= $1
-     GROUP BY vm_id";
+     GROUP BY 1";
 
 #[cfg(test)]
 mod daily_sessions_sql_tests {
@@ -942,8 +945,7 @@ mod daily_sessions_sql_tests {
 
     #[test]
     fn topology_codex_daily_images_sql_scopes_successful_codex_image_rows() {
-        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("protocol = 'openai.images'"));
-        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("via LIKE 'codex%'"));
+        assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("via LIKE 'codex-images%'"));
         assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_SQL.contains("status >= 200"));
         assert!(super::TOPOLOGY_CODEX_DAILY_IMAGES_USED_FALLBACK_SQL.contains("COUNT(*)"));
     }

@@ -506,6 +506,10 @@ function scheduler(v: VendorId): SettingPage {
             { hint: '0 不限。' }
           ),
         o &&
+          N('每日生图上限', 'codex.quota.daily_image_limit', '张', 0, 100000, {
+            hint: '每个账号每天最多生成多少张，0 不限。到上限后只停生图，对话不受影响。',
+          }),
+        o &&
           PCT('只接老会话的起点', 'codex.quota.new_session_ratio', 0, 100, {
             gap: 30,
             hint: '用量到这里后不再接新会话，0 关闭。',

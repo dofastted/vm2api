@@ -2088,28 +2088,18 @@ impl RustTopologyController {
                 .load_codex_daily_images_used(&day_start_iso)
                 .await
             {
-                Ok(by_vm) => {
-                    let mut by_account: HashMap<String, u32> = HashMap::new();
-                    for vm in &vms {
-                        if !vm2_schedcfg::codex::is_codex_vm(vm) {
-                            continue;
-                        }
-                        let vm_id = vm
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if let Some(&cnt) = by_vm.get(vm_id) {
-                            let acc_key =
-                                vm2_schedcfg::codex::resolve_codex_account_session_key(vm);
-                            if !acc_key.is_empty() {
-                                let entry = by_account.entry(acc_key).or_insert(0);
-                                *entry = entry.saturating_add(cnt);
-                            }
-                        }
-                    }
-                    Some(by_account)
-                }
+                // The ledger names an account by the hash of its id.
+                Ok(used) => Some(
+                    used.into_iter()
+                        .filter_map(|(account, n)| {
+                            let key = match account.strip_prefix("openai:") {
+                                Some(id) => vm2_schedcfg::codex::chatgpt_id_key(Some(id))?,
+                                None => account,
+                            };
+                            Some((key, n))
+                        })
+                        .collect(),
+                ),
                 Err(e) => {
                     warn!(
                         error = %e,
