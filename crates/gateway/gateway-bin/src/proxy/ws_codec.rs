@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
@@ -86,6 +87,34 @@ pub(crate) fn ws_error_frame(
     request_id: Option<&str>,
 ) -> String {
     ws_error_frame_value(status, err_type, code, message, param, details, request_id).to_string()
+}
+
+// The WS upgrade has already committed HTTP headers. Forward only a bounded
+// integer Retry-After delay inside the error event for 429/503 responses.
+pub(super) fn ws_retry_after(frame: &mut serde_json::Value, seconds: Option<u64>) {
+    if !matches!(frame["status"].as_u64(), Some(429 | 503)) {
+        return;
+    }
+    if let Some(delay) = seconds.filter(|s| (1..=605_100).contains(s)) {
+        frame["headers"]["retry-after"] = json!(delay.to_string());
+    }
+}
+
+pub(super) fn ws_rendered_error_frame(
+    response: &gateway_proto::wire::RenderedClientResponse,
+) -> serde_json::Value {
+    let mut frame = ws_http_error_to_frame(response.status.as_u16(), &response.body);
+    let values = response.headers.get_all(http::header::RETRY_AFTER);
+    let mut values = values.iter();
+    if let (Some(raw), None) = (values.next(), values.next()) {
+        let seconds = raw
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok());
+        ws_retry_after(&mut frame, seconds);
+    }
+    frame
 }
 
 pub(crate) fn ws_http_error_to_frame(status: u16, raw_body: &[u8]) -> serde_json::Value {
@@ -412,15 +441,17 @@ pub(super) fn ws_extract_request_defaults(
     (!out.is_empty()).then_some(out)
 }
 
+// Continuation probes usually inspect a full transcript. Borrow array items
+// until replay expansion actually needs to materialize an owned Vec.
 pub(crate) fn normalize_ws_responses_input(
     input: Option<&serde_json::Value>,
-) -> Vec<serde_json::Value> {
+) -> Cow<'_, [serde_json::Value]> {
     match input {
         Some(serde_json::Value::String(s)) if !s.is_empty() => {
-            vec![json!({ "type": "message", "role": "user", "content": s })]
+            Cow::Owned(vec![json!({ "type": "message", "role": "user", "content": s })])
         }
-        Some(serde_json::Value::Array(items)) => items.clone(),
-        _ => Vec::new(),
+        Some(serde_json::Value::Array(items)) => Cow::Borrowed(items),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
@@ -485,9 +516,12 @@ pub(crate) fn expand_ws_previous_response(
             }
         }
     }
-    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
+    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input)).into_owned();
     expanded.extend(snapshot.output.iter().cloned());
-    expanded.extend(normalize_ws_responses_input(body.get("input")));
+    match body.remove("input") {
+        Some(serde_json::Value::Array(items)) => expanded.extend(items),
+        value => expanded.extend(normalize_ws_responses_input(value.as_ref()).into_owned()),
+    }
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
 }
 

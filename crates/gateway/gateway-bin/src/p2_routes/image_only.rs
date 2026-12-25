@@ -93,6 +93,10 @@ impl ImageRequest {
                 "size" | "quality" | "background" | "output_format" | "moderation"
                 | "input_fidelity" => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
                 "output_compression" => v.as_u64().is_some_and(|n| n <= 100),
+                "frame_count" => !bridge && v.as_u64().is_some_and(|n| (1..=60).contains(&n)),
+                "frame_duration_ms" => {
+                    !bridge && v.as_u64().is_some_and(|n| (1..=10_000).contains(&n))
+                }
                 "partial_images" => !bridge && stream && v.as_u64().is_some_and(|n| n <= 3),
                 "aspect_ratio" | "aspectRatio" => !bridge && v.is_string(),
                 "response_format" => !bridge && matches!(v.as_str(), Some("b64_json" | "url")),
