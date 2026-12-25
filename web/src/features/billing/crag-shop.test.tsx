@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, cragDeviceApi } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
 import type { CragCommerce } from './crag-commerce'
-import { CragDevicePurchasePage } from './crag-shop'
+import { CragDevicePurchasePage, type ShopTool } from './crag-shop'
+import type { CragShopSlots } from './crag-shop-slots'
 import { CragSubscriptionPage } from './crag-subscription-view'
 
 type ConfirmProps = ComponentProps<
@@ -34,6 +35,7 @@ const state = vi.hoisted(() => ({
   meRefetch: vi.fn(),
   targetResult: {} as Record<string, unknown>,
   hostStatus: undefined as CragHostStatus | undefined,
+  slots: {} as { data?: CragShopSlots; isError?: boolean; error?: Error },
   hostRefetch: vi.fn(),
   upgradeConfirm: undefined as ConfirmProps | undefined,
   recoveryConfirm: undefined as ConfirmProps | undefined,
@@ -51,6 +53,8 @@ const state = vi.hoisted(() => ({
     enabled?: boolean
     queryFn: (context: { signal: AbortSignal }) => Promise<unknown>
   }>,
+  /** 每个查询键最近一次渲染时是否启用。 */
+  enabled: {} as Record<string, boolean>,
   buttons: [] as ButtonHTMLAttributes<HTMLButtonElement>[],
   commerce: undefined as Parameters<typeof CragCommerce>[0] | undefined,
 }))
@@ -63,9 +67,14 @@ function captureHostControls<Rest extends unknown[], Result>(
     if (type === 'form') {
       const form = props as FormHTMLAttributes<HTMLFormElement>
       if (form['aria-label'] === '兑换订阅使用券') state.hostForm = form
+    } else if (type === 'button') {
+      // 分段选择、产品卡、折叠行和工具列表用的是原生按钮；下面 mock 的 Button 不带
+      // onClick，不会重复记录。
+      const button = props as ButtonHTMLAttributes<HTMLButtonElement>
+      if (button.onClick) state.buttons.push(button)
     } else if (type === 'input') {
       const input = props as InputHTMLAttributes<HTMLInputElement>
-      if (input['aria-describedby'] === 'crag-host-redeem-help')
+      if (input['aria-describedby'] === 'crag-host-redeem-code-help')
         state.hostInput = input
     }
     return jsx(type, props, ...rest)
@@ -117,16 +126,14 @@ vi.mock('react', async (importOriginal) => {
     useEffect: vi.fn(),
   }
 })
-vi.mock('./gemini-redeem-dialog', () => ({
-  GeminiRedeemDialog: () => <button type='button'>兑换 CRAGGemini</button>,
-}))
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
   useQueryClient: () => ({
     setQueryData: state.setQueryData,
     invalidateQueries: state.invalidateQueries,
   }),
-  useQuery: (options: { queryKey: readonly unknown[] }) => {
+  useQuery: (options: { queryKey: readonly unknown[]; enabled?: boolean }) => {
+    state.enabled[options.queryKey.join('/')] = options.enabled !== false
     if (options.queryKey.includes('me'))
       return {
         data: state.authenticated
@@ -143,18 +150,15 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
       return { refetch: vi.fn(), ...state.targetResult }
     }
     if (options.queryKey[0] === 'crag-host-subscription')
-      return { data: state.hostStatus, refetch: state.hostRefetch }
-    if (options.queryKey[1] === 'vms') {
       return {
-        data: {
-          items: [
-            { id: 'vm-a', name: '测试槽' },
-            { id: 'vm-b', name: '手动目标槽' },
-            { id: 'vm-mac', node_platform: 'darwin' },
-          ],
-        },
+        data: options.enabled === false ? undefined : state.hostStatus,
+        refetch: state.hostRefetch,
       }
-    }
+    if (options.queryKey.join('/') === 'panel/crag-shop/slots')
+      return {
+        refetch: vi.fn(),
+        ...(options.enabled === false ? {} : state.slots),
+      }
     return {
       data: undefined,
       isError: false,
@@ -168,26 +172,6 @@ vi.mock('@tanstack/react-router', () => ({
     <a href={to}>{children}</a>
   ),
 }))
-vi.mock('@/components/page-header', () => ({
-  PageHeader: ({
-    title,
-    description,
-    children,
-    extra,
-  }: {
-    title: string
-    description: string
-    children: ReactNode
-    extra?: ReactNode
-  }) => (
-    <main>
-      <h1>{title}</h1>
-      <p>{description}</p>
-      {extra}
-      {children}
-    </main>
-  ),
-}))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: ConfirmProps) => {
     if (props.title === '启用本机槽位回收？') state.upgradeConfirm = props
@@ -199,7 +183,7 @@ vi.mock('@/components/confirm-dialog', () => ({
     }
     if (
       props.title === '重建本机设备标识？' ||
-      props.title === '重建 CRAGGemini 设备标识？'
+      props.title === '重建 CRAG Gemini 设备标识？'
     )
       state.rebuildConfirm = props
     if (props.title === '用订单号找回订单') state.recoverConfirm = props
@@ -207,60 +191,6 @@ vi.mock('@/components/confirm-dialog', () => ({
     return null
   },
 }))
-vi.mock('@/components/ui/tabs', () => {
-  let onChange: ((value: string) => void) | undefined
-  return {
-    Tabs: ({
-      onValueChange,
-      children,
-    }: {
-      onValueChange?: (value: string) => void
-      children: ReactNode
-    }) => {
-      onChange = onValueChange
-      return <div>{children}</div>
-    },
-    TabsList: ({
-      children,
-      ...props
-    }: {
-      children: ReactNode
-      'aria-label'?: string
-    }) => (
-      <div role='tablist' aria-label={props['aria-label']}>
-        {children}
-      </div>
-    ),
-    TabsTrigger: ({
-      value,
-      children,
-    }: {
-      value: string
-      children: ReactNode
-    }) => {
-      state.buttons.push({
-        children,
-        onClick: () => onChange?.(value),
-      })
-      return (
-        <button type='button' role='tab'>
-          {children}
-        </button>
-      )
-    },
-    TabsContent: ({
-      value,
-      children,
-    }: {
-      value?: string
-      children: ReactNode
-    }) => (
-      <div role='tabpanel' data-value={value}>
-        {children}
-      </div>
-    ),
-  }
-})
 vi.mock('@/components/ui/button', () => ({
   Button: (props: ButtonHTMLAttributes<HTMLButtonElement>) => {
     state.buttons.push(props)
@@ -309,6 +239,7 @@ function render(device = false) {
   state.refCursor = 0
   state.buttons = []
   state.queries = []
+  state.enabled = {}
   state.commerce = undefined
   state.hostForm = undefined
   state.hostInput = undefined
@@ -350,6 +281,44 @@ function findInputProps(
   }
   return el.props?.children ? findInputProps(el.props.children) : undefined
 }
+
+/** useState 的顺序下标，见 ShopOrders。 */
+const FOLDS = 25
+const TOOL = 29
+
+/** 直接打开「高级工具」里的某一项。 */
+function openTool(tool: ShopTool) {
+  state.values[TOOL] = tool
+}
+
+function chooseProduct(product: string) {
+  const button = state.buttons.find(
+    (button) =>
+      (button as Record<string, unknown>)['data-product-choice'] === product
+  )
+  expect(button).toBeDefined()
+  button?.onClick?.({} as never)
+}
+
+/** 有多种支付方式时先选一种，再点付款按钮。 */
+function payWith(label: string) {
+  const method = state.buttons.find((button) => button.children === label)
+  if (method) {
+    method.onClick?.({} as never)
+    render()
+  }
+  click(`${label}付款`)
+}
+
+/** 摘要里的槽位总数。 */
+const capacity = (value: number) =>
+  new RegExp(`当前 <b[^>]*>${value}</b> 个执行位`)
+
+const historyOf = (html: string) =>
+  html.slice(html.indexOf('id="crag-order-history"'))
+
+const refreshedHost = [{ queryKey: ['crag-host-subscription'] }]
+const refreshedSlots = [{ queryKey: ['panel', 'crag-shop', 'slots'] }]
 
 function click(label: string) {
   const button = state.buttons.find(
@@ -399,6 +368,7 @@ beforeEach(async () => {
   state.meRefetch.mockReset()
   state.refs = []
   state.hostStatus = undefined
+  state.slots = {}
   state.hostRefetch.mockReset()
   state.hostRefetch.mockResolvedValue(undefined)
   state.setQueryData.mockReset()
@@ -428,6 +398,21 @@ beforeEach(async () => {
     '',
     undefined,
     undefined,
+    '',
+    {},
+    '',
+    false,
+    '',
+    undefined,
+    '',
+    null,
+    '',
+    // 多数用例要看折叠区里的内容，默认收起的首屏单独测。
+    { detail: true, orders: true },
+    undefined,
+    undefined,
+    false,
+    undefined,
   ]
   vi.mocked(api).mockReset()
   vi.mocked(cragDeviceApi).mockReset()
@@ -437,34 +422,41 @@ beforeEach(async () => {
 describe('CRAG buyer presentation and activation wire', () => {
   it('keeps the subscription voucher form when the catalogue is down', () => {
     state.values[1] = { status: 'error' }
+    openTool('voucher')
     const html = render()
-    expect(html).toContain('自动激活到 vm-a')
-    expect(html).toContain('订阅使用券')
+    expect(html).toContain('暂时读不到可售套餐')
+    expect(html).toContain('已有订阅不受影响')
+    expect(html).toContain('aria-label="兑换订阅使用券"')
     expect(html).toContain('兑换到本机')
     expect(html).not.toContain('手动激活')
     expect(html).not.toContain('CRAG 激活码')
     expect(api).not.toHaveBeenCalled()
   })
 
-  it('scrolls to the order history within the subscription route', () => {
+  it('opens the matching fold and scrolls to it when a summary shortcut is used', () => {
+    state.values[FOLDS] = {}
+    state.hostStatus = {
+      state: 'active',
+      ready: true,
+      slot_limit: 2,
+      credential_recovery: 'host_id_collision',
+    }
     const section = { focus: vi.fn(), scrollIntoView: vi.fn() }
     const getElementById = vi.fn(() => section)
     vi.stubGlobal('document', { getElementById })
-    try {
-      expect(render()).toContain('id="crag-order-history"')
-      click('查看订单')
-      expect(getElementById).toHaveBeenCalledExactlyOnceWith(
-        'crag-order-history'
-      )
-      expect(section.focus).toHaveBeenCalledExactlyOnceWith({
-        preventScroll: true,
-      })
-      expect(section.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
-        block: 'start',
-      })
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    vi.stubGlobal('requestAnimationFrame', (run: () => void) => run())
+    expect(render()).not.toContain('id="crag-tool"')
+    click('去处理')
+    expect(getElementById).toHaveBeenCalledExactlyOnceWith('crag-tool')
+    expect(section.focus).toHaveBeenCalledExactlyOnceWith({
+      preventScroll: true,
+    })
+    expect(section.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: 'start',
+    })
+    const html = render()
+    expect(html).toContain('id="crag-tool"')
+    expect(html).toContain('重建本机标识')
   })
 
   it('links the Telegram group from both purchase pages', () => {
@@ -485,7 +477,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     })
     const page = render(true)
     expect(page).toContain('免登录购买')
-    expect(page).toContain('查看订单')
+    expect(page).toContain('收起订单')
     expect(page).not.toContain('领取兑换码')
     expect(page).not.toContain('手动激活')
     click('应用到本机')
@@ -499,8 +491,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       })
     )
     expect(api).not.toHaveBeenCalled()
-    expect(render(true)).toContain('订阅额度已加入本机')
-    expect(render(true)).toContain('href="/wrap"')
+    expect(render(true)).toContain('额度已加入这台服务器')
+    expect(render(true)).toContain('请由管理员在面板里查看槽位')
     expect(state.invalidateQueries).toHaveBeenCalledWith({
       queryKey: ['crag-host-subscription'],
     })
@@ -623,7 +615,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       '/orders/order-1',
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
-    expect(render(true)).toContain('订阅额度已加入此服务器')
+    expect(render(true)).toContain('额度已加入这台服务器')
     expect(render(true)).not.toContain('未能确认本机订阅到账')
   })
 
@@ -675,7 +667,6 @@ describe('CRAG buyer presentation and activation wire', () => {
       state.values[3] = [{ ...order, activation: { state: 'active' } }]
       const html = render(true)
       expect(html).toContain('额度已到账')
-      expect(html).toContain('前往内核页启用槽位')
       expect(html).not.toContain('本订单应用结果')
       expect(html).not.toContain('核对原订单')
       expect(html).not.toContain('另一版 CRAG 发行包')
@@ -710,7 +701,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     })
     const html = render(true)
     expect(html).toContain('核对原订单')
-    expect(html).not.toContain('订阅额度已加入此服务器')
+    expect(html).not.toContain('额度已加入这台服务器')
     vi.mocked(cragDeviceApi).mockResolvedValueOnce({
       ...order,
       activation: { state: 'active' },
@@ -723,7 +714,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         .mocked(cragDeviceApi)
         .mock.calls.filter(([, opts]) => opts?.method === 'POST')
     ).toHaveLength(1)
-    expect(render(true)).toContain('订阅额度已加入此服务器')
+    expect(render(true)).toContain('额度已加入这台服务器')
   })
 
   it('explains an unverifiable receipt when history reconciliation fails closed', async () => {
@@ -737,7 +728,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     render(true)
     // Run the history loading effect in the otherwise static render harness.
     const effects = vi.mocked(useEffect).mock.calls
-    const cleanup = effects[effects.length - 1]?.[0]()
+    const cleanup = effects[2]?.[0]()
     await settle()
     const html = render(true)
     expect(html).toContain('兑换确认记录未通过校验')
@@ -762,13 +753,14 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
     await settle()
     const html = render(true)
-    expect(html).not.toContain('订阅额度已加入此服务器')
+    expect(html).not.toContain('额度已加入这台服务器')
     expect(html).toContain('未能确认本机订阅到账')
     expect(state.invalidateQueries).not.toHaveBeenCalled()
   })
 
   it('requires explicit confirmation before recovering the original voucher with the current package', async () => {
     state.hostStatus = { state: 'sync_pending', ready: false }
+    openTool('voucher')
     vi.mocked(api).mockRejectedValueOnce(
       new ApiError(
         'package changed',
@@ -813,6 +805,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         ready: false,
         target_probe_failed: true,
       }
+      openTool('status')
       const html = render()
       expect(html).toContain(label)
       expect(html).toContain('探测失败')
@@ -833,15 +826,16 @@ describe('CRAG buyer presentation and activation wire', () => {
         { vm_id: 'vm-licensed', scope: 'device', expires_at: 1_900_000_000 },
       ],
     }
+    openTool('status')
     const html = render()
-    // 这份响应只有绑定数据、没有运行态，所以「使用中」诚实地显示待核对 ——
+    // 这份响应只有绑定数据、没有运行态，所以摘要不写运行数，明细写待核对 ——
     // 真值只认真正运行中的 CRAG 内核，不从绑定数反推。
-    expect(html).toMatch(/使用中的槽位<\/dt><dd[^>]*>待核对/)
-    expect(html).toMatch(/充值可用槽位<\/dt><dd[^>]*>2/)
-    expect(html).toContain('原始状态数据（JSON）')
+    expect(html).toMatch(capacity(2))
+    expect(html).not.toMatch(/运行中 <b/)
+    expect(html).toMatch(/运行中 \/ 还可运行<\/dt><dd[^>]*>待核对/)
+    expect(html).toContain('诊断信息（原始状态数据）')
     expect(html).toContain('vm-licensed')
-    expect(html).not.toContain('已绑定 / 可绑定应用锁')
-    expect(html).not.toContain('KVM 槽授权同步异常')
+    expect(html).not.toContain('以下 KVM 槽')
   })
 
   it('lists KVM slots whose guest license is not in sync with the host', () => {
@@ -858,7 +852,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       ],
     }
     const html = render()
-    expect(html).toContain('KVM 槽授权同步异常')
+    expect(html).toContain('以下 KVM 槽里的授权还没和本机订阅同步')
     expect(html).toContain('vm-a')
     expect(html).toContain('同步失败，自动重试中')
     expect(html).toContain('crag_subscription_projection_failed')
@@ -877,12 +871,10 @@ describe('CRAG buyer presentation and activation wire', () => {
     }
     vi.mocked(api).mockResolvedValueOnce(active)
 
+    openTool('voucher')
     const html = render()
-    expect(html).toContain('切换 VM 内核到 CRAG 不受额度限制')
-    expect(html).toContain('订阅使用券')
-    expect(html).toContain(
-      '每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。'
-    )
+    expect(html).toContain('还没有执行位（槽位）')
+    expect(html).toContain('每张码从兑换时起独立计时，没到期的额度相加。')
     expect(state.hostInput?.type).toBe('text')
     expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
       'true'
@@ -912,19 +904,20 @@ describe('CRAG buyer presentation and activation wire', () => {
 
     await settle()
     const updated = render()
-    expect(updated).toContain('订阅有效')
-    expect(updated).toContain('充值可用槽位已更新，未自动把 VM 切到 CRAG')
-    expect(updated).toMatch(/使用中的槽位<\/dt><dd[^>]*>待核对/)
-    expect(updated).toMatch(/充值可用槽位<\/dt><dd[^>]*>2/)
+    expect(updated).toContain('额度已充入本机')
+    expect(updated).toContain('cli-node 槽不会动')
+    expect(updated).toMatch(capacity(2))
+    expect(updated).not.toMatch(/运行中 <b/)
     expect(updated).not.toContain(code)
     expect(state.hostInput?.value).toBe('')
     expect(state.setQueryData).toHaveBeenCalledExactlyOnceWith(
       ['crag-host-subscription'],
       active
     )
-    expect(state.invalidateQueries).toHaveBeenCalledExactlyOnceWith({
-      queryKey: ['crag-host-subscription'],
-    })
+    expect(state.invalidateQueries.mock.calls).toEqual([
+      refreshedSlots,
+      refreshedHost,
+    ])
   })
 
   it('keeps deleted H1 bindings pending until an explicit upgrade refresh confirms capacity', async () => {
@@ -946,12 +939,9 @@ describe('CRAG buyer presentation and activation wire', () => {
         reclaim_pending_count: 0,
       }
     })
+    openTool('reclaim')
     const pending = render()
-    // 回收流程的响应不带运行态，「使用中」显示待核对；本用例的主题是回收流程
-    // 本身（下方断言覆盖），容量看充值可用槽位。
-    expect(pending).toMatch(/充值可用槽位<\/dt><dd[^>]*>1/)
-    // 待回收绑定不再作为数字展示（真值只认运行中，过期绑定本就不计入）。
-    // 回收流程仍可用，由下方的说明与按钮断言覆盖。
+    expect(pending).toMatch(capacity(1))
     expect(pending).toContain('旧订阅的已删除绑定待启用槽位回收')
     expect(pending).not.toContain('继续同步')
     expect(api).not.toHaveBeenCalled()
@@ -966,8 +956,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     )
     expect(state.hostRefetch).toHaveBeenCalledTimes(1)
     const updated = render()
-    expect(updated).toMatch(/充值可用槽位<\/dt><dd[^>]*>1/)
-    expect(updated).not.toContain('待回收绑定')
+    expect(updated).toMatch(capacity(1))
+    expect(updated).toContain('会立即让出槽位，不需要手动处理')
     expect(updated).not.toContain('旧订阅的已删除绑定')
   })
 
@@ -985,6 +975,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       available_seats: 1,
       reclaim_pending_count: 0,
     })
+    openTool('voucher')
     expect(render()).toContain('继续同步')
     expect(state.hostInput).toBeDefined()
     click('继续同步')
@@ -994,13 +985,13 @@ describe('CRAG buyer presentation and activation wire', () => {
       { method: 'POST', body: '{}' }
     )
     const updated = render()
-    expect(updated).toMatch(/充值可用槽位<\/dt><dd[^>]*>1/)
-    expect(updated).not.toContain('待回收绑定')
+    expect(updated).toMatch(capacity(1))
     expect(updated).not.toContain('继续同步')
     expect(updated).toContain('订阅状态已同步')
-    expect(state.invalidateQueries).toHaveBeenCalledExactlyOnceWith({
-      queryKey: ['crag-host-subscription'],
-    })
+    expect(state.invalidateQueries.mock.calls).toEqual([
+      refreshedSlots,
+      refreshedHost,
+    ])
   })
 
   it('does not describe a successful H1 sync as reclaiming deleted bindings', async () => {
@@ -1016,12 +1007,13 @@ describe('CRAG buyer presentation and activation wire', () => {
       slot_limit: 1,
       available_seats: 0,
     })
+    openTool('voucher')
     render()
     click('继续同步')
     await settle()
     const updated = render()
     expect(updated).toContain('仍有绑定待回收确认')
-    expect(updated).toMatch(/充值可用槽位<\/dt><dd[^>]*>1/)
+    expect(updated).toMatch(capacity(1))
     expect(updated).not.toContain('订阅状态已同步')
   })
 
@@ -1044,6 +1036,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       vi.mocked(api).mockRejectedValueOnce(
         new ApiError('private response', 409, error)
       )
+      openTool('voucher')
       render()
       const code = `CRAGR1.${'b'.repeat(43)}`
       fillHostCode(code)
@@ -1062,7 +1055,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     }
   )
 
-  it('auto-detects CRAGGemini CRAGR1 vouchers when Claude redemption returns redeem_unavailable', async () => {
+  it('auto-detects CRAG Gemini CRAGR1 vouchers when Claude redemption returns redeem_unavailable', async () => {
     const code = `CRAGR1.${'g'.repeat(43)}`
     vi.mocked(api)
       .mockRejectedValueOnce(
@@ -1075,6 +1068,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         available_slots: 10,
       })
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
@@ -1097,8 +1091,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       }
     )
     const html = render()
-    expect(html).toContain('已自动识别为 CRAGGemini 兑换码')
-    expect(html).toContain('授权额度 10，可用授权名额 10')
+    expect(html).toContain('已自动识别为 CRAG Gemini 兑换码')
+    expect(html).toContain('共 10 个槽位，空闲 10 个')
     expect(html).not.toContain(code)
     expect(state.hostInput?.value).toBe('')
     expect(state.setQueryData).not.toHaveBeenCalled()
@@ -1107,7 +1101,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     })
   })
 
-  it('auto-detects CRAGGemini CRAGR1 vouchers even when Claude package is unready', async () => {
+  it('auto-detects CRAG Gemini CRAGR1 vouchers even when Claude package is unready', async () => {
     const code = `CRAGR1.${'h'.repeat(43)}`
     vi.mocked(api)
       .mockRejectedValueOnce(
@@ -1124,20 +1118,21 @@ describe('CRAG buyer presentation and activation wire', () => {
         available_slots: 10,
       })
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
     await settle()
 
     expect(api).toHaveBeenCalledTimes(2)
-    expect(render()).toContain('已自动识别为 CRAGGemini 兑换码')
+    expect(render()).toContain('已自动识别为 CRAG Gemini 兑换码')
     expect(state.hostInput?.value).toBe('')
     expect(state.invalidateQueries).toHaveBeenCalledExactlyOnceWith({
       queryKey: ['panel', 'gemini-environments'],
     })
   })
 
-  it('surfaces CRAGGemini-specific error when fallback identifies a conflicting Gemini voucher', async () => {
+  it('surfaces CRAG Gemini-specific error when fallback identifies a conflicting Gemini voucher', async () => {
     const code = `CRAGR1.${'k'.repeat(43)}`
     vi.mocked(api)
       .mockRejectedValueOnce(
@@ -1151,6 +1146,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         )
       )
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
@@ -1175,6 +1171,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         )
       )
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
@@ -1186,12 +1183,13 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(state.hostInput?.value).toBe(code)
   })
 
-  it('does not try CRAGGemini fallback when Claude already recognizes the voucher as conflicting', async () => {
+  it('does not try CRAG Gemini fallback when Claude already recognizes the voucher as conflicting', async () => {
     const code = `CRAGR1.${'m'.repeat(43)}`
     vi.mocked(api).mockRejectedValueOnce(
       new ApiError('claude conflict', 409, 'host_redeem_conflict')
     )
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
@@ -1201,7 +1199,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(render()).toContain('此码与当前宿主机或订阅不匹配')
   })
 
-  it('falls back to CRAGGemini redemption when Claude rejects with auth_forbidden', async () => {
+  it('falls back to CRAG Gemini redemption when Claude rejects with auth_forbidden', async () => {
     const code = `CRAGR1.${'q'.repeat(43)}`
     vi.mocked(api)
       .mockRejectedValueOnce(
@@ -1214,6 +1212,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         available_slots: 10,
       })
 
+    openTool('voucher')
     render()
     fillHostCode(code)
     submitHostCode()
@@ -1227,7 +1226,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         body: JSON.stringify({ redemption_code: code }),
       }
     )
-    expect(render()).toContain('已自动识别为 CRAGGemini 兑换码')
+    expect(render()).toContain('已自动识别为 CRAG Gemini 兑换码')
     expect(state.invalidateQueries).toHaveBeenCalledExactlyOnceWith({
       queryKey: ['panel', 'gemini-environments'],
     })
@@ -1237,8 +1236,9 @@ describe('CRAG buyer presentation and activation wire', () => {
     const pending = { state: 'sync_pending', ready: false } as const
     state.hostStatus = pending
     state.role = 'user'
+    openTool('voucher')
     const buyer = render()
-    expect(buyer).not.toContain('订阅使用券')
+    expect(buyer).not.toContain('高级工具')
     expect(buyer).not.toContain('兑换到本机')
     expect(buyer).not.toContain('继续同步')
     expect(api).not.toHaveBeenCalled()
@@ -1267,44 +1267,102 @@ describe('CRAG buyer presentation and activation wire', () => {
       ['crag-host-subscription'],
       active
     )
-    expect(state.invalidateQueries).toHaveBeenCalledTimes(2)
+    expect(state.invalidateQueries.mock.calls).toEqual([
+      refreshedHost,
+      refreshedSlots,
+      refreshedHost,
+    ])
   })
 
-  it('shows the slot probe failure without hiding the signed entitlement', () => {
-    for (const [status, label] of [
-      ['active', '订阅有效'],
-      ['expired', '已到期'],
-    ] as const) {
-      state.hostStatus = {
-        state: status,
-        ready: false,
-        target_probe_failed: true,
-      }
-      const html = render()
-      expect(html).toContain(label)
-      expect(html).toContain('探测失败')
-      expect(html).toContain('刷新本机订阅」重试探测')
-      expect(html).not.toContain('当前没有可绑定的 CRAG 槽位')
-    }
-  })
-
-  it('puts the wider plans section first in actual DOM, with payment feedback above both panes', () => {
+  it('puts feedback above the buy panel, then slots, guide and orders in one fixed order', () => {
     state.values[12] = '付款反馈'
     state.values[13] = '订单错误'
     const html = render()
-    const redeem = html.indexOf('aria-label="兑换订阅使用券"')
-    const plans = html.indexOf('<section aria-label="订阅套餐"')
-    const orders = html.indexOf('<section aria-label="历史订单"')
-    expect(redeem).toBeGreaterThan(0)
-    expect(plans).toBeGreaterThan(redeem)
-    expect(orders).toBeGreaterThan(plans)
-    expect(html.indexOf('付款反馈')).toBeLessThan(plans)
-    expect(html.indexOf('订单错误')).toBeLessThan(plans)
-    // 缺省排版的订单区在下方（不再因管理员身份旁置）；旁置由
-    // orders_position="side" 驱动，见「CRAG 买家页消费 presentation.layout」。
-    expect(html).not.toContain('xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]')
-    expect(html).not.toContain('order-first')
-    expect(html).toMatch(/<option value="" selected="">仅领取兑换码/)
+    const order = [
+      '选择内核',
+      '付款反馈',
+      'aria-label="选择方案"',
+      'aria-label="应付金额与付款"',
+      'data-fold="detail"',
+      'data-fold="slots"',
+      'data-fold="guide"',
+      'data-fold="orders"',
+      'aria-label="高级工具"',
+    ].map((text) => html.indexOf(text))
+    expect(order).not.toContain(-1)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(html.indexOf('订单错误')).toBeLessThan(order[2])
+    expect(html).toMatch(/<option value="" selected="">不指定，自动匹配/)
+  })
+
+  it('keeps the first screen to choosing, paying and one-line summaries until a fold is opened', () => {
+    state.values[FOLDS] = {}
+    state.values[3] = [order]
+    state.hostStatus = {
+      state: 'active',
+      ready: true,
+      slot_limit: 5,
+      available_seats: 1,
+    }
+    state.slots = {
+      data: {
+        available_seats: 1,
+        crag_matched: 3,
+        crag_missing: 0,
+        cli_node: 2,
+        slots: [],
+      },
+    }
+    const html = render()
+    expect(html).toContain('知识产权')
+    expect(html).toContain('发布套餐')
+    expect(html).toContain('支付宝付款')
+    expect(html).toMatch(capacity(5))
+    expect(html).toMatch(/运行中 <b[^>]*>3<\/b> 个/)
+    expect(html).toMatch(/空闲 <b[^>]*>1<\/b> 个/)
+    expect(html).toContain('2 个 cli-node 槽可切换')
+    expect(html).toContain('1 笔订单')
+    for (const hidden of [
+      'id="crag-order-history"',
+      '订单号 order-1',
+      'aria-label="高级工具"',
+      '套餐对比</caption>',
+      '指定槽位（可选）',
+      '怎么买，怎么激活',
+      '每个槽的状态',
+      '激活进度',
+    ])
+      expect(html).not.toContain(hidden)
+    expect(html.match(/aria-expanded="false"/g)).toHaveLength(4)
+    click('展开购买教程与计量说明')
+    expect(render()).toContain('怎么买，怎么激活')
+    expect(html).not.toMatch(/授权名额|CRAGGemini|[新老]用户/)
+  })
+
+  it('offers renewal only when this host already has a renewable plan', () => {
+    const data = { ...catalog, commerce: rules }
+    const renewable = {
+      ...data,
+      plans: [{ ...plan, renewable: true }],
+    }
+    const show = (value: typeof data, host?: CragHostStatus) => {
+      state.values[1] = { status: 'ready', data: value }
+      state.hostStatus = host
+      render()
+      return state.commerce?.allowRenewal
+    }
+    const active: CragHostStatus = {
+      state: 'active',
+      ready: true,
+      sku: 'quarter',
+    }
+    expect(show(renewable, active)).toBe(true)
+    expect(show(renewable, { ...active, state: 'expired' })).toBe(true)
+    expect(show(data, active)).toBe(false)
+    expect(show(renewable)).toBe(false)
+    expect(show(renewable, { state: 'unredeemed', ready: false })).toBe(false)
+    state.role = 'user'
+    expect(show(renewable, active)).toBe(false)
   })
 
   it('renders presentation as plain text without rewriting historical snapshots', () => {
@@ -1326,14 +1384,13 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain('&lt;b&gt;标题&lt;/b&gt;')
     expect(html).toContain('&lt;script&gt;说明&lt;/script&gt;')
     expect(html).not.toContain('<script>')
-    expect(html.indexOf('<section aria-label="已发布套餐"')).toBeLessThan(
-      html.indexOf('<section aria-label="购买历史"')
-    )
-    const history = html.slice(html.indexOf('<section aria-label="购买历史"'))
+    expect(html).toContain('已发布套餐')
+    const history = historyOf(html)
+    expect(history).toContain('购买历史')
     expect(history).toContain('¥6')
     expect(history).not.toContain('9,999')
     expect(history).toContain('领取兑换码')
-    expect(history).toContain('订阅使用券')
+    expect(history).toContain('如果这是以前的兑换码订单')
   })
 
   it('uses commerce for fixed plans when custom is disabled and keeps renewal metadata independent', () => {
@@ -1349,7 +1406,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     render()
     expect(state.commerce?.rules.custom_enabled).toBe(false)
     expect(state.commerce?.sku).toBe('quarter')
-    expect(state.commerce?.customTitle).toBe('自选套餐')
+    expect(state.commerce?.copy('custom_title')).toBe('自选套餐')
     expect(state.commerce?.catalogKey).toContain('"revision":4')
     state.commerce?.onOrder({ sku: 'quarter' }, 555, 'alipay')
     expect(api).not.toHaveBeenCalled()
@@ -1365,13 +1422,13 @@ describe('CRAG buyer presentation and activation wire', () => {
       data: { ...catalog, payment_methods: ['alipay', 'wxpay'] },
     }
     render()
-    click('微信支付')
+    payWith('微信支付')
     expect(api).not.toHaveBeenCalled()
     render()
     expect(state.purchaseConfirm?.open).toBe(true)
     expect(state.purchaseConfirm?.confirmText).toBe('确认并前往付款')
     const modalHtml = renderToStaticMarkup(state.purchaseConfirm?.desc)
-    expect(modalHtml).toContain('Claude CRAG')
+    expect(modalHtml).toMatch(/产品<\/dt><dd[^>]*>CRAG<\/dd>/)
     expect(modalHtml).toContain('发布套餐')
     expect(modalHtml).toContain('微信支付')
     expect(modalHtml).toContain('¥6')
@@ -1413,7 +1470,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         data: { type: channel, out_trade_no: order.order_id },
       })
       render()
-      click(label)
+      payWith(label)
       expect(api).not.toHaveBeenCalled()
       confirmPurchase()
       await settle()
@@ -1470,6 +1527,10 @@ describe('CRAG buyer presentation and activation wire', () => {
   it('fetches targets only as admin through the scoped wrapper query', async () => {
     render()
     expect(state.queries[0].enabled).toBe(true)
+    expect(state.enabled).toMatchObject({
+      'panel/crag-shop/slots': true,
+      'crag-host-subscription': true,
+    })
     expect(state.queries[0].queryKey).toContain('alice')
     const controller = new AbortController()
     await state.queries[0].queryFn({ signal: controller.signal })
@@ -1478,8 +1539,15 @@ describe('CRAG buyer presentation and activation wire', () => {
       { signal: controller.signal, cache: 'no-store' }
     )
     state.role = 'user'
-    expect(render()).not.toContain('自动激活到 vm-a')
+    const buyer = render()
+    expect(buyer).not.toContain('激活到 vm-a')
+    expect(buyer).toContain('槽位数量由管理员查看')
+    // 管理员接口对普通用户一律 403，所以根本不该发。
     expect(state.queries[0].enabled).toBe(false)
+    expect(state.enabled).toMatchObject({
+      'panel/crag-shop/slots': false,
+      'crag-host-subscription': false,
+    })
     state.authenticated = false
     const unauthHtml = render()
     expect(unauthHtml).toContain('加载失败')
@@ -1518,7 +1586,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       state.targetResult = targetResult
       render()
       expect(
-        state.buttons.find((button) => button.children === '支付宝')?.disabled
+        state.buttons.find((button) => button.children === '支付宝付款')
+          ?.disabled
       ).toBe(false)
     }
   })
@@ -1533,8 +1602,10 @@ describe('CRAG buyer presentation and activation wire', () => {
     const html = render()
     expect(html).toContain('所选目标暂不可用：vm-a')
     expect(html).toMatch(/<option value="vm-a" disabled="" selected="">/)
-    click('支付宝')
+    click('支付宝付款')
     expect(api).not.toHaveBeenCalled()
+    expect(render()).toContain('指定的槽位暂不可用')
+    expect(state.purchaseConfirm?.open).toBe(false)
   })
 
   it('creates an order when crypto.randomUUID is unavailable on HTTP', async () => {
@@ -1544,7 +1615,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       ),
     })
     render()
-    click('支付宝')
+    click('支付宝付款')
     expect(api).not.toHaveBeenCalled()
     confirmPurchase()
     await settle()
@@ -1570,7 +1641,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         new ApiError('opaque failure', 503, code)
       )
       render()
-      click('支付宝')
+      click('支付宝付款')
       confirmPurchase()
       await settle()
       const html = render()
@@ -1584,7 +1655,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     state.values[16] = 'vm-a'
     vi.mocked(api).mockRejectedValue(new Error('unconfirmed'))
     render()
-    click('支付宝')
+    click('支付宝付款')
     confirmPurchase()
     await settle()
     const first = JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))
@@ -1595,7 +1666,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       isFetching: false,
     }
     render()
-    click('支付宝')
+    click('支付宝付款')
     confirmPurchase()
     await settle()
     expect(JSON.parse(String(vi.mocked(api).mock.calls[1][1]?.body))).toEqual(
@@ -1603,7 +1674,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     )
     state.values[16] = ''
     render()
-    click('支付宝')
+    click('支付宝付款')
     confirmPurchase()
     await settle()
     const manual = JSON.parse(String(vi.mocked(api).mock.calls[2][1]?.body))
@@ -1641,38 +1712,63 @@ describe('CRAG buyer presentation and activation wire', () => {
 
   it('shows activation separately and never offers manual recovery for targeted orders', () => {
     for (const [activation, label] of [
-      ['awaiting_fulfillment', '等待交付后自动激活'],
-      ['activating', '正在自动激活'],
-      ['active', '原订单已完成激活'],
-      ['needs_attention', '激活待处理'],
+      ['awaiting_fulfillment', '由后台自动激活'],
+      ['activating', '正在激活'],
+      ['active', '已激活'],
+      ['needs_attention', '到账待处理'],
     ]) {
       state.values[3] = [
         { ...order, activation: { state: activation, vm_id: 'vm-a' } },
       ]
-      const html = render()
-      const history = html.slice(html.indexOf('<section aria-label="历史订单"'))
-      expect(history).toContain('已发码')
+      const history = historyOf(render())
       expect(history).toContain(label)
-      expect(history).toContain('目标槽位：vm-a')
+      expect(history).toContain('指定槽位 vm-a')
       expect(history).not.toContain('领取兑换码')
-      expect(history).not.toContain('怎样使用兑换码')
-      expect(history).not.toContain('自动给目标槽绑定应用锁')
       expect(api).not.toHaveBeenCalled()
     }
+  })
+
+  it('offers retry only when the server says retryable, and only to admins for a pinned slot', () => {
+    const offered = (
+      activation: Record<string, unknown>,
+      role: 'admin' | 'user'
+    ) => {
+      state.role = role
+      state.values[3] = [
+        { ...order, activation: { state: 'needs_attention', ...activation } },
+      ]
+      const html = render()
+      return /重试(自动激活|同步)/.test(historyOf(html))
+        ? state.buttons
+            .map((button) => textOf(button.children))
+            .find((text) => text.startsWith('重试'))
+        : undefined
+    }
+    expect(offered({ retryable: true }, 'user')).toBe('重试同步')
+    expect(offered({ retryable: true }, 'admin')).toBe('重试同步')
+    expect(offered({ retryable: true, vm_id: 'vm-a' }, 'admin')).toBe(
+      '重试自动激活'
+    )
+    expect(offered({ retryable: true, vm_id: 'vm-a' }, 'user')).toBeUndefined()
+    // 旧后端不返回 retryable，不能从状态猜。
+    expect(offered({}, 'admin')).toBeUndefined()
+    expect(offered({ vm_id: 'vm-a' }, 'admin')).toBeUndefined()
+    expect(offered({ retryable: false }, 'admin')).toBeUndefined()
   })
 
   it('allows an admin to requeue only the original paused activation', async () => {
     const pinned = {
       ...order,
-      activation: { state: 'needs_attention', vm_id: 'vm-a' },
+      activation: { state: 'needs_attention', vm_id: 'vm-a', retryable: true },
     }
     state.values[3] = [pinned]
-    state.role = 'user'
-    expect(render()).not.toContain('重试自动激活')
-    state.role = 'admin'
     vi.mocked(api).mockResolvedValue({
       ...pinned,
-      activation: { ...pinned.activation, state: 'activating' },
+      activation: {
+        ...pinned.activation,
+        state: 'activating',
+        retryable: false,
+      },
     })
     render()
     click('重试自动激活')
@@ -1681,10 +1777,71 @@ describe('CRAG buyer presentation and activation wire', () => {
       '/api/panel/crag-shop/orders/order-1/retry-activation',
       { method: 'POST', body: '{}' }
     )
-    expect(render()).toContain('正在自动激活')
+    expect(render()).toContain('正在激活')
     expect(
       state.buttons.some((button) => button.children === '重试自动激活')
     ).toBe(false)
+  })
+
+  it('reads the retry result from activation, not from HTTP 200', async () => {
+    const now = Math.floor(Date.now() / 1000)
+    const failed = {
+      ...order,
+      created_at: now,
+      activation: {
+        state: 'needs_attention',
+        retryable: true,
+        error_code: 'crag_subscription_authority_unavailable',
+        next_retry_at: now + 60,
+      },
+    }
+    state.role = 'user'
+    state.values[FOLDS] = {}
+    state.values[3] = [failed]
+    const html = render()
+    // 折叠着也能看到失败原因并原地重试。
+    expect(html).toContain('aria-label="激活进度"')
+    expect(html).toContain('授权服务暂时没有回应')
+    expect(html).toContain('下次自动重试：')
+    expect(html).toContain('错误码：crag_subscription_authority_unavailable')
+    vi.mocked(api).mockResolvedValueOnce(failed)
+    click('重试同步')
+    await settle()
+    const still = render()
+    expect(still).toContain('这次仍没有成功')
+    expect(still).not.toContain('额度已到账')
+    expect(state.buttons.some((b) => b.children === '重试同步')).toBe(true)
+
+    vi.mocked(api).mockResolvedValueOnce({
+      ...failed,
+      activation: { state: 'active', retryable: false },
+    })
+    click('重试同步')
+    await settle()
+    const done = render()
+    expect(done).toContain('额度已到账，后台会自动匹配在用的槽位')
+    expect(done).toContain('额度已到本机')
+    expect(done).not.toContain('这次仍没有成功')
+    expect(state.buttons.some((b) => b.children === '重试同步')).toBe(false)
+  })
+
+  it.each([
+    ['shop_claim_not_ready', '还没有确认付款'],
+    ['shop_activation_not_pinned', '这是一笔兑换码订单'],
+    ['shop_direct_credit_no_voucher', '没有单独的兑换码'],
+    ['shop_activation_disabled', '当前实例已暂停自动激活'],
+    ['whatever', '没有收到重试结果'],
+  ])('explains a refused retry: %s', async (code, message) => {
+    state.values[3] = [
+      { ...order, activation: { state: 'needs_attention', retryable: true } },
+    ]
+    vi.mocked(api).mockRejectedValueOnce(new ApiError('opaque', 409, code))
+    render()
+    click('重试同步')
+    await settle()
+    const html = render()
+    expect(html).toContain(message)
+    expect(html).not.toContain('opaque')
   })
 
   it('renders sanitized diagnostics and order-preservation guidance for auth_forbidden needs_attention while keeping pinned restrictions', () => {
@@ -1695,6 +1852,7 @@ describe('CRAG buyer presentation and activation wire', () => {
         activation: {
           state: 'needs_attention',
           vm_id: 'vm-a',
+          retryable: true,
           error_code: 'auth_forbidden',
           recovery: 'not_activated',
           authority_request_id: reqId,
@@ -1702,8 +1860,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       },
     ]
     const html = render()
-    const history = html.slice(html.indexOf('<section aria-label="历史订单"'))
-    expect(history).toContain('激活待处理')
+    const history = historyOf(html)
+    expect(history).toContain('到账待处理')
     expect(history).toContain('错误码：auth_forbidden (not_activated)')
     expect(history).toContain(`请求 ID：${reqId}`)
     expect(history).toContain('order_id')
@@ -1719,9 +1877,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     // Non-admin buyer sees safe contact-admin guidance without retry or manual claim buttons.
     state.role = 'user'
     const userHtml = render()
-    const userHistory = userHtml.slice(
-      userHtml.indexOf('<section aria-label="历史订单"')
-    )
+    const userHistory = historyOf(userHtml)
     expect(userHistory).toContain('错误码：auth_forbidden (not_activated)')
     expect(userHistory).toContain(`请求 ID：${reqId}`)
     expect(userHistory).not.toContain('重试自动激活')
@@ -1746,7 +1902,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(stripped).not.toContain(voucherLeak)
   })
 
-  it('surfaces credential_recovery fault warning in HostOverview on /crag-subscription', () => {
+  it('surfaces a credential_recovery fault on the first screen and leads to the rebuild tool', () => {
     state.hostStatus = {
       state: 'active',
       ready: true,
@@ -1754,14 +1910,60 @@ describe('CRAG buyer presentation and activation wire', () => {
       credential_recovery: 'host_id_collision',
     }
     const html = render()
-    const overview = html.slice(html.indexOf('id="crag-host-overview"'))
-    expect(overview).toContain('role="alert"')
-    expect(overview).toContain('/etc/machine-id')
-    expect(overview).toContain('重建设备标识')
+    const alert = html.slice(html.indexOf('role="alert"'))
+    expect(alert).toContain('/etc/machine-id')
+    expect(html.indexOf('/etc/machine-id')).toBeLessThan(
+      html.indexOf('aria-label="选择方案"')
+    )
+    click('去处理')
+    render()
+    expect(
+      state.buttons.find((b) => textOf(b.children) === '重建本机标识…')
+        ?.disabled
+    ).toBe(false)
+  })
+
+  it('falls back to the signed quota when the slots endpoint is missing on an older backend', () => {
+    state.hostStatus = {
+      state: 'active',
+      ready: true,
+      slot_limit: 4,
+      available_seats: 3,
+    }
+    state.slots = {
+      isError: true,
+      error: new ApiError('not found', 404, 'not_found'),
+    }
+    const html = render()
+    expect(html).toMatch(capacity(4))
+    expect(html).toMatch(/空闲 <b[^>]*>3<\/b> 个/)
+    expect(html).not.toContain('cli-node 槽可切换')
+  })
+
+  it('says how many running CRAG slots are short of a slot', () => {
+    state.hostStatus = { state: 'active', ready: true, slot_limit: 2 }
+    state.slots = {
+      data: {
+        available_seats: 0,
+        crag_matched: 2,
+        crag_missing: 1,
+        cli_node: 0,
+        slots: [],
+      },
+    }
+    const html = render()
+    expect(html).toMatch(/运行中 <b[^>]*>3<\/b> 个/)
+    expect(html).toContain('1 个缺槽位')
+    expect(html).not.toContain('cli-node 槽可切换')
   })
 })
 
-const sideClass = 'xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]'
+/** 订单区旁置时排在账单下方，也就是在「详细方案」折叠行之前。 */
+const ordersAside = (html: string) =>
+  html.indexOf('data-fold="orders"') < html.indexOf('data-fold="detail"')
+
+const gridClass = (html: string) =>
+  html.match(/data-plan-grid="" class="([^"]*)"/)?.[1]
 
 function withLayout(layout?: Record<string, unknown>) {
   state.values[1] = {
@@ -1778,31 +1980,33 @@ describe('CRAG 买家页消费 presentation.layout', () => {
   it('无 layout 时按缺省排版处理，订单区在下方且不再看管理员身份', () => {
     for (const role of ['admin', 'user']) {
       state.role = role
-      expect(withLayout()).not.toContain(sideClass)
+      expect(ordersAside(withLayout())).toBe(false)
     }
   })
 
   it('orders_position="side" 对普通买家同样生效', () => {
     state.role = 'user'
-    expect(withLayout({ orders_position: 'side' })).toContain(sideClass)
+    expect(ordersAside(withLayout({ orders_position: 'side' }))).toBe(true)
   })
 
   it('orders_position="below" 覆盖管理员的旁置视图', () => {
     state.role = 'admin'
-    expect(withLayout({ orders_position: 'below' })).not.toContain(sideClass)
+    expect(ordersAside(withLayout({ orders_position: 'below' }))).toBe(false)
   })
 
   it('声明 layout 但不设 orders_position 时按缺省 below 处理', () => {
     state.role = 'admin'
-    expect(withLayout({ plan_columns: 3 })).not.toContain(sideClass)
+    expect(ordersAside(withLayout({ plan_columns: 3 }))).toBe(false)
   })
 
   it('plan_columns 驱动套餐网格列数', () => {
-    expect(withLayout({ plan_columns: 3 })).toContain(
-      'lg:grid-cols-2 xl:grid-cols-3'
+    expect(gridClass(withLayout({ plan_columns: 3 }))).toContain(
+      'sm:grid-cols-2 xl:grid-cols-3'
     )
-    expect(withLayout({ plan_columns: 1 })).not.toContain('lg:grid-cols-2')
-    expect(withLayout()).toContain('lg:grid-cols-2')
+    expect(gridClass(withLayout({ plan_columns: 1 }))).not.toContain(
+      'grid-cols'
+    )
+    expect(gridClass(withLayout())).toMatch(/sm:grid-cols-2$/)
   })
 
   it('card_density 与 featured_sku 透传到套餐卡', () => {
@@ -1817,9 +2021,16 @@ describe('CRAG 买家页消费 presentation.layout', () => {
   })
 
   it('缺省排版就显示季卡折合月价，show_monthly_price=false 才关闭', () => {
-    expect(withLayout()).toContain('约 ¥2 / 月')
-    expect(withLayout({ show_monthly_price: true })).toContain('约 ¥2 / 月')
-    expect(withLayout({ show_monthly_price: false })).not.toContain('/ 月')
+    for (const html of [
+      withLayout(),
+      withLayout({ show_monthly_price: true }),
+    ]) {
+      expect(html).toContain('折合每月')
+      expect(html).toContain('>¥2</td>')
+    }
+    const off = withLayout({ show_monthly_price: false })
+    expect(off).not.toContain('折合每月')
+    expect(off).not.toContain('>¥2</td>')
   })
 
   it('非法 layout 降级为缺省排版而不是让页面崩掉', () => {
@@ -1831,7 +2042,7 @@ describe('CRAG 买家页消费 presentation.layout', () => {
       state.role = 'user'
       const html = withLayout(layout)
       expect(html).toContain('发布套餐')
-      expect(html).not.toContain(sideClass)
+      expect(ordersAside(html)).toBe(false)
       expect(html).not.toContain('data-featured')
     }
   })
@@ -1923,7 +2134,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     const html = render()
     expect(html).toContain('缓存画布标题')
     expect(html).toContain('缓存套餐区')
-    expect(html).not.toContain('正在查询套餐')
+    expect(html).not.toContain('正在加载订阅套餐')
 
     // Run catalog effect (index 1: 0=pageshow, 1=catalog, 2=orders).
     const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
@@ -1977,20 +2188,18 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       data: { presentation: { title: '旧版缓存画布' } },
     })
     expect(render()).toContain('旧版缓存画布')
-    expect(render()).not.toContain('暂时无法确认可售套餐')
+    expect(render()).not.toContain('暂时读不到可售套餐')
 
-    // Manual refresh passes refresh=1 and updates cache when hash changes.
+    // The next poll updates the cache once the hash changes.
     vi.mocked(api).mockResolvedValueOnce({
       ...catalog,
       catalog_hash: hash2,
       presentation: { title: '新版发布画布' },
     })
-    click('刷新套餐')
-    await Promise.resolve()
-    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(45_000)
 
     expect(api).toHaveBeenLastCalledWith(
-      `/api/panel/crag-shop/plans?hash=${hash1}&refresh=1`,
+      `/api/panel/crag-shop/plans?hash=${hash1}`,
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
     expect(state.values[1]).toMatchObject({
@@ -2004,7 +2213,53 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     if (typeof cleanup === 'function') cleanup()
   })
 
-  it('切换到 CRAGGemini 标签页后走独立 /api/panel/gemini/crag-shop/plans 接口并展示 Gemini 宿主管理区', async () => {
+  it('目录读取失败时可以就地重试，并跳过服务端缓存', async () => {
+    state.values = []
+    vi.stubGlobal('localStorage', makeStorage())
+    stubBrowserEnv()
+    vi.mocked(api).mockRejectedValueOnce(new TypeError('offline'))
+    render()
+    const cleanup = vi.mocked(useEffect).mock.calls[1]?.[0]?.()
+    await settle()
+    expect(render()).toContain('暂时读不到可售套餐')
+    vi.mocked(api).mockResolvedValueOnce({ ...catalog, catalog_hash: hash1 })
+    click('刷新套餐')
+    await settle()
+    expect(api).toHaveBeenLastCalledWith(
+      '/api/panel/crag-shop/plans?refresh=1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+    expect(render()).toContain('发布套餐')
+    if (typeof cleanup === 'function') cleanup()
+  })
+
+  it('站内链接把产品写在 # 后面，也能直接打开 CRAG Gemini', async () => {
+    vi.resetModules()
+    const { CragSubscriptionPage: Fresh } =
+      await import('./crag-subscription-view')
+    for (const [location, title] of [
+      [
+        { search: '', hash: '#/crag-subscription?product=craggemini' },
+        '订阅 CRAG Gemini',
+      ],
+      [
+        { search: '?product=craggemini', hash: '#/crag-subscription' },
+        '订阅 CRAG Gemini',
+      ],
+      [{ search: '', hash: '#/crag-subscription' }, '订阅 CRAG'],
+    ] as const) {
+      vi.stubGlobal('window', { location })
+      state.values = []
+      state.refs = []
+      state.cursor = 0
+      state.refCursor = 0
+      expect(renderToStaticMarkup(<Fresh />)).toMatch(
+        new RegExp(`<h1[^>]*>${title}</h1>`)
+      )
+    }
+  })
+
+  it('切换到 CRAG Gemini 标签页后走独立 /api/panel/gemini/crag-shop/plans 接口并展示 Gemini 的槽位与工具', async () => {
     const storage = makeStorage()
     vi.stubGlobal('localStorage', storage)
     stubBrowserEnv()
@@ -2012,7 +2267,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       plans: [
         {
           sku: 'gemini-monthly',
-          name: 'CRAGGemini 月卡',
+          name: 'Gemini 月卡',
           term: '1m',
           amount_minor: 9900,
           slot_limit: 10,
@@ -2024,10 +2279,10 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     })
 
     const initialHtml = render()
-    expect(initialHtml).toContain('Claude CRAG')
-    expect(initialHtml).toContain('CRAGGemini')
+    expect(initialHtml).toContain('data-product-choice="crag-v2"')
+    expect(initialHtml).toContain('data-product-choice="craggemini"')
 
-    click('CRAGGemini')
+    chooseProduct('craggemini')
     try {
       state.values = []
       state.refs = []
@@ -2035,14 +2290,18 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       vi.mocked(useEffect).mockClear()
 
       const geminiHtml = render()
-      expect(geminiHtml).toContain('CRAGGemini 订阅')
-      expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
-      expect(geminiHtml).toContain('按订单号取回订阅')
-      expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
+      expect(geminiHtml).toContain('订阅 CRAG Gemini')
+      expect(geminiHtml).toContain('Google OAuth 环境')
+      // CRAG Gemini 没有免登录购买入口。
       expect(geminiHtml).not.toContain('免登录购买到本机')
-      expect(geminiHtml).toContain('data-value="crag-v2"')
-      expect(geminiHtml).toContain('data-value="craggemini"')
+      expect(geminiHtml).toMatch(
+        /data-product-choice="craggemini" aria-pressed="true"/
+      )
       expect(state.queries[0]?.enabled).toBe(false)
+      expect(state.enabled).toMatchObject({
+        'panel/crag-shop/slots': false,
+        'crag-host-subscription': false,
+      })
 
       const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
       const cleanup = catalogEffect?.()
@@ -2052,8 +2311,12 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
       if (typeof cleanup === 'function') cleanup()
+
+      state.values[FOLDS] = { orders: true }
+      openTool('claim')
+      expect(render()).toContain('aria-label="用订单号取回 CRAG Gemini 订阅"')
     } finally {
-      click('Claude CRAG')
+      chooseProduct('crag-v2')
     }
   })
 
@@ -2083,8 +2346,9 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       ready: false,
       credential_recovery: 'host_id_collision',
     } as CragHostStatus
+    openTool('identity')
     render()
-    click('重建设备标识')
+    click('重建本机标识…')
     render()
     expect(state.rebuildConfirm?.open).toBe(true)
     expect(state.rebuildConfirm?.destructive).toBe(true)
@@ -2122,7 +2386,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     vi.useRealTimers()
   })
 
-  it('以 /plans 返回的 presentation 驱动唯一 PageHeader 并在切换产品时保持页签挂载且不残留旧文案', async () => {
+  it('以 /plans 返回的 presentation 驱动唯一页头，切换产品时产品选择不消失也不残留旧文案', async () => {
     state.role = 'user'
     state.values = []
     vi.stubGlobal('localStorage', makeStorage())
@@ -2142,7 +2406,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
           plans: [
             {
               sku: 'gemini-monthly',
-              name: 'CRAGGemini 月卡',
+              name: 'Gemini 月卡',
               term: '1m',
               amount_minor: 9900,
               slot_limit: 10,
@@ -2168,18 +2432,16 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     const cragHtml = render()
     expect(cragHtml.match(/<h1[^>]*>CRAG 页头标题<\/h1>/g)).toHaveLength(1)
     expect(cragHtml.split('CRAG 页头说明')).toHaveLength(2)
-    expect(cragHtml).not.toContain('<h2>CRAG 页头标题</h2>')
     expect(cragHtml).not.toContain('订阅 CRAG')
-    expect(cragHtml).toContain('role="tablist"')
-    expect(cragHtml).toContain('data-value="crag-v2"')
-    expect(cragHtml).toContain('data-value="craggemini"')
+    expect(cragHtml).toContain('data-product-choice="crag-v2"')
+    expect(cragHtml).toContain('data-product-choice="craggemini"')
 
-    click('CRAGGemini')
+    chooseProduct('craggemini')
     try {
       vi.mocked(useEffect).mockClear()
       render()
       const loadingGeminiHtml = render()
-      expect(loadingGeminiHtml).toContain('role="tablist"')
+      expect(loadingGeminiHtml).toContain('data-product-choice="crag-v2"')
       expect(loadingGeminiHtml).not.toContain('CRAG 页头标题')
       expect(loadingGeminiHtml).not.toContain('CRAG 页头说明')
 
@@ -2192,7 +2454,6 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
         1
       )
       expect(geminiHtml.split('Gemini 页头说明')).toHaveLength(2)
-      expect(geminiHtml).not.toContain('<h2>Gemini 页头标题</h2>')
       expect(geminiHtml).not.toContain('CRAG 页头标题')
       expect(geminiHtml).not.toContain('CRAG 页头说明')
 
@@ -2205,7 +2466,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       ])
       if (typeof secondCleanup === 'function') secondCleanup()
     } finally {
-      click('Claude CRAG')
+      chooseProduct('crag-v2')
       if (typeof firstCleanup === 'function') firstCleanup()
     }
   })
