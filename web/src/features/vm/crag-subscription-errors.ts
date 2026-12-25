@@ -117,6 +117,36 @@ const cragOrderActivationAdminErrors: Record<string, string> = {
     '下单账号当前的管理员权限已变更，自动激活已暂停。恢复管理员权限后可重试原订单，不要重复购买。',
 }
 
+/**
+ * 直充订单同步失败的说明。和指定槽的自动激活分开：直充订单由下单人自己就能
+ * 重试，后台也会继续重试，所以不写「已停止」，也不要求联系管理员。
+ */
+export function describeCragCreditSyncFailure({
+  errorCode,
+  recovery,
+}: {
+  errorCode?: string
+  recovery?: CragOrderActivationRecovery
+}): string {
+  const saved = '付款和订单都已保留，可以直接重试，不要重复购买。'
+  const reason =
+    errorCode === 'crag_subscription_authority_unavailable'
+      ? '授权服务暂时没有回应，额度还没有同步到本机。'
+      : errorCode === 'crag_subscription_sync_pending'
+        ? '上一次订阅变更还没有同步完，额度还没有同步到本机。'
+        : errorCode === 'auth_forbidden'
+          ? (cragCredentialRecoveryFaults[recovery ?? 'failed'] ??
+            cragSubscriptionErrors.auth_forbidden)
+          : errorCode &&
+              Object.prototype.hasOwnProperty.call(
+                cragSubscriptionErrors,
+                errorCode
+              )
+            ? cragSubscriptionErrors[errorCode]
+            : '额度还没有同步到本机。'
+  return `${reason}${saved}`
+}
+
 export function describeCragOrderActivationFailure({
   errorCode,
   recovery,
