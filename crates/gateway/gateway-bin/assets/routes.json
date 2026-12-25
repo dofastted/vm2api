@@ -2946,6 +2946,13 @@
    "status": "ported"
   },
   {
+   "method": "GET",
+   "path": "/api/panel/crag-shop/slots",
+   "aliases": [],
+   "group": "billing_shop",
+   "status": "ported"
+  },
+  {
    "method": "POST",
    "path": "/api/panel/crag-shop/quote",
    "aliases": [],
@@ -3144,6 +3151,13 @@
   {
    "method": "POST",
    "path": "/api/panel/gemini/crag-shop/orders/:id/apply-renewal",
+   "aliases": [],
+   "group": "billing_shop",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/gemini/crag-shop/orders/:id/retry-activation",
    "aliases": [],
    "group": "billing_shop",
    "status": "ported"

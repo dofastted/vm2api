@@ -9,6 +9,9 @@ use vm2_slot::exit::ExitError;
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit};
 use vm2_slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use vm2_slot::json_bridge::from_serde;
+use vm2_slot::lifecycle::kernel_switch::{
+    KernelRestart, KernelSwitchRuntime, LayoutFailure, ReleaseOutcome, SwitchCtx, SwitchJobs,
+};
 use vm2_slot::lifecycle::ports::MaintainPort;
 use vm2_slot::lifecycle::remove::IdentitySource;
 use vm2_slot::lifecycle::{
@@ -113,6 +116,12 @@ impl SlotRuntime for Host {
     }
     fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
         Box::pin(async { Destroy::default() })
+    }
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let status = vm.get("status").and_then(JsValue::as_str).unwrap_or("");
+            self.note(format!("release seat status={status}"));
+        })
     }
     fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async {
@@ -708,6 +717,109 @@ async fn manual_restart_can_bind_a_missing_subscription_during_start() {
     .await
     .unwrap();
     assert_eq!(f.log(), ["stop", "start disk_gb=4 recreate=false"]);
+}
+
+/// A stop gives the seat back once the slot is recorded stopped. A restart keeps it.
+#[tokio::test]
+async fn stop_releases_the_seat_and_restart_does_not() {
+    let f = fixture("stop-release", Setup::default());
+    let bind_subscription = false;
+    f.lc.execute(ID, SlotCmd::Restart { bind_subscription })
+        .await
+        .unwrap();
+    assert_eq!(f.log(), ["stop", "start disk_gb=4 recreate=false"]);
+    f.host.log.lock().unwrap().clear();
+    let actor = "admin".into();
+    f.lc.execute(ID, SlotCmd::Stop { actor }).await.unwrap();
+    assert_eq!(f.log(), ["stop", "release seat status=stopped"]);
+}
+
+/// The host subscription as the kernel switch sees it: it releases the seat of a slot that is
+/// confirmed stopped only.
+struct Switch(Arc<Host>);
+
+impl KernelSwitchRuntime for Switch {
+    fn project_crag_license<'a>(&'a self, _: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn initialize_seed<'a>(&'a self, _: &'a JsObject) -> BoxFut<'a, Result<(), ()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn materialize_dataplane<'a>(
+        &'a self,
+        _: &'a JsObject,
+        dataplane: &'a str,
+    ) -> BoxFut<'a, Result<(), LayoutFailure>> {
+        Box::pin(async move {
+            self.0.note(format!("lay out {dataplane}"));
+            Ok(())
+        })
+    }
+    fn write_kernel_config<'a>(&'a self, _: &'a JsObject) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+    fn restart_kernel<'a>(&'a self, _: &'a JsObject, _: bool) -> BoxFut<'a, KernelRestart> {
+        Box::pin(async { (true, None, None) })
+    }
+    fn release_supported(&self) -> bool {
+        true
+    }
+    fn release_stopped_binding<'a>(
+        &'a self,
+        _: &'a JsObject,
+    ) -> BoxFut<'a, Result<ReleaseOutcome, String>> {
+        Box::pin(async {
+            if *self.0.running.lock().unwrap() {
+                return Err("crag_subscription_stop_unconfirmed".into());
+            }
+            self.0.note("release seat");
+            Ok(ReleaseOutcome {
+                released: true,
+                ..ReleaseOutcome::default()
+            })
+        })
+    }
+}
+
+/// Leaving CRAG frees the seat of a running slot too: it is stopped, released, then started on
+/// `cli-node`.
+#[tokio::test]
+async fn running_crag_slot_switched_to_cli_node_releases_its_seat() {
+    let f = fixture("switch-release", Setup::default());
+    f.store
+        .patch(ID, |r| {
+            r.set("dataplane", "crag");
+            Patch::Mutated
+        })
+        .unwrap();
+    let jobs = SwitchJobs::default();
+    let mut body = JsObject::new();
+    body.set("dataplane", "wrap");
+    let ctx = SwitchCtx {
+        runtime: Arc::new(Switch(f.host.clone())),
+        previous_routing: JsValue::Null,
+        routing: JsValue::Null,
+        bind_subscription: false,
+        release_binding: None,
+        maintenance: false,
+        crag_license_projected: false,
+    };
+    f.lc.kernel_switch(ID, &body, &jobs, ctx).await.unwrap();
+    let job = vm2_slot::json_bridge::to_serde(&JsValue::Object(jobs.get(ID).unwrap()));
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(
+        f.log(),
+        [
+            "drain",
+            "stop",
+            "release seat",
+            "lay out wrap",
+            "start disk_gb=4 recreate=false"
+        ]
+    );
+    let record = f.record();
+    assert_eq!(record["dataplane"], "wrap");
+    assert_eq!(record["status"], "running");
 }
 
 #[tokio::test]

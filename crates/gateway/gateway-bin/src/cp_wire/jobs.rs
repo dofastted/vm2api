@@ -1094,6 +1094,7 @@ pub fn register(
         vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
     }
     vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
+    vm2_crag::shop::jobs::register_seat_settlement(runner, Arc::clone(&i.host.subscription));
 
     // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);

@@ -950,6 +950,18 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let Some(host) = self.host.get() else {
+                return;
+            };
+            let id = s(&val(vm), "id");
+            if let Err(e) = host.subscription.release_stopped_seat(&id).await {
+                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "stopped slot seat not released yet");
+            }
+        })
+    }
+
     /// `diagnoseSlotServices`: the container and the kernel's authenticated `/health`.
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
@@ -1076,7 +1088,11 @@ impl SlotRuntime for EngineSlotRuntime {
         .unwrap_or("")
         .to_owned();
         let r = host.license.check_license(&v, &dp, true);
-        if r.get("ok") == Some(&Value::Bool(false)) {
+        // A slot whose seat was released by its stop takes one again in the start admission.
+        let rebinds = r["code"]
+            .as_str()
+            .is_some_and(|c| host.subscription.rebinds_on_start(&s(&v, "id"), c));
+        if r.get("ok") == Some(&Value::Bool(false)) && !rebinds {
             return Err(StepError::new(
                 r["status"].as_u64().map_or(409, |n| n as u16),
                 r["code"].as_str().unwrap_or("crag_license_required"),

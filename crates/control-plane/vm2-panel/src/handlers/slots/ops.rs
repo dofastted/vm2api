@@ -745,7 +745,7 @@ pub async fn restart(
         .ops_runtime
         .as_ref()
         .is_some_and(|rt| truthy(rt.afo_config().get("auto_bind_crag_subscription")));
-    let bind = auth.is_master_kind() || afo_bind;
+    let bind = super::lifecycle::may_bind_seat(&state, &auth, &meta) || afo_bind;
     match lc
         .execute(
             &id,
@@ -2259,5 +2259,89 @@ mod tests {
         assert!(!is_count_tokens_enabled(
             &json!({ "compatibility": { "count_tokens": false } })
         ));
+    }
+
+    /// Start and restart give a CRAG slot without a license a seat for the same callers: the
+    /// master key and a same-origin administrator session.
+    #[tokio::test]
+    async fn restart_binds_a_seat_for_the_same_callers_as_start() {
+        use crate::auth::{AuthContext, AuthKind};
+        use crate::handlers::slots::credw::refresh::admin_refresh_tests::{
+            NoopRt, test_lifecycle_on,
+        };
+        use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+        use axum::{Extension, extract::State};
+        use std::sync::Arc;
+
+        struct Empty;
+        #[async_trait::async_trait]
+        impl SlotDataSource for Empty {
+            async fn records(&self) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+            async fn inputs(&self, _: &[serde_json::Value], _: bool) -> ListInputs {
+                ListInputs::default()
+            }
+        }
+
+        let root = std::env::temp_dir().join(vm2_slot::lifecycle::power::uuid_v4());
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let record = root.join("vms").join("vm-a.json");
+        std::fs::write(
+            &record,
+            r#"{"id":"vm-a","status":"running","dataplane":"crag"}"#,
+        )
+        .unwrap();
+        let runtime = Arc::new(NoopRt::default());
+        let slots = SlotsService::new(Arc::new(Empty), Arc::new(|| 1_770_000_000_000))
+            .with_lifecycle(test_lifecycle_on(&root, runtime.clone()));
+        let state = crate::state::PanelStateBuilder::new(
+            crate::config::PanelConfig::from_env(crate::config::Env::from_pairs([(
+                "VM2API_ADMIN_USER",
+                "admin",
+            )])),
+            Arc::new(crate::store::MemorySettings::new()),
+            Arc::new(crate::store::MemoryUsers::new()),
+            Arc::new(crate::store::MemorySessions::new()),
+        )
+        .slots(Arc::new(slots))
+        .build();
+
+        let session = |role: &str| AuthContext {
+            kind: AuthKind::Session,
+            user: Some("someone".into()),
+            role: Some(role.into()),
+            ..AuthContext::master()
+        };
+        for (auth, site, binds) in [
+            (session("admin"), "same-origin", true),
+            (session("admin"), "cross-site", false),
+            (session("user"), "same-origin", false),
+            (AuthContext::master(), "cross-site", true),
+        ] {
+            for action in ["start", "restart"] {
+                let path = format!("/api/panel/vms/vm-a/{action}");
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("sec-fetch-site", site.parse().unwrap());
+                let meta = Extension(crate::handlers::RequestMeta {
+                    method: "POST".into(),
+                    raw_url: path.clone(),
+                    path,
+                    search: String::new(),
+                    headers: crate::node_headers::NodeHeaders::from_header_map(&headers),
+                    remote_addr: None,
+                    encrypted: true,
+                });
+                let (state, auth) = (State(state.clone()), Extension(auth.clone()));
+                if action == "start" {
+                    super::super::lifecycle::start(state, meta, auth).await;
+                } else {
+                    super::restart(state, meta, auth).await;
+                }
+                let got = std::mem::take(&mut *runtime.binds.lock().unwrap());
+                assert_eq!(got, [binds], "{action} {site}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

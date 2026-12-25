@@ -811,6 +811,8 @@ pub trait SubscriptionMaintenance: Send + Sync {
     fn has_deferred_releases(&self) -> bool;
     async fn recover(&self) -> Result<(), PanelError>;
     async fn refresh_expired_entitlement(&self) -> Result<(), PanelError>;
+    /// Seats for the bound Google OAuth environments that lack one.
+    async fn reconcile_seats(&self) -> Result<(), PanelError>;
 }
 
 /// Prewarm's startup retry state (`runStartupGeminiWarm`'s bounded retries).
@@ -844,6 +846,9 @@ pub fn register(
                     }
                     if sub.refresh_expired_entitlement().await.is_err() {
                         tracing::warn!(target: "crag-gemini-subscription", "expired quota refresh deferred");
+                    }
+                    if let Err(e) = sub.reconcile_seats().await {
+                        tracing::warn!(target: "crag-gemini-subscription", code = e.code(), "environment seats not reconciled");
                     }
                     Ok(JobOutcome::Done)
                 })

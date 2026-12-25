@@ -427,6 +427,10 @@ impl SlotRuntime for NodeSlotRuntime {
         })
     }
 
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        self.inner.release_stopped_seat(vm)
+    }
+
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
             if Self::node_of(vm).is_none() {

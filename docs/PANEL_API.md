@@ -334,11 +334,27 @@ OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理�
 | GET | `/crag-shop/orders/:id` | 查看本人订单状态，不返回支付表单或兑换码 |
 | POST | `/crag-shop/orders/:id/resume` | 空请求体或 JSON `{}`；按订单 ID 恢复原付款表单（若仍可用），不会创建新订单。供应方未确认创建时返回 `404` |
 | POST | `/crag-shop/orders/:id/claim` | 空请求体或 JSON `{}`，普通订单返回 `{ order_id, redemption_code }`；未发货返回 `409`，不兑换到宿主机，续费订单不提供兑换码 |
+| POST | `/crag-shop/orders/:id/retry-activation` | 空请求体或 JSON `{}`。未指定槽的直充订单：订单本人可用，立即向 Authority 重新同步到账，返回当前订单；同步仍失败也是 `200`，看 `activation`。未付款返回 `409 shop_claim_not_ready`，已发货的兑换码订单返回 `409 shop_activation_not_pinned`。已指定槽的订单仅管理员本人可用 |
+| GET | `/crag-shop/slots` | 仅管理员。运行中的 Claude 槽：`{ available_seats, crag_matched, crag_missing, cli_node, slots }`，见下文 |
 | POST | `/crag-shop/orders/:id/apply-renewal` | 空请求体或 JSON `{}`；仅管理员本人可将已发货的续费订单应用到当前宿主机，返回宿主订阅状态，不返回兑换码或续费证明 |
 
 免登录设备购买使用 `/crag-shop/device` 前缀：先 `GET /plans` 获取公开目录及独立的 HttpOnly 购买 Cookie，再用同一浏览器 `POST /quote`、`POST /orders`。`GET /orders`、`GET /orders/:id` 和 `POST /orders/:id/resume` 可查询或恢复该浏览器在同一宿主机上的订单。`POST /orders/:id/apply`（空请求体或 `{}`）只将供应方已确认交付的原订单兑换到当前宿主机，返回订单状态，不返回兑换码、不绑定槽位。不要清除购买 Cookie；不能用订单号或设备 ID 恢复其他浏览器的订单。宿主设备身份由服务端读取，不接受浏览器提供的设备 ID。试点购买、续费、手动兑换与槽位管理不走此入口。
 
 管理员新购非续费套餐时可选 `{ activation_target: { vm_id } }`；目标从 `GET /crag-shop/activation-targets` 获取。供应方确认 `fulfilled` 后服务端自动兑换并绑定所选槽，浏览器无需在线。已指定目标的订单不提供领码；状态在 `activation` 中返回，暂停后可使用 `POST /crag-shop/orders/:id/retry-activation`（JSON `{}`）重试同一目标。历史手动订单与续费不自动改绑。
+
+直充订单付款后由后台跟踪到账（`crag_shop_credit_sync`，每 3 秒检查到期订单），不需要打开页面。只有 Authority 应答且本机已保存未过期额度时，订单才是 `active`；同步失败时保留原因，按 5 秒起、最长 300 秒的间隔自动重试 24 小时，也可以手动重试。CRAG Gemini 商城（`/gemini/crag-shop/*`）相同，重试端点为 `POST /gemini/crag-shop/orders/:id/retry-activation`。
+
+订单的 `activation`：
+
+| 字段 | 说明 |
+|------|------|
+| `state` | `active`；未指定槽的订单为 `manual`（尚无失败）或 `needs_attention`（同步失败）；指定槽的订单为 `awaiting_fulfillment` / `activating` / `needs_attention`；免登录设备订单为 `awaiting_fulfillment` / `ready_to_apply` |
+| `retryable` | 布尔，始终返回。`true` 表示现在可以调用重试端点（设备订单用 `POST /crag-shop/device/orders/:id/apply`） |
+| `error_code`、`recovery`、`authority_request_id` | 上次失败的原因，仅未激活且有记录时返回 |
+| `next_retry_at` | 下次自动重试的 Unix 秒；`null` 表示不再自动重试。仅有失败记录时返回 |
+| `vm_id` | 仅指定槽的订单返回 |
+
+`GET /crag-shop/slots` 的 `slots[]`：CRAG 槽为 `{ vm_id, name, dataplane: "crag", matched, license_code }`，`matched: false` 表示运行中但缺少有效许可；`cli-node` 槽为 `{ vm_id, name, dataplane: "cli-node", switchable }`。`available_seats` 为数字、`"unlimited"` 或 `null`（H1 额度需读 `GET /crag-subscription`）。后台不会切换或绑定 `cli-node` 槽；用户确认后逐个调用 `POST /vms/:id/kernel-switch`（`{ "dataplane": "crag" }`）切换。额度不足时该任务仍为 `succeeded`，但带 `deferred_start: true`、`deferred_reason: "slot_limit_reached"`，槽会停机，调用前应核对 `available_seats`。
 
 历史订单优先按订单 ID 恢复。仅在供应方未收到建单时，才需要用原选项和 `request_id` 重新发起建单。未核价的旧方案仅在兼容模式下可建单。浏览器不能提交续费证明；控制面用已有的宿主凭据向固定供应方申请证明。
 
@@ -348,9 +364,9 @@ OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理�
 
 收据主密钥默认保存在数据目录的 `crag-shop-private/receipt.key`，仅控制进程可读。`VM2API_CRAG_SHOP_RECEIPT_DIR` 可指定独立存储根目录，见[命名卷配置示例](crag-payment-acceptance.md#本地隔离准备)。迁移安装或恢复订单库时，须单独安全备份并恢复同一份密钥。标准数据库备份不含该密钥，已有订单而密钥丢失时服务拒绝重建密钥。
 
-宿主订阅状态 `GET /crag-subscription` 仅管理员可查。面板统一使用 `state` 和 `available_seats` 展示状态与剩余可绑定槽位；`null` 表示待核对，`"unlimited"` 表示不限。Docker、KVM 与集群槽共享同一订阅，不按 CRAG 发行版本分池。`used_slots` / `available_slots` 保留供兼容，`ready` 表示有兼容的绑定目标。绑定额度与 `runtime.host_running_vms` 的实际运行数量不同，停止、删除或改用标准内核后，只有回收确认才会增加可绑定额度。
+宿主订阅状态 `GET /crag-subscription` 仅管理员可查。面板统一使用 `state` 和 `available_seats` 展示状态与剩余可绑定槽位；`null` 表示待核对，`"unlimited"` 表示不限。Docker、KVM 与集群槽共享同一订阅，不按 CRAG 发行版本分池。`used_slots` / `available_slots` 保留供兼容，`ready` 表示有兼容的绑定目标。绑定额度与 `runtime.host_running_vms` 的实际运行数量不同，停止、删除或改用标准内核后，回收确认后才会增加可绑定额度。
 
-H2 受签名名单 10,000 槽上限约束；支持的 H1 宿主可通过 `POST /crag-subscription/upgrade`（JSON `{}`）升级。删除 H2 槽须确认运行实例销毁后才释放额度；停机本身不释放额度，名额不足时可按需回收确认已停机且未在操作的槽。回收中断可通过 `POST /crag-subscription/recover`（JSON `{}`）继续。
+H2 受签名名单 10,000 槽上限约束；支持的 H1 宿主可通过 `POST /crag-subscription/upgrade`（JSON `{}`）升级。删除 H2 槽须确认运行实例销毁后才释放额度。CRAG 槽停机并确认后立即释放额度，重启不释放；Authority 不可用时由后台每 15 秒补做。因停机释放的槽再次启动时自动占用空闲额度，没有空闲时拒绝启动。额度到账或续期后，后台为运行中但缺少有效许可的 CRAG 槽绑定额度，运行时间最长的优先。回收中断可通过 `POST /crag-subscription/recover`（JSON `{}`）继续。
 
 H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严格确认运行实例已销毁才将记录标为可处理，并在删除响应中返回 `reclaim_pending: true`。可选 `reclaim_pending_count` 仅统计这些已确认销毁且仍待回收的记录，不包含未确认记录，也不包含仍存在的 cli-node 槽绑定。H1 的普通恢复不会伪称已回收；显式升级到 H2 或在 H2 下调用升级/恢复时处理已确认记录，并核对原许可摘要，避免影响重新创建的同名槽。面板在删除、切核及安装后刷新订阅状态，升级后的数量以服务端回读为准。
 
