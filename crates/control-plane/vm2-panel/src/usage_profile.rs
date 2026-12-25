@@ -2,8 +2,10 @@
 //! `personal` opens slot quota to the panel maximum and turns the risk gates off; `relay` writes
 //! the shipped quota and risk defaults back. Only the fields named here change.
 
+use crate::routing::RoutingRuntime;
+use crate::routing::js::to_js_string_or_empty;
 use serde_json::{Map, Value, json};
-use vm2_core::routing::capacity::STANDARD;
+use vm2_core::routing::capacity::{self, STANDARD};
 
 /// `USAGE_PROFILES`.
 pub const USAGE_PROFILES: [&str; 2] = ["personal", "relay"];
@@ -119,21 +121,49 @@ async fn configured_jev_blocks_profile(d: &crate::p5::P5Deps) -> Option<String> 
     })
 }
 
+/// The routing half of a profile. Accounts take their request limit from the plan table, not from
+/// the `tiers` / `concurrency` / `codex.quota` numbers of the patch (DIFFERENCES P3-09).
+async fn apply_routing(routing: &RoutingRuntime, mode: &str) -> Result<(), String> {
+    let Some(patch) = routing_patch_for_profile(mode) else {
+        return Err("mode 必须是 personal 或 relay".into());
+    };
+    routing.persist_patch(&patch).await?;
+    for vendor in ["anthropic", "openai"] {
+        let prefix = capacity::prefix(vendor).expect("known capacity vendor");
+        let mut table = capacity::table(&routing.current()).clone();
+        for (plan, standard) in STANDARD.as_object().expect("capacity table") {
+            if plan.starts_with(prefix) {
+                table[plan]["max_concurrency"] = if mode == "personal" {
+                    json!(256)
+                } else {
+                    standard["max_concurrency"].clone()
+                };
+            }
+        }
+        routing
+            .put(json!({
+                "capacity_action": "save", "capacity_vendor": vendor, "capacity_defaults": table,
+            }))
+            .await
+            .map_err(|r| to_js_string_or_empty(r.body.pointer("/error/message")))?;
+    }
+    Ok(())
+}
+
 /// `applyUsageProfile({ mode, persistRouting, settings, distillFile, setDistill })` over the P5
 /// runtime (routing runtime, settings store, distill file). `Err` = the `invalid_profile`
 /// message. Order as in Node: routing, distill, JEV, refusal guards.
 pub async fn apply_usage_profile(d: &crate::p5::P5Deps, mode: &str) -> Result<(), String> {
-    let Some(routing_patch) = routing_patch_for_profile(mode) else {
+    let Some(risk) = risk_patch_for_profile(mode) else {
         return Err("mode 必须是 personal 或 relay".into());
     };
-    let risk = risk_patch_for_profile(mode).unwrap_or_default();
     let Some(routing) = d.routing.as_ref() else {
         return Err("usage profiles are not available".into());
     };
     if let Some(reason) = configured_jev_blocks_profile(d).await {
         return Err(reason);
     }
-    routing.persist_patch(&routing_patch).await?;
+    apply_routing(routing, mode).await?;
     crate::handlers::risk::save_distill_rules(d, &risk["distill"])
         .map_err(|()| "distill rules write failed".to_owned())?;
     crate::handlers::risk::apply_jev_settings(d, &risk["jev"])
@@ -143,4 +173,60 @@ pub async fn apply_usage_profile(d: &crate::p5::P5Deps, mode: &str) -> Result<()
         .await
         .map_err(|problems| problems.join("；"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::NoRoutingHooks;
+    use std::sync::Arc;
+    use vm2_core::routing::capacity::Capacity;
+
+    #[tokio::test]
+    async fn a_profile_sets_the_request_limits_accounts_run_with() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-usage-profile-{}.json", std::process::id()));
+        let mut saved = STANDARD.clone();
+        saved["anthropic_pro"]["session_slots"] = json!(5);
+        saved["openai_pro"]["max_concurrency"] = json!(9);
+        saved["gemini_pro"]["max_concurrency"] = json!(7);
+        let rt = RoutingRuntime::new(
+            path.clone(),
+            json!({"capacity_defaults": saved}),
+            Arc::new(NoRoutingHooks),
+        );
+        let own = json!({"policy": {"maxConcurrency": 4, "concurrencyOverride": true}});
+        for (mode, claude, gpt) in [("personal", 256, 256), ("relay", 2, 3)] {
+            apply_routing(&rt, mode).await.unwrap();
+            let doc = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks))
+                .unwrap()
+                .current();
+            let limit = |vm: &Value, codex| {
+                Capacity::resolve(&doc, vm, None, codex)
+                    .max_concurrency()
+                    .clone()
+            };
+            assert_eq!(limit(&json!({}), false), claude, "{mode}");
+            assert_eq!(limit(&json!({}), true), gpt, "{mode}");
+            // An account with its own limit keeps it.
+            assert_eq!(limit(&own, false), 4, "{mode}");
+            // New keys start with the Claude Pro limit.
+            assert_eq!(
+                doc["concurrency"]["default_key_concurrency"], claude,
+                "{mode}"
+            );
+            // Google, and every other number of the table, stay as saved.
+            let mut expected = saved.clone();
+            for (plan, row) in expected.as_object_mut().unwrap() {
+                if !plan.starts_with("gemini_") {
+                    row["max_concurrency"] = match mode {
+                        "personal" => json!(256),
+                        _ => STANDARD[plan.as_str()]["max_concurrency"].clone(),
+                    };
+                }
+            }
+            assert_eq!(doc["capacity_defaults"], expected, "{mode}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
