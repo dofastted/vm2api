@@ -1983,6 +1983,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::CodexOAuth
+            && let Some(error) = stream_error
+            && matches!(error.status, 400 | 413 | 415 | 422)
+        {
+            // Input validation belongs to the request regardless of the downstream UA.
+            // Use the same account-specific exceptions as the pre-commit and collected paths.
+            super::PendingAttemptFailure::from_canonical(error, quota_hdrs, false)
+                .with_codex_account_model_unsupported(target_channel)
+                .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(

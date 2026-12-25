@@ -1512,6 +1512,105 @@ fn two_vms(codex: bool, sticky: bool) -> BootstrapRequest {
 }
 
 #[tokio::test]
+async fn spill_after_config_sync_uses_free_peer_without_a_second_home_wait() {
+    check_spill_after_config_sync(false).await;
+}
+
+#[tokio::test]
+async fn spill_after_config_sync_queues_until_peer_is_released() {
+    check_spill_after_config_sync(true).await;
+}
+
+async fn check_spill_after_config_sync(peer_busy: bool) {
+    use scheduler_proto::{AffinityWhy, ConfigSyncRequest, QueueKind, SessionOverflowPolicy};
+    use std::time::Duration;
+
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = two_vms(false, true);
+    let pool = &mut cfg.config_snapshot.pools[0];
+    pool.session_overflow_policy = SessionOverflowPolicy::WaitThenSpill;
+    pool.session_busy_wait_ms = 40;
+    pool.queue_wait_ms = 2_000;
+    pool.queue_max = 2;
+    let mut snapshot = cfg.config_snapshot.clone();
+    engine.bootstrap(cfg);
+    let mut sync = |version| {
+        snapshot.config_version = version;
+        assert!(
+            engine
+                .sync_config(ConfigSyncRequest {
+                    config_version: version,
+                    config_snapshot: snapshot.clone(),
+                })
+                .applied
+        );
+    };
+
+    let mut home = request("A", "sticky", None);
+    home.exclude_nodes.push("claude_vm:B".into());
+    assert_eq!(
+        turn(&engine, home.clone(), ReleaseOutcome::Ok).await,
+        "claude_vm:A"
+    );
+    home.session_id = "holder".into();
+    home.request_id = "holder".into();
+    committed(&engine, home).await;
+    let peer = if peer_busy {
+        Some(committed(&engine, request("A", "peer", None)).await)
+    } else {
+        None
+    };
+    let mut req = request("A", "sticky", None);
+    req.request_id = "returning".into();
+    req.no_queue = false;
+    let mut pending = std::pin::pin!(engine.acquire(req));
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("expected a home wait, got {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    sync(2);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Poll past the first timeout before the next sync. A repeated home
+    // wait would now invalidate the second selection as well.
+    let result = tokio::select! {
+        biased;
+        result = &mut pending => Some(result),
+        _ = tokio::task::yield_now() => None,
+    };
+    let depth = engine.live_snapshot().pools[0].queue_depth;
+    sync(3);
+    if let Some(lease_id) = peer {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    let lease = match result {
+        Some(result) => result,
+        None => pending.await,
+    }
+    .unwrap();
+    assert_eq!(lease.selected_node.node_key, "claude_vm:B");
+    if peer_busy {
+        assert_eq!(depth, 1);
+        assert_eq!(lease.explain.queue_kind, Some(QueueKind::Capacity));
+        assert_eq!(
+            lease.explain.affinity.why,
+            Some(AffinityWhy::PoolFullQueueWake)
+        );
+    } else {
+        assert_eq!(lease.explain.config_version, 2);
+        assert_eq!(
+            lease.explain.affinity.why,
+            Some(AffinityWhy::SessionSpillBusy)
+        );
+    }
+    assert_eq!(engine.live_snapshot().pools[0].queue_depth, 0);
+}
+
+#[tokio::test]
 async fn local_config_change_during_selection_replans_on_current_members() {
     #[derive(Debug, Default)]
     struct SyncClock {

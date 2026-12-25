@@ -28,7 +28,7 @@ use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsValue, js_trim};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::kind::{ModeOpts, is_custom_kvm_mode, is_kvm_runtime, slot_home, slot_user};
-use vm2_slot::naming::{container_name, slot_paths};
+use vm2_slot::naming::slot_paths;
 use vm2_slot::official_cc::{infer_tier, read_official_identity};
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_argv};
 
@@ -268,21 +268,6 @@ fn resolve_official_cc_exec_user(vm: &Value, env: &SlotEnv, uid: u32, gid: u32) 
         }
     }
     format!("{uid}:{gid}")
-}
-
-fn split_uid_gid(spec: &str, fallback_uid: u32, fallback_gid: u32) -> (String, String) {
-    let mut parts = spec.split(':');
-    let u = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback_uid.to_string());
-    let g = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback_gid.to_string());
-    (u, g)
 }
 
 fn official_cc_common_env(
@@ -1185,29 +1170,30 @@ pub async fn collect_official_cc_account(
 
 // ------------------------------------------------------------------ resident CLI
 
-pub struct ResidentLaunch {
-    pub exec_user: String,
-    pub exec_uid: String,
-    pub exec_gid: String,
-    pub user_home: String,
-    pub user_name: String,
-    pub bin: String,
-    pub exec_argv: Vec<String>,
+/// Hidden `kin-gateway` subcommand that keeps the slot CLI attached to a terminal.
+pub const RESIDENT_SUBCOMMAND: &str = "official-cc-resident";
+
+/// The in-slot user official CC runs as (also the only user that can signal its processes
+/// in a Docker slot: the container drops every capability).
+pub(crate) fn official_cc_exec_user(vm: &Value, env: &SlotEnv) -> String {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+    let (uid, gid) = official_cc_uid_gid(vm_id, env);
+    resolve_official_cc_exec_user(vm, env, uid, gid)
 }
 
-/// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`).
-pub fn build_official_cc_resident_launch(
+/// `buildOfficialCcResidentLaunch(...)` (`official-cc-bootstrap.mjs:399`): the helper's arguments,
+/// [`RESIDENT_SUBCOMMAND`] then those of `docker`.
+pub(crate) fn build_official_cc_resident_argv(
     project_root: &Path,
     vm: &Value,
     env: &SlotEnv,
-) -> ResidentLaunch {
+) -> Vec<String> {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     let (uid, gid) = official_cc_uid_gid(vm_id, env);
     let js_vm = from_serde(vm);
     let user_home = slot_home(&js_vm, &ModeOpts::default(), env);
     let user_name = slot_user(&js_vm, &ModeOpts::default(), env);
     let exec_u = resolve_official_cc_exec_user(vm, env, uid, gid);
-    let (exec_uid, exec_gid) = split_uid_gid(&exec_u, uid, gid);
     let baked = node_id(vm).is_some();
     let bin = resolve_active_crag_claude(
         &project_root.to_string_lossy(),
@@ -1220,27 +1206,20 @@ pub fn build_official_cc_resident_launch(
     .bin;
     let tz = vm_timezone(vm);
     let locale = vm_locale(vm);
-    let exec_argv = slot_exec_argv(
+    let mut args = vec![RESIDENT_SUBCOMMAND.to_owned()];
+    args.extend(slot_exec_argv(
         &js_vm,
         &wrap_official_cc_no_core_cmd(std::slice::from_ref(&bin)),
         &SlotExecOpts {
-            user: Some(exec_u.clone()),
+            user: Some(exec_u),
             env: official_cc_common_env(&user_home, &user_name, &tz, &locale),
-            workdir: Some(user_home.clone()),
+            workdir: Some(user_home),
             interactive: true,
             tty: true,
             detach: false,
         },
-    );
-    ResidentLaunch {
-        exec_user: exec_u,
-        exec_uid,
-        exec_gid,
-        user_home,
-        user_name,
-        bin,
-        exec_argv,
-    }
+    ));
+    args
 }
 
 /// `startOfficialCcResidentProcess(...)` (`official-cc-bootstrap.mjs:457`).
@@ -1250,7 +1229,6 @@ pub fn start_official_cc_resident_process(
     env: &SlotEnv,
 ) -> Result<u32, String> {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
-    let script = project_root.join("scripts").join("official-cc-resident.py");
     let run_dir = official_cc_run_dir(project_root, vm_id);
     fs::DirBuilder::new()
         .recursive(true)
@@ -1258,23 +1236,12 @@ pub fn start_official_cc_resident_process(
         .create(&run_dir)
         .map_err(|e| e.to_string())?;
     let pid_file = official_cc_pid_path(project_root, vm_id, "resident");
-    let launch = build_official_cc_resident_launch(project_root, vm, env);
-    let argv_json = serde_json::to_string(&launch.exec_argv).map_err(|e| e.to_string())?;
-    let tz = vm_timezone(vm);
-    let locale = vm_locale(vm);
+    let argv = build_official_cc_resident_argv(project_root, vm, env);
 
-    let mut cmd = std::process::Command::new("python3");
-    cmd.arg(&script)
-        .env("KIN_CONTAINER", container_name(vm_id))
-        .env("KIN_UID", &launch.exec_uid)
-        .env("KIN_GID", &launch.exec_gid)
-        .env("KIN_SLOT_HOME", &launch.user_home)
-        .env("KIN_SLOT_USER", &launch.user_name)
-        .env("KIN_CLI_BIN", &launch.bin)
-        .env("TZ", &tz)
-        .env("LANG", &locale)
-        .env("LC_ALL", &locale)
-        .env("KIN_DOCKER_ARGV", &argv_json)
+    // `/proc/self/exe` stays this build even after the file under `bin/` has been replaced.
+    let mut cmd = std::process::Command::new("/proc/self/exe");
+    std::os::unix::process::CommandExt::arg0(&mut cmd, "kin-gateway")
+        .args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

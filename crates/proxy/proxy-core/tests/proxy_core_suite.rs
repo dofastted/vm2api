@@ -351,6 +351,16 @@ async fn spawn_mock_dns_tcp(
     addr
 }
 
+/// A loopback port that refuses connections while the returned socket lives: bound, never
+/// listening. A port that was only released can be handed to another test's mock.
+fn refusing_port() -> (socket2::Socket, SocketAddr) {
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    let addr = sock.local_addr().unwrap().as_socket().unwrap();
+    (sock, addr)
+}
+
 // ---------- 1. Config compatibility & ExitState deduplication ----------
 
 #[test]
@@ -701,10 +711,8 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
 
 #[tokio::test]
 async fn pre_connect_zero_byte_transport_error_retries_at_most_once() {
-    // Bind and immediately drop to obtain a closed loopback port (ECONNREFUSED before any bytes sent).
-    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = ln.local_addr().unwrap();
-    drop(ln);
+    // ECONNREFUSED before any bytes are sent.
+    let (_held, closed_port) = refusing_port();
 
     let dialer = ProxyDialer::new(
         &format!("socks5h://{closed_port}"),
@@ -1511,9 +1519,7 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     )
     .await;
     // Closed port as primary DNS upstream -> forces fallback to good_dns and sticks!
-    let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_dns = dead_ln.local_addr().unwrap();
-    drop(dead_ln);
+    let (_held, dead_dns) = refusing_port();
 
     let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
     let engine = ProxyEngine::new(Config {

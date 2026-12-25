@@ -66,5 +66,5 @@ SELECT to_regclass('codex_slot_revision') AS slot_revision,
 
 1. **业务回退（已删除）**。网关不再启动 Node 子进程，要求走 Node 的旧设置在启动和升级前被拒绝，见[升级说明](../UPGRADE_NO_NODE.md)。网关里转发到 Node 端口的代码路径已不可达，待清理 Rust 时删除。
 2. **镜像与工具（已完成）**。[amd64](../../Dockerfile) 和 [arm64](../../deploy/Dockerfile.arm64-control) 最终层不含 Node；`/usr/local/bin/node` 是给旧升级脚本用的 [shell 垫片](../../scripts/node-shim.sh)，停止支持从 v2.0.253 及更早版本直接升级后删除。构建和 CI 阶段仍用 Node（Web 构建、[fetch-payload](../../scripts/fetch-payload.mjs) 和契约检查）。槽内 CLI 独立计数。
-3. **SQLite 升级（已完成）**。主线不带迁移器。[安装替换脚本](../../deploy/replace-db-to-pg.sh)发现目标不含 Node 时在停服前退出，主人定的路径是先升到 v2.0.251 完成 PostgreSQL 迁移再升级。`--keep-sqlite` 固定旧版本。
+3. **SQLite 升级（已完成）**。主线不带迁移器。[安装替换脚本](../../deploy/replace-db-to-pg.sh)只做状态查看和回滚，任何迁移调用都在停服前打印两步命令后退出，主人定的路径是先升到 v2.0.251 完成 PostgreSQL 迁移再升级。`--keep-sqlite` 固定旧版本。
 4. **源码（已删除）**。`legacy/` 整个目录从 `dev` 删除，旧代码在 `legacy-node` 分支。[写入权合同](../../contracts/data-ownership.json)和[表面登记表](../../contracts/surfaces.json)只剩 Rust。
