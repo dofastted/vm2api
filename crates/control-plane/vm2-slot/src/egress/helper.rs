@@ -1,4 +1,4 @@
-//! The per-exit helper (kin-proxy, or Go kin-egress) — pure parts of
+//! The per-exit helper (kin-proxy, shipped as `kin-egress` too) — pure parts of
 //! `vm/egress.mjs`: container spec and digest (:1459-1544), bin fingerprint
 //! (:1565), inspect format (:1586-1607), cmdline ownership (:635-660), listen
 //! port pairs (:352, :696-751) and the process-runtime reuse decision

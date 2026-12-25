@@ -135,10 +135,7 @@ pub trait NodeBootEnv: Send + Sync {
     /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
     /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
-    /// `resolveEgressBin(...).engine === 'go'` and `proxy_pool_config` (egress config input).
-    fn egress_engine_go(&self) -> bool {
-        false
-    }
+    /// `proxy_pool_config` (egress config input).
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         None
     }
@@ -602,7 +599,6 @@ pub async fn ensure_remote_egress(
             routes: Vec::new(),
             pool_config: pool.as_ref(),
             proxy,
-            engine_go: env.egress_engine_go(),
             internal_probe_env: false,
         });
     let body = vm2_slot::egress::config::egress_config_body(&cfg);

@@ -2,7 +2,7 @@
 
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
-- `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。Go 组件 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。
+- `web/dist`、Rust 二进制（控制面 `kin-gateway`、出口代理 `kin-proxy`，Rust 1.98.0）由源码编译（镜像构建内或本机），不随 `deploy/payload.json` 分发。Go 组件 `worker/`（`kin-worker`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker` 与 amd64 `kin-slot-gate`。
 - 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
@@ -57,9 +57,9 @@ git push origin v1.5.006
 | `kin-codex-kernel` | Codex 槽内核（payload，`0.4.10`） |
 | `kin-oauth-auth` | OAuth / Setup Token 换票服务二进制（payload；源码不随部署上传） |
 | `kin-computer` | 槽位计算机身份生成二进制（payload） |
-| `kin-egress` | Go 版远程 SOCKS5 透明出口（amd64 走 payload，ARM64 源码编）。默认引擎是 `kin-proxy`，它用于回滚、Google 宿主和 ARM64 控制面下发给节点的出口 |
+| `kin-egress` | Rust 出口代理 `kin-proxy`，沿用旧文件名（amd64 走 payload；ARM64 控制面镜像里是源码编的同一份拷贝） |
 | `kin-proxy-linux-amd64` | Rust 出口代理（从 amd64 控制面镜像里取出后附到 Release） |
-| `kin-worker-linux-arm64` / `kin-egress-linux-arm64` / `kin-proxy-linux-arm64` | ARM64 附件 |
+| `kin-worker-linux-arm64` / `kin-proxy-linux-arm64` | ARM64 附件 |
 | `kin-slot-gate` | 扩展节点直连通道入口（**Go `worker/` 基础设施，长期保留**；amd64 走 payload，控制面每请求一条 TLS 连接直达节点槽位） |
 | `kin-worker` | OAuth Chrome TLS 换票/刷新与探测客户端（**Go `worker/` 基础设施，长期保留**；**只**做辅助与探测，不是推理 hop 也不是遥测发送器） |
 | `cli-node` | 槽内标准 wrap CLI（payload） |
@@ -69,7 +69,7 @@ git push origin v1.5.006
 
 没有 tag、只点 workflow_dispatch 时，产物进 artifact，不会建 Release。
 
-控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-proxy`，Rust 1.98.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `kin-worker`/`kin-egress`/`kin-slot-gate` 也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
+控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist` 与 Rust 二进制（`kin-gateway` / `kin-proxy`，Rust 1.98.0），amd64 payload（含 `worker/` 两个程序）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `kin-worker`/`kin-slot-gate` 也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
 槽位 OS 镜像由 `.github/workflows/guest-images.yml` 独立发布：main 上 `docker/kin-os/`、`docker/kin-kvm/` 或该 workflow 有变化时触发，也可手动运行。四种系统并行构建，各用独立缓存；普通应用发版不再重复构建槽位 OS / KVM runner 镜像。
 
@@ -116,7 +116,6 @@ npm run format:check
 本地调试 `worker/` 时可从源码重编（会覆盖 `deploy/payload.json` 钉住的文件，`fetch:payload --check` 随之失败；要随版本发出，须按上文换 payload 重新钉）：
 
 ```bash
-npm run build:egress      # bin/kin-egress
 npm run build:gate        # bin/kin-slot-gate
 npm run build:worker      # bin/kin-worker
 pnpm -C web build
