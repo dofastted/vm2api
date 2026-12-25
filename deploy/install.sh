@@ -84,8 +84,9 @@ ok() { echo -e "${GREEN}[成功]${NC} $*"; }
 warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
+# Open it: without a controlling terminal /dev/tty still exists with rw bits, only open() fails.
 is_interactive() {
-  [ -e /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+  (: <>/dev/tty) 2>/dev/null
 }
 
 semver_ge() {
@@ -3511,8 +3512,6 @@ resolve_sqlite_upgrade_choice() {
 
   # When target is >= PG_ONLY_MIN_VERSION and host still runs SQLite, require an explicit choice
   if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
-    local existing_pin=""
-    existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
     if is_interactive; then
       echo ""
       warn "检测到当前实例仍在使用 SQLite（$(sqlite_db_label "$mode")），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
@@ -3544,14 +3543,6 @@ resolve_sqlite_upgrade_choice() {
           exit 1
           ;;
       esac
-    elif [ -n "$existing_pin" ]; then
-      KEEP_SQLITE=1
-      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
-      UPGRADE_SQLITE_ACTION="keep_sqlite"
-      warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
-      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请分两步执行:"
-      sqlite_migrate_steps
-      return 0
     else
       err "检测到未迁移的 SQLite 数据库（$(sqlite_db_label "$mode")），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
@@ -3559,6 +3550,7 @@ resolve_sqlite_upgrade_choice() {
       sqlite_migrate_steps
       info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
       info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      [ -z "$(env_get VM2API_LEGACY_SQLITE_PIN)" ] || info "之前选择过保持 SQLite，要继续保持请加 --keep-sqlite。"
       exit 1
     fi
   fi
@@ -3782,7 +3774,11 @@ cmd_status() {
 cmd_uninstall() {
   need_root
   print_banner
-  if [ "$ASSUME_YES" != 1 ] && is_interactive; then
+  if [ "$ASSUME_YES" != 1 ]; then
+    if ! is_interactive; then
+      err "没有终端，无法确认（未做任何改动）。确认要停止并删除控制面容器，请加 --yes"
+      exit 1
+    fi
     echo -n "停止并删除控制面容器，保留 .env / vms / data。继续? [y/N] " >/dev/tty
     read -r ans </dev/tty || true
     case "$ans" in

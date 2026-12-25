@@ -3,12 +3,16 @@
 from contextlib import closing
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -22,7 +26,9 @@ if not DISPATCH:
     raise RuntimeError("Installer command dispatch marker not found")
 
 
-def run_defs(body: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def run_defs(
+    body: str, extra_env: dict[str, str] | None = None, no_tty: bool = False
+) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env.update(extra_env or {})
     return subprocess.run(
@@ -32,6 +38,8 @@ def run_defs(body: str, extra_env: dict[str, str] | None = None) -> subprocess.C
         capture_output=True,
         text=True,
         timeout=15,
+        # setsid: the child has no controlling terminal, as under cron, CI or ssh without -t.
+        start_new_session=no_tty,
     )
 
 
@@ -1309,23 +1317,24 @@ resolve_sqlite_upgrade_choice v2.0.0 source
             )
             self.assertNotEqual(conflict_res.returncode, 0)
 
-            # 4. Saved VM2API_LEGACY_SQLITE_PIN allows non-interactive auto-keep
-            (root / ".env").write_text(
-                "COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\nVM2API_LEGACY_SQLITE_PIN=v1.5.160\n",
-                encoding="utf-8",
-            )
+            # 4. A saved VM2API_LEGACY_SQLITE_PIN does not authorize an unattended upgrade
+            pin_env = "COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\nVM2API_LEGACY_SQLITE_PIN=v1.5.160\n"
+            (root / ".env").write_text(pin_env, encoding="utf-8")
             pin_res = run_defs(
                 f"""
 INSTALL_DIR="{root}"
 HOST_ARCH=arm64
 is_interactive() {{ return 1; }}
 resolve_sqlite_upgrade_choice v2.0.0 source
-echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG"
+echo REACHED
 """
             )
-            self.assertEqual(pin_res.returncode, 0, pin_res.stderr)
-            self.assertIn("ACTION=keep_sqlite", pin_res.stdout)
-            self.assertIn("TAG=v1.5.160", pin_res.stdout)
+            pin_out = pin_res.stdout + pin_res.stderr
+            self.assertNotEqual(pin_res.returncode, 0, pin_out)
+            self.assertNotIn("REACHED", pin_out)
+            self.assertIn("之前选择过保持 SQLite", pin_out)
+            self.assertIn("upgrade --keep-sqlite", pin_out)
+            self.assertEqual((root / ".env").read_text(encoding="utf-8"), pin_env)
 
             # 5. --migrate-pg overrides pin and selects migrate_pg action for v2.0.0
             mig_res = run_defs(
@@ -1914,6 +1923,136 @@ verify_db_runtime() { :; }
             last_probe = max(i for i, c in enumerate(calls) if c.endswith("/api/panel/version"))
             self.assertLess(last_probe, first_exec)
 
+
+
+class ControllingTerminalTests(unittest.TestCase):
+    """The installer asks only when /dev/tty really opens; these do not stub is_interactive."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.root = self.tmp / "app"
+        (self.root / "data").mkdir(parents=True)
+        self.files = {
+            "data/kin.db": "sqlite",
+            "docker-compose.yml": "services:\n  vm2api: {}\n",
+            ".env": "VM2API_IMAGE_TAG=v1.5.160\nVM2API_DB_DRIVER=sqlite\n",
+            "VERSION": "1.5.160\n",
+        }
+        for name, content in self.files.items():
+            (self.root / name).write_text(content, encoding="utf-8")
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        self.calls = self.tmp / "calls.log"
+        for tool in ("docker", "curl", "systemctl"):
+            make_exe(fake_bin / tool, f'#!/usr/bin/env bash\necho "{tool} $*" >> "{self.calls}"\n')
+        self.env = {"PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    def body(self, command: str, setup: str = "") -> str:
+        return f"""
+INSTALL_DIR="{self.root}"
+TARGET_VERSION=v2.0.254
+need_root() {{ :; }}
+require_cmds() {{ :; }}
+resolve_host_arch() {{ HOST_ARCH=amd64; }}
+{setup}
+{command}
+"""
+
+    def called(self) -> list[str]:
+        return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+
+    def assert_unchanged(self):
+        found = {str(p.relative_to(self.root)): p.read_text(encoding="utf-8")
+                 for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual(found, self.files)
+        self.assertEqual(self.called(), [])
+
+    def answer(self, command: str, prompt: str, reply: str) -> tuple[int, str]:
+        """Run like `curl | bash` in a terminal: stdin is the script, /dev/tty is a pty."""
+        script = self.tmp / "script.sh"
+        script.write_text(DEFINITIONS + "\n" + self.body(command), encoding="utf-8")
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.dup2(os.open(script, os.O_RDONLY), 0)
+                os.execvpe("bash", ["bash", "-s"], {**os.environ, **self.env})
+            finally:
+                os._exit(127)
+        out, sent, deadline = b"", False, time.monotonic() + 15
+        try:
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], 0.2)[0]:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                if not sent and prompt.encode() in out:
+                    os.write(master, f"{reply}\n".encode())
+                    sent = True
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail(f"installer did not finish: {out.decode(errors='replace')}")
+        finally:
+            os.close(master)
+            status = os.waitpid(pid, 0)[1]
+        self.assertTrue(sent, out.decode(errors="replace"))
+        return os.waitstatus_to_exitcode(status), out.decode(errors="replace")
+
+    def test_sqlite_upgrade_without_a_terminal_prints_both_steps_and_changes_nothing(self):
+        env_text = self.files[".env"]
+        pin = "VM2API_LEGACY_SQLITE_PIN=v1.5.160\n"
+        cases = (
+            ("no pin", "", "TARGET_VERSION=v2.0.254"),
+            ("saved pin", pin, "TARGET_VERSION="),
+            ("saved pin and --version", pin, "TARGET_VERSION=v2.0.262"),
+        )
+        for label, extra, version in cases:
+            with self.subTest(label):
+                self.calls.unlink(missing_ok=True)
+                self.files[".env"] = env_text + extra
+                (self.root / ".env").write_text(self.files[".env"], encoding="utf-8")
+                setup = f"{version}\nlatest_release_tag() {{ echo v2.0.262; }}"
+                res = run_defs(self.body("cmd_upgrade", setup), self.env, no_tty=True)
+                out = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 1, out)
+                self.assertIn("当前为非交互模式，已安全中止", out)
+                self.assertIn("sudo bash -s -- upgrade --migrate-pg --version v2.0.251", out)
+                self.assertRegex(out, r"完成后再执行: curl .*/install\.sh \| sudo bash -s -- upgrade\n")
+                self.assertIn("sudo bash -s -- upgrade --keep-sqlite", out)
+                self.assertEqual("之前选择过保持 SQLite" in out, bool(extra), out)
+                self.assert_unchanged()
+
+    def test_uninstall_without_a_terminal_or_yes_is_refused_before_docker(self):
+        res = run_defs(self.body("cmd_uninstall"), self.env, no_tty=True)
+        out = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, out)
+        self.assertIn("--yes", out)
+        self.assert_unchanged()
+
+    def test_uninstall_with_yes_runs_without_a_terminal(self):
+        res = run_defs(self.body("cmd_uninstall", "ASSUME_YES=1"), self.env, no_tty=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("docker compose down", self.called())
+
+    def test_uninstall_in_a_terminal_asks_and_follows_the_answer(self):
+        for reply, removed in (("n", False), ("y", True)):
+            with self.subTest(reply=reply):
+                self.calls.unlink(missing_ok=True)
+                code, out = self.answer("cmd_uninstall", "继续? [y/N]", reply)
+                self.assertEqual(code, 0, out)
+                self.assertEqual("docker compose down" in self.called(), removed, self.called())
+
+    def test_sqlite_upgrade_in_a_terminal_still_shows_the_menu(self):
+        code, out = self.answer("cmd_upgrade", "请输入选项 [1/2]", "9")
+        self.assertEqual(code, 1, out)
+        self.assertIn("无效选项: 9", out)
+        self.assert_unchanged()
 
 
 if __name__ == "__main__":
