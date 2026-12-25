@@ -700,13 +700,20 @@ impl CodexDegradedCell {
 
 /// Detect whether an inbound request is an active `openai-degraded` audio probe (whose session id
 /// uses the `audio-probe-` prefix).
+fn is_internal_probe_session(raw: &str) -> bool {
+    let s = raw.trim();
+    s.starts_with("audio-probe-")
+        || s.starts_with("dubias-probe-")
+        || s.starts_with("kin-test-")
+}
+
 pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&str>) -> bool {
-    let hdr = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    hdr.is_some_and(|s| s.starts_with("audio-probe-"))
-        || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
+    ["x-session-id", "session-id"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_internal_probe_session)
+    }) || session_key.is_some_and(is_internal_probe_session)
 }
 
 /// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or

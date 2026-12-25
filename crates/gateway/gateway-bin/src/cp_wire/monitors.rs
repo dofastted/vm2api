@@ -53,7 +53,17 @@ impl ChatTransport for InProcessChat {
                 });
             }
             let mut headers = http::HeaderMap::new();
+            let mut stream_idle_ms: Option<u64> = None;
+            let mut max_body_bytes: Option<usize> = None;
             for (k, v) in &req.headers {
+                if k.eq_ignore_ascii_case("x-kin-stream-idle-ms") {
+                    stream_idle_ms = v.trim().parse::<u64>().ok().filter(|n| *n > 0);
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("x-kin-max-body-bytes") {
+                    max_body_bytes = v.trim().parse::<usize>().ok().filter(|n| *n > 0);
+                    continue;
+                }
                 if let (Ok(n), Ok(v)) = (
                     http::HeaderName::from_bytes(k.as_bytes()),
                     http::HeaderValue::from_str(v),
@@ -82,6 +92,12 @@ impl ChatTransport for InProcessChat {
             let router = self.router.clone();
             // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not
             // nest its stack frame on top of the outer control-plane HTTP handler stack.
+            enum BodyOutcome {
+                Data(Vec<u8>),
+                IdleTimeout,
+                Overflow,
+                Err(String),
+            }
             let mut handle = tokio::spawn(async move {
                 let resp = match router.oneshot(request).await {
                     Ok(resp) => resp,
@@ -100,10 +116,48 @@ impl ChatTransport for InProcessChat {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
-                    .await
-                    .map(|b| b.to_vec());
-                (status, h, ct, bytes)
+                let body_out = if stream_idle_ms.is_none() && max_body_bytes.is_none() {
+                    match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
+                        Ok(b) => BodyOutcome::Data(b.to_vec()),
+                        Err(e) => BodyOutcome::Err(e.to_string()),
+                    }
+                } else {
+                    use http_body_util::BodyExt;
+                    let cap = max_body_bytes.unwrap_or(64 * 1024 * 1024);
+                    let mut body_stream = resp.into_body();
+                    let mut buf = Vec::new();
+                    loop {
+                        let next = match stream_idle_ms {
+                            Some(idle) => match tokio::time::timeout(
+                                Duration::from_millis(idle),
+                                body_stream.frame(),
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    drop(body_stream);
+                                    break BodyOutcome::IdleTimeout;
+                                }
+                            },
+                            None => body_stream.frame().await,
+                        };
+                        match next {
+                            None => break BodyOutcome::Data(buf),
+                            Some(Err(e)) => break BodyOutcome::Err(e.to_string()),
+                            Some(Ok(frame)) => {
+                                if let Ok(chunk) = frame.into_data() {
+                                    if buf.len().saturating_add(chunk.len()) > cap {
+                                        drop(body_stream);
+                                        break BodyOutcome::Overflow;
+                                    }
+                                    buf.extend_from_slice(&chunk);
+                                }
+                            }
+                        }
+                    }
+                };
+                (status, h, ct, body_out)
             });
             match tokio::time::timeout(Duration::from_millis(req.timeout_ms), &mut handle).await {
                 Err(_) => {
@@ -119,12 +173,22 @@ impl ChatTransport for InProcessChat {
                     code: "fetch_error".into(),
                     message: e.to_string(),
                 }),
-                Ok(Ok((_, _, _, Err(e)))) => Err(TransportError {
+                Ok(Ok((_, _, _, BodyOutcome::IdleTimeout))) => Err(TransportError {
+                    aborted: false,
+                    code: "fingerprint_stream_idle_timeout".into(),
+                    message: "stream idle timeout".into(),
+                }),
+                Ok(Ok((_, _, _, BodyOutcome::Overflow))) => Err(TransportError {
+                    aborted: false,
+                    code: "fingerprint_output_overflow".into(),
+                    message: "response stream exceeded byte limit".into(),
+                }),
+                Ok(Ok((_, _, _, BodyOutcome::Err(e)))) => Err(TransportError {
                     aborted: false,
                     code: "fetch_error".into(),
-                    message: e.to_string(),
+                    message: e,
                 }),
-                Ok(Ok((status, headers, content_type, Ok(body)))) => Ok(ChatReply {
+                Ok(Ok((status, headers, content_type, BodyOutcome::Data(body)))) => Ok(ChatReply {
                     status,
                     headers,
                     content_type,
@@ -206,6 +270,7 @@ impl Shared {
                         .unwrap_or(false),
                     extra_input_content: None,
                     skip_model_policy_check: false,
+                    max_text_chars: None,
                 },
             )
             .await;
@@ -238,9 +303,63 @@ impl Shared {
                 require_codex_terminal: true,
                 extra_input_content: audio.map(std::slice::from_ref),
                 skip_model_policy_check: true,
+                max_text_chars: None,
             },
         )
         .await
+    }
+
+    pub async fn fingerprint_sample(&self, id: &str, args: &Value) -> Value {
+        let failure = |code: &str| json!({"ok": false, "vm_id": id, "error": {"code": code}});
+        let Some(model) = args.get("model").and_then(Value::as_str) else {
+            return failure("fingerprint_invalid_request");
+        };
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return failure("fingerprint_invalid_request");
+        };
+        let effort = args
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .unwrap_or("low");
+        let session_id = format!("dubias-probe-{}", uuid::Uuid::new_v4().simple());
+        let headers = [
+            ("x-session-id", session_id.as_str()),
+            ("session-id", session_id.as_str()),
+            ("x-kin-stream-idle-ms", "75000"),
+            ("x-kin-max-body-bytes", "524288"),
+        ];
+        let timeout = json!(360_000);
+        let mut out = self
+            .test_chat(
+                id,
+                TestArgs {
+                    model,
+                    prompt,
+                    max_tokens: None,
+                    reasoning_effort: Some(effort),
+                    timeout_ms: Some(&timeout),
+                    extra: &headers,
+                    require_codex_terminal: true,
+                    extra_input_content: None,
+                    skip_model_policy_check: false,
+                    max_text_chars: Some(16_384),
+                },
+            )
+            .await;
+        self.panel_test_chat_after(id, &mut out).await;
+        if out["ok"] != true {
+            let raw = out["error"]["code"].as_str().unwrap_or("fingerprint_failed");
+            let mapped = match raw {
+                "aborted" | "stream_timeout" | "gateway_timeout" | "upstream_timeout"
+                | "upstream_stream_idle_timeout" | "fingerprint_stream_idle_timeout" => {
+                    "fingerprint_timeout"
+                }
+                "fingerprint_output_overflow" => "fingerprint_output_overflow",
+                other => other,
+            };
+            return failure(mapped);
+        }
+        out
     }
 
     /// Post-request panel steps of `runVmTestChat`:
@@ -490,6 +609,7 @@ impl Shared {
                 require_codex_terminal: args.require_codex_terminal,
                 extra_input_content: args.extra_input_content,
                 skip_model_policy_check: args.skip_model_policy_check,
+                max_text_chars: args.max_text_chars,
             },
             self.chat.as_ref(),
         )
@@ -657,6 +777,7 @@ struct TestArgs<'a> {
     require_codex_terminal: bool,
     extra_input_content: Option<&'a [Value]>,
     skip_model_policy_check: bool,
+    max_text_chars: Option<usize>,
 }
 
 // ---- warm-up ---------------------------------------------------------------------------------
@@ -932,6 +1053,7 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
                             .unwrap_or(false),
                         extra_input_content: None,
                         skip_model_policy_check: false,
+                        max_text_chars: None,
                     },
                 )
                 .await)
@@ -1050,6 +1172,7 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
                         require_codex_terminal: false,
                         extra_input_content: None,
                         skip_model_policy_check: false,
+                        max_text_chars: None,
                     },
                 )
                 .await)

@@ -6,6 +6,7 @@ import type {
   PluginDetail,
   PluginDetailResponse,
   PluginListResponse,
+  DubiasRunResponse,
   PluginRunResponse,
   ProbeAudioKind,
 } from '@/types/panel-plugins'
@@ -152,4 +153,30 @@ export function uploadPluginAudio(
 
 export function deletePluginAudio(id: string) {
   return api<PluginDetail>(audioPath(id), { method: 'DELETE' })
+}
+
+export function runDubiasPlugin(vmId?: string, onlyUntested = false) {
+  return api<DubiasRunResponse>('/api/panel/plugins/dubias-fingerprint/run', {
+    method: 'POST',
+    body: JSON.stringify(
+      vmId ? { vm_id: vmId } : onlyUntested ? { only_untested: true } : {}
+    ),
+  })
+}
+
+export function setDubiasManualVerdict(
+  vmId: string,
+  verdict: 'normal' | 'degraded' | 'clear',
+  syncOpenAiDegraded = true
+) {
+  return api<PluginDetail>('/api/panel/plugins/dubias-fingerprint', {
+    method: 'PUT',
+    body: JSON.stringify({
+      manual_verdict: {
+        vm_id: vmId,
+        verdict,
+        sync_openai_degraded: syncOpenAiDegraded,
+      },
+    }),
+  })
 }

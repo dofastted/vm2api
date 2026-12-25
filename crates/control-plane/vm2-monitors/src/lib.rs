@@ -18,6 +18,8 @@
 pub mod cron;
 pub mod health_probe;
 pub mod js;
+pub mod dubias_fingerprint;
+pub mod dubias_scorer;
 pub mod openai_degraded;
 pub mod test_chat;
 pub mod test_schedule;
