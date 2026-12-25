@@ -1,6 +1,6 @@
 # 数据读取的实测与待复核项
 
-[进度表](README.md) · [24 组数据 CSV](benchmark.csv) · [对比工具](../../../scripts/perf/pg-redis-inheritance/compare.mjs)
+[进度表](README.md) · [24 组数据 CSV](benchmark.csv) · [对比工具](../../../tools/bench/perf/pg-redis-inheritance/compare.mjs)
 
 ## 哪些收益有数据支持
 
@@ -45,7 +45,7 @@
 
 ## 下一轮实验
 
-1. 用 [seed.sql](../../../scripts/perf/pg-redis-inheritance/seed.sql) 在独立测试库固定数据量。通过 [run.mjs](../../../scripts/perf/pg-redis-inheritance/run.mjs) 记录版本、编译模式、连接池上限、并发、响应大小、命中状态、错误和 SQL 隔离结果。脚本会重置统计，不能指向共享实例。
+1. 用 [seed.sql](../../../tools/bench/perf/pg-redis-inheritance/seed.sql) 在独立测试库固定数据量。通过 [run.mjs](../../../tools/bench/perf/pg-redis-inheritance/run.mjs) 记录版本、编译模式、连接池上限、并发、响应大小、命中状态、错误和 SQL 隔离结果。脚本会重置统计，不能指向共享实例。
 2. 固定同一 Rust 提交，按 PG 加 L1、加单 Redis、加独立状态 Redis 三组重复同一批请求。分别采冷读、热读、过期重建、写后立即读与实例恢复。单独比较新旧 Rust 提交，避免把版本变化和 Redis 变化混在一起。
 3. 优先复测上表两项明显回退，交替运行至少三轮，扩大 24 和 48 次的小样本。保留 p50、p95、p99、错误率、连接池等待、每请求 SQL、锁等待、CPU 和旧值年龄。拟议门槛为零新错误，连续多轮 p95 回退超过 10% 先查原因。该门槛尚未纳入 CI。
 4. 另设 Gemini、VMS、代理写入及 SSE 并发场景。检验响应字段和权限、冷读合并次数以及故障恢复时间。缓存失效导致的跨账号旧值、已撤权仍放行均直接判失败。

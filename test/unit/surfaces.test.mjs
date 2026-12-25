@@ -4,8 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { readContract } from '../../scripts/ci/check-contracts.mjs'
-import { checkFreeze, collectRegistryIssues, validateRegistry } from '../../scripts/ci/check-surfaces.mjs'
+import { readContract } from '../../tools/ci/check-contracts.mjs'
+import { checkFreeze, collectRegistryIssues, validateRegistry } from '../../tools/ci/check-surfaces.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -53,6 +53,8 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   writeFile(root, 'legacy/node/src/lib/alpha/a.mjs')
   writeFile(root, 'scripts/unclassified.mjs')
   writeFile(root, 'scripts/known.sh')
+  writeFile(root, 'tools/dev/unclassified.mjs')
+  writeFile(root, 'tools/ci/known.mjs')
   fs.mkdirSync(path.join(root, 'web/src/features/home'), { recursive: true })
   fs.mkdirSync(path.join(root, 'web/src/features/unclaimed'), { recursive: true })
   writeFile(root, 'crates/gateway/crate-a/Cargo.toml', '[package]\nname = "crate-a"\n')
@@ -75,6 +77,7 @@ test('validateRegistry catches unclassified script files, missing crates/feature
     shared_runtime: {
       retained_go: ['worker/'],
       retained_shell_and_ops: ['scripts/known.sh'],
+      repo_tooling_and_ci: ['tools/ci/'],
     },
     surfaces: [
       {
@@ -110,6 +113,8 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   assert.match(errors, /web feature "web\/src\/features\/unclaimed"/)
   assert.match(errors, /Rust crate "crates\/gateway\/crate-unclaimed"/)
   assert.match(errors, /unclassified scripts file: scripts\/unclassified\.mjs/)
+  assert.match(errors, /unclassified tools file: tools\/dev\/unclassified\.mjs/)
+  assert.doesNotMatch(errors, /tools\/ci\/known\.mjs/)
 })
 
 test('no script may load a SQLite driver', (t) => {
