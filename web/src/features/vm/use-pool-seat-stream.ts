@@ -509,7 +509,9 @@ export function mergeProxyVm(vm: Vm, snap: PoolProxySnapshot): Vm {
     status: live.status,
     enabled: live.enabled,
     blocked_reason: live.blocked_reason ?? null,
-    latency_ms: live.latency_ms,
+    // 帧里只有控制面测的延迟。
+    latency_ms:
+      current.latency_scope === 'node' ? current.latency_ms : live.latency_ms,
     last_error: live.last_error,
     last_probe_at: live.last_probe_at,
   }

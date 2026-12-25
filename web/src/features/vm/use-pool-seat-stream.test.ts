@@ -399,6 +399,18 @@ describe('proxy health merge', () => {
     })
   })
 
+  it('keeps the latency measured from the node the VM runs on', () => {
+    const onNode = {
+      ...vm,
+      proxy: { ...vm.proxy, latency_scope: 'node' },
+    } as Vm
+    const next = mergeProxyVm(
+      onNode,
+      frame({ 'vm-1': { id: 'px-1', status: 'dead', latency_ms: 300 } })
+    )
+    expect(next.proxy).toMatchObject({ status: 'dead', latency_ms: 80 })
+  })
+
   it('ignores a frame for a different proxy or a missing VM', () => {
     expect(
       mergeProxyVm(vm, frame({ 'vm-1': { id: 'px-2', status: 'dead' } }))

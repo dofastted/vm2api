@@ -168,6 +168,8 @@ export type VmProxySnap = {
   blocked_reason?: 'ipv6_disabled' | null
   address_family?: 4 | 6 | null
   latency_ms?: number
+  /** `latency_ms` 是谁测的：机器所在节点，还是控制面。 */
+  latency_scope?: 'node' | 'control' | null
   last_error?: string
   last_probe_at?: string
   /** 是否配了账密。账密本身永不出现在列表响应里，见 api-contract.md。 */
