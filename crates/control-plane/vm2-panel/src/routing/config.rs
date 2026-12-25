@@ -1082,6 +1082,7 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
     let real = g("real").filter(|v| is_objlike(Some(v)));
     let gem = g("gemini").filter(|v| is_objlike(Some(v)));
     let matc = g("match").filter(|v| is_objlike(Some(v)));
+    let blk = g("block").filter(|v| is_objlike(Some(v)));
     let explicit = objp(g("anthropic"))
         || objp(g("openai"))
         || objp(g("google"))
@@ -1335,6 +1336,17 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
             "sub2api_account_test": as_bool(prop(matc, "sub2api_account_test"), true),
             "ua_regex": slice16(trim(&to_js_string_or_empty(prop(matc, "ua_regex"))), 200),
         },
+        "block": {
+            "enabled": as_bool(prop(blk, "enabled"), true),
+            "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
+            "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
+            "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),
+            "tiny_max_prompt_chars": num(clamp_pos_int(prop(blk, "tiny_max_prompt_chars"), 1.0, 512.0, 64.0)),
+            "block_standard_probes": as_bool(prop(blk, "block_standard_probes"), false),
+            "skip_official": as_bool(prop(blk, "skip_official"), false),
+            "status_code": num(clamp_pos_int(prop(blk, "status_code"), 400.0, 499.0, 403.0)),
+            "message": text_or(prop(blk, "message"), "Probe requests are not allowed on this endpoint.", 300),
+        },
     })
 }
 
@@ -1389,6 +1401,7 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
                 "model_fallback" => !s.trim().is_empty() && s.chars().count() <= 120,
                 "cache_model" => s.chars().count() <= 120,
                 "text" | "pong_text" => !s.trim().is_empty() && s.chars().count() <= 200,
+                "message" => !s.trim().is_empty() && s.chars().count() <= 300,
                 "ua_regex" => s.chars().count() <= 200 && regex::Regex::new(s).is_ok(),
                 _ => true,
             }),
@@ -1406,6 +1419,9 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
                     && match key.as_str() {
                         "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
                         "max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "tiny_max_tokens_threshold" => (1.0..=64.0).contains(&n),
+                        "tiny_max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "status_code" => (400.0..=499.0).contains(&n),
                         "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),
                         _ => true,
                     }

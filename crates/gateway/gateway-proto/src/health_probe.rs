@@ -13,7 +13,8 @@
 
 use crate::inbound::verify_direct_claude_code_headers;
 use crate::wire::anthropic::{
-    AnthropicResponseRenderer, AnthropicStreamEncoder, generate_warmup_message_id,
+    AnthropicResponseRenderer, AnthropicStreamEncoder, detect_warmup_intercept,
+    generate_warmup_message_id,
 };
 use crate::wire::gemini::{GeminiResponseRenderer, GeminiStreamEncoder};
 use crate::wire::openai_chat::{OpenAiChatResponseRenderer, OpenAiChatStreamEncoder};
@@ -35,6 +36,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HEALTH_REAL_HEADER: &str = "x-kin-health-real";
 pub const HEALTH_VIA_CACHE: &str = "health-cache";
+pub const PROBE_BLOCK_VIA: &str = "probe-block";
+pub const DEFAULT_PROBE_BLOCK_MESSAGE: &str = "Probe requests are not allowed on this endpoint.";
+pub const DEFAULT_TINY_MAX_TOKENS_THRESHOLD: u64 = 8;
+pub const DEFAULT_TINY_MAX_PROMPT_CHARS: usize = 64;
+pub const DEFAULT_PROBE_BLOCK_STATUS: u16 = 403;
 
 const CC_BANNER: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
@@ -140,6 +146,61 @@ impl Default for HealthMatchConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeBlockReason {
+    ArithmeticProbe,
+    TinyMaxTokensProbe,
+    StandardProbe,
+}
+
+impl ProbeBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ArithmeticProbe => "probe_arithmetic",
+            Self::TinyMaxTokensProbe => "probe_tiny_max_tokens",
+            Self::StandardProbe => "probe_standard",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeBlockConfig {
+    pub enabled: bool,
+    pub block_arithmetic: bool,
+    pub block_tiny_max_tokens: bool,
+    pub tiny_max_tokens_threshold: u64,
+    pub tiny_max_prompt_chars: usize,
+    pub block_standard_probes: bool,
+    pub skip_official: bool,
+    pub status_code: u16,
+    pub message: String,
+}
+
+impl Default for ProbeBlockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_arithmetic: true,
+            block_tiny_max_tokens: true,
+            tiny_max_tokens_threshold: DEFAULT_TINY_MAX_TOKENS_THRESHOLD,
+            tiny_max_prompt_chars: DEFAULT_TINY_MAX_PROMPT_CHARS,
+            block_standard_probes: false,
+            skip_official: false,
+            status_code: DEFAULT_PROBE_BLOCK_STATUS,
+            message: DEFAULT_PROBE_BLOCK_MESSAGE.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProbeBlockDecision {
+    pub reason: ProbeBlockReason,
+    pub status_code: u16,
+    pub message: String,
+    pub max_tokens: u64,
+    pub text_preview: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HealthProbeConfig {
     pub enabled: bool,
@@ -152,6 +213,7 @@ pub struct HealthProbeConfig {
     pub google_enabled: bool,
     pub cache_default: CacheDefaultConfig,
     pub match_cfg: HealthMatchConfig,
+    pub block: ProbeBlockConfig,
 }
 
 impl Default for HealthProbeConfig {
@@ -167,6 +229,7 @@ impl Default for HealthProbeConfig {
             google_enabled: false,
             cache_default: CacheDefaultConfig::default(),
             match_cfg: HealthMatchConfig::default(),
+            block: ProbeBlockConfig::default(),
         }
     }
 }
@@ -330,6 +393,34 @@ impl HealthProbeConfig {
             match_cfg.ua_regex = clean_str(m.get("ua_regex"), 200, "");
         }
 
+        let mut block = ProbeBlockConfig::default();
+        if let Some(b) = src.get("block").and_then(Value::as_object) {
+            block.enabled = json_bool(b.get("enabled"), true);
+            block.block_arithmetic = json_bool(b.get("block_arithmetic"), true);
+            block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), true);
+            block.tiny_max_tokens_threshold = json_u64_clamped(
+                b.get("tiny_max_tokens_threshold"),
+                1,
+                64,
+                DEFAULT_TINY_MAX_TOKENS_THRESHOLD,
+            );
+            block.tiny_max_prompt_chars = json_u64_clamped(
+                b.get("tiny_max_prompt_chars"),
+                1,
+                512,
+                DEFAULT_TINY_MAX_PROMPT_CHARS as u64,
+            ) as usize;
+            block.block_standard_probes = json_bool(b.get("block_standard_probes"), false);
+            block.skip_official = json_bool(b.get("skip_official"), false);
+            block.status_code = json_u64_clamped(
+                b.get("status_code"),
+                400,
+                499,
+                u64::from(DEFAULT_PROBE_BLOCK_STATUS),
+            ) as u16;
+            block.message = clean_str(b.get("message"), 300, DEFAULT_PROBE_BLOCK_MESSAGE);
+        }
+
         let cache_models = src
             .get("cache_models")
             .and_then(Value::as_array)
@@ -358,6 +449,7 @@ impl HealthProbeConfig {
             google_enabled,
             cache_default,
             match_cfg,
+            block,
         }
     }
 }
@@ -705,6 +797,7 @@ fn inbound_max_tokens(body: &Value) -> u64 {
     let raw = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("max_output_tokens"))
         .or_else(|| {
             body.get("generationConfig")
                 .and_then(|g| g.get("maxOutputTokens"))
@@ -714,6 +807,140 @@ fn inbound_max_tokens(body: &Value) -> u64 {
                 .and_then(|g| g.get("max_output_tokens"))
         });
     json_u64_clamped(raw, 0, u64::MAX, 0)
+}
+
+/// Detects trivial arithmetic connectivity probes such as `1+1=`, `1 + 1 = ?`, `2*3`,
+/// `what is 1+1?`, `calculate 1+1`, `1+1等于几`, `请回答1+1=`.
+pub fn is_arithmetic_probe(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    let normalized = trimmed
+        .to_ascii_lowercase()
+        .replace(['＋', '﹢'], "+")
+        .replace(['－', '﹣', '−'], "-")
+        .replace(['×', '＊'], "*")
+        .replace(['÷', '／'], "/")
+        .replace(['＝'], "=")
+        .replace(['？'], "?");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    static PURE_EXPR_RE: OnceLock<Regex> = OnceLock::new();
+    static EN_ARITH_RE: OnceLock<Regex> = OnceLock::new();
+    static ZH_ARITH_RE: OnceLock<Regex> = OnceLock::new();
+
+    let pure_re = PURE_EXPR_RE.get_or_init(|| {
+        Regex::new(r"^\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*=?\s*\??$").expect("valid pure arith regex")
+    });
+    if pure_re.is_match(&collapsed) {
+        return true;
+    }
+
+    let en_re = EN_ARITH_RE.get_or_init(|| {
+        Regex::new(
+            r#"^(?:please\s+)?(?:just\s+|only\s+)?(?:what\s+is|what's|calculate|compute|solve|eval(?:uate)?|answer|reply(?:\s+with)?|respond(?:\s+with)?|output)\s+\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*=?\s*\??\.?$"#,
+        )
+        .expect("valid EN arith probe regex")
+    });
+    if en_re.is_match(&collapsed) {
+        return true;
+    }
+
+    let zh_re = ZH_ARITH_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:请)?(?:直接|仅|只)?(?:回答|回复|计算|算一下|输出)?\s*\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*(?:等于(?:几|多少)|是多少|=+\s*\??)\s*\??[。！!]*$",
+        )
+        .expect("valid ZH arith probe regex")
+    });
+    zh_re.is_match(&collapsed)
+}
+
+fn preview_probe_text(text: &str) -> String {
+    text.trim().chars().take(64).collect()
+}
+
+/// Evaluates whether an inbound request is a disallowed probe (e.g. `1+1=` arithmetic probes,
+/// tiny `max_tokens` single-turn probes, or optionally standard health probes) and should be
+/// hard-rejected with HTTP 403 before acquiring any upstream account or lease.
+pub fn decide_probe_block(
+    headers: &HeaderMap,
+    body: &Value,
+    routing: &Value,
+    protocol: HealthProbeProtocol,
+    official_traffic: Option<bool>,
+) -> Option<ProbeBlockDecision> {
+    let cfg = HealthProbeConfig::from_routing_json(routing);
+    if !cfg.block.enabled {
+        return None;
+    }
+    if is_health_real_bypass(headers) {
+        return None;
+    }
+
+    let body = unwrap_probe_envelope(body, protocol);
+    if official_traffic == Some(true) {
+        if cfg.block.skip_official {
+            return None;
+        }
+        if protocol == HealthProbeProtocol::AnthropicMessages
+            && detect_warmup_intercept(body, true).is_some()
+        {
+            return None;
+        }
+    }
+
+    if body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return None;
+    }
+
+    let extracted = extract_probe_user_text(body);
+    if extracted.messages != 1 || extracted.users != 1 || extracted.text.trim().is_empty() {
+        return None;
+    }
+
+    let max_tokens = inbound_max_tokens(body);
+    let sys_anth = system_text(body.get("system"));
+    let sys_gem = system_text(body.get("systemInstruction"));
+    let sys_gem_snake = system_text(body.get("system_instruction"));
+    let is_simple_or_no_system = (sys_anth.is_empty() || sys_anth == CC_BANNER)
+        && sys_gem.is_empty()
+        && sys_gem_snake.is_empty();
+
+    let make_decision = |reason: ProbeBlockReason| ProbeBlockDecision {
+        reason,
+        status_code: cfg.block.status_code,
+        message: cfg.block.message.clone(),
+        max_tokens,
+        text_preview: preview_probe_text(&extracted.text),
+    };
+
+    if cfg.block.block_arithmetic
+        && is_arithmetic_probe(&extracted.text)
+        && (is_simple_or_no_system || (max_tokens > 0 && max_tokens <= 32))
+    {
+        return Some(make_decision(ProbeBlockReason::ArithmeticProbe));
+    }
+
+    if cfg.block.block_tiny_max_tokens
+        && max_tokens > 0
+        && max_tokens <= cfg.block.tiny_max_tokens_threshold
+        && extracted.text.chars().count() <= cfg.block.tiny_max_prompt_chars
+    {
+        return Some(make_decision(ProbeBlockReason::TinyMaxTokensProbe));
+    }
+
+    if cfg.block.block_standard_probes
+        && is_health_shape(headers, body, &cfg, protocol, official_traffic)
+    {
+        return Some(make_decision(ProbeBlockReason::StandardProbe));
+    }
+
+    None
 }
 
 fn normalize_probe_text(text: &str) -> String {
@@ -1417,6 +1644,185 @@ mod tests {
         assert_eq!(
             arr_val[0]["candidates"][0]["content"]["parts"][0]["text"],
             "ok"
+        );
+    }
+
+    #[test]
+    fn arithmetic_and_tiny_max_tokens_probes_are_hard_blocked_by_default() {
+        let routing_default = json!({});
+        let headers = HeaderMap::new();
+
+        // 1. Exact customer pattern: `1+1=` with `max_tokens: 4` on Anthropic Messages.
+        let dec = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "1+1="}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+        )
+        .expect("1+1= max_tokens=4 must be blocked");
+        assert_eq!(dec.reason, ProbeBlockReason::ArithmeticProbe);
+        assert_eq!(dec.status_code, 403);
+        assert_eq!(dec.max_tokens, 4);
+
+        // 2. Arithmetic probe with custom system prompt + tiny max_tokens still blocked.
+        let dec_sys = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 4,
+                "system": "You are a helpful assistant.",
+                "messages": [{"role": "user", "content": "1 + 1 = ?"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            Some(true),
+        )
+        .expect("1 + 1 = ? with max_tokens=4 must be blocked even with system & official flag");
+        assert_eq!(dec_sys.reason, ProbeBlockReason::ArithmeticProbe);
+
+        // 3. Chinese arithmetic probe on OpenAI Chat without max_tokens and no system.
+        let dec_zh = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "1+1等于几"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::OpenAiChat,
+            None,
+        )
+        .expect("chinese arithmetic probe must be blocked");
+        assert_eq!(dec_zh.reason, ProbeBlockReason::ArithmeticProbe);
+
+        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is blocked by tiny_max_tokens rule.
+        let dec_tiny = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "say hello"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+        )
+        .expect("tiny max_tokens=4 short prompt must be blocked");
+        assert_eq!(dec_tiny.reason, ProbeBlockReason::TinyMaxTokensProbe);
+
+        // 5. Verified official Claude Code haiku ping (max_tokens=1) is exempted for warmup-intercept.
+        let haiku_ping = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            &routing_default,
+            HealthProbeProtocol::AnthropicMessages,
+            Some(true),
+        );
+        assert!(
+            haiku_ping.is_none(),
+            "official Claude Code haiku warmup ping must not be hard-blocked"
+        );
+
+        // 6. x-kin-health-real: 1 bypasses probe block.
+        let mut bypass_headers = HeaderMap::new();
+        bypass_headers.insert(HEALTH_REAL_HEADER, HeaderValue::from_static("1"));
+        assert!(
+            decide_probe_block(
+                &bypass_headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4,
+                    "messages": [{"role": "user", "content": "1+1="}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none()
+        );
+
+        // 7. Legitimate multi-turn or tool-bearing requests are never blocked.
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4,
+                    "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                    "messages": [{"role": "user", "content": "1+1="}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4096,
+                    "system": "You are a math tutor.",
+                    "messages": [{"role": "user", "content": "1+1="}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none()
+        );
+
+        // 8. block_standard_probes=true rejects standard `ping`/`hi` probes with 403.
+        let routing_strict = json!({
+            "health_probe": {
+                "block": {
+                    "enabled": true,
+                    "block_standard_probes": true,
+                    "status_code": 403
+                }
+            }
+        });
+        let dec_std = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "ping"}]
+            }),
+            &routing_strict,
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+        )
+        .expect("standard probe must be blocked when block_standard_probes=true");
+        assert_eq!(dec_std.reason, ProbeBlockReason::StandardProbe);
+        assert_eq!(dec_std.status_code, 403);
+
+        // 9. Explicit block.enabled=false disables all hard-blocking.
+        let routing_off = json!({
+            "health_probe": { "block": { "enabled": false } }
+        });
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4,
+                    "messages": [{"role": "user", "content": "1+1="}]
+                }),
+                &routing_off,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none()
         );
     }
 }

@@ -657,16 +657,17 @@ impl FailoverRunner {
         // A disabled legacy converter must reject even a probe-shaped prompt.
         let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
             && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
-        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
-        // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
-        // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
-        if !panel_diagnostics
-            && !conversion_disabled
+        // Step 1c1d: Probe hard-block guard (`health_probe.block`) + cached health-probe
+        // short-circuit (`health_probe.cache_default`), executed BEFORE routing gates and
+        // scheduler lease acquisition so probes never touch upstream accounts.
+        let need_probe_eval = !panel_diagnostics
             && previous_metadata.is_none()
-            && hp_cfg.cache_default.enabled
-            && hp_cfg.intercept_unofficial
-            && ctx.api_key.allows_model(&facts.requested_model)
-        {
+            && (hp_cfg.block.enabled
+                || (!conversion_disabled
+                    && hp_cfg.cache_default.enabled
+                    && hp_cfg.intercept_unofficial
+                    && ctx.api_key.allows_model(&facts.requested_model)));
+        if need_probe_eval {
             let mut official_for_probe =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
                     .then_some(true);
@@ -697,17 +698,37 @@ impl FailoverRunner {
                     }
                 }
             }
-            if let Some(outcome) = self.try_short_circuit_health_probe(
-                ctx,
-                &parsed_inbound,
-                &facts,
-                log_cfg,
-                device_for_probe.as_deref(),
-                &routing_snap.raw,
-                official_for_probe,
-                started_at,
-            ) {
-                return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+            if hp_cfg.block.enabled {
+                if let Some(outcome) = self.try_block_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &routing_snap.raw,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
+            }
+            if !conversion_disabled
+                && hp_cfg.cache_default.enabled
+                && hp_cfg.intercept_unofficial
+                && ctx.api_key.allows_model(&facts.requested_model)
+            {
+                if let Some(outcome) = self.try_short_circuit_health_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &routing_snap.raw,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
             }
         }
 
