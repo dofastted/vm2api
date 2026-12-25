@@ -24,6 +24,7 @@ use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};
 use crate::clock::{Clock, SystemClock};
 use crate::daily_gate::DailySessionLedger;
+use crate::daily_image_gate::DailyImageLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::PoisonWindow;
@@ -314,6 +315,7 @@ pub struct SchedulerEngine {
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
+    daily_image_ledger: DailyImageLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
@@ -373,6 +375,7 @@ impl SchedulerEngine {
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            daily_image_ledger: DailyImageLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -669,6 +672,15 @@ impl SchedulerEngine {
         }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
+        let daily_tz = self
+            .config
+            .load()
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+            .unwrap_or_else(|| CompactString::const_new("UTC"));
+        self.daily_image_ledger.prune_expired(now, &daily_tz);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();

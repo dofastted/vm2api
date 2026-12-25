@@ -132,7 +132,7 @@ pub trait Helpers: Send + Sync {
 /// `rust`, `none` or `unknown`), `not_attempted` (after a failure), `not_forwarding` (a Go helper
 /// that was already broken, left alone), `unknown` (could not tell what is running, or what a
 /// Rust one should run; left alone),
-/// `kept_go` (the configured engine is Go). Exits that run the current program or nothing are not
+/// `kept_go` (the configured custom program is a Go one). Exits that run the current program or nothing are not
 /// listed. Only a failed switch makes `ok` false: an exit that was broken beforehand must not fail
 /// every upgrade.
 pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {

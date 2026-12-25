@@ -332,6 +332,7 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/quota/exhaustion_guard_stop", json!(0.95)),
         ("/inference/prewarm_enabled", json!(false)),
         ("/codex/quota/daily_session_limit", json!(0)),
+        ("/codex/quota/daily_image_limit", json!(0)),
         ("/codex/quota/new_session_ratio", json!(0.0)),
         ("/gemini/default_google_search", json!(true)),
         ("/failover/max_request_mib", json!(32)),

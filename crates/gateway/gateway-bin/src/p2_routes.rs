@@ -58,7 +58,7 @@ pub(crate) use image_params::split_multipart_form;
 use image_params::{
     CodexImageStreamEvidence, body_has_gif_data_url, canonicalize_gemini_image_model,
     forward_codex_image_quota_headers, is_gemini_routed_image_model,
-    normalize_gemini_image_outbound_body,
+    normalize_gemini_image_outbound_body, payload_image_count,
 };
 pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 

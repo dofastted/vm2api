@@ -1878,7 +1878,13 @@ prepare_gemini_host() (
     err "Gemini 宿主目录必须由 root 拥有且不可由其他用户写入: ${host_dir}"
     return 1
   fi
-  local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
+  local host_egress="${host_dir}/bin/kin-egress"
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ] && [ ! -f "${staging}/deploy/payload.json" ] &&
+    ! fetch_gemini_host_file "$tag" "$mode" deploy/payload.json "${staging}/deploy/payload.json"; then
+    err "无法获取 ${tag} 的 deploy/payload.json；请检查网络或本地源码"
+    return 1
+  fi
+  local default_manifest_sha="" default_pubkey_sha=""
   if [ "$use_default" = 1 ]; then
     for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
       if [ ! -f "${staging}/${file}" ] && ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1906,16 +1912,11 @@ d = data.get("geminiDefaultLinuxAmd64") or {}
 assets = d.get("assets") or {}
 m = (assets.get("manifest.json") or {}).get("sha256") or ""
 p = (assets.get("crag-license-public.pem") or {}).get("sha256") or ""
-e = ""
-for f in data.get("files") or []:
-    if isinstance(f, dict) and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress":
-        e = f.get("sha256") or ""
-        break
 hex64 = lambda v: v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) else ""
-print(hex64(m), hex64(p), hex64(e))
+print(hex64(m), hex64(p))
 PY
     )" || pin_meta=""
-    read -r default_manifest_sha default_pubkey_sha pinned_egress_sha <<< "$pin_meta"
+    read -r default_manifest_sha default_pubkey_sha <<< "$pin_meta"
     # Verify that an existing CRAG installation actually trusts the pinned default issuer key
     # before treating it as default-managed; custom-signed payloads must never be overwritten.
     if [ "$installed" = 1 ] && [ -n "$default_pubkey_sha" ] &&
@@ -2000,17 +2001,11 @@ PY
   elif [ -n "$existing_public_key" ] && [ -f "$existing_public_key" ]; then
     public_key_path="$existing_public_key"
   fi
+  # The unit keeps the exit helper it points at; the host copy itself is brought to this
+  # release's pin below.
   local egress_path="${INSTALL_DIR}/bin/kin-egress"
-  if [ "$existing_egress" = "${host_dir}/bin/kin-egress" ] && [ -x "${host_dir}/bin/kin-egress" ] && [ ! -L "${host_dir}/bin/kin-egress" ]; then
-    if [ ! -x "$egress_path" ] || [ -L "$egress_path" ] ||
-      { [ -n "$pinned_egress_sha" ] && python3 - "${host_dir}/bin/kin-egress" "$egress_path" "$pinned_egress_sha" <<'PY'
-import hashlib, sys
-h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-raise SystemExit(0 if h(sys.argv[1]) == sys.argv[3] and h(sys.argv[2]) != sys.argv[3] else 1)
-PY
-      }; then
-      egress_path="${host_dir}/bin/kin-egress"
-    fi
+  if [ "$existing_egress" = "$host_egress" ] && [ -x "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    egress_path="$host_egress"
   fi
   local crag_host_dir="${crag_data_dir}/crag-gemini-subscription/public"
   sed -e "s|@INSTALL_DIR@/data/crag-gemini-subscription/public|${crag_host_dir}|g" \
@@ -2167,12 +2162,76 @@ PY
     fi
   fi
 
+  # Bring the host copy of the exit helper to this release's pin, taking the bytes from the
+  # install copy. Its previous file is kept beside it until the service has restarted.
+  local egress_prev=""
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    if [ -e /var/lib/vm2api-gemini/maintenance.pending ] || [ -L /var/lib/vm2api-gemini/maintenance.pending ]; then
+      warn "Gemini 维护任务未完成；本次不更新宿主出口程序，请在面板恢复后重试 prepare-gemini"
+    else
+      local egress_rc=0
+      python3 - "${staging}/deploy/payload.json" "${INSTALL_DIR}/bin/kin-egress" "$host_egress" <<'PY' || egress_rc=$?
+import hashlib, json, os, sys, tempfile
+payload, source, target = sys.argv[1:]
+with open(payload, "rb") as handle:
+    files = json.load(handle).get("files") or []
+pins = [f for f in files if isinstance(f, dict)
+        and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress"]
+if len(pins) != 1:
+    raise SystemExit(3)
+
+def pinned(path):
+    try:
+        if os.path.islink(path):
+            return None
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    ok = len(data) == pins[0].get("size") and hashlib.sha256(data).hexdigest() == pins[0].get("sha256")
+    return data if ok else None
+
+if pinned(target) is not None:
+    os.chmod(target, 0o755)
+    raise SystemExit(0)
+data = pinned(source)
+if data is None:
+    raise SystemExit(3)
+previous = target + ".prev"
+if os.path.lexists(previous):
+    os.unlink(previous)
+fd, temporary = tempfile.mkstemp(prefix=".kin-egress.", dir=os.path.dirname(target))
+try:
+    with os.fdopen(fd, "wb") as handle:
+        os.fchmod(handle.fileno(), 0o755)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.link(target, previous)
+    os.replace(temporary, target)
+finally:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+raise SystemExit(10)
+PY
+      case "$egress_rc" in
+        0) ;;
+        10) egress_prev="${host_egress}.prev" ;;
+        3) warn "${INSTALL_DIR}/bin/kin-egress 与 ${tag} 的钉住值不符；保留 Gemini 宿主现有的出口程序；控制面换到新版本（蓝绿为 bg-deploy 接管）后请再执行 prepare-gemini" ;;
+        *) err "无法更新 Gemini 宿主出口程序 ${host_egress}"; return 1 ;;
+      esac
+    fi
+  fi
+
   local unit_backup=""
-  if [ -n "$swapped_old" ] && [ -f "$unit" ]; then
+  if { [ -n "$swapped_old" ] || [ -n "$egress_prev" ]; } && [ -f "$unit" ]; then
     unit_backup="${staging}/vm2api-gemini.service.prev"
     cp -p -- "$unit" "$unit_backup" || unit_backup=""
   fi
-  install -m 644 "${staging}/vm2api-gemini.service" "$unit" || return 1
+  if ! install -m 644 "${staging}/vm2api-gemini.service" "$unit"; then
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress"
+    return 1
+  fi
   if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
     if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
       python3 - "$swapped_old" "$current" <<'PY' || true
@@ -2187,17 +2246,22 @@ if libc.renameat2(-100, os.fsencode(old_dir), -100, os.fsencode(cur_dir), 2) != 
     os.rename(bak, old_dir)
 PY
       rm -rf -- "$swapped_old"
-      if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
-        install -m 644 "$unit_backup" "$unit" || true
-        systemctl daemon-reload || true
-        systemctl restart vm2api-gemini.service || true
-      fi
+    fi
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress" || true
+    if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
+      install -m 644 "$unit_backup" "$unit" || true
+      systemctl daemon-reload || true
+      systemctl restart vm2api-gemini.service || true
     fi
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi
   if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
     rm -rf -- "$swapped_old"
+  fi
+  if [ -n "$egress_prev" ]; then
+    rm -f -- "$egress_prev"
+    ok "Gemini 宿主出口程序已按 ${tag} 更新"
   fi
 
   if [ -n "$source" ] || [ "$installed" = 1 ]; then
