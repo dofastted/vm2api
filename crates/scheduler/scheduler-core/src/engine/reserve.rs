@@ -508,6 +508,11 @@ impl SchedulerEngine {
             && slot.is_none()
             && self.config.load().config_version() != snap.config_version()
         {
+            // After both local replans, leave this candidate unreserved. The
+            // normal pool queue scans the current snapshot on entry and wake.
+            if budget.queue_on_snapshot_change && matches!(auth, Authorization::Local) {
+                return Ok(None);
+            }
             if let Authorization::Shared(permit, capacity) = auth {
                 budget.carried = Some(ReplanPermit {
                     node: cand.node_key.clone(),

@@ -1236,10 +1236,13 @@ impl SchedulerEngine {
         let mut waited = Duration::ZERO;
         let mut queue_deadline = None;
         let mut refreshed = false;
+        let mut spill_waited = false;
         let mut carried = None;
         loop {
             let mut probes = SelectionProbeBudget {
                 carried: carried.take(),
+                spill_waited,
+                queue_on_snapshot_change: spill_waited && refreshed,
                 ..Default::default()
             };
             let round = self.plan_round(
@@ -1258,7 +1261,7 @@ impl SchedulerEngine {
                 &mut probes,
             );
             let result = match queue_deadline.or(req_deadline) {
-                Some(deadline) if board.is_some() || refreshed => {
+                Some(deadline) if board.is_some() || refreshed || spill_waited => {
                     tokio::time::timeout_at(deadline, round)
                         .await
                         .map_err(|_| ScheduleError::PoolExhausted {
@@ -1281,16 +1284,20 @@ impl SchedulerEngine {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
                     request_id = %req.request_id, count = probes.deferred_seats);
             }
-            // A configuration change need not be followed by a release event.
-            // Re-authorize once on the latest snapshot with the original deadline.
+            // The local home wait can span many syncs. Replan once after that
+            // wait, keeping the ordinary single refresh for a race during selection.
+            let just_waited = probes.spill_waited && !spill_waited;
             if probes.snapshot_changed
-                && !refreshed
+                && (just_waited || !refreshed)
                 && req.api_key_scope.image_model_ids.is_none()
                 && queue_deadline
                     .or(req_deadline)
                     .is_none_or(|d| tokio::time::Instant::now() < d)
             {
-                refreshed = true;
+                if !just_waited {
+                    refreshed = true;
+                }
+                spill_waited = probes.spill_waited;
                 carried = probes.carried.take();
                 tracing::debug!(target: "gateway_execution::replan", request_id = %req.request_id);
                 continue;
@@ -2145,7 +2152,7 @@ impl SchedulerEngine {
                                         explain.note(AffinityWhy::SessionSpillBusy, &cand.node_key);
                                     }
                                     SessionOverflowPolicy::WaitThenSpill => {
-                                        if wait_ms > 0 && !dry_run {
+                                        if wait_ms > 0 && !dry_run && !probe_budget.spill_waited {
                                             if let Some(slot) = self
                                                 .wait_single_node_queue(
                                                     cur_pool,
@@ -2184,6 +2191,20 @@ impl SchedulerEngine {
                                                     t_total,
                                                     event_kind,
                                                 ));
+                                            }
+                                            probe_budget.spill_waited = true;
+                                            // Even a pool with no previous peers may now have one.
+                                            probe_budget.snapshot_changed =
+                                                req.api_key_scope.image_model_ids.is_none()
+                                                    && self.config.load().config_version()
+                                                        != snap.config_version();
+                                            if probe_budget.snapshot_changed
+                                                || remaining_deadline_ms(req_deadline) == Some(0)
+                                            {
+                                                return Err(ScheduleError::PoolExhausted {
+                                                    retry_after_sec: Some(1),
+                                                    explain: Box::new(explain),
+                                                });
                                             }
                                         }
                                         skip_machine_stage = true;
