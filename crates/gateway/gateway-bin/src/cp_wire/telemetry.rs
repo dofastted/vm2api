@@ -742,6 +742,36 @@ mod health_probe_update_tests {
     }
 
     #[test]
+    fn the_request_limit_is_what_the_kernel_reports_or_its_slots() {
+        let limit = |health: Value| {
+            health_probe_update("claude_vm:vm1", DataPath::Direct, &health)["runtime_max_concurrency"]
+                .clone()
+        };
+        // kin-kernel runs one request per slot and reports no limit of its own.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":2,"memory":{"native_host":{"slots":3}}})),
+            json!(3)
+        );
+        // CRAG lowers its own limit under memory pressure.
+        assert_eq!(
+            limit(
+                json!({"ok":true,"ready_slots":2,"runnable_capacity":3,"effective_max_builders":1})
+            ),
+            json!(1)
+        );
+        // CRAG before 6.0.3 has no such limit, only how many requests it can run now.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":2,"capacity":4,"runnable_capacity":3})),
+            json!(3)
+        );
+        // The CLI is restarting: its slots are not known.
+        assert_eq!(
+            limit(json!({"ok":true,"ready_slots":0,"memory":{"ready_slots":0}})),
+            Value::Null
+        );
+    }
+
+    #[test]
     fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
         // Full kernel: healthy, not recovering, cli process alive, zero free slots.
         let kept = json!({
