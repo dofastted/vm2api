@@ -776,6 +776,53 @@ pub(crate) mod admin_refresh_tests {
     }
 
     #[tokio::test]
+    async fn clear_drops_a_chatgpt_sign_in_file_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-siwc-clear-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let slot_dir = dir.join("vms").join("vm-c-01");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let cx = make_ctx(&dir, Arc::new(StubCredRt::with_codex(Ok(json!({})))));
+        let vm = json!({
+            "id": "vm-c-01",
+            "platform": "openai",
+            "codex": {
+                "installation_id": "iid",
+                "siwc": { "subject": "user-1", "email": "a@example.invalid" },
+            },
+        });
+        let summary = crate::handlers::slots::summary::summarize_vm(&vm, 0.0);
+        assert_eq!(summary["credential_mode"], json!("siwc"));
+        assert_eq!(summary["siwc"]["subject"], json!("user-1"));
+        assert_eq!(summary["email"], json!("a@example.invalid"));
+        assert_eq!(summary["has_token"], json!(false));
+        assert_eq!(summary["has_refresh"], json!(false));
+        let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
+            unreachable!()
+        };
+        cx.lc.deps.store.write("vm-c-01", &record).unwrap();
+        let file = slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE);
+        std::fs::write(&file, "{}").unwrap();
+
+        let res = super::super::clear::clear_locked(&cx, "vm-c-01", false, None, "admin").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!file.exists());
+        let after = cx.read("vm-c-01").unwrap();
+        assert_eq!(after["codex"].get("siwc"), None);
+        assert_eq!(after["codex"]["installation_id"], json!("iid"));
+        assert_eq!(after["unschedulable"]["reason"], json!("no_credential"));
+        let summary = crate::handlers::slots::summary::summarize_vm(&after, 0.0);
+        assert_eq!(summary["credential_mode"], json!("oauth"));
+        assert_eq!(summary.get("siwc"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn refresh_slot_for_admin_routes_codex_and_claude_slots() {
         let dir = std::env::temp_dir().join(format!(
             "vm2-panel-admin-refresh-{}",

@@ -12,6 +12,7 @@ use super::codex_catalog::{
     is_gpt_series_id, list_gpt_policy_models, list_image_tool_models,
     normalize_gpt_policy_image_tools, normalize_image_tools, seed_gpt_policy,
 };
+use super::codex_siwc::{self, SiwcRuntime};
 use super::vm_codex::{
     CODEX_DEFAULT_USER_AGENT, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ORIGINATOR, CODEX_OAUTH_SCOPE,
     CODEX_OAUTH_TOKEN_URL, codex_user_agent_override, host_proxy_url_for_vm, is_local_egress_proxy,
@@ -236,14 +237,14 @@ struct CodexPkceSession {
     expires_at_ms: i64,
 }
 
-fn random_b64url_32() -> String {
+pub(super) fn random_b64url_32() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn sha256_b64url(input: &str) -> String {
+pub(super) fn sha256_b64url(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
 }
@@ -381,7 +382,7 @@ pub(super) struct OpenAiJwtClaims {
     pub(super) expires_at_ms: Option<i64>,
 }
 
-fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
+pub(super) fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
     proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
         if s.len() >= 9 && s[..9].eq_ignore_ascii_case("socks5://") {
             format!("socks5h://{}", &s[9..])
@@ -716,6 +717,14 @@ pub(super) fn collect_import_candidates<'a>(
     }
 }
 
+fn siwc_document_error() -> CodexCredError {
+    CodexCredError::new(
+        400,
+        "siwc_document",
+        "这是 SIWC 账号文件，不能作为 Codex 凭证导入，请改用 SIWC 上号。",
+    )
+}
+
 fn account_from_tokens(
     source: &Value,
     access: String,
@@ -796,6 +805,9 @@ fn parse_token_list(text: &str, mode: &str) -> Result<ParsedCodexTokens, CodexCr
     }
     if first.starts_with('{') {
         if let Ok(parsed_json) = serde_json::from_str::<Value>(text.trim()) {
+            if codex_siwc::is_siwc_document(&parsed_json) {
+                return Err(siwc_document_error());
+            }
             if is_openai_api_key_only(&parsed_json) {
                 return Err(CodexCredError::new(
                     400,
@@ -836,6 +848,9 @@ pub(super) fn parse_codex_credential_input(
     if mode == "access_token" || mode == "refresh_token" {
         if let Some(s) = input.as_str() {
             return parse_token_list(s, mode);
+        }
+        if codex_siwc::is_siwc_document(input) {
+            return Err(siwc_document_error());
         }
         if contains_claude_secret_field(input) {
             return Err(CodexCredError::new(
@@ -933,6 +948,9 @@ pub(super) fn parse_codex_credential_input(
     let mut candidates = Vec::new();
     collect_import_candidates(doc, "", &mut candidates, 0);
     for (_, candidate) in candidates {
+        if codex_siwc::is_siwc_document(candidate) {
+            return Err(siwc_document_error());
+        }
         if is_openai_api_key_only(candidate) {
             return Err(CodexCredError::new(
                 400,
@@ -1100,6 +1118,8 @@ pub struct GatewaySlotCredRuntime {
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
     /// Held from the duplicate check to the commit of a `skip_existing` import.
     new_account: tokio::sync::Mutex<()>,
+    siwc_sessions: codex_siwc::Sessions,
+    siwc_endpoints: codex_siwc::Endpoints,
     #[cfg(test)]
     token_url_override: Mutex<Option<String>>,
 }
@@ -1116,6 +1136,35 @@ fn clear_old_refresh_error(record: &mut JsObject, refreshed_at: &str) {
     if !newer {
         record.remove("refresh_error");
         record.remove("refresh_error_at");
+    }
+}
+
+pub(super) fn topology_resync(
+    wake: Option<&Arc<Notify>>,
+    store: &Arc<gateway_store::GatewayStore>,
+    reason: &str,
+) {
+    if let Some(wake) = wake {
+        wake.notify_one();
+    }
+    let store = Arc::clone(store);
+    let reason_s = reason.to_owned();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let prefixes = vm2_store::cache::topology_prefixes(&[
+                "vms",
+                "codex_slot_runtime",
+                "scheduler_pools",
+            ]);
+            let _ = store
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some(&reason_s))
+                .await;
+            store
+                .cache
+                .publish_invalidation(&prefixes, Some(&store.db))
+                .await;
+        });
     }
 }
 
@@ -1144,6 +1193,8 @@ impl GatewaySlotCredRuntime {
             codex_per_slot_refresher: None,
             pkce_sessions: Mutex::new(HashMap::new()),
             new_account: tokio::sync::Mutex::new(()),
+            siwc_sessions: Default::default(),
+            siwc_endpoints: Default::default(),
             #[cfg(test)]
             token_url_override: Mutex::new(None),
         }
@@ -1175,28 +1226,29 @@ impl GatewaySlotCredRuntime {
     }
 
     fn trigger_resync(&self, reason: &str) {
-        if let Some(ref wake) = self.resync_wake {
-            wake.notify_one();
+        topology_resync(self.resync_wake.as_ref(), &self.gateway_store, reason);
+    }
+
+    pub(super) fn siwc(&self) -> SiwcRuntime {
+        SiwcRuntime {
+            project_root: self.project_root.clone(),
+            vm_store: Arc::clone(&self.vm_store),
+            routing: Arc::clone(&self.routing),
+            gateway_store: Arc::clone(&self.gateway_store),
+            resync_wake: self.resync_wake.clone(),
+            locks: self.codex_per_slot_refresher.clone(),
+            sessions: self.siwc_sessions.clone(),
+            endpoints: self.siwc_endpoints.clone(),
         }
-        let store = Arc::clone(&self.gateway_store);
-        let reason_s = reason.to_owned();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let prefixes = vm2_store::cache::topology_prefixes(&[
-                    "vms",
-                    "codex_slot_runtime",
-                    "scheduler_pools",
-                ]);
-                let _ = store
-                    .cache
-                    .invalidate_prefixes_async(&prefixes, Some(&reason_s))
-                    .await;
-                store
-                    .cache
-                    .publish_invalidation(&prefixes, Some(&store.db))
-                    .await;
-            });
-        }
+    }
+
+    /// One pass of the `siwc-keepalive` job: `(refreshed, failed)`.
+    pub(crate) async fn siwc_keepalive(
+        &self,
+        now_ms: i64,
+        should_stop: impl Fn() -> bool,
+    ) -> (usize, usize) {
+        self.siwc().keepalive(now_ms, should_stop).await
     }
 
     fn build_http_client(
@@ -1739,6 +1791,9 @@ impl GatewaySlotCredRuntime {
         } else {
             None
         };
+        if replace_credentials {
+            self.siwc().refuse_codex(vm_id)?;
+        }
         let mut connection;
         let mut replacement = None;
         let replacement_version = if replace_credentials {
@@ -2524,6 +2579,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         _proxy_url: &str,
         body: &Value,
     ) -> Result<Value, CodexCredError> {
+        if codex_siwc::is_siwc_flavor(body) {
+            return self.siwc().generate(vm_id, body);
+        }
+        self.siwc().refuse_codex(vm_id)?;
         let now_ms = CpRoutesState::now_ms();
         let state = random_b64url_32();
         let code_verifier = random_b64url_32();
@@ -2619,6 +2678,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
+        if codex_siwc::is_siwc_flavor(body) {
+            return self.siwc().exchange(vm_id, session_id, code).await;
+        }
+        self.siwc().refuse_codex(vm_id)?;
         let now_ms = CpRoutesState::now_ms();
         let session = {
             let mut guard = self.pkce_sessions.lock();
@@ -2755,6 +2818,8 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
+        // Before the exchange below: a refused import must not spend its refresh token.
+        self.siwc().refuse_codex(vm_id)?;
         let mut tokens = parse_codex_import_tokens(body)?;
         if flag(body, "skip_existing") {
             // Before the exchange: spending a refresh token another slot holds logs it out.
@@ -2826,6 +2891,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
+        self.siwc().refuse_codex(vm_id)?;
         let tokens = parse_codex_import_tokens(body)?;
         self.commit_codex_tokens(vm_id, &tokens, "codex-edit", TokenCommit::Replace)
             .await
@@ -2839,6 +2905,11 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .unwrap_or("");
         if vm_id.is_empty() {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
+        }
+
+        // A SIWC credential is unknown to every Codex kernel mode.
+        if self.siwc().holds(vm_id) {
+            return self.siwc().refresh(vm_id).await;
         }
 
         // ABI 2 shared mode: the host kernel is the single writer of the credential and runs the
@@ -2948,7 +3019,7 @@ impl GatewaySlotCredRuntime {
     }
 }
 
-fn credential_proxy(vm: &Value) -> Result<Option<String>, CodexCredError> {
+pub(super) fn credential_proxy(vm: &Value) -> Result<Option<String>, CodexCredError> {
     if is_local_egress_proxy(vm.get("proxy")) {
         return local_egress_url(vm).map(Some).map_err(|code| {
             CodexCredError::new(503, code, "节点 SOCKS5 出口不可用，请检查节点连接")
@@ -3229,7 +3300,7 @@ pub(crate) mod tests {
         (dir, rt, resync_wake)
     }
 
-    fn seed_codex_vm(rt: &GatewaySlotCredRuntime, vm_id: &str, vm_json: Value) {
+    pub(crate) fn seed_codex_vm(rt: &GatewaySlotCredRuntime, vm_id: &str, vm_json: Value) {
         let JsValue::Object(obj) = from_serde(&vm_json) else {
             panic!("vm_json must be object");
         };
@@ -4422,33 +4493,58 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct EmptyFleet;
+    impl gateway_store::FleetSnapshotStore for EmptyFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn read_token_cached(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Err(gateway_store::StoreError::NotFound("none".into()))
+        }
+    }
+
+    /// A runtime with the per-slot credential lock whose SIWC endpoints are a local mock.
+    pub(crate) async fn siwc_runtime(
+        jwks: String,
+        token: String,
+    ) -> (PathBuf, GatewaySlotCredRuntime) {
+        let (dir, base, _wake) = build_test_runtime(json!({})).await;
+        let mut rt = GatewaySlotCredRuntime::new(
+            base.project_root.clone(),
+            Arc::clone(&base.vm_store),
+            Arc::clone(&base.routing),
+            Arc::clone(&base.engine),
+            Arc::clone(&base.codex_supervisor),
+            Arc::clone(&base.gateway_store),
+            base.resync_wake.clone(),
+            Arc::clone(&base.supplier_tags),
+        )
+        .with_codex_per_slot_refresher(Arc::new(
+            crate::wiring::CodexPerSlotRefresher::new(dir.clone(), Arc::new(EmptyFleet), None),
+        ));
+        rt.siwc_endpoints = codex_siwc::Endpoints { jwks, token };
+        (dir, rt)
+    }
+
     #[tokio::test]
     async fn manual_per_slot_refresh_serializes_with_dataplane_refresher_on_shared_lock() {
         use axum::{Router, routing::post};
-        use gateway_store::{FleetSnapshotStore, StoreError};
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct EmptyFleet;
-        impl FleetSnapshotStore for EmptyFleet {
-            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-                Arc::new(gateway_store::RoutingSnapshot::default())
-            }
-            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
-                None
-            }
-            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
-                Vec::new()
-            }
-            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
-                None
-            }
-            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
-                Vec::new()
-            }
-            fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
-                Err(StoreError::NotFound("none".into()))
-            }
-        }
 
         let (dir, base_rt, _wake) = build_test_runtime(json!({})).await;
 

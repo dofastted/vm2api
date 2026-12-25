@@ -92,7 +92,9 @@ function fakePanel() {
     if (path.endsWith('/start')) return { boot: { rust_ok: true } }
     if (path.endsWith('/openai-quota/refresh')) return {}
     if (method === 'DELETE') return void slots.delete(id)
-    return { vm: { has_token: Boolean(slots.get(id)) } }
+    const held = slots.get(id)
+    if (held === 'siwc') return { vm: { has_token: false, siwc: {} } }
+    return { vm: { has_token: Boolean(held) } }
   })
   return { slots, calls, state }
 }
@@ -228,5 +230,15 @@ describe('Codex 批量上号', () => {
     expect([...panel.slots.keys()]).toEqual([kept])
     expect(removed).not.toBe('')
     expect(rows()[0]).toMatchObject({ credentialed: true, vmId: kept })
+  })
+
+  it('清理空槽时保留中途用 SIWC 上号的槽', async () => {
+    const panel = fakePanel()
+    await startOauthBatch(client, 2, null)
+    await settled()
+    const kept = rows()[0].vmId ?? ''
+    panel.slots.set(kept, 'siwc')
+    await removeLeftovers(client)
+    expect([...panel.slots.keys()]).toEqual([kept])
   })
 })

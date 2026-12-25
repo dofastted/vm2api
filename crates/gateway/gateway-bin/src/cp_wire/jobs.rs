@@ -15,6 +15,7 @@
 //!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
 //!   `routing.usage_probe`);
+//! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
 //! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
 //! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
 //!   `role.is_overlap()`);
@@ -905,6 +906,33 @@ pub fn register_usage_probe(
     );
 }
 
+/// `siwc-keepalive` (leader, daily): refreshes ChatGPT sign-in credentials that have not rotated for
+/// 7 days, so the 30-day refresh token never lapses on an idle slot.
+pub fn register_siwc_keepalive(
+    runner: &Arc<JobRunner>,
+    codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
+) {
+    runner.register(
+        JobSpec::leader("siwc-keepalive", Duration::from_secs(24 * 3600))
+            .initial_delay(Duration::from_secs(600))
+            .must_finish(),
+        job(move |ctx| {
+            let codex_cred = Arc::clone(&codex_cred);
+            async move {
+                let now_ms = vm2_jscompat::time::now_millis() as i64;
+                let (refreshed, failed) = codex_cred
+                    .siwc_keepalive(now_ms, || ctx.should_stop())
+                    .await;
+                if refreshed + failed == 0 {
+                    return Ok(JobOutcome::Skipped("not_due".into()));
+                }
+                tracing::info!(refreshed, failed, "SIWC keep-alive pass finished");
+                Ok(JobOutcome::Done)
+            }
+        }),
+    );
+}
+
 /// Inputs of [`register`].
 pub struct JobRegisterInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
@@ -921,6 +949,7 @@ pub struct JobRegisterInputs<'a> {
     pub panel_state: &'a vm2_panel::PanelState,
     pub usage_deps: Arc<vm2_panel::usage::UsageDeps>,
     pub usage_plane: Arc<Usage>,
+    pub codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
     pub backup: Arc<vm2_panel::backup::BackupService>,
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub gemini_plane: &'a GeminiPlane,
@@ -1100,6 +1129,9 @@ pub fn register(
 
     // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
+
+    // ChatGPT sign-in keep-alive (Leader-only, daily).
+    register_siwc_keepalive(runner, i.codex_cred);
 
     // Dashboard usage aggregator (Leader-only, 60 s).
     vm2_panel::aggregator::register_job(
