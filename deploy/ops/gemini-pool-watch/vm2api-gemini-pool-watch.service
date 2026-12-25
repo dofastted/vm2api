@@ -1,8 +1,0 @@
-[Unit]
-Description=vm2api Gemini pool proactive health watch & safe self-healer
-After=network-online.target docker.service
-
-[Service]
-Type=oneshot
-EnvironmentFile=-/opt/vm2api/config/gemini-pool-watch.env
-ExecStart=/usr/bin/python3 /opt/vm2api/bin/gemini-pool-watch.py
