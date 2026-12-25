@@ -1696,6 +1696,12 @@ pub(crate) async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
     });
 
     let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
+    // The tenant owner match only constrains free-roaming (legacy-scope) keys;
+    // explicitly pool-bound keys take their grant from pool membership
+    // (see pool_bound_key_schedules_unowned_members).
+    r.api_key_scope.pool_binding_mode = PoolBindingMode::LegacyScope;
+    r.api_key_scope.default_pool_id = None;
+    r.api_key_scope.allowed_pool_ids = vec![];
     r.api_key_scope.owner_id = Some(CompactString::const_new("tenant_1"));
     r.api_key_scope.strict_tenant_only = true;
     let resp = eng.acquire(r).await.unwrap();
@@ -1705,6 +1711,121 @@ pub(crate) async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
         ExcludeReason::TenantMismatch
     );
     release_ok(&eng, &resp.lease_id);
+}
+
+/// Regression: for an explicitly pool-bound key, pool membership is the grant —
+/// an UNOWNED member slot is no longer silently dropped by the tenant filter.
+/// Aligns with the gateway rule "pool-bound keys authorize membership via the
+/// resolved pool" (attempt_prep).
+pub(crate) async fn pool_bound_key_schedules_unowned_members() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    // Pool contains a single unowned (platform) slot: before the fix this request
+    // was excluded down to zero candidates by TenantMismatch.
+    let shared = node_cfg(
+        "claude_vm:shared",
+        NodeType::ClaudeVm,
+        "shared",
+        Provider::Anthropic,
+        10,
+        4,
+        4,
+    );
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p1"),
+                members: vec![member_cfg(
+                    "claude_vm:shared",
+                    NodeType::ClaudeVm,
+                    "shared",
+                    1,
+                )],
+                ..Default::default()
+            }],
+            nodes: vec![shared],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // base_req is StrictPool-bound by default; owner + strict flag stay set to
+    // prove the pool binding is no longer vetoed by the owner match.
+    let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
+    r.api_key_scope.owner_id = Some(CompactString::const_new("tenant_1"));
+    r.api_key_scope.strict_tenant_only = true;
+    let resp = eng.acquire(r).await.unwrap();
+    assert_eq!(resp.selected_node.node_key, "claude_vm:shared");
+    assert!(
+        resp.explain
+            .excluded
+            .iter()
+            .all(|e| e.reason != ExcludeReason::TenantMismatch)
+    );
+    release_ok(&eng, &resp.lease_id);
+}
+
+/// The pool grant does NOT exempt OWNED members: once a slot is explicitly
+/// assigned (or tenant-transferred) to another user, even a key bound to the
+/// pool keeps failing the owner match — explicit ownership must revoke access.
+pub(crate) async fn pool_bound_key_still_blocked_by_foreign_owned_member() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut foreign = node_cfg(
+        "claude_vm:foreign",
+        NodeType::ClaudeVm,
+        "foreign",
+        Provider::Anthropic,
+        10,
+        4,
+        4,
+    );
+    foreign.owner_id = Some(CompactString::const_new("tenant_b"));
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p1"),
+                members: vec![member_cfg(
+                    "claude_vm:foreign",
+                    NodeType::ClaudeVm,
+                    "foreign",
+                    1,
+                )],
+                ..Default::default()
+            }],
+            nodes: vec![foreign],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
+    r.api_key_scope.owner_id = Some(CompactString::const_new("tenant_a"));
+    let err = eng.acquire(r).await.err().unwrap();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    let env = err.to_envelope();
+    assert_eq!(
+        env.error.explain.unwrap().excluded[0].reason,
+        ExcludeReason::TenantMismatch
+    );
 }
 
 pub(crate) async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {

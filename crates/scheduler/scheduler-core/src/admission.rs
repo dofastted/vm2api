@@ -412,7 +412,7 @@ pub fn image_member_matches(
                 | (ModelFamily::Gemini, NodeType::GeminiEnv, Provider::Google)
         )
         && !owner.trim().is_empty()
-        && !tenant_owner_mismatch(Some(owner), true, node.owner_id.as_deref())
+        && !tenant_owner_mismatch(Some(owner), true, node.owner_id.as_deref(), false)
         && image_rules_match(&node.model_allowlist, ids)
         && image_rules_match(&node.supported_models, ids)
 }
@@ -2383,12 +2383,20 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continue;
         }
 
-        // Tenant isolation
+        // Tenant isolation. An *unowned* member (admin-created slots carry an
+        // empty owner) is platform inventory that strict keys normally may not
+        // touch — but an explicitly pool-bound key carries the operator's grant
+        // for the pools it is bound to, so membership lifts that default deny
+        // (see `pool_membership_is_grant`). A node owned by someone else keeps
+        // the owner match even for bound keys: explicit ownership (incl. tenant
+        // transfer) must be able to revoke access. Pools outside the binding
+        // (e.g. downgrade targets) and legacy-scope keys keep the match everywhere.
         if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
             if tenant_owner_mismatch(
                 Some(req_owner),
                 req.api_key_scope.strict_tenant_only,
                 node.owner_id.as_deref(),
+                pool_membership_is_grant(&req.api_key_scope, &pool.id),
             ) {
                 if collect_explain {
                     excluded.push(ExcludedEntry {
@@ -2710,6 +2718,7 @@ pub fn request_matches_static_node(
         req.api_key_scope.owner_id.as_deref(),
         req.api_key_scope.strict_tenant_only,
         node.owner_id.as_deref(),
+        pool_membership_is_grant(&req.api_key_scope, &pool.id),
     ) {
         return false;
     }
@@ -2746,18 +2755,53 @@ pub fn request_matches_static_node(
 
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
 
+/// An explicitly pool-bound key carries the operator's authorization *for the
+/// pools it is bound to*: the admin curated those pools' members and bound the
+/// key, so within a bound pool membership lifts the default deny on UNOWNED
+/// members. Admin-created slots carry an empty `owner_user_id` while admin-
+/// created API keys carry one, so for such pairs the strict-tenant owner match
+/// can never succeed and the member is silently dropped from scheduling.
+/// Mirrors the gateway's own scope rule "pool-bound keys authorize membership
+/// via the resolved pool".
+///
+/// The grant is deliberately narrow: it never applies to nodes OWNED by someone
+/// else (explicit ownership, incl. tenant transfer, must be able to revoke
+/// access), to pools OUTSIDE the explicit binding (e.g. a JEV downgrade target
+/// exempted from the strict-pool whitelist — cross-tenant nodes there must stay
+/// unreachable), or to free-roaming legacy keys.
+#[inline]
+fn pool_membership_is_grant(scope: &scheduler_proto::ApiKeyScope, pool_id: &str) -> bool {
+    if scope.pool_binding_mode != PoolBindingMode::StrictPool
+        || (scope.allowed_pool_ids.is_empty() && scope.default_pool_id.is_none())
+    {
+        return false;
+    }
+    // The gateway normalizes default_pool_id into allowed_pool_ids
+    // (resolve_scheduler_pool_scope); the double lookup only guards the
+    // irregular empty-allowed-with-default shape.
+    scope.allowed_pool_ids.iter().any(|p| p == pool_id)
+        || scope.default_pool_id.as_deref() == Some(pool_id)
+}
+
 #[inline]
 fn tenant_owner_mismatch(
     req_owner: Option<&str>,
     strict_tenant_only: bool,
     node_owner: Option<&str>,
+    unowned_granted_by_pool: bool,
 ) -> bool {
     let Some(req_owner) = req_owner.filter(|s| !s.is_empty()) else {
         return false;
     };
     match node_owner.filter(|s| !s.is_empty()) {
+        // Owned node: ownership is explicit (and tenant transfer must be able to
+        // revoke access), so a pool binding never exempts the match.
         Some(no) => no != req_owner,
-        None => req_owner != PLATFORM_OWNER_SENTINEL && strict_tenant_only,
+        // Unowned node = platform inventory: denied for strict keys by default,
+        // but an explicit pool binding (operator-granted) lifts the deny.
+        None => {
+            !unowned_granted_by_pool && req_owner != PLATFORM_OWNER_SENTINEL && strict_tenant_only
+        }
     }
 }
 

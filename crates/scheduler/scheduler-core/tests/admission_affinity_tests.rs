@@ -129,6 +129,17 @@ async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
 }
 
 #[tokio::test]
+async fn pool_bound_key_schedules_unowned_members() {
+    admission_affinity::overflow_fallback_and_prompt::pool_bound_key_schedules_unowned_members()
+        .await;
+}
+
+#[tokio::test]
+async fn pool_bound_key_still_blocked_by_foreign_owned_member() {
+    admission_affinity::overflow_fallback_and_prompt::pool_bound_key_still_blocked_by_foreign_owned_member().await;
+}
+
+#[tokio::test]
 async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
     admission_affinity::overflow_fallback_and_prompt::required_runtime_capabilities_filters_and_recovers_via_telemetry().await;
 }
