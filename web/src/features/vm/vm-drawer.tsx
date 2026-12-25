@@ -36,6 +36,7 @@ import {
   slotCodeOf,
   slotCustomName,
   slotListName,
+  vmHasAccount,
 } from '@/lib/vm-kind'
 import {
   credExpiry,
@@ -1057,7 +1058,7 @@ function AccountSection({ vm, now }: { vm: Vm; now: number }) {
                     credEndpointLabel(credEndpointOf(vm)),
                     type === 'apikey'
                       ? 'API Key'
-                      : type === 'oauth'
+                      : type === 'oauth' || type === 'siwc'
                         ? null
                         : credTypeLabel(type),
                   ]
@@ -1065,12 +1066,14 @@ function AccountSection({ vm, now }: { vm: Vm; now: number }) {
                     .join(' · ')}
             </Item>
             <Item label='令牌'>
-              Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
-              {vm.has_refresh ? '已绑定' : '-'}
+              Access {vmHasAccount(vm) ? '已写入' : '-'} · Refresh{' '}
+              {vm.has_refresh || vm.siwc ? '已绑定' : '-'}
             </Item>
             <Item label='凭证过期'>
               <StatusMark tone={credExpiry(vm)} />
-              <span className='ve-3'>{fmtExpiresAt(vm.expires_at)}</span>
+              <span className='ve-3'>
+                {fmtExpiresAt(vm.siwc ? vm.siwc.expires_at : vm.expires_at)}
+              </span>
             </Item>
           </>
         )}
@@ -1288,7 +1291,7 @@ export function VmDrawerBody({
       {!readOnly && lead ? <HealthSection vm={vm} /> : null}
       {vm.gemini ? (
         <GeminiSection vm={vm} now={now} />
-      ) : isCodexVm(vm) ? (
+      ) : vm.siwc ? null : isCodexVm(vm) ? (
         <OpenAiSection vm={vm} now={now} />
       ) : (
         <ClaudeSection vm={vm} now={now} />

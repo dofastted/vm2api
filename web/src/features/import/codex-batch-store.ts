@@ -175,9 +175,9 @@ async function removeEmptySlot(key: string): Promise<boolean> {
   const vmId = rowOf(key)?.vmId
   if (!vmId) return true
   const { vm } = await api<{
-    vm?: { has_token?: boolean; has_refresh?: boolean }
+    vm?: { has_token?: boolean; has_refresh?: boolean; siwc?: object }
   }>(vmPath(vmId, '?refresh=1'))
-  if (vm?.has_token || vm?.has_refresh) {
+  if (vm?.has_token || vm?.has_refresh || vm?.siwc) {
     patch(key, {
       credentialed: true,
       auth: undefined,

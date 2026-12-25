@@ -247,11 +247,26 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
+/** SIWC 槽只有「已上号」和「要重新授权」两种状态，都不参与调度。 */
+export function siwcTone(vm: Vm | undefined): StatusTone | null {
+  if (!vm?.siwc) return null
+  const [key, text, cls] =
+    vm.siwc.refresh_error === 'reauth_required'
+      ? (['bad', 'SIWC · 需重新授权', 'bad'] as const)
+      : (['off', 'SIWC · 已上号，不参与调度', 'off'] as const)
+  return { key, text, label: text, cls }
+}
+
 function transportFailTone(): StatusTone {
   return { cls: 'caution', key: 'caution', text: '探测失败', label: '探测失败' }
 }
 
 export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
+  // access token 一小时到期，用时再刷新；只有授权失效才算凭证坏了。
+  if (vm.siwc)
+    return vm.siwc.refresh_error === 'reauth_required'
+      ? { cls: 'bad', key: 'bad', text: '需重新授权', ms: null }
+      : { cls: 'ok', key: 'ok', text: '有效', ms: null }
   if (!vm.has_token)
     return { cls: 'none', key: 'none', text: '无凭证', ms: null }
   const worker = vm.worker_credential || {}
@@ -550,6 +565,8 @@ function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
 }
 
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  const siwc = siwcTone(vm)
+  if (siwc) return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {
     const blocked = enforcedBlockedTone(vm, v)
@@ -687,6 +704,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
  */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
   if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
+  if (vm?.siwc) return credExpiry(vm)
   const base = accountStatus(vm)
   // 休息时段同理是调度意图（排班），不是凭证状态。
   if (base.key !== 'off' && base.key !== 'rest') return base
@@ -721,7 +739,7 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
  * 仅停用、无凭证、死票、不可调度归「不可用」。
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
-  if (!vm) return 'unavailable'
+  if (!vm || vm.siwc) return 'unavailable'
   const v = enforcedVerdictView(vm)
   if (v) {
     if (v.availability === 'unavailable') return 'unavailable'
@@ -1038,6 +1056,8 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  const siwc = siwcTone(vm)
+  if (siwc) return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {
     const blocked = enforcedBlockedTone(vm, v)

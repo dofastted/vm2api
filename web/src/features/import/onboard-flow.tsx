@@ -8,7 +8,8 @@ import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
-import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
+import { isCodexVm, isHostRuntimeVm, vmHasAccount } from '@/lib/vm-kind'
+import { siwcTone } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -133,7 +134,7 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
       label: '账号',
       value: vm.email || (
         <span className='text-muted-foreground'>
-          {vm.has_token ? '已导入' : '未导入'}
+          {vmHasAccount(vm) ? '已导入' : '未导入'}
         </span>
       ),
     },
@@ -365,7 +366,7 @@ export function OnboardFlow() {
   })
 
   const vms: Vm[] = dash.data?.vms || []
-  const empty = vms.filter((v) => !v.has_token)
+  const empty = vms.filter((v) => !vmHasAccount(v))
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
   const current = pinned || vms.find((v) => v.id === vmId) || null
   const activeId = pinned ? pinnedId : current ? vmId : ''
@@ -377,7 +378,7 @@ export function OnboardFlow() {
       ? 1
       : !hasProxy
         ? 2
-        : current.has_token
+        : vmHasAccount(current)
           ? 4
           : 3
   const step = backTo != null && backTo < natural ? backTo : natural
@@ -388,7 +389,8 @@ export function OnboardFlow() {
 
   // 选中的槽被别处导入了凭证 / 被删了，就从选中态退出来。
   // pinned 分支放行：换票成功的那一刻本槽正好会从 empty 里消失。
-  const stillEmpty = !!vmId && vms.some((v) => v.id === vmId && !v.has_token)
+  const stillEmpty =
+    !!vmId && vms.some((v) => v.id === vmId && !vmHasAccount(v))
   useEffect(() => {
     if (pinnedId) return
     if (vmId && !stillEmpty) setVmId('')
@@ -528,7 +530,7 @@ export function OnboardFlow() {
         ? '新建一台'
         : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
-    3: pinned || current?.has_token ? current?.email || '已导入' : null,
+    3: pinned || vmHasAccount(current) ? current?.email || '已导入' : null,
     4: pinned
       ? isCodexVm(pinned) || credType !== 'oauth'
         ? running
@@ -695,13 +697,13 @@ export function OnboardFlow() {
         <Step
           n={3}
           step={step}
-          done={!!pinned || !!current?.has_token}
+          done={!!pinned || vmHasAccount(current)}
           title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
           lead={
             !current || !hasProxy
               ? '出口绑好后在这里换票：Cookie、授权链接或官方 Claude Code。'
               : isCodexVm(current)
-                ? 'Codex OAuth 或账号文件（auth.json）。不要用 Setup Token / Console Key。'
+                ? 'Codex OAuth、账号文件（auth.json），或用 ChatGPT 登录（SIWC）。不要用 Setup Token / Console Key。'
                 : 'Cookie、授权链接或官方 Claude Code，都经刚绑的出口。成功后留在本页看初装。'
           }
         >
@@ -761,7 +763,11 @@ export function OnboardFlow() {
                 </div>
               </div>
 
-              {isCodexVm(pinned) ? (
+              {pinned.siwc ? (
+                <p className='text-xs text-muted-foreground'>
+                  {siwcTone(pinned)?.text}
+                </p>
+              ) : isCodexVm(pinned) ? (
                 <p className='text-xs text-muted-foreground'>
                   {isHostRuntimeVm(pinned)
                     ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'

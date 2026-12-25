@@ -22,8 +22,11 @@ const GeminiEnvironments = lazy(() =>
 const CodexBatch = lazy(() =>
   import('./codex-batch').then((m) => ({ default: m.CodexBatch }))
 )
+const SiwcBatch = lazy(() =>
+  import('./siwc-batch').then((m) => ({ default: m.SiwcBatch }))
+)
 
-const ADMIN_TABS = ['gemini', 'codex']
+const ADMIN_TABS = ['gemini', 'codex', 'siwc']
 
 export function ImportPage() {
   const me = useQuery(meQueryOptions())
@@ -51,6 +54,8 @@ export function ImportPage() {
     }
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
+  // 打开过就不卸载：切走再回来，已生成的授权链接还在。
+  const [siwcVisited, setSiwcVisited] = useState(false)
   const dash = useQuery({
     ...dashboardQueryOptions(),
     enabled: onboardMounted,
@@ -64,6 +69,7 @@ export function ImportPage() {
         value={activeTab}
         onValueChange={(nextTab) => {
           if (nextTab === 'onboard') setOnboardVisited(true)
+          if (nextTab === 'siwc') setSiwcVisited(true)
           setSelected({ requested, tab: nextTab })
         }}
         className='max-w-6xl gap-6'
@@ -72,6 +78,7 @@ export function ImportPage() {
           <TabsTrigger value='onboard'>上线一台</TabsTrigger>
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
+          {isAdmin ? <TabsTrigger value='siwc'>SIWC 批量</TabsTrigger> : null}
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
         {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
@@ -123,6 +130,27 @@ export function ImportPage() {
                 }
               >
                 <CodexBatch />
+              </Suspense>
+            ) : null}
+          </TabsContent>
+        ) : null}
+        {isAdmin ? (
+          <TabsContent
+            value='siwc'
+            forceMount={siwcVisited || undefined}
+            className='data-[state=inactive]:hidden'
+          >
+            {siwcVisited ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <SiwcBatch />
               </Suspense>
             ) : null}
           </TabsContent>
