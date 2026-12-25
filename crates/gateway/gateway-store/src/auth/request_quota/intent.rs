@@ -6,6 +6,20 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+/// Microseconds on this process's monotonic clock. Only values logged by one
+/// process are comparable; they order events when the wall clock is stepped.
+pub(super) fn mono_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+pub(super) fn log_durable(op_id: &str, began_us: u64) {
+    tracing::debug!(target:"gateway_dispatch::intent_durable", %op_id, began_us, mono_us=mono_us());
+}
+
 pub(in crate::auth) enum Checkout {
     Single(Client),
     Shared(Arc<Group>, String),
@@ -203,6 +217,7 @@ async fn commit(
     ops: &[&str],
     schedulers: &[&str],
 ) -> Result<(Vec<tokio_postgres::Row>, bool), StoreError> {
+    let began = mono_us();
     let setup =
         tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
     let update = async {
@@ -226,5 +241,10 @@ async fn commit(
         Err(_) => true,
     };
     tracing::debug!(target:"gateway_dispatch::intent_batch",size=rows.len(),uncertain);
+    if !uncertain {
+        for row in &rows {
+            log_durable(row.get(0), began);
+        }
+    }
     Ok((rows, uncertain))
 }

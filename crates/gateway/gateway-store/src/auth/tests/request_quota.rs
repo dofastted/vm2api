@@ -1,6 +1,8 @@
 use super::*;
 use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
 
+#[path = "quota_faults.rs"]
+mod faults;
 #[path = "quota_topology.rs"]
 mod topology;
 
@@ -17,6 +19,11 @@ async fn fixture() -> Option<IsolatedPgSchema> {
     .unwrap();
     db.batch_execute(include_str!(
         "../../../../../../migrations/063_request_recovery.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute(include_str!(
+        "../../../../../../migrations/067_request_commit_order.sql"
     ))
     .await
     .unwrap();
@@ -406,10 +413,7 @@ async fn peer_recovers_committed_terminal_after_failed_apply_and_expired_claim()
 async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
     const CHILD: &str = "VM2_TEST_CHILD_QUOTA_SCHEMA";
     if let Ok(url) = std::env::var(CHILD) {
-        assert!(
-            url.starts_with("postgres://postgres@127.0.0.1:")
-                && url.contains("search_path%3Dt_reqhold_")
-        );
+        assert!(crate::db::test_pg::is_loopback(&url) && url.contains("search_path%3Dt_reqhold_"));
         let pool = crate::build_pg_pool(&url, 2).unwrap();
         let a = GatewayAuthStore::new(
             StoreDatabase::Postgres(pool.clone()),
@@ -453,7 +457,7 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
         std::process::exit(42);
     }
     let pg = fixture().await.expect("isolated PG required");
-    assert!(pg.url.starts_with("postgres://postgres@127.0.0.1:"));
+    assert!(crate::db::test_pg::is_loopback(&pg.url));
     // The child takes the production cold-snapshot path before flushing.
     pg.pool
         .get()
@@ -2373,6 +2377,277 @@ async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
         .unwrap()
         .unwrap();
     drop(next);
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+async fn blocked_on_row(pg: &IsolatedPgSchema, table: &str) {
+    let db = pg.pool.get().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !db
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND query LIKE '%'||$1||'%' AND pid<>pg_backend_pid())",
+                &[&table],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("statement never waited");
+}
+
+#[tokio::test]
+async fn reservation_and_settlement_do_not_wait_for_each_other() {
+    let Some(pg) = fixture().await else { return };
+    let mut db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'")
+        .await
+        .unwrap();
+    // A settlement holds the row across its COMMIT. It has not freed anything
+    // yet, so the reservation must succeed without waiting and without excess.
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute("UPDATE api_keys SET quota_requests_used=quota_requests_used+1 WHERE id='k'")
+        .await
+        .unwrap();
+    let held = tokio::time::timeout(
+        Duration::from_secs(1),
+        store(&pg).prepare_request("k", "beside-settlement", true),
+    )
+    .await
+    .expect("settlement must not stall a reservation")
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        store(&pg)
+            .prepare_request("k", "third", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop((held, db));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn limit_cut_waits_for_an_open_reservation() {
+    let Some(pg) = fixture().await else { return };
+    let mut a = pg.pool.get().await.unwrap();
+    let b = pg.pool.get().await.unwrap();
+    a.batch_execute("UPDATE api_keys SET quota_requests=3 WHERE id='k'")
+        .await
+        .unwrap();
+    let tx = a.transaction().await.unwrap();
+    tx.batch_execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:k',0));
+         SELECT 1 FROM api_keys WHERE id='k' FOR KEY SHARE;
+         INSERT INTO request_quota_holds(op_id,api_key_id,request_id,hold_xid)
+         VALUES ('req:a','k','a',pg_current_xact_id()),('req:b','k','b',pg_current_xact_id())",
+    )
+    .await
+    .unwrap();
+    let cut = tokio::spawn(async move {
+        b.execute("UPDATE api_keys SET quota_requests=1 WHERE id='k'", &[])
+            .await
+    });
+    blocked_on_row(&pg, "SET quota_requests=1").await;
+    tx.commit().await.unwrap();
+    let err = cut.await.unwrap().unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "23514");
+    drop(a);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn row_locking_gateway_cannot_overdraw_beside_a_new_one() {
+    let Some(pg) = fixture().await else { return };
+    let mut new = pg.pool.get().await.unwrap();
+    let mut old = pg.pool.get().await.unwrap();
+    let tx = new.transaction().await.unwrap();
+    tx.batch_execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:k',0));
+         SELECT 1 FROM api_keys WHERE id='k' FOR KEY SHARE;
+         INSERT INTO request_quota_holds(op_id,api_key_id,request_id,hold_xid)
+         VALUES ('req:new','k','new',pg_current_xact_id())",
+    )
+    .await
+    .unwrap();
+    // The previous protocol, verbatim: row lock, then a counting INSERT whose
+    // snapshot cannot contain the open transaction above.
+    let peer = tokio::spawn(async move {
+        let tx = old.transaction().await.unwrap();
+        tx.execute("SELECT 1 FROM api_keys WHERE id='k' FOR NO KEY UPDATE", &[])
+            .await
+            .unwrap();
+        let n = tx
+            .execute(
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
+                 SELECT 'req:old'||r,k.id,'old','peer',clock_timestamp()+interval '30 seconds'
+                 FROM api_keys k CROSS JOIN generate_series(1,2) r
+                 WHERE k.id='k' AND r+(SELECT count(*) FROM request_quota_holds WHERE api_key_id='k')
+                       <= k.quota_requests-COALESCE(k.quota_requests_used,0)",
+                &[],
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        n
+    });
+    blocked_on_row(&pg, "req:old").await;
+    tx.commit().await.unwrap();
+    assert_eq!(peer.await.unwrap(), 0, "both gateways took the last unit");
+    assert_eq!(live_op(&pg).await.as_deref(), Some("req:new"));
+    // Alone it still gets its unit, with the same causal evidence.
+    for sql in [
+        "DELETE FROM request_quota_holds",
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
+         VALUES ('req:solo','k','solo','peer',clock_timestamp()+interval '30 seconds')",
+        "UPDATE request_quota_holds SET prepare_until=NULL,dispatch_intent_at=clock_timestamp(),
+                scheduler_request_id='s' WHERE op_id='req:solo'",
+    ] {
+        assert_eq!(new.execute(sql, &[]).await.unwrap(), 1);
+    }
+    let proven: bool = new
+        .query_one(
+            "SELECT pg_visible_in_snapshot(hold_xid,intent_snapshot) FROM request_quota_holds",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(proven);
+    drop(new);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn both_intent_paths_record_that_the_hold_was_already_committed() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'")
+        .await
+        .unwrap();
+    let batched = auth
+        .reserve_for_dispatch("k", "batched", "s-batched", true)
+        .await
+        .unwrap()
+        .unwrap();
+    let (single, checkout) = auth
+        .prepare_request("k", "single", true)
+        .await
+        .unwrap()
+        .unwrap();
+    single.arm_request_impl(checkout, "s-single").await.unwrap();
+    let rows = db
+        .query(
+            "SELECT hold_xid<>intent_xid AND pg_visible_in_snapshot(hold_xid,intent_snapshot)
+                    AND NOT pg_visible_in_snapshot(intent_xid,intent_snapshot)
+                    AND pg_xact_status(hold_xid)='committed' AND pg_xact_status(intent_xid)='committed'
+             FROM request_quota_holds WHERE api_key_id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.get::<_, bool>(0)));
+    drop((batched, single, db));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn forged_or_premature_intents_are_rejected_by_the_database() {
+    let Some(pg) = fixture().await else { return };
+    let mut db = pg.pool.get().await.unwrap();
+    let hold = "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
+                VALUES ('req:x','k','x','me',clock_timestamp()+interval '30 seconds',pg_current_xact_id());";
+    let arm =
+        "UPDATE request_quota_holds SET prepare_until=NULL,dispatch_intent_at=clock_timestamp(),
+               scheduler_request_id='s' WHERE op_id='req:x';";
+    let violates = |err: tokio_postgres::Error| {
+        assert_eq!(err.code().unwrap().code(), "23514", "{err:?}");
+    };
+    // Intent inside the reservation's own transaction.
+    violates(
+        db.batch_execute(&format!("BEGIN;{hold}{arm}COMMIT"))
+            .await
+            .unwrap_err(),
+    );
+    db.batch_execute("ROLLBACK").await.unwrap();
+    // An uncommitted hold is invisible to a peer: nothing to arm.
+    let peer = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute(hold).await.unwrap();
+    assert_eq!(peer.execute(arm, &[]).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+    // Evidence cannot be omitted, borrowed from the wrong snapshot, or rewritten
+    // to a hold which that snapshot had not seen.
+    assert_eq!(peer.execute(arm, &[]).await.unwrap(), 1);
+    for forged in [
+        "intent_xid=NULL,intent_snapshot=NULL",
+        "intent_xid=hold_xid",
+        "hold_xid=pg_current_xact_id()",
+        "intent_snapshot=pg_snapshot(hold_xid::text||':'||hold_xid::text||':')",
+    ] {
+        violates(
+            peer.execute(
+                &format!("UPDATE request_quota_holds SET {forged} WHERE op_id='req:x'"),
+                &[],
+            )
+            .await
+            .unwrap_err(),
+        );
+    }
+    drop((db, peer));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn administrator_lock_is_not_starved_by_continuous_reservations() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET quota_requests=0 WHERE id='k'")
+        .await
+        .unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut load = tokio::task::JoinSet::new();
+    for gateway in 0..2 {
+        let (auth, stop) = (store(&pg), stop.clone());
+        load.spawn(async move {
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let held = auth
+                    .prepare_request("k", &format!("load-{gateway}"), true)
+                    .await
+                    .unwrap();
+                assert!(held.is_some());
+                n += 1;
+            }
+            n
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..20 {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            db.query_one("SELECT 1 FROM api_keys WHERE id='k' FOR UPDATE", &[]),
+        )
+        .await
+        .expect("administrator starved")
+        .unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    while let Some(n) = load.join_next().await {
+        assert!(n.unwrap() > 0);
+    }
+    drop(db);
     released(&pg).await;
     pg.cleanup().await;
 }

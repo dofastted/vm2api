@@ -635,3 +635,197 @@ async fn check_replan(fail: bool, shrink: bool) {
     });
     assert_eq!(board.releases.load(Ordering::Relaxed), 2);
 }
+
+/// A full board with one line per node. `open` holds the only nodes with a unit.
+#[derive(Default)]
+struct LineBoard {
+    events: Option<broadcast::Sender<NodeKey>>,
+    hinted_full: bool,
+    open: parking_lot::Mutex<Vec<NodeKey>>,
+    turns: Arc<parking_lot::Mutex<Vec<NodeKey>>>,
+    lines: Arc<parking_lot::Mutex<Vec<Vec<NodeKey>>>>,
+    claims: parking_lot::Mutex<Vec<(NodeKey, u64, bool)>>,
+    releases: Arc<AtomicUsize>,
+}
+
+struct LineWait {
+    turns: Arc<parking_lot::Mutex<Vec<NodeKey>>>,
+    lines: Arc<parking_lot::Mutex<Vec<Vec<NodeKey>>>>,
+}
+
+impl crate::execution::ExecutionWait for LineWait {
+    fn update(&mut self, _: &[NodeKey]) {
+        unreachable!("the scheduler must say which nodes are full");
+    }
+    fn retry_ready(&self, node: &NodeKey) -> bool {
+        // As on the real board, only nodes in the line wait for a turn.
+        let queued = self.lines.lock().last().is_some_and(|l| l.contains(node));
+        !queued || self.turns.lock().contains(node)
+    }
+    fn update_full(&mut self, blocked: &[NodeKey], full: &[NodeKey]) {
+        assert!(full.iter().all(|n| blocked.contains(n)));
+        self.lines.lock().push(full.to_vec());
+    }
+    fn ticket(&self) -> u64 {
+        7
+    }
+    fn take_turns(&mut self) -> Vec<NodeKey> {
+        std::mem::take(&mut self.turns.lock())
+    }
+}
+
+impl ExecutionBoard for LineBoard {
+    fn shares_queue(&self) -> bool {
+        true
+    }
+    fn prefer_alternative(&self, _: &NodeKey, _: u32) -> bool {
+        self.hinted_full
+    }
+    fn waiter(&self) -> Option<Box<dyn crate::execution::ExecutionWait + '_>> {
+        Some(Box::new(LineWait {
+            turns: self.turns.clone(),
+            lines: self.lines.clone(),
+        }))
+    }
+    fn claim<'a>(&'a self, _: &'a NodeKey, _: u32) -> Claim<'a> {
+        unreachable!("the ticket must reach the board")
+    }
+    fn claim_waiting<'a>(
+        &'a self,
+        node: &'a NodeKey,
+        _: u32,
+        _: u32,
+        _: &'a str,
+        ticket: u64,
+        offered: bool,
+    ) -> Claim<'a> {
+        Box::pin(async move {
+            self.claims.lock().push((node.clone(), ticket, offered));
+            let mut open = self.open.lock();
+            let Some(at) = open.iter().position(|n| n == node) else {
+                return Ok(None);
+            };
+            open.remove(at);
+            Ok(Some(Box::new(Permit {
+                releases: self.releases.clone(),
+                ack: None,
+                fail: false,
+            }) as Box<dyn ExecutionPermit>))
+        })
+    }
+    fn listen(&self) -> broadcast::Receiver<NodeKey> {
+        self.events.as_ref().unwrap().subscribe()
+    }
+}
+
+fn many_nodes(count: usize) -> BootstrapRequest {
+    let mut cfg = two_vms(false, false);
+    let snap = &mut cfg.config_snapshot;
+    snap.pools[0].queue_wait_ms = 2_000;
+    snap.pools[0].queue_max = 2;
+    for i in 2..count {
+        let mut node = snap.nodes[0].clone();
+        node.node_id = format!("N{i}").into();
+        node.node_key = format!("claude_vm:N{i}").into();
+        let mut member = snap.pools[0].members[0].clone();
+        member.node_id = node.node_id.clone();
+        member.node_key = node.node_key.clone();
+        snap.pools[0].members.push(member);
+        snap.nodes.push(node);
+    }
+    cfg
+}
+
+#[tokio::test]
+async fn full_board_queues_for_every_compatible_node_and_uses_the_one_offered() {
+    for hinted_full in [false, true] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(many_nodes(100));
+        let events = broadcast::channel(8).0;
+        let board = Arc::new(LineBoard {
+            events: Some(events.clone()),
+            hinted_full,
+            ..Default::default()
+        });
+        engine.install_execution_board(board.clone()).unwrap();
+        let mut req = request("A", "new", None);
+        req.no_queue = false;
+        let mut waiter = Box::pin(engine.acquire(req));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(waiter.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        let line = board.lines.lock().last().unwrap().clone();
+        assert_eq!(line.len(), 100, "hinted={hinted_full}");
+        let probed: Vec<NodeKey> = board.claims.lock().drain(..).map(|c| c.0).collect();
+        assert!(probed.len() <= crate::engine::SELECTION_PROBE_LIMIT);
+        // The offered node lies beyond the probe limit of the first round.
+        let offer = line.iter().find(|n| !probed.contains(n)).unwrap().clone();
+        board.open.lock().push(offer.clone());
+        board.turns.lock().push(offer.clone());
+        events.send(offer.clone()).unwrap();
+        let lease = tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+            .await
+            .expect("an offered unit must be used")
+            .unwrap();
+        assert_eq!(lease.selected_node.node_key, offer);
+        assert!(board.claims.lock().contains(&(offer, 7, true)));
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        assert_eq!(board.releases.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_offer_this_gateway_cannot_use_is_handed_back() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = many_nodes(2);
+    cfg.config_snapshot.pools[0].members.truncate(1);
+    cfg.config_snapshot.nodes.truncate(1);
+    let node = cfg.config_snapshot.nodes[0].node_key.clone();
+    engine.bootstrap(cfg);
+    let events = broadcast::channel(8).0;
+    let board = Arc::new(LineBoard {
+        events: Some(events.clone()),
+        ..Default::default()
+    });
+    board.open.lock().push(node.clone());
+    engine.install_execution_board(board.clone()).unwrap();
+    let held = engine.acquire(request("A", "a", None)).await.unwrap();
+    let mut req = request("B", "b", None);
+    req.no_queue = false;
+    let mut waiter = Box::pin(engine.acquire(req));
+    for offered in [false, true] {
+        if offered {
+            board.turns.lock().push(node.clone());
+            events.send(node.clone()).unwrap();
+        }
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(waiter.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        let expected = if offered { vec![] } else { vec![node.clone()] };
+        assert_eq!(*board.lines.lock().last().unwrap(), expected);
+    }
+    assert_eq!(board.claims.lock().len(), 1, "full locally: nothing to ask");
+    // The local release still wakes it, and the board decides as always.
+    board.open.lock().push(node.clone());
+    engine.release(ReleaseRequest {
+        lease_id: held.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    events.send(node.clone()).unwrap();
+    let lease = tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.selected_node.node_key, node);
+}
