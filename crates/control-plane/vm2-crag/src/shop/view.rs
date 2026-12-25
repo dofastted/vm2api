@@ -42,7 +42,13 @@ pub fn match_order_path(path: &str, gemini: bool) -> Option<(String, Option<Stri
         return None;
     }
     let allowed: &[&str] = if gemini {
-        &["claim", "resume", "cancel", "apply-renewal"]
+        &[
+            "claim",
+            "resume",
+            "cancel",
+            "apply-renewal",
+            "retry-activation",
+        ]
     } else {
         &[
             "claim",
@@ -111,6 +117,9 @@ pub fn crag_shop_route(method: &str, path: &str) -> Option<&'static str> {
     }
     if !device && method == "GET" && path == format!("{root}/activation-targets") {
         return Some("activation-targets");
+    }
+    if !device && method == "GET" && path == format!("{root}/slots") {
+        return Some("slots");
     }
     if method == "POST" && path == format!("{root}/quote") {
         return Some("quote");
@@ -432,7 +441,13 @@ pub fn is_activation_error_code(v: &str) -> bool {
     {
         return true;
     }
-    for p in ["crag_subscription_", "crag_slot_", "license_", "shop_"] {
+    for p in [
+        "crag_subscription_",
+        "crag_slot_",
+        "gemini_subscription_",
+        "license_",
+        "shop_",
+    ] {
         if let Some(rest) = v.strip_prefix(p) {
             return !rest.is_empty()
                 && rest
@@ -680,50 +695,67 @@ pub fn view(row: &OrderRow, activation_enabled: bool) -> Value {
         r.insert("renewable".into(), Value::Bool(v != 0));
     }
     let active = row.activation_phase == "active";
-    let activation = if row.owner.starts_with("device:") {
-        serde_json::json!({ "state": if active { "active" } else if row.status == "fulfilled" { "ready_to_apply" } else { "awaiting_fulfillment" } })
-    } else if row.activation_vm_id.is_none() {
-        serde_json::json!({ "state": if active { "active" } else { "manual" } })
-    } else {
-        let state = if active {
-            "active"
-        } else if row.activation_next_at.is_none() {
-            "needs_attention"
-        } else if row.status != "fulfilled" {
-            "awaiting_fulfillment"
-        } else if activation_enabled {
-            "activating"
+    let failed = !active && row.activation_error_code.is_some();
+    let mut a = Map::new();
+    let state = if active {
+        "active"
+    } else if row.owner.starts_with("device:") {
+        // The device checkout retries with its own apply action.
+        if row.status == "fulfilled" {
+            "ready_to_apply"
         } else {
-            "needs_attention"
-        };
-        let mut a = Map::new();
-        a.insert("vm_id".into(), opt_s(&row.activation_vm_id));
-        a.insert("state".into(), Value::String(state.into()));
-        if !active {
-            if let Some(c) = row
-                .activation_error_code
-                .as_deref()
-                .filter(|c| is_code_shape(c))
-            {
-                a.insert("error_code".into(), Value::String(c.into()));
-            }
-            if let Some(rc) = row
-                .activation_error_recovery
-                .as_deref()
-                .filter(|r| ACTIVATION_ERROR_RECOVERIES.contains(r))
-            {
-                a.insert("recovery".into(), Value::String(rc.into()));
-            }
-            if let Some(id) = row
-                .activation_request_id
-                .as_deref()
-                .filter(|i| crate::authority::is_authority_request_id(i))
-            {
-                a.insert("authority_request_id".into(), Value::String(id.into()));
-            }
+            "awaiting_fulfillment"
         }
-        Value::Object(a)
+    } else if row.activation_vm_id.is_none() {
+        // A credit that did not reach this host is reported, even while a retry is scheduled.
+        if failed { "needs_attention" } else { "manual" }
+    } else if row.activation_next_at.is_none() {
+        "needs_attention"
+    } else if row.status != "fulfilled" {
+        "awaiting_fulfillment"
+    } else if activation_enabled {
+        "activating"
+    } else {
+        "needs_attention"
     };
+    if row.activation_vm_id.is_some() {
+        a.insert("vm_id".into(), opt_s(&row.activation_vm_id));
+    }
+    a.insert("state".into(), Value::String(state.into()));
+    if !active {
+        if let Some(c) = row
+            .activation_error_code
+            .as_deref()
+            .filter(|c| is_code_shape(c))
+        {
+            a.insert("error_code".into(), Value::String(c.into()));
+        }
+        if let Some(rc) = row
+            .activation_error_recovery
+            .as_deref()
+            .filter(|r| ACTIVATION_ERROR_RECOVERIES.contains(r))
+        {
+            a.insert("recovery".into(), Value::String(rc.into()));
+        }
+        if let Some(id) = row
+            .activation_request_id
+            .as_deref()
+            .filter(|i| crate::authority::is_authority_request_id(i))
+        {
+            a.insert("authority_request_id".into(), Value::String(id.into()));
+        }
+    }
+    // `retryable`: `retry-activation` (device checkout: `apply`) can be sent now.
+    let retryable = if row.activation_vm_id.is_some() {
+        activation_enabled && state == "needs_attention"
+    } else {
+        failed
+    };
+    a.insert("retryable".into(), Value::Bool(retryable));
+    if failed {
+        a.insert("next_retry_at".into(), opt_i(row.activation_next_at));
+    }
+    let activation = Value::Object(a);
     r.insert("activation".into(), activation);
     Value::Object(r)
 }

@@ -74,6 +74,7 @@ const SHOP_ROUTES: &[(Method, &str)] = &[
     ),
     (Method::Get, "/api/panel/crag-shop/plans"),
     (Method::Post, "/api/panel/crag-shop/quote"),
+    (Method::Get, "/api/panel/crag-shop/slots"),
 ];
 
 const GEMINI_SHOP_ROUTES: &[(Method, &str)] = &[
@@ -93,6 +94,10 @@ const GEMINI_SHOP_ROUTES: &[(Method, &str)] = &[
     (
         Method::Post,
         "/api/panel/gemini/crag-shop/orders/:id/resume",
+    ),
+    (
+        Method::Post,
+        "/api/panel/gemini/crag-shop/orders/:id/retry-activation",
     ),
     (Method::Get, "/api/panel/gemini/crag-shop/plans"),
     (Method::Post, "/api/panel/gemini/crag-shop/quote"),

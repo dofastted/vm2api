@@ -33,6 +33,8 @@ pub struct SubPaths {
     pub intent_file: PathBuf,
     pub roster_intent_file: PathBuf,
     pub deferred_release_file: PathBuf,
+    /// Slots that gave their seat back when they stopped (`seats`).
+    pub released_file: PathBuf,
     pub marker: PathBuf,
 }
 
@@ -55,6 +57,7 @@ impl SubPaths {
             intent_file: private_dir.join("redeem.json"),
             roster_intent_file: private_dir.join("roster.json"),
             deferred_release_file: private_dir.join("deleted-slots.json"),
+            released_file: private_dir.join("released-seats.json"),
             data_dir: data,
             base,
             public_dir,

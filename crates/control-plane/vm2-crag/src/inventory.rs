@@ -27,6 +27,8 @@ pub struct Physical {
     /// running / stopped / missing / paused / restarting / …
     pub state: String,
     pub restart_disabled: bool,
+    /// `State.StartedAt` of a running container, ms.
+    pub started_at: Option<i64>,
 }
 
 /// What a probe reports for one slot.
@@ -648,6 +650,19 @@ impl RuntimeInventory {
             vms: entries.into_iter().map(|(id, _, e)| (id, e)).collect(),
             raw,
         })
+    }
+
+    /// When a running slot's container was started (ms); `None` when it is not confirmed running.
+    pub async fn running_since(&self, vm: &Value) -> Option<i64> {
+        let seen = tokio::time::timeout(
+            Duration::from_millis(CONTAINER_TIMEOUT_MS),
+            self.probe.observe(vm),
+        )
+        .await;
+        match seen {
+            Ok(Ok(p)) if p.state == "running" => p.started_at,
+            _ => None,
+        }
     }
 
     /// `confirmReclaimableStop(vm)`: missing, or stopped with restart disabled.

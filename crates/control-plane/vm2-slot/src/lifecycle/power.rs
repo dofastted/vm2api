@@ -406,6 +406,7 @@ impl SlotLifecycle {
         if let Some(p) = &pending {
             self.auto_close_cancelled(&vm, id, p, "manual_stop", actor);
         }
+        self.deps.runtime.release_stopped_seat(&vm).await;
         let mut ev = JsObject::new();
         ev.set("slotId", id);
         ev.set("provider", Self::provider_of(&vm));

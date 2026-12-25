@@ -66,6 +66,7 @@ pub const ROUTES: &[RouteSpec] = &[
         .done(),
     get("/api/panel/crag-shop/plans").public().done(),
     post("/api/panel/crag-shop/quote").same_origin().done(),
+    get("/api/panel/crag-shop/slots").done(),
     get("/api/panel/crag-subscription").done(),
     post("/api/panel/crag-subscription/claim-by-order")
         .same_origin()
@@ -106,6 +107,9 @@ pub const ROUTES: &[RouteSpec] = &[
         .same_origin()
         .done(),
     post("/api/panel/gemini/crag-shop/orders/:id/resume")
+        .same_origin()
+        .done(),
+    post("/api/panel/gemini/crag-shop/orders/:id/retry-activation")
         .same_origin()
         .done(),
     get("/api/panel/gemini/crag-shop/plans").public().done(),

@@ -1,7 +1,8 @@
 //! The shop's leader-only polling loops (server.mjs:3475-3510) as vm2-jobs tasks, with Node's
 //! cadence: activation every 2 s (only while auto-activation is on), order expiry every 60 s
 //! (CRAG and Gemini shops), catalog warm-up every 5 minutes (not under `KIN_CRS_MOCK=1`), each
-//! first run immediately. One order per tick, single-flight (a tick during a run is dropped, as
+//! first run immediately. Unpinned orders are followed every 3 s until the credit is on this host
+//! (CRAG and Gemini shops). One order per tick, single-flight (a tick during a run is dropped, as
 //! Node's `processing` / `expiring` flags do), and the activation lease (120 s) bounds a run.
 //! The host-subscription expiry refresh (15 s, `refreshExpiredEntitlement`) is registered here
 //! too because Node starts it in the same block.
@@ -12,11 +13,12 @@ use std::time::Duration;
 use vm2_jobs::{JobCtx, JobFuture, JobOutcome, JobRunner, JobSpec};
 
 pub const ACTIVATION_EVERY: Duration = Duration::from_secs(2);
+pub const CREDIT_EVERY: Duration = Duration::from_secs(3);
 pub const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 pub const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 pub const SUBSCRIPTION_REFRESH_EVERY: Duration = Duration::from_secs(15);
 
-/// Register the shop loops. `gemini` is the Gemini shop (expiry + warm only).
+/// Register the shop loops. `gemini` is the Gemini shop (credit sync, expiry and warm-up).
 pub fn register(
     runner: &Arc<JobRunner>,
     crag: Arc<ShopService>,
@@ -70,6 +72,30 @@ pub fn register(
         );
     }
     if !crs_mock {
+        let shops = shops.clone();
+        runner.register(
+            JobSpec::leader("crag_shop_credit_sync", CREDIT_EVERY)
+                .initial_delay(Duration::ZERO)
+                .timeout(Duration::from_secs(super::ACTIVATION_LEASE as u64 + 30)),
+            move |_ctx: JobCtx| -> JobFuture {
+                let shops = shops.clone();
+                Box::pin(async move {
+                    let mut failed = None;
+                    for s in &shops {
+                        if let Err(e) = s.poll_credit().await {
+                            tracing::warn!(target: "crag-shop", code = %e.code, "credit sync deferred");
+                            failed = Some(e.code);
+                        }
+                    }
+                    match failed {
+                        Some(c) => Err(c),
+                        None => Ok(JobOutcome::Done),
+                    }
+                })
+            },
+        );
+    }
+    if !crs_mock {
         runner.register(
             JobSpec::leader("crag_shop_catalog_warm", WARM_EVERY)
                 .initial_delay(Duration::ZERO)
@@ -109,6 +135,32 @@ pub fn register_subscription_refresh(
                     return Err(e.code);
                 }
                 Ok(JobOutcome::Done)
+            })
+        },
+    );
+}
+
+/// Seats follow the slots without anyone opening the panel: stopped CRAG slots give theirs back,
+/// new rights go to running CRAG slots without a license. The pass runs detached: cutting a
+/// rights change short (leader handover) would leave the subscription marked busy.
+pub fn register_seat_settlement(
+    runner: &Arc<JobRunner>,
+    sub: Arc<crate::subscription::HostSubscription>,
+) {
+    runner.register(
+        JobSpec::leader("crag_subscription_seats", SUBSCRIPTION_REFRESH_EVERY)
+            .initial_delay(Duration::ZERO),
+        move |_ctx: JobCtx| -> JobFuture {
+            let sub = Arc::clone(&sub);
+            Box::pin(async move {
+                match tokio::spawn(async move { sub.settle_seats().await }).await {
+                    Ok(Ok(())) => Ok(JobOutcome::Done),
+                    Ok(Err(e)) => {
+                        tracing::warn!(target: "crag-subscription", code = %e.code, "seat settlement deferred");
+                        Err(e.code)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             })
         },
     );
@@ -603,5 +655,276 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The CRAG shop over a real order table and a host whose Authority the test controls.
+    struct Shop {
+        shop: Arc<crate::shop::ShopService>,
+        runner: Arc<JobRunner>,
+        world: Arc<crate::subscription::testkit::World>,
+        clock: Arc<crate::env::ManualClock>,
+        /// Order status at the supplier.
+        paid: Arc<Mutex<&'static str>>,
+        admin: deadpool_postgres::Pool,
+        schema: String,
+        dir: PathBuf,
+    }
+
+    struct Supplied(Arc<Mutex<&'static str>>);
+
+    impl crate::fetch::Fetch for Supplied {
+        fn fetch(
+            &self,
+            request: crate::fetch::FetchRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::fetch::FetchResponse, crate::fetch::FetchError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let id = request.url.rsplit('/').next().unwrap().to_string();
+            let body = json!({
+                "order_id": id, "sku": "launch", "term": "1m", "amount_minor": 100,
+                "slot_limit": 2, "status": *self.0.lock().unwrap(), "created_at": 1,
+                "payment_method": "alipay", "direct_credit": true,
+            });
+            Box::pin(async move {
+                Ok(crate::fetch::FetchResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: body.to_string().into_bytes(),
+                })
+            })
+        }
+    }
+
+    struct Panel;
+
+    impl crate::shop::ShopAuth for Panel {
+        fn is_current_admin(&self, _: &crate::shop::view::ShopRequest) -> bool {
+            false
+        }
+        fn is_activation_admin(&self, owner: Option<&str>) -> bool {
+            owner == Some("panel:admin")
+        }
+        fn allow_device_request(&self) -> bool {
+            true
+        }
+        fn panel_cookie_secure(&self, _: &crate::shop::view::ShopRequest) -> bool {
+            true
+        }
+    }
+
+    impl Shop {
+        async fn open(name: &str) -> Option<Self> {
+            let base = gateway_store::test_pg_url()?;
+            let schema = format!("crag_{name}_{}", std::process::id());
+            let admin = gateway_store::build_pg_pool(&base, 1).unwrap();
+            let sql =
+                format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE; CREATE SCHEMA \"{schema}\"");
+            admin
+                .get()
+                .await
+                .unwrap()
+                .batch_execute(&sql)
+                .await
+                .unwrap();
+            let sep = if base.contains('?') { '&' } else { '?' };
+            let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+            vm2_store::migrations::apply_migrations(
+                &gateway_store::StoreConfig {
+                    database_url: Some(url.clone()),
+                    ..Default::default()
+                },
+                &vm2_store::migrations::MigrateOptions {
+                    source: vm2_store::migrations::MigrationSource::Embedded,
+                    lock_scope: vm2_store::migrations::LockScope::Schema,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let (world, sub, clock, dir) = crate::subscription::testkit::World::new(name, vec![]);
+            // Checkout makes the receipt key before it stores an order.
+            crate::shop::receipt::load_order_receipt_key(&dir, sub.env(), async { false })
+                .await
+                .unwrap();
+            let paid = Arc::new(Mutex::new("pending"));
+            let shop = crate::shop::ShopService::new(
+                crate::shop::ShopConfig::crag(dir.clone(), None, false),
+                sub.env().clone(),
+                crate::shop::repo::ShopRepo::new(gateway_store::build_pg_pool(&url, 2).unwrap()),
+                crate::shop::supplier::Supplier::new(
+                    Arc::new(Supplied(paid.clone())),
+                    "https://supplier.test",
+                    "",
+                    sub.env(),
+                )
+                .unwrap(),
+                sub,
+                Arc::new(Panel),
+            );
+            let role = vm2_core::role::RoleCell::new(vm2_core::role::Role::Leader);
+            let runner = JobRunner::new(
+                tokio::runtime::Handle::current(),
+                role.subscribe(),
+                Duration::ZERO,
+            );
+            super::register(&runner, shop.clone(), None, false);
+            Some(Self {
+                shop,
+                runner,
+                world,
+                clock,
+                paid,
+                admin,
+                schema,
+                dir,
+            })
+        }
+
+        async fn order(&self, id: &str) {
+            let sql = format!(
+                "INSERT INTO \"{}\".crag_shop_orders
+                   (order_id, owner, request_id, sku, payment_method, reserved_at)
+                 VALUES ($1, 'panel:u1', $1, 'launch', 'alipay', $2)",
+                self.schema
+            );
+            let now = self.shop_now();
+            let c = self.admin.get().await.unwrap();
+            c.execute(&sql, &[&id, &now]).await.unwrap();
+        }
+
+        fn shop_now(&self) -> i64 {
+            crate::env::Clock::now_ms(&*self.clock) / 1000
+        }
+
+        async fn tick(&self) {
+            let ran = self.runner.trigger("crag_shop_credit_sync").await;
+            assert!(matches!(ran, TriggerResult::Ran(Ok(_))), "{ran:?}");
+        }
+
+        async fn call(&self, user: &str, method: &str, path: &str) -> (u16, Value) {
+            let path = format!("/api/panel/crag-shop/{path}");
+            let request = crate::shop::view::ShopRequest {
+                method: method.into(),
+                query: Vec::new(),
+                headers: vec![
+                    ("sec-fetch-site".into(), "same-origin".into()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                body: b"{}".to_vec(),
+                body_status: None,
+                encrypted: true,
+                api_key_kind: None,
+                panel_user: Some(user.into()),
+                panel_buyer_owner: Some(format!("panel:{user}")),
+                panel_role: None,
+                path: path.clone(),
+            };
+            let route = crate::shop::view::crag_shop_route(method, &path);
+            let r = self.shop.handle(&request, route).await;
+            (r.status, r.body.unwrap())
+        }
+
+        async fn activation(&self, id: &str) -> Value {
+            let (status, body) = self.call("u1", "GET", &format!("orders/{id}")).await;
+            assert_eq!(status, 200, "{body}");
+            body["data"]["activation"].clone()
+        }
+
+        async fn close(self) {
+            let sql = format!("DROP SCHEMA \"{}\" CASCADE", self.schema);
+            let c = self.admin.get().await.unwrap();
+            c.batch_execute(&sql).await.unwrap();
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    const ORDER: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// A paid direct-credit order lands without anyone opening the page. While the Authority does
+    /// not confirm the credit the order is not `active`: it shows why and when it is tried again,
+    /// and the job retries until the rights are on this host.
+    #[tokio::test]
+    async fn paid_direct_credit_lands_in_the_background_and_a_failed_sync_is_not_active() {
+        let Some(s) = Shop::open("credit_job").await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        s.order(ORDER).await;
+        s.world.offline(true);
+        s.tick().await;
+        assert!(s.world.calls().is_empty(), "not paid yet");
+
+        *s.paid.lock().unwrap() = "fulfilled";
+        s.clock.advance(5_000);
+        s.tick().await;
+        let failed = json!({
+            "state": "needs_attention", "error_code": "crag_subscription_authority_unavailable",
+            "retryable": true, "next_retry_at": s.shop_now() + 5,
+        });
+        assert_eq!(s.activation(ORDER).await, failed);
+        let calls = s.world.calls().len();
+        s.tick().await;
+        assert_eq!(s.activation(ORDER).await, failed);
+        assert_eq!(s.world.calls().len(), calls, "not due yet");
+
+        s.world.offline(false);
+        s.clock.advance(5_000);
+        s.tick().await;
+        let e = s.activation(ORDER).await;
+        assert_eq!(e["error_code"], "crag_subscription_credit_missing");
+        assert_eq!(e["next_retry_at"], s.shop_now() + 10);
+
+        s.world.credit(2);
+        s.clock.advance(10_000);
+        s.tick().await;
+        assert_eq!(
+            s.activation(ORDER).await,
+            json!({ "state": "active", "retryable": false })
+        );
+        s.close().await;
+    }
+
+    /// `retry-activation` retries a failed credit at once, for the buyer too; the running-slot
+    /// summary is for administrators.
+    #[tokio::test]
+    async fn failed_direct_credit_is_retried_by_hand() {
+        let Some(s) = Shop::open("credit_retry").await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        s.order(ORDER).await;
+        let retry = format!("orders/{ORDER}/retry-activation");
+        s.world.offline(true);
+        let (status, body) = s.call("u1", "POST", &retry).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (409, &json!("shop_claim_not_ready"))
+        );
+
+        *s.paid.lock().unwrap() = "fulfilled";
+        let (status, body) = s.call("u1", "POST", &retry).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["activation"]["state"], "needs_attention");
+        assert_eq!(body["data"]["activation"]["retryable"], true);
+
+        s.world.offline(false);
+        s.world.credit(2);
+        let (status, body) = s.call("u1", "POST", &retry).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["activation"]["state"], "active");
+
+        let (status, body) = s.call("u1", "GET", "slots").await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (403, &json!("shop_admin_required"))
+        );
+        let (status, body) = s.call("admin", "GET", "slots").await;
+        assert_eq!((status, &body["data"]["available_seats"]), (200, &json!(2)));
+        s.close().await;
     }
 }

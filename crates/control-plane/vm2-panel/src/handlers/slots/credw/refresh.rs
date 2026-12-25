@@ -592,13 +592,23 @@ pub(crate) mod admin_refresh_tests {
         }
     }
 
-    struct NoopRt;
+    #[derive(Default)]
+    pub(crate) struct NoopRt {
+        /// `bind_subscription` of every start.
+        pub(crate) binds: Mutex<Vec<bool>>,
+    }
     impl SlotRuntime for NoopRt {
-        fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+        fn start_ready<'a>(&'a self, _vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
+            self.binds.lock().unwrap().push(opts.bind_subscription);
             Box::pin(async { Boot::default() })
         }
         fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
-            Box::pin(async { Halt::default() })
+            Box::pin(async {
+                Halt {
+                    ok: true,
+                    ..Halt::default()
+                }
+            })
         }
         fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
             Box::pin(async { Reloaded::default() })
@@ -736,6 +746,13 @@ pub(crate) mod admin_refresh_tests {
     }
 
     pub(crate) fn test_lifecycle(dir: &std::path::Path) -> Arc<SlotLifecycle> {
+        test_lifecycle_on(dir, Arc::new(NoopRt::default()))
+    }
+
+    pub(crate) fn test_lifecycle_on(
+        dir: &std::path::Path,
+        runtime: Arc<NoopRt>,
+    ) -> Arc<SlotLifecycle> {
         let root_str = dir.to_string_lossy().to_string();
         let clock = Arc::new(SystemClock);
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
@@ -744,7 +761,7 @@ pub(crate) mod admin_refresh_tests {
             project_root: root_str,
             store,
             trash,
-            runtime: Arc::new(NoopRt),
+            runtime,
             exit: Arc::new(NoopExit),
             mirror: Arc::new(NoopMirror),
             events: Arc::new(NoopSlotEvents),
