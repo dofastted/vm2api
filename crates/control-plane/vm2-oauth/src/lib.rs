@@ -1,12 +1,9 @@
-//! vm2d OAuth (plan.md S7): kin-worker / kin-oauth-auth executors, the panel-owned `credentials.json`,
+//! Gateway OAuth: in-process refresh and queries, kin-oauth-auth login, panel-owned `credentials.json`,
 //! the single-writer credential refresh, the OAuth import flows, usage / reset-credit probes and the
 //! credential lifecycle write interface.
 //!
-//! Hard rule (architecture.md §4.3, D4): this crate never sends a refresh request itself. Every refresh is a
-//! `kin-worker oauth refresh --attempt-guard` process started by [`refresh::RefreshCoordinator`] under the
-//! per-slot serializer and the cross-process host lock; the Go worker then takes `credentials.json.lock` and
-//! keeps the `.refresh-attempt` journal. The crate has no HTTP client dependency, and
-//! `tests/no_self_refresh.rs` fails the build if token-endpoint code appears in `src/`.
+//! [`refresh::RefreshCoordinator`] owns the slot serializer and host lock. The executor holds
+//! `credentials.json.lock` across the exchange and maintains the Go-compatible `.refresh-attempt` journal.
 
 pub mod auth_url;
 pub mod client_sync;

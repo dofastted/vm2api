@@ -13,7 +13,6 @@
  *    or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
  *    must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
  *    (the registry never claims Rust code that is not there).
- *  - Every retained Go module (worker/) must exist.
  *  - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
  *    and every feature dir in web/src/features/ must be accounted for.
  *  - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
@@ -27,7 +26,7 @@ import { fileURLToPath } from 'node:url'
 import { readContract } from './check-contracts.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
-const SHARED_PATH_BUCKETS = ['shared_schema_and_config', 'retained_go']
+const SHARED_PATH_BUCKETS = ['shared_schema_and_config']
 const SCRIPT_BUCKETS = ['retained_python_runtime', 'retained_shell_and_ops', 'repo_tooling_and_ci']
 const SCRIPT_DIRS = ['scripts', 'tools']
 

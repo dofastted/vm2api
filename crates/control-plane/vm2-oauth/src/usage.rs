@@ -1,5 +1,5 @@
 //! Official `/api/oauth/usage` interpretation (oauth/usage-interpret.mjs, all exports) and the worker fallback
-//! fetch (`kin-worker oauth usage`, read-only; the coordinator refreshes first when the grant is due).
+//! fetch (in-process OAuth usage, read-only; the coordinator refreshes first when the grant is due).
 //! The CRAG-kernel-first probe orchestration and the Fable entitlement hop (crs-usage-probe.mjs) stay with the
 //! data plane package.
 
@@ -319,7 +319,7 @@ pub fn compare_usage_interpretations(data: &Value) -> Value {
     })
 }
 
-/// The worker fallback of the usage probe: `kin-worker oauth usage` (read-only, refresh-first when due).
+/// The worker fallback of the usage probe: in-process OAuth usage (read-only, refresh-first when due).
 pub async fn fetch_usage_via_worker(
     coordinator: &RefreshCoordinator,
     slot: &SlotRef,

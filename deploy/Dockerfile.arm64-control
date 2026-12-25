@@ -8,16 +8,6 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a
 ARG RUST_IMAGE=rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
 FROM --platform=linux/amd64 ${AMD64_RUNTIME_IMAGE} AS amd64-runtime
 
-FROM --platform=linux/arm64 golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS helpers
-ENV CGO_ENABLED=0 GOOS=linux GOARCH=arm64
-WORKDIR /src
-COPY worker/go.mod worker/go.sum ./worker/
-RUN cd worker && go mod download
-COPY worker/ ./worker/
-RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
-    && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-worker ./cmd/kin-worker \
-    && CGO_ENABLED=0 GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-slot-gate ./cmd/kin-slot-gate
-
 FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
 RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
@@ -98,7 +88,6 @@ COPY docker/kin-kvm/guest/kin-crag-license ./docker/kin-kvm/guest/kin-crag-licen
 COPY docker/kin-kvm/guest/kin-crag-subscription ./docker/kin-kvm/guest/kin-crag-subscription
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
-COPY --from=helpers /out/amd64/ /opt/vm2api/cluster-bin-amd64/
 # Node slots are linux/amd64. The payload ships the amd64 kin-proxy under the name kin-egress.
 COPY --from=payload /payload/bin/kin-egress /opt/vm2api/cluster-bin-amd64/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli/
@@ -112,7 +101,6 @@ RUN mkdir -p /usr/lib64 \
     && { test -e /lib64 || ln -s usr/lib64 /lib64; }
 COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 # The standard entrypoint refreshes bind-mounted helpers from image-bin on boot.
-COPY --from=helpers /out/kin-worker /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 # The exit proxy also keeps the file name kin-egress: an older exit container restarts onto
@@ -138,12 +126,10 @@ ENV HOST=127.0.0.1 \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
-    KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
     KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

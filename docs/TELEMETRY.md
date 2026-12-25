@@ -8,7 +8,7 @@ existing VMs out.
 Linux Docker and KVM use the existing resident cli-node, supervised by the Rust
 kernel, as the sole upstream sender. macOS native slots report `unsupported`.
 There is no Go telemetry service, watchdog, activity-touch file, or fallback.
-Go remains the credential refresh owner and retains its non-telemetry duties.
+`kin-gateway` owns credential refresh; the repository has no Go module.
 
 ## Ownership and authentication
 
@@ -47,7 +47,7 @@ persistence; generation changes invalidate pending ACKs. The endpoint rejects
 unknown fields, identity, tokens, free-text errors and arbitrary settings.
 
 Initial login and reauthorization remain provisional until the returned grant
-is actually installed. They cannot borrow an old account's token. Go refresh
+is actually installed. They cannot borrow an old account's token. Gateway refresh
 notifications surround actual refresh work below cache/lock checks; cache hits
 and waiters produce no synthetic attempt. Observer failure is secondary to the
 OAuth result and never requests RT replay. Successful import API responses may
@@ -213,10 +213,10 @@ Bootstrap status uses `telemetry_published`, `telemetry_applied`, and
 obsolete Go-only inventory command is removed; alignment uses the native
 publication action rather than broad process kills or automatic enablement.
 
-A rollout requires matching control plane, Go OAuth worker, Rust kernel and cli-node payloads.
-The worker must emit actual OAuth-attempt notifications. Old native
+A rollout requires matching control plane, Rust kernel and cli-node payloads.
+The control plane must emit actual OAuth-attempt notifications. Old native
 binaries without the capability fail readiness explicitly; there is no shim or
-Go restart fallback. Source/build verification is not payload publication or
+process restart fallback. Source/build verification is not payload publication or
 production deployment. Use the private local build instructions before any
 separately authorized rollout, preserve VM storage/identity/credentials, and do
 not replace unrelated working-tree changes.

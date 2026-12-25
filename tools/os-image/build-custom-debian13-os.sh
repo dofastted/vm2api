@@ -416,9 +416,8 @@ EOF
   install -m 0755 -o root -g root "$GUEST_INIT_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-guest-init"
   install -m 0755 -o root -g root "$SLOT_AGENT_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-slot-agent"
   install -m 0755 -o root -g root "$KERNEL_RELAY_SRC" "${ROOTFS_DIR}/usr/local/sbin/kin-kernel-relay"
-  # Delegate Guest OAuth/worker helper binaries to the read-only shared store (zero 9p, zero baked ELF).
+  # Delegate the Guest OAuth helper binary to the read-only shared store (zero 9p, zero baked ELF).
   ln -sfn /opt/kin/store/bin/kin-oauth-auth "${ROOTFS_DIR}/usr/local/bin/kin-oauth-auth"
-  ln -sfn /opt/kin/store/bin/kin-worker "${ROOTFS_DIR}/usr/local/bin/kin-worker"
   # Zero-byte mountpoint placeholders so read-only EROFS rootfs can bind-mount immutable machine-id, resolv.conf & hosts.
   : > "${ROOTFS_DIR}/etc/machine-id"
   : > "${ROOTFS_DIR}/var/lib/dbus/machine-id"

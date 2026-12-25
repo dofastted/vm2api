@@ -1,10 +1,10 @@
 //! The official usage probe of one Claude slot: oauth/crs-usage-probe.mjs (all exports) and
 //! oauth/usage-probe.mjs `probeAccount`, plus the `/internal/oauth/usage` branch of
-//! transport/go-worker-client.mjs `callWorkerGet` (CRAG kernel first, `kin-worker oauth usage` fallback).
+//! transport/go-worker-client.mjs `callWorkerGet` (CRAG kernel first, in-process OAuth usage fallback).
 //!
-//! This crate still has no HTTP client: the three upstream-facing calls are ports ([`UsagePorts`]):
+//! [`UsagePorts`] provides the three upstream-facing calls:
 //! the kernel `GET /internal/v1/oauth/usage` over the slot's `kernel.sock` (vm2d, same headers as Node's
-//! `workerRequest`), `kin-worker oauth usage|profile` (the [`crate::refresh::RefreshCoordinator`] single
+//! `workerRequest`), in-process OAuth usage/profile (the [`crate::refresh::RefreshCoordinator`] single
 //! writer — refresh-first when due, exactly `runSlotOauth`), and the Fable Messages hop through the slot
 //! kernel (`probeFableEntitlement`'s `callRustKernel`).
 //!
