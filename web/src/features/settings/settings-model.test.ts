@@ -58,8 +58,7 @@ const SCHEDULER = words(`strategy reset_priority queue_max queue_timeout_ms
   max_primary_sessions credential_health max_account_switches
   max_accounts_per_request max_total_attempts total_retry_deadline_ms
   max_same_account_retries same_account_retry_delay_ms
-  same_account_retry_max_hop_ms first_byte_timeout_ms stream_idle_timeout_ms
-  websocket_enabled`)
+  same_account_retry_max_hop_ms first_byte_timeout_ms stream_idle_timeout_ms`)
 const SESSION = words(`enabled machine_enabled session_ttl_seconds
   machine_ttl_seconds session_queue_max session_busy_wait_ms
   session_overflow_policy session_queue_timeout_ms sticky_escape_enabled
@@ -89,7 +88,8 @@ const ONLY: Record<VendorId, Record<string, string[]>> = {
   },
   openai: {
     scheduler: words(`max_subagents_per_session account_max_concurrency
-      keep_session_home home_slot_busy_retry_ms home_slot_busy_max_wait_ms`),
+      keep_session_home home_slot_busy_retry_ms home_slot_busy_max_wait_ms
+      websocket_enabled`),
     session: words('outbound_session skip_session_gate'),
     probe: words('probe_all_slots fail_closed'),
   },

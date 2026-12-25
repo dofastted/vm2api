@@ -580,3 +580,60 @@ async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor
         std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
     }
 }
+
+#[tokio::test]
+async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
+    let seed = json!({
+        "codex": {
+            "official_passthrough": true,
+            "convert": {
+                "chat_to_codex": true,
+                "completions_to_codex": true,
+                "anthropic_to_codex": true
+            },
+            "ws_limits": {
+                "fallback_after_ms": 650,
+                "proxy_retries_per_second": 12
+            },
+            "ingress_limits": {
+                "requests": 256,
+                "images": 8
+            }
+        }
+    });
+    let (rt, _) = routing_fixture("codex-limits", seed);
+    let saved = rt
+        .put(json!({ "codex": { "user_agent": "codex_cli_rs/0.180.0 (linux x86_64)" } }))
+        .await
+        .unwrap();
+    assert_eq!(saved["codex"]["ws_limits"]["fallback_after_ms"], 650);
+    assert_eq!(saved["codex"]["ws_limits"]["proxy_retries_per_second"], 12);
+    assert_eq!(saved["codex"]["ingress_limits"]["requests"], 256);
+    assert_eq!(saved["codex"]["ingress_limits"]["images"], 8);
+    assert!(saved["codex"].get("official_passthrough").is_none());
+    assert!(
+        saved["codex"]["convert"]
+            .get("anthropic_to_codex")
+            .is_none()
+    );
+
+    // Partial patch merges within ws_limits without dropping sibling fields.
+    let patched = rt
+        .put(json!({ "codex": { "ws_limits": { "idle_ttl_ms": 120_000 } } }))
+        .await
+        .unwrap();
+    assert_eq!(patched["codex"]["ws_limits"]["fallback_after_ms"], 650);
+    assert_eq!(patched["codex"]["ws_limits"]["idle_ttl_ms"], 120_000);
+
+    // Invalid limits and retired quota keys are rejected with 400.
+    for bad in [
+        json!({ "codex": { "ws_limits": { "unknown_key": 1 } } }),
+        json!({ "codex": { "ws_limits": { "fallback_after_ms": -1 } } }),
+        json!({ "codex": { "ingress_limits": { "requests": "256" } } }),
+        json!({ "codex": { "quota": { "max_concurrency": 5 } } }),
+        json!({ "codex": { "quota": { "account_max_concurrency": 5 } } }),
+    ] {
+        assert_eq!(rt.put(bad.clone()).await.unwrap_err().status, 400, "{bad}");
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

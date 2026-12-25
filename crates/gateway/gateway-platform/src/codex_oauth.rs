@@ -87,9 +87,9 @@ pub const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
 
 /// Official Codex interactive TUI originator & wire version baseline.
 pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
-pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
+pub const DEFAULT_CODEX_VERSION: &str = "0.180.0";
 pub const DEFAULT_CODEX_USER_AGENT: &str =
-    "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)";
+    "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)";
 
 /// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
 ///

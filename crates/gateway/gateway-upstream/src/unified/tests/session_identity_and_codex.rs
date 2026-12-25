@@ -4440,7 +4440,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     hdrs.insert("originator", "codex-tui".parse().unwrap());
     hdrs.insert(
         http::header::USER_AGENT,
-        "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+        "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
             .parse()
             .unwrap(),
     );
@@ -4578,7 +4578,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     );
     assert_eq!(
         sent_hdrs.get("version").map(String::as_str),
-        Some("0.177.4")
+        Some("0.180.0")
     );
     let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
     assert!(tm_hdr.is_ascii());

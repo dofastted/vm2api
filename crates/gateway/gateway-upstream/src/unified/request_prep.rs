@@ -1316,25 +1316,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)

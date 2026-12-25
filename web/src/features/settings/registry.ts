@@ -490,7 +490,7 @@ function scheduler(v: VendorId): SettingPage {
       G('账号', [
         S('快重置的账号先用', p('reset_priority')),
         N('主会话上限', p('max_primary_sessions'), '个', 1, 20, {
-          empty: '按套餐',
+          empty: o ? '不限' : '按套餐',
         }),
         !a &&
           N('每会话子代理上限', p('max_subagents_per_session'), '个', 0, 20, {
@@ -498,7 +498,7 @@ function scheduler(v: VendorId): SettingPage {
           }),
         o &&
           N('单账号并发上限', p('account_max_concurrency'), '个', 1, 1024, {
-            empty: '按套餐',
+            empty: '不限',
           }),
         o &&
           N('单账号会话上限', 'codex.quota.max_sessions', '个', 0, 256, {
@@ -577,27 +577,29 @@ function scheduler(v: VendorId): SettingPage {
         }),
         N('取消后等用量回报', p('cancel_drain_timeout_ms'), '毫秒', 0, 5000),
       ]),
-      G('连接', [
-        S('WebSocket', p('websocket_enabled'), {
-          hint: o ? '关闭后全部走 HTTP。' : undefined,
-        }),
-        o &&
-          C(
-            '上游连接',
-            'codex.upstream_transport',
-            [
-              ['prefer_websocket', '优先 WebSocket'],
-              ['http', '只用 HTTP'],
-            ],
-            { needs: p('websocket_enabled') }
-          ),
-        a && S('工具参数边生成边下发', p('eager_tool_streaming')),
-        a &&
-          C('输出方式', p('delivery_mode'), [
-            ['realtime', '实时'],
-            ['verified', '校验后'],
-          ]),
-      ]),
+      (o || a) &&
+        G('连接', [
+          o &&
+            S('WebSocket', p('websocket_enabled'), {
+              hint: '关闭后全部走 HTTP。',
+            }),
+          o &&
+            C(
+              '上游连接',
+              'codex.upstream_transport',
+              [
+                ['prefer_websocket', '优先 WebSocket'],
+                ['http', '只用 HTTP'],
+              ],
+              { needs: p('websocket_enabled') }
+            ),
+          a && S('工具参数边生成边下发', p('eager_tool_streaming')),
+          a &&
+            C('输出方式', p('delivery_mode'), [
+              ['realtime', '实时'],
+              ['verified', '校验后'],
+            ]),
+        ]),
       a &&
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
@@ -732,7 +734,10 @@ function session(v: VendorId): SettingPage {
         N('每会话排队上限', p('session_queue_max'), '个', 1, 128),
         SEC('最长等待', p('session_queue_timeout_ms'), 1000, 300000),
         S('无会话标识的请求也排队', p('gate_derived_sessions')),
-        v === 'openai' && S('同一会话允许并行', p('skip_session_gate')),
+        v === 'openai' &&
+          S('同一会话允许并行', p('skip_session_gate'), {
+            hint: '续接上一条回复的请求仍会串行。',
+          }),
       ]),
       G('变慢时换号', [
         S('原账号变慢或出错多时换号', p('sticky_escape_enabled')),
@@ -1034,7 +1039,6 @@ const ACCESS_OPENAI: SettingPage = {
       S('Responses', 'codex.protocols.openai.responses', byCodex),
       S('Chat Completions', 'codex.convert.chat_to_codex', byCodex),
       S('Completions', 'codex.convert.completions_to_codex', byCodex),
-      S('Codex 请求原样转发', 'codex.official_passthrough'),
     ]),
     G('客户端标识', [
       T('Codex 版本', 'codex.catalog_client_version', {
@@ -1043,7 +1047,7 @@ const ACCESS_OPENAI: SettingPage = {
         check: (text) =>
           /^(auto|v?\d+\.\d+\.\d+)$/i.test(text)
             ? null
-            : '请填 auto 或版本号，例如 0.170.0',
+            : '请填 auto 或版本号，例如 0.180.0',
       }),
       T('User-Agent', 'codex.user_agent', {
         required: true,
@@ -1288,9 +1292,13 @@ function probe(v: VendorId): SettingPage {
         S('带系统提示词的不算', p('match.require_no_system')),
         S('带工具的不算', p('match.require_no_tools')),
         S('多轮对话不算', p('match.require_single_user')),
-        S('官方 Claude Code 的请求不算', p('match.skip_official')),
+        S('官方 Claude Code 的请求不算', p('match.skip_official'), {
+          hint: v === 'openai' ? '仅对 Claude Code 请求生效。' : undefined,
+        }),
         S('没写输出上限的也算', p('match.allow_missing_max_tokens')),
-        S('sub2api 的账号测试也算', p('match.sub2api_account_test')),
+        S('sub2api 的账号测试也算', p('match.sub2api_account_test'), {
+          hint: v === 'openai' ? 'Responses 接口不适用。' : undefined,
+        }),
         T('只识别这些客户端', p('match.ua_regex'), {
           placeholder: '不限',
           maxLength: 200,

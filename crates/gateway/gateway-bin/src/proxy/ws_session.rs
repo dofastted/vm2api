@@ -462,8 +462,7 @@ pub(super) async fn handle_responses_websocket(
     let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
         &dp.fleet_store.routing().raw,
         max_body_bytes,
-    )
-    .max(max_body_bytes);
+    );
 
     ws.max_frame_size(ws_frame_limit)
         .max_message_size(ws_frame_limit)
@@ -582,24 +581,38 @@ async fn run_responses_ws_session(
         };
 
         let is_warmup = is_ws_protocol_warmup(&body_map);
-        if is_warmup && codex_upstream_transport_is_http(&routing_snap.raw) {
-            let err_frame = ws_error_frame(
-                400,
-                "invalid_request_error",
-                "unsupported_prewarm",
-                "generate=false warmup requires upstream WebSocket",
-                None,
-                None,
-                None,
+        if is_warmup {
+            let warmup_vendor = gateway_upstream::request_vendor(
+                &InboundEndpointKind::OpenAiResponsesWs,
+                body_map
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                &live_key,
+                dp.fleet_store.as_ref(),
             );
-            if socket
-                .send(WsMessage::Text(err_frame.into()))
-                .await
-                .is_err()
-            {
-                break;
+            let warmup_routing = dp
+                .fleet_store
+                .routing_for_vendor(routing_snap.clone(), warmup_vendor);
+            if codex_upstream_transport_is_http(&warmup_routing.raw) {
+                let err_frame = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "unsupported_prewarm",
+                    "generate=false warmup requires upstream WebSocket",
+                    None,
+                    None,
+                    None,
+                );
+                if socket
+                    .send(WsMessage::Text(err_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
 
         let WsTurnReplayResolution {
@@ -669,7 +682,7 @@ async fn run_responses_ws_session(
             dp.fleet_store.as_ref(),
         );
         let routing_snap = dp.fleet_store.routing_for_vendor(routing_snap, vendor);
-        if routing_snap.raw.pointer("/websocket/enabled") == Some(&serde_json::Value::Bool(false)) {
+        if !is_responses_websocket_enabled(&routing_snap.raw) {
             let frame = ws_error_frame(
                 403,
                 "permission_error",

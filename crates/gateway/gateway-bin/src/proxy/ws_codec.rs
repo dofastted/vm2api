@@ -2,45 +2,11 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
-    // The upgrade precedes response.create. The selected vendor is checked per turn.
-    if let Some(vendors) = routing_raw
-        .get("vendors")
-        .and_then(serde_json::Value::as_object)
-    {
-        return vendors
-            .values()
-            .any(|v| v["scheduler"]["websocket_enabled"] == true);
-    }
-    let root = routing_raw
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing_raw);
-    let ws_ok = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(serde_json::Value::as_bool)
-        != Some(false);
-    let codex_ws_ok = root
-        .get("codex")
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(serde_json::Value::as_bool)
-        != Some(false);
-    ws_ok && codex_ws_ok
+    gateway_proto::is_responses_websocket_enabled(routing_raw)
 }
 
 pub(super) fn codex_upstream_transport_is_http(routing_raw: &serde_json::Value) -> bool {
-    if !is_responses_websocket_enabled(routing_raw) {
-        return true;
-    }
-    let root = routing_raw
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing_raw);
-    root.get("codex")
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+    gateway_proto::codex_upstream_transport_is_http(routing_raw)
 }
 
 pub(crate) const RESPONSES_WS_QUEUE_LIMIT: usize = 32;

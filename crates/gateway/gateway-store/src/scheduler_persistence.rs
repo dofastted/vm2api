@@ -2362,12 +2362,11 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
 /// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
 /// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
 pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
-    let projected = vm2_core::routing::vendors::project(routing, "anthropic");
-    let routing = &projected;
-    let raw = routing.get("credential_health").and_then(Value::as_object);
-    let parse_mode = |key: &str| -> CredentialHealthMode {
+    let parse_mode = |vendor: &str, legacy_key: &str| -> CredentialHealthMode {
+        let raw = routing
+            .pointer(&format!("/vendors/{vendor}/scheduler/credential_health"))
+            .or_else(|| routing.pointer(&format!("/credential_health/{legacy_key}")));
         match raw
-            .and_then(|m| m.get(key))
             .and_then(Value::as_str)
             .map(str::trim)
             .map(str::to_ascii_lowercase)
@@ -2379,9 +2378,9 @@ pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> Credent
         }
     };
     CredentialHealthPolicy {
-        claude: parse_mode("claude"),
-        codex: parse_mode("codex"),
-        gemini: parse_mode("gemini"),
+        claude: parse_mode("anthropic", "claude"),
+        codex: parse_mode("openai", "codex"),
+        gemini: parse_mode("google", "gemini"),
     }
 }
 
