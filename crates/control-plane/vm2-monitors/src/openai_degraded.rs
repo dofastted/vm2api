@@ -93,6 +93,39 @@ pub async fn sync_pelican_review(
     world.save_slot_state(&rec).await?;
     Ok(())
 }
+
+/// Annotate a manual-hold slot as `suspected_recovered` after a high-confidence Dubias match
+/// without lifting the administrator's restriction.
+pub async fn sync_external_dubias_pass_on_manual_hold(
+    world: &dyn OpenAiDegradedWorld,
+    vm_id: &str,
+    model: &str,
+    detail: &str,
+    fingerprint: &Value,
+    at: &str,
+) -> Result<bool, String> {
+    let Some(mut rec) = world.get_slot_state(vm_id).await? else {
+        return Ok(false);
+    };
+    if !(rec.restricted && rec.restricted_reason.as_deref() == Some(MANUAL_RESTRICTION)) {
+        return Ok(false);
+    }
+    let mut sig = rec
+        .last_signals
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    sig.insert("suspected_recovered".to_owned(), Value::Bool(true));
+    sig.insert("suspected_recovered_at".to_owned(), json!(at));
+    sig.insert("suspected_recovered_model".to_owned(), json!(model));
+    sig.insert("suspected_recovered_detail".to_owned(), json!(detail));
+    sig.insert("suspected_recovered_fingerprint".to_owned(), fingerprint.clone());
+    rec.last_signals = Some(Value::Object(sig));
+    rec.updated_at = at.to_owned();
+    world.save_slot_state(&rec).await?;
+    Ok(true)
+}
 pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
 pub const PLUGIN_VERSION: &str = "1.0.0";
 pub const PLUGIN_CATEGORY: &str = "monitor";

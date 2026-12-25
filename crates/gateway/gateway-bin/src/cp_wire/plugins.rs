@@ -25,6 +25,9 @@ use vm2_monitors::openai_degraded::{
     CUSTOM_AUDIO_ID, OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID,
     PluginRunError, ProxyCandidate,
 };
+use vm2_monitors::dubias_fingerprint::{
+    DubiasFingerprintMonitor, DubiasFingerprintWorld, PLUGIN_ID as DUBIAS_PLUGIN_ID,
+};
 use vm2_monitors::pelican_bicycle::{
     PLUGIN_ID as PELICAN_PLUGIN_ID, PelicanBicycleMonitor, PelicanBicycleWorld,
 };
@@ -752,6 +755,178 @@ impl PelicanBicycleWorld for GatewayOpenAiDegradedWorld {
     }
 }
 
+
+impl DubiasFingerprintWorld for GatewayOpenAiDegradedWorld {
+    fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>> {
+        <Self as OpenAiDegradedWorld>::list_openai_slots(self)
+    }
+
+    fn fingerprint_sample<'a>(&'a self, vm_id: &'a str, args: &'a Value) -> BoxFut<'a, Value> {
+        Box::pin(self.monitors_shared.fingerprint_sample(vm_id, args))
+    }
+
+    fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_plugin(DUBIAS_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .store
+                .plugins()
+                .upsert_plugin(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn update_last_run<'a>(
+        &'a self,
+        default_enabled: bool,
+        default_config: &'a Value,
+        last_run_at: &'a str,
+        summary: &'a Value,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .store
+                .plugins()
+                .update_plugin_last_run(
+                    DUBIAS_PLUGIN_ID,
+                    default_enabled,
+                    default_config,
+                    last_run_at,
+                    summary,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn load_slot_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .slot_state_map(DUBIAS_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_slot_state<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_slot_state(DUBIAS_PLUGIN_ID, vm_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_slot_state<'a>(
+        &'a self,
+        rec: &'a PluginSlotStateRecord,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .store
+                .plugins()
+                .upsert_slot_state(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn insert_run<'a>(
+        &'a self,
+        rec: &'a PluginRunRecord,
+    ) -> BoxFut<'a, Result<PluginRunRecord, String>> {
+        Box::pin(async move {
+            let committed = self
+                .store
+                .plugins()
+                .insert_run(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            let saved = committed.value().clone();
+            committed.publish(self.store.cache().as_ref());
+            Ok(saved)
+        })
+    }
+
+    fn list_runs(&self, limit: i64) -> BoxFut<'_, Result<Vec<PluginRunRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .list_runs(DUBIAS_PLUGIN_ID, limit)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn load_openai_degraded_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        <Self as OpenAiDegradedWorld>::load_slot_states(self)
+    }
+
+    fn apply_manual_degraded_sync<'a>(
+        &'a self,
+        vm_id: &'a str,
+        degraded: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let now_iso = vm2_slot::util::iso_from_ms(vm2_jscompat::time::now_millis() as i64);
+            vm2_monitors::openai_degraded::sync_pelican_review(self, vm_id, degraded, &now_iso)
+                .await
+        })
+    }
+
+    fn note_manual_suspected_recovery<'a>(
+        &'a self,
+        vm_id: &'a str,
+        model: &'a str,
+        detail: &'a str,
+        fingerprint: &'a Value,
+        at: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            vm2_monitors::openai_degraded::sync_external_dubias_pass_on_manual_hold(
+                self,
+                vm_id,
+                model,
+                detail,
+                fingerprint,
+                at,
+            )
+            .await
+        })
+    }
+
+    fn on_state_changed(&self) {
+        if let Some(cache) = self.list_cache.as_ref() {
+            cache.invalidate();
+        }
+    }
+}
+
 fn map_err(err: PluginRunError) -> PluginApiError {
     PluginApiError {
         status: err.status,
@@ -991,6 +1166,7 @@ fn unknown_plugin(id: &str) -> PluginApiError {
 pub struct GatewayPlugins {
     pub openai_degraded: Arc<OpenAiDegradedMonitor>,
     pub pelican_bicycle: Arc<PelicanBicycleMonitor>,
+    pub dubias_fingerprint: Arc<DubiasFingerprintMonitor>,
     pub claude_translation: Arc<TranslationPlugin>,
     /// The deployment's routing document, as of now. A panel preview is bound by the same
     /// redaction rules a real request meets: the boundary is rebuilt per preview from this.
@@ -1012,7 +1188,11 @@ impl GatewayPlugins {
                 Arc::clone(&now),
             )),
             pelican_bicycle: Arc::new(PelicanBicycleMonitor::new(
-                world as Arc<dyn PelicanBicycleWorld>,
+                Arc::clone(&world) as Arc<dyn PelicanBicycleWorld>,
+                Arc::clone(&now),
+            )),
+            dubias_fingerprint: Arc::new(DubiasFingerprintMonitor::new(
+                world as Arc<dyn DubiasFingerprintWorld>,
                 now,
             )),
             claude_translation: Arc::new(TranslationPlugin::new(
@@ -1116,7 +1296,8 @@ impl PluginRuntime for GatewayPlugins {
             .await
             .map_err(map_translation)?;
         let pelican = self.pelican_bicycle.summary().await.map_err(map_err)?;
-        Ok(plugins_list_payload(vec![degraded, pelican, translation]))
+        let dubias = self.dubias_fingerprint.summary().await.map_err(map_err)?;
+        Ok(plugins_list_payload(vec![degraded, pelican, dubias, translation]))
     }
 
     async fn get_plugin(&self, id: &str, runs_limit: i64) -> Result<Value, PluginApiError> {
@@ -1130,6 +1311,9 @@ impl PluginRuntime for GatewayPlugins {
         }
         if id == PELICAN_PLUGIN_ID {
             return self.pelican_bicycle.detail(runs_limit).await.map_err(map_err);
+        }
+        if id == DUBIAS_PLUGIN_ID {
+            return self.dubias_fingerprint.detail(runs_limit).await.map_err(map_err);
         }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
@@ -1151,6 +1335,9 @@ impl PluginRuntime for GatewayPlugins {
         if id == PELICAN_PLUGIN_ID {
             return self.pelican_bicycle.update(body).await.map_err(map_err);
         }
+        if id == DUBIAS_PLUGIN_ID {
+            return self.dubias_fingerprint.update(body).await.map_err(map_err);
+        }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
         }
@@ -1167,6 +1354,22 @@ impl PluginRuntime for GatewayPlugins {
                 .preview(body, &redaction)
                 .await
                 .map_err(map_translation);
+        }
+        if id == DUBIAS_PLUGIN_ID {
+            let vm_id = body
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let only_untested = body
+                .get("only_untested")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return self
+                .dubias_fingerprint
+                .start_manual_run(vm_id, only_untested)
+                .await
+                .map_err(map_err);
         }
         if id == PELICAN_PLUGIN_ID {
             let vm_id = body
@@ -1345,6 +1548,21 @@ impl PluginRuntime for LatePlugins {
 
 /// Register the Leader-only scheduled job for built-in plugins on [`JobRunner`].
 pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
+    let dubias = Arc::clone(&plugins.dubias_fingerprint);
+    runner.register(
+        JobSpec::leader("plugin-dubias-fingerprint", Duration::from_secs(60))
+            .initial_delay(Duration::from_secs(60))
+            .timeout(Duration::from_secs(900)),
+        job(move |_ctx| {
+            let dubias = Arc::clone(&dubias);
+            async move {
+                match dubias.maybe_run_scheduled().await {
+                    Some(_) => Ok(JobOutcome::Done),
+                    None => Ok(JobOutcome::Skipped("not_due_or_disabled".into())),
+                }
+            }
+        }),
+    );
     let pelican = Arc::clone(&plugins.pelican_bicycle);
     runner.register(
         JobSpec::leader("plugin-pelican-bicycle", Duration::from_secs(60))

@@ -23,6 +23,34 @@ export type OpenAiDegradationSignals = {
   normal_score?: number | null
   dumbed_score?: number | null
   hits?: Array<{ word: string; side: 'normal' | 'dumbed'; count: number }> | null
+  inherited_from?: string | null
+  top_model?: string | null
+  top_model_name?: string | null
+  top_display_name?: string | null
+  display_name?: string | null
+  target_model?: string | null
+  valid?: number | null
+  top_model_family?: string | null
+  top_probability?: number | null
+  target_rank?: number | null
+  target_probability?: number | null
+  valid_samples?: number | null
+  candidates?: number | null
+  bank?: string | null
+  method?: string | null
+  code?: string | null
+  confidence?: number | null
+  reported_model?: string | null
+  prediction?: string | null
+  synced_openai_degraded?: boolean | null
+}
+
+export type DubiasFingerprintConfig = {
+  interval_sec: number
+  model: string
+  min_confidence: number
+  concurrency: number
+  sync_manual_suspect: boolean
 }
 
 export type PelicanBicycleConfig = {
@@ -269,6 +297,7 @@ export type PluginSlotState = {
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
   suspected_recovered?: boolean | null
+  automatic_rest?: boolean | null
 
 }
 
@@ -315,5 +344,15 @@ export type PluginRunSlotResult = {
 export type PluginRunResponse = {
   plugin_id: string
   run: PluginRunRecord
+  results: PluginRunSlotResult[]
+}
+
+export type DubiasRunResponse = {
+  plugin_id: string
+  started?: boolean
+  async?: boolean
+  total?: number
+  concurrency?: number
+  run?: PluginRunRecord
   results: PluginRunSlotResult[]
 }
