@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.22-codex-kernel-0.5.25",
+  "release": "payload-2026.12.25-kin-kernel-stdin-progress-v1",
   "crag_release": "payload-2026.12.25-crag-6.0.46",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -53,8 +53,8 @@
     {
       "path": "bin/kin-kernel",
       "asset": "kin-kernel",
-      "size": 13283576,
-      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
+      "size": 13249472,
+      "sha256": "4367fa76b29f5a477553aa538b007d65a8cd25077951e2b050993c3f461be429"
     },
     {
       "path": "bin/kin-codex-kernel",
@@ -101,8 +101,8 @@
     {
       "path": "share/wrap-cli/kin-kernel.bin",
       "asset": "kin-kernel",
-      "size": 13283576,
-      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
+      "size": 13249472,
+      "sha256": "4367fa76b29f5a477553aa538b007d65a8cd25077951e2b050993c3f461be429"
     },
     {
       "path": "share/wrap-cli/glibc239/ld-linux-x86-64.so.2",
