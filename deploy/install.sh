@@ -196,7 +196,7 @@ usage() {
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
   status               当前版本、容器、数据库引擎、探活
-  db-migrate           将现有 SQLite 数据库平滑迁移替换为 PostgreSQL（调用 replace-db-to-pg.sh）
+  db-migrate           本版不能迁移 SQLite，只打印两步升级命令（调用 replace-db-to-pg.sh）
   db-status            查看当前数据库引擎、PG/Redis 容器与迁移状态
   db-rollback          一键回滚回原 SQLite 配置并重启控制面
   uninstall            停控制面（默认保留 .env / vms / data）
@@ -3797,10 +3797,38 @@ cmd_uninstall() {
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
 }
 
+# curl | bash has no script of its own beside it, and the installed one may predate a rollback fix.
+# Takes main's, like this installer. Anything short of a complete script leaves the installed one.
+refresh_piped_rollback_script() {
+  local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+  local next="${script}.next"
+  [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ] || return 0
+  # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
+  [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
+  # v2.0.0-v2.0.145 never recorded the source database identity. Their own rollback works; the
+  # current one would refuse those backups, and db-rollback cannot pass --sqlite.
+  grep -q 'sqlite-source-id' "$script" 2>/dev/null || return 0
+  rm -f "$next" 2>/dev/null || true
+  # The last check is the dispatch near the end of the file, so a cut-off copy cannot pass.
+  if fetch_file main deploy/replace-db-to-pg.sh "$next" 1 2>/dev/null &&
+    [ -s "$next" ] && bash -n "$next" 2>/dev/null && grep -q 'select_rollback_backup' "$next" &&
+    grep -qx '  do_rollback' "$next" &&
+    chmod +x "$next" 2>/dev/null && mv -f "$next" "$script" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$next" "${next}.new" 2>/dev/null || true
+  warn "没能取到 main 上的迁移脚本，改用本机已有的脚本" >&2
+}
+
+# $1 = rollback 时，curl | bash 会先换掉已装的旧脚本；迁移不传。
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  local purpose="${1:-}" self_dir="" old_target=0
+  # Only releases up to LAST_NODE_RELEASE can migrate SQLite, and they do it with their own script.
+  if [ -n "$TARGET_VERSION" ] && semver_ge "$LAST_NODE_RELEASE" "$TARGET_VERSION"; then
+    old_target=1
+  fi
+  if [ "$old_target" = 0 ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ -f "${self_dir}/replace-db-to-pg.sh" ]; then
       if [ "${self_dir}/replace-db-to-pg.sh" != "$script" ]; then
@@ -3812,13 +3840,17 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
+  [ "$purpose" != rollback ] || refresh_piped_rollback_script
+  # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
+  local marker='verify_pg_migrator_ready'
+  [ "$old_target" = 1 ] || marker='verify_pg_migrator_ready|select_rollback_backup'
+  if [ -f "$script" ] && grep -qE "$marker" "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
   local ref="${TARGET_VERSION:-main}"
   mkdir -p "${INSTALL_DIR}/deploy"
-  info "未检测到最新版迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..."
+  info "未检测到可用的迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
   fetch_file "$ref" deploy/replace-db-to-pg.sh "$script" 0
   chmod +x "$script" 2>/dev/null || true
   echo "$script"
@@ -3848,6 +3880,7 @@ cmd_db_migrate() {
 cmd_db_status() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   if [ -f "$script" ]; then
+    refresh_piped_rollback_script
     bash "$script" --dir "$INSTALL_DIR" --status
   else
     cmd_status
@@ -3857,7 +3890,7 @@ cmd_db_status() {
 cmd_db_rollback() {
   need_root
   local script
-  script="$(ensure_migrate_script)"
+  script="$(ensure_migrate_script rollback)"
   bash "$script" --dir "$INSTALL_DIR" --rollback
 }
 

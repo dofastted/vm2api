@@ -892,6 +892,175 @@ compose() {
         self.assertIn("MIGRATOR_WROTE=1", (self.root / ".env").read_text())
 
 
+class MigrateScriptVersionTests(unittest.TestCase):
+    """Releases up to v2.0.253 migrate with their own script; the current one cannot."""
+
+    def run_ensure(self, target: str, installed: str | None) -> tuple[subprocess.CompletedProcess, str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "deploy").mkdir(parents=True)
+            # A newer installer run from a local file, with the script of its own release beside it.
+            local = Path(tmp) / "local" / "deploy"
+            local.mkdir(parents=True)
+            (local / "replace-db-to-pg.sh").write_text("# beside the installer\n", encoding="utf-8")
+            script = root / "deploy" / "replace-db-to-pg.sh"
+            if installed is not None:
+                script.write_text(installed, encoding="utf-8")
+            log = Path(tmp) / "fetch.log"
+            (local / "harness.sh").write_text(
+                DEFINITIONS
+                + f"""
+INSTALL_DIR="{root}"
+TARGET_VERSION="{target}"
+fetch_file() {{ echo "$1 $2" >> "{log}"; echo "# fetched $1" > "$3"; }}
+ensure_migrate_script
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15
+            )
+            if res.returncode == 0:
+                # The caller runs whatever this prints.
+                self.assertEqual(res.stdout, f"{script}\n")
+            return (
+                res,
+                script.read_text(encoding="utf-8") if script.exists() else "",
+                log.read_text(encoding="utf-8") if log.exists() else "",
+            )
+
+    def test_old_target_keeps_the_target_releases_script(self):
+        own = "verify_pg_migrator_ready() { :; }\n"
+        for target in ("v2.0.251", "v2.0.253"):
+            with self.subTest(target=target):
+                res, script, fetched = self.run_ensure(target, own)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(script, own)
+                self.assertEqual(fetched, "")
+
+    def test_old_target_downloads_its_script_over_one_that_cannot_migrate(self):
+        for installed in (None, "# current release, cannot migrate\n"):
+            with self.subTest(installed=installed):
+                res, script, fetched = self.run_ensure("v2.0.251", installed)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(fetched, "v2.0.251 deploy/replace-db-to-pg.sh\n")
+                self.assertEqual(script, "# fetched v2.0.251\n")
+
+    def test_piped_installer_reuses_an_installed_script_that_can_roll_back(self):
+        # curl | bash has no file of its own, so db-rollback must not need the network.
+        for installed in ("select_rollback_backup() { :; }\n", "verify_pg_migrator_ready() { :; }\n"):
+            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "deploy" / "replace-db-to-pg.sh"
+                script.parent.mkdir()
+                script.write_text(installed, encoding="utf-8")
+                res = run_defs(f'INSTALL_DIR="{tmp}"\nfetch_file() {{ echo FETCHED >&2; return 1; }}\nensure_migrate_script\n')
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, f"{script}\n")
+
+    # v2.0.146 onwards: records the source database identity that the current rollback verifies.
+    OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n# sqlite-source-id\n"
+    NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\nif false; then\n  do_rollback\nfi\n"
+
+    def run_piped(self, command: str, fetch: str, source: bool = False, installed: str = OLD_ROLLBACK_SCRIPT):
+        """curl | bash: the installer has no file of its own, only the one it finds on the host."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        script = Path(temp.name) / "deploy" / "replace-db-to-pg.sh"
+        script.parent.mkdir()
+        script.write_text(installed, encoding="utf-8")
+        if source:
+            (Path(temp.name) / ".git").mkdir()
+        res = run_defs(
+            f"""
+INSTALL_DIR="{temp.name}"
+fetch_file() {{ {fetch}; }}
+{command}
+""",
+            {"NEW": self.NEW_ROLLBACK_SCRIPT},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["replace-db-to-pg.sh"])
+        return res, script, script.read_text(encoding="utf-8")
+
+    def test_piped_rollback_replaces_an_installed_script_with_mains(self):
+        # The installer silences the download, so the call is recorded in a file.
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        res, script, content = self.run_piped("ensure_migrate_script rollback", fetch)
+        self.assertEqual(res.stdout, f"{script}\n")
+        self.assertEqual((script.parents[1] / "fetch.log").read_text(), "main deploy/replace-db-to-pg.sh\n")
+        self.assertEqual(content, self.NEW_ROLLBACK_SCRIPT)
+        self.assertTrue(os.access(script, os.X_OK))
+
+    def test_piped_rollback_keeps_the_installed_script_when_the_download_is_unusable(self):
+        cases = {
+            "offline, partial file left behind": 'printf half > "$3.new"; return 0',
+            "truncated script": 'printf "select_rollback_backup() {" > "$3"',
+            "not the rollback script": 'printf "<html>rate limited</html>\\n" > "$3"',
+            "empty": ': > "$3"',
+            "cut before the rollback dispatch": 'printf "select_rollback_backup() { :; }\\n" > "$3"',
+        }
+        for label, fetch in cases.items():
+            with self.subTest(label):
+                res, script, content = self.run_piped("ensure_migrate_script rollback", fetch)
+                self.assertEqual(res.stdout, f"{script}\n")
+                self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
+                self.assertIn("改用本机已有的脚本", res.stderr)
+
+    def test_piped_migration_and_source_checkouts_do_not_refresh_the_script(self):
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        for label, command, source in (("migration", "ensure_migrate_script", False),
+                                       ("source checkout", "ensure_migrate_script rollback", True)):
+            with self.subTest(label):
+                res, script, content = self.run_piped(command, fetch, source)
+                self.assertFalse((script.parents[1] / "fetch.log").exists())
+                self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
+
+    def test_scripts_that_never_recorded_the_source_identity_stay(self):
+        # v2.0.0-v2.0.145 roll back without it; the current script would refuse their backups.
+        installed = "verify_pg_migrator_ready() { :; }\ndo_rollback() { :; }\n"
+        fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
+        res, script, content = self.run_piped("ensure_migrate_script rollback", fetch, installed=installed)
+        self.assertEqual(content, installed)
+        self.assertFalse((script.parents[1] / "fetch.log").exists())
+
+    def test_the_repository_script_passes_the_download_checks(self):
+        res, _, content = self.run_piped("ensure_migrate_script rollback", f'cp "{REPLACE_PG}" "$3"')
+        self.assertEqual(content, REPLACE_PG.read_text(encoding="utf-8"), res.stderr)
+
+    def test_db_status_from_a_local_installer_leaves_the_installed_script_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "app" / "deploy" / "replace-db-to-pg.sh"
+            local = Path(tmp) / "local" / "deploy"
+            script.parent.mkdir(parents=True)
+            local.mkdir(parents=True)
+            script.write_text("echo installed\n", encoding="utf-8")
+            (local / "replace-db-to-pg.sh").write_text("echo beside-the-installer\n", encoding="utf-8")
+            (local / "harness.sh").write_text(
+                DEFINITIONS + f'\nINSTALL_DIR="{Path(tmp) / "app"}"\ncmd_db_status\n', encoding="utf-8"
+            )
+            res = subprocess.run(["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.stdout, "installed\n", res.stderr)
+
+    def test_db_status_and_rollback_run_the_refreshed_script(self):
+        refreshed = 'printf "echo ran-new \\$*\\nif false; then\\n  select_rollback_backup\\n  do_rollback\\nfi\\n" > "$3"'
+        for command, flag in (("cmd_db_status", "--status"), ("cmd_db_rollback", "--rollback")):
+            with self.subTest(command):
+                res, _, _ = self.run_piped(f"need_root() {{ :; }}\n{command}", refreshed)
+                self.assertIn("ran-new --dir", res.stdout)
+                self.assertIn(flag, res.stdout)
+
+    def test_the_current_script_is_never_taken_for_a_migrator(self):
+        # ensure_migrate_script keeps an installed script for an old target only when it has this marker.
+        self.assertNotIn("verify_pg_migrator_ready", REPLACE_PG.read_text(encoding="utf-8"))
+
+    def test_current_and_unversioned_runs_take_the_script_beside_the_installer(self):
+        for target in ("", "v2.0.254"):
+            with self.subTest(target=target):
+                res, script, _ = self.run_ensure(target, "verify_pg_migrator_ready() { :; }\n")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(script, "# beside the installer\n")
+
+
 class InstallPgWrapperRoutingTests(unittest.TestCase):
     def run_wrapper(self, setup_dir: Path, extra_args: list[str]) -> list[str]:
         with tempfile.TemporaryDirectory() as wrapper_dir:
@@ -950,6 +1119,28 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
                 ["db-migrate", "--dir", str(d), "--preflight"],
             )
 
+    def test_a_rehearsal_flag_never_turns_into_a_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(INSTALL_PG, Path(tmp) / "install-pg.sh")
+            make_exe(Path(tmp) / "install.sh", f'#!/usr/bin/env bash\ntouch "{tmp}/invoked"\n')
+            for flags in (["--rollback", "--dry-run"], ["--preflight", "--rollback"]):
+                with self.subTest(flags=flags):
+                    res = subprocess.run(
+                        ["bash", str(Path(tmp) / "install-pg.sh"), "--dir", tmp, *flags],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertFalse((Path(tmp) / "invoked").exists())
+
+    def test_rollback_with_an_explicit_database_path_reaches_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                self.run_wrapper(Path(tmp), ["--rollback", "--sqlite", "/data/kin.db"]),
+                ["db-migrate", "--dir", tmp, "--rollback", "--sqlite", "/data/kin.db"],
+            )
+
     def test_routes_systemd_host_with_leftover_docker_compose_to_db_migrate(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "app"
@@ -1005,101 +1196,6 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
 
 
 class ReplaceDbToPgPreflightTests(unittest.TestCase):
-    def test_systemd_missing_pg_npm_deps_aborts_before_stopping_service(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "app"
-            fake_bin = Path(tmp) / "bin"
-            (root / "src" / "lib" / "db" / "pg").mkdir(parents=True)
-            (root / "src" / "lib" / "db" / "pg" / "config.mjs").write_text("export {}\n", encoding="utf-8")
-            (root / "src" / "lib" / "db" / "pg" / "pg-sync-db.mjs").write_text(
-                "export const CODE = 'PG_SYNC_PROTOCOL_ERROR'\n", encoding="utf-8"
-            )
-            (root / "data").mkdir(parents=True)
-            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
-            (root / "package.json").write_text('{"name":"vm2api","type":"module"}\n', encoding="utf-8")
-            (root / "scripts").mkdir()
-            (root / "scripts" / "migrate-sqlite-to-pg.mjs").write_text("export {}\n", encoding="utf-8")
-            fake_bin.mkdir()
-
-            stop_log = Path(tmp) / "systemctl.log"
-            make_exe(fake_bin / "systemctl", f'#!/usr/bin/env bash\necho "$*" >> "{stop_log}"\nexit 0\n')
-            for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready"):
-                make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
-
-            env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-            res = subprocess.run(
-                [
-                    "bash",
-                    str(REPLACE_PG),
-                    "--dir",
-                    str(root),
-                    "--mode",
-                    "systemd",
-                    "--database-url",
-                    "postgresql://u:p@127.0.0.1:5432/vm2api",
-                    "--no-redis",
-                    "--no-install-deps",
-                    "--yes",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("pg / ioredis", res.stderr + res.stdout)
-            calls = stop_log.read_text(encoding="utf-8").splitlines() if stop_log.exists() else []
-            mutating = [c for c in calls if c.split()[:1] in (["stop"], ["start"], ["restart"], ["daemon-reload"])]
-            self.assertEqual(mutating, [], f"must never mutate systemd service when preflight fails: {mutating}")
-
-    def test_systemd_missing_migrator_script_aborts_before_stopping_service(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "app"
-            fake_bin = Path(tmp) / "bin"
-            isolated_script = Path(tmp) / "replace-db-to-pg.sh"
-            shutil.copy2(REPLACE_PG, isolated_script)
-            (root / "src" / "lib" / "db" / "pg").mkdir(parents=True)
-            (root / "src" / "lib" / "db" / "pg" / "config.mjs").write_text("export {}\n", encoding="utf-8")
-            (root / "src" / "lib" / "db" / "pg" / "pg-sync-db.mjs").write_text(
-                "export const CODE = 'PG_SYNC_PROTOCOL_ERROR'\n", encoding="utf-8"
-            )
-            (root / "data").mkdir(parents=True)
-            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
-            fake_bin.mkdir()
-
-            stop_log = Path(tmp) / "systemctl.log"
-            make_exe(fake_bin / "systemctl", f'#!/usr/bin/env bash\necho "$*" >> "{stop_log}"\nexit 0\n')
-            for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready"):
-                make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
-
-            env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-            res = subprocess.run(
-                [
-                    "bash",
-                    str(isolated_script),
-                    "--dir",
-                    str(root),
-                    "--mode",
-                    "systemd",
-                    "--database-url",
-                    "postgresql://u:p@127.0.0.1:5432/vm2api",
-                    "--no-redis",
-                    "--no-install-deps",
-                    "--yes",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("migrate-sqlite-to-pg.mjs", res.stderr + res.stdout)
-            calls = stop_log.read_text(encoding="utf-8").splitlines() if stop_log.exists() else []
-            mutating = [c for c in calls if c.split()[:1] in (["stop"], ["start"], ["restart"], ["daemon-reload"])]
-            self.assertEqual(mutating, [], f"must never mutate systemd service when migrator script is missing: {mutating}")
-
     def test_systemd_effective_env_reads_strangler_port_and_db_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
@@ -1140,62 +1236,6 @@ exit 0
             self.assertIn(str(custom_db), res.stdout)
             self.assertIn("http://127.0.0.1:8788/health", res.stdout)
             self.assertIn("127.0.0.1:8788/health", curl_log.read_text(encoding="utf-8"))
-
-    def test_systemd_unsafe_pg_sync_db_aborts_before_stopping_service(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "app"
-            fake_bin = Path(tmp) / "bin"
-            (root / "src" / "lib" / "db" / "pg").mkdir(parents=True)
-            (root / "src" / "lib" / "db" / "pg" / "config.mjs").write_text("export {}\n", encoding="utf-8")
-            # Legacy pg-sync-db.mjs missing #1905 id-correlation fix
-            (root / "src" / "lib" / "db" / "pg" / "pg-sync-db.mjs").write_text(
-                "export class PgSyncDb {}\n", encoding="utf-8"
-            )
-            (root / "data").mkdir(parents=True)
-            (root / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
-            fake_bin.mkdir()
-
-            stop_log = Path(tmp) / "systemctl.log"
-            make_exe(fake_bin / "systemctl", f'#!/usr/bin/env bash\necho "$*" >> "{stop_log}"\nexit 0\n')
-            for tool in ("curl", "openssl", "python3", "psql", "pg_dump", "pg_isready"):
-                make_exe(fake_bin / tool, "#!/usr/bin/env bash\nexit 0\n")
-
-            env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-            res = subprocess.run(
-                [
-                    "bash",
-                    str(REPLACE_PG),
-                    "--dir",
-                    str(root),
-                    "--mode",
-                    "systemd",
-                    "--database-url",
-                    "postgresql://u:p@127.0.0.1:5432/vm2api",
-                    "--no-redis",
-                    "--no-install-deps",
-                    "--yes",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("1.4.227", res.stderr + res.stdout)
-            calls = stop_log.read_text(encoding="utf-8").splitlines() if stop_log.exists() else []
-            mutating = [c for c in calls if c.split()[:1] in (["stop"], ["start"], ["restart"], ["daemon-reload"])]
-            self.assertEqual(mutating, [], f"must not stop service when pg-sync-db.mjs lacks #1905 fix: {mutating}")
-
-            status_res = subprocess.run(
-                ["bash", str(REPLACE_PG), "--dir", str(root), "--mode", "systemd", "--status"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(status_res.returncode, 0, status_res.stderr)
-            self.assertIn("UNSAFE", status_res.stdout)
 
     def test_v2_native_async_pg_layout_without_pg_sync_db_passes_safety_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1324,7 +1364,7 @@ echo REACHED
                 self.assertIn("upgrade --migrate-pg --version v2.0.251", out)
                 self.assertEqual((root / ".env").read_text(encoding="utf-8"), env_text)
 
-    def test_migration_script_refuses_a_node_free_image_before_stopping_anything(self):
+    def test_migration_script_refuses_before_stopping_anything(self):
         for node_free in (True, False):
             with self.subTest(node_free=node_free), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "app"
@@ -1357,10 +1397,10 @@ exit 0
                     env=env, capture_output=True, text=True, timeout=30,
                 )
                 out = res.stdout + res.stderr
-                calls = log.read_text(encoding="utf-8").splitlines()
+                calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
                 self.assertNotEqual(res.returncode, 0, out)
                 self.assertFalse([c for c in calls if " stop" in f" {c}" or " up " in f" {c} "], calls)
-                self.assertEqual("upgrade --migrate-pg --version v2.0.251" in out, node_free, out)
+                self.assertIn("upgrade --migrate-pg --version v2.0.251", out)
 
     def test_cmd_upgrade_v2_migrate_pg_uses_migrate_before_boot_without_starting_v2_on_sqlite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1470,9 +1510,15 @@ class RollbackSafetyTests(unittest.TestCase):
         (backup / "pre-migrate-meta.env").write_text("PREV_GIT_SHA=\n")
         shutil.copy2(self.database, backup / "kin.db")
         if identity:
-            result = self.run_script(f'record_rollback_sqlite "{self.database}" "{backup}"')
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.record_identity(self.database, backup)
         return backup
+
+    def record_identity(self, database, backup):
+        """The files record_rollback_sqlite writes in the migrator of v2.0.251 (a release this script rolls back)."""
+        stat_result = os.stat(database)
+        (backup / "sqlite-source-path").write_text(f"{os.path.realpath(database)}\n", encoding="utf-8")
+        (backup / "sqlite-source-id").write_text(f"{stat_result.st_dev}:{stat_result.st_ino}\n", encoding="utf-8")
+        (backup / "sqlite-source-input-path").write_text(f"{database}\n", encoding="utf-8")
 
     def assert_untouched(self, result):
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -1567,14 +1613,6 @@ class RollbackSafetyTests(unittest.TestCase):
             wal.write_bytes(b"")
             self.assert_untouched(self.run_script())
 
-    def test_failed_migration_recovers_although_the_migrator_left_an_empty_wal(self):
-        backup = self.backup(identity=True)
-        Path(str(self.database) + "-wal").write_bytes(b"")
-        result = self.run_failed_migration(backup, "false")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"], result.stderr)
-        self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
-
     def test_replaced_database_with_identical_content_is_rejected(self):
         backup = self.backup(identity=True)
         self.database.rename(self.database.with_suffix(".old"))
@@ -1608,42 +1646,6 @@ do_rollback
         backup = self.backup(identity=True)
         (backup / "sqlite-source-id").unlink()
         self.assert_untouched(self.run_script(f'SQLITE_PATH="{self.database}"; do_rollback'))
-
-    def run_failed_migration(self, backup, failure, stubs=""):
-        return self.run_script(f'''
-MODE=docker
-BG_ACTIVE=""
-MIGRATION_COMMITTED=0
-MIGRATION_BACKUP_DIR="{backup}"
-{stubs}
-trap cleanup_on_failure EXIT
-{failure}
-''')
-
-    def test_exit_trap_recovers_once_for_function_and_explicit_exit(self):
-        backup = self.backup(identity=True)
-        for failure in ('fail_inside_function() { false; }; fail_inside_function', 'exit 7'):
-            with self.subTest(failure=failure):
-                result = self.run_failed_migration(backup, failure)
-                self.assertNotEqual(result.returncode, 0)
-                events = self.root / "events"
-                self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
-                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
-                events.unlink()
-                self.env.write_text("VM2API_DB_DRIVER=postgres\n")
-
-    def test_auto_recovery_stop_failure_keeps_pg_configuration(self):
-        backup = self.backup(identity=True)
-        result = self.run_failed_migration(backup, "false", 'stop_control_plane() { return 1; }')
-        self.assert_untouched(result)
-
-    def test_auto_recovery_incomplete_snapshot_keeps_service_stopped(self):
-        backup = self.backup(identity=True)
-        (backup / "snapshot-incomplete").touch()
-        result = self.run_failed_migration(backup, "false")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
-        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
 
     def test_stop_control_plane_propagates_real_command_failures(self):
         result = self.run_script('''
@@ -1797,8 +1799,7 @@ stop_control_plane docker ""
         self.assertEqual(os.readlink(live), "data")
         # The recorded original input must also be checked without --sqlite;
         # its canonical target alone would hide the directory link.
-        result = self.run_script(f'record_rollback_sqlite "{live}/kin.db" "{backup}"')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.record_identity(live / "kin.db", backup)
         self.assert_untouched(self.run_script())
 
     def test_checkout_cannot_replace_ignored_database_parent_with_symlink(self):
@@ -1816,8 +1817,7 @@ stop_control_plane docker ""
         shutil.copyfile(self.database, live / "kin.db")
         backup = self.backup(identity=True)
         self.database = live / "kin.db"
-        result = self.run_script(f'record_rollback_sqlite "{self.database}" "{backup}"')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.record_identity(self.database, backup)
         (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
         self.assert_untouched(self.run_script())
         self.assertTrue(live.is_dir())
@@ -1914,38 +1914,6 @@ verify_db_runtime() { :; }
             last_probe = max(i for i, c in enumerate(calls) if c.endswith("/api/panel/version"))
             self.assertLess(last_probe, first_exec)
 
-
-
-class ReplaceDbPanelReadyTests(unittest.TestCase):
-    """replace-db-to-pg.sh reads /api/panel/database/metrics right after /health (#4513)."""
-
-    def run_wait(self, panel_codes):
-        text = REPLACE_PG.read_text()
-        match = re.search(r"^wait_panel_ready\(\) \{\n.*?^\}\n", text, re.S | re.M)
-        self.assertIsNotNone(match, "wait_panel_ready not found in replace-db-to-pg.sh")
-        self.assertIn('\nwait_panel_ready "$PORT_VAL"\n', text)
-        with tempfile.TemporaryDirectory() as tmp:
-            trace = Path(tmp) / "trace"
-            trace.write_text("")
-            script = (
-                'err() { echo "$*" >&2; }\n' + READY_CURL_MOCK + match.group(0)
-                + 'if wait_panel_ready 8790 5; then echo rc=0; else echo "rc=$?"; fi\n'
-            )
-            env = os.environ.copy()
-            env.update({"TRACE": str(trace), "PANEL_CODES": panel_codes})
-            res = subprocess.run(["bash", "-s"], input=script, env=env, capture_output=True, text=True, timeout=10)
-            return res, trace.read_text().splitlines()
-
-    def test_waits_through_startup_codes(self):
-        res, calls = self.run_wait("000 502 503 401")
-        self.assertIn("rc=0", res.stdout)
-        self.assertEqual(sum(c == "curl http://127.0.0.1:8790/api/panel/version" for c in calls), 4)
-
-    def test_bounded_failure(self):
-        res, calls = self.run_wait("502")
-        self.assertIn("rc=1", res.stdout)
-        self.assertEqual(sum(c.endswith("/api/panel/version") for c in calls), 5)
-        self.assertIn("面板就绪超时", res.stderr)
 
 
 if __name__ == "__main__":
