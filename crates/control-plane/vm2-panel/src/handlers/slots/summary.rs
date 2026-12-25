@@ -696,6 +696,11 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         has_refresh_presence(c)
     };
+    // ChatGPT sign-in metadata: onboarded but not a Codex credential, so `has_token` stays false.
+    let siwc = match at(cx, "siwc") {
+        Some(s @ Value::Object(_)) if is_codex => s.clone(),
+        _ => Value::Null,
+    };
     let limits = vm2_core::routing::capacity::Capacity::resolve(
         routing.unwrap_or(&Value::Null),
         vm,
@@ -853,6 +858,9 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     if truthy(vm.get("shm_profile")) {
         o.set("shm_profile", vm["shm_profile"].clone());
     }
+    if siwc.is_object() {
+        o.set("siwc", siwc.clone());
+    }
     if let Some(b @ Value::Bool(_)) = vm.get("native_multisession") {
         o.set("native_multisession", b.clone());
     }
@@ -873,7 +881,11 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "email",
             if is_codex {
-                or_null(&[at(cx, "email"), vm.get("email")])
+                or_null(&[
+                    at(cx, "email"),
+                    vm.get("email"),
+                    path(cx, &["siwc", "email"]),
+                ])
             } else {
                 or_null(&[at(c, "email"), vm.get("email")])
             },
@@ -939,7 +951,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "credential_mode",
             if is_codex {
-                json!("oauth")
+                json!(if siwc.is_object() { "siwc" } else { "oauth" })
             } else {
                 or(&[at(c, "mode")])
                     .filter(|v| truthy(Some(v)))

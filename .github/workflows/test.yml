@@ -244,6 +244,14 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+      redis-state:
+        image: redis:8-alpine
+        ports:
+          - 6380:6379
     steps:
       - *rust-checkout
       - *rust-merge
@@ -261,6 +269,16 @@ jobs:
           cargo test --workspace --locked --no-fail-fast
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+      # The step above has no Redis and skips ignored tests. This one adds them and
+      # repeats only the four fault cases, serially and with their passes counted.
+      - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
+          QUOTA_AFTER_WORKSPACE: '1'
+        run: bash tools/ci/quota-pg.sh
 
   rust-gateway:
     needs: changes

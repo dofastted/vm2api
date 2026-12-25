@@ -22,6 +22,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { validTimezone } from '@/lib/timezone'
+import { sessionLimitMax } from './quota-values'
 
 export type VendorId = 'anthropic' | 'openai' | 'google'
 export type ScopeId = VendorId | 'system'
@@ -307,9 +308,10 @@ export function capacityRows(table: unknown, v: VendorId): CapacityTable {
 
 /** 与后端 capacity::validate 一致。 */
 function capacityRange(plan: string, field: string): [number, number] {
-  if (field === 'max_subagents_per_session' || field === 'sticky_overflow') {
-    return [0, 20]
+  if (field === 'sticky_overflow') {
+    return [0, sessionLimitMax(plan.startsWith(CAPACITY_PREFIX.openai))]
   }
+  if (field === 'max_subagents_per_session') return [0, 20]
   if (field === 'session_slots') return [1, 20]
   if (field === 'max_concurrency' && plan.startsWith('gemini_')) return [1, 64]
   return [1, 256]
@@ -494,13 +496,25 @@ function scheduler(v: VendorId): SettingPage {
     more: groups([
       G('账号', [
         S('快重置的账号先用', p('reset_priority')),
-        N('主会话上限', p('max_primary_sessions'), '个', 1, 20, {
-          empty: o ? '不限' : '按套餐',
-        }),
+        N(
+          '主会话上限',
+          p('max_primary_sessions'),
+          '个',
+          1,
+          sessionLimitMax(o),
+          {
+            empty: o ? '不限' : '按套餐',
+          }
+        ),
         !a &&
-          N('每会话子代理上限', p('max_subagents_per_session'), '个', 0, 20, {
-            empty: '不限',
-          }),
+          N(
+            '每会话子代理上限',
+            p('max_subagents_per_session'),
+            '个',
+            0,
+            sessionLimitMax(o),
+            { empty: '不限' }
+          ),
         o &&
           N('单账号并发上限', p('account_max_concurrency'), '个', 1, 1024, {
             empty: '不限',

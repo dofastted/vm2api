@@ -9,6 +9,7 @@
 //! | `POST /vms/:id/oauth/generate-auth-url` | :10123 | authlink.rs |
 //! | `POST /vms/:id/oauth/exchange-code` | :10207 | authlink.rs |
 //! | `POST /vms/import` | :9924 | import.rs |
+//! | `POST /codex/batch/preview`, `GET /codex/batch/capacity` | — | batch.rs |
 //! | `GET /vms/:id/seed-settings` | :8267 | seed.rs |
 //! | `PUT /vms/:id/seed-settings` | :8300 | seed.rs |
 //! | `POST /vms/:id/reset-fingerprint` | :7945 | fingerprint.rs |
@@ -18,6 +19,7 @@
 //! [`vm2_oauth::refresh::RefreshCoordinator`] (single writer, host lock + Go file lock).
 
 pub mod authlink;
+pub mod batch;
 pub mod clear;
 pub mod commit;
 pub mod edit;

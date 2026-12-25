@@ -328,7 +328,8 @@ impl ShopRepo {
         }
     }
 
-    /// `syncDirectCredit`: fulfilled, open, unpinned order → active.
+    /// `syncDirectCredit`: fulfilled, open, unpinned order → active, once the credited rights are
+    /// confirmed on this host. Clears the failure and the retry schedule.
     pub async fn mark_direct_credit_active(
         &self,
         owner: &str,
@@ -337,10 +338,117 @@ impl ShopRepo {
         let c = self.conn().await?;
         let r = c
             .query_opt(
-                "UPDATE crag_shop_orders SET activation_phase = 'active'
+                "UPDATE crag_shop_orders
+                 SET activation_phase = 'active',
+                     activation_next_at = NULL,
+                     activation_error_code = NULL,
+                     activation_error_recovery = NULL,
+                     activation_request_id = NULL
                  WHERE owner = $1 AND order_id = $2 AND status = 'fulfilled' AND closed_at IS NULL
                  RETURNING *",
                 &[&owner, &order_id],
+            )
+            .await?;
+        Ok(r.as_ref().map(OrderRow::from_row))
+    }
+
+    /// A direct-credit order whose credited rights did not reach this host: keep it not active,
+    /// store why, and when to try again (`next = None`: the retry window is over).
+    pub async fn record_credit_failure(
+        &self,
+        row: &OrderRow,
+        next: Option<i64>,
+        deadline: i64,
+        code: &str,
+        recovery: Option<&str>,
+        request_id: Option<&str>,
+    ) -> RepoResult<Option<OrderRow>> {
+        let c = self.conn().await?;
+        let r = c
+            .query_opt(
+                "UPDATE crag_shop_orders
+                 SET activation_next_at = $1::bigint,
+                     activation_deadline = $2::bigint,
+                     activation_attempts = activation_attempts + 1,
+                     activation_error_code = $3::text,
+                     activation_error_recovery = $4::text,
+                     activation_request_id = $5::text
+                 WHERE owner = $6 AND order_id = $7 AND closed_at IS NULL AND activation_phase <> 'active'
+                 RETURNING *",
+                &[
+                    &next,
+                    &deadline,
+                    &code,
+                    &recovery,
+                    &request_id,
+                    &row.owner,
+                    &row.order_id,
+                ],
+            )
+            .await?;
+        Ok(r.as_ref().map(OrderRow::from_row))
+    }
+
+    /// Next unpinned order whose payment / credit still has to be checked: a due retry, or an
+    /// order placed since `since` that was never scheduled. Voucher orders (an associated
+    /// redemption) follow their own path.
+    pub async fn next_credit(
+        &self,
+        owner_prefix: &str,
+        now: i64,
+        since: i64,
+    ) -> RepoResult<Option<OrderRow>> {
+        let (clause, like) = Self::owner_filter(owner_prefix);
+        let sql = format!(
+            "SELECT * FROM crag_shop_orders
+             WHERE dispatch_state = 'submitted' AND activation_vm_id IS NULL
+               AND closed_at IS NULL AND activation_phase <> 'active'
+               AND redemption_sha256 IS NULL
+               AND {clause}
+               AND (activation_next_at <= $2
+                    OR (activation_next_at IS NULL AND activation_deadline IS NULL AND reserved_at > $3))
+             ORDER BY COALESCE(activation_next_at, reserved_at), order_id LIMIT 1"
+        );
+        let c = self.conn().await?;
+        let r = c.query_opt(&sql, &[&like, &now, &since]).await?;
+        Ok(r.as_ref().map(OrderRow::from_row))
+    }
+
+    /// Lease one unpinned order for a credit check (CAS on `activation_next_at`).
+    pub async fn take_credit_lease(
+        &self,
+        row: &OrderRow,
+        lease: i64,
+        deadline: i64,
+    ) -> RepoResult<u64> {
+        let c = self.conn().await?;
+        Ok(c
+            .execute(
+                "UPDATE crag_shop_orders
+                 SET activation_next_at = $1::bigint, activation_deadline = COALESCE(activation_deadline, $2::bigint)
+                 WHERE order_id = $3 AND activation_next_at IS NOT DISTINCT FROM $4::bigint
+                   AND closed_at IS NULL AND activation_phase <> 'active'",
+                &[&lease, &deadline, &row.order_id, &row.activation_next_at],
+            )
+            .await?)
+    }
+
+    /// Manual retry of an unpinned order: a fresh retry window. The last failure stays visible
+    /// until a sync succeeds.
+    pub async fn rearm_credit(
+        &self,
+        row: &OrderRow,
+        now: i64,
+        deadline: i64,
+    ) -> RepoResult<Option<OrderRow>> {
+        let c = self.conn().await?;
+        let r = c
+            .query_opt(
+                "UPDATE crag_shop_orders
+                 SET activation_next_at = $1::bigint, activation_deadline = $2::bigint, activation_attempts = 0
+                 WHERE owner = $3 AND order_id = $4 AND closed_at IS NULL AND activation_phase <> 'active'
+                 RETURNING *",
+                &[&now, &deadline, &row.owner, &row.order_id],
             )
             .await?;
         Ok(r.as_ref().map(OrderRow::from_row))

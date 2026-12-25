@@ -64,6 +64,7 @@ COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm

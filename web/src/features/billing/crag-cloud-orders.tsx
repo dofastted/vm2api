@@ -32,7 +32,7 @@ import {
   type CragHostStatus,
   type GeminiHostStatus,
 } from '@/features/vm/queries'
-import { paymentLabels, yuan, type PaymentMethod } from './crag-plan-content'
+import { paymentLabels, yuan, type PaymentMethod } from './crag-catalog'
 
 function formatSeconds(seconds?: number | null) {
   if (!seconds) return '—'
@@ -98,7 +98,9 @@ type LockedRenewalQuote = {
   renew_order_id?: string
 }
 
+/** renew：逐单原价续费；migrate：把另一台机器的额度和订单整体搬过来。 */
 export function CragCloudOrdersPanel({
+  view = 'renew',
   product = 'crag-v2',
   host,
   hostIdOverride,
@@ -107,6 +109,7 @@ export function CragCloudOrdersPanel({
   onRenewOrder,
   onHostChanged,
 }: {
+  view?: 'renew' | 'migrate'
   product?: 'crag-v2' | 'craggemini'
   host?: CragHostStatus
   hostIdOverride?: string | null
@@ -151,7 +154,6 @@ export function CragCloudOrdersPanel({
   const [renewError, setRenewError] = useState('')
 
   const hostId = ordersQuery.data?.host_id || hostIdOverride || host?.host_id
-  const unitLabel = isGemini ? '授权名额' : '槽位'
   const orders = ordersQuery.data?.orders ?? []
   const vouchers = ordersQuery.data?.vouchers ?? []
   const activeVouchers = vouchers.filter(
@@ -290,27 +292,36 @@ export function CragCloudOrdersPanel({
       id='crag-atomic-orders'
       tabIndex={-1}
       aria-labelledby='crag-cloud-ledger-heading'
-      className='scroll-mt-20 space-y-3 rounded-xl border bg-card p-3.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring sm:p-4'
+      className='min-w-0 space-y-3 outline-none'
     >
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <div className='min-w-0'>
-          <h2 id='crag-cloud-ledger-heading' className='text-sm font-semibold'>
-            {isGemini
-              ? 'CRAGGemini 原子订单与宿主机身份'
-              : '原子订单与宿主机身份'}
-          </h2>
-          <p className='mt-0.5 text-xs text-muted-foreground'>
-            每笔购买与兑换券独立按 30
-            天周期计时，有效期内可按原价/券价一键续费；超过 30
-            天已到期订单不支持续费。
+      <div className='flex flex-wrap items-start justify-between gap-2'>
+        <div className='min-w-0 flex-1 basis-80'>
+          <h4 id='crag-cloud-ledger-heading' className='text-sm font-semibold'>
+            {view === 'renew' ? '原价续费' : '整机迁移'}
+          </h4>
+          <p className='mt-0.5 text-[13px] text-muted-foreground'>
+            {view === 'renew'
+              ? '每一份额度各自计时，按原订单价格续费，只延长时间、不加槽位，不叠加优惠码。到期后的订单不能再续费。'
+              : '把旧机器的全部槽位、剩余时间和订单搬到这台机器。完成后旧机器自动解绑，没有冷却期。'}
           </p>
         </div>
-        <div className='flex flex-wrap items-center gap-1.5'>
+        {view === 'renew' ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            loading={ordersQuery.isFetching}
+            disabled={ordersQuery.isFetching || migrating}
+            onClick={() => void ordersQuery.refetch()}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新云端记录
+          </Button>
+        ) : (
           <Button
             type='button'
             size='sm'
             variant='destructive-outline'
-            className='h-8 text-xs'
             disabled={busy || migrating}
             onClick={() => {
               setFromHostId('')
@@ -319,30 +330,18 @@ export function CragCloudOrdersPanel({
               setMigrateOpen(true)
             }}
           >
-            迁移宿主机 ID
+            从旧机器迁入…
           </Button>
-          <Button
-            type='button'
-            size='sm'
-            variant='ghost'
-            className='h-8 text-xs'
-            loading={ordersQuery.isFetching}
-            disabled={ordersQuery.isFetching || migrating}
-            onClick={() => void ordersQuery.refetch()}
-          >
-            <RefreshCw className='size-3.5' aria-hidden='true' />
-            刷新云端记录
-          </Button>
-        </div>
+        )}
       </div>
 
-      {hostId ? (
+      {view === 'migrate' && hostId ? (
         <div className='flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border/70 bg-muted/25 px-3 py-1.5 text-xs'>
           <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5'>
             <span className='font-medium text-muted-foreground'>
-              当前宿主机 ID
+              本机宿主机 ID
             </span>
-            <code className='min-w-0 font-mono text-[11px] break-all select-all'>
+            <code className='min-w-0 font-mono text-xs break-all select-all'>
               {hostId}
             </code>
             <Button
@@ -350,7 +349,7 @@ export function CragCloudOrdersPanel({
               size='sm'
               variant='ghost'
               aria-label={`复制宿主机 ID ${hostId}`}
-              className='h-6 px-1.5 text-[11px]'
+              className='h-6 px-1.5 text-xs'
               onClick={() => void handleCopyText('host_id', hostId)}
             >
               {copiedId === 'host_id' ? (
@@ -366,8 +365,8 @@ export function CragCloudOrdersPanel({
             </Button>
           </div>
           {vouchers.length > 0 ? (
-            <span className='text-[11px] text-muted-foreground tabular-nums'>
-              已绑定兑换券 {activeVouchers} 张有效 / 共 {vouchers.length} 张
+            <span className='text-xs text-muted-foreground tabular-nums'>
+              兑换券 {activeVouchers} 张有效 / 共 {vouchers.length} 张
             </span>
           ) : null}
         </div>
@@ -382,15 +381,13 @@ export function CragCloudOrdersPanel({
         </p>
       ) : null}
 
-      {ordersQuery.isError ? (
+      {view === 'migrate' ? null : ordersQuery.isError ? (
         <p className='text-xs text-muted-foreground'>
           暂时无法读取云端历史订单，请点击「刷新云端记录」重试。
         </p>
       ) : orders.length === 0 && extraActiveVouchers.length === 0 ? (
-        <p className='rounded-lg border border-dashed bg-muted/15 px-3 py-3 text-xs leading-relaxed text-muted-foreground'>
-          当前宿主机暂无云端订阅订单记录。购买付款或兑换券到账后将自动按每笔 30
-          天周期记录金额、槽位与有效期；若从旧服务器换机，可点右上角「迁移宿主机
-          ID」一键迁入。
+        <p className='rounded-lg border border-dashed px-4 py-4 text-sm text-muted-foreground'>
+          还没有可以续费的订单。买过一次之后，这里能按原订单价格续费。
         </p>
       ) : (
         <ul className='divide-y rounded-lg border border-border/80'>
@@ -398,8 +395,8 @@ export function CragCloudOrdersPanel({
             const badge = orderStatusBadge(order)
             const slotText =
               order.slot_limit === 'unlimited'
-                ? `不限${unitLabel}`
-                : `${order.slot_limit} ${unitLabel}`
+                ? '不限槽位'
+                : `${order.slot_limit} 个槽位`
             const isAccessPassOrder = order.order_kind === 'access_pass'
             const isVoucherOrder = order.payment_method === 'voucher'
             const renewalAmount =
@@ -434,7 +431,7 @@ export function CragCloudOrdersPanel({
                             ? 'secondary'
                             : 'outline'
                         }
-                        className='text-[11px]'
+                        className='text-xs'
                       >
                         {order.order_kind === 'renewal'
                           ? '原价续费'
@@ -452,20 +449,20 @@ export function CragCloudOrdersPanel({
                           ? `· 赠送 ${slotText}（30 天免费，不计续费）`
                           : `· ${slotText} · ${order.months * 30} 天（${order.months} 期）`}
                       </span>
-                      <Badge variant={badge.variant} className='text-[11px]'>
+                      <Badge variant={badge.variant} className='text-xs'>
                         {badge.label}
                       </Badge>
                     </div>
                     {!isAccessPassOrder &&
                     order.access_pass_amount_minor &&
                     order.access_pass_amount_minor > 0 ? (
-                      <p className='text-[11px] text-muted-foreground'>
+                      <p className='text-xs text-muted-foreground'>
                         含一次性使用权 {yuan(order.access_pass_amount_minor)}
                         （赠送槽位不计费；续费仅按扩展槽位原价{' '}
                         {yuan(renewalAmount)} 计算）
                       </p>
                     ) : null}
-                    <div className='flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums'>
+                    <div className='flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums'>
                       <span>
                         套餐 {order.sku} · {channelLabel(order.payment_method)}{' '}
                         · {isVoucherOrder ? '兑换' : '付款'}{' '}
@@ -481,7 +478,7 @@ export function CragCloudOrdersPanel({
                           size='sm'
                           variant='ghost'
                           aria-label={`复制订单号 ${order.order_id}`}
-                          className='h-6 px-1.5 text-[11px]'
+                          className='h-6 px-1.5 text-xs'
                           onClick={() =>
                             void handleCopyText(order.order_id, order.order_id)
                           }
@@ -510,16 +507,16 @@ export function CragCloudOrdersPanel({
                       type='button'
                       size='sm'
                       variant='outline'
-                      className='h-8 shrink-0 text-xs tabular-nums'
+                      className='shrink-0 tabular-nums'
                       disabled={busy || migrating}
                       onClick={() => void openLockedRenewal(order)}
                     >
                       {isVoucherOrder
                         ? `按券价续费 (${yuan(renewalAmount)})`
-                        : `一键原价续费 (${yuan(renewalAmount)})`}
+                        : `原价续费 (${yuan(renewalAmount)})`}
                     </Button>
                   ) : !isAccessPassOrder && badge.expired ? (
-                    <span className='shrink-0 text-[11px] text-muted-foreground'>
+                    <span className='shrink-0 text-xs text-muted-foreground'>
                       已过期（不可续费）
                     </span>
                   ) : null}
@@ -530,8 +527,8 @@ export function CragCloudOrdersPanel({
           {extraActiveVouchers.map((v) => {
             const slotText =
               v.slot_limit === 'unlimited'
-                ? `不限${unitLabel}`
-                : `${v.slot_limit} ${unitLabel}`
+                ? '不限槽位'
+                : `${v.slot_limit} 个槽位`
             const isBonus =
               v.label === 'access_pass_bonus' || v.sku === 'access_pass'
             const days = remainingDaysLabel(v.expires_at)
@@ -543,8 +540,8 @@ export function CragCloudOrdersPanel({
                 <div className='flex flex-wrap items-center justify-between gap-2'>
                   <div className='min-w-0 space-y-0.5'>
                     <div className='flex flex-wrap items-center gap-1.5'>
-                      <Badge variant='outline' className='text-[11px]'>
-                        {isBonus ? '赠席额度' : '特权兑换券'}
+                      <Badge variant='outline' className='text-xs'>
+                        {isBonus ? '赠送额度' : '特权兑换券'}
                       </Badge>
                       <span className='text-xs font-medium tabular-nums'>
                         {slotText}
@@ -554,16 +551,16 @@ export function CragCloudOrdersPanel({
                             ? ` · ${v.months * 30} 天`
                             : ''}
                       </span>
-                      <Badge variant='default' className='text-[11px]'>
+                      <Badge variant='default' className='text-xs'>
                         {days ? `生效中 · ${days}` : '生效中'}
                       </Badge>
                     </div>
-                    <p className='text-[11px] text-muted-foreground tabular-nums'>
+                    <p className='text-xs text-muted-foreground tabular-nums'>
                       有效期至 {formatSeconds(v.expires_at)} · 凭据 ID{' '}
                       <span className='font-mono'>{v.code_id}</span>
                     </p>
                   </div>
-                  <span className='shrink-0 text-[11px] text-muted-foreground'>
+                  <span className='shrink-0 text-xs text-muted-foreground'>
                     {isBonus ? '赠送额度不计续费' : '不计续费'}
                   </span>
                 </div>
@@ -584,8 +581,8 @@ export function CragCloudOrdersPanel({
         destructive
         isLoading={migrating}
         disabled={!canMigrate}
-        title='迁移宿主机 ID'
-        confirmText='一键迁移到本机'
+        title='把旧机器迁移到本机？'
+        confirmText='迁移并解绑旧机器'
         cancelBtnText='取消'
         form={migrateFormId}
         desc={
@@ -678,7 +675,7 @@ export function CragCloudOrdersPanel({
           }}
         >
           <DialogHeader>
-            <DialogTitle>一键原价续费</DialogTitle>
+            <DialogTitle>原价续费</DialogTitle>
             <DialogDescription>
               按原订单购买时的实付价格锁定续费，不受后续套餐涨价或下架影响；仅顺延该订单有效期，不额外增加槽位。
             </DialogDescription>

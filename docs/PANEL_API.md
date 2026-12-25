@@ -89,7 +89,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（默认近 1h SLA/TTFT）、`billing` |
-| GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
+| GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态，用 ChatGPT 登录（SIWC）上号的槽另带 `siwc`，见「[SIWC 上号](#siwc-上号)」；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
 | GET | `/vms/create-options` | 创建默认规格、本机 KVM 探测和 `crag_supported`（本机 Linux amd64 能力，不表示可信包已下载）。 |
 | POST | `/vms/create` | `runtime_type` 支持 `"docker"` / `"kvm"` / `"host"`。OpenAI/Codex 槽默认 `runtime_type: "host"`（宿主机 Rust 内核，不创建容器、跳过 `kernel`/`machine`/节点放置校验，经 `kin-computer` 生成 Linux `x86_64` 物理档案 `data/computers/<id>/computer-profile.json` 并在响应返回脱敏 `computer_profile`），不接受 `dataplane`。Anthropic/Claude 槽仍限 `"docker"` / `"kvm"`，`kernel` 为客体系统，可选 `dataplane: "wrap"`（默认）或 `"crag"`（v2）；受支持的目标预装两套内核，包括 `start: false`，缺包返回 `409` 而不创建记录，选 CRAG 但无有效授权时仅创建停机槽并返回 `start_error` 提示先授权，不支持的目标显式选 CRAG 返回 `409 crag_v2_unsupported_placement`。 |
 | GET | `/vms/:id/package` | 仅 admin/master（响应头 `Cache-Control: no-store`）。导出无状态 v2 `vm2api-vm-package` JSON（不含 `vm.id` / `slot_code` / `proxy.id` / `account_key`），含邮箱、订阅元数据、SOCKS5/HTTP 代理及完整环境指纹（Docker/KVM `fingerprint` / `machine_profile` / `machine` / `guest_machine_id` / `computer_files` / `claude_profile`；宿主机 Codex `computer_profile` / `system_files` / `identity_json`）。 |
@@ -114,10 +114,10 @@
 | GET/PUT | `/test-schedule/default` | 全局默认调度模板（时间结构 + 可选 `mode`/`auto_renew`）。GET 所有已登录角色可读；**PUT 仅 admin/master**（body `{ schedule: { frequency, …, mode?, auto_renew? } }`，非法组合与单槽 PUT 一样 400；`schedule: null` 清除） |
 | POST | `/test-schedule/sync` | 覆盖写调度：`{ scope: "all" \| "ids", vm_ids?, schedule, test? }`。**`scope=ids`**：同步 `schedule` 中的时间结构与显式提供的 `mode`/`auto_renew`（未提供则保留槽内原值），**不同步** prompt、模型、token·effort、`enabled`。**`scope=all`** 且带 `test`：另同步 `enabled`、模型/Prompt/token·effort（同类槽）及显式 `test.mode`/`test.auto_renew`；异类槽（Claude↔Codex）仍保留本槽模型与 Prompt，但同步开关、时间与 `mode`/`auto_renew`。无计划槽创建且 `enabled=false`（模型/Prompt 取该槽已有计划或 test-chat 默认）。租户 `scope=all` 仅自己的槽；逐槽权限同 test-schedule |
 | POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经回环 `/v1/messages/count_tokens` 执行本地计数（固定 `local` 本地估算，不发起真实上游请求、不选号、不绑定 sticky、不计费；`count_tokens_mode` 历史值兼容并在保存时归一化为 `local`）。body `{ model, messages, system?, tools? }`。完整 OAuth 仍返回 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（仅显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
-| POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token |
+| POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token。SIWC 槽刷新 SIWC 凭证，见「[SIWC 上号](#siwc-上号)」 |
 | POST | `/vms/:id/oauth/to-setup-token` | 把当前完整 OAuth 活票改成 Setup Token（保留 refresh/过期）。已是 setup-token 则幂等 |
-| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端 |
-| POST | `/vms/:id/oauth/exchange-code` | CAI / Setup Token 提交会话 ID 和授权码；导入并同步后才返回成功。Claude Code 的回调由专用终端处理 |
+| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端。Codex 槽同时返回 `state`；传 `batch: true` 时链接有效期由 10 分钟改为 60 分钟。GPT 槽传 `flavor: "siwc"` 用 ChatGPT 登录，见「[SIWC 上号](#siwc-上号)」 |
+| POST | `/vms/:id/oauth/exchange-code` | CAI / Setup Token 提交会话 ID 和授权码；导入并同步后才返回成功。Claude Code 的回调由专用终端处理。`flavor: "siwc"` 的 `code` 必须是完整回调地址 |
 | POST | `/vms/:id/credentials/sync` | 管理员手动同步 Claude 客户端凭证，成功返回 `{ synced: true }`。无凭证返回 409，同步失败返回 502；不换票、不回传 token，并排除凭证内邮箱字段。远程槽保留节点已轮换凭证、剔除遗留邮箱并修复客户端链接 |
 | GET/POST | `/vms/:id/official-cc-bootstrap` | 初装进度 / `{ manual:true }` 再跑 |
 | GET/PUT | `/vms/:id/seed-settings` | 播种；面板默认锁定，解锁后改、播种前确认。`settings.json` 可编辑 env（经 `extra_env`）与 `theme`；`autoUpdates`/`grove_enabled` 与 TZ/LANG/LC_ALL、telemetry/bedrock/vertex 等契约 env 只读展示，TZ/LANG 经 PUT `timezone` / `timezone_follow_proxy` / `locale` 写入槽位后再播种，不经 `extra_env`；`claude_setting` 可编辑。`GET ?debug=1` 额外返回 `telemetry_log`（最近 40 行脱敏上传审计，默认不带） |
@@ -147,7 +147,9 @@
 | POST | `/vms/:id/update-claude-code` | 410，`claude_cli_removed` |
 | DELETE | `/vms/:id` | 多槽时不能删仍占 `active.json` 的槽（409 `switch active first`）；管理台删除确认可在有健康可调度候选时先 `activate` 再删。只解绑本槽代理。成功返回 `{ deleted, reclaim_pending? }`；`reclaim_pending: true` 表示槽已删除，但其 CRAG 订阅绑定仍待回收确认 |
 | POST | `/vms/create` | 种子 VM + Claude Code home；依赖私有 `kin-computer`。未安装返回 400 `computer_service_missing`，身份生成失败返回 400 `computer_create_failed`。Docker 槽可在 `machine` 里可选传 `docker_cpus`（见下）；Claude 槽可传 `desktop: true` 同时启用伴生浏览器桌面 |
-| POST | `/vms/import` | sessionKey 导入（必须已有 VM+代理） |
+| POST | `/vms/import` | sessionKey 导入（必须已有 VM+代理）。Codex 槽可传 `skip_existing: true`：账号已在别的槽时返回 409 `account_exists`，`data.existing` 为 `{ id, name }`，且不消耗 refresh_token；`/vms/:id/oauth/exchange-code` 同样支持 |
+| POST | `/codex/batch/preview` | 仅 admin。`{ files: [{ name, text }] }`，识别其中的 Codex 账号，只读、不换票；最多 200 个，超出返回 400 `too_many_accounts`。返回 `items[]`：`source`（文件序号）、`pointer`（账号在文件里的 JSON Pointer）、`status`（`ready` / `exists` / `duplicate` / `invalid`）、`message`、`email`，不含令牌 |
+| GET | `/codex/batch/capacity` | 仅 admin。`?proxy_id=` 可选。返回 `{ max, available, message }`：还能新建多少个本机 Codex 槽，取出口空位、共享内核账号上限和节点内存三者的最小值，`message` 说明卡在哪一项 |
 | POST | `/vms/:id/shell-ticket` | 管理员获取 30 秒单次票据和 `cli_bin`。`{login:true}` 申请专用登录终端，要求绑定可用出口 |
 | WS | `/vms/:id/shell?ticket=&cols=&rows=` | 运维票据打开槽内 shell；登录票据须附 `login=1`，只运行包内原生 `claude auth login`。输入 `{"t":"d","d":"…"}`，尺寸 `{"t":"r","c":列,"r":行}`；二进制帧为终端输出，文本帧为 `exit` / `error`。保存并同步成功后登录会话发送 `{"t":"login","ok":true,"official_cc_bootstrap":…}`，不返回 token |
 | GET | `/vms/:id/desktop` | 伴生浏览器桌面状态 `{enabled, supported, state: running\|stale\|absent\|unsupported, image, container}`（见 [slot-desktop.md](slot-desktop.md)） |
@@ -263,6 +265,31 @@ Claude 的 `PATCH /api/panel/vms/:id` 亦支持 `quota_override.daily_session_li
 
 `proxy_pool`：`{ total, free, bound, ok, dead, probing, disconnect_on_error }`。
 
+### SIWC 上号
+
+GPT 槽可以用 ChatGPT 登录（Sign in with ChatGPT）上号。目前只保存和刷新授权，**不参与调度**：槽位保持 `no_credential`，`has_token` 为 `false`，不查额度，也不会被健康、额度和音频探测选中。流程和存储见 [OAuth 凭证生命周期](OAUTH.md#siwcgpt-槽用-chatgpt-登录)。
+
+- **生成链接**：`POST /vms/:id/oauth/generate-auth-url`，body `{ flavor: "siwc", agent_name? }`。`agent_name` 是显示在 ChatGPT 里的应用名，默认 `vm2api`，最长 512 字节，只在首次授权时使用。返回 `{ auth_url, session_id, state, expires_at, vm_id, flavor }`，10 分钟内有效。
+- **完成授权**：`POST /vms/:id/oauth/exchange-code`，body `{ flavor: "siwc", session_id, code }`。`code` 传浏览器地址栏里的完整地址（`http://127.0.0.1:1455/auth/callback?code=…&state=…&client_id=…`），不接受单独的授权码。
+- **刷新**：`POST /vms/:id/oauth/refresh`。
+
+列表和详情里的 `siwc`：`{ client_id, subject, email, scopes, expires_at, refreshed_at, earliest_refresh_at, refresh_error }`，同时 `credential_mode` 为 `"siwc"`。`refresh_error` 为 `reauth_required`（要重新授权）、`unavailable`（上次没刷新成，凭证还在）或 `null`。任何响应都不含 token。
+
+| 状态 | 错误码 | 含义 |
+|------|--------|------|
+| 400 | `siwc_callback_invalid` | 不是完整的回调地址，或缺少 `client_id` |
+| 400 | `siwc_authorization_denied` | ChatGPT 返回了授权错误 |
+| 400 | `state_mismatch` / `session_expired` / `session_vm_mismatch` | 回调和授权会话对不上，或会话已过期 |
+| 400 | `siwc_rejected` | OpenAI 拒绝换票，或返回的身份没有通过校验 |
+| 400 | `siwc_sharing_disabled` | 授权时没有允许使用 ChatGPT 套餐 |
+| 400 | `siwc_document` | 把 SIWC 账号文件当作 Codex 凭证导入 |
+| 400 | `agent_name_invalid` | 应用名过长或含控制字符 |
+| 409 | `siwc_credential_present` | 该槽已用 SIWC 上号，要先清除凭证才能导入 Codex 凭证或槽位包 |
+| 409 | `siwc_account_conflict` | 该槽已有 Codex 凭证或另一个 SIWC 账号，或不是 GPT 槽 |
+| 409 | `siwc_refresh_too_early` | 还没到 OpenAI 允许的刷新时间 |
+| 409 | `siwc_reauth_required` | 授权已失效，要重新授权 |
+| 502 | `siwc_unavailable` | 暂时连不上登录服务，原凭证不变 |
+
 ## 数据库运行态（仅 admin）
 
 | 方法 | 路径 | 说明 |
@@ -332,11 +359,27 @@ OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理�
 | GET | `/crag-shop/orders/:id` | 查看本人订单状态，不返回支付表单或兑换码 |
 | POST | `/crag-shop/orders/:id/resume` | 空请求体或 JSON `{}`；按订单 ID 恢复原付款表单（若仍可用），不会创建新订单。供应方未确认创建时返回 `404` |
 | POST | `/crag-shop/orders/:id/claim` | 空请求体或 JSON `{}`，普通订单返回 `{ order_id, redemption_code }`；未发货返回 `409`，不兑换到宿主机，续费订单不提供兑换码 |
+| POST | `/crag-shop/orders/:id/retry-activation` | 空请求体或 JSON `{}`。未指定槽的直充订单：订单本人可用，立即向 Authority 重新同步到账，返回当前订单；同步仍失败也是 `200`，看 `activation`。未付款返回 `409 shop_claim_not_ready`，已发货的兑换码订单返回 `409 shop_activation_not_pinned`。已指定槽的订单仅管理员本人可用 |
+| GET | `/crag-shop/slots` | 仅管理员。运行中的 Claude 槽：`{ available_seats, crag_matched, crag_missing, cli_node, slots }`，见下文 |
 | POST | `/crag-shop/orders/:id/apply-renewal` | 空请求体或 JSON `{}`；仅管理员本人可将已发货的续费订单应用到当前宿主机，返回宿主订阅状态，不返回兑换码或续费证明 |
 
 免登录设备购买使用 `/crag-shop/device` 前缀：先 `GET /plans` 获取公开目录及独立的 HttpOnly 购买 Cookie，再用同一浏览器 `POST /quote`、`POST /orders`。`GET /orders`、`GET /orders/:id` 和 `POST /orders/:id/resume` 可查询或恢复该浏览器在同一宿主机上的订单。`POST /orders/:id/apply`（空请求体或 `{}`）只将供应方已确认交付的原订单兑换到当前宿主机，返回订单状态，不返回兑换码、不绑定槽位。不要清除购买 Cookie；不能用订单号或设备 ID 恢复其他浏览器的订单。宿主设备身份由服务端读取，不接受浏览器提供的设备 ID。试点购买、续费、手动兑换与槽位管理不走此入口。
 
 管理员新购非续费套餐时可选 `{ activation_target: { vm_id } }`；目标从 `GET /crag-shop/activation-targets` 获取。供应方确认 `fulfilled` 后服务端自动兑换并绑定所选槽，浏览器无需在线。已指定目标的订单不提供领码；状态在 `activation` 中返回，暂停后可使用 `POST /crag-shop/orders/:id/retry-activation`（JSON `{}`）重试同一目标。历史手动订单与续费不自动改绑。
+
+直充订单付款后由后台跟踪到账（`crag_shop_credit_sync`，每 3 秒检查到期订单），不需要打开页面。只有 Authority 应答且本机已保存未过期额度时，订单才是 `active`；同步失败时保留原因，按 5 秒起、最长 300 秒的间隔自动重试 24 小时，也可以手动重试。CRAG Gemini 商城（`/gemini/crag-shop/*`）相同，重试端点为 `POST /gemini/crag-shop/orders/:id/retry-activation`。
+
+订单的 `activation`：
+
+| 字段 | 说明 |
+|------|------|
+| `state` | `active`；未指定槽的订单为 `manual`（尚无失败）或 `needs_attention`（同步失败）；指定槽的订单为 `awaiting_fulfillment` / `activating` / `needs_attention`；免登录设备订单为 `awaiting_fulfillment` / `ready_to_apply` |
+| `retryable` | 布尔，始终返回。`true` 表示现在可以调用重试端点（设备订单用 `POST /crag-shop/device/orders/:id/apply`） |
+| `error_code`、`recovery`、`authority_request_id` | 上次失败的原因，仅未激活且有记录时返回 |
+| `next_retry_at` | 下次自动重试的 Unix 秒；`null` 表示不再自动重试。仅有失败记录时返回 |
+| `vm_id` | 仅指定槽的订单返回 |
+
+`GET /crag-shop/slots` 的 `slots[]`：CRAG 槽为 `{ vm_id, name, dataplane: "crag", matched, license_code }`，`matched: false` 表示运行中但缺少有效许可；`cli-node` 槽为 `{ vm_id, name, dataplane: "cli-node", switchable }`。`available_seats` 为数字、`"unlimited"` 或 `null`（H1 额度需读 `GET /crag-subscription`）。后台不会切换或绑定 `cli-node` 槽；用户确认后逐个调用 `POST /vms/:id/kernel-switch`（`{ "dataplane": "crag" }`）切换。额度不足时该任务仍为 `succeeded`，但带 `deferred_start: true`、`deferred_reason: "slot_limit_reached"`，槽会停机，调用前应核对 `available_seats`。
 
 历史订单优先按订单 ID 恢复。仅在供应方未收到建单时，才需要用原选项和 `request_id` 重新发起建单。未核价的旧方案仅在兼容模式下可建单。浏览器不能提交续费证明；控制面用已有的宿主凭据向固定供应方申请证明。
 
@@ -346,9 +389,9 @@ OpenAI 图像模型不进入 GPT 对话矩阵，单独由 `image_tools` 管理�
 
 收据主密钥默认保存在数据目录的 `crag-shop-private/receipt.key`，仅控制进程可读。`VM2API_CRAG_SHOP_RECEIPT_DIR` 可指定独立存储根目录，见[命名卷配置示例](crag-payment-acceptance.md#本地隔离准备)。迁移安装或恢复订单库时，须单独安全备份并恢复同一份密钥。标准数据库备份不含该密钥，已有订单而密钥丢失时服务拒绝重建密钥。
 
-宿主订阅状态 `GET /crag-subscription` 仅管理员可查。面板统一使用 `state` 和 `available_seats` 展示状态与剩余可绑定槽位；`null` 表示待核对，`"unlimited"` 表示不限。Docker、KVM 与集群槽共享同一订阅，不按 CRAG 发行版本分池。`used_slots` / `available_slots` 保留供兼容，`ready` 表示有兼容的绑定目标。绑定额度与 `runtime.host_running_vms` 的实际运行数量不同，停止、删除或改用标准内核后，只有回收确认才会增加可绑定额度。
+宿主订阅状态 `GET /crag-subscription` 仅管理员可查。面板统一使用 `state` 和 `available_seats` 展示状态与剩余可绑定槽位；`null` 表示待核对，`"unlimited"` 表示不限。Docker、KVM 与集群槽共享同一订阅，不按 CRAG 发行版本分池。`used_slots` / `available_slots` 保留供兼容，`ready` 表示有兼容的绑定目标。绑定额度与 `runtime.host_running_vms` 的实际运行数量不同，停止、删除或改用标准内核后，回收确认后才会增加可绑定额度。
 
-H2 受签名名单 10,000 槽上限约束；支持的 H1 宿主可通过 `POST /crag-subscription/upgrade`（JSON `{}`）升级。删除 H2 槽须确认运行实例销毁后才释放额度；停机本身不释放额度，名额不足时可按需回收确认已停机且未在操作的槽。回收中断可通过 `POST /crag-subscription/recover`（JSON `{}`）继续。
+H2 受签名名单 10,000 槽上限约束；支持的 H1 宿主可通过 `POST /crag-subscription/upgrade`（JSON `{}`）升级。删除 H2 槽须确认运行实例销毁后才释放额度。CRAG 槽停机并确认后立即释放额度，重启不释放；Authority 不可用时由后台每 15 秒补做。因停机释放的槽再次启动时自动占用空闲额度，没有空闲时拒绝启动。额度到账或续期后，后台为运行中但缺少有效许可的 CRAG 槽绑定额度，运行时间最长的优先。回收中断可通过 `POST /crag-subscription/recover`（JSON `{}`）继续。
 
 H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严格确认运行实例已销毁才将记录标为可处理，并在删除响应中返回 `reclaim_pending: true`。可选 `reclaim_pending_count` 仅统计这些已确认销毁且仍待回收的记录，不包含未确认记录，也不包含仍存在的 cli-node 槽绑定。H1 的普通恢复不会伪称已回收；显式升级到 H2 或在 H2 下调用升级/恢复时处理已确认记录，并核对原许可摘要，避免影响重新创建的同名槽。面板在删除、切核及安装后刷新订阅状态，升级后的数量以服务端回读为准。
 

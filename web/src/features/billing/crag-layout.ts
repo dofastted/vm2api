@@ -73,48 +73,22 @@ function nonEmpty(value: unknown): value is string {
 }
 
 /**
- * 列数查表。Tailwind JIT 扫源码，类名必须是静态字面量，不能拼 `lg:grid-cols-${n}`。
+ * 列数查表。Tailwind JIT 扫源码，类名必须是静态字面量，不能拼 `sm:grid-cols-${n}`。
  *
- * 两张表而非一张：契约只说「宽屏每行套餐数，窄屏仍单列」，没规定宽屏从哪开始。
- * 选择器与预览画布的卡片带价格和说明，挤在 640px 放两列会压掉文本区，所以从
- * lg(1024px) 起；固定套餐区的卡片是紧凑单行，sm(640px) 起两列就够。
- *
- * 3 列统一在 xl(1280px) 才放开 —— 1024px 塞 3 张含价格的卡片同样会挤压文本区。
+ * 契约只说「宽屏每行套餐数，窄屏仍单列」。3 列到 xl(1280px) 才放开 ——
+ * 选购区右侧还有账单，1024px 塞 3 张卡会挤压名称和价格。
  */
-export const pickerColumnClass: Record<1 | 2 | 3, string> = {
-  1: '',
-  2: 'lg:grid-cols-2',
-  3: 'lg:grid-cols-2 xl:grid-cols-3',
-}
-
-export const commerceColumnClass: Record<1 | 2 | 3, string> = {
+export const planColumnClass: Record<1 | 2 | 3, string> = {
   1: '',
   2: 'sm:grid-cols-2',
   3: 'sm:grid-cols-2 xl:grid-cols-3',
 }
 
-/**
- * 密度类名。compact 只收紧空间，不删减任何信息。
- */
+/** 密度类名。compact 只收紧空间，不删减任何信息。 */
 export const densityClass = {
-  regular: {
-    grid: 'gap-2.5',
-    card: 'p-4',
-    minHeight: 'min-h-16',
-    content: 'gap-1',
-    tags: 'mt-1',
-  },
-  compact: {
-    grid: 'gap-2',
-    card: 'p-3',
-    minHeight: 'min-h-14',
-    content: 'gap-0.5',
-    tags: 'mt-0.5',
-  },
+  regular: { grid: 'gap-2', card: 'min-h-[4.5rem] px-4 py-2.5' },
+  compact: { grid: 'gap-1.5', card: 'min-h-14 px-3.5 py-1.5' },
 } as const
-
-/** 订单区是否旁置。side 仅 ≥1280px(xl) 生效，窄屏由调用方的栅格天然回落到下方。 */
-export const ordersSideClass = 'xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]'
 
 /** 拼类名并丢掉空片段，避免单列（空列数类名）留下多余空格。 */
 export function join(...parts: Array<string | undefined>) {

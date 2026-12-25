@@ -662,6 +662,19 @@ describe('settings input', () => {
     expect(
       parse('openai', 'vendors.openai.scheduler.account_max_concurrency', '')
     ).toEqual({ ok: true, value: null })
+    // 会话类上限只有 OpenAI 放到 256。
+    for (const [scope, path, max] of [
+      ['openai', 'vendors.openai.scheduler.max_primary_sessions', 256],
+      ['openai', 'vendors.openai.scheduler.max_subagents_per_session', 256],
+      ['openai', 'capacity_defaults.openai_pro.sticky_overflow', 256],
+      ['anthropic', 'vendors.anthropic.scheduler.max_primary_sessions', 20],
+      ['google', 'vendors.google.scheduler.max_primary_sessions', 20],
+      ['google', 'vendors.google.scheduler.max_subagents_per_session', 20],
+      ['google', 'capacity_defaults.gemini_pro.sticky_overflow', 20],
+    ] as const) {
+      expect(parse(scope, path, String(max))).toEqual({ ok: true, value: max })
+      expect(parse(scope, path, String(max + 1)).ok).toBe(false)
+    }
   })
 
   it('saves evidence retention inside the ranges cleanup accepts', () => {

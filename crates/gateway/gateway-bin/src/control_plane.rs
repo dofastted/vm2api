@@ -762,7 +762,7 @@ impl ControlPlaneRuntime {
             quota: Arc::clone(&account_quota_book),
             quota_flusher: quota_flusher.clone(),
             credentials: Arc::clone(&credentials),
-            codex_cred,
+            codex_cred: Arc::clone(&codex_cred),
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
@@ -1193,6 +1193,7 @@ impl ControlPlaneRuntime {
                 panel_state: &panel_state,
                 usage_deps: Arc::clone(&usage_deps),
                 usage_plane,
+                codex_cred,
                 backup: Arc::clone(&panel_parts.backup),
                 shop: panel_parts.shop.clone(),
                 gemini_plane: &gemini_plane,

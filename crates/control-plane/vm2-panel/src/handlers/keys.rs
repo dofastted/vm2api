@@ -3863,7 +3863,54 @@ mod p0_keys_cache_tests {
         )
         .await
         .unwrap();
-        let (status, _, _, deleted) = change("DELETE", &hook_path, json!({})).await;
+        // A gateway is between its INSERT and COMMIT when the key is deleted. The
+        // removal must wait for it and take that hold along, not fail on the key.
+        let mut gateway = admin.get().await.unwrap();
+        gateway
+            .batch_execute(&format!(r#"SET search_path TO "{schema}""#))
+            .await
+            .unwrap();
+        let tx = gateway.transaction().await.unwrap();
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+            &[&hook_id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "SELECT 1 FROM api_keys WHERE id=$1 FOR KEY SHARE",
+            &[&hook_id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO request_quota_holds (op_id, api_key_id, request_id, hold_xid)
+             VALUES ('req:open', $1, 'open', pg_current_xact_id())",
+            &[&hook_id],
+        )
+        .await
+        .unwrap();
+        let delete = tokio::spawn(change("DELETE", &hook_path, json!({})));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !db
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                     AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("removal must wait for the open reservation");
+        tx.commit().await.unwrap();
+        gateway.batch_execute("RESET search_path").await.unwrap();
+        drop(gateway);
+        let (status, _, _, deleted) = delete.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{deleted}");
         assert!(store.api_keys().get_by_id(hook_id).await.unwrap().is_none());
         assert!(
@@ -3882,6 +3929,115 @@ mod p0_keys_cache_tests {
                 .unwrap()
                 .get::<_, i64>(0),
             3
+        );
+
+        // Removal must not deadlock with another holder of the key: an old gateway
+        // which upgrades NO KEY UPDATE in the 067 fence, or settlement which locks
+        // the hold and then the key.
+        for (id, setup, first, then) in [
+            (
+                "k-legacy",
+                "",
+                "SELECT 1 FROM api_keys WHERE id='k-legacy' FOR NO KEY UPDATE",
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                 VALUES ('req:legacy','k-legacy','legacy')",
+            ),
+            (
+                "k-settle",
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                 VALUES ('req:settle','k-settle','settle')",
+                "DELETE FROM request_quota_holds WHERE op_id='req:settle'",
+                "UPDATE api_keys SET quota_requests_used=1 WHERE id='k-settle'",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO api_keys (id, name, key, created_at, updated_at)
+                 VALUES ($1, $1, $1, $2, $2)",
+                &[&id, &now_iso],
+            )
+            .await
+            .unwrap();
+            db.batch_execute(setup).await.unwrap();
+            let gateway = admin.get().await.unwrap();
+            gateway
+                .batch_execute(&format!(r#"SET search_path TO "{schema}"; BEGIN; {first}"#))
+                .await
+                .unwrap();
+            let pid: i32 = gateway
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let remover = store.clone();
+            let delete = tokio::spawn(async move { remover.api_keys().remove(id).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !db
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("removal must wait for the holder");
+            let held = gateway.batch_execute(then).await;
+            gateway
+                .batch_execute("COMMIT; RESET search_path")
+                .await
+                .unwrap();
+            let removed = delete.await.unwrap();
+            assert!(held.is_ok(), "{id} holder: {held:?}");
+            assert!(matches!(removed, Ok(true)), "{id} removal: {removed:?}");
+        }
+
+        // A logical restore puts unresolved requests back as they were. They are debt,
+        // not new admissions: a key at or over its limit must not lose any of them.
+        db.batch_execute(
+            "UPDATE api_keys SET quota_requests=3, quota_requests_used=0 WHERE id='k-strict-1';
+             INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
+             VALUES ('req:r1','k-strict-1','r1','gone',clock_timestamp()+interval '1 hour',pg_current_xact_id()),
+                    ('req:r2','k-strict-1','r2','gone',clock_timestamp()+interval '1 hour',pg_current_xact_id()),
+                    ('req:r3','k-strict-1','r3','gone',clock_timestamp()+interval '1 hour',pg_current_xact_id())",
+        )
+        .await
+        .unwrap();
+        db.batch_execute(
+            "UPDATE request_quota_holds SET prepare_until=NULL, dispatch_intent_at=clock_timestamp()
+              WHERE op_id IN ('req:r2','req:r3');
+             UPDATE api_keys SET quota_requests_used=2 WHERE id='k-strict-1'",
+        )
+        .await
+        .unwrap();
+        let debt = "SELECT string_agg(op_id||':'||(dispatch_intent_at IS NOT NULL)::text, ',' ORDER BY op_id)
+                      FROM request_quota_holds WHERE api_key_id='k-strict-1'";
+        let before: String = db.query_one(debt, &[]).await.unwrap().get(0);
+        assert_eq!(before, "req:r1:false,req:r2:true,req:r3:true");
+        let file = std::env::temp_dir().join(format!("{schema}.pg.ndjson.gz"));
+        crate::backup::dump_pg_logical_ndjson_gz(&store, &file, store.now_ms())
+            .await
+            .unwrap();
+        crate::backup::restore_pg_logical_ndjson_gz(&store, &file)
+            .await
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let after: Option<String> = db.query_one(debt, &[]).await.unwrap().get(0);
+        assert_eq!(after.as_deref(), Some(before.as_str()));
+        // The exemption ends with the restore: an old gateway is still fenced.
+        assert_eq!(
+            db.execute(
+                "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                 VALUES ('req:r4','k-strict-1','r4')",
+                &[],
+            )
+            .await
+            .unwrap(),
+            0
         );
 
         if let Ok(c) = admin.get().await {

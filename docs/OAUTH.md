@@ -118,6 +118,22 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 
+## SIWC：GPT 槽用 ChatGPT 登录
+
+GPT 槽除了 Codex OAuth 和账号文件，还可以用 ChatGPT 登录（Sign in with ChatGPT，SIWC）。这种 token 只对 `https://api.openai.com/v1` 有效，不能用于 Codex 后端，所以目前**只上号、不参与调度**，也不支持导入 SIWC 账号文件。
+
+**上号**：面板生成链接 → 在自己的浏览器里登录并同意 → 浏览器跳到打不开的 `127.0.0.1:1455` 页面 → 把地址栏里的完整地址粘贴回来。「导入 → SIWC 批量」可以给多台空槽各生成一条链接，回调地址一起粘贴，按 `state` 对应到槽位，一台失败不影响其他台。
+
+- 首次授权使用公共客户端 `dynamic_agent_client`，回调会返回分配给本机的 `client_id`；重新授权沿用已保存的 `client_id`，而且必须是同一个 ChatGPT 账号。
+- 先取 OpenAI 的签名公钥，再提交授权码。ID token 校验签名（RS256）、签发方、受众、有效期和 `nonce`，授权范围必须包含 `chatgpt.tokens.use.direct`，有一项不符就不保存。
+- 所有请求都走该槽绑定的出口，没有出口就报错，不走宿主机网络。
+
+**存储**：token 只写在 `vms/<id>/siwc-credentials.json`（`0600`，原子替换）。`vm.json` 和数据库只有 `codex.siwc` 里的账号信息，不含 token。安装标识在 `data/siwc-host-id`，首次使用时生成，请随 `data/` 一起备份。
+
+**刷新**：access token 有效期约 1 小时，refresh token 30 天，每次刷新都会换新。每天检查一次，距上次刷新满 7 天的自动刷新；也可以在面板手动刷新。`earliest_refresh_at` 之前不刷新。网络错误和 5xx 保留原凭证，下次检查再试；OpenAI 明确拒绝时标记「需重新授权」，不再自动刷新。
+
+**一槽一号**：已用 SIWC 上号的槽，导入 Codex 凭证或槽位包会返回 409，要先清除凭证。清除凭证和「重建新特征」会删除凭证文件与账号信息，「保留原数据重建」两者都保留。这些操作只影响本机，要断开授权请到 ChatGPT 设置里操作。
+
 ## 官方 Claude Code 初装
 
 换票（import / exchange-code）进入 `commitImportedOauth` 后，按 `routing.official_cc` 排队。默认自动；**同一槽再次换票也会重新初装**，不因 `already_initialized` 跳过。

@@ -95,6 +95,7 @@ export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
       </Suspense>
     )
   }
+  if (vm.siwc) return null
   if (isCodexVm(vm)) return <OpenaiQuotaActions vm={vm} compact now={now} />
   return (
     <div className='flex flex-wrap items-center gap-1'>

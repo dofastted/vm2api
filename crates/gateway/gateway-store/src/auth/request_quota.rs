@@ -462,17 +462,21 @@ impl GatewayAuthStore {
         // Poll SET first, including on a cold statement cache. With cache
         // hits, both writes are submitted before the first server wakeup.
         let reserve = async {
-            // Prepare BOTH statements before submitting either query. A hit on
+            // Prepare ALL statements before submitting any query. A hit on
             // the insert statement cache must never overtake a cold lock query.
+            let fence = tx.prepare_cached(
+                "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+            );
             let lock = tx.prepare_cached(
                 "SELECT 1 FROM api_keys k WHERE id=$1 AND deleted_at IS NULL
-              AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR NO KEY UPDATE",
+              AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR KEY SHARE",
             );
-            // The row lock already checked key_mode and fences changes until
-            // COMMIT. Avoid serializing the full key row again under that lock.
+            // KEY SHARE fences limit changes and deletion until COMMIT, but not
+            // settlement: it moves a unit from holds to used in one commit, so
+            // this statement's single snapshot always sees the same sum.
             let insert = tx.prepare_cached(
-            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until)
-             SELECT r.op,k.id,r.req,$4,clock_timestamp()+interval '30 seconds'
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,prepare_until,hold_xid)
+             SELECT r.op,k.id,r.req,$4,clock_timestamp()+interval '30 seconds',pg_current_xact_id()
                FROM api_keys k CROSS JOIN
                  unnest($1::text[], $3::text[]) WITH ORDINALITY AS r(op,req,ord)
               WHERE k.id=$2 AND k.deleted_at IS NULL
@@ -481,9 +485,9 @@ impl GatewayAuthStore {
                      r.ord + (SELECT count(*) FROM request_quota_holds WHERE api_key_id=$2)
                           <= k.quota_requests::numeric - COALESCE(k.quota_requests_used,0))",
         );
-            let (lock, insert) = tokio::try_join!(biased; lock, insert)?;
+            let (fence, lock, insert) = tokio::try_join!(biased; fence, lock, insert)?;
             // Include arrivals during BEGIN and statement preparation. No delay,
-            // and no waiting for peers after taking the key row lock.
+            // and no waiting for peers after taking the key fence.
             let peers: Vec<Peer> = lane.as_ref().map_or_else(Vec::new, |l| l.take_waiters());
             let mut requests = vec![request.clone()];
             for peer in &peers {
@@ -501,9 +505,11 @@ impl GatewayAuthStore {
             for request_id in &requests {
                 tracing::debug!(target: "gateway_dispatch::pg_prepared", %request_id);
             }
-            // One connection, two READ COMMITTED snapshots. Polling in this order
-            // pipelines the count behind FOR NO KEY UPDATE without holding the row across
+            // One connection, separate READ COMMITTED snapshots. Polling in this
+            // order pipelines the count behind the fence without holding it across
             // a client wakeup. A single CTE would miss a waiting writer's new hold.
+            // Fence before row: at most one KEY SHARE per key, so an administrator
+            // waiting FOR UPDATE is not passed by overlapping reservations.
             let locked = async {
                 let row = tx.query_opt(&lock, &[&key]).await?;
                 for request_id in &requests {
@@ -513,7 +519,15 @@ impl GatewayAuthStore {
             };
             let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                 &[&ops, &key, &requests, &self.instance_id];
-            let (found, written) = tokio::try_join!(biased; locked, tx.execute(&insert, params))?;
+            let fenced: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key];
+            // Never await the fence alone: the INSERT would then be sent before
+            // the row lock and take its snapshot without it.
+            let (_, found, written) = tokio::try_join!(
+                biased;
+                tx.query_one(&fence, fenced),
+                locked,
+                tx.execute(&insert, params)
+            )?;
             Ok((peers, requests, ops, found, written))
         };
         let (_, (peers, requests, ops, found, written)) =
@@ -589,6 +603,11 @@ impl GatewayAuthStore {
         }
         for request_id in &requests {
             tracing::debug!(target: "gateway_dispatch::pg_committed", %request_id);
+        }
+        // COMMIT is acknowledged or proven here. An intent for the same op must
+        // start later on this process clock, whatever the wall clock does.
+        for hold in self.request_hold.iter().chain(&holds) {
+            tracing::debug!(target:"gateway_dispatch::hold_durable", op_id=%hold.op_id, mono_us=intent::mono_us());
         }
         let shared = !holds.is_empty();
         // A batch of one takes the same path. It must not wait for its caller
@@ -705,6 +724,7 @@ impl GatewayAuthStore {
                 db
             }
         };
+        let began = intent::mono_us();
         let tx = db.transaction().await.map_err(db_error)?;
         let setup =
             tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
@@ -728,11 +748,15 @@ impl GatewayAuthStore {
             return Err(db_error("expired or superseded request reservation"));
         }
         match tx.commit().await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                intent::log_durable(&hold.op_id, began);
+                Ok(())
+            }
             Err(err) if err.as_db_error().is_some() => Err(db_error(err)),
             Err(_) => {
                 drop(db);
                 drop(self.confirm_request_commit(Some(scheduler_id)).await?);
+                intent::log_durable(&hold.op_id, began);
                 tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
                 Ok(())
             }

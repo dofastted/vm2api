@@ -1845,6 +1845,8 @@ pub async fn restore_pg_logical_ndjson_gz(store: &Store, db_file: &Path) -> Resu
     let tx = c.transaction().await?;
     tx.batch_execute("SET LOCAL lock_timeout = '30s'; SET LOCAL synchronous_commit = off; SET LOCAL statement_timeout = 0")
         .await?;
+    // Unresolved request holds are restored as they were, not admitted again (migration 067).
+    tx.batch_execute("SET LOCAL vm2api.restore = 'on'").await?;
     let live_tables: Vec<String> = tx
         .query(TABLES_SQL, &[])
         .await?
