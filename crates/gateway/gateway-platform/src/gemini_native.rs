@@ -3570,6 +3570,14 @@ pub struct GeminiUpstreamEventDecoder {
     provider_result_meta: GeminiProviderResultMeta,
     observed_tool_calls: Vec<GeminiObservedToolCall>,
     last_error_json: Option<String>,
+    diag_frames_seen: u32,
+    diag_text_parts: u32,
+    diag_thought_parts: u32,
+    diag_tool_parts: u32,
+    diag_usage_frames: u32,
+    diag_empty_candidates_frames: u32,
+    diag_saw_unspecified_finish_reason: bool,
+    diag_last_chunk_keys: String,
 }
 
 impl GeminiUpstreamEventDecoder {
@@ -3798,6 +3806,16 @@ impl GeminiUpstreamEventDecoder {
             Some(inner) if inner.is_object() => inner.clone(),
             _ => raw_obj,
         };
+        self.diag_frames_seen = self.diag_frames_seen.saturating_add(1);
+        if let Some(obj) = chunk.as_object() {
+            self.diag_last_chunk_keys.clear();
+            for (i, k) in obj.keys().take(12).enumerate() {
+                if i > 0 {
+                    self.diag_last_chunk_keys.push(',');
+                }
+                self.diag_last_chunk_keys.push_str(k);
+            }
+        }
         if let Some(meta_obj) = outer_meta.as_ref() {
             self.merge_provider_result_object(meta_obj);
         } else if let Some(meta_obj) = chunk.get("craggeminiMeta").and_then(Value::as_object) {
@@ -3948,6 +3966,9 @@ impl GeminiUpstreamEventDecoder {
         // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
         if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
+            if cands.is_empty() {
+                self.diag_empty_candidates_frames = self.diag_empty_candidates_frames.saturating_add(1);
+            }
             if let Some(cand) = cands.first() {
                 self.ensure_message_start(&chunk, out);
 
@@ -3957,6 +3978,13 @@ impl GeminiUpstreamEventDecoder {
                     .and_then(Value::as_array)
                 {
                     for part in parts {
+                        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                            self.diag_thought_parts = self.diag_thought_parts.saturating_add(1);
+                        } else if part.get("functionCall").is_some() {
+                            self.diag_tool_parts = self.diag_tool_parts.saturating_add(1);
+                        } else if part.get("text").is_some() {
+                            self.diag_text_parts = self.diag_text_parts.saturating_add(1);
+                        }
                         self.decode_candidate_part(part, out);
                     }
                 }
@@ -3976,15 +4004,13 @@ impl GeminiUpstreamEventDecoder {
                     });
                 }
 
-                if let Some(fr) = cand
-                    .get("finishReason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
-                    })
+                if let Some(raw_fr) = cand.get("finishReason").and_then(Value::as_str).map(str::trim)
                 {
-                    frame_finish_reason = Some(fr.to_owned());
+                    if raw_fr.is_empty() || raw_fr.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED") {
+                        self.diag_saw_unspecified_finish_reason = true;
+                    } else {
+                        frame_finish_reason = Some(raw_fr.to_owned());
+                    }
                 }
             }
 
@@ -4012,6 +4038,7 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| chunk.get("usage_metadata"))
             .and_then(Value::as_object)
         {
+            self.diag_usage_frames = self.diag_usage_frames.saturating_add(1);
             self.ensure_message_start(&chunk, out);
             self.emit_normalized_usage(usage_obj, out);
         }
@@ -4780,6 +4807,24 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
         }
 
         if !self.saw_finish_reason {
+            tracing::warn!(
+                target: "gateway_platform::gemini_truncated",
+                account_id = %self.origin_account_id.as_deref().unwrap_or(""),
+                model = %self.fallback_model,
+                frames_seen = self.diag_frames_seen,
+                emitted_message_start = self.emitted_message_start,
+                text_parts = self.diag_text_parts,
+                thought_parts = self.diag_thought_parts,
+                tool_parts = self.diag_tool_parts,
+                usage_frames = self.diag_usage_frames,
+                empty_candidates_frames = self.diag_empty_candidates_frames,
+                saw_unspecified_finish_reason = self.diag_saw_unspecified_finish_reason,
+                saw_tool_call = self.saw_tool_call,
+                saw_terminal_error = self.saw_terminal_error,
+                last_chunk_keys = %self.diag_last_chunk_keys,
+                leftover_buf_len = self.json_stream_buf.len(),
+                "truncated Gemini stream: missing terminal finishReason"
+            );
             return Err(DecodeError::MalformedFrame(
                 "truncated Gemini stream: missing terminal finishReason".to_owned(),
             ));

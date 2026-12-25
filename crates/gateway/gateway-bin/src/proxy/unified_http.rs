@@ -855,7 +855,7 @@ fn unified_error_canonical(
             let (status, code_str, retryable) = if is_model_unsupported {
                 (404, "model_not_found", false)
             } else if is_queue_full {
-                (503, "pool_capacity_exhausted", true)
+                (429, "pool_queue_full", true)
             } else {
                 let st = sched_err.http_status_code();
                 (st, sched_err.code().as_str(), st == 429 || st >= 500)

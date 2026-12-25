@@ -212,6 +212,13 @@ impl Drop for InflightCasGuard<'_> {
 pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
+    /// Percentage (`0..=90`) of healthy pool concurrency reserved against
+    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` reserves
+    /// 30% for `3384` against `3428` spikes). `0` disables the reservation.
+    pub reserved_headroom_pct: u8,
+    /// API key IDs that yield new requests once free healthy capacity falls to
+    /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
+    pub reserved_headroom_yield_keys: Vec<CompactString>,
 }
 
 impl Default for EngineOptions {
@@ -219,6 +226,8 @@ impl Default for EngineOptions {
         Self {
             lease_ttl_ms: 120_000,
             config_barrier_timeout_ms: 2_000,
+            reserved_headroom_pct: 0,
+            reserved_headroom_yield_keys: Vec::new(),
         }
     }
 }

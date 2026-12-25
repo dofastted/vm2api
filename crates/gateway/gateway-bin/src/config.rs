@@ -90,6 +90,10 @@ pub struct GatewayConfig {
     pub scheduler_config_barrier_timeout_ms: u64,
     /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
     pub scheduler_reap_interval_ms: u64,
+    /// `EngineOptions.reserved_headroom_pct` (`KIN_POOL_RESERVED_HEADROOM_PCT`, `0..=90`).
+    pub pool_reserved_headroom_pct: u8,
+    /// `EngineOptions.reserved_headroom_yield_keys` (`KIN_POOL_RESERVED_HEADROOM_YIELD_KEYS`).
+    pub pool_reserved_headroom_yield_keys: Vec<compact_str::CompactString>,
     /// The embedding caller pushes the scheduler topology itself, so no Rust topology controller
     /// runs. Never set from the environment; the gateway binary always leaves it `false`.
     pub external_topology: bool,
@@ -129,6 +133,8 @@ impl Default for GatewayConfig {
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
             scheduler_config_barrier_timeout_ms: DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
             scheduler_reap_interval_ms: DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
+            pool_reserved_headroom_pct: 0,
+            pool_reserved_headroom_yield_keys: Vec::new(),
             external_topology: false,
         }
     }
@@ -145,12 +151,13 @@ impl GatewayConfig {
         })
     }
 
-    /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
-    /// both fields explicit.
+    /// `EngineOptions` from `KIN_SCHEDULER_*` / `KIN_POOL_RESERVED_HEADROOM_*`.
     pub fn engine_options(&self) -> scheduler_core::EngineOptions {
         scheduler_core::EngineOptions {
             lease_ttl_ms: self.scheduler_lease_ttl_ms,
             config_barrier_timeout_ms: self.scheduler_config_barrier_timeout_ms,
+            reserved_headroom_pct: self.pool_reserved_headroom_pct,
+            reserved_headroom_yield_keys: self.pool_reserved_headroom_yield_keys.clone(),
         }
     }
     pub fn from_env() -> Result<Self, StoreError> {
@@ -239,6 +246,22 @@ impl GatewayConfig {
             "KIN_SCHEDULER_REAP_INTERVAL_MS",
             DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
         );
+        let pool_reserved_headroom_pct = std::env::var("KIN_POOL_RESERVED_HEADROOM_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(90);
+        let pool_reserved_headroom_yield_keys =
+            std::env::var("KIN_POOL_RESERVED_HEADROOM_YIELD_KEYS")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(compact_str::CompactString::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
 
         Ok(Self {
             project_root,
@@ -269,6 +292,8 @@ impl GatewayConfig {
             scheduler_lease_ttl_ms,
             scheduler_config_barrier_timeout_ms,
             scheduler_reap_interval_ms,
+            pool_reserved_headroom_pct,
+            pool_reserved_headroom_yield_keys,
             external_topology: false,
         })
     }
