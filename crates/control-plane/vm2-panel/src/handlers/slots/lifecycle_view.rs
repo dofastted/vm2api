@@ -158,6 +158,9 @@ pub fn format_lifecycle_summary(row: &Value, now_ms: f64) -> Option<Value> {
     );
     m.insert("total_cost".into(), n(non_neg_num(g("total_cost"))));
     m.insert("actual_cost".into(), n(non_neg_num(g("actual_cost"))));
+    if g("usage_source").and_then(Value::as_str) == Some("retained_logs") {
+        m.insert("usage_source".into(), Value::String("retained_logs".into()));
+    }
     m.insert(
         "avg_duration_ms".into(),
         n(if requests > 0.0 {
@@ -439,6 +442,24 @@ pub fn with_slot_name(row: Value, slot_name: Option<&str>) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovered_usage_keeps_provenance_and_financial_fields_in_public_summary() {
+        let row = json!({"lifecycle_id":"import", "usage_source":"retained_logs",
+            "requests":51,"success_requests":2,"error_requests":49,
+            "input_tokens":100,"output_tokens":20,"cache_read_tokens":200,
+            "cache_creation_tokens":30,"total_cost":13,"actual_cost":10.4});
+        let summary = format_lifecycle_summary(&row, 0.0).unwrap();
+        assert_eq!(summary["usage_source"], "retained_logs");
+        assert_eq!(summary["total_cost"], 13);
+        assert_eq!(summary["total_tokens"], 350);
+        assert!(
+            format_lifecycle_summary(&json!({"lifecycle_id":"ordinary"}), 0.0)
+                .unwrap()
+                .get("usage_source")
+                .is_none()
+        );
+    }
 
     #[test]
     fn test_models_view_openai_aligns_schema_ranking_and_source() {
