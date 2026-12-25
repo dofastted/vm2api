@@ -84,8 +84,9 @@ ok() { echo -e "${GREEN}[成功]${NC} $*"; }
 warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
+# Open it: without a controlling terminal /dev/tty still exists with rw bits, only open() fails.
 is_interactive() {
-  [ -e /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+  (: <>/dev/tty) 2>/dev/null
 }
 
 semver_ge() {
@@ -196,7 +197,7 @@ usage() {
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
   status               当前版本、容器、数据库引擎、探活
-  db-migrate           将现有 SQLite 数据库平滑迁移替换为 PostgreSQL（调用 replace-db-to-pg.sh）
+  db-migrate           本版不能迁移 SQLite，只打印两步升级命令（调用 replace-db-to-pg.sh）
   db-status            查看当前数据库引擎、PG/Redis 容器与迁移状态
   db-rollback          一键回滚回原 SQLite 配置并重启控制面
   uninstall            停控制面（默认保留 .env / vms / data）
@@ -3511,8 +3512,6 @@ resolve_sqlite_upgrade_choice() {
 
   # When target is >= PG_ONLY_MIN_VERSION and host still runs SQLite, require an explicit choice
   if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
-    local existing_pin=""
-    existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
     if is_interactive; then
       echo ""
       warn "检测到当前实例仍在使用 SQLite（$(sqlite_db_label "$mode")），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
@@ -3544,14 +3543,6 @@ resolve_sqlite_upgrade_choice() {
           exit 1
           ;;
       esac
-    elif [ -n "$existing_pin" ]; then
-      KEEP_SQLITE=1
-      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
-      UPGRADE_SQLITE_ACTION="keep_sqlite"
-      warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
-      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请分两步执行:"
-      sqlite_migrate_steps
-      return 0
     else
       err "检测到未迁移的 SQLite 数据库（$(sqlite_db_label "$mode")），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
@@ -3559,9 +3550,50 @@ resolve_sqlite_upgrade_choice() {
       sqlite_migrate_steps
       info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
       info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      [ -z "$(env_get VM2API_LEGACY_SQLITE_PIN)" ] || info "之前选择过保持 SQLite，要继续保持请加 --keep-sqlite。"
       exit 1
     fi
   fi
+}
+
+# $@ = a psql command. t once a migration or a control plane has written here, f on a blank or bare schema.
+pg_target_used() {
+  local out
+  out="$("$@" -tAc "select to_regclass('settings') is not null")" || return 1
+  [ "$out" != f ] || { echo f; return 0; }
+  [ "$out" = t ] || { echo "$out"; return 0; }
+  "$@" -tAc "select exists(select 1 from settings) or exists(select 1 from users) or exists(select 1 from api_keys)"
+}
+
+# Step 1 does not empty PostgreSQL. Over a used database the released migrator overwrites groups,
+# then fails with the control plane already stopped. Check before anything changes.
+require_unused_pg_target() {
+  local name user db names used="" started=0
+  if [ -n "$DATABASE_URL_ARG" ]; then
+    used="$(PGCONNECT_TIMEOUT=10 pg_target_used psql -X -w -d "$DATABASE_URL_ARG" 2>/dev/null)" && [[ $used == [tf] ]] ||
+      { warn "查不了外部 PostgreSQL 里有没有旧数据，继续迁移；目标库非空时会在停服后失败"; return 0; }
+  else
+    name="$(env_get VM2API_PG_CONTAINER_NAME)"; name="${name:-vm2api-postgres}"
+    user="$(env_get POSTGRES_USER)"; user="${user:-vm2api}"
+    db="$(env_get POSTGRES_DB)"; db="${db:-vm2api}"
+    names="$(docker ps -a --format '{{.Names}}')" || { err "查不出有没有 PostgreSQL 容器，已中止（未做任何改动）"; exit 1; }
+    grep -qxF "$name" <<<"$names" || return 0
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] && docker start "$name" >/dev/null; then
+      started=1
+    fi
+    for _ in $(seq 1 30); do
+      docker exec "$name" pg_isready -q -h 127.0.0.1 -U "$user" >/dev/null 2>&1 && break
+      sleep 2
+    done
+    used="$(pg_target_used docker exec "$name" psql -X -U "$user" -d "$db")" || used=""
+    [ "$started" = 0 ] || docker stop "$name" >/dev/null || warn "${name} 原本是停着的，请手动停掉"
+  fi
+  [ "$used" != f ] || return 0
+  [ "$used" = t ] || { err "查不出 ${name} 的数据库 ${db} 里有没有旧数据（原因见上），已中止（控制面未停，数据未改）"; exit 1; }
+  err "PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）"
+  info "本机容器里的库：按「回滚到 SQLite 之后，想再次迁移」一节先改名保留旧库，再重跑本命令；外部数据库请换一个空库"
+  info "  https://github.com/${GITHUB_REPO}/blob/main/docs/POSTGRES_MIGRATION.md"
+  exit 1
 }
 
 cmd_upgrade() {
@@ -3581,6 +3613,10 @@ cmd_upgrade() {
 
   resolve_sqlite_upgrade_choice "$tag" "$mode"
   tag="$UPGRADE_RESOLVED_TAG"
+  # Both migration paths below: Migrate-Before-Boot, and migrate after a pre-2.0 upgrade.
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    require_unused_pg_target
+  fi
 
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
@@ -3782,7 +3818,11 @@ cmd_status() {
 cmd_uninstall() {
   need_root
   print_banner
-  if [ "$ASSUME_YES" != 1 ] && is_interactive; then
+  if [ "$ASSUME_YES" != 1 ]; then
+    if ! is_interactive; then
+      err "没有终端，无法确认（未做任何改动）。确认要停止并删除控制面容器，请加 --yes"
+      exit 1
+    fi
     echo -n "停止并删除控制面容器，保留 .env / vms / data。继续? [y/N] " >/dev/tty
     read -r ans </dev/tty || true
     case "$ans" in
@@ -3797,10 +3837,38 @@ cmd_uninstall() {
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
 }
 
+# curl | bash has no script of its own beside it, and the installed one may predate a rollback fix.
+# Takes main's, like this installer. Anything short of a complete script leaves the installed one.
+refresh_piped_rollback_script() {
+  local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+  local next="${script}.next"
+  [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ] || return 0
+  # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
+  [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
+  # v2.0.0-v2.0.145 never recorded the source database identity. Their own rollback works; the
+  # current one would refuse those backups, and db-rollback cannot pass --sqlite.
+  grep -q 'sqlite-source-id' "$script" 2>/dev/null || return 0
+  rm -f "$next" 2>/dev/null || true
+  # The last check is the dispatch near the end of the file, so a cut-off copy cannot pass.
+  if fetch_file main deploy/replace-db-to-pg.sh "$next" 1 2>/dev/null &&
+    [ -s "$next" ] && bash -n "$next" 2>/dev/null && grep -q 'select_rollback_backup' "$next" &&
+    grep -qx '  do_rollback' "$next" &&
+    chmod +x "$next" 2>/dev/null && mv -f "$next" "$script" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$next" "${next}.new" 2>/dev/null || true
+  warn "没能取到 main 上的迁移脚本，改用本机已有的脚本" >&2
+}
+
+# $1 = rollback 时，curl | bash 会先换掉已装的旧脚本；迁移不传。
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  local purpose="${1:-}" self_dir="" old_target=0
+  # Only releases up to LAST_NODE_RELEASE can migrate SQLite, and they do it with their own script.
+  if [ -n "$TARGET_VERSION" ] && semver_ge "$LAST_NODE_RELEASE" "$TARGET_VERSION"; then
+    old_target=1
+  fi
+  if [ "$old_target" = 0 ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ -f "${self_dir}/replace-db-to-pg.sh" ]; then
       if [ "${self_dir}/replace-db-to-pg.sh" != "$script" ]; then
@@ -3812,13 +3880,17 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
+  [ "$purpose" != rollback ] || refresh_piped_rollback_script
+  # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
+  local marker='verify_pg_migrator_ready'
+  [ "$old_target" = 1 ] || marker='verify_pg_migrator_ready|select_rollback_backup'
+  if [ -f "$script" ] && grep -qE "$marker" "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
   local ref="${TARGET_VERSION:-main}"
   mkdir -p "${INSTALL_DIR}/deploy"
-  info "未检测到最新版迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..."
+  info "未检测到可用的迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
   fetch_file "$ref" deploy/replace-db-to-pg.sh "$script" 0
   chmod +x "$script" 2>/dev/null || true
   echo "$script"
@@ -3848,6 +3920,7 @@ cmd_db_migrate() {
 cmd_db_status() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   if [ -f "$script" ]; then
+    refresh_piped_rollback_script
     bash "$script" --dir "$INSTALL_DIR" --status
   else
     cmd_status
@@ -3857,7 +3930,7 @@ cmd_db_status() {
 cmd_db_rollback() {
   need_root
   local script
-  script="$(ensure_migrate_script)"
+  script="$(ensure_migrate_script rollback)"
   bash "$script" --dir "$INSTALL_DIR" --rollback
 }
 

@@ -11,7 +11,64 @@
 > curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 > ```
 >
-> 直接升级会在停止控制面之前被拦下，原服务和 `.env` 不变。下文的迁移器、依赖检查和参数说明适用于第 1 步（v2.0.251）。
+> 直接升级会在停止控制面之前被拦下，原服务和 `.env` 不变。迁移器、依赖检查和迁移参数都在 v2.0.251 里，见[该版本的迁移指南](https://github.com/dofastted/vm2api/blob/v2.0.251/docs/POSTGRES_MIGRATION.md)。
+### 在 `.env` 里设过 `KIN_DB_PATH` 的，先看这里
+
+绝大多数安装没有这一行，直接执行上面两步即可。先查一下：
+
+```bash
+grep '^KIN_DB_PATH=' /opt/vm2api/.env    # 换成实际部署目录
+```
+
+v2.0.251 的迁移脚本只在找到的库路径与宿主上的 `<部署目录>/data/kin.db` 一字不差时能迁移。`KIN_DB_PATH` 是容器里的路径，容器的 `/opt/vm2api/data/` 就是宿主的 `<部署目录>/data/`。
+
+| 情况 | 直接执行第 1 步会看到什么 | 处理 |
+| --- | --- | --- |
+| 没有这一行；或部署目录是 `/opt/vm2api` 且值是 `/opt/vm2api/data/kin.db` | 正常迁移 | 不用处理 |
+| 值指向 `data/kin.db`，但部署目录不是 `/opt/vm2api` | 停服前中止：`找不到源 SQLite 文件: /opt/vm2api/data/kin.db`，服务不受影响 | 做法一 |
+| 值指向 `data/` 下别的文件名，部署目录是 `/opt/vm2api` | **会先停服**，报 `unable to open database file`，然后自动恢复旧版本 | 做法二 |
+| 值指向 `data/` 下别的文件名，部署目录不是 `/opt/vm2api` | 停服前中止：`找不到源 SQLite 文件: …`，服务不受影响 | 做法二 |
+| 值指向 `data/` 之外 | 未验证 | 不要套用下面的命令 |
+
+ARM64 源码安装（数据在 `.local/arm64/data/`）也未验证，不要套用下面的命令。
+
+**做法一：库本来就是 `data/kin.db`，删掉多余的设置。** 值不是指向 `data/kin.db` 时，这段命令什么都不改：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+grep -qxE 'KIN_DB_PATH=(/opt/vm2api/|\./)?data/kin\.db' .env
+test -f data/kin.db
+cp -p .env .env.before-kin-db-path
+sed -i '/^KIN_DB_PATH=/d' .env
+docker compose up -d --no-deps vm2api </dev/null
+EOF
+```
+
+**做法二：停服，把库改名为 `data/kin.db`。** 已经有 `data/kin.db` 时命令会停下，不会覆盖。改名前的库会另存一份在 `data/before-rename-<时间>/`：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+name=custom.db                # 换成 KIN_DB_PATH 里的文件名（文件必须直接在 data/ 下）
+test -f "data/$name"
+test ! -L "data/$name"
+for f in data/kin.db data/kin.db-wal data/kin.db-shm; do
+  if [ -e "$f" ] || [ -L "$f" ]; then echo "$f 已存在，停下" >&2; exit 1; fi
+done
+docker compose stop vm2api </dev/null
+backup="data/before-rename-$(date +%Y%m%d%H%M%S)"
+mkdir -m 700 "$backup"
+for s in "" -wal -shm; do [ ! -e "data/$name$s" ] || cp -p "data/$name$s" "$backup/"; done
+for s in "" -wal -shm; do [ ! -e "data/$name$s" ] || mv "data/$name$s" "data/kin.db$s"; done
+cp -p .env .env.before-rename
+sed -i '/^KIN_DB_PATH=/d' .env
+docker compose up -d --no-deps vm2api </dev/null
+EOF
+```
+
+两种做法执行完，**先打开面板确认账号、密钥和槽位都在，再执行第 1 步**。数据不对时不要继续：改名前的库在备份目录里，原 `.env` 是 `.env.before-rename`（做法一是 `.env.before-kin-db-path`）。
+
 默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
 
 ---
@@ -23,24 +80,25 @@
 | `postgres:18-alpine` | 主库（显式 `PGDATA=/var/lib/postgresql/data`，仅监听 `127.0.0.1`）。迁移器通过 Advisory Lock、`SET LOCAL lock_timeout`、`55P03` 重试和 SHA-256 校验执行仓库根目录 `migrations/` 中的 SQL。默认端口 `5432` 被本机其他服务占用时自动顺延至空闲端口 |
 | `redis:8-alpine`（可选） | 默认 Compose 将缓存与状态分开。网关用 Redis 做 L2、失效分发、并发与 RPM 计数等。无 Redis 时可用 L1 与 PG 通知，部分限流回退到单进程，无法保证集群总上限 |
 | 控制面镜像（amd64 / arm64） | `Dockerfile` 与 `deploy/Dockerfile.arm64-control` 均预装 `postgresql-client`（`pg_dump` / `pg_restore` / `psql` / `pg_isready`）；不含 Node |
-| 一键脚本自动补装依赖 | `deploy/install-pg.sh`、`deploy/install.sh`、`deploy/replace-db-to-pg.sh` 自动检测包管理器（`apt` / `dnf` / `yum` / `apk`），在停服前补齐 `git`、`curl`、`python3`、`openssl`、`postgresql-client`、`docker` + Compose 插件；systemd 宿主机模式自动校验 Node >= 22.5 并补装 `pg` / `ioredis`（`npm ci --omit=dev`），无 Docker 时支持 `--pg-runtime native` 原生安装 `postgresql` + `redis-server` |
+| 一键脚本自动补装依赖 | `deploy/install.sh` 自动检测包管理器（`apt` / `dnf` / `yum` / `apk`），补齐 `git`、`curl`、`python3`、`openssl`、`postgresql-client`、`docker` + Compose 插件 |
 
 ---
 
-## 2. PostgreSQL 版一键安装 / 存量无缝升级迁移（推荐）
+## 2. PostgreSQL 版一键安装与升级
 
-无论全新服务器还是存量 SQLite 部署，统一入口均为 `deploy/install-pg.sh`：
+统一入口是 `deploy/install.sh`。`deploy/install-pg.sh` 为旧链接保留，它按参数和现状转到 `install.sh`：
 
 ```bash
 # 全新服务器：自动补装依赖 + 部署 PostgreSQL 18 + Redis 8 + vm2api
-# 存量 SQLite：自动升级控制面 + 补装依赖 + 校验迁移 + 原子切换至 PostgreSQL（不碰运行中的 kin-* 槽位）
+# 已在 PostgreSQL 的部署：升级控制面
+# 还在用 SQLite 的部署：在改动任何东西之前拒绝，并打印上面的两步命令
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash
 ```
 
 常用参数示例：
 
 ```bash
-# 对接外部/云端 PostgreSQL 与 Redis（自动跳过本地 PG/Redis 容器，停服前先探针连通性）
+# 对接外部/云端 PostgreSQL 与 Redis（自动跳过本地 PG/Redis 容器）
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- \
   --database-url "postgresql://vm2api:STRONG_PASS@pg.example.com:5432/vm2api?sslmode=require" \
   --redis-url "redis://:REDIS_PASS@redis.example.com:6379/0"
@@ -53,81 +111,27 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
   --pg-data-dir /mnt/data/vm2api-pg \
   --redis-data-dir /mnt/data/vm2api-redis
 
-# 仅做依赖检查、零停机 SQLite 表结构/约束预扫或迁移预演（零停机、不写数据）
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --check-deps
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --preflight
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash -s -- --dry-run
-```
-
-等价的 `deploy/install.sh` 显式命令：
-
-```bash
 # 仅补齐宿主基础、Docker 与 PostgreSQL 客户端依赖
 sudo bash /opt/vm2api/deploy/install.sh prepare-deps
 
 # 存量升级并选择保持 SQLite（锁定在最终 SQLite 兼容版，不启本地 PG/Redis）
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite
-
-# 存量升级并走 Migrate-Before-Boot 无损迁移至 PG18 + Redis 8（--auto-migrate 等价）
-curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.251
 ```
 
 ---
 
-## 3. 存量 SQLite 独立替换脚本（`deploy/replace-db-to-pg.sh`）
+## 3. `deploy/replace-db-to-pg.sh`
 
-适用于已完成控制面升级、或需要细粒度控制迁移参数的 Docker / 蓝绿 / 宿主机 systemd 部署：
-
-### 3.1 零停机预检
+本版的这个脚本只做两件事：
 
 ```bash
-# 校验并补齐宿主机/Node/镜像依赖
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --check-deps
-
-# 完整预演（含磁盘空间、端口冲突、外部库连通性探针，不停止服务）
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --dry-run
+# 查看数据库引擎、SQLite 文件与容器状态
+sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --status
+# 回滚到迁移前的 SQLite（见第 4 节）
+sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
 ```
 
-### 3.2 执行替换切换
-
-```bash
-# Docker Compose 本地 PG + Redis（自动精确匹配 vm2api-postgres 容器，不误碰同机其他 PG）
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh
-
-# 宿主机 systemd（无 Docker 时自动使用原生 postgresql + redis-server，或显式 --pg-runtime native）
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --mode systemd --pg-runtime native
-
-# 外部云数据库（停服前先做 SELECT 1 认证与连通性探针）
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
-  --database-url "postgresql://vm2api:STRONG_PASS@pg.example.com:5432/vm2api?sslmode=require" \
-  --no-redis
-```
-
-切换过程保证：
-1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + v2.0.251 的 `legacy/scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
-2. **绝不触碰运行中的 `kin-*` 槽容器、`vms/` 目录或设备授权**；仅短暂停机 `vm2api` 控制面（兼容普通 Compose、蓝绿与 systemd/overlay 部署，自动识别 `vm2api.service` 及 `strangler.conf` 等 drop-in 的真实 `PORT`/`KIN_API_KEY`/`KIN_DB_PATH`）。
-3. 停服后先对 `kin.db` 做 `WAL checkpoint(TRUNCATE)`；若检测到旧版 SQLite（低于最低基线 `084` / 80 迁移），自动先备份原始库至 `pre-catchup/` 并使用最终 SQLite 兼容版镜像离线追平至 `084` 后再将原 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 与当前镜像标签快照备份至 `data/backups/pre-pg-migration-<时间戳>/`（ARM64 源码安装位于 `.local/arm64/data/backups/`），原 SQLite 永不删除。
-4. 流式分批迁移全部 48 张静态活跃业务表 + `thinking_signature_owners`（共 **49 张表**；历史废弃表 `*_legacy` 自动跳过；若发现未映射新表或缺失列立即中止防止静默丢数据），清理 PostgreSQL 禁止的 UTF-8 NUL 字节，协调 `groups`/`jev_usage_meta` 预置种子行，保留原 SQLite 建库时间至 `settings.usage_logs_db_created_at` 以保持 `logCoverageStart()` 连续，重置全部 `BIGSERIAL` 序列并运行 `ANALYZE`。
-5. 自动执行 `--verify`（全表行数 + `BIGSERIAL` 序列水位 + `usage_logs` Token/费用总额 + `users.balance` + `api_keys` + `crag_shop_orders` + `vms` 精确核对）与 `--rollup`（预热仪表盘聚合表并清理过期 Outbox）。
-6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；停服后的失败通过 `EXIT` 触发恢复检查，仅在备份、原 SQLite 和 Git 状态核实通过后恢复 SQLite，不能核实时保留现场并报错。
-
-### 3.3 仅执行纯数据迁移工具（开发/测试）
-
-下面的命令在 v2.0.251 的代码里执行（`git checkout v2.0.251` 或该版本的部署目录）：
-
-```bash
-# 零停机预扫 SQLite 表结构与约束隐患
-node legacy/scripts/migrate-sqlite-to-pg.mjs \
-  --sqlite /path/to/kin.db \
-  --pg-url "postgresql://vm2api:pass@127.0.0.1:5432/vm2api" \
-  --preflight
-
-# 执行流式迁移 + 全量校验 + 聚合回填
-node legacy/scripts/migrate-sqlite-to-pg.mjs \
-  --sqlite /path/to/kin.db \
-  --pg-url "postgresql://vm2api:pass@127.0.0.1:5432/vm2api" \
-  --verify --rollup
-```
+其他调用只打印两步升级命令，不停服务、不改文件。迁移本身由 v2.0.251 的同名脚本完成，参数和保证见[该版本的迁移指南](https://github.com/dofastted/vm2api/blob/v2.0.251/docs/POSTGRES_MIGRATION.md)。用新下载的 `install.sh` 执行第 1 步时，它会取目标版本自带的脚本。
 
 ---
 
@@ -136,17 +140,15 @@ node legacy/scripts/migrate-sqlite-to-pg.mjs \
 若切换后需要回退，以下命令会先核实最新迁移备份和原 SQLite，再还原切换前 `.env` / systemd 配置并使用 `--no-deps` 重启控制面。PostgreSQL 数据保留不删；切换后写入 PostgreSQL 的新数据不会同步回 SQLite。
 
 ```bash
-sudo bash /opt/vm2api/deploy/install-pg.sh --rollback
-# 或
-sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
-# 或
-sudo bash /opt/vm2api/deploy/install.sh db-rollback
+curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- db-rollback
 ```
+
+部署目录不是 `/opt/vm2api` 时加 `--dir /实际目录`。镜像安装用这种方式执行、且已装的脚本是 v2.0.146 或之后的版本时，会先把 `deploy/replace-db-to-pg.sh` 换成 `main` 上的版本；下载不到就用机器上已有的脚本，并打印一行说明。更早版本装下的脚本保持原样：它们写的备份没有原库身份记录，当前脚本不接受。直接运行部署目录里的脚本（`install.sh db-rollback`、`install-pg.sh --rollback`、`replace-db-to-pg.sh --rollback`）用的是已装的版本。源码安装始终用检出里的脚本。
 
 回滚检查要求：
 
 - 最新一次迁移目录中的 SQLite、配置和元数据备份完整。存在 `snapshot-incomplete` 时中止，不自动改用更早的备份。
-- 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
+- 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致（0 字节的 WAL 视为没有）。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
 - 旧版本生成的备份没有原库路径/身份记录，必须先核实服务使用的实际宿主机数据库路径，再显式指定 `--sqlite /actual/path/kin.db`；脚本仍会比较数据库和 WAL。该参数只用于核实原文件，不会修改容器挂载或 systemd 配置。
 - Git 安装仅使用保留本地改动的检出；覆盖已暂存/未暂存修改、未跟踪文件或数据库/环境文件的检出将中止。
 
@@ -157,6 +159,60 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback --sqlite /actual/pat
 ```
 
 停服前检查不通过时，当前控制面与配置保持不变。停服失败时不切换配置；停服后再次检查失败时，控制面保持停止，需人工核实备份和当前状态后恢复。迁移曾执行离线 schema 追平（存在 `pre-catchup/`）时，追平后的数据库不一定兼容原运行时，脚本拒绝自动回退；应由管理员核实 `pre-catchup/` 原始快照和对应运行时后恢复。不要删除完整性标记或移走最新备份来绕过检查。
+
+### 回滚报“原 SQLite 或 WAL 与备份不一致”
+
+迁移时以只读方式打开过原库，原库旁可能留下一个 **0 字节** 的 `kin.db-wal`。当前的脚本把它当作没有；v2.0.251 到 v2.0.264 装下的脚本会因此拒绝回滚。镜像安装先按上面的 `curl … db-rollback` 执行，它会换成能处理的脚本。
+
+第 1 步迁移中途失败、自动恢复也报这个错时，控制面会保持停止。镜像安装同样执行 `curl … db-rollback`，可以直接恢复到迁移前的版本和 SQLite。
+
+只有下载不到新脚本（断网，或源码安装停在旧版本）时才需要手动处理。报错末尾给出了备份目录。下面的命令只在 `-wal` 是 0 字节的普通文件时，把它和 `-shm` 改名挪开，再重新回滚：
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+backup=data/backups/pre-pg-migration-XXXXXXXXTXXXXXXZ   # 换成报错里的备份目录
+db="$(cat "$backup/sqlite-source-path")"
+test -f "$db-wal"
+test ! -L "$db-wal"
+if [ -s "$db-wal" ]; then echo "$db-wal 有内容，里面是还没写回库文件的数据，不要动它" >&2; exit 1; fi
+mv "$db-wal" "$db-wal.empty"
+[ ! -e "$db-shm" ] || mv "$db-shm" "$db-shm.old"
+bash deploy/replace-db-to-pg.sh --dir "$PWD" --rollback </dev/null
+EOF
+```
+
+`-wal` 有内容时不要删除或移走它。那说明原库在迁移后被写过，需要人工核对后再决定。
+
+### 回滚到 SQLite 之后，想再次迁移
+
+第 1 步不会清空 PostgreSQL。新版 `install.sh`（`curl … main` 取到的就是它，要等带这项检查的版本发布后）会在停服和写 PostgreSQL 之前查目标库，里面已有上次迁移或使用过的数据时直接中止：
+
+```
+PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）
+```
+
+看到这行提示时，控制面照常在运行。按下面的步骤把旧库改名保留、建一个同名空库，再重跑第 1 步。
+
+首次迁移中途失败、恢复后重试，也会看到这行提示。这时库里只有那次没完成的迁移写的数据，同样按下面改名。
+
+更早的 `install.sh` 没有这项检查，直接重跑会出问题：PostgreSQL 里已有的记录保留旧值（回滚期间在 SQLite 上的修改带不过去），没有账号分组关系时 `groups` 表会被 SQLite 的内容整表覆盖，最后校验失败、控制面停住。这时先执行上面的 `curl … db-rollback` 恢复，再做下面的步骤。
+
+```bash
+sudo bash -eu <<'EOF'
+cd /opt/vm2api                # 换成实际部署目录
+if grep -qx 'VM2API_DB_DRIVER=postgres' .env; then echo "控制面还在用 PostgreSQL，先回滚到 SQLite" >&2; exit 1; fi
+docker start vm2api-postgres >/dev/null
+for i in $(seq 1 30); do docker exec vm2api-postgres sh -c 'pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER"' && break; sleep 2; done
+docker exec -i -e STAMP="$(date -u +%Y%m%d%H%M%S)" vm2api-postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -v db="$POSTGRES_DB" -v old="${POSTGRES_DB}_before_remigrate_$STAMP"' <<'SQL'
+ALTER DATABASE :"db" RENAME TO :"old";
+CREATE DATABASE :"db";
+\l
+SQL
+EOF
+```
+
+然后重新执行第 1 步。旧库 `vm2api_before_remigrate_<时间>` 留在同一个 PostgreSQL 里，上次切换后写入的数据在里面，不会自动合并到新库。以上只适用于本机容器里的 PostgreSQL。用 `--database-url` 指向外部库时，请换一个空库；本机没有能用的 `psql` 或连不上时，脚本只打印一行提醒、不拦截。
 
 ---
 

@@ -1171,6 +1171,11 @@ mod tests {
 
         // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
         //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
+        // RPM counts per wall-clock minute: keep the slot and the reads below in one of them.
+        let left_ms = 60_000 - crate::proxy::current_time_ms() % 60_000;
+        if left_ms < 15_000 {
+            tokio::time::sleep(Duration::from_millis(left_ms + 100)).await;
+        }
         let acq = auth_store
             .check_and_incr_rpm("ak_rpm1_all", 1, crate::proxy::current_time_ms())
             .await

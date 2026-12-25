@@ -255,6 +255,69 @@ fn routing_fixture(name: &str, doc: Value) -> (RoutingRuntime, Arc<TestGateway>)
 }
 
 #[tokio::test]
+async fn routing_saves_preserve_private_google_config_only_on_disk() {
+    let initial = json!({"oauth_client_secret":"synthetic-old", "enabled":true});
+    let (rt, gateway) = routing_fixture(
+        "google-private",
+        json!({"gemini":{"official_forward":initial,"capabilities":["acp_admission_v1"]}}),
+    );
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&rt.path).unwrap()).unwrap();
+    let put = rt
+        .put(json!({"quota":{"exhaustion_guard":true}}))
+        .await
+        .unwrap();
+    let mut disk = read();
+    assert_eq!(disk["gemini"]["official_forward"], initial);
+    assert_eq!(put["applied"], true);
+
+    // The dedicated Google endpoint updates the file and gateway, not the panel document.
+    let updated = json!({"oauth_client_secret":"synthetic-new", "future":{"keep":true}});
+    disk["gemini"]["official_forward"] = updated.clone();
+    std::fs::write(&rt.path, disk.to_string()).unwrap();
+    gateway.0.reload_routing_now();
+    let changed = rt
+        .put(json!({"gemini":{"default_google_search":false,"official_forward":initial}}))
+        .await
+        .unwrap();
+    assert_eq!(changed["applied"], true);
+    assert_eq!(read()["gemini"]["official_forward"], updated);
+    let capacity = rt
+        .put(json!({
+            "capacity_action":"save", "capacity_vendor":"google",
+            "capacity_defaults":rt.view().await["data"]["capacity_presets"]["google"]["standard"]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(capacity["applied"], true);
+    let disk = read();
+    assert_eq!(disk["gemini"]["official_forward"], updated);
+    assert_eq!(disk["gemini"]["capabilities"], json!(["acp_admission_v1"]));
+    assert_eq!(disk["gemini"]["default_google_search"], false);
+    let fallback = RoutingRuntime::new(rt.path.clone(), disk, gateway);
+    for value in [
+        rt.view().await,
+        put,
+        changed,
+        capacity,
+        json!(rt.apply_log()),
+        config::public_routing_config(&fallback.current()),
+    ] {
+        assert!(!value.to_string().contains("official_forward"));
+        assert!(!value.to_string().contains("synthetic-"));
+    }
+    std::fs::write(&rt.path, b"{").unwrap();
+    assert_eq!(
+        rt.put(json!({"quota":{"exhaustion_guard":false}}))
+            .await
+            .unwrap_err()
+            .status,
+        503
+    );
+    assert_eq!(std::fs::read(&rt.path).unwrap(), b"{");
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them() {
     let (rt, _) = routing_fixture("omitted", json!({}));
     let get = rt.view().await;

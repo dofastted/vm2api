@@ -174,10 +174,18 @@ fn catalogs() -> &'static Value {
 }
 
 impl RoutingRuntime {
+    // Startup may fall back to the raw gateway snapshot when migration fails.
+    fn panel_document(mut doc: Value) -> Arc<Value> {
+        if let Some(gemini) = doc.get_mut("gemini").and_then(Value::as_object_mut) {
+            gemini.shift_remove("official_forward");
+        }
+        Arc::new(doc)
+    }
+
     pub fn new(path: PathBuf, doc: Value, hooks: Arc<dyn RoutingHooks>) -> Self {
         Self {
             path,
-            doc: parking_lot::RwLock::new(Arc::new(doc)),
+            doc: parking_lot::RwLock::new(Self::panel_document(doc)),
             hooks,
             queue: tokio::sync::Mutex::new(()),
             usage: None,
@@ -205,7 +213,7 @@ impl RoutingRuntime {
         if let Some(n) = &self.notify {
             n.set_config(doc.get("notify").unwrap_or(&Value::Null));
         }
-        *self.doc.write() = Arc::new(doc);
+        *self.doc.write() = Self::panel_document(doc);
     }
 
     pub fn apply_log(&self) -> Vec<Value> {
@@ -237,8 +245,9 @@ impl RoutingRuntime {
                 applied &= snapshot.version == version;
             }
             applied &= if wait {
+                let expected = config::with_gateway_gemini(doc, &snapshot.raw);
                 vm2_core::routing::serialize_routing(&snapshot.raw)
-                    == vm2_core::routing::serialize_routing(doc)
+                    == vm2_core::routing::serialize_routing(&expected)
             } else {
                 tokio::fs::read(&self.path)
                     .await
@@ -440,7 +449,7 @@ impl RoutingRuntime {
         if !apply {
             let mut doc = cur.clone();
             doc["capacity_defaults"] = next.clone();
-            vm2_core::routing::persist_routing(&self.path, &doc).map_err(|err| {
+            config::persist_panel_routing(&self.path, &doc).map_err(|err| {
                 tracing::warn!(error = %err, "capacity defaults write failed");
                 reject(503, "routing_persist_failed", "套餐默认值保存失败")
             })?;
@@ -1020,8 +1029,7 @@ impl RoutingRuntime {
                     .await
                     .map_err(|(code, msg)| validate::bad(&code, msg))?;
             }
-            let text = vm2_core::routing::serialize_routing(&next);
-            vm2_core::routing::atomic_write(&self.path, text.as_bytes(), 0o600)
+            config::persist_panel_routing(&self.path, &next)
                 .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))
         };
         if let Err(err) = write.await {
