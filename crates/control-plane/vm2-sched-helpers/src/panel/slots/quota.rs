@@ -596,19 +596,20 @@ pub fn resolve_tier_policy(tiers: Option<&Value>, tier: &str) -> Value {
 
 // ----------------------------------------------------------------------- vm-quota-override.mjs
 
-const QUOTA_FIELDS: [&str; 6] = [
+const QUOTA_FIELDS: [&str; 7] = [
     "limit_5h",
     "limit_7d",
     "block_on_5h",
     "block_on_7d",
     "weekly_split",
     "daily_session_limit",
+    "daily_image_limit",
 ];
 
 fn parse_quota_field(key: &str, v: &Value) -> Option<Value> {
     match key {
         "block_on_5h" | "block_on_7d" | "weekly_split" => v.as_bool().map(Value::Bool),
-        "daily_session_limit" => match v {
+        "daily_session_limit" | "daily_image_limit" => match v {
             Value::Number(n) => {
                 let f = n.as_f64()?;
                 (f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)).then(|| num(f))
@@ -669,6 +670,9 @@ pub fn apply_vm_quota_policy(policy: &Value, ov: Option<&Value>) -> Value {
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
     }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
+    }
     Value::Object(next)
 }
 
@@ -697,6 +701,9 @@ pub fn apply_vm_quota_config(quota: Option<&Value>, ov: Option<&Value>) -> Value
     }
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
+    }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
     }
     Value::Object(next)
 }

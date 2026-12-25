@@ -1895,3 +1895,23 @@ async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
         assert!(!text.contains(leaked), "{leaked} leaked: {text}");
     }
 }
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
+}

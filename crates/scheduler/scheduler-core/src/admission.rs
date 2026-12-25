@@ -9,6 +9,7 @@ use crate::account_cap::AccountConcurrency;
 use crate::daily_gate::{
     DailySessionLedger, SessionGateLimits, next_day_reset_ms, timezone_offset_minutes,
 };
+use crate::daily_image_gate::DailyImageLedger;
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
     FLAG_NEW_SESSIONS_BLOCKED, FLAG_SINK_RATE_LIMIT, HARD_UNAVAIL_FLAGS, NodeMetricsSnapshot,
@@ -1329,6 +1330,7 @@ pub fn classify_node_with_state(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
@@ -1459,6 +1461,34 @@ pub fn classify_node_with_state(
         ));
         cls.live_reason = Some("missing_capability");
         return (cls, metrics);
+    }
+
+    // Before every cooldown: until the account's next day no recovery lets this node take the
+    // images, so it carries no recovery time to queue for and is never a probe candidate.
+    if let Some(req) = req_opt
+        && req.requested_image_count > 0
+        && !req.is_admin_diagnostic
+        && let Some(ledger) = daily_image_ledger
+    {
+        let quota_override = match st_opt {
+            Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+            _ => node.quota_override.as_ref(),
+        };
+        let limit = DailyImageLedger::resolve_limit(&snap.raw.codex_quota, node, quota_override);
+        if limit > 0 {
+            let used = ledger.effective_used(
+                &DailyImageLedger::account_key(node),
+                snap.daily_reset_timezone(),
+                now_ms,
+            );
+            if used.saturating_add(req.requested_image_count) > limit {
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                cls.exclude_detail = Some(format!("daily_image_limit={used}/{limit}"));
+                return (cls, metrics);
+            }
+        }
     }
 
     // R1/R2 transient ban (Timeout / Server5xx, 30s): Unavailable inside the window and while the
@@ -2012,6 +2042,7 @@ pub fn classify_node(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
@@ -2021,7 +2052,8 @@ pub fn classify_node(
             node.node_type == NodeType::ClaudeVm && snap.raw.anthropic_quota.is_some();
         let needs_caps = !pool.required_runtime_capabilities.is_empty();
         let has_static_cold = (node.node_type == NodeType::CodexVm
-            && snap.raw.codex_quota.daily_session_limit > 0)
+            && (snap.raw.codex_quota.daily_session_limit > 0
+                || (req.requested_image_count > 0 && snap.raw.codex_quota.daily_image_limit > 0)))
             || req.api_key_scope.image_model_ids.is_some()
             || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
@@ -2113,6 +2145,7 @@ pub fn classify_node(
                 continuing_known_session,
                 continuing_own_session,
                 daily_ledger,
+                daily_image_ledger,
                 accounts,
                 now_ms,
             )
@@ -2128,6 +2161,7 @@ pub fn classify_node(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            daily_image_ledger,
             accounts,
             now_ms,
         ),
@@ -2192,6 +2226,7 @@ pub fn filter_members_detailed<'a>(
         req,
         nodes,
         daily_ledger,
+        None,
         now_ms,
         continuing_node,
         own_continuing_node,
@@ -2251,6 +2286,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     req: &AcquireRequest,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
     now_ms: u64,
     continuing_node: Option<&NodeKey>,
     own_continuing_node: Option<&NodeKey>,
@@ -2520,6 +2556,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            daily_image_ledger,
             accounts,
             now_ms,
         );
@@ -3224,6 +3261,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         false,
         false,
         Some(daily_ledger),
+        None,
         accounts,
         now_ms,
     );
@@ -3382,6 +3420,7 @@ mod fable_7d_gate_tests {
             false,
             None,
             None,
+            None,
             1_000,
         );
         assert!(
@@ -3402,6 +3441,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             1_000,
@@ -3441,6 +3481,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             1_000,
@@ -3644,6 +3685,7 @@ mod overload_reason_split_tests {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
                 now_ms,
@@ -4210,6 +4252,7 @@ mod api_endpoint_protocol_tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             now,

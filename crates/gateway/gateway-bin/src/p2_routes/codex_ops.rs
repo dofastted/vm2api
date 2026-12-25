@@ -6,9 +6,9 @@ use super::{
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
     codex_account_ref, codex_billing_account_id, desensitize_action_terminal_outcome,
     forward_codex_image_quota_headers, header_trimmed, is_failoverable_action_status,
-    parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
-    read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
-    schedule_error_to_response,
+    parse_json_object_or_400, parse_retry_after_header, payload_image_count,
+    prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
+    resolve_codex_env_generation, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -545,7 +545,17 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 if !can_failover || attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
                         if resp.status.is_success() || !is_failoverable_action_status(resp.status) {
-                            guard.commit();
+                            if protocol == "openai.images" {
+                                if resp.status.is_success() {
+                                    guard.commit_images(payload_image_count(&parsed));
+                                } else {
+                                    // Non-failoverable 4xx (e.g. prompt policy 400) proves the
+                                    // slot is healthy without generating any images.
+                                    guard.commit_images(0);
+                                }
+                            } else {
+                                guard.commit();
+                            }
                             guard.release_ok(None, None, None);
                         } else {
                             let ra = parse_retry_after_header(&resp.headers);
@@ -1369,6 +1379,7 @@ async fn handle_alpha_search_inner(
             duration_ms: started_at.elapsed().as_millis() as i64,
             usage_json: None,
             is_images: false,
+            codex_images: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: Some(&payload),

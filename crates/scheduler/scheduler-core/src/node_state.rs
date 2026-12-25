@@ -391,6 +391,7 @@ pub struct NodeMutable {
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
+    pub daily_images_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
     /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
@@ -565,6 +566,7 @@ impl Default for NodeMutable {
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
             daily_sessions_used: 0,
+            daily_images_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
             bypass_crag_license_gate: false,
@@ -1253,6 +1255,12 @@ impl NodeMutable {
                 }
                 self.daily_sessions_used = v;
             }
+        }
+        if let Some(v) = upd.daily_images_used {
+            if v < self.daily_images_used {
+                became_freer = true;
+            }
+            self.daily_images_used = v;
         }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {

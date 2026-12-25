@@ -1088,6 +1088,12 @@ trait TopologyDataPort: Send + Sync {
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
+    async fn load_codex_daily_images_used(
+        &self,
+        _day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        Ok(HashMap::new())
+    }
     async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch;
 }
 
@@ -1163,6 +1169,17 @@ impl TopologyDataPort for StoreTopologyDataPort {
             daily_used_res: daily_used_res.map_err(|e| e.to_string()),
             cluster_nodes_res: cluster_nodes_res.map_err(|e| e.to_string()),
         }
+    }
+
+    async fn load_codex_daily_images_used(
+        &self,
+        day_start_iso: &str,
+    ) -> Result<HashMap<String, u32>, String> {
+        self.store
+            .scheduler_store
+            .load_topology_codex_daily_images_used(day_start_iso)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn fetch_gemini(&self, timeout: Duration, body: &mut Vec<u8>) -> GeminiHostListFetch {
@@ -1242,6 +1259,7 @@ struct GatheredTopology {
     proxy_rows: Vec<JsObject>,
     ipv6_enabled: bool,
     daily_sessions_used: HashMap<String, u32>,
+    codex_daily_images_used: Option<HashMap<String, u32>>,
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
@@ -2050,6 +2068,49 @@ impl RustTopologyController {
         }
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
+        let codex_daily_image_gate_enabled = vm2_schedcfg::pools::codex_quota(&routing)
+            .get("daily_image_limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 0)
+            || vms.iter().any(|vm| {
+                vm2_schedcfg::codex::is_codex_vm(vm)
+                    && vm2_sched_helpers::panel::slots::summary::codex_window_override(vm)
+                        .and_then(|ov| ov.get("daily_image_limit").and_then(Value::as_u64))
+                        .is_some_and(|v| v > 0)
+            });
+        let codex_daily_images_used = if codex_daily_image_gate_enabled {
+            let day_start_ms = scheduler_core::daily_gate::next_day_reset_ms(now_u64, &reset_tz)
+                .saturating_sub(86_400_000);
+            let day_start_iso = gateway_upstream::format_utc_rfc3339_ms(day_start_ms);
+            match self
+                .inner
+                .data_port
+                .load_codex_daily_images_used(&day_start_iso)
+                .await
+            {
+                // The ledger names an account by the hash of its id.
+                Ok(used) => Some(
+                    used.into_iter()
+                        .filter_map(|(account, n)| {
+                            let key = match account.strip_prefix("openai:") {
+                                Some(id) => vm2_schedcfg::codex::chatgpt_id_key(Some(id))?,
+                                None => account,
+                            };
+                            Some((key, n))
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "rust topology: load_codex_daily_images_used failed; preserving live baseline"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let daily_gate = Some(gate_cfg);
 
         let input = TopologyInput {
@@ -2091,6 +2152,7 @@ impl RustTopologyController {
             proxy_rows,
             ipv6_enabled,
             daily_sessions_used,
+            codex_daily_images_used,
             daily_gate_enabled,
             codex_daily_gate_enabled,
             cluster_node_ids,
@@ -2280,6 +2342,14 @@ impl RustTopologyController {
                     None
                 }
             };
+            let daily_images_used = if codex {
+                let acc_key = vm2_schedcfg::codex::resolve_codex_account_session_key(vm);
+                gathered.codex_daily_images_used.as_ref().and_then(|map| {
+                    (!acc_key.is_empty()).then(|| map.get(&acc_key).copied().unwrap_or(0))
+                })
+            } else {
+                None
+            };
             SlotLive {
                 gate,
                 host_memory_critical,
@@ -2287,6 +2357,7 @@ impl RustTopologyController {
                 external_in_flight: ext,
                 kernel_health,
                 daily_sessions_used,
+                daily_images_used,
             }
         };
         let gemini_external = |node_key: &str, node_id: &str| -> f64 {
