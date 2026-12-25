@@ -507,6 +507,7 @@ compose() { :; }
 start_stack() { echo FORBIDDEN_START_STACK; return 99; }
 image_upgrade_begin() { :; }
 cmd_db_migrate() { echo "MIGRATE driver=$(env_get VM2API_DB_DRIVER)"; }
+require_unused_pg_target() { :; }
 prepare_gemini_host() { :; }
 run_upgrade_vm_maintain() { :; }
 cmd_upgrade""",
@@ -892,12 +893,129 @@ compose() {
     def test_failed_migration_restores_the_release_and_leaves_env_to_the_migrator(self):
         res = self.run_cli(
             "has_unmigrated_sqlite() { return 0; }\nAUTO_MIGRATE=1\nTARGET_VERSION=v2.0.251\n"
+            "require_unused_pg_target() { :; }\n"
             'cmd_db_migrate() { env_set MIGRATOR_WROTE 1; return 1; }\ncmd_upgrade'
         )
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         for name in ("VERSION", "docker-compose.yml", "deploy/install.sh"):
             self.assertEqual((self.root / name).read_text(), self.OLD[name], name)
         self.assertIn("MIGRATOR_WROTE=1", (self.root / ".env").read_text())
+
+
+class RemigrateTargetGuardTests(unittest.TestCase):
+    """Step 1 does not empty PostgreSQL, so it must not start over a used database."""
+
+    OLD = ImageUpgradeAbortTests.OLD
+    setUp = ImageUpgradeAbortTests.setUp
+    assert_untouched = ImageUpgradeAbortTests.assert_untouched
+    SECTION = "回滚到 SQLite 之后，想再次迁移"
+    FAKES = r"""
+has_unmigrated_sqlite() { return 0; }
+AUTO_MIGRATE=1
+TARGET_VERSION="${TEST_TARGET:-v2.0.251}"
+cmd_db_migrate() { echo MIGRATE; }
+start_stack() { echo START_STACK; }
+answer() {
+  case "$1" in
+    *to_regclass*) [ "$TEST_DB" = garbled ] && { echo t; echo 'Time: 1.0 ms'; return 0; }; [ "$TEST_DB" = error ] && { echo 'psql: boom' >&2; return 2; }; [ "$TEST_DB" = blank ] && echo f || echo t ;;
+    *"from settings"*) [ "$TEST_DB" = used ] && echo t || echo f ;;
+  esac
+}
+docker() {
+  echo "$*" >>"$TEST_INSTALL_DIR/docker.log"
+  case "$1" in
+    ps) [ "$TEST_PG" = none ] || echo "${TEST_PG_NAME:-vm2api-postgres}" ;;
+    inspect) [ "$TEST_PG" = running ] && echo true || echo false ;;
+    exec) case "$*" in *psql*) answer "$*" ;; esac ;;
+  esac
+}
+psql() { echo "host-psql $*" >>"$TEST_INSTALL_DIR/docker.log"; answer "$*"; }
+"""
+
+    def upgrade(self, db="used", pg="running", extra="", **env):
+        res = ImageUpgradeAbortTests.run_cli(
+            self, self.FAKES + extra + "\ncmd_upgrade", TEST_DB=db, TEST_PG=pg, **env
+        )
+        log = self.root / "docker.log"
+        return res, log.read_text().splitlines() if log.exists() else []
+
+    def assert_blocked(self, res):
+        self.assert_untouched(res)
+        self.assertNotIn("MIGRATE", res.stdout)
+        self.assertNotIn("START_STACK", res.stdout)
+
+    def assert_migrates(self, res):
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("MIGRATE", res.stdout)
+
+    def test_used_database_aborts_before_anything_changes(self):
+        res, calls = self.upgrade()
+        self.assert_blocked(res)
+        self.assertIn(self.SECTION, res.stdout + res.stderr)
+        self.assertFalse([c for c in calls if c.split()[0] in ("start", "stop")], calls)
+
+    def test_blank_database_and_bare_schema_migrate(self):
+        for db in ("blank", "schema"):
+            with self.subTest(db=db):
+                self.assert_migrates(self.upgrade(db=db)[0])
+
+    def test_missing_container_migrates(self):
+        res, calls = self.upgrade(pg="none")
+        self.assert_migrates(res)
+        self.assertFalse([c for c in calls if c.startswith(("exec", "start"))], calls)
+
+    def test_stopped_container_is_stopped_again(self):
+        for db, check in (("used", self.assert_blocked), ("blank", self.assert_migrates)):
+            with self.subTest(db=db):
+                (self.root / "docker.log").unlink(missing_ok=True)
+                res, calls = self.upgrade(db=db, pg="stopped")
+                check(res)
+                self.assertIn("start vm2api-postgres", calls)
+                self.assertIn("stop vm2api-postgres", calls)
+
+    def test_failed_query_aborts_and_is_not_read_as_empty(self):
+        for pg in ("running", "stopped"):
+            with self.subTest(pg=pg):
+                res, calls = self.upgrade(db="error", pg=pg)
+                self.assert_blocked(res)
+                self.assertIn("psql: boom", res.stderr)
+                self.assertIn("查不出", res.stderr)
+                self.assertEqual("stop vm2api-postgres" in calls, pg == "stopped")
+
+    def test_unexpected_output_is_not_read_as_empty(self):
+        res, _ = self.upgrade(db="garbled")
+        self.assert_blocked(res)
+        self.assertIn("查不出", res.stderr)
+
+    def test_unlistable_containers_abort(self):
+        res, _ = self.upgrade(extra='docker() { echo "daemon down" >&2; return 1; }')
+        self.assert_blocked(res)
+
+    def test_container_and_database_names_come_from_env(self):
+        with (self.root / ".env").open("a") as f:
+            f.write("VM2API_PG_CONTAINER_NAME=pg-x\nPOSTGRES_USER=u-x\nPOSTGRES_DB=db-x\n")
+        self.OLD = {**self.OLD, ".env": (self.root / ".env").read_text()}
+        res, calls = self.upgrade(TEST_PG_NAME="pg-x")
+        self.assert_blocked(res)
+        self.assertTrue([c for c in calls if c.startswith("exec pg-x psql -X -U u-x -d db-x ")], calls)
+
+    def test_external_database_is_checked_when_possible(self):
+        url = 'DATABASE_URL_ARG="postgresql://u:fixture@db.invalid/vm2api"'
+        res, calls = self.upgrade(extra=url)
+        self.assert_blocked(res)
+        self.assertFalse([c for c in calls if not c.startswith("host-psql")], calls)
+        for db in ("error", "garbled"):
+            with self.subTest(db=db):
+                res, _ = self.upgrade(db=db, extra=url)
+                self.assert_migrates(res)
+                self.assertIn("外部 PostgreSQL", res.stdout)
+
+    def test_upgrade_then_migrate_path_is_guarded_too(self):
+        res, _ = self.upgrade(TEST_TARGET="v1.5.160")
+        self.assert_blocked(res)
+        res, _ = self.upgrade(db="blank", TEST_TARGET="v1.5.160")
+        self.assert_migrates(res)
+        self.assertIn("START_STACK", res.stdout)
 
 
 class MigrateScriptVersionTests(unittest.TestCase):
@@ -1441,6 +1559,7 @@ start_stack() {{ echo "FORBIDDEN_START_STACK" >> "{trace}"; return 99; }}
 cmd_db_migrate() {{ echo "migrate:$*" >> "{trace}"; echo "env_tag=$(env_get VM2API_IMAGE_TAG)" >> "{trace}"; }}
 prepare_gemini_host() {{ echo "gemini:$1" >> "{trace}"; }}
 run_upgrade_vm_maintain() {{ echo "maintain" >> "{trace}"; }}
+require_unused_pg_target() {{ :; }}
 cmd_upgrade
 """
             res = run_defs(body)
