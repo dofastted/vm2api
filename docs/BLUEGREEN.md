@@ -122,7 +122,7 @@ docker compose up -d
 - 重叠期间内存约翻倍，长流越多重叠越久。
 - 旧实例退出前，新实例的出口/gate 重建、内核重启、备份都在排队；`BG_DRAIN_MS` 不宜比最长请求长太多。
 - 收尾时（`KIN_AUTO_SYNC_WRAP=1` 且 wrap 有变化）本机槽内核等空闲再重载；集群槽先建好镜像，等新 leader 在该槽上没有请求再重建容器，10 分钟内一直忙的槽留到下次内核同步（`handover-wrap-sync` 的 `failed` 里是 `slot_busy`）。
-- 新镜像改了 `kin-slot-gate` 时，收尾阶段重建节点 gate 会断开新 leader 经该 gate 的连接；gate 没有按连接排空的升级方式。
+- 节点接入跑的是 `kin-proxy`：以后 `kin-proxy` 的内容一变（哪怕改动与节点接入无关），收尾阶段就会重建节点接入，经过它的长连接断一次。节点接入没有按连接排空的升级方式。
 - 带需要停机的新迁移（见下文「新迁移」）不能蓝绿，只能 `--restart`。
 - 首次 `--bootstrap` 会中断一次。
 
