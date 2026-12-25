@@ -29,3 +29,11 @@
 ## 4. Gemini `verbosity` 配置
 
 `scripts/gemini-host.py` 已原生支持 `runtime-policy.json` 中的 `verbosity`（`low` / `medium` / `high`，默认 `high`），新版本上线后无需再依赖宿主机启动前热改脚本。
+
+## 5. `host-tuning/`
+
+大内存 KVM + PostgreSQL 宿主机内核内存/回写调优配置（`99-vm2api-host-tuning.conf`）：
+
+- 宿主机路径：`/etc/sysctl.d/99-vm2api-host-tuning.conf`
+- 核心项：`vm.swappiness=10`、`vm.dirty_background_bytes=268435456`（256 MiB）、`vm.dirty_bytes=1073741824`（1 GiB）、`vm.vfs_cache_pressure=50`，避免大内存宿主按比例攒几十 GiB 脏页触发回写抖动，并减少 KVM/PG 内存被无谓换出。
+- 热生效：`sysctl -p /etc/sysctl.d/99-vm2api-host-tuning.conf`
