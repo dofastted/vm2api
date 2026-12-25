@@ -982,7 +982,6 @@ fn waf_sanitizer(raw: &Value, p: &str) -> VResult {
         "rewrite_agent_guidelines",
         "rewrite_codemode",
         "sanitize_tools_description",
-        "apply_to_google_direct",
     ] {
         if o.contains_key(k) && !is_bool(o.get(k)) {
             return Err(bad(code, format!("{p}.{k} 必须是布尔值")));

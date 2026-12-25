@@ -263,7 +263,7 @@ fn gemini_budget(eff_cfg: &FailoverConfig, routing_raw: &Value, tokens: u64) -> 
     let fb = crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
     let gap_header =
         gateway_platform::google_interactions::GoogleAiPlanConfig::from_routing_json(routing_raw)
-            .header_timeout_ms;
+            .effective_header_timeout_ms(routing_raw);
     fb.max(gap_header)
 }
 

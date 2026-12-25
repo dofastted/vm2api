@@ -95,7 +95,7 @@ const ONLY: Record<VendorId, Record<string, string[]>> = {
   },
   google: {
     scheduler: words(`max_subagents_per_session attach_native_side_requests
-      intercept_side_requests side_request_block_list prompt_policy acp_spec`),
+      intercept_side_requests side_request_block_list acp_spec`),
     session: [],
     probe: words('intercept_warmup'),
   },
@@ -119,7 +119,8 @@ const OWN_PATHS: Record<VendorId, string[]> = {
   google: words(`gemini.shm gemini.pool.accounts_per_daemon
     gemini.pool.timeout_ms gemini.pool.usage_probe_account_ids
     gemini.waf_sanitizer.enabled gemini.waf_sanitizer.text_data_url_mode
-    compatibility.craggemini_preserve_thought_signatures`),
+    compatibility.craggemini_preserve_thought_signatures
+    compatibility.craggemini_persona_preset`),
 }
 
 describe('settings registry', () => {

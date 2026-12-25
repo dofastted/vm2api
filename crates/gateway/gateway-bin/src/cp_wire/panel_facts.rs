@@ -506,7 +506,17 @@ impl EngineSchedulerControl {
             .to_owned()
         };
         let routing = (self.routing)();
-        let affinity = routing.pointer("/pool/session_affinity_first");
+        let vendor = match family {
+            "openai" => "openai",
+            "gemini" => "google",
+            _ => "anthropic",
+        };
+        let affinity = routing
+            .get("vendors")
+            .and_then(|v| v.get(vendor))
+            .and_then(|v| v.get("session"))
+            .and_then(|s| s.get("session_affinity_first"))
+            .or_else(|| routing.pointer("/pool/session_affinity_first"));
         let session_affinity_first = match affinity {
             None | Some(Value::Null) => true,
             Some(v) => v == &Value::Bool(true),

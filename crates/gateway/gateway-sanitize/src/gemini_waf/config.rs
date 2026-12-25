@@ -609,11 +609,6 @@ impl GeminiWafConfig {
             if let Some(waf) = gem.get("waf_sanitizer").and_then(Value::as_object) {
                 self.apply_waf_sanitizer_fields(waf);
             }
-            if let Some(acp) = gem.get("acp_spec").and_then(Value::as_object) {
-                if let Some(esc) = acp.get("escape_slash_in_acp") {
-                    self.escape_slashes = parse_slash_escape_mode(esc, self.escape_slashes);
-                }
-            }
         }
         if let Some(opt) = obj
             .get("official_passthrough")
@@ -809,13 +804,6 @@ impl GeminiWafConfig {
             .and_then(Value::as_bool)
         {
             self.strip_billing_headers = sb;
-        }
-        if let Some(sdk) = waf
-            .get("strip_sdk_intro")
-            .or_else(|| waf.get("stripSdkIntroLines"))
-            .and_then(Value::as_bool)
-        {
-            self.strip_sdk_intro = sdk;
         }
         if let Some(ctf_val) = waf
             .get("strip_ctf_policy")
