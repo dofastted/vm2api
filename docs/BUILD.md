@@ -60,7 +60,7 @@ git push origin v1.5.006
 | `kin-egress` | Rust 出口代理 `kin-proxy`，沿用旧文件名（amd64 走 payload；ARM64 控制面镜像里是源码编的同一份拷贝） |
 | `kin-proxy-linux-amd64` | Rust 出口代理（从 amd64 控制面镜像里取出后附到 Release） |
 | `kin-worker-linux-arm64` / `kin-proxy-linux-arm64` | ARM64 附件 |
-| `kin-slot-gate` | 扩展节点直连通道入口（**Go `worker/` 基础设施，长期保留**；amd64 走 payload，控制面每请求一条 TLS 连接直达节点槽位） |
+| `kin-slot-gate` | 旧版 Go 节点接入，只供回滚到旧版本的控制面使用（amd64 走 payload）。现在的节点接入是 amd64 静态 `kin-proxy slot-gate`：控制面每请求一条 TLS 连接直达节点槽位 |
 | `kin-worker` | OAuth Chrome TLS 换票/刷新与探测客户端（**Go `worker/` 基础设施，长期保留**；**只**做辅助与探测，不是推理 hop 也不是遥测发送器） |
 | `cli-node` | 槽内标准 wrap CLI（payload） |
 | `kin-kernel-crag` / `cc-node` | **已退役**（v1.5 标准安装/升级流程不再使用；仅作历史兼容保留） |
