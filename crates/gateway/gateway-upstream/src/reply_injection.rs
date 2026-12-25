@@ -289,6 +289,11 @@ impl ReplyStream {
         }
     }
 
+    /// 整轮译文要等流收尾才发，调用方须把 Stop 留到译文之后。
+    pub(crate) fn final_only(&self) -> bool {
+        self.reply.final_only()
+    }
+
     /// Mark the client as gone: blocks pass through untranslated from here on.
     pub(crate) fn cancel(&self) {
         self.cancelled

@@ -258,7 +258,9 @@ async fn late_citations_and_signatures_exclude_their_text_from_the_provider() {
     }
 }
 
-struct PendingFinal;
+/// 翻译一直不返回；开始等待时通知测试。
+#[derive(Default)]
+struct PendingFinal(Arc<tokio::sync::Notify>);
 #[async_trait::async_trait]
 impl crate::prompt_translation::ReplyInjection for PendingFinal {
     fn final_only(&self) -> bool {
@@ -268,6 +270,7 @@ impl crate::prompt_translation::ReplyInjection for PendingFinal {
         String::new()
     }
     async fn translate(&self, _: &str, _: bool) -> String {
+        self.0.notify_one();
         std::future::pending().await
     }
     fn segment(&self, _: &str, _: &str) -> String {
@@ -278,7 +281,8 @@ impl crate::prompt_translation::ReplyInjection for PendingFinal {
 #[tokio::test]
 async fn same_batch_english_arrives_before_translation_and_disconnect_cancels_it() {
     let (tx, rx) = mpsc::channel(1);
-    let mut reply = crate::reply_injection::ReplyStream::new(Arc::new(PendingFinal), tx, None);
+    let mut reply =
+        crate::reply_injection::ReplyStream::new(Arc::new(PendingFinal::default()), tx, None);
     let mut output = TailOutput::new();
     let mut mask = GenericStreamMaskState::default();
     let mut reason = None;
@@ -314,4 +318,216 @@ async fn same_batch_english_arrives_before_translation_and_disconnect_cancels_it
     drop(rx);
     let stall = reply.finalize_final().await;
     assert!(stall.is_none());
+}
+
+struct ReplyOnly(Arc<dyn crate::prompt_translation::ReplyInjection>);
+
+#[async_trait::async_trait]
+impl crate::prompt_translation::PromptTranslator for ReplyOnly {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn direction(
+        &self,
+        _: crate::prompt_translation::PromptTranslationScope<'_>,
+    ) -> Option<&'static str> {
+        Some("zh-en")
+    }
+    async fn translate(
+        &self,
+        _: &mut [gateway_ir::FlatItem],
+        _: crate::prompt_translation::PromptTranslationScope<'_>,
+        _: crate::prompt_translation::PromptTranslationBudget,
+        _: crate::prompt_translation::RedactionFilter<'_>,
+        _: Option<crate::prompt_translation::OwnedFilter>,
+    ) -> crate::prompt_translation::PromptTranslation {
+        crate::prompt_translation::PromptTranslation::ReplyOnly {
+            translator: Arc::clone(&self.0),
+        }
+    }
+}
+
+/// 按客户端收到的顺序拼出正文，结束帧记为 `<stop>`。
+fn transcript(wire: &str) -> String {
+    wire.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .filter_map(|frame| match frame["type"].as_str() {
+            Some("message_stop") => Some("<stop>".to_owned()),
+            _ => frame["delta"]["text"].as_str().map(str::to_owned),
+        })
+        .collect()
+}
+
+/// Claude 主链路走完整的流任务和真实编码器：译文先于结束帧到达；工具轮照常结束；
+/// 等译文时客户端断开，立即释放执行位并按取消计费。
+#[tokio::test]
+async fn claude_stream_delivers_the_translation_before_stop_and_settles_a_disconnect() {
+    use super::super::support::{CaptureLogSink, StubFleetStore};
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+
+    struct Licensed;
+    impl gateway_risk::CragLicenseVerifier for Licensed {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let service = Arc::new(FinalReply::default());
+    let translating = Arc::new(tokio::sync::Notify::new());
+    let cases: [(&str, Arc<dyn crate::prompt_translation::ReplyInjection>); 3] = [
+        ("end_turn", service.clone()),
+        ("tool_use", service.clone()),
+        ("end_turn", Arc::new(PendingFinal(translating.clone()))),
+    ];
+    for (case, (stop_reason, reply)) in cases.into_iter().enumerate() {
+        let mut frames = vec![
+            json!({"type":"message_start","message":{"id":"msg_final","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        if stop_reason == "tool_use" {
+            frames.extend([
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}),
+                json!({"type":"content_block_stop","index":1}),
+            ]);
+        }
+        frames.extend([
+            json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":3}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let body: String = frames
+            .iter()
+            .map(|f| format!("event: {}\ndata: {f}\n\n", f["type"].as_str().unwrap()))
+            .collect();
+        let (url, server) = spawn_qa_mock_server(move |_| {
+            let body = Bytes::from(body.clone());
+            async move {
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(body))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let node = json!({"node_key":"claude_vm:vm-final","node_type":"claude_vm","node_id":"vm-final","provider":"anthropic"});
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(
+            serde_json::from_value(json!({
+                "controller_epoch": "ep-final",
+                "role": "leader",
+                "config_version": 1,
+                "config_snapshot": {
+                    "config_version": 1,
+                    "nodes": [node],
+                    "pools": [{"id": "__virtual_claude__", "members": [node]}],
+                },
+            }))
+            .unwrap(),
+        );
+        let fleet = Arc::new(StubFleetStore {
+            vms: vec![Arc::new(gateway_store::VmRuntimeRecord {
+                vm_id: "vm-final".into(),
+                node_key: "claude_vm:vm-final".into(),
+                account_id: Some("11111111-1111-4111-8111-222222222222".into()),
+                dataplane: "http_mock".into(),
+                persona_preset: Some("official_full".to_owned()),
+                proxy_url: Some(url),
+                ..Default::default()
+            })],
+        });
+        let sink = Arc::new(CaptureLogSink::new());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            sink.clone(),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                "/virtual".into(),
+                fleet,
+                Arc::new(Licensed),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        )
+        .with_prompt_translator(Arc::new(ReplyOnly(reply)));
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: "req-final-only".into(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-opus-5-5","stream":true,"max_tokens":128000,"messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: "ak-final".into(),
+                    status: "active".into(),
+                    allowed_pool_ids: vec!["__virtual_claude__".into()],
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream) = outcome else {
+            panic!("应返回流式响应");
+        };
+
+        let mut wire = Vec::new();
+        let disconnect = case == 2;
+        let read = async {
+            while let Some(chunk) = stream.body_rx.recv().await {
+                wire.extend_from_slice(&chunk);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            if disconnect {
+                // 先读完已到达的数据：开始翻译前，英文必须已经发出。
+                tokio::select! {
+                    biased;
+                    () = read => {}
+                    () = translating.notified() => {}
+                }
+            } else {
+                read.await;
+            }
+        })
+        .await
+        .expect("流不能卡住");
+        drop(stream);
+        let got = transcript(std::str::from_utf8(&wire).unwrap());
+        let (expected, status) = match case {
+            0 => ("回显Done.〔Done.〕译文<stop>", 200),
+            1 => ("回显Done.<stop>", 200),
+            _ => ("Done.", 499),
+        };
+        assert_eq!(got, expected);
+        let row = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = sink.take_usage_rows().pop() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应写入用量");
+        assert_eq!((row.status, row.output_tokens), (Some(status), 3));
+        assert_eq!(engine.health().active_leases, 0);
+        server.abort();
+    }
+    assert_eq!(*service.0.lock().unwrap(), ["Done."]);
 }

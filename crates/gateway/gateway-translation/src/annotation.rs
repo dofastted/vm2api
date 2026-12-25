@@ -291,7 +291,8 @@ fn slots(items: &[FlatItem], start: usize, end: usize, prev: (usize, usize)) -> 
 struct TypedAnswerRef {}
 
 /// Chat 可把整轮拼成一个字符串；分块客户端还需把独立末段与之前实际展示的正文一起校验。
-fn matches_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> bool {
+/// 校验通过时返回末块去掉译文段后的正文：Responses 可把末块正文与译文合并在同一个字符串里。
+fn strip_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> Option<JsString> {
     let mut shown = JsString::new();
     for prior in content {
         if let FlatBlock::Text { text, .. } = &prior.block {
@@ -301,24 +302,8 @@ fn matches_whole_answer_tail(content: &[FlatItem], tail: &[u16]) -> bool {
     let n = shown.len();
     shown.extend_from_slice(tail);
     let whole = strip(&shown);
-    // Responses 可把末块正文与译文合并在同一个字符串里：校验后只剥译文，正文前缀保留。
-    whole.found == 1
-        && whole.echoes.is_empty()
-        && whole.text.len() >= n
-        && whole.text[..n] == shown[..n]
-}
-
-/// 剥离后要保留的正文前缀长度（UTF-16 码元数）；`matches_whole_answer_tail` 为真时使用。
-fn whole_answer_keep(content: &[FlatItem], tail: &[u16]) -> usize {
-    let mut shown = JsString::new();
-    for prior in content {
-        if let FlatBlock::Text { text, .. } = &prior.block {
-            push_str(&mut shown, text);
-        }
-    }
-    let mut joined = shown.clone();
-    joined.extend_from_slice(tail);
-    strip(&joined).text.len() - shown.len()
+    (whole.found == 1 && whole.echoes.is_empty() && whole.text.starts_with(&shown[..n]))
+        .then(|| whole.text[n..].to_vec())
 }
 
 /// `stripAssistant(message)`: remove verified segments from a text-block run. Returns the
@@ -362,15 +347,10 @@ fn strip_assistant(
                 .last()
                 .is_some_and(|prior| matches!(&prior.block, FlatBlock::Text { .. }))
             && text.contains("\n\n〔vm2api:zh:")
-            && matches_whole_answer_tail(&content, &units)
+            && let Some(text) = strip_whole_answer_tail(&content, &units)
         {
-            let keep = whole_answer_keep(&content, &units);
-            if units.len() < keep {
-                continue;
-            }
-            let rest: Vec<u16> = units[..keep].to_vec();
             r = Stripped {
-                text: rest,
+                text,
                 found: 1,
                 echoes: Vec::new(),
             };
@@ -846,6 +826,17 @@ mod tests {
                 "First.Second."
             );
         }
+        // 合并末块里，校验段前后的正文都要原样保留。
+        let merged = [
+            FlatItem::assistant_text(1, "First."),
+            FlatItem::assistant_text(1, format!("Second.{tail}After.")),
+        ];
+        let (next, count, _) = project(&merged).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            next.iter().map(text_of).collect::<String>(),
+            "First.Second.After."
+        );
         let altered = [
             FlatItem::assistant_text(1, "Different."),
             FlatItem::assistant_text(1, "Second."),
