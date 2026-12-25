@@ -3,7 +3,10 @@ import { ImportPage } from '@/features/import'
 
 export const Route = createFileRoute('/_authenticated/import')({
   validateSearch: (search: Record<string, unknown>) => ({
-    tab: search.tab === 'gemini' ? ('gemini' as const) : undefined,
+    tab:
+      search.tab === 'gemini' || search.tab === 'codex'
+        ? (search.tab as 'gemini' | 'codex')
+        : undefined,
   }),
   component: ImportPage,
 })

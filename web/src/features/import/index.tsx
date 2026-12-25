@@ -19,6 +19,11 @@ const GeminiEnvironments = lazy(() =>
     default: m.GeminiEnvironments,
   }))
 )
+const CodexBatch = lazy(() =>
+  import('./codex-batch').then((m) => ({ default: m.CodexBatch }))
+)
+
+const ADMIN_TABS = ['gemini', 'codex']
 
 export function ImportPage() {
   const me = useQuery(meQueryOptions())
@@ -36,7 +41,8 @@ export function ImportPage() {
     selected && selected.requested === requested
       ? selected.tab
       : requested || 'onboard'
-  const activeTab = tab === 'gemini' && meResolved && !isAdmin ? 'onboard' : tab
+  const activeTab =
+    ADMIN_TABS.includes(tab) && meResolved && !isAdmin ? 'onboard' : tab
   const onboardActive = activeTab === 'onboard'
   const [onboardVisited, setOnboardVisited] = useState(onboardActive)
   useEffect(() => {
@@ -65,6 +71,7 @@ export function ImportPage() {
         <TabsList>
           <TabsTrigger value='onboard'>上线一台</TabsTrigger>
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
+          {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
         {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
@@ -103,6 +110,23 @@ export function ImportPage() {
         <TabsContent value='package' className='max-w-2xl'>
           {activeTab === 'package' ? <VmPackageImportCard /> : null}
         </TabsContent>
+        {isAdmin ? (
+          <TabsContent value='codex'>
+            {activeTab === 'codex' ? (
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    titleWidth='w-28'
+                    showDescription={false}
+                    rows={8}
+                  />
+                }
+              >
+                <CodexBatch />
+              </Suspense>
+            ) : null}
+          </TabsContent>
+        ) : null}
         {isAdmin ? (
           <TabsContent value='gemini'>
             {activeTab === 'gemini' ? (

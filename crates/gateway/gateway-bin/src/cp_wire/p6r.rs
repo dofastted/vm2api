@@ -5127,6 +5127,18 @@ impl SlotCredRuntime for P6Runtime {
             .await
     }
 
+    async fn codex_batch_preview(&self, body: &Value) -> Result<Value, CodexCredError> {
+        self.codex_cred.codex_batch_preview(body).await
+    }
+
+    async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
+        let seats = {
+            let ctl = self.proxies_view.0.ctl.lock().await;
+            ctl.pool.pool.open_seats(proxy_id)
+        };
+        Ok(self.codex_cred.batch_capacity(seats))
+    }
+
     async fn codex_exchange_auth_code(
         &self,
         vm: &Value,
