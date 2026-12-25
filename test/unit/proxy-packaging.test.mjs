@@ -26,6 +26,9 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   const armCompose = fs.readFileSync(path.join(repoRoot, 'docker-compose.arm64.yml'), 'utf8')
   assert.match(arm64, /COPY --from=payload \/payload\/bin\/kin-egress \/opt\/vm2api\/cluster-bin-amd64\/kin-proxy/)
   assert.doesNotMatch(armCompose, /KIN_CLUSTER_EGRESS_BIN/)
+  // The node gate is found next to the node proxy, not pinned to the Go program.
+  assert.doesNotMatch(arm64, /KIN_CLUSTER_GATE_BIN=/)
+  assert.doesNotMatch(armCompose, /KIN_CLUSTER_GATE_BIN/)
   assert.match(entry, /ensure_bin kin-proxy/)
   assert.match(entry, /ensure_bin kin-egress/)
   assert.match(release, /kin-proxy-linux-amd64/)

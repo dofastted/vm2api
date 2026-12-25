@@ -143,7 +143,6 @@ ENV HOST=127.0.0.1 \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
-    KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \
     KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]
