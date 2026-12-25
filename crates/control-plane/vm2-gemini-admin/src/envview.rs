@@ -354,6 +354,317 @@ mod tests {
         assert_eq!(manual_view["schedule_level"], json!(9));
         assert_eq!(manual_view["schedule_level_mode"], json!("manual"));
     }
+
+    #[test]
+    fn disabled_env_preserves_terminal_reasons_by_priority_without_collapsing_to_model_test_pending()
+    {
+        // Case 1: auth_state == "disabled", models not discovered, live_node has initializing/model_test_pending
+        // alongside terminal reasons in health_verdict / credential_health / account_health / remediation.
+        let cases: &[(&str, Value, Value, &str)] = &[
+            (
+                "health_verdict account_banned",
+                json!({"id": "env-ban", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "unschedulable_reason": "model_test_pending",
+                    "health_verdict": {
+                        "gemini": { "status": "initializing", "reason": "model_test_pending" },
+                        "findings": [{ "code": "account_banned" }]
+                    }
+                }),
+                "permanent_ban",
+            ),
+            (
+                "credential_health tos_violation",
+                json!({"id": "env-tos", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending" } },
+                    "credential_health": { "code": "tos_violation" }
+                }),
+                "permanent_ban",
+            ),
+            (
+                "account_health account_ineligible",
+                json!({"id": "env-inelig", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending" } },
+                    "account_health": { "reason": "account_ineligible" }
+                }),
+                "account_ineligible",
+            ),
+            (
+                "remediation verify_account",
+                json!({
+                    "id": "env-verify",
+                    "auth_state": "disabled",
+                    "proxy_id": null,
+                    "models_discovered": false,
+                    "remediation": { "reason_code": "verify_account" }
+                }),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending" } }
+                }),
+                "verification_required",
+            ),
+            (
+                "remediation oauth_reauth_required",
+                json!({
+                    "id": "env-reauth",
+                    "auth_state": "disabled",
+                    "proxy_id": null,
+                    "models_discovered": false,
+                    "remediation": { "reason_code": "oauth_reauth_required" }
+                }),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending" } }
+                }),
+                "reauth_required",
+            ),
+            (
+                "priority: permanent_ban > account_ineligible > verification_required > reauth_required > gemini_proxy_unavailable > model_test_pending",
+                json!({
+                    "id": "env-prio-1",
+                    "auth_state": "disabled",
+                    "proxy_id": null,
+                    "remediation": { "reason_code": "reauth" }
+                }),
+                json!({
+                    "schedulable": false,
+                    "unschedulable_reason": "model_test_pending",
+                    "unavailable_reasons": ["gemini_proxy_unavailable", "verification_required", "account_ineligible", "permanent_ban"],
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending", "runtime_fault": "gemini_proxy_unavailable" } }
+                }),
+                "permanent_ban",
+            ),
+            (
+                "priority: account_ineligible > verification_required > reauth_required",
+                json!({"id": "env-prio-2", "auth_state": "disabled", "proxy_id": null}),
+                json!({
+                    "schedulable": false,
+                    "unavailable_reasons": ["reauth_required", "verification_required", "account_ineligible"]
+                }),
+                "account_ineligible",
+            ),
+            (
+                "priority: verification_required > reauth_required > gemini_proxy_unavailable",
+                json!({"id": "env-prio-3", "auth_state": "disabled", "proxy_id": null}),
+                json!({
+                    "schedulable": false,
+                    "unavailable_reasons": ["gemini_proxy_unavailable", "reauth", "verify_account"]
+                }),
+                "verification_required",
+            ),
+            (
+                "priority: reauth_required > gemini_proxy_unavailable > model_test_pending",
+                json!({"id": "env-prio-4", "auth_state": "disabled", "proxy_id": null}),
+                json!({
+                    "schedulable": false,
+                    "unavailable_reasons": ["model_test_pending", "gemini_proxy_unavailable", "oauth_reauth_required"]
+                }),
+                "reauth_required",
+            ),
+            (
+                "priority: gemini_proxy_unavailable > model_test_pending",
+                json!({"id": "env-prio-5", "auth_state": "authorized", "proxy_id": "px-1", "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": { "gemini": { "status": "initializing", "reason": "model_test_pending", "runtime_fault": "gemini_proxy_unavailable" } }
+                }),
+                "gemini_proxy_unavailable",
+            ),
+            (
+                "historical capacity/overloaded with last_test gemini_account_suspended",
+                json!({"id": "env-hist-susp", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": {
+                        "gemini": {
+                            "status": "initializing",
+                            "reason": "model_test_pending",
+                            "last_test": { "model": "gemini-4-neon", "http_status": 403, "reason": "gemini_account_suspended" }
+                        }
+                    }
+                }),
+                "permanent_ban",
+            ),
+            (
+                "historical capacity/overloaded with last_test TOS_VIOLATION",
+                json!({"id": "env-hist-tos", "auth_state": "disabled", "proxy_id": null, "models_discovered": false}),
+                json!({
+                    "schedulable": false,
+                    "health_verdict": {
+                        "gemini": {
+                            "status": "initializing",
+                            "reason": "model_test_pending",
+                            "last_test": { "model": "gemini-helium", "http_status": 403, "reason": "TOS_VIOLATION" }
+                        }
+                    }
+                }),
+                "permanent_ban",
+            ),
+        ];
+
+        for (label, env, live_node, expected) in cases {
+            let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_800_000_000_000);
+            opts.live_node = live_node.clone();
+            let view = environment_view(env, &opts).unwrap();
+            assert_eq!(view["unschedulable_reason"], *expected, "case={label}");
+            assert_eq!(view["disabled_reason"], *expected, "case={label}");
+            assert_eq!(
+                view["unavailable_reasons"],
+                json!([*expected]),
+                "case={label}"
+            );
+        }
+    }
+
+    struct StaticProxyPool {
+        rows: Vec<Value>,
+    }
+
+    impl ProxyPoolView for StaticProxyPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            self.rows.clone()
+        }
+
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            self.rows
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn recommended_action_and_proxy_risk_flags_align_with_afo_claudify() {
+        let pool = StaticProxyPool {
+            rows: vec![
+                json!({
+                    "id": "px-dc",
+                    "enabled": true,
+                    "status": "ok",
+                    "url": "http://198.51.100.10:8080",
+                    "geo_ip": "198.51.100.10",
+                    "geo_isp": "Cogent Communications"
+                }),
+                json!({
+                    "id": "px-dc-peer",
+                    "enabled": true,
+                    "status": "ok",
+                    "url": "http://198.51.100.25:8080",
+                    "geo_ip": "198.51.100.25",
+                    "geo_isp": "Comcast Cable"
+                }),
+                json!({
+                    "id": "px-clean",
+                    "enabled": true,
+                    "status": "ok",
+                    "url": "http://203.0.113.5:8080",
+                    "geo_ip": "203.0.113.5",
+                    "geo_isp": "Comcast Cable"
+                }),
+            ],
+        };
+
+        // shared_slash24_env_ids detects active envs sharing 198.51.100.0/24 and ignores disabled envs.
+        let envs = vec![
+            json!({"id": "e1", "auth_state": "authorized", "proxy_id": "px-dc"}),
+            json!({"id": "e2", "auth_state": "authorized", "proxy_id": "px-dc-peer"}),
+            json!({"id": "e3", "auth_state": "authorized", "proxy_id": "px-clean"}),
+            json!({"id": "e4", "auth_state": "disabled", "proxy_id": "px-clean"}),
+        ];
+        let shared = shared_slash24_env_ids(&envs, &pool, |_| None);
+        assert!(shared.contains("e1"));
+        assert!(shared.contains("e2"));
+        assert!(!shared.contains("e3"));
+        assert!(!shared.contains("e4"));
+
+        // verification_required + proxy risk flags -> rebind_proxy_first
+        let env_verify_risky = json!({"id": "e1", "auth_state": "authorized", "proxy_id": "px-dc"});
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_800_000_000_000);
+        opts.proxy_pool = Some(&pool);
+        opts.shared_slash24 = true;
+        opts.live_node = json!({
+            "schedulable": false,
+            "health_verdict": { "credential": { "kind": "needs_user_action", "action": "verify_account" } }
+        });
+        let view = environment_view(&env_verify_risky, &opts).unwrap();
+        assert_eq!(
+            view["proxy_risk_flags"],
+            json!(["shared_slash24", "high_risk_isp"])
+        );
+        assert_eq!(view["recommended_action"], "rebind_proxy_first");
+
+        // verification_required + clean proxy -> verify
+        let env_verify_clean = json!({"id": "e3", "auth_state": "authorized", "proxy_id": "px-clean"});
+        opts.shared_slash24 = false;
+        let view = environment_view(&env_verify_clean, &opts).unwrap();
+        assert_eq!(view["proxy_risk_flags"], json!([]));
+        assert_eq!(view["recommended_action"], "verify");
+
+        // permanent_ban / account_ineligible -> replace_banned
+        opts.live_node = json!({
+            "schedulable": false,
+            "health_verdict": { "credential": { "kind": "banned" } }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "replace_banned"
+        );
+        opts.live_node = json!({
+            "schedulable": false,
+            "account_health": { "reason": "account_ineligible" }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "replace_banned"
+        );
+
+        // reauth_required -> reauth
+        opts.live_node = json!({
+            "schedulable": false,
+            "remediation": { "reason_code": "oauth_reauth_required" }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "reauth"
+        );
+
+        // gemini_proxy_unavailable -> rebind_proxy
+        opts.live_node = json!({
+            "schedulable": false,
+            "health_verdict": { "gemini": { "status": "initializing", "runtime_fault": "gemini_proxy_unavailable" } }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "rebind_proxy"
+        );
+
+        // QUOTA_EXHAUSTED -> wait
+        opts.live_node = json!({
+            "schedulable": false,
+            "health_verdict": { "gemini": { "status": "restricted", "reason": "QUOTA_EXHAUSTED" } }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "wait"
+        );
+
+        // available -> none
+        opts.live_node = json!({
+            "schedulable": true,
+            "availability_state": "available",
+            "health_verdict": { "gemini": { "status": "available" } }
+        });
+        assert_eq!(
+            environment_view(&env_verify_clean, &opts).unwrap()["recommended_action"],
+            "none"
+        );
+    }
 }
 
 static CAPABILITY: LazyLock<Regex> =
@@ -767,6 +1078,8 @@ pub struct EnvViewInput<'a> {
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
     pub lifetime_accounts: Option<&'a [(String, Value)]>,
+    /// Whether this environment's bound proxy shares a `/24` IPv4 subnet with another active env.
+    pub shared_slash24: bool,
     pub catalog: &'a dyn EnvCatalog,
     pub profiles: &'a dyn ProfileSanitizer,
 }
@@ -802,10 +1115,426 @@ impl<'a> EnvViewInput<'a> {
             credential_aggregate: None,
             credential_history: None,
             lifetime_accounts: None,
+            shared_slash24: false,
             catalog,
             profiles,
         }
     }
+}
+
+/// Canonicalize a raw reason/status/code token into `(priority, canonical_code)`.
+/// Lower priority number wins:
+/// 1: `permanent_ban`
+/// 2: `account_ineligible`
+/// 3: `verification_required`
+/// 4: `reauth_required`
+/// 5: `gemini_proxy_unavailable`
+/// 6: other explicit non-placeholder reason (e.g. `VALIDATION_REQUIRED`, `location_unsupported`)
+/// 7: `manual_off`
+/// 8: `model_test_pending`
+pub fn canonical_reason_priority(raw: &str) -> Option<(u8, String)> {
+    let trimmed = trim(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "permanent_ban"
+        | "account_banned"
+        | "tos_violation"
+        | "banned"
+        | "accountbanned"
+        | "gemini_account_suspended"
+        | "account_suspended"
+        | "service_suspended"
+        | "upstream_service_suspended" => Some((1, "permanent_ban".to_owned())),
+        "account_ineligible"
+        | "gemini_account_ineligible"
+        | "check_eligibility"
+        | "checkeligibility"
+        | "ineligible" => Some((2, "account_ineligible".to_owned())),
+        "verification_required" | "verify_account" | "verifyaccount" => {
+            Some((3, "verification_required".to_owned()))
+        }
+        "reauth_required"
+        | "reauth"
+        | "oauth_reauth_required"
+        | "oauth_revoked"
+        | "credential_revoked"
+        | "invalid_grant"
+        | "host_reauth_required"
+        | "revoked"
+        | "credentialrevoked"
+        | "new_credential"
+        | "newcredential" => Some((4, "reauth_required".to_owned())),
+        "gemini_proxy_unavailable" | "proxy_unavailable" | "proxy_egress" => {
+            Some((5, "gemini_proxy_unavailable".to_owned()))
+        }
+        "manual_off" => Some((7, "manual_off".to_owned())),
+        "model_test_pending" => Some((8, "model_test_pending".to_owned())),
+        // Non-blocking / generic status words are not failure reasons.
+        "ok" | "available" | "ready" | "initializing" | "eligible" | "valid" | "restricted"
+        | "unavailable" | "disabled" | "needs_user_action" | "needsuseraction" => None,
+        _ => Some((6, trimmed.to_owned())),
+    }
+}
+
+fn push_credential_reason(cred: &Value, out: &mut Vec<String>) {
+    if let Some(s) = cred.as_str() {
+        out.push(s.to_owned());
+        return;
+    }
+    let Some(obj) = cred.as_object() else {
+        return;
+    };
+    let kind = obj.get("kind").and_then(Value::as_str);
+    let action = obj.get("action").and_then(Value::as_str);
+    match (kind, action) {
+        (Some("banned"), _) => out.push("permanent_ban".to_owned()),
+        (Some("revoked"), _) => out.push("reauth_required".to_owned()),
+        (Some("needs_user_action"), Some(act)) => match act {
+            "verify_account" => out.push("verification_required".to_owned()),
+            "check_eligibility" => out.push("account_ineligible".to_owned()),
+            "reauth" | "new_credential" => out.push("reauth_required".to_owned()),
+            "change_location" => out.push("location_unsupported".to_owned()),
+            "change_client" => out.push("client_unsupported".to_owned()),
+            other => out.push(other.to_owned()),
+        },
+        (Some("suspected_ban"), _) => out.push("ban_suspected".to_owned()),
+        _ => {}
+    }
+    // Also handle serde externally-tagged enum shapes, e.g. `{"needs_user_action": {"action": "verify_account"}}`.
+    for key in ["needs_user_action", "NeedsUserAction"] {
+        if let Some(inner) = obj.get(key) {
+            if let Some(act) = inner.get("action").and_then(Value::as_str) {
+                match act {
+                    "verify_account" | "VerifyAccount" => {
+                        out.push("verification_required".to_owned())
+                    }
+                    "check_eligibility" | "CheckEligibility" => {
+                        out.push("account_ineligible".to_owned())
+                    }
+                    "reauth" | "Reauth" | "new_credential" | "NewCredential" => {
+                        out.push("reauth_required".to_owned())
+                    }
+                    "change_location" | "ChangeLocation" => {
+                        out.push("location_unsupported".to_owned())
+                    }
+                    "change_client" | "ChangeClient" => out.push("client_unsupported".to_owned()),
+                    other => out.push(other.to_owned()),
+                }
+            } else if let Some(s) = inner.as_str() {
+                out.push(s.to_owned());
+            }
+        }
+    }
+}
+
+fn push_health_object_reasons(val: &Value, out: &mut Vec<String>) {
+    if let Some(s) = val.as_str() {
+        out.push(s.to_owned());
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(cred) = obj.get("credential") {
+        push_credential_reason(cred, out);
+    }
+    push_credential_reason(val, out);
+    if let Some(findings) = obj.get("findings").and_then(Value::as_array) {
+        for finding in findings {
+            for k in ["code", "reason"] {
+                if let Some(s) = finding.get(k).and_then(Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(gem) = obj.get("gemini") {
+        push_health_object_reasons(gem, out);
+    }
+    if let Some(last_test) = obj.get("last_test").and_then(Value::as_object) {
+        let http_ok = last_test
+            .get("http_status")
+            .and_then(Value::as_i64)
+            .is_some_and(|s| (200..300).contains(&s));
+        if !http_ok {
+            for k in ["reason", "error_code", "code"] {
+                if let Some(s) = last_test.get(k).and_then(Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    for k in [
+        "reason_code",
+        "reason",
+        "code",
+        "error_code",
+        "runtime_fault",
+        "upstream_reason",
+        "status",
+    ] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            out.push(s.to_owned());
+        }
+    }
+}
+
+fn push_reason_list(val: Option<&Value>, out: &mut Vec<String>) {
+    match val {
+        Some(Value::String(s)) => out.push(s.clone()),
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve the highest-priority blocking/terminal reason across `health_verdict`,
+/// `credential_health`, `account_health`, `remediation`, and raw environment/node fields.
+fn resolve_unschedulable_reason(
+    value: &Value,
+    o: &EnvViewInput<'_>,
+    auth_state: &str,
+    retired: bool,
+    operator_off: bool,
+    proxy_missing: bool,
+) -> String {
+    if retired {
+        return "api_key_retired".to_owned();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let live_node = &o.live_node;
+
+    // 1. Live node health verdict, credential_health, account_health, remediation, and reason fields.
+    if let Some(hv) = f(live_node, "health_verdict") {
+        push_health_object_reasons(hv, &mut candidates);
+    }
+    for key in ["credential_health", "account_health", "remediation"] {
+        if let Some(v) = f(live_node, key) {
+            push_health_object_reasons(v, &mut candidates);
+        }
+    }
+    for key in [
+        "unschedulable_reason",
+        "disabled_reason",
+        "unavailable_reasons",
+    ] {
+        push_reason_list(f(live_node, key), &mut candidates);
+    }
+
+    // 2. Live unschedulable overlay.
+    push_health_object_reasons(&o.live_unschedulable, &mut candidates);
+
+    // 3. Raw host environment health/remediation/account fields (preserved even when auth_state == "disabled").
+    for key in [
+        "health_verdict",
+        "credential_health",
+        "account_health",
+        "remediation",
+    ] {
+        if let Some(v) = value.get(key) {
+            push_health_object_reasons(v, &mut candidates);
+        }
+    }
+    if let Some(acc) = value.get("account") {
+        for key in ["error_code", "reason"] {
+            if let Some(s) = acc.get(key).and_then(Value::as_str) {
+                candidates.push(s.to_owned());
+            }
+        }
+        if acc
+            .get("eligibility")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("ineligible"))
+        {
+            candidates.push("account_ineligible".to_owned());
+        }
+    }
+    for key in [
+        "disabled_reason",
+        "unschedulable_reason",
+        "unavailable_reasons",
+    ] {
+        push_reason_list(value.get(key), &mut candidates);
+    }
+
+    // 4. Auth state and proxy readiness.
+    if auth_state == "reauth_required" {
+        candidates.push("reauth_required".to_owned());
+    }
+    if proxy_missing {
+        candidates.push("gemini_proxy_unavailable".to_owned());
+    }
+
+    let mut best: Option<(u8, String)> = None;
+    for raw in candidates {
+        let Some((prio, canon)) = canonical_reason_priority(&raw) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
+            best = Some((prio, canon));
+        }
+    }
+
+    match best {
+        Some((prio, canon)) if prio <= 6 => canon,
+        _ if operator_off => "manual_off".to_owned(),
+        _ => "model_test_pending".to_owned(),
+    }
+}
+
+/// Compute the set of active (non-disabled) environment IDs whose bound proxy shares an IPv4 `/24`
+/// exit subnet with at least one other active environment.
+pub fn shared_slash24_env_ids(
+    envs: &[Value],
+    pool: &dyn ProxyPoolView,
+    owner_of: impl Fn(&str) -> Option<String>,
+) -> std::collections::HashSet<String> {
+    let mut by_subnet: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for env in envs {
+        if env.get("auth_state").and_then(Value::as_str) == Some("disabled") {
+            continue;
+        }
+        let Some(id) = env
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        let Some(proxy_id) = env
+            .get("proxy_id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        let owner = owner_of(id);
+        let row = proxy_record_for(pool, proxy_id, owner.as_deref())
+            .or_else(|| pool.with_auth(proxy_id));
+        let Some(row) = row else {
+            continue;
+        };
+        let subnet = vm2_slot::proxy_risk::proxy_slash24(&row).or_else(|| {
+            pool.with_auth(proxy_id)
+                .and_then(|auth| vm2_slot::proxy_risk::proxy_slash24(&auth))
+        });
+        if let Some(cidr) = subnet {
+            by_subnet.entry(cidr).or_default().push(id.to_owned());
+        }
+    }
+    let mut shared = std::collections::HashSet::new();
+    for ids in by_subnet.into_values() {
+        if ids.len() > 1 {
+            shared.extend(ids);
+        }
+    }
+    shared
+}
+
+/// Compute proxy risk flags (`shared_slash24`, `high_risk_isp`) for a proxy row, reusing
+/// `vm2_slot::proxy_risk` and any structured `risk_warnings` attached to the proxy.
+pub fn proxy_risk_flags_for(proxy: Option<&Value>, shared_slash24: bool) -> Vec<String> {
+    let mut has_shared_slash24 = shared_slash24;
+    let mut has_high_risk_isp = false;
+    if let Some(p) = proxy {
+        let (tier, _) = vm2_slot::proxy_risk::classify_proxy_value(p);
+        if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+            has_high_risk_isp = true;
+        }
+        if let Some(warnings) = p.get("risk_warnings").and_then(Value::as_array) {
+            for w in warnings {
+                match w.get("code").and_then(Value::as_str) {
+                    Some("proxy_subnet_conflict") => has_shared_slash24 = true,
+                    Some("proxy_datacenter_isp_risk") => has_high_risk_isp = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut flags = Vec::new();
+    if has_shared_slash24 {
+        flags.push("shared_slash24".to_owned());
+    }
+    if has_high_risk_isp {
+        flags.push("high_risk_isp".to_owned());
+    }
+    flags
+}
+
+/// Derive the recommended supplier/operator remediation action aligned with `afo-claudify`.
+/// Enum values: `replace_banned` | `rebind_proxy_first` | `verify` | `reauth` | `rebind_proxy` | `wait` | `none`.
+pub fn derive_recommended_action(
+    available: bool,
+    reason: &str,
+    google_status: &str,
+    proxy_risk_flags: &[String],
+) -> &'static str {
+    if available {
+        return "none";
+    }
+    let norm_reason = canonical_reason_priority(reason)
+        .map(|(_, c)| c)
+        .unwrap_or_else(|| trim(reason).to_owned());
+    let reason_lower = norm_reason.to_ascii_lowercase();
+    let status_lower = trim(google_status).to_ascii_lowercase();
+
+    if matches!(
+        reason_lower.as_str(),
+        "permanent_ban" | "account_ineligible" | "api_key_retired"
+    ) || matches!(
+        status_lower.as_str(),
+        "banned" | "account_banned" | "account_ineligible"
+    ) {
+        return "replace_banned";
+    }
+    if matches!(
+        reason_lower.as_str(),
+        "verification_required" | "validation_required"
+    ) || status_lower == "verification_required"
+    {
+        return if !proxy_risk_flags.is_empty() {
+            "rebind_proxy_first"
+        } else {
+            "verify"
+        };
+    }
+    if reason_lower == "reauth_required" || status_lower == "reauth_required" {
+        return "reauth";
+    }
+    if matches!(
+        reason_lower.as_str(),
+        "gemini_proxy_unavailable" | "location_unsupported"
+    ) || status_lower == "location_unsupported"
+    {
+        return "rebind_proxy";
+    }
+    if reason_lower == "manual_off" {
+        return "none";
+    }
+    if matches!(
+        reason_lower.as_str(),
+        "model_test_pending"
+            | "quota_exhausted"
+            | "rate_limited"
+            | "rate_limit_429"
+            | "ban_suspected"
+            | "transport_error"
+    ) || matches!(
+        status_lower.as_str(),
+        "initializing" | "restricted" | "ban_suspected"
+    ) {
+        return "wait";
+    }
+    "none"
 }
 
 fn put(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
@@ -1036,11 +1765,35 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let cred = &live_node["health_verdict"]["credential"];
     let cred_kind = cred["kind"].as_str();
     let cred_action = cred["action"].as_str();
+    let proxy_missing =
+        proxy_id.is_some() && o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none();
+    let reason = resolve_unschedulable_reason(
+        value,
+        o,
+        auth_state,
+        retired,
+        operator_off,
+        proxy_missing,
+    );
     let raw_google_status = health["status"].as_str().unwrap_or("initializing");
-    let google_status = match (cred_kind, cred_action) {
-        (Some("banned"), _) => "banned",
-        (Some("needs_user_action"), Some("verify_account")) => "verification_required",
-        _ => raw_google_status,
+    let google_status = if retired {
+        raw_google_status
+    } else {
+        match (cred_kind, cred_action) {
+            (Some("banned"), _) => "banned",
+            (Some("revoked"), _) => "reauth_required",
+            (Some("needs_user_action"), Some("verify_account")) => "verification_required",
+            (Some("needs_user_action"), Some("check_eligibility")) => "account_ineligible",
+            (Some("needs_user_action"), Some("reauth" | "new_credential")) => "reauth_required",
+            _ if raw_google_status == "initializing" => match reason.as_str() {
+                "permanent_ban" => "banned",
+                "account_ineligible" => "account_ineligible",
+                "verification_required" => "verification_required",
+                "reauth_required" => "reauth_required",
+                _ => raw_google_status,
+            },
+            _ => raw_google_status,
+        }
     };
     let available = !operator_off
         && !retired
@@ -1053,6 +1806,15 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     } else {
         google_status
     };
+    let proxy_row_for_risk = match (o.proxy_pool, proxy_id) {
+        (Some(pool), Some(pid)) => {
+            proxy_record_for(pool, pid, owner.as_deref()).or_else(|| pool.with_auth(pid))
+        }
+        _ => None,
+    };
+    let proxy_risk_flags = proxy_risk_flags_for(proxy_row_for_risk.as_ref(), o.shared_slash24);
+    let recommended_action =
+        derive_recommended_action(available, &reason, google_status, &proxy_risk_flags);
     let restriction = &o.restriction;
     let mut restrict = attribute_gemini_saturation(
         f(live_node, "restrict_reasons"),
@@ -1080,27 +1842,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     } else {
         "unschedulable"
     };
-    let reason = retired
-        .then_some("api_key_retired")
-        .or_else(|| match (cred_kind, cred_action) {
-            (Some("banned"), _) => Some("permanent_ban"),
-            (Some("needs_user_action"), Some("verify_account")) => Some("verification_required"),
-            (Some("needs_user_action"), Some("change_location")) => Some("location_unsupported"),
-            (Some("suspected_ban"), _) => Some("ban_suspected"),
-            _ => None,
-        })
-        .or_else(|| health["reason"].as_str())
-        .or_else(|| health["runtime_fault"].as_str())
-        .or_else(|| live_node["unschedulable_reason"].as_str())
-        .unwrap_or(if operator_off {
-            "manual_off"
-        } else {
-            "model_test_pending"
-        });
     let unavailable = if available {
         vec![]
     } else {
-        vec![reason.to_owned()]
+        vec![reason.clone()]
     };
     let mut m = Map::new();
     put(&mut m, "id", id);
@@ -1274,15 +2019,26 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         put(&mut m, "computer_profile", p);
     }
     if !available {
-        m.insert("unschedulable".into(), serde_json::json!({"reason":reason,"upstream_reason":health["reason"],"validation_url":effective_validation,"appeal_url":effective_appeal}));
+        m.insert("unschedulable".into(), serde_json::json!({"reason":reason.as_str(),"upstream_reason":health["reason"],"validation_url":effective_validation,"appeal_url":effective_appeal}));
         for key in [
             "unschedulable_reason",
             "schedule_disabled_reason",
             "disabled_reason",
         ] {
-            put(&mut m, key, reason);
+            put(&mut m, key, reason.as_str());
         }
     }
+    put(&mut m, "recommended_action", recommended_action);
+    put(
+        &mut m,
+        "proxy_risk_flags",
+        Value::Array(
+            proxy_risk_flags
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect(),
+        ),
+    );
     m.insert(
         "auto_stop".into(),
         summarize_auto_stop(f(pref, "auto_stop"), o.now_ms),

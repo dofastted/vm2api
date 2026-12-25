@@ -290,6 +290,8 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
+    /// Environments with an async post-proxy-bind model discovery already in flight.
+    pub(crate) proxy_discovery_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GeminiPanel {
@@ -318,6 +320,7 @@ impl GeminiPanel {
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
+            proxy_discovery_inflight: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
