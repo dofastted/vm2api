@@ -313,6 +313,9 @@ pub struct Lifecycle {
     pub actor: Option<String>,
     pub last_reason: Option<String>,
     pub last_detail: Option<String>,
+    /// Read-only provenance; never written back as a lifecycle column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_source: Option<String>,
 }
 
 impl Lifecycle {
@@ -384,6 +387,7 @@ impl Lifecycle {
             actor: clean(m.get("actor")),
             last_reason: clean(pick(m, "last_reason")),
             last_detail: None,
+            usage_source: None,
         }
     }
 
@@ -974,16 +978,9 @@ impl CredentialLifecyclesRepo {
     /// `getActiveBySlot(slotId)`.
     pub async fn get_active_by_slot(&self, slot_id: &str) -> Result<Option<Lifecycle>> {
         Ok(self
-            .lifecycles(
-                &format!(
-                    "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1 AND status = 'active' \
-                     ORDER BY loaded_at DESC, created_at DESC LIMIT 1"
-                ),
-                &[&slot_id],
-            )
+            .list_active_by_slots(&[slot_id.to_owned()])
             .await?
-            .into_iter()
-            .next())
+            .remove(slot_id))
     }
 
     /// `listActiveCredentialLifecyclesPgAsync({ provider })`.
@@ -1040,7 +1037,127 @@ impl CredentialLifecyclesRepo {
         {
             out.entry(l.slot_id.clone()).or_insert(l);
         }
+        if let Err(error) = self.recover_overlapping_codex_usage(&mut out).await {
+            // Losing the base lifecycle here can make callers fall back to an organization's
+            // shared archive. Keep its identity/counters if optional recovery is unavailable.
+            tracing::warn!(%error, "[lifecycle] overlapping Codex usage recovery failed");
+        }
         Ok(out)
+    }
+
+    /// Old gateway auto-open rows can overlap a later JSON import on the same slot.
+    /// Recover a *retained-log lower bound*, never an organization/slot lifetime total:
+    /// another member of a Business organization or a previous credential must not leak in.
+    /// This is a read projection; neither lifecycle nor billing records are rewritten.
+    async fn recover_overlapping_codex_usage(
+        &self,
+        active: &mut BTreeMap<String, Lifecycle>,
+    ) -> Result<()> {
+        let ids: Vec<&str> = active
+            .values()
+            .filter(|l| l.provider == "openai")
+            .map(|l| l.lifecycle_id.as_str())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let c = self.store.db().heavy().await?;
+        let rows = c.query(
+            "WITH candidates AS MATERIALIZED (
+             SELECT current.* FROM credential_lifecycles current
+             WHERE current.lifecycle_id = ANY($1::text[]) AND current.status = 'active'
+                AND EXISTS (SELECT 1 FROM credential_lifecycles old
+                    WHERE old.slot_id = current.slot_id AND old.provider = current.provider
+                        AND old.owner_user_id IS NOT DISTINCT FROM current.owner_user_id
+                        AND old.lifecycle_id <> current.lifecycle_id AND old.status = 'active'
+                        AND old.load_source IN ('traffic_auto_open', 'backfill')
+                        AND old.loaded_at <= current.loaded_at AND old.last_used_at >= current.loaded_at
+                        AND old.credential_key IN (current.credential_key, 'openai:slot:' || current.slot_id)
+                        AND (old.total_cost > 0 OR old.input_tokens > 0 OR old.output_tokens > 0
+                            OR old.cache_read_tokens > 0 OR old.cache_creation_tokens > 0))
+             )
+             SELECT current.slot_id,
+                COUNT(*)::bigint AS requests,
+                COUNT(*) FILTER (WHERE u.status >= 200 AND u.status < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = '')::bigint AS success_requests,
+                COUNT(*) FILTER (WHERE NOT (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = ''))::bigint AS error_requests,
+                COALESCE(SUM(u.input_tokens), 0)::bigint AS input_tokens,
+                COALESCE(SUM(u.output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(SUM(u.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                COALESCE(SUM(u.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                COALESCE(SUM(u.total_cost), 0)::float8 AS total_cost,
+                COALESCE(SUM(u.actual_cost), 0)::float8 AS actual_cost,
+                COALESCE(SUM(u.duration_ms), 0)::bigint AS duration_ms_sum,
+                COALESCE(SUM(u.first_token_ms) FILTER (WHERE u.first_token_ms > 0), 0)::bigint AS ttft_ms_sum,
+                COUNT(*) FILTER (WHERE u.first_token_ms > 0)::bigint AS ttft_count,
+                MIN(u.created_at) AS first_used_at, MAX(u.created_at) AS last_used_at
+             FROM candidates current
+             JOIN usage_logs u ON u.vm_id = current.slot_id
+                AND u.created_at >= current.loaded_at
+                AND (current.ended_at IS NULL OR u.created_at < current.ended_at)
+                AND u.vm_owner_user_id IS NOT DISTINCT FROM current.owner_user_id
+                AND COALESCE(NULLIF(u.usage_account_id, ''),
+                    'openai:' || COALESCE(NULLIF(u.final_account_id, ''), u.account_id)) = current.credential_key
+             GROUP BY current.slot_id",
+            &[&ids],
+        ).await?;
+        for row in rows {
+            let Some(l) = active.get_mut(&row.get::<_, String>("slot_id")) else {
+                continue;
+            };
+            if row.get::<_, f64>("total_cost") > l.total_cost
+                || [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                ]
+                .iter()
+                .any(|name| row.get::<_, i64>(*name) > l.counter(name))
+            {
+                l.usage_source = Some("retained_logs".into());
+            }
+            // Independent lower bounds: pruned logs and a slower observability flush must
+            // never reduce durable counters. Never sum two overlapping sources.
+            for name in [
+                "requests",
+                "success_requests",
+                "error_requests",
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+            ] {
+                let n = row.get::<_, i64>(name);
+                match name {
+                    "requests" => l.requests = l.requests.max(n),
+                    "success_requests" => l.success_requests = l.success_requests.max(n),
+                    "error_requests" => l.error_requests = l.error_requests.max(n),
+                    "input_tokens" => l.input_tokens = l.input_tokens.max(n),
+                    "output_tokens" => l.output_tokens = l.output_tokens.max(n),
+                    "cache_read_tokens" => l.cache_read_tokens = l.cache_read_tokens.max(n),
+                    _ => l.cache_creation_tokens = l.cache_creation_tokens.max(n),
+                }
+            }
+            l.total_cost = l.total_cost.max(row.get("total_cost"));
+            l.actual_cost = l.actual_cost.max(row.get("actual_cost"));
+            l.requests = l.requests.max(l.success_requests + l.error_requests);
+            l.duration_ms_sum = l.duration_ms_sum.max(row.get("duration_ms_sum"));
+            l.ttft_ms_sum = l.ttft_ms_sum.max(row.get("ttft_ms_sum"));
+            l.ttft_count = l.ttft_count.max(row.get("ttft_count"));
+            if let Some(first) = row.get::<_, Option<String>>("first_used_at")
+                && l.first_used_at.as_ref().is_none_or(|s| first < *s)
+            {
+                l.first_used_at = Some(first);
+            }
+            if let Some(last) = row.get::<_, Option<String>>("last_used_at")
+                && l.last_used_at.as_ref().is_none_or(|s| last > *s)
+            {
+                l.last_used_at = Some(last);
+            }
+        }
+        Ok(())
     }
 
     /// `listSlotCredentialLifecyclesPgAsync(slotId, { includeActive, limit, offset })`.
@@ -1548,5 +1665,127 @@ impl CredentialLifecyclesRepo {
                 .await?
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod overlapping_usage_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn overlapping_codex_import_recovers_only_its_own_retained_usage() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        // A single pooled connection keeps all fixtures in its private temporary schema.
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool.clone()),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig::from_env(),
+            crate::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in crate::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            c.batch_execute(
+                "CREATE TEMP TABLE usage_logs (
+                    vm_id text, account_id text, final_account_id text, usage_account_id text,
+                    vm_owner_user_id text, created_at text, status int, error_code text,
+                    input_tokens bigint, output_tokens bigint, cache_read_tokens bigint,
+                    cache_creation_tokens bigint, total_cost float8, actual_cost float8,
+                    duration_ms bigint, first_token_ms bigint);
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,status,load_source,loaded_at,
+                     first_used_at,last_used_at,created_at,updated_at,requests,total_cost)
+                 SELECT slot||'-auto','openai:slot:'||slot,'openai',slot,'active','traffic_auto_open',
+                    '2026-12-24T00:00:00.000Z','2026-12-24T00:01:00.000Z','2026-12-24T00:30:00.000Z',
+                    '2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',100,99
+                 FROM unnest(ARRAY['slot-a','slot-b','swapped','durable']) slot;
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,status,load_source,loaded_at,
+                     created_at,updated_at,requests,error_requests,total_cost,input_tokens)
+                 SELECT slot||'-json','openai:shared-org','openai',slot,'active','json',
+                    CASE WHEN slot='swapped' THEN '2026-12-24T01:00:00.000Z' ELSE '2026-12-24T00:10:00.000Z' END,
+                    '2026-12-24T00:10:00.000Z','2026-12-24T02:00:00.000Z',49,49,
+                    CASE WHEN slot='durable' THEN 100 ELSE 0 END,
+                    CASE WHEN slot='durable' THEN 10000 ELSE 0 END
+                 FROM unnest(ARRAY['slot-a','slot-b','swapped','durable']) slot;
+                 INSERT INTO usage_logs
+                    (vm_id,usage_account_id,created_at,status,input_tokens,output_tokens,
+                     cache_read_tokens,cache_creation_tokens,total_cost,actual_cost)
+                 VALUES
+                    ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,100,20,200,30,12.5,10),
+                    ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,200,40,400,60,20.5,18),
+                    ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,0,0,0,999,999),
+                    ('slot-a','openai:other-org','2026-12-24T00:20:00.000Z',200,777,0,0,0,777,777),
+                    ('swapped','openai:shared-org','2026-12-24T00:20:00.000Z',200,888,0,0,0,888,888),
+                    ('durable','openai:shared-org','2026-12-24T00:20:00.000Z',200,100,20,0,0,2,2);
+                 INSERT INTO usage_logs(vm_id,final_account_id,created_at,status,total_cost,actual_cost)
+                    VALUES ('slot-a','shared-org','2026-12-24T00:21:00.000Z',200,0.5,0.4),
+                           ('slot-a','shared-org','2026-12-24T02:00:00.000Z',401,0,0);
+                 INSERT INTO usage_logs(vm_id,usage_account_id,vm_owner_user_id,created_at,status,total_cost)
+                    VALUES ('slot-a','openai:shared-org','other-owner','2026-12-24T00:20:00.000Z',200,555);"
+            ).await.unwrap();
+        }
+        let repo = store.credential_lifecycles();
+        let slots = ["slot-a", "slot-b", "swapped", "durable"].map(str::to_owned);
+        let rows = repo.list_active_by_slots(&slots).await.unwrap();
+        let a = &rows["slot-a"];
+        assert_eq!(a.lifecycle_id, "slot-a-json");
+        assert_eq!(a.total_cost, 13.0);
+        assert_eq!(a.usage_source.as_deref(), Some("retained_logs"));
+        assert_eq!(a.actual_cost, 10.4);
+        assert_eq!(
+            (
+                a.input_tokens,
+                a.output_tokens,
+                a.cache_read_tokens,
+                a.cache_creation_tokens
+            ),
+            (100, 20, 200, 30)
+        );
+        assert_eq!(a.requests, 51); // 49 durable errors plus 2 recovered successes.
+        assert_eq!(a.error_requests, 49);
+        assert_eq!(a.success_requests, 2);
+        assert_eq!(a.first_used_at.as_deref(), Some("2026-12-24T00:20:00.000Z"));
+        assert_eq!(rows["slot-b"].total_cost, 20.5); // Same org, different member.
+        assert_eq!(rows["swapped"].total_cost, 0.0); // Same slot/org, new credential period.
+        assert_eq!(rows["durable"].total_cost, 100.0); // Pruned logs cannot erase counters.
+        assert_eq!(rows["durable"].input_tokens, 10000);
+        assert_eq!(rows["swapped"].usage_source, None);
+        let detail = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
+        assert_eq!(detail.total_cost, a.total_cost);
+        assert_eq!(detail.input_tokens, a.input_tokens);
+        // The fix changes the view only; no ledger or lifecycle is merged/rewritten.
+        assert_eq!(
+            repo.get("slot-a-json").await.unwrap().unwrap().total_cost,
+            0.0
+        );
+        assert_eq!(
+            repo.get("slot-a-auto").await.unwrap().unwrap().total_cost,
+            99.0
+        );
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DROP TABLE usage_logs")
+            .await
+            .unwrap();
+        let unavailable = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
+        assert_eq!(unavailable.lifecycle_id, "slot-a-json");
+        assert_eq!(unavailable.requests, 49);
+        assert_eq!(unavailable.usage_source, None);
     }
 }

@@ -371,6 +371,9 @@ export function credentialLifecycleTooltip(
 ): string {
   if (!lc) return '凭证累计'
   const parts: string[] = ['凭证全生命周期统计']
+  if (lc.usage_source === 'retained_logs') {
+    parts.push('含保留日志补算，已清理的历史可能未计入')
+  }
   if (lc.loaded_at) parts.push(`加载于 ${fmtExpiresAt(lc.loaded_at)}`)
   if (lc.active_ms != null && lc.active_ms >= 0) {
     parts.push(`活跃 ${formatLifecycleDuration(lc.active_ms)}`)
