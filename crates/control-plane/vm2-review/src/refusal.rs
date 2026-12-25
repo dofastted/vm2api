@@ -431,7 +431,10 @@ pub fn is_low_signal_text(text: &[u16]) -> bool {
         distinct.insert(c);
     }
     let bare = cleaned.trim_matches(|c: char| !c.is_alphanumeric());
-    width < LOW_SIGNAL_MAX_WIDTH || distinct.len() < 5 || LOW_SIGNAL_PHRASES.contains(&bare)
+    width < LOW_SIGNAL_MAX_WIDTH
+        || distinct.len() < 5
+        || LOW_SIGNAL_PHRASES.contains(&bare)
+        || cleaned.contains("explain hide-and-seek to a child")
 }
 
 /// Whether the latest ask of a request is low-signal. Attachments identify a request on their own.
@@ -679,6 +682,7 @@ mod tests {
             "Reply with OK.",
             "say ok",
             "In a few sentences, explain hide-and-seek to a child who has never played.",
+            "In a few sentences explain hide-and-seek to a child!",
         ] {
             let units: Vec<u16> = probe.encode_utf16().collect();
             assert!(

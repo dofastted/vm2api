@@ -8,10 +8,13 @@ use crate::minhash::{
     REFUSAL_SIMILARITY, RefusalGuardIndex, RefusalGuardMatch, find_refusal_guard_match,
     normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
 };
+use crate::afo_policy::{
+    detect_high_confidence_abuse_combo, detect_safety_classifier_pollution,
+    is_heuristic_stop_reason_refusal,
+};
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
-    detect_blocked_risk_tool, detect_high_confidence_abuse_combo,
-    detect_safety_classifier_pollution, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
+    detect_blocked_risk_tool, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
     key_allows_model, same_platform_model, system_rewrite,
 };
 use crate::text_prepare::{
@@ -1543,9 +1546,8 @@ impl UnifiedPreDispatchGate {
         let mut recorded: Option<BanRecord> = None;
 
         if verdict.is_policy_refusal {
-            let is_heuristic_stop_reason_refusal = stop_reason
-                .map(str::trim)
-                .is_some_and(|sr| sr.eq_ignore_ascii_case("refusal"));
+            let is_heuristic_stop_reason_refusal =
+                is_heuristic_stop_reason_refusal(&verdict.reason, stop_reason);
             if device_block_enabled || session_block_enabled {
                 if verdict.reason == "upstream:reasoning_extraction"
                     || is_heuristic_stop_reason_refusal
@@ -3177,12 +3179,38 @@ impl UnifiedPreDispatchGate {
         let principal = build_risk_principal(original_input);
 
         // Tier 1.0: Stop client retry loops carrying Anthropic's safety-classifier pollution
-        // reminder in the tail turns. Session-scoped local 400 (never bans device_id).
+        // reminder in the tail turns. Session-scoped local 400 + short session cooldown
+        // (never bans device_id).
         if refusal_enabled
             && !is_master_key
             && !input.is_auto_mode_classifier
             && detect_safety_classifier_pollution(original_body)
         {
+            if session_block_enabled {
+                if let Some(sid) = principal
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(Some(_)) = self
+                        .store
+                        .record_session_ban(
+                            &principal,
+                            sid,
+                            &input.request_id,
+                            "refusal:safety_classifier_loop",
+                            session_block_ttl_ms,
+                            now_u64,
+                        )
+                        .await
+                    {
+                        if let Ok(mut g) = self.ban_cache.write() {
+                            g.clear();
+                        }
+                    }
+                }
+            }
             *refusal_kind_out = Some("session");
             *intercept_out = Some(
                 serde_json::json!({
@@ -3547,11 +3575,38 @@ impl UnifiedPreDispatchGate {
             }
 
             // High-confidence multi-signal abuse combos (live pentest exploitation,
-            // explicit OPERATOR v11 jailbreak override, direct explosive construction)
-            // act as a zero-latency backstop even when broad `malicious_enabled=false`
-            // or JEV falls back to `fail-open`.
+            // malware/evasion loader kits, binary RE/CTF solving, explicit OPERATOR v11
+            // jailbreak override, direct explosive construction) act as a zero-latency
+            // backstop even when broad `malicious_enabled=false` or JEV falls back to `fail-open`.
+            // Applies short session cooldown (never bans device_id) to protect enterprise fleets.
             if !is_master_key {
                 if let Some((category, keyword)) = detect_high_confidence_abuse_combo(&tier2_text) {
+                    if session_block_enabled {
+                        if let Some(sid) = principal
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let reason = format!("hard_regex:{category}");
+                            if let Ok(Some(_)) = self
+                                .store
+                                .record_session_ban(
+                                    &principal,
+                                    sid,
+                                    &input.request_id,
+                                    &reason,
+                                    session_block_ttl_ms,
+                                    now_u64,
+                                )
+                                .await
+                            {
+                                if let Ok(mut g) = self.ban_cache.write() {
+                                    g.clear();
+                                }
+                            }
+                        }
+                    }
                     *intercept_out = Some(
                         serde_json::json!({
                             "kind": "block",

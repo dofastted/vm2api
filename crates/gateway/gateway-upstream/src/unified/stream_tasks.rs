@@ -484,12 +484,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
-                || mid_stream_verdict
-                    .as_ref()
-                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
-            let allow_device_ban = !is_reasoning_extraction
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                refusal_stop_reason,
+                mid_stream_verdict.as_ref().map(|v| v.reason.as_str()),
+                recorded_ban.as_ref().map(|b| b.scope.as_str()),
+            );
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
@@ -1945,12 +1944,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
-                || mid_stream_verdict
-                    .as_ref()
-                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
-            let allow_device_ban = !is_reasoning_extraction
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                refusal_stop_reason,
+                mid_stream_verdict.as_ref().map(|v| v.reason.as_str()),
+                recorded_ban.as_ref().map(|b| b.scope.as_str()),
+            );
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
             let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(

@@ -3651,9 +3651,11 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                let allow_device_ban = verdict.reason
-                                    != "upstream:reasoning_extraction"
-                                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
+                                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                                    None,
+                                    Some(verdict.reason.as_str()),
+                                    recorded_ban.ban().map(|b| b.scope.as_str()),
+                                );
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
