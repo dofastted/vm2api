@@ -2963,6 +2963,15 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             .unwrap_or("")
             .contains("toolu_01abc")
     );
+    let details1: Value = serde_json::from_str(
+        rows[0]
+            .error_details
+            .as_deref()
+            .expect("triggering 400 usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details1["ban_reason"], "upstream_400:tool_pair_broken");
+    assert_eq!(details1["upstream_status"], 400);
 
     // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
     let res2 = runner
@@ -2979,7 +2988,20 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     assert!(!body2.contains("此会话已封禁，请开启新会话。"));
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-    // 3) Clear active ban and trigger 200 non-stream refusal with stop_details.category = "reasoning_extraction"
+    let rows2 = usage_rows.lock().unwrap().clone();
+    assert_eq!(rows2.len(), 2);
+    let details2: Value = serde_json::from_str(
+        rows2[1]
+            .error_details
+            .as_deref()
+            .expect("pre-dispatch blocked usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details2["ban_scope"], "session");
+    assert_eq!(details2["ban_reason"], "upstream_400:tool_pair_broken");
+
+    // 3) Clear active ban and trigger 200 non-stream refusal: HTTP 200 must NOT record a ban
+    //    (only genuine upstream HTTP 400 responses may ban a session).
     *risk_store.active_ban.lock().unwrap() = None;
     let _res3 = runner
         .execute_unified(make_req("req-re-3", "sess-copy-2"))
@@ -2993,9 +3015,10 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
         "expected 60_000ms session ban for tool_pair_broken, got: {bans:?}"
     );
     assert!(
-        bans.iter()
-            .any(|(reason, ttl)| reason == "upstream:reasoning_extraction" && *ttl == 60_000),
-        "expected reasoning_extraction 60_000ms session ban, got: {bans:?}"
+        !bans
+            .iter()
+            .any(|(reason, _)| reason == "upstream:reasoning_extraction"),
+        "HTTP 200 refusal must not record a session ban, got: {bans:?}"
     );
 
     srv_handle.abort();
