@@ -6,14 +6,15 @@ use super::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, Duration, FailoverRunner,
     FlatStreamEvent, FlatUsage, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
     GatewayStreamResponse, Gemini429StopLossLogCtx, HEALTH_VIA_CACHE, HeaderMap, HeaderValue,
-    ImageUsageInput, Instant, LastAttemptLogSnapshot, ParsedInbound, PendingAttemptFailure,
-    PersonaHideConfig, PersonaResponseMaskConfig, PoolId, PriceCatalog, PricingChannelContext,
-    PROBE_BLOCK_VIA, ProtoCacheTtl, RawAttemptTelemetry, RenderedClientResponse, RequestAttemptRow,
-    ResolvedRequestLog, RiskPrincipal, StatusCode, TargetChannel, UnifiedExecutionOutcome,
-    UnifiedPricingInput, UnifiedRequestContext, UpstreamRefusalRememberInput, UsageLogRow, Value,
-    WireProtocol, advisor_usage_from_iterations_json, api_key_kind_for_log,
-    build_health_probe_target, build_request_debug_row, codex_overload, compute_model_mismatch,
-    decide_health_probe_intercept, decide_probe_block, emit_sideband_observability,
+    HealthProbeConfig, ImageUsageInput, Instant, LastAttemptLogSnapshot, ParsedInbound,
+    PendingAttemptFailure, PersonaHideConfig, PersonaResponseMaskConfig, PoolId, PriceCatalog,
+    PricingChannelContext, PROBE_BLOCK_VIA, ProtoCacheTtl, RawAttemptTelemetry,
+    RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog, RiskPrincipal, StatusCode,
+    TargetChannel, UnifiedExecutionOutcome, UnifiedPricingInput, UnifiedRequestContext,
+    UpstreamRefusalRememberInput, UsageLogRow, Value, WireProtocol,
+    advisor_usage_from_iterations_json, api_key_kind_for_log, build_health_probe_target,
+    build_request_debug_row, codex_overload, compute_model_mismatch,
+    decide_health_probe_intercept, decide_probe_block_with_cfg, emit_sideband_observability,
     enqueue_client_cancelled_usage_log,
     extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log, inbound_body_has_tools,
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
@@ -839,17 +840,17 @@ impl FailoverRunner {
         facts: &gateway_ir::RoutingFacts,
         log_cfg: ResolvedRequestLog,
         effective_device_id: Option<&str>,
-        routing_raw: &Value,
+        hp_cfg: &HealthProbeConfig,
         official_traffic: Option<bool>,
         started_at: Instant,
     ) -> Option<UnifiedExecutionOutcome> {
         let (hp_proto, _, _, _, _) =
             build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)?;
         let raw_json = inbound.raw_json()?;
-        let decision = decide_probe_block(
+        let decision = decide_probe_block_with_cfg(
             &ctx.headers,
             raw_json,
-            routing_raw,
+            hp_cfg,
             hp_proto,
             official_traffic,
         )?;

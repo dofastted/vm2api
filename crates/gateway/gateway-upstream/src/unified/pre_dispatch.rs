@@ -705,7 +705,7 @@ impl FailoverRunner {
                     &facts,
                     log_cfg,
                     device_for_probe.as_deref(),
-                    &routing_snap.raw,
+                    &hp_cfg,
                     official_for_probe,
                     started_at,
                 ) {

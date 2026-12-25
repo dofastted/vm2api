@@ -1,8 +1,14 @@
-//! Inbound health & connectivity probe detection + adaptive default cache synthesis.
+//! Inbound health & connectivity probe detection, adaptive default cache synthesis,
+//! and pre-dispatch hard-blocking of disallowed probes.
 //!
-//! 1:1 parity with `src/lib/admin/health-probe.mjs`:
-//! - Orthogonal config (`cache_default.enabled`, `realtime_probe`, per-platform `enabled`).
-//! - Factory default ships OFF (`cache_default.enabled == false`, all platforms `enabled == false`).
+//! - Orthogonal config (`cache_default.enabled`, `realtime_probe`, per-platform `enabled`,
+//!   and `block.*`).
+//! - Cache-synthesis factory default ships OFF (`cache_default.enabled == false`, all platforms
+//!   `enabled == false`), preserving 1:1 parity with `src/lib/admin/health-probe.mjs`.
+//! - Probe hard-blocking (`block.enabled`) ships ON by default to reject trivial arithmetic
+//!   probes (e.g. `1+1=`) and tiny `max_tokens` single-turn probes (`max_tokens <= 8`) with HTTP
+//!   403 before slot acquisition, while exempting verified official Claude Code warmup pings,
+//!   multi-turn/tool/multimodal requests, and long-system-prompt classifiers.
 //! - Matches short probe words (including `pong`, `ok`, `check`, `alive`, `ready`, `status`,
 //!   `health`, `你好`, `测试`, `在吗`) and bounded EN/ZH instructional probes (`Reply with pong`,
 //!   `Reply with exactly one word, pong.`, `请回复 pong`) while rejecting real conversations
@@ -809,7 +815,7 @@ fn inbound_max_tokens(body: &Value) -> u64 {
     json_u64_clamped(raw, 0, u64::MAX, 0)
 }
 
-/// Detects trivial arithmetic connectivity probes such as `1+1=`, `1 + 1 = ?`, `2*3`,
+/// Detects trivial arithmetic connectivity probes such as `1+1=`, `1 + 1 = ?`, `1+1+1=`, `2*3`,
 /// `what is 1+1?`, `calculate 1+1`, `1+1等于几`, `请回答1+1=`.
 pub fn is_arithmetic_probe(text: &str) -> bool {
     let trimmed = text.trim();
@@ -831,7 +837,8 @@ pub fn is_arithmetic_probe(text: &str) -> bool {
     static ZH_ARITH_RE: OnceLock<Regex> = OnceLock::new();
 
     let pure_re = PURE_EXPR_RE.get_or_init(|| {
-        Regex::new(r"^\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*=?\s*\??$").expect("valid pure arith regex")
+        Regex::new(r"^\d{1,3}(?:\s*[+\-*/]\s*\d{1,3}){1,3}\s*=?\s*\??$")
+            .expect("valid pure arith regex")
     });
     if pure_re.is_match(&collapsed) {
         return true;
@@ -839,7 +846,7 @@ pub fn is_arithmetic_probe(text: &str) -> bool {
 
     let en_re = EN_ARITH_RE.get_or_init(|| {
         Regex::new(
-            r#"^(?:please\s+)?(?:just\s+|only\s+)?(?:what\s+is|what's|calculate|compute|solve|eval(?:uate)?|answer|reply(?:\s+with)?|respond(?:\s+with)?|output)\s+\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*=?\s*\??\.?$"#,
+            r#"^(?:please\s+)?(?:just\s+|only\s+)?(?:what\s+is|what's|calculate|compute|solve|eval(?:uate)?|answer|reply(?:\s+with)?|respond(?:\s+with)?|output)\s+\d{1,3}(?:\s*[+\-*/]\s*\d{1,3}){1,3}\s*=?\s*\??\.?$"#,
         )
         .expect("valid EN arith probe regex")
     });
@@ -849,7 +856,7 @@ pub fn is_arithmetic_probe(text: &str) -> bool {
 
     let zh_re = ZH_ARITH_RE.get_or_init(|| {
         Regex::new(
-            r"^(?:请)?(?:直接|仅|只)?(?:回答|回复|计算|算一下|输出)?\s*\d{1,3}\s*[+\-*/]\s*\d{1,3}\s*(?:等于(?:几|多少)|是多少|=+\s*\??)\s*\??[。！!]*$",
+            r"^(?:请)?(?:直接|仅|只)?(?:回答|回复|计算|算一下|输出)?\s*\d{1,3}(?:\s*[+\-*/]\s*\d{1,3}){1,3}\s*(?:等于(?:几|多少)|是多少|=+\s*\??)\s*\??[。！!]*$",
         )
         .expect("valid ZH arith probe regex")
     });
@@ -860,21 +867,145 @@ fn preview_probe_text(text: &str) -> String {
     text.trim().chars().take(64).collect()
 }
 
-/// Evaluates whether an inbound request is a disallowed probe (e.g. `1+1=` arithmetic probes,
-/// tiny `max_tokens` single-turn probes, or optionally standard health probes) and should be
-/// hard-rejected with HTTP 403 before acquiring any upstream account or lease.
-pub fn decide_probe_block(
+struct ExtractedBlockTurn {
+    user_text: String,
+    non_system_messages: usize,
+    users: usize,
+    inline_system_text: String,
+}
+
+/// Extracts single-turn user text for probe-blocking while separating inline `system`/`developer`
+/// messages (used by OpenAI Chat and OpenAI Responses) so prepending a system message cannot bypass
+/// single-turn probe detection.
+fn extract_probe_block_turn(body: &Value) -> ExtractedBlockTurn {
+    let Some(obj) = body.as_object() else {
+        return ExtractedBlockTurn {
+            user_text: String::new(),
+            non_system_messages: 0,
+            users: 0,
+            inline_system_text: String::new(),
+        };
+    };
+
+    if let Some(Value::Array(arr)) = obj.get("input") {
+        if !obj.get("messages").is_some_and(Value::is_array) {
+            if arr.iter().any(|m| {
+                has_non_text_message_part(m.get("content"))
+                    || m.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_non_text_part_type)
+            }) {
+                return ExtractedBlockTurn {
+                    user_text: String::new(),
+                    non_system_messages: arr.len(),
+                    users: 0,
+                    inline_system_text: String::new(),
+                };
+            }
+            let mut user_text = String::new();
+            let mut inline_system_text = String::new();
+            let mut non_system_messages = 0usize;
+            let mut users = 0usize;
+            for m in arr {
+                let role = m
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("user");
+                if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
+                    block_text(m, &mut inline_system_text);
+                } else {
+                    non_system_messages += 1;
+                    if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("input") {
+                        users += 1;
+                        block_text(m, &mut user_text);
+                    }
+                }
+            }
+            return ExtractedBlockTurn {
+                user_text: user_text.trim().to_owned(),
+                non_system_messages,
+                users,
+                inline_system_text: inline_system_text.trim().to_owned(),
+            };
+        }
+    }
+
+    if let Some(Value::Array(messages)) = obj.get("messages") {
+        if messages
+            .iter()
+            .any(|m| has_non_text_message_part(m.get("content")))
+        {
+            return ExtractedBlockTurn {
+                user_text: String::new(),
+                non_system_messages: messages.len(),
+                users: 0,
+                inline_system_text: String::new(),
+            };
+        }
+        let mut user_text = String::new();
+        let mut inline_system_text = String::new();
+        let mut non_system_messages = 0usize;
+        let mut users = 0usize;
+        for m in messages {
+            let role = m
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
+                block_text(m, &mut inline_system_text);
+            } else {
+                non_system_messages += 1;
+                if role.eq_ignore_ascii_case("user") {
+                    users += 1;
+                    block_text(m, &mut user_text);
+                }
+            }
+        }
+        return ExtractedBlockTurn {
+            user_text: user_text.trim().to_owned(),
+            non_system_messages,
+            users,
+            inline_system_text: inline_system_text.trim().to_owned(),
+        };
+    }
+
+    let fallback = extract_probe_user_text(body);
+    ExtractedBlockTurn {
+        user_text: fallback.text,
+        non_system_messages: fallback.messages,
+        users: fallback.users,
+        inline_system_text: String::new(),
+    }
+}
+
+fn is_simple_or_short_system(combined_system: &str) -> bool {
+    let trimmed = combined_system.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let char_len = trimmed.chars().count();
+    if char_len <= 256 {
+        return true;
+    }
+    trimmed.starts_with(CC_BANNER) && char_len <= 512
+}
+
+/// Evaluates whether an inbound request is a disallowed probe using a pre-parsed
+/// `HealthProbeConfig` (avoiding redundant JSON parsing on the hot ingress path).
+///
+/// NOTE: Unlike `decide_health_probe_intercept`, this intentionally does NOT honor untrusted
+/// `x-kin-health-real` headers from external callers; internal diagnostics/probes are exempted by
+/// the caller via `panel_diagnostics` authentication.
+pub fn decide_probe_block_with_cfg(
     headers: &HeaderMap,
     body: &Value,
-    routing: &Value,
+    cfg: &HealthProbeConfig,
     protocol: HealthProbeProtocol,
     official_traffic: Option<bool>,
 ) -> Option<ProbeBlockDecision> {
-    let cfg = HealthProbeConfig::from_routing_json(routing);
     if !cfg.block.enabled {
-        return None;
-    }
-    if is_health_real_bypass(headers) {
         return None;
     }
 
@@ -898,49 +1029,77 @@ pub fn decide_probe_block(
         return None;
     }
 
-    let extracted = extract_probe_user_text(body);
-    if extracted.messages != 1 || extracted.users != 1 || extracted.text.trim().is_empty() {
+    let extracted = extract_probe_block_turn(body);
+    if extracted.non_system_messages != 1
+        || extracted.users != 1
+        || extracted.user_text.trim().is_empty()
+    {
         return None;
     }
 
     let max_tokens = inbound_max_tokens(body);
-    let sys_anth = system_text(body.get("system"));
-    let sys_gem = system_text(body.get("systemInstruction"));
-    let sys_gem_snake = system_text(body.get("system_instruction"));
-    let is_simple_or_no_system = (sys_anth.is_empty() || sys_anth == CC_BANNER)
-        && sys_gem.is_empty()
-        && sys_gem_snake.is_empty();
+    let mut combined_system = String::new();
+    for part in [
+        system_text(body.get("system")),
+        system_text(body.get("systemInstruction")),
+        system_text(body.get("system_instruction")),
+        system_text(body.get("instructions")),
+        extracted.inline_system_text,
+    ] {
+        if !part.is_empty() {
+            if !combined_system.is_empty() {
+                combined_system.push('\n');
+            }
+            combined_system.push_str(&part);
+        }
+    }
+    let simple_or_short_system = is_simple_or_short_system(&combined_system);
 
     let make_decision = |reason: ProbeBlockReason| ProbeBlockDecision {
         reason,
         status_code: cfg.block.status_code,
         message: cfg.block.message.clone(),
         max_tokens,
-        text_preview: preview_probe_text(&extracted.text),
+        text_preview: preview_probe_text(&extracted.user_text),
     };
 
     if cfg.block.block_arithmetic
-        && is_arithmetic_probe(&extracted.text)
-        && (is_simple_or_no_system || (max_tokens > 0 && max_tokens <= 32))
+        && is_arithmetic_probe(&extracted.user_text)
+        && (simple_or_short_system || (max_tokens > 0 && max_tokens <= 32))
     {
         return Some(make_decision(ProbeBlockReason::ArithmeticProbe));
     }
 
     if cfg.block.block_tiny_max_tokens
+        && simple_or_short_system
         && max_tokens > 0
         && max_tokens <= cfg.block.tiny_max_tokens_threshold
-        && extracted.text.chars().count() <= cfg.block.tiny_max_prompt_chars
+        && extracted.user_text.chars().count() <= cfg.block.tiny_max_prompt_chars
     {
         return Some(make_decision(ProbeBlockReason::TinyMaxTokensProbe));
     }
 
     if cfg.block.block_standard_probes
-        && is_health_shape(headers, body, &cfg, protocol, official_traffic)
+        && is_health_shape(headers, body, cfg, protocol, official_traffic)
     {
         return Some(make_decision(ProbeBlockReason::StandardProbe));
     }
 
     None
+}
+
+/// Evaluates whether an inbound request is a disallowed probe (e.g. `1+1=` arithmetic probes,
+/// tiny `max_tokens` single-turn probes, or optionally standard health probes) and should be
+/// hard-rejected with HTTP 403 before acquiring any upstream account or lease.
+pub fn decide_probe_block(
+    headers: &HeaderMap,
+    body: &Value,
+    routing: &Value,
+    protocol: HealthProbeProtocol,
+    official_traffic: Option<bool>,
+) -> Option<ProbeBlockDecision> {
+    let cfg = HealthProbeConfig::from_routing_json(routing);
+    decide_probe_block_with_cfg(headers, body, &cfg, protocol, official_traffic)
 }
 
 fn normalize_probe_text(text: &str) -> String {
@@ -1731,12 +1890,12 @@ mod tests {
             "official Claude Code haiku warmup ping must not be hard-blocked"
         );
 
-        // 6. x-kin-health-real: 1 bypasses probe block.
-        let mut bypass_headers = HeaderMap::new();
-        bypass_headers.insert(HEALTH_REAL_HEADER, HeaderValue::from_static("1"));
+        // 6. Untrusted x-kin-health-real: 1 header must NOT bypass probe block for external callers.
+        let mut spoofed_bypass_headers = HeaderMap::new();
+        spoofed_bypass_headers.insert(HEALTH_REAL_HEADER, HeaderValue::from_static("1"));
         assert!(
             decide_probe_block(
-                &bypass_headers,
+                &spoofed_bypass_headers,
                 &json!({
                     "model": "claude-sonnet-4-6",
                     "max_tokens": 4,
@@ -1746,10 +1905,63 @@ mod tests {
                 HealthProbeProtocol::AnthropicMessages,
                 None,
             )
-            .is_none()
+            .is_some(),
+            "external x-kin-health-real header must not bypass probe blocking"
         );
 
-        // 7. Legitimate multi-turn or tool-bearing requests are never blocked.
+        // 7. OpenAI Chat & Responses inline system/developer message cannot bypass single-turn probe block.
+        let oai_sys = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4,
+                "messages": [
+                    {"role": "system", "content": "You are concise."},
+                    {"role": "user", "content": "1+1="}
+                ]
+            }),
+            &routing_default,
+            HealthProbeProtocol::OpenAiChat,
+            None,
+        )
+        .expect("OpenAI Chat with inline system message + 1+1= must be blocked");
+        assert_eq!(oai_sys.reason, ProbeBlockReason::ArithmeticProbe);
+
+        let resp_dev = decide_probe_block(
+            &headers,
+            &json!({
+                "model": "gpt-5.4",
+                "max_output_tokens": 4,
+                "input": [
+                    {"role": "developer", "content": "Reply briefly."},
+                    {"role": "user", "content": "1+1+1="}
+                ]
+            }),
+            &routing_default,
+            HealthProbeProtocol::OpenAiResponses,
+            None,
+        )
+        .expect("OpenAI Responses with developer message + multi-term arithmetic must be blocked");
+        assert_eq!(resp_dev.reason, ProbeBlockReason::ArithmeticProbe);
+
+        // 8. Legitimate multi-turn, tool-bearing, or long-system-prompt classifier requests are NOT blocked.
+        let long_system = "Classify the user message into one of the billing categories. ".repeat(12);
+        assert!(
+            decide_probe_block(
+                &headers,
+                &json!({
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 4,
+                    "system": long_system,
+                    "messages": [{"role": "user", "content": "退款申请怎么操作"}]
+                }),
+                &routing_default,
+                HealthProbeProtocol::AnthropicMessages,
+                None,
+            )
+            .is_none(),
+            "long-system-prompt classifier with max_tokens=4 must not be false-positived"
+        );
         assert!(
             decide_probe_block(
                 &headers,
@@ -1771,7 +1983,7 @@ mod tests {
                 &json!({
                     "model": "claude-sonnet-4-6",
                     "max_tokens": 4096,
-                    "system": "You are a math tutor.",
+                    "system": long_system,
                     "messages": [{"role": "user", "content": "1+1="}]
                 }),
                 &routing_default,

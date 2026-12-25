@@ -811,6 +811,31 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].error_code.as_deref(), Some("probe_tiny_max_tokens"));
     }
+
+    // 3. Spoofed `x-kin-health-real: 1` header + OpenAI Chat inline system message cannot bypass 403.
+    let mut spoofed_headers = HeaderMap::new();
+    spoofed_headers.insert("x-kin-health-real", HeaderValue::from_static("1"));
+    let out_spoof = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-3"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: spoofed_headers,
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"1+1="}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp_spoof) = out_spoof else {
+        panic!("expected immediate 403 even with spoofed x-kin-health-real + system message");
+    };
+    assert_eq!(resp_spoof.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
