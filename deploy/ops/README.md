@@ -30,6 +30,14 @@
 
 `scripts/gemini-host.py` 已原生支持 `runtime-policy.json` 中的 `verbosity`（`low` / `medium` / `high`，默认 `high`），新版本上线后无需再依赖宿主机启动前热改脚本。
 
+## 5. `gemini-pool-watch/`
+
+每 15 分钟主动巡检 Gemini 号池状态（可用数、`gemini_proxy_unavailable`、`model_test_pending`、`reauth_required`、`verification_required`、同 `/24` 网段冲突），写入 `/opt/vm2api/data/gemini-pool-watch.log` 并按冷却期推送 `ALERT_WEBHOOK_URL`；在 `/opt/vm2api/config/gemini-pool-watch.env` 开启 `AUTO_HEAL_PROXY=1` / `AUTO_HEAL_PENDING=1` 后，可对代理离线的已授权假死号自动换绑独享 `/24` 非高危机房健康代理并实测恢复调度。
+
+- 脚本：`/opt/vm2api/bin/gemini-pool-watch.py`
+- 配置模板：`gemini-pool-watch.env.example`（复制到 `/opt/vm2api/config/gemini-pool-watch.env`）
+- systemd 单元：`vm2api-gemini-pool-watch.service` + `vm2api-gemini-pool-watch.timer`
+
 ## 5. `host-tuning/`
 
 大内存 KVM + PostgreSQL 宿主机内核内存/回写调优配置（`99-vm2api-host-tuning.conf`）：

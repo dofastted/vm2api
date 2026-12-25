@@ -5,12 +5,14 @@
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use crate::answer::{fail_code, obj, ok};
+use crate::collab::ProxyPoolView;
 use crate::envview::{ProxyForOpts, environment_view, proxy_for, proxy_record_for};
 use crate::error::PanelError;
 use crate::jsv::{to_js_string, trim, truthy};
 use crate::request::PanelRequest;
 use serde_json::{Map, Value};
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 /// `normalizeExplicitIp(raw)`.
@@ -39,6 +41,80 @@ pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
 }
 
 pub(super) use crate::envview::proxy_geo_of;
+
+/// Extract IPv4 `/24` prefix (e.g. `167.253.154.12` -> `167.253.154.0/24`).
+/// Returns `None` for hostnames, IPv6, or unparseable values.
+pub fn ipv4_slash24(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let ip: Ipv4Addr = t.parse().ok()?;
+    let [a, b, c, _] = ip.octets();
+    Some(format!("{a}.{b}.{c}.0/24"))
+}
+
+/// Extract effective exit `/24` from a proxy JSON row (`geo.ip` -> `geo_ip` -> `host`).
+pub fn proxy_slash24(proxy: &Value) -> Option<String> {
+    let candidates = [
+        proxy.get("geo").and_then(|g| g.get("ip")).and_then(Value::as_str),
+        proxy.get("geo_ip").and_then(Value::as_str),
+        proxy.get("host").and_then(Value::as_str),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if let Some(s24) = ipv4_slash24(c) {
+            return Some(s24);
+        }
+    }
+    None
+}
+
+/// Collect environment IDs actively holding a proxy in the same IPv4 `/24` subnet,
+/// excluding `disabled` environments and optionally `exclude_env_id`.
+pub fn active_slash24_holders(
+    environments: &[Value],
+    pool: &dyn ProxyPoolView,
+    target_proxy_id: &str,
+    exclude_env_id: Option<&str>,
+) -> Vec<String> {
+    let mut by_id: HashMap<String, String> = HashMap::new();
+    for p in pool.proxies(None) {
+        if let Some(pid) = p.get("id").and_then(Value::as_str)
+            && let Some(s24) = proxy_slash24(&p)
+        {
+            by_id.insert(pid.to_owned(), s24);
+        }
+    }
+    let resolve = |pid: &str, map: &mut HashMap<String, String>| -> Option<String> {
+        if let Some(s) = map.get(pid) {
+            return Some(s.clone());
+        }
+        let s = pool.with_auth(pid).as_ref().and_then(proxy_slash24)?;
+        map.insert(pid.to_owned(), s.clone());
+        Some(s)
+    };
+    let Some(target_s24) = resolve(target_proxy_id, &mut by_id) else {
+        return Vec::new();
+    };
+    environments
+        .iter()
+        .filter_map(|e| {
+            if e.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
+                return None;
+            }
+            let eid = e.get("id").map(to_js_string)?;
+            if exclude_env_id.is_some_and(|ex| ex == eid) {
+                return None;
+            }
+            let pid = e.get("proxy_id").and_then(Value::as_str).map(trim)?;
+            if pid.is_empty() {
+                return None;
+            }
+            let s24 = resolve(pid, &mut by_id)?;
+            (s24 == target_s24).then_some(eid)
+        })
+        .collect()
+}
 
 /// Collect environment IDs actively holding a seat on `proxy_id`, excluding `disabled` envs.
 pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<String> {
@@ -82,20 +158,27 @@ impl GeminiPanel {
         proxy_id: &str,
         env_id: Option<&str>,
     ) -> Result<SeatHold, PanelError> {
-        let Some(limit) = self
-            .deps
-            .proxy_pool
-            .as_ref()
-            .and_then(|p| p.bind_limit_gemini())
-        else {
+        let Some(pool) = self.deps.proxy_pool.as_deref() else {
+            return Ok(SeatHold::none());
+        };
+        let Some(limit) = pool.bind_limit_gemini() else {
             return Ok(SeatHold::none());
         };
         let listed = self.deps.host.call("list", crate::jsv::empty()).await?;
-        let holders: Vec<String> = listed
+        let envs = listed
             .get("environments")
             .and_then(Value::as_array)
-            .map(|l| active_proxy_seat_holders(l, proxy_id))
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let holders = active_proxy_seat_holders(envs, proxy_id);
+        // Enforce /24 subnet exclusivity whenever per-proxy seat limit is 1, preventing
+        // multiple active Gemini accounts from landing in the same /24 (cascade verification bans).
+        if limit <= 1.0 {
+            let s24_holders = active_slash24_holders(envs, pool, proxy_id, env_id);
+            if !s24_holders.is_empty() {
+                return Err(PanelError::host("gemini_proxy_slash24_conflict", 409));
+            }
+        }
         if let Some(id) = env_id
             && holders.iter().any(|h| h == id)
         {
@@ -764,5 +847,52 @@ mod tests {
             .lock()
             .iter()
             .any(|r| r == "gemini_proxy_models_discovered"));
+    }
+
+    struct StubPool {
+        rows: Vec<Value>,
+    }
+
+    impl ProxyPoolView for StubPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            self.rows.clone()
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            self.rows
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn active_slash24_holders_blocks_same_subnet_and_excludes_self_or_disabled() {
+        let pool = StubPool {
+            rows: vec![
+                json!({"id": "px-a1", "host": "167.253.154.10"}),
+                json!({"id": "px-a2", "host": "167.253.154.99"}),
+                json!({"id": "px-b1", "host": "23.133.104.5", "geo": {"ip": "23.133.104.5"}}),
+                json!({"id": "px-dom", "host": "proxy.example.com"}),
+            ],
+        };
+        let envs = vec![
+            json!({"id": "env-1", "proxy_id": "px-a1", "auth_state": "authorized"}),
+            json!({"id": "env-dis", "proxy_id": "px-a2", "auth_state": "disabled"}),
+            json!({"id": "env-2", "proxy_id": "px-b1", "auth_state": "authorized"}),
+        ];
+        // Different proxy in same /24 conflicts with env-1 (env-dis is ignored)
+        assert_eq!(
+            active_slash24_holders(&envs, &pool, "px-a2", None),
+            vec!["env-1"]
+        );
+        // Rebinding env-1 itself to another proxy in its own /24 is allowed
+        assert!(active_slash24_holders(&envs, &pool, "px-a2", Some("env-1")).is_empty());
+        // Different /24 has no conflict with env-1, only with env-2
+        assert_eq!(
+            active_slash24_holders(&envs, &pool, "px-b1", Some("env-1")),
+            vec!["env-2"]
+        );
+        // Hostname-only proxy without resolved IP does not false-positive
+        assert!(active_slash24_holders(&envs, &pool, "px-dom", None).is_empty());
     }
 }
