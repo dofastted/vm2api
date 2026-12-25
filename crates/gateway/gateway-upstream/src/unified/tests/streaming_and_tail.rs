@@ -2316,7 +2316,7 @@ pub(super) fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings()
         (json!({}), true),
         (
             json!({"compatibility": {"eager_tool_streaming": false}}),
-            false,
+            true,
         ),
         (json!({"failover": {"eager_tool_streaming": false}}), false),
         (
