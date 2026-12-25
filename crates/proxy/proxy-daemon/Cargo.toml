@@ -15,17 +15,29 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
+libc.workspace = true
 proxy-core.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+# `all`: TCP_KEEPCNT for the slot-gate listener.
+socket2 = { workspace = true, features = ["all"] }
+subtle.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# `gateway-upstream`: the real slot-gate client, for the wire tests.
+gateway-upstream.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
