@@ -1027,6 +1027,11 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     let kernel = from_serde(routing);
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
     let compat = &mut data["compatibility"];
+    let ant_sig_cfg =
+        gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
+    compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
+    compat["preserve_thinking_signatures_on_switch"] =
+        json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
     compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
     let admission = vm2_admission::AdmissionRouting::from_routing(routing);
     compat["claude_client_policy"] = json!(admission.policy.as_str());

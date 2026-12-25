@@ -56,8 +56,8 @@ type RowBase = {
   path: string
   /** 一句话说明改了会怎样；名称能说清的不写。 */
   hint?: string
-  /** 上级开关的 path，关着时本项不可改。 */
-  needs?: string
+  /** 上级开关或选项的 path；数组表示任一开启/保留即可，全关时本项不可改。 */
+  needs?: string | readonly string[]
   /** 接口原始值与页面取值不同形时的互转。 */
   read?: (raw: unknown) => unknown
   write?: (value: unknown) => unknown
@@ -98,7 +98,10 @@ export type DurationRow = RowBase & {
 }
 export type ChoiceRow = RowBase & {
   t: 'choice'
-  options: readonly (readonly [value: string | number | null, label: string])[]
+  options: readonly (readonly [
+    value: string | number | boolean | null,
+    label: string,
+  ])[]
   /** 选中后显示的一句话。 */
   say?: Record<string, string>
 }
@@ -696,10 +699,42 @@ function session(v: VendorId): SettingPage {
       ]),
       a &&
         G('思考签名', [
-          S('保留历史思考签名', 'compatibility.preserve_thinking_signatures'),
+          C(
+            '入站请求思考签名',
+            'compatibility.preserve_thinking_signatures',
+            [
+              [true, '不剥离'],
+              [false, '剥离'],
+            ],
+            {
+              read: (raw) => (raw == null ? true : raw),
+              say: {
+                true: '正常请求保留历史思考签名。',
+                false: '正常请求剥离历史思考签名。',
+              },
+            }
+          ),
+          C(
+            '切换槽位思考签名',
+            'compatibility.preserve_thinking_signatures_on_switch',
+            [
+              [true, '不剥离'],
+              [false, '剥离'],
+            ],
+            {
+              read: (raw) => (raw == null ? false : raw),
+              say: {
+                true: '切换槽位或换号时保留历史思考签名。',
+                false: '切换槽位或换号时剥离历史思考签名，避免跨账号报错。',
+              },
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
-            needs: 'compatibility.preserve_thinking_signatures',
-            hint: '清理出错的历史后重试一次。',
+            needs: [
+              'compatibility.preserve_thinking_signatures',
+              'compatibility.preserve_thinking_signatures_on_switch',
+            ],
+            hint: '保留签名触发上游报错时，清理出错的历史后重试一次。',
           }),
         ]),
       g &&

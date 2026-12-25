@@ -109,6 +109,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
     compatibility.preserve_thinking_signatures
+    compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
     compatibility.tool_result_prune_cache_mib compatibility.min_max_tokens
     compatibility.min_max_tokens.value`),
@@ -725,6 +726,110 @@ describe('settings input', () => {
     expect(closedParent(docsOf(), {}, 'openai', row)).toBeNull()
     expect(serverValue(docsOf(), 'openai', 'codex.enabled')).toBeUndefined()
     expect(displayValue(row, undefined)).toBe('没有读到')
+  })
+
+  it('defaults and saves Anthropic thinking signature controls independently', () => {
+    const inbound = 'compatibility.preserve_thinking_signatures'
+    const onSwitch = 'compatibility.preserve_thinking_signatures_on_switch'
+    const repair = findRow(
+      'anthropic',
+      'vendors.anthropic.scheduler.signature_repair'
+    )!
+    const inboundRow = findRow('anthropic', inbound)!
+    const switchRow = findRow('anthropic', onSwitch)!
+
+    // routing 未加载时不猜默认值。
+    const unloaded: ServerDocs = { routing: undefined }
+    expect(serverValue(unloaded, 'anthropic', inbound)).toBeUndefined()
+    expect(serverValue(unloaded, 'anthropic', onSwitch)).toBeUndefined()
+    expect(closedParent(unloaded, {}, 'anthropic', repair)).toBeNull()
+
+    // routing.json 缺省时对齐后端默认值：入站不剥离(true)、切槽剥离(false)。
+    const omitted = docsOf({ compatibility: {} })
+    expect(serverValue(omitted, 'anthropic', inbound)).toBe(true)
+    expect(serverValue(omitted, 'anthropic', onSwitch)).toBe(false)
+    expect(displayValue(inboundRow, true)).toBe('不剥离')
+    expect(displayValue(switchRow, false)).toBe('剥离')
+    expect(closedParent(omitted, {}, 'anthropic', repair)).toBeNull()
+    // 改回缺省值不算改动；改到另一侧只提交该字段的布尔值。
+    expect(
+      withChange({}, omitted, 'anthropic', inbound, true).anthropic
+    ).toEqual({})
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [inbound]: false }),
+        'anthropic'
+      ).routing
+    ).toEqual({ compatibility: { preserve_thinking_signatures: false } })
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [onSwitch]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      compatibility: { preserve_thinking_signatures_on_switch: true },
+    })
+
+    // 四种显式组合：仅两项都剥离时禁用签名报错自动修复；任一不剥离即解锁。
+    const matrix: readonly [boolean, boolean, boolean][] = [
+      [true, false, false],
+      [false, true, false],
+      [true, true, false],
+      [false, false, true],
+    ]
+    for (const [preserveInbound, preserveOnSwitch, shouldLock] of matrix) {
+      const docs = docsOf({
+        compatibility: {
+          preserve_thinking_signatures: preserveInbound,
+          preserve_thinking_signatures_on_switch: preserveOnSwitch,
+        },
+      })
+      expect(serverValue(docs, 'anthropic', inbound)).toBe(preserveInbound)
+      expect(serverValue(docs, 'anthropic', onSwitch)).toBe(preserveOnSwitch)
+      const locked = closedParent(docs, {}, 'anthropic', repair)
+      if (shouldLock) {
+        expect(locked?.hint).toBe(
+          '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
+        )
+      } else {
+        expect(locked).toBeNull()
+      }
+    }
+
+    // 草稿态即时联动：两项都剥离时，仅把切槽改为不剥离即可立即解锁。
+    const bothStripped = docsOf({
+      compatibility: {
+        preserve_thinking_signatures: false,
+        preserve_thinking_signatures_on_switch: false,
+      },
+    })
+    expect(
+      closedParent(
+        bothStripped,
+        edit(bothStripped, 'anthropic', { [onSwitch]: true }),
+        'anthropic',
+        repair
+      )
+    ).toBeNull()
+    expect(
+      closedParent(
+        omitted,
+        edit(omitted, 'anthropic', { [inbound]: false }),
+        'anthropic',
+        repair
+      )?.hint
+    ).toBe('先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。')
+
+    // Google 思考签名开关不受影响。
+    expect(
+      serverValue(
+        omitted,
+        'google',
+        'compatibility.craggemini_preserve_thought_signatures'
+      )
+    ).toBeUndefined()
   })
 })
 
