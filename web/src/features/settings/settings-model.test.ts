@@ -58,8 +58,7 @@ const SCHEDULER = words(`strategy reset_priority queue_max queue_timeout_ms
   max_primary_sessions credential_health max_account_switches
   max_accounts_per_request max_total_attempts total_retry_deadline_ms
   max_same_account_retries same_account_retry_delay_ms
-  same_account_retry_max_hop_ms first_byte_timeout_ms stream_idle_timeout_ms
-  websocket_enabled`)
+  same_account_retry_max_hop_ms first_byte_timeout_ms stream_idle_timeout_ms`)
 const SESSION = words(`enabled machine_enabled session_ttl_seconds
   machine_ttl_seconds session_queue_max session_busy_wait_ms
   session_overflow_policy session_queue_timeout_ms sticky_escape_enabled
@@ -89,13 +88,14 @@ const ONLY: Record<VendorId, Record<string, string[]>> = {
   },
   openai: {
     scheduler: words(`max_subagents_per_session account_max_concurrency
-      keep_session_home home_slot_busy_retry_ms home_slot_busy_max_wait_ms`),
+      keep_session_home home_slot_busy_retry_ms home_slot_busy_max_wait_ms
+      websocket_enabled`),
     session: words('outbound_session skip_session_gate'),
     probe: words('probe_all_slots fail_closed'),
   },
   google: {
     scheduler: words(`max_subagents_per_session attach_native_side_requests
-      intercept_side_requests side_request_block_list prompt_policy acp_spec`),
+      intercept_side_requests side_request_block_list acp_spec`),
     session: [],
     probe: words('intercept_warmup'),
   },
@@ -114,12 +114,13 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     compatibility.min_max_tokens.value`),
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
-    codex.quota.new_session_ratio codex.upstream_transport
+    codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport
     codex.convert.completions_to_codex codex.convert.chat_to_codex`),
   google: words(`gemini.shm gemini.pool.accounts_per_daemon
     gemini.pool.timeout_ms gemini.pool.usage_probe_account_ids
     gemini.waf_sanitizer.enabled gemini.waf_sanitizer.text_data_url_mode
-    compatibility.craggemini_preserve_thought_signatures`),
+    compatibility.craggemini_preserve_thought_signatures
+    compatibility.craggemini_persona_preset`),
 }
 
 describe('settings registry', () => {

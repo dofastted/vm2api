@@ -389,6 +389,7 @@ impl SchedulerEngine {
                 false,
                 false,
                 Some(&self.daily_ledger),
+                Some(&self.daily_image_ledger),
                 Some(&self.account_caps),
                 now,
             );
@@ -571,6 +572,9 @@ impl SchedulerEngine {
                     if let Some(acc_key) = slot.daily_account_key.as_deref() {
                         self.daily_ledger.rollback(acc_key, &slot.lease_id);
                     }
+                    if let Some(acc_key) = slot.daily_image_account_key.as_deref() {
+                        self.daily_image_ledger.rollback(acc_key, &slot.lease_id);
+                    }
                     self.rollback_node_slot_raw(
                         rt,
                         &slot.lease_id,
@@ -592,6 +596,10 @@ impl SchedulerEngine {
                         // Waiter closed/timed out in the race window -> roll back and continue!
                         if let Some(acc_key) = unclaimed_slot.daily_account_key.as_deref() {
                             self.daily_ledger
+                                .rollback(acc_key, &unclaimed_slot.lease_id);
+                        }
+                        if let Some(acc_key) = unclaimed_slot.daily_image_account_key.as_deref() {
+                            self.daily_image_ledger
                                 .rollback(acc_key, &unclaimed_slot.lease_id);
                         }
                         self.rollback_node_slot_raw(

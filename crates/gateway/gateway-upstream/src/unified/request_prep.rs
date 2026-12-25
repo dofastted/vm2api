@@ -796,14 +796,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 
@@ -1320,25 +1316,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)

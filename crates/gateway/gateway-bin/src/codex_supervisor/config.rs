@@ -237,37 +237,7 @@ pub(super) fn max_request_bytes_for_routing(routing: &Value) -> u64 {
 }
 
 pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
-    let root = routing
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing);
-    let ws_off = root
-        .pointer("/vendors/openai/scheduler/websocket_enabled")
-        .and_then(Value::as_bool)
-        .map(|v| !v)
-        .unwrap_or_else(|| {
-            root.get("websocket")
-                .and_then(|w| w.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(false)
-        });
-    let codex_ws_off = root.get("vendors").is_none()
-        && root
-            .get("codex")
-            .and_then(|c| c.get("websocket"))
-            .and_then(|w| w.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(false);
-    let explicit_http = root
-        .get("codex")
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    if ws_off || codex_ws_off || explicit_http {
-        "http"
-    } else {
-        "prefer_websocket"
-    }
+    gateway_proto::resolve_codex_upstream_transport(routing)
 }
 
 fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {

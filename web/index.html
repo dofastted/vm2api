@@ -5,7 +5,26 @@
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+      data-desktop="width=1280"
     />
+    <!-- 手机上选了「电脑版」：画第一笔之前就把页面宽度换掉，CSS 和 JS 的分界一起翻过去。
+         window.orientation 只有手机、平板浏览器有；电脑浏览器不理会 viewport，不给入口。
+         之后的切换见 src/lib/phone-view.ts。 -->
+    <script>
+      if ('orientation' in window) {
+        const meta = document.querySelector('meta[name="viewport"]')
+        let view = 'mobile'
+        try {
+          if (localStorage.getItem('kin.phone-view') === 'desktop')
+            view = 'desktop'
+        } catch {
+          // 存储不可用时按手机版打开
+        }
+        meta.dataset.mobile = meta.content
+        document.documentElement.dataset.phone = view
+        if (view === 'desktop') meta.content = meta.dataset.desktop
+      }
+    </script>
     <meta name="color-scheme" content="dark light" />
     <title>vm2api · 虚拟化号池网关</title>
     <meta

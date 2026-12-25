@@ -3160,8 +3160,8 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
-    assert_eq!(DEFAULT_CODEX_VERSION, "0.177.4");
-    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.177.4"));
+    assert_eq!(DEFAULT_CODEX_VERSION, "0.180.0");
+    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.180.0"));
 
     let down_uuid = "11111111-2222-4333-8444-555555555555";
     let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -3309,7 +3309,7 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(
         assembled
             .iter()
-            .any(|(k, v)| k == "version" && v == "0.177.4")
+            .any(|(k, v)| k == "version" && v == "0.180.0")
     );
 
     // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.

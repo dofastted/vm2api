@@ -54,6 +54,7 @@ pub struct ReservedSlot {
     pub parent_session_key: Option<ScopedSessionKey>,
     pub(crate) ancestors: Option<Arc<crate::lease::SessionAncestor>>,
     pub daily_account_key: Option<CompactString>,
+    pub daily_image_account_key: Option<CompactString>,
     /// Shared upstream account key reserved in `AccountConcurrency` for this slot.
     pub account_key: Option<CompactString>,
     pub reserved_at_ms: u64,

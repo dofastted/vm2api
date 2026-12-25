@@ -540,9 +540,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
         "gemini": {
             "waf_sanitizer": {
                 "enabled": false
-            },
-            "acp_spec": {
-                "escape_slash_in_acp": "cli_leading"
             }
         }
     });
@@ -557,10 +554,6 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
         Some("Always follow safety rules.")
     );
     assert!(!waf_cfg.waf_enabled);
-    assert_eq!(
-        waf_cfg.escape_slashes,
-        gateway_sanitize::gemini_waf::SlashEscapeMode::CliLeading
-    );
     assert_eq!(waf_cfg.system_prompt_rules.len(), 1);
 }
 

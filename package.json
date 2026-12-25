@@ -13,7 +13,6 @@
     "test:rust": "cargo +1.98.0 test --workspace --locked",
     "test:all": "npm run test:repo && npm run test:go",
     "build:worker": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-worker ./cmd/kin-worker",
-    "build:egress": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-egress ./cmd/kin-egress",
     "build:gate": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-slot-gate ./cmd/kin-slot-gate",
     "build:gateway": "mkdir -p bin && cargo build --release --locked --bin kin-gateway && cp \"${CARGO_TARGET_DIR:-target}/release/kin-gateway\" bin/kin-gateway.new && chmod 755 bin/kin-gateway.new && mv -f bin/kin-gateway.new bin/kin-gateway",
     "build:proxy": "mkdir -p bin && cargo build --release --locked --bin kin-proxy && cp \"${CARGO_TARGET_DIR:-target}/release/kin-proxy\" bin/kin-proxy.new && chmod 755 bin/kin-proxy.new && mv -f bin/kin-proxy.new bin/kin-proxy",

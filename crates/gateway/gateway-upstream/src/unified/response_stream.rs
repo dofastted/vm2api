@@ -493,27 +493,9 @@ pub(super) async fn encode_stream_events(
     observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
     mask_state: &mut GenericStreamMaskState,
+    mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    let mut record = |event: &FlatStreamEvent| {
-        if let FlatStreamEvent::Usage(event_usage) = event {
-            usage.merge_from(event_usage);
-        }
-        if matches!(event, FlatStreamEvent::Error(_)) {
-            *saw_error_event = true;
-        }
-        if let FlatStreamEvent::Stop { reason, .. } = event {
-            if *reason == FlatStopReason::Refusal {
-                *saw_refusal = true;
-            }
-            if let Some(sr) = flat_stop_reason_to_log(reason) {
-                *observed_stop_reason = Some(sr);
-            }
-        }
-        if let Some(collector) = collector.as_mut() {
-            collector.push(event.clone());
-        }
-    };
 
     for mut event in raw_events {
         if limiter
@@ -562,8 +544,17 @@ pub(super) async fn encode_stream_events(
                 }
                 stream.observe_shown(&ev);
             }
-            record(&ev);
-            let _ = encoder.encode(ev, &mut out_bytes);
+            observe_and_encode_stream_event(
+                ev,
+                encoder,
+                usage,
+                collector,
+                saw_error_event,
+                saw_refusal,
+                observed_stop_reason,
+                defer_stop.as_deref_mut(),
+                &mut out_bytes,
+            );
         }
         if let Some(extra) = display
             && let Some(stream) = reply_stream.as_deref_mut()
@@ -579,6 +570,49 @@ pub(super) async fn encode_stream_events(
         }
     }
     out_bytes
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stream event recording and encoding share active usage, collector, and optional deferred stop state"
+)]
+fn observe_and_encode_stream_event(
+    event: FlatStreamEvent,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
+    defer_stop: Option<&mut Option<FlatStreamEvent>>,
+    out_bytes: &mut BytesMut,
+) {
+    if let FlatStreamEvent::Usage(ref event_usage) = event {
+        usage.merge_from(event_usage);
+    }
+    if matches!(event, FlatStreamEvent::Error(_)) {
+        *saw_error_event = true;
+    }
+    if let FlatStreamEvent::Stop { ref reason, .. } = event {
+        if *reason == FlatStopReason::Refusal {
+            *saw_refusal = true;
+        }
+        if let Some(sr) = flat_stop_reason_to_log(reason) {
+            *observed_stop_reason = Some(sr);
+        }
+    }
+    if let Some(collector) = collector.as_mut() {
+        collector.push(event.clone());
+    }
+    if let Some(slot) = defer_stop {
+        if matches!(event, FlatStreamEvent::Stop { .. }) {
+            if slot.is_none() {
+                *slot = Some(event);
+            }
+            return;
+        }
+    }
+    let _ = encoder.encode(event, out_bytes);
 }
 
 #[expect(
@@ -601,7 +635,10 @@ pub(super) async fn flush_stream_tail(
     truncated: bool,
     mut debug_resp_tap: Option<&mut DebugResponseCapture>,
     mask_state: &mut GenericStreamMaskState,
+    mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> Result<(), mpsc::error::SendError<Bytes>> {
+    // A caller that defers `Stop` also owns the terminal frame.
+    let defers_terminal = defer_stop.is_some();
     if !tail_events.is_empty()
         && !limiter
             .as_ref()
@@ -621,6 +658,7 @@ pub(super) async fn flush_stream_tail(
             observed_stop_reason,
             id_map,
             mask_state,
+            defer_stop.as_deref_mut(),
         )
         .await;
         if !tail_bytes.is_empty() {
@@ -656,24 +694,20 @@ pub(super) async fn flush_stream_tail(
         };
         let mut remaining_bytes = BytesMut::new();
         for event in final_remaining {
-            if let FlatStreamEvent::Usage(ref event_usage) = event {
-                usage.merge_from(event_usage);
-            }
-            if let FlatStreamEvent::Stop { ref reason, .. } = event {
-                if *reason == FlatStopReason::Refusal {
-                    *saw_refusal = true;
-                }
-                if let Some(sr) = flat_stop_reason_to_log(reason) {
-                    *observed_stop_reason = Some(sr);
-                }
-            }
-            if let Some(collector) = collector.as_mut() {
-                collector.push(event.clone());
-            }
             if let Some(stream) = reply_stream.as_deref_mut() {
                 stream.observe_shown(&event);
             }
-            let _ = encoder.encode(event, &mut remaining_bytes);
+            observe_and_encode_stream_event(
+                event,
+                encoder,
+                usage,
+                collector,
+                saw_error_event,
+                saw_refusal,
+                observed_stop_reason,
+                defer_stop.as_deref_mut(),
+                &mut remaining_bytes,
+            );
         }
         // 没有 Stop 时，最后一段译文要等所有真实尾字发完，且必须在 finish 前发出。
         if !truncated
@@ -703,17 +737,32 @@ pub(super) async fn flush_stream_tail(
     }
 
     // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
-    if !truncated && !*saw_error_event {
-        let mut finish_bytes = BytesMut::new();
-        if encoder.finish(&mut finish_bytes).is_ok() && !finish_bytes.is_empty() {
-            let frozen = finish_bytes.freeze();
-            if let Some(tap) = debug_resp_tap {
-                tap.push_bytes(&frozen);
-            }
-            tx.send(frozen).await?;
+    if !defers_terminal
+        && !truncated
+        && !*saw_error_event
+        && let Some(frozen) = prepare_stream_terminal_frame(None, encoder)
+    {
+        if let Some(tap) = debug_resp_tap {
+            tap.push_bytes(&frozen);
         }
+        tx.send(frozen).await?;
     }
     Ok(())
+}
+
+pub(super) fn prepare_stream_terminal_frame(
+    deferred_stop: Option<FlatStreamEvent>,
+    encoder: &mut dyn ClientStreamEncoder,
+) -> Option<Bytes> {
+    let mut terminal_bytes = BytesMut::new();
+    if let Some(stop_event) = deferred_stop {
+        let _ = encoder.encode(stop_event, &mut terminal_bytes);
+    }
+    if encoder.finish(&mut terminal_bytes).is_ok() && !terminal_bytes.is_empty() {
+        Some(terminal_bytes.freeze())
+    } else {
+        None
+    }
 }
 
 pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {

@@ -857,7 +857,9 @@ pub fn slot_payload_source(
         package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
         env: env.clone(),
         egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(&env2, &root2, true).0)
+            Ok(crate::cp_wire::egress::resolve_egress_bin(
+                &env2, &root2, true,
+            ))
         }),
         cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
     })

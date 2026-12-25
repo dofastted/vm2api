@@ -894,6 +894,7 @@ const EXCLUDED_REASON_LABELS: Record<string, string> = {
   new_session_blocked: '暂停接新会话（每日上限 / 保护区）',
   new_sessions_blocked: '暂停接新会话（每日上限 / 保护区）',
   daily_session_limit: '今日新会话上限',
+  daily_image_limit: '今日生图上限',
 }
 
 export function formatAffinityWhy(why: string | null | undefined): {

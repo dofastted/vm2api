@@ -570,7 +570,7 @@ pub(super) async fn stream_fixed(
         });
         bill.outcome = result;
         if result == "success" {
-            lease.commit();
+            lease.commit_images(count);
             lease.release_ok(None, None, None);
         } else if result == "failed" {
             lease.release_failure(

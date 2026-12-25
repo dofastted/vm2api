@@ -106,8 +106,7 @@
     },
     "convert": {
       "chat_to_codex": true,
-      "completions_to_codex": true,
-      "anthropic_to_codex": false
+      "completions_to_codex": true
     },
     "clients": {
       "official_codex": "allow",

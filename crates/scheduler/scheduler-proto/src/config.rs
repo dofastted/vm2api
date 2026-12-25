@@ -121,6 +121,9 @@ pub struct CodexQuotaPolicy {
     /// Distinct stable sessions per Codex account and day. Zero disables accounting.
     #[serde(default)]
     pub daily_session_limit: u32,
+    /// Maximum generated images per Codex account and day. Zero disables the cap.
+    #[serde(default)]
+    pub daily_image_limit: u32,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -145,6 +148,7 @@ impl Default for CodexQuotaPolicy {
         Self {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
             account_max_concurrency: 0,
@@ -558,6 +562,8 @@ pub struct NodeQuotaOverride {
     pub weekly_split: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_session_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_image_limit: Option<u32>,
 }
 
 /// Per-node active working hours window (`start`/`end` in `"HH:MM"`).

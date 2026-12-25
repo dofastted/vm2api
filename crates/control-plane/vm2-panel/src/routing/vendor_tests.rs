@@ -332,9 +332,11 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/quota/exhaustion_guard_stop", json!(0.95)),
         ("/inference/prewarm_enabled", json!(false)),
         ("/codex/quota/daily_session_limit", json!(0)),
+        ("/codex/quota/daily_image_limit", json!(0)),
         ("/codex/quota/new_session_ratio", json!(0.0)),
         ("/gemini/default_google_search", json!(true)),
         ("/failover/max_request_mib", json!(32)),
+        ("/compatibility/claude_client_policy", json!("off")),
         ("/compatibility/claude_code_only", json!(false)),
         ("/compatibility/detect_proxied_official_cc", json!(true)),
         ("/compatibility/blocked_clients/openclaw", json!(false)),
@@ -382,28 +384,46 @@ async fn quota_only_save_waiting_for_scheduler_is_not_applied() {
 }
 
 #[tokio::test]
-async fn explicit_code_only_switch_replaces_the_global_client_policy() {
+async fn legacy_code_only_switch_preserves_explicit_client_policy() {
     let (rt, gateway) = routing_fixture(
         "policy",
         json!({"compatibility":{"claude_client_policy":"claude_code_or_omp"}}),
     );
+    let view = rt.view().await;
     assert_eq!(
-        rt.view().await["data"]["compatibility"]["claude_code_only"],
-        true
+        view["data"]["compatibility"]["claude_client_policy"],
+        "claude_code_or_omp"
     );
+    assert_eq!(view["data"]["compatibility"]["claude_code_only"], true);
+    // Legacy boolean patch must not silently erase explicit tri-state policy.
     for enabled in [false, true] {
         let result = rt
             .put(json!({"compatibility":{"claude_code_only":enabled}}))
             .await
             .unwrap();
-        assert_eq!(result["compatibility"]["claude_code_only"], enabled);
-        let loaded = gateway.0.routing();
-        assert!(
-            loaded
-                .raw
-                .pointer("/compatibility/claude_client_policy")
-                .is_none()
+        assert_eq!(
+            result["compatibility"]["claude_client_policy"],
+            "claude_code_or_omp"
         );
+        let loaded = gateway.0.routing();
+        assert_eq!(
+            loaded.raw.pointer("/compatibility/claude_client_policy"),
+            Some(&json!("claude_code_or_omp"))
+        );
+    }
+    // Explicit tri-state updates work for all three modes.
+    for (mode, restricts) in [
+        ("off", false),
+        ("claude_code", true),
+        ("claude_code_or_omp", true),
+    ] {
+        let result = rt
+            .put(json!({"compatibility":{"claude_client_policy":mode}}))
+            .await
+            .unwrap();
+        assert_eq!(result["compatibility"]["claude_client_policy"], mode);
+        assert_eq!(result["compatibility"]["claude_code_only"], restricts);
+        let loaded = gateway.0.routing();
         let policy = vm2_admission::AdmissionRouting::from_routing(&loaded.raw);
         let outcome = vm2_admission::admit_claude_client(
             &vm2_admission::NodeHeaders::new(),
@@ -412,7 +432,63 @@ async fn explicit_code_only_switch_replaces_the_global_client_policy() {
             false,
             || vm2_admission::RelayVerdict::Absent,
         );
-        assert_eq!(outcome.allowed, !enabled);
+        assert_eq!(outcome.allowed, !restricts);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn thinking_display_and_auto_compact_window_trigger_kernel_persona_sync() {
+    let (rt, _gateway) = routing_fixture("compat-sync", json!({}));
+    for patch in [
+        json!({"compatibility":{"thinking_display":"passthrough"}}),
+        json!({"compatibility":{"auto_compact_window":500_000}}),
+    ] {
+        rt.clear_apply_log();
+        rt.put(patch).await.unwrap();
+        assert!(
+            rt.apply_log()
+                .iter()
+                .any(|entry| entry["subsystem"] == "kernel_persona"),
+            "expected kernel_persona sync in {:?}",
+            rt.apply_log()
+        );
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_range() {
+    let (mut rt, _gateway) = routing_fixture("bounds", json!({}));
+    rt.max_body_bytes = 64.0 * 1024.0 * 1024.0;
+    for bad in [json!(4), json!(129), json!(16.5), json!("32"), json!(null)] {
+        let err = rt
+            .put(json!({"failover":{"max_request_mib":bad}}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400, "max_request_mib={bad}");
+        assert_eq!(
+            err.body["error"]["code"],
+            "invalid_failover_max_request_mib"
+        );
+    }
+    let ok = rt
+        .put(json!({"failover":{"max_request_mib":96}}))
+        .await
+        .unwrap();
+    // View reflects process ceiling (64 MiB).
+    assert_eq!(ok["failover"]["max_request_mib"], json!(64));
+    for (vendor, interval, ttl) in [
+        ("anthropic", 29, 30),
+        ("anthropic", 30, 172_801),
+        ("google", 59, 60),
+        ("google", 60, 29),
+    ] {
+        let err = rt
+            .put(json!({"health_probe":{(vendor):{"interval_sec":interval,"cache_ttl_sec":ttl}}}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400, "{vendor} {interval}/{ttl}");
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
@@ -503,4 +579,61 @@ async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor
         }
         std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
     }
+}
+
+#[tokio::test]
+async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
+    let seed = json!({
+        "codex": {
+            "official_passthrough": true,
+            "convert": {
+                "chat_to_codex": true,
+                "completions_to_codex": true,
+                "anthropic_to_codex": true
+            },
+            "ws_limits": {
+                "fallback_after_ms": 650,
+                "proxy_retries_per_second": 12
+            },
+            "ingress_limits": {
+                "requests": 256,
+                "images": 8
+            }
+        }
+    });
+    let (rt, _) = routing_fixture("codex-limits", seed);
+    let saved = rt
+        .put(json!({ "codex": { "user_agent": "codex_cli_rs/0.180.0 (linux x86_64)" } }))
+        .await
+        .unwrap();
+    assert_eq!(saved["codex"]["ws_limits"]["fallback_after_ms"], 650);
+    assert_eq!(saved["codex"]["ws_limits"]["proxy_retries_per_second"], 12);
+    assert_eq!(saved["codex"]["ingress_limits"]["requests"], 256);
+    assert_eq!(saved["codex"]["ingress_limits"]["images"], 8);
+    assert!(saved["codex"].get("official_passthrough").is_none());
+    assert!(
+        saved["codex"]["convert"]
+            .get("anthropic_to_codex")
+            .is_none()
+    );
+
+    // Partial patch merges within ws_limits without dropping sibling fields.
+    let patched = rt
+        .put(json!({ "codex": { "ws_limits": { "idle_ttl_ms": 120_000 } } }))
+        .await
+        .unwrap();
+    assert_eq!(patched["codex"]["ws_limits"]["fallback_after_ms"], 650);
+    assert_eq!(patched["codex"]["ws_limits"]["idle_ttl_ms"], 120_000);
+
+    // Invalid limits and retired quota keys are rejected with 400.
+    for bad in [
+        json!({ "codex": { "ws_limits": { "unknown_key": 1 } } }),
+        json!({ "codex": { "ws_limits": { "fallback_after_ms": -1 } } }),
+        json!({ "codex": { "ingress_limits": { "requests": "256" } } }),
+        json!({ "codex": { "quota": { "max_concurrency": 5 } } }),
+        json!({ "codex": { "quota": { "account_max_concurrency": 5 } } }),
+    ] {
+        assert_eq!(rt.put(bad.clone()).await.unwrap_err().status, 400, "{bad}");
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

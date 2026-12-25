@@ -1146,8 +1146,13 @@ impl FailoverRunner {
                         &outbound,
                         Some(&gap_cfg),
                         None,
-                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
-                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                        Some(
+                            Duration::from_millis(gap_cfg.effective_header_timeout_ms(routing_raw))
+                                .min(fb_timeout),
+                        ),
+                        Some(Duration::from_millis(
+                            gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
+                        )),
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())

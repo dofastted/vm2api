@@ -51,11 +51,10 @@ pub fn routing_patch_for_profile(mode: &str) -> Option<Value> {
         "relay" => false,
         _ => return None,
     };
-    // `{ ...OPENAI_QUOTA_DEFAULTS, max_concurrency: 256 }` keeps the key order of the defaults.
+    // `max_concurrency` is owned by `capacity_defaults` (updated in `apply_routing` below).
     let codex = json!({
         "limit_5h": 1,
         "limit_7d": 1,
-        "max_concurrency": if personal { json!(256) } else { STANDARD["openai_plus"]["max_concurrency"].clone() },
         "max_rpm": 0,
         "max_sessions": 0,
     });
