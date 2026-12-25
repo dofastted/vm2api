@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.0.270 — 2026-12-26
+
+## 一句话概览
+
+Claude OAuth 凭据刷新与额度查询并入 Rust 网关进程内执行，仓库内全部 Go 源码与构建链正式清零，主业务线全面收口为纯 Rust（`kin-gateway` 与 `kin-proxy`）。
+
+## 主要更新
+
+- **Claude 凭据刷新与额度查询并入 Rust 进程内**：`kin-gateway` 直接在进程内完成 Claude OAuth 刷新与订阅额度查询，沿用原有文件锁与尝试日志语义，不再拉起外部 Go `kin-worker` 进程。（#5118）
+
+## 底层优化
+
+- **彻底移除 Go 源码与构建链**：删除整个 `worker/` 目录（主仓 `.go` 文件数归零）、CI 中的 Go 检查任务、ARM64 控制面镜像里的 Go 构建阶段，以及镜像和基础安装包清单中不再使用的 `kin-worker` 与 `kin-slot-gate`。（#5225）
+
+## 配套版本与默认架构
+
+| 组件 | 本版对齐版本 / 状态 |
+|---|---|
+| vm2api | `v2.0.270`（纯 Rust 面板 + 全平台 Rust 业务流，零 Node、零 Go） |
+| 基础安装包 | `payload-2026.12.25-kin-proxy-slot-gate-2.0.267`（移除 `bin/kin-worker` 与 `bin/kin-slot-gate` 引用，`bin/kin-egress` 不变） |
+| CRAG | `6.0.46`（`payload-2026.12.25-crag-6.0.46`，只有 x86 包） |
+| CRAGGemini | `0.6.62`（`payload-2026.12.24-gemini-0.6.62`） |
+| Codex 内核 | `0.5.25`（随基础安装包分发） |
+| Claude Code | `2.1.354`（上游最新 `2.1.358`） |
+| AGY | `1.6.0`（`AGY_SUPPORTED` 已对齐） |
+
+## 升级说明
+
+升级会重启控制面。没有数据库变更，CRAG、CRAGGemini 与 `bin/kin-egress` 均与 `v2.0.269` 一致；从 `v2.0.268` 或 `v2.0.269` 升级无需动 Google 宿主，也无需补跑 `prepare-gemini` 或 `refresh-helpers`。
+
+- **Release 附件精简**：本版起不再打包和分发 `kin-worker`、`kin-slot-gate` 及 `kin-worker-linux-arm64`（ARM64 原生 helper 仅保留 `kin-proxy-linux-arm64`）。
+- **升级建议**：请保留常规镜像回滚准备（退回 `v2.0.269` 镜像即可恢复）。
+
+**还没有实测的**
+
+- 进程内 Claude OAuth 凭据刷新与额度查询（#5118）尚未在真实 Anthropic 账号上做过线上实测，仅通过自动化单测与模拟重试验证。
+- 移除 Go 构建链（#5225）后的完整实机升降级与回滚流程尚未在线上环境实跑。
+
 ## 2.0.269 — 2026-12-25
 
 ## 一句话概览
