@@ -12,7 +12,7 @@ use axum::Extension;
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post, put};
+use axum::routing::{MethodRouter, delete, get, post, put};
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -65,6 +65,9 @@ pub trait PluginRuntime: Send + Sync {
     async fn update_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
     async fn run_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
     async fn recover_plugin_slot(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
+    async fn get_plugin_audio(&self, id: &str, kind: &str) -> Result<Value, PluginApiError>;
+    async fn put_plugin_audio(&self, id: &str, body: &Value) -> Result<Value, PluginApiError>;
+    async fn delete_plugin_audio(&self, id: &str) -> Result<Value, PluginApiError>;
 }
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -77,6 +80,17 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             Method::Post,
             "/api/panel/plugins/:id/recover",
             post(recover),
+        ),
+        (Method::Get, "/api/panel/plugins/:id/audio", get(audio)),
+        (
+            Method::Put,
+            "/api/panel/plugins/:id/audio",
+            put(upload_audio),
+        ),
+        (
+            Method::Delete,
+            "/api/panel/plugins/:id/audio",
+            delete(delete_audio),
         ),
     ]
 }
@@ -196,6 +210,62 @@ async fn recover(
     }
 }
 
+/// Base64 of the largest accepted clip (4 MB) plus its answer and prompt.
+const AUDIO_BODY_LIMIT: usize = 6 * 1024 * 1024;
+
+async fn audio(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let Some(rt) = runtime(&state) else {
+        return unavailable();
+    };
+    let id = plugin_id_from_path(&meta.path);
+    let kind = meta
+        .search
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("kind="))
+        .unwrap_or("");
+    match rt.get_plugin_audio(&id, kind).await {
+        Ok(data) => json(StatusCode::OK, &ok(data)),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn upload_audio(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let Some(rt) = runtime(&state) else {
+        return unavailable();
+    };
+    let payload = match read_json_body(body, AUDIO_BODY_LIMIT).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let id = plugin_id_from_path(&meta.path);
+    match rt.put_plugin_audio(&id, &payload).await {
+        Ok(data) => json(StatusCode::OK, &ok(data)),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn delete_audio(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let Some(rt) = runtime(&state) else {
+        return unavailable();
+    };
+    let id = plugin_id_from_path(&meta.path);
+    match rt.delete_plugin_audio(&id).await {
+        Ok(data) => json(StatusCode::OK, &ok(data)),
+        Err(e) => err_response(e),
+    }
+}
+
 /// Helper for wrapping a list of plugin summaries in `{ plugins: [...] }`.
 pub fn plugins_list_payload(plugins: Vec<Value>) -> Value {
     json!({ "plugins": plugins })
@@ -213,6 +283,9 @@ mod tests {
             ("PUT", "/api/panel/plugins/openai-degraded"),
             ("POST", "/api/panel/plugins/openai-degraded/run"),
             ("POST", "/api/panel/plugins/openai-degraded/recover"),
+            ("GET", "/api/panel/plugins/openai-degraded/audio"),
+            ("PUT", "/api/panel/plugins/openai-degraded/audio"),
+            ("DELETE", "/api/panel/plugins/openai-degraded/audio"),
         ];
         for (m, p) in routes {
             assert!(

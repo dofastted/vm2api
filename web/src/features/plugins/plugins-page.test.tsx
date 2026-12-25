@@ -1,15 +1,18 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { PluginDetail, PluginSlotState } from '@/types/panel-plugins'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { PluginsPage } from './index'
+import { probeText } from './probe-text'
+import SlotDetail from './slot-detail'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
-// Server rendering has no click events. Mount the configuration tab for the form assertions.
+// Server rendering has no click events. Mount the tab under assertion.
+const mounted = vi.hoisted(() => ({ tabs: ['config'] }))
 vi.mock('@/components/ui/tabs', async (load) => {
   const tabs = await load<typeof import('@/components/ui/tabs')>()
   return {
@@ -17,7 +20,7 @@ vi.mock('@/components/ui/tabs', async (load) => {
     TabsContent: (props: React.ComponentProps<typeof tabs.TabsContent>) => (
       <tabs.TabsContent
         {...props}
-        forceMount={props.value === 'config' || undefined}
+        forceMount={mounted.tabs.includes(props.value) || undefined}
       />
     ),
   }
@@ -69,12 +72,14 @@ const slots = [
   slot({
     vm_id: 'vm-ok',
     status: 'normal',
+    consecutive_degraded: 2,
+    last_probe_result: 'degraded',
     scheduled_eligible: false,
   }),
   slot({
     vm_id: 'vm-deg',
     status: 'degraded',
-    consecutive_degraded: 2,
+    consecutive_degraded: 3,
     scheduled_eligible: true,
     next_scheduled_probe_at: '2099-01-01T00:00:00.000Z',
   }),
@@ -141,25 +146,46 @@ function renderPage(plugin: PluginDetail = detail) {
   )
 }
 
-/** Slice the desktop table (xl+) so card + table duplicates don't double-count. */
-function tableOf(html: string): string {
-  const at = html.indexOf('hidden overflow-x-auto xl:block')
+/** The slot list alone, without the panel above it. */
+function listOf(html: string): string {
+  const at = html.indexOf('data-slot="slot-list"')
   expect(at).toBeGreaterThan(0)
-  return html.slice(at)
+  return html.slice(at, html.indexOf('</ul>', at))
 }
 
-function cardsOf(html: string): string {
-  const a = html.indexOf('data-slot="slot-cards"')
-  const b = html.indexOf('hidden overflow-x-auto xl:block')
-  expect(a).toBeGreaterThan(0)
-  return html.slice(a, b)
+function detailOf(s: PluginSlotState): string {
+  return renderToStaticMarkup(
+    <SlotDetail
+      slot={s}
+      probe={probeText(s)}
+      labels={{ state: null, weight: 'auto', proxy: 'px' }}
+      clock={(value) => value}
+      max={3}
+      config={cfg}
+      enabled
+      now={0}
+    />
+  )
 }
 
-function rowOf(section: string, vmId: string, attr: string): string {
-  const parts = section.split(attr)
-  const hit = parts.find((p) => p.includes(`>${vmId}<`))
+/** One row of the slot list, up to the next one. */
+function rowOf(html: string, vmId: string): string {
+  const hit = listOf(html)
+    .split('<li data-slot-row=')
+    .find((p) => p.includes(`data-vm="${vmId}"`))
   expect(hit, vmId).toBeDefined()
   return hit!
+}
+
+/** What a reader sees of one part of a row: its text without the markup. */
+function cellOf(row: string, cell: string): string {
+  const part = row.split(`data-cell="${cell}"`)[1]
+  expect(part, cell).toBeDefined()
+  return part
+    .slice(part.indexOf('>') + 1)
+    .split('data-cell="')[0]
+    .replace(/<[^>]*>?/g, ' ')
+    .replace(/\s+/g, ' ')
 }
 
 describe('/plugins openai-degraded panel (UI review round 2)', () => {
@@ -189,22 +215,23 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
   })
 
   it('shows restricted above degraded/normal and never a green normal for restricted slots (item 1)', () => {
-    const table = tableOf(renderPage())
-    const resZero = rowOf(table, 'vm-res-zero', 'data-slot-row=')
+    const html = renderPage()
+    const resZero = rowOf(html, 'vm-res-zero')
     expect(resZero).toContain('data-slot-degradation="restricted"')
     expect(resZero).not.toContain('data-slot-degradation="normal"')
     expect(resZero).not.toContain('status-ok')
-    expect(resZero).toContain('计数已清零，等待定时探针确认恢复')
+    expect(resZero).toContain('降智信号 0/3')
+    expect(detailOf(slots[3])).toContain('计数已清零，等待定时探针确认恢复')
 
-    const resDeg = rowOf(table, 'vm-res-deg', 'data-slot-row=')
+    const resDeg = rowOf(html, 'vm-res-deg')
     expect(resDeg).toContain('data-slot-degradation="restricted"')
     expect(resDeg).not.toContain('data-slot-degradation="degraded"')
-    expect(resDeg).not.toContain('计数已清零')
+    expect(detailOf(slots[2])).not.toContain('计数已清零')
   })
 
   it('uses Chinese main labels with English only in title, and 「降智信号 x/3」 counts (item 2)', () => {
     const html = renderPage()
-    const table = tableOf(html)
+    const list = listOf(html)
     for (const [key, zh] of [
       ['restricted', '受限'],
       ['degraded', '降级'],
@@ -212,18 +239,18 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
       // Review round 3, item 2: one name 「模型未探测」 on /plugins and /vm.
       ['unknown', '模型未探测'],
     ]) {
-      expect(table).toMatch(
+      expect(list).toMatch(
         new RegExp(
           `data-slot-degradation="${key}" title="${key}[^"]*"[^>]*>${zh}<`
         )
       )
     }
-    expect(table).not.toMatch(/>(normal|degraded)</)
-    expect(table).not.toMatch(/>未探测</)
+    expect(list).not.toMatch(/>(normal|degraded)</)
+    expect(list).not.toMatch(/>未探测</)
     expect(html).toMatch(
       /data-slot-filter="unknown"[^>]*>模型未探测<span class="tabular-nums">1</
     )
-    expect(table).toContain('降智信号 3/3')
+    expect(list).toContain('降智信号 3/3')
     expect(html).not.toMatch(/>(normal|degraded)</)
   })
 
@@ -247,47 +274,152 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(stat('unknown')).toBe(tab('unknown'))
   })
 
-  it('puts 定时 and 操作 right after the signal column, and renders slot cards below xl (item 4)', () => {
-    const html = renderPage()
-    const heads = [...tableOf(html).matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map(
-      (m) => m[1]
+  it('shows evidence, exact times, last action and proxy of a slot without hovering or expanding', () => {
+    const at = new Date(2026, 11, 25, 3, 11, 55).toISOString()
+    const swappedAt = new Date(2026, 11, 25, 3, 1, 47).toISOString()
+    const next = new Date(2099, 0, 1, 3, 42, 18).toISOString()
+    const html = renderPage({
+      ...detail,
+      slots: [
+        slot({
+          vm_id: 'vm-full',
+          email: 'someone.with.a.long.name@example.com',
+          status: 'degraded',
+          restricted: true,
+          restricted_at: swappedAt,
+          consecutive_degraded: 1,
+          detection_source: 'audio_probe',
+          last_probe_at: at,
+          updated_at: at,
+          last_probe_result: 'degraded',
+          last_probe_detail:
+            '200/听写错误 · 数字音频 · 听到「none」 · 输入 32 token · gpt-6.3-astra (5527ms)',
+          last_action: '-',
+          schedule_level: 4,
+          proxy_id: 'px-2',
+          proxy_host: 'proxy.example',
+          proxy_port: 1080,
+          proxy_label: 'tokyo',
+          switches: [{ at: swappedAt, from: 'px-1', to: 'px-2' }],
+          scheduled_eligible: true,
+          next_scheduled_probe_at: next,
+        }),
+        slot({
+          vm_id: 'vm-odd',
+          vm_status: 'paused',
+          status: 'normal',
+          last_probe_at: at,
+          updated_at: at,
+          last_probe_result: 'normal',
+          last_probe_detail: 'some wording this page has never seen',
+          last_action: 'NEW_ACTION (42)',
+          scheduled_eligible: false,
+        }),
+      ],
+    })
+    const row = rowOf(html, 'vm-full')
+    expect(cellOf(row, 'account')).toContain(
+      'someone.with.a.long.name@example.com'
     )
-    expect(heads.slice(0, 5)).toEqual([
-      '槽位',
-      '状态',
-      '降智信号',
-      '定时',
-      '操作',
-    ])
+    expect(cellOf(row, 'account')).toContain('权重 L4')
+    expect(cellOf(row, 'evidence')).toContain('听不到音频，回答「none」')
+    expect(cellOf(row, 'time')).toContain('12/25 03:11:55')
+    expect(cellOf(row, 'time')).toContain('下次 03:42')
+    expect(cellOf(row, 'action')).toContain('记 1/3 次，继续受限')
+    expect(cellOf(row, 'action')).toContain('proxy.example:1080 (tokyo)')
+    expect(cellOf(row, 'action')).toContain('换上此代理')
 
-    const cards = cardsOf(html)
-    expect(html).toContain('class="divide-y xl:hidden" data-slot="slot-cards"')
-    const okCard = rowOf(cards, 'vm-ok', 'data-slot-card=')
-    expect(okCard).toContain('data-slot-schedule="manual"')
-    expect(okCard).toContain('手动测试')
-    const degCard = rowOf(cards, 'vm-deg', 'data-slot-card=')
-    expect(degCard).toContain('data-slot-schedule="next"')
+    const odd = rowOf(html, 'vm-odd')
+    expect(cellOf(odd, 'account')).toContain('已暂停')
+    expect(cellOf(odd, 'evidence')).toContain(
+      'some wording this page has never seen'
+    )
+    expect(odd).toContain('data-tone="none"')
+    expect(odd).toContain('data-slot-degradation="normal"')
+    expect(cellOf(odd, 'action')).toContain('NEW_ACTION (42)')
+    // Nothing in the list may be cut off, whatever its length.
+    expect(listOf(html)).not.toMatch(/truncate|line-clamp|overflow-x-auto/)
+  })
+
+  it('says when each slot is probed next and names its buttons (item 4)', () => {
+    const html = renderPage()
+    const ok = rowOf(html, 'vm-ok')
+    expect(ok).toContain('data-slot-degradation="normal"')
+    expect(ok).toContain('降智信号 2/3')
+    expect(ok).toContain('data-slot-schedule="manual"')
+    expect(ok).toContain('定时不测，仅手动')
+    expect(ok).toContain('手动测试')
+    expect(ok).not.toContain('手动恢复')
+    const deg = rowOf(html, 'vm-deg')
+    expect(deg).toContain('data-slot-schedule="next"')
+    expect(deg).toContain('立即测试')
+    expect(deg).toContain('手动恢复')
+    expect(
+      rowOf(renderPage({ ...detail, enabled: false }), 'vm-deg')
+    ).toContain('定时已停用')
+    for (const s of slots) {
+      expect(rowOf(html, s.vm_id)).toMatch(
+        new RegExp(
+          `<button[^>]*aria-expanded="false"[^>]*aria-label="展开 ${s.vm_id} 探测详情"`
+        )
+      )
+    }
+  })
+
+  it('keeps the raw records and every proxy switch in the expanded detail', () => {
+    const at = '2026-12-24T19:11:55.025Z'
+    const html = detailOf(
+      slot({
+        vm_id: 'vm-raw',
+        status: 'degraded',
+        consecutive_degraded: 1,
+        detection_source: 'audio_probe',
+        last_probe_at: at,
+        last_probe_result: 'degraded',
+        last_probe_detail:
+          '200/听写错误 · 数字音频 · 听到「none」 · 输入 32 token · gpt-6.3-astra (5527ms)',
+        last_action: 'SWAPPED (px-1 -> px-2 (proxy.example:1080))',
+        proxy_id: 'px-2',
+        switches: Array.from({ length: 7 }, (_, i) => ({
+          at,
+          from: `px-${i}`,
+          to: `px-${i + 1}`,
+          to_host: `proxy-${i}.example:1080`,
+        })),
+      })
+    )
+    for (const text of [
+      '200/听写错误 · 数字音频 · 听到「none」 · 输入 32 token · gpt-6.3-astra (5527ms)',
+      'SWAPPED (px-1 -&gt; px-2 (proxy.example:1080))',
+      '32 token',
+      '5.5 秒',
+      '满 3 次受限',
+      'proxy-6.example:1080',
+      '查看全部 7 次',
+    ]) {
+      expect(html).toContain(text)
+    }
+    expect(html).not.toContain('proxy-1.example')
   })
 
   it('shows 生图可用 only when image_key_available === true (items 5/11)', () => {
-    const table = tableOf(renderPage())
-    expect(rowOf(table, 'vm-res-deg', 'data-slot-row=')).toContain(
-      'data-slot-image-key="true"'
-    )
-    expect(rowOf(table, 'vm-res-zero', 'data-slot-row=')).not.toContain(
-      '生图可用'
-    )
+    const html = renderPage()
+    expect(rowOf(html, 'vm-res-deg')).toContain('data-slot-image-key="true"')
+    expect(rowOf(html, 'vm-res-zero')).not.toContain('生图可用')
   })
 
   it('gives narrow-screen controls 44px targets and opaque focus rings (items 9/10)', () => {
     const html = renderPage()
-    const cards = cardsOf(html)
-    expect(cards).toMatch(/data-slot-action="probe"/)
-    for (const m of cards.matchAll(
+    const list = listOf(html)
+    expect(list).toMatch(/data-slot-action="probe"/)
+    for (const m of list.matchAll(
       /<button[^>]*data-slot-action="[^"]+"[^>]*>/g
     )) {
-      expect(m[0]).toContain('h-11')
+      expect(m[0]).toMatch(/class="[^"]*(?<![\w:-])h-11(?![\w-])/)
+      expect(m[0]).toContain('pointer-coarse:h-11')
     }
+    const expand = list.match(/<button[^>]*aria-expanded="false"[^>]*>/)?.[0]
+    expect(expand).toMatch(/class="[^"]*(?<![\w:-])h-11 min-w-11/)
     const segItems = [...html.matchAll(/<button[^>]*role="radio"[^>]*>/g)].map(
       (m) => m[0]
     )
@@ -332,5 +464,44 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(html).toMatch(
       /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
     )
+  })
+})
+
+describe('/plugins openai-degraded probe audio', () => {
+  beforeAll(() => {
+    mounted.tabs = ['audio']
+  })
+  const item = (html: string, kind: string) => {
+    const card = html
+      .split('data-audio=')
+      .find((p) => p.startsWith(`"${kind}"`))
+    return card!.match(/<button[^>]*role="radio"[^>]*>/)![0]
+  }
+
+  it('selects digits when nothing was saved and keeps custom unavailable until uploaded', () => {
+    const html = renderPage()
+    expect(item(html, 'digits')).toContain('aria-checked="true"')
+    expect(item(html, 'minimal')).toContain('aria-checked="false"')
+    expect(item(html, 'custom')).toContain('disabled=""')
+    expect(html).toContain('静音，无需试听')
+  })
+
+  it('marks the saved clip and offers the uploaded one', () => {
+    const html = renderPage({
+      ...detail,
+      config: { ...cfg, probe_audio: 'custom' },
+      custom_audio: {
+        filename: 'mine.wav',
+        bytes: 32_044,
+        duration_ms: 1_000,
+        answer: '苹果',
+        prompt: '',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      },
+    })
+    expect(item(html, 'custom')).toContain('aria-checked="true"')
+    expect(item(html, 'custom')).not.toContain('disabled=""')
+    expect(html).toContain('mine.wav · 1.0 秒')
+    expect(html).toContain('试听自定义音频')
   })
 })

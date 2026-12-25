@@ -89,6 +89,12 @@ export const QUOTA_FIELDS: {
     label: '每日新会话上限',
     desc: '单槽每日允许新建的主会话数；0 = 本槽不限（覆盖全局分档）。',
   },
+  {
+    key: 'daily_image_limit',
+    kind: 'int',
+    label: '每日生图上限',
+    desc: '单账号每日最多生成的图片张数；达上限后仅跳过生图请求，不影响正常文本对话。0 = 本槽不限。',
+  },
 ]
 
 const QUOTA_FIELD_KIND: Record<QuotaKey, QuotaFieldKind> = Object.fromEntries(
@@ -108,7 +114,8 @@ export function fmtQuota(key: QuotaKey, value: unknown): string {
   if (kind === 'ratio') return `${Math.round(Number(value) * 100)}%`
   if (kind === 'int') {
     const n = Math.max(0, Math.round(Number(value) || 0))
-    return n > 0 ? `${n} 个/天` : '不限'
+    if (n <= 0) return '不限'
+    return key === 'daily_image_limit' ? `${n} 张/天` : `${n} 个/天`
   }
   return value ? '开' : '关'
 }
@@ -119,8 +126,13 @@ export function quotaBaseOf(vm: Vm): Partial<VmQuotaView> | null | undefined {
 
 export function quotaFieldsOf(vm: Vm) {
   return isCodexVm(vm)
-    ? QUOTA_FIELDS.filter(({ key }) => key === 'limit_5h' || key === 'limit_7d')
-    : QUOTA_FIELDS
+    ? QUOTA_FIELDS.filter(
+        ({ key }) =>
+          key === 'limit_5h' ||
+          key === 'limit_7d' ||
+          key === 'daily_image_limit'
+      )
+    : QUOTA_FIELDS.filter(({ key }) => key !== 'daily_image_limit')
 }
 
 export function draftOf(vm: Vm): Draft {

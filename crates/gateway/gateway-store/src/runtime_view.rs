@@ -914,22 +914,12 @@ pub fn parse_vm_runtime_record(
             .is_some_and(|s| s.eq_ignore_ascii_case("gemini"))
         || obj.get("gemini").is_some();
 
-    let is_codex = !is_gemini_env
-        && (obj
-            .get("platform")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("openai"))
-            .unwrap_or(false)
-            || obj
-                .get("family")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("codex"))
-                .unwrap_or(false)
-            || obj
-                .get("codex_kernel")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || obj.get("codex").is_some());
+    // Delegate Codex vs Claude classification to the canonical `normalizeVmKind` logic
+    // (`vm2_schedcfg::codex::is_codex_vm`) so Claude slots that still carry a leftover
+    // `"codex": {}` / `{"installation_id": ...}` / `{"has_access": false, ...}` field
+    // (e.g. after credential clear or legacy PG mirroring) are never misclassified as Codex
+    // and pointed at a nonexistent `codex-kernel.sock`.
+    let is_codex = !is_gemini_env && vm2_schedcfg::codex::is_codex_vm(val);
 
     let node_key = if is_gemini_env {
         CompactString::from(format!("gemini_env:{id}"))
@@ -2000,9 +1990,14 @@ async fn load_api_endpoints_pg(
     } else {
         "0"
     };
+    let mc_sel = if ep_cols.contains("max_concurrency") {
+        "max_concurrency"
+    } else {
+        "NULL::integer"
+    };
     let ep_sql = format!(
         "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
-                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}, {mc_sel}
          FROM api_endpoints
          ORDER BY priority DESC, created_at, id"
     );
@@ -2081,6 +2076,7 @@ async fn load_api_endpoints_pg(
         let disabled: i32 = r.get(5);
         let prefix: Option<String> = r.get(6);
         let disable_cooling: i32 = r.get(7);
+        let max_concurrency: Option<i32> = r.get(8);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2108,6 +2104,7 @@ async fn load_api_endpoints_pg(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             model_aliases,
+            max_concurrency: max_concurrency.and_then(|n| u32::try_from(n).ok()),
         });
     }
     Ok(out)
@@ -2537,6 +2534,79 @@ mod tests {
                 "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
             ))
         );
+    }
+
+    #[test]
+    fn parse_claude_vm_with_leftover_codex_field_keeps_claude_kind_and_socket() {
+        let root = Path::new("/opt/vm2api");
+        let remote_sock = "/opt/vm2api/data/cluster/node-demo/slots/vm-claude-01/kernel.sock";
+
+        // 1. Explicit Claude slot (`platform: "anthropic"`, `family: "claude"`) carrying an
+        //    empty or stripped `codex` object (e.g. left behind by credential clear or legacy
+        //    record persistence) must stay `claude_vm` and keep `runtime.kernel_socket`.
+        for leftover_codex in [
+            serde_json::json!({}),
+            serde_json::json!({ "has_access": false, "has_refresh": false }),
+            serde_json::json!({ "installation_id": "inst-demo" }),
+            serde_json::Value::Null,
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-claude-01",
+                "status": "running",
+                "platform": "anthropic",
+                "family": "claude",
+                "codex": leftover_codex,
+                "claude": {
+                    "account_uuid": "acct-claude-01",
+                    "account_tier": "max_5x"
+                },
+                "runtime": {
+                    "type": "kvm",
+                    "node_id": "node-demo",
+                    "kernel_socket": remote_sock
+                }
+            });
+            let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({}))
+                .expect("claude vm record");
+            assert_eq!(rec.node_key.as_str(), "claude_vm:vm-claude-01");
+            assert_eq!(rec.kernel_socket.as_deref(), Some(Path::new(remote_sock)));
+            assert_eq!(rec.account_id.as_deref(), Some("acct-claude-01"));
+            assert_eq!(rec.plan_tier.as_deref(), Some("max_5x"));
+        }
+
+        // 2. Unlabeled legacy record with both `claude` and an empty `codex: {}` stays Claude,
+        //    whereas a record with only `codex: { ... }` (no `claude` / no Claude labels) stays Codex.
+        let both = serde_json::json!({
+            "id": "vm-claude-legacy",
+            "status": "running",
+            "claude": { "account_uuid": "acct-legacy" },
+            "codex": {}
+        });
+        let rec_both = parse_vm_runtime_record(root, &both, &serde_json::json!({}))
+            .expect("legacy claude vm record");
+        assert_eq!(rec_both.node_key.as_str(), "claude_vm:vm-claude-legacy");
+        assert_eq!(
+            rec_both.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-claude-legacy/run/kernel.sock"
+            ))
+        );
+
+        let codex_only = serde_json::json!({
+            "id": "vm-codex-legacy",
+            "status": "running",
+            "codex": { "chatgpt_account_id": "acct-codex-01" }
+        });
+        let rec_codex = parse_vm_runtime_record(root, &codex_only, &serde_json::json!({}))
+            .expect("legacy codex vm record");
+        assert_eq!(rec_codex.node_key.as_str(), "codex_vm:vm-codex-legacy");
+        assert_eq!(
+            rec_codex.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-legacy/run/codex-kernel.sock"
+            ))
+        );
+        assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
     }
 
     #[test]

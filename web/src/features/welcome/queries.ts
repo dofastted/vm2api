@@ -5,6 +5,7 @@ import {
 } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { hasSession } from '@/lib/session'
+import { ACCOUNT_KEYS, routingQueryOptions } from '@/features/settings/queries'
 import type { OnboardingActionInput, OnboardingPayload } from './types'
 
 export const ONBOARDING_KEY = ['panel', 'onboarding'] as const
@@ -28,8 +29,15 @@ export function useOnboardingAction() {
           typeof input === 'string' ? { action: input } : input
         ),
       }),
-    onSuccess: (data) => {
+    onSuccess: (data, input) => {
       queryClient.setQueryData(ONBOARDING_KEY, data)
+      if (typeof input === 'string') return
+      for (const queryKey of [
+        routingQueryOptions().queryKey,
+        ...ACCOUNT_KEYS,
+      ]) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
     },
   })
 }

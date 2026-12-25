@@ -38,6 +38,7 @@ impl TailOutput {
         flush_stream_tail(
             tx,
             events,
+            None,
             &mut self.restorer,
             &mut no_limiter,
             &mut self.encoder,
@@ -50,6 +51,7 @@ impl TailOutput {
             truncated,
             None,
             &mut noop_mask,
+            None,
         )
         .await
     }

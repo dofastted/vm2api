@@ -13,7 +13,7 @@
 //!   `resolve_runner_image` with the old container's inspect data);
 //! * only an Engine 404 that names the container counts as "no container" (a daemon error stops
 //!   the start instead of creating a second container);
-//! * a missing slot image is refused, never pulled (I1b-03).
+//! * only local Docker catalog tags can be pulled, then checked again before replacement.
 
 use crate::cp_wire::host::HostPlane;
 use serde_json::{Value, json};
@@ -1131,20 +1131,20 @@ impl LocalSlots {
                 }
             }
         }
-        // :2037 restart policy of the existing container.
+        // Apply the policy only when reusing the container. A failed replacement image
+        // check must leave the old container's restart policy intact.
         let js = from_serde(vm);
-        if let Some(ex) = &existing {
+        let ensure_restart_policy = async |ex: &ContainerDetails| {
             let policy = vm2_slot::spec::slot_restart_policy(&js, &rjs);
             if ex.inspected.info.restart_policy.as_deref() != Some(policy) {
                 let req = UpdateRequest {
                     restart_policy: Some(policy.to_owned()),
                     ..UpdateRequest::default()
                 };
-                if let Err(e) = self.engine.update(&name, &req).await {
-                    return refuse(e.to_string());
-                }
+                self.engine.update(&name, &req).await?;
             }
-        }
+            Ok::<_, DockerError>(())
+        };
         // :2040-2055 + :2101-2123 the rebuild decision.
         let host = match self.resolve_host_facts().await {
             Ok(h) => h,
@@ -1209,6 +1209,9 @@ impl LocalSlots {
         // :2057 a live slot is never bounced: no layout, no worker files.
         if let Some(ex) = &existing {
             if ex.inspected.info.running && !replace {
+                if let Err(e) = ensure_restart_policy(ex).await {
+                    return refuse(e.to_string());
+                }
                 self.runtime_patch(
                     vm,
                     Some(&ex.inspected.info),
@@ -1389,7 +1392,10 @@ impl LocalSlots {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
         // :2145 start the stopped container.
-        if existing.is_some() && !replace {
+        if let Some(ex) = existing.as_ref().filter(|_| !replace) {
+            if let Err(e) = ensure_restart_policy(ex).await {
+                return refuse(e.to_string());
+            }
             if let Err(e) = self.start_container(&name, &id, kvm && !node).await {
                 return refuse(e);
             }
@@ -1450,15 +1456,22 @@ impl LocalSlots {
                 .image_id_for_platform(&choice.image, Some(guest_arch))
         };
         let mut local = inspect_image().await;
-        if native_crag && matches!(local, Ok(None)) {
+        if matches!(local, Ok(None))
+            && !kvm
+            && !node
+            && choice.source == vm2_slot::spec::ImageSource::Catalog
+            && !vm2_slot::naming::is_sha256_image_id(&choice.image)
+        {
+            let platform = format!("linux/{guest_arch}");
             if let Err(e) = self
                 .engine
-                .pull_image_for_platform(&choice.image, Some("linux/arm64"))
+                .pull_image_for_platform(&choice.image, Some(&platform))
                 .await
             {
+                let arch = guest_arch.to_ascii_uppercase();
                 return fail(
                     "slot_image_missing",
-                    format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
+                    format!("无法拉取 Linux {arch} 镜像 {}: {}", choice.image, e.message),
                 );
             }
             local = inspect_image().await;
@@ -2037,6 +2050,7 @@ mod tests {
     struct MockBootDocker {
         task: tokio::task::JoinHandle<()>,
         socket: PathBuf,
+        pulls: Arc<StdMutex<Vec<String>>>,
         created_bodies: Arc<StdMutex<Vec<Value>>>,
         removed_ids: Arc<StdMutex<Vec<String>>>,
         started_ids: Arc<StdMutex<Vec<String>>>,
@@ -2134,6 +2148,7 @@ mod tests {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).unwrap();
         let containers = Arc::new(StdMutex::new(initial_containers));
+        let pulls = Arc::new(StdMutex::new(Vec::new()));
         let created_bodies = Arc::new(StdMutex::new(Vec::new()));
         let removed_ids = Arc::new(StdMutex::new(Vec::new()));
         let started_ids = Arc::new(StdMutex::new(Vec::new()));
@@ -2141,6 +2156,7 @@ mod tests {
         let seq = Arc::new(AtomicUsize::new(1));
 
         let c_bg = containers.clone();
+        let pulls_bg = pulls.clone();
         let cb_bg = created_bodies.clone();
         let rm_bg = removed_ids.clone();
         let st_bg = started_ids.clone();
@@ -2153,6 +2169,7 @@ mod tests {
                     return;
                 };
                 let containers = c_bg.clone();
+                let pulls = pulls_bg.clone();
                 let created_bodies = cb_bg.clone();
                 let removed_ids = rm_bg.clone();
                 let started_ids = st_bg.clone();
@@ -2169,6 +2186,19 @@ mod tests {
                             "200 OK",
                             &json!({ "Id": "net-1", "Name": name, "Driver": "bridge" }).to_string(),
                         )
+                    } else if method == "POST" && path_only == "/images/create" {
+                        pulls.lock().unwrap().push(path.clone());
+                        if path.contains("denied-registry") {
+                            http_resp("200 OK", "{\"error\":\"registry access denied\"}\n")
+                        } else {
+                            http_resp("200 OK", "{\"status\":\"Downloaded\"}\n")
+                        }
+                    } else if method == "GET"
+                        && (path_only.starts_with("/images/denied-registry")
+                            || (path_only.starts_with("/images/cold-registry")
+                                && pulls.lock().unwrap().is_empty()))
+                    {
+                        http_resp("404 Not Found", r#"{"message":"No such image"}"#)
                     } else if method == "GET"
                         && path_only.starts_with("/images/")
                         && path_only.ends_with("/json")
@@ -2295,6 +2325,7 @@ mod tests {
         MockBootDocker {
             task,
             socket: socket.to_path_buf(),
+            pulls,
             created_bodies,
             removed_ids,
             started_ids,
@@ -2372,6 +2403,32 @@ mod tests {
             .and_then(Value::as_array)?
             .iter()
             .find(|m| m.get("Target").and_then(Value::as_str) == Some(target))
+    }
+
+    #[tokio::test]
+    async fn fresh_crag_debian13_docker_slot_pulls_missing_amd64_image() {
+        let root = uniq_temp_dir("pull");
+        let vm_id = "slot-pull";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let env = SlotEnv::empty().with("KIN_OS_REGISTRY", "cold-registry");
+        let (slots, _) = build_local_slots(&root, env, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["action"], "created", "{res}");
+        assert_eq!(
+            mock.pulls.lock().unwrap().as_slice(),
+            &[
+                "/images/create?fromImage=cold-registry%2Fkin-os-debian%3A13-baked&platform=linux%2Famd64"
+            ]
+        );
+        assert_eq!(
+            mock.created_bodies.lock().unwrap()[0]["Image"],
+            "cold-registry/kin-os-debian:13-baked"
+        );
+        assert_eq!(mock.started_ids.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2539,17 +2596,33 @@ mod tests {
                 "State": { "Running": false, "Restarting": false, "Pid": 0 },
                 "HostConfig": {
                     "NetworkMode": "kin-eg-px1",
-                    "RestartPolicy": { "Name": "no" }
+                    // The mock rejects updates, so an early policy change fails this test.
+                    "RestartPolicy": { "Name": "unless-stopped" }
                 },
                 "Mounts": []
             }),
         );
         let mock = start_mock_boot_docker(&sock, initial);
+        let denied = SlotEnv::empty().with("KIN_OS_REGISTRY", "denied-registry");
+        let (slots, _) = build_local_slots(&root, denied, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let failed = slots.start(&mut vm, true).await;
+        assert_eq!(failed["code"], "slot_image_missing", "{failed}");
+        let error = failed["error"].as_str().unwrap();
+        assert!(
+            error.contains("denied-registry/kin-os-debian:13-baked"),
+            "{error}"
+        );
+        assert!(error.contains("registry access denied"), "{error}");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        // A successful pull still has to pass the platform check before replacement.
         let wrong = SlotEnv::empty().with("KIN_OS_REGISTRY", "wrong-arch");
         let (slots, _) = build_local_slots(&root, wrong, &sock);
         let mut vm = crag_debian13_docker_vm(vm_id);
         let refused = slots.start(&mut vm, true).await;
         assert_eq!(refused["code"], "slot_image_missing", "{refused}");
+        assert_eq!(mock.pulls.lock().unwrap().len(), 2);
         assert!(mock.removed_ids.lock().unwrap().is_empty());
 
         let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
@@ -2558,6 +2631,7 @@ mod tests {
         let res = slots.start(&mut vm, false).await;
         assert_eq!(res["ok"], true, "boot failed: {res}");
         assert_eq!(res["action"], "created");
+        assert_eq!(mock.pulls.lock().unwrap().len(), 2, "cached image");
         assert_eq!(
             mock.removed_ids.lock().unwrap().as_slice(),
             &[old_id.to_string()],

@@ -5,7 +5,7 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router, cluster_ready, events,
 };
 #[cfg(unix)]
-use gateway_bin::{spawn_lease_reaper, write_secret_file};
+use gateway_bin::{remove_stale_scheduler_files, spawn_lease_reaper, write_secret_file};
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
@@ -48,6 +48,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
+    #[cfg(unix)]
+    match gateway_bin::fd_limit::raise_nofile_limit() {
+        Ok(limit) => info!(limit, "open file limit"),
+        Err(e) => warn!(error = %e, "could not raise the open file limit"),
+    }
+
     let cfg = GatewayConfig::from_env()?;
     // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
     // port is bound.
@@ -55,6 +61,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
+        // Large prompt scans can make a single poll expensive. Check the
+        // I/O driver between small groups of polls even with a busy run queue.
+        .event_interval(2)
+        // An I/O wakeup from outside this worker must not queue behind a
+        // long local chain of synchronous prompt scans.
+        .global_queue_interval(3)
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;
@@ -176,6 +188,10 @@ async fn run_gateway(
     let lease_reaper = {
         write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
             .map_err(std::io::Error::other)?;
+        remove_stale_scheduler_files(
+            &cfg.data_dir.join("run"),
+            std::env::var("KIN_BG_COLOR").ok().as_deref(),
+        );
         spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
     };
 

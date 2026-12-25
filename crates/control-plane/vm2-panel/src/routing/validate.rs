@@ -201,12 +201,6 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.skip_session_gate 必须是布尔",
         ));
     }
-    if codex.contains_key("official_passthrough") && !is_bool(codex.get("official_passthrough")) {
-        return Err(bad(
-            "invalid_codex_passthrough",
-            "codex.official_passthrough 必须是布尔",
-        ));
-    }
     if codex.contains_key("websocket") {
         validate_enabled_toggle(
             codex.get("websocket"),
@@ -233,7 +227,7 @@ pub fn websocket(body: &Value) -> VResult {
         if t.is_empty() || (!t.eq_ignore_ascii_case("auto") && !is_codex_semver3(t)) {
             return Err(bad(
                 "invalid_catalog_client_version",
-                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.170.0 / v0.170.0）",
+                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.180.0 / v0.180.0）",
             ));
         }
     }
@@ -313,30 +307,22 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "daily_image_limit" => {
+                    if !v.as_f64().as_ref().is_some_and(|v| {
+                        *v == 0.0 || (v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+                    }) {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.daily_image_limit is invalid",
+                        ));
+                    }
+                }
                 "limit_5h" | "limit_7d" => {
                     let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
                     if !ok {
                         return Err(bad(
                             "invalid_codex_quota",
                             format!("codex.quota.{k} must be between 0.3 and 1"),
-                        ));
-                    }
-                }
-                "max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=256.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.max_concurrency must be between 1 and 256",
-                        ));
-                    }
-                }
-                "account_max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=1024.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.account_max_concurrency must be between 1 and 1024",
                         ));
                     }
                 }
@@ -375,6 +361,43 @@ pub fn websocket(body: &Value) -> VResult {
             ));
         }
     }
+    let validate_limits = |field: &str, code: &str, allowed: &[&str]| -> VResult {
+        let Some(raw) = codex.get(field) else {
+            return Ok(());
+        };
+        let Some(obj) = plain_object(Some(raw)) else {
+            return Err(bad(code, format!("codex.{field} 必须是对象")));
+        };
+        for (k, v) in obj {
+            if !allowed.contains(&k.as_str()) {
+                return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
+            }
+            if !v.is_u64() {
+                return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
+            }
+        }
+        Ok(())
+    };
+    validate_limits(
+        "ws_limits",
+        "invalid_codex_ws_limits",
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    )?;
+    validate_limits(
+        "ingress_limits",
+        "invalid_codex_ingress_limits",
+        &["requests", "body_mib", "images"],
+    )?;
     Ok(())
 }
 
@@ -959,7 +982,6 @@ fn waf_sanitizer(raw: &Value, p: &str) -> VResult {
         "rewrite_agent_guidelines",
         "rewrite_codemode",
         "sanitize_tools_description",
-        "apply_to_google_direct",
     ] {
         if o.contains_key(k) && !is_bool(o.get(k)) {
             return Err(bad(code, format!("{p}.{k} 必须是布尔值")));
@@ -1153,6 +1175,34 @@ pub fn quota(body: &Value, current_quota: Js<'_>) -> VResult {
             code,
             "quota.exhaustion_guard_new_session 不能大于 quota.exhaustion_guard_stop",
         ));
+    }
+    Ok(())
+}
+
+/// The `routing.evidence` keys the panel may write, with the ranges of
+/// `EvidenceStore::normalize_evidence_config`.
+pub const EVIDENCE_RETENTION: [(&str, f64, f64); 3] = [
+    ("refusal_retain_days", 1.0, 365.0),
+    ("snapshot_retain_days", 1.0, 30.0),
+    ("max_total_mb", 64.0, 1_048_576.0),
+];
+
+/// Rejects instead of clamping: cleanup skips the whole run on a value it would have to change.
+pub fn evidence(body: &Value) -> VResult {
+    let code = "invalid_evidence_config";
+    let Some(patch) = plain_object(Some(body)).and_then(|b| b.get("evidence")) else {
+        return Ok(());
+    };
+    let Some(e) = plain_object(Some(patch)) else {
+        return Err(bad(code, "evidence 必须是对象"));
+    };
+    for (key, min, max) in EVIDENCE_RETENTION {
+        if e.contains_key(key) && !matches!(int_of(e.get(key)), Some(n) if n >= min && n <= max) {
+            return Err(bad(
+                code,
+                format!("evidence.{key} 必须是 {min}–{max} 的整数"),
+            ));
+        }
     }
     Ok(())
 }
@@ -2203,9 +2253,6 @@ pub fn inference(body: &Value) -> Vec<String> {
                 "rust",
                 "kernel",
                 "kin-kernel",
-                "go",
-                "worker",
-                "go-worker",
             ]
             .contains(&raw.as_str());
             if !ok {
@@ -2217,7 +2264,7 @@ pub fn inference(body: &Value) -> Vec<String> {
             e.push("inference.engine 必须是 rust".into());
         }
     }
-    for k in ["fallback_to_go", "strict", "eager_start", "tcp_nodelay"] {
+    for k in ["strict", "eager_start", "tcp_nodelay"] {
         if i.contains_key(k) && !is_bool(i.get(k)) {
             e.push(format!("inference.{k} 必须是布尔值"));
         }
@@ -2273,7 +2320,7 @@ pub fn inference(body: &Value) -> Vec<String> {
     if i.contains_key("crag_kernel_version") {
         let raw = str_of(i.get("crag_kernel_version")).replace('_', "-");
         let blank = ["", "inherit", "global", "default", "auto"].contains(&raw.as_str());
-        let known = ["legacy", "crag-legacy", "elf", "v2", "crag-v2"].contains(&raw.as_str());
+        let known = ["v2", "crag-v2"].contains(&raw.as_str());
         if blank {
             e.push("inference.crag_kernel_version 必须是 v2".into());
         } else if !known {

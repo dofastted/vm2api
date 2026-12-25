@@ -62,6 +62,25 @@ export function countSlotGroups(
   return out
 }
 
+/** 没在运行时的状态文字；运行中返回 null。 */
+export function vmStateLabel(slot: PluginSlotState): string | null {
+  if (slot.vm_status === 'running') return null
+  if (slot.vm_status === 'paused') return '已暂停'
+  return slot.vm_status === 'stopped' ? '已停止' : slot.vm_status
+}
+
+export function weightLabel(slot: PluginSlotState): string {
+  return slot.schedule_level != null ? `L${slot.schedule_level}` : 'auto'
+}
+
+export function proxyLabel(slot: PluginSlotState): string {
+  if (!slot.proxy_host) return slot.proxy_id || '未绑定'
+  const base = slot.proxy_port
+    ? `${slot.proxy_host}:${slot.proxy_port}`
+    : slot.proxy_host
+  return slot.proxy_label ? `${base} (${slot.proxy_label})` : base
+}
+
 export const INTERVAL_PRESETS = [
   { value: '300', label: '5 分钟' },
   { value: '900', label: '15 分钟' },

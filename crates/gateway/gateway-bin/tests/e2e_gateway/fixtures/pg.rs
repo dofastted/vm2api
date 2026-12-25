@@ -13,14 +13,7 @@ pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
     include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
 );
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 pub(crate) struct TestPg {
     base_url: String,
@@ -438,6 +431,12 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         ))
         .await
         .expect("seed execution board epochs");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/066_api_endpoint_max_concurrency.sql"
+        ))
+        .await
+        .expect("seed api endpoint max concurrency");
     client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",

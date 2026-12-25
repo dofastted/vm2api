@@ -75,7 +75,7 @@
 
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
-- **二进制与数据面**：预编译组件的版本与校验值以 [`deploy/payload.json`](deploy/payload.json) 为准。控制面是单个 Rust 进程 `kin-gateway`（源码在 [`crates/`](crates/)），调度器内嵌在进程里。虚拟机代理默认用 Rust `kin-proxy`，设 `KIN_EGRESS_ENGINE=go` 可换回 Go `kin-egress`；v2.0.64 及更早安装、只用面板升级过的部署，旧 `docker-compose.yml` 写死了 `KIN_EGRESS_BIN`，仍在用 Go 代理。Google 宿主和 ARM64 控制面下发给集群节点的代理目前也是 Go。Go `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）仍在使用。Node 控制面已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
+- **二进制与数据面**：预编译组件的版本与校验值以 [`deploy/payload.json`](deploy/payload.json) 为准。控制面是单个 Rust 进程 `kin-gateway`（源码在 [`crates/`](crates/)），调度器内嵌在进程里。出口代理是 Rust `kin-proxy`，虚拟机、Google 宿主和集群节点都用它（安装包里沿用文件名 `kin-egress`）。只做面板升级时 Google 宿主不会更新，要在宿主机执行 `install.sh prepare-gemini`。Go `worker/`（`kin-worker`、`kin-slot-gate`）仍在使用。Node 控制面已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
 - **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + 官方原版 Antigravity CLI `1.6.0` 新安装基线，按载荷 `manifest.json` 自动对齐/升级 `agy`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/{generations,edits}` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
 - **PostgreSQL + Redis 多级缓存**：`deploy/install-pg.sh` 一键安装 PostgreSQL 18 + Redis 8 L2 缓存。**新版不能直接从 SQLite 迁移**：还在用 SQLite 的部署要先升到 v2.0.251 完成迁移，再升到最新版，步骤见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 → 对应厂牌 → 脱敏（例如 `/console/#/settings/anthropic-redaction`）可配置凭据、个人信息与自定义规则；默认关闭。脱敏由网关自身完成，不需要额外的本机组件。
@@ -296,7 +296,7 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
-- **Binaries and data plane**: prebuilt component versions and checksums are pinned in [`deploy/payload.json`](deploy/payload.json). The control plane is a single Rust process, `kin-gateway` (sources in [`crates/`](crates/)), with the scheduler embedded. Slot egress defaults to the Rust `kin-proxy`; set `KIN_EGRESS_ENGINE=go` to fall back to the Go `kin-egress`. Installs from v2.0.64 or earlier that were only upgraded from the panel still run the Go egress, because their old `docker-compose.yml` hard-codes `KIN_EGRESS_BIN`. The Gemini host, and the egress that an ARM64 control plane ships to cluster nodes, are also still Go. The Go `worker/` module (`kin-worker`, `kin-egress`, `kin-slot-gate`) remains in use. The Node control plane has been removed from the main line and lives only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
+- **Binaries and data plane**: prebuilt component versions and checksums are pinned in [`deploy/payload.json`](deploy/payload.json). The control plane is a single Rust process, `kin-gateway` (sources in [`crates/`](crates/)), with the scheduler embedded. Egress is the Rust `kin-proxy` for slots, the Gemini host and cluster nodes (the payload keeps the file name `kin-egress`). A panel upgrade does not update the Gemini host: run `install.sh prepare-gemini` on it. The Go `worker/` module (`kin-worker`, `kin-slot-gate`) remains in use. The Node control plane has been removed from the main line and lives only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
 - **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + stock unmodified Antigravity CLI `1.6.0` default with payload-manifest-driven automatic `agy` upgrades; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/{generations,edits}`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
 - **PostgreSQL + Redis multi-tier cache**: one-line install of PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`. **Current releases cannot migrate from SQLite directly**: upgrade a SQLite install to v2.0.251 first, finish the migration there, then upgrade to the latest release—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → vendor → 脱敏 (Redaction), e.g. `/console/#/settings/anthropic-redaction`. Off by default; redaction runs inside the gateway and needs no extra local helper.
@@ -429,7 +429,7 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 | 后端单测（`test/unit/`）   | `npm run test:repo`                                           |
 | 契约与归属门禁             | `npm run test:contracts`                                      |
 | 前端核心集（5 个测试文件） | `pnpm -C web test:ci`                                         |
-| 指定后端测试文件           | `node scripts/run-isolated-tests.mjs test/unit .test.mjs surfaces` |
+| 指定后端测试文件           | `node tools/test/run-isolated-tests.mjs test/unit .test.mjs surfaces` |
 | 指定前端测试文件           | `pnpm -C web exec vitest run src/lib/api.test.ts`             |
 | 前端全量单测               | `pnpm -C web test`                                            |
 | 前端类型检查与生产构建     | `pnpm -C web build`                                           |
@@ -446,14 +446,14 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 
 `test:repo` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
-逐文件预算：`test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node scripts/test-budgets.mjs test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
+逐文件预算：`test/unit/budgets.json` 给每个文件定墙钟和内存上限，替代上面的 5 分钟 / 4096 MB 默认值：默认 120 秒、1024 MB，个别重文件单列。超出即被 SIGKILL 并点名预算文件，防止某个文件悄悄变慢一倍或开始卡死、拖长整轮。预算由 `node tools/test/test-budgets.mjs test/unit [耗时记录]` 按一次安静机器上的全量耗时生成（墙钟 ×5、峰值内存 ×2，不超过原来的全局上限）；新增的慢文件或确有必要变慢时重新生成并在 PR 里说明。设了 `VM2API_TEST_FILE_TIMEOUT_MS` / `VM2API_TEST_FILE_MAX_RSS_MB` 时仍以环境变量为准。
 
-全机排队：一次跑 50 个以上文件时，运行器先经 `scripts/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
+全机排队：一次跑 50 个以上文件时，运行器先经 `tools/test/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
 
 临时文件和残留：运行器给每个文件一个独立的 `TMPDIR`（`<tmp>/vt-<随机>/<序号>`），文件结束即删，整轮结束删掉整个运行目录。运行器全程对运行目录里的 `.lock` 持 flock；被 `kill -9` 后锁随之释放，下一次运行杀掉它留下的测试进程并删掉目录。死活只看锁不看进程号，所以容器里（进程号是 1）和宿主机上同时跑也不会互删。文件结束后，凡是它起的进程还活着（按环境变量 `VM2API_TEST_FILE` 认，脱离进程组的守护进程也认得出），或者它绕过 `TMPDIR` 直接在 `/tmp`、`/dev/shm` 建了东西，该文件记为失败并在输出里点名，残留进程会被杀掉；绕过 `TMPDIR` 的东西只报告，只在设了 `CI` 时删除（共享的机器上可能有人正在单跑同一个测试、用着同名目录）；仍挂着本轮临时目录的容器在最后报出。所以别绕过运行器直接 `node --test` 跑整个目录：那样测试建的上千个临时目录都会留下。要在 Node 22 容器里复现 CI，带上本人 uid，不要以 root 跑，否则挂进来的 `/dev/shm` 会积下删不掉的 root 目录：
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:24-bookworm-slim node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称…>
+docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:24-bookworm-slim node tools/test/run-isolated-tests.mjs test/unit .test.mjs <名称…>
 ```
 
 `test:repo` 本地默认并行：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。

@@ -1833,6 +1833,52 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
 }
 
 #[test]
+fn codex_response_failed_classifies_input_codes_without_message_matching() {
+    let decode = |code: Option<&str>| {
+        let mut events = Vec::new();
+        let error = match code {
+            Some(code) => json!({"code":code,"message":"Rejected"}),
+            None => json!({"message":"The file type you uploaded is not supported."}),
+        };
+        ResponsesUpstreamEventDecoder::for_codex("acct-test")
+            .decode_chunk(
+                None,
+                &json!({"type":"response.failed","response":{"error":error}}).to_string(),
+                &mut events,
+            )
+            .unwrap();
+        let Some(FlatStreamEvent::Error(err)) = events.pop() else {
+            panic!("missing error for {code:?}");
+        };
+        (err.status, err.retryable)
+    };
+    for (code, status, retryable) in [
+        (Some("server_error"), 502, true),
+        (Some("rate_limit_exceeded"), 429, true),
+        (Some("insufficient_quota"), 502, true),
+        (Some("authentication_error"), 401, false),
+    ] {
+        assert_eq!(decode(code), (status, retryable), "{code:?}");
+    }
+    for code in [
+        "invalid_prompt",
+        "unsupported_file",
+        "content_policy_violation",
+        "invalid_access_program",
+        "unsupported_access_program",
+        "audio_too_large",
+        "audio_too_short",
+        "invalid_audio",
+        "invalid_audio_data",
+        "invalid_audio_format",
+        "missing_audio_sample_rate",
+    ] {
+        assert_eq!(decode(Some(code)), (400, false), "{code}");
+    }
+    assert_eq!(decode(None), (502, true));
+}
+
+#[test]
 fn responses_decoder_finish_fails_closed_on_truncated_stream_without_terminal_event() {
     // Clean EOF after partial output without `response.completed` / `incomplete` / `failed`
     // must return `Err(DecodeError::MalformedFrame(_))` without fabricating `Stop`.
@@ -3114,8 +3160,8 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     use gateway_proto::wire::InboundParser as _;
     use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
 
-    assert_eq!(DEFAULT_CODEX_VERSION, "0.177.4");
-    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.177.4"));
+    assert_eq!(DEFAULT_CODEX_VERSION, "0.180.0");
+    assert!(DEFAULT_CODEX_USER_AGENT.contains("0.180.0"));
 
     let down_uuid = "11111111-2222-4333-8444-555555555555";
     let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -3263,7 +3309,7 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(
         assembled
             .iter()
-            .any(|(k, v)| k == "version" && v == "0.177.4")
+            .any(|(k, v)| k == "version" && v == "0.180.0")
     );
 
     // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.

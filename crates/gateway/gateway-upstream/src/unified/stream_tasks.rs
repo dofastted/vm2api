@@ -18,16 +18,35 @@ use super::{
     RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
     SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
     ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
-    UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
     advisor_usage_from_iterations_json, append_collected_blocks_to_items,
-    apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
+    apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
-    committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
-    finalize_gemini_tool_continuation, flatten_headers_lowercase, flush_stream_tail,
-    is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log, quota_reads,
-    record_session_last_message_id, record_usage_and_billing_standalone, session_id_for_log,
-    target_channel_via, valid_utf8_prefix_len,
+    commit_gemini_tool_continuation, committed_stream_log_outcome, encode_stream_events,
+    enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
+    is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
+    prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
+    record_usage_and_billing_standalone, session_id_for_log, target_channel_via,
+    valid_utf8_prefix_len,
 };
+
+fn mark_gemini_stream_conv_conflicted(
+    record_gemini_lineage: bool,
+    gemini_lineage_store: &GeminiConversationLineageStore,
+    account_id: &str,
+    base_conv_id: Option<&str>,
+    active_conv_id: Option<&str>,
+) {
+    if !record_gemini_lineage {
+        return;
+    }
+    if let (Some(base_cid), Some(active_cid)) = (
+        base_conv_id,
+        active_conv_id.filter(|s| is_valid_gemini_conversation_id(s)),
+    ) {
+        gemini_lineage_store.mark_conv_conflicted(account_id, base_cid, active_cid);
+    }
+}
 
 pub(super) struct RawSseStreamTaskArgs {
     pub(super) history: Option<crate::tool_history::Pending>,
@@ -198,6 +217,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             )
         };
     let mut raw_finish_error_message: Option<String> = None;
+    let mut transport_timed_out = false;
     let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
         (Some(done_outcome), None)
     } else {
@@ -257,7 +277,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             break;
                         }
                     }
-                    Ok(Some(Err(_))) => {
+                    Ok(Some(Err(err))) => {
+                        transport_timed_out = err.kind.as_error_class() == ErrorClass::Timeout;
                         truncated = true;
                         break;
                     }
@@ -381,6 +402,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         saw_refusal,
         raw_stop_details_category,
         stream_err_class,
+        stream_err_type,
+        stream_err_message,
         observed_service_tier,
     ) = if let Some(ref out) = outcome {
         (
@@ -398,6 +421,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
             out.stop_details_category.clone(),
             out.error_class,
+            out.error_type.as_deref().map(str::to_owned),
+            out.error_message.clone(),
             out.service_tier.as_deref().map(str::to_owned),
         )
     } else {
@@ -413,9 +438,24 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .as_deref()
                 .map(CompactString::from),
             None,
+            None,
+            None,
             telemetry.observed_service_tier.clone(),
         )
     };
+    let mid_stream_verdict = stream_err_message
+        .as_deref()
+        .filter(|_| {
+            gateway_proto::sse_error_type_allows_policy_refusal(
+                stream_err_type.as_deref().unwrap_or(""),
+            )
+        })
+        .and_then(|msg| classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None))
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal =
+        stream_err_class == Some(ErrorClass::Refusal) || mid_stream_verdict.is_some();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal || (truncated && saw_refusal && !transport_timed_out);
     if !truncated
         && stream_err_class.is_none()
         && let Some(read) = pending_read
@@ -427,58 +467,36 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
 
-    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
-        let refusal_marker = if raw_stop_details_category
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-        {
-            "refusal:reasoning_extraction"
-        } else {
-            "refusal"
-        };
-        let recorded_ban = pre_dispatch
-            .record_upstream_400_refusal_or_session_ban(
-                &risk_principal,
-                ctx_clone.request_id.as_str(),
-                200,
-                None,
-                "",
-                Some(refusal_marker),
-            )
-            .await
-            .ok()
-            .flatten();
-        {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
-            let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
-            let _ = pre_dispatch
-                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: refusal_body,
-                    headers: &refusal_hdrs,
-                    request_id: ctx_clone.request_id.as_str(),
-                    http_status: 200,
-                    error_code: None,
-                    error_message: "",
-                    stop_reason: Some(refusal_marker),
-                    device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
-                        && allow_device_ban,
-                    is_auto_mode_classifier: false,
-                    platform: risk_platform,
-                })
-                .await;
-        }
-    }
+    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
+    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
+    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
+    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
+    let _ = (
+        &pre_dispatch,
+        &risk_principal,
+        &risk_platform,
+        &raw_stop_details_category,
+    );
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
+        let release_err_class = if ended_as_refusal {
+            ErrorClass::Refusal
+        } else {
+            stream_err_class.unwrap_or(ErrorClass::Server5xx)
+        };
         let _ = lease_guard.release_failure(
-            ReleaseOutcome::Error,
+            if release_err_class == ErrorClass::Timeout {
+                ReleaseOutcome::Timeout
+            } else {
+                ReleaseOutcome::Error
+            },
             FailureReport {
-                http_status: 502,
-                error_class: stream_err_class.unwrap_or(ErrorClass::Server5xx),
-                error_message: raw_finish_error_message,
+                http_status: if ended_as_refusal { 400 } else { 502 },
+                error_class: release_err_class,
+                error_message: stream_err_message
+                    .clone()
+                    .or(raw_finish_error_message.clone()),
                 quota_headers: quota_hdrs,
                 exit_id,
                 ..FailureReport::default()
@@ -540,14 +558,31 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .as_ref()
         .and_then(|o| o.stop_reason.as_deref())
         .map(str::to_owned)
-        .or(telemetry.observed_stop_reason);
-    let final_state = if truncated || stream_err_class.is_some() {
+        .or(telemetry.observed_stop_reason)
+        .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+    let final_state = if ended_as_refusal {
+        "refusal"
+    } else if truncated || stream_err_class.is_some() {
         "incomplete"
     } else {
         "verified"
     };
-    let error_code = if truncated || stream_err_class.is_some() {
-        Some("upstream_stream_error".to_owned())
+    let error_code = if ended_as_refusal {
+        stream_err_type.or_else(|| Some("refusal".to_owned()))
+    } else if truncated || stream_err_class.is_some() {
+        Some(
+            if stream_err_class == Some(ErrorClass::Timeout) {
+                "stream_timeout"
+            } else {
+                "upstream_stream_error"
+            }
+            .to_owned(),
+        )
+    } else {
+        None
+    };
+    let error_message = if mid_stream_refusal || truncated || stream_err_class.is_some() {
+        stream_err_message.or(raw_finish_error_message)
     } else {
         None
     };
@@ -618,6 +653,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
             final_state,
             error_code,
+            error_message,
             upstream_service_tier: raw_upstream_service_tier,
             log_cfg,
             outbound_capture: raw_outbound_capture,
@@ -632,6 +668,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 
 pub(super) struct DecodedStreamTaskArgs {
     pub(super) history: Option<crate::tool_history::Pending>,
+    /// The response side of `claude-translation`, when the request promised a bilingual
+    /// transcript: each text block's Chinese segment rides a final delta before the block
+    /// ends. `None` keeps the stream untouched.
+    pub(super) reply_injection:
+        Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -753,6 +794,7 @@ pub(super) struct CodexGracefulInterrupt {
 struct CodexCancelDrainCtx<'a> {
     up_stream: &'a mut Option<UnifiedRawStream>,
     codex_interrupt: &'a mut Option<CodexGracefulInterrupt>,
+    reply_stream: &'a mut Option<crate::reply_injection::ReplyStream>,
     request_id: &'a str,
     upstream_is_sse: bool,
     framer: &'a mut Utf8SseFrameDecoder,
@@ -916,6 +958,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                 );
                 let out_bytes = encode_stream_events(
                     raw_evs,
+                    ctx.reply_stream.as_mut(),
                     ctx.restorer,
                     ctx.client_output_limiter,
                     ctx.encoder,
@@ -926,7 +969,9 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     ctx.observed_stop_reason,
                     ctx.id_map,
                     ctx.mask_state,
-                );
+                    None,
+                )
+                .await;
                 if forward_to_downstream && !out_bytes.is_empty() {
                     let frozen = out_bytes.freeze();
                     if let Some(tap) = ctx.debug_resp_tap.as_mut() {
@@ -972,6 +1017,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                         );
                         let out_bytes = encode_stream_events(
                             tail_evs,
+                            ctx.reply_stream.as_mut(),
                             ctx.restorer,
                             ctx.client_output_limiter,
                             ctx.encoder,
@@ -982,7 +1028,9 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                             ctx.observed_stop_reason,
                             ctx.id_map,
                             ctx.mask_state,
-                        );
+                            None,
+                        )
+                        .await;
                         if forward_to_downstream && !out_bytes.is_empty() {
                             let frozen = out_bytes.freeze();
                             if let Some(tap) = ctx.debug_resp_tap.as_mut() {
@@ -1012,6 +1060,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
         history,
+        reply_injection,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1108,7 +1157,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
-    let stream_gemini_lineage_lease = stream_gemini_lineage_lease;
+    // The bilingual transcript's response side: created once per stream, so the per-request
+    // attempt budget and the echo block live across the whole answer.
+    let mut reply_stream = reply_injection.map(|reply| {
+        crate::reply_injection::ReplyStream::new(reply, tx.clone(), client_cancel.clone())
+    });
+    let mut stream_gemini_lineage_lease = stream_gemini_lineage_lease;
     let mut up_stream = Some(up_stream);
     let mut inflight_guard = inflight_guard;
     let emit_conv_cancelled = |stream_diagnostics: &AttemptDiagnostics,
@@ -1198,8 +1252,17 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             col.set_usage_iterations(Some(owned));
         }
     }
+    let defer_gemini_terminal_stop =
+        target_channel == TargetChannel::GeminiCrag && !is_gemini_compact;
+    // final_only 的整轮译文在收尾时才有，编码器一旦收到 Stop 就不再接受正文。
+    let defer_terminal_stop = defer_gemini_terminal_stop
+        || reply_stream
+            .as_ref()
+            .is_some_and(crate::reply_injection::ReplyStream::final_only);
+    let mut deferred_stop: Option<FlatStreamEvent> = None;
     let first_bytes = encode_stream_events(
         initial_events,
+        reply_stream.as_mut(),
         &mut restorer,
         &mut client_output_limiter,
         encoder.as_mut(),
@@ -1210,7 +1273,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &id_map,
         &mut mask_state,
-    );
+        defer_terminal_stop.then_some(&mut deferred_stop),
+    )
+    .await;
     let mut limiter_triggered = client_output_limiter
         .as_ref()
         .is_some_and(ClientOutputLimiter::is_triggered);
@@ -1240,6 +1305,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     CodexCancelDrainCtx {
                         up_stream: &mut up_stream,
                         codex_interrupt: &mut codex_graceful_interrupt,
+                        reply_stream: &mut reply_stream,
                         request_id: ctx_clone.request_id.as_str(),
                         upstream_is_sse,
                         framer: &mut framer,
@@ -1267,13 +1333,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .await;
             }
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
                 clear_gemini_continuation_ids(
                     &gemini_cont_store,
-                    decoder
-                        .gemini_provider_result_meta()
-                        .and_then(|m| m.conversation_id.as_deref()),
+                    meta_cid,
                     outbound_session_clone.as_deref(),
                     &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
                 );
             }
             let cancel_up_tier = decoder
@@ -1341,10 +1415,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         matches!(signal, DecodedReadSignal::ClientCancelled);
                     // The slot is free as soon as the client is gone. Only the final usage is still awaited.
                     let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    // The human is gone: no more reply translation work on this stream.
+                    if let Some(stream) = reply_stream.as_ref() {
+                        stream.cancel();
+                    }
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
                             codex_interrupt: &mut codex_graceful_interrupt,
+                            reply_stream: &mut reply_stream,
                             request_id: ctx_clone.request_id.as_str(),
                             upstream_is_sse,
                             framer: &mut framer,
@@ -1371,13 +1450,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     )
                     .await;
                     if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                        let meta_cid = decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref());
                         clear_gemini_continuation_ids(
                             &gemini_cont_store,
-                            decoder
-                                .gemini_provider_result_meta()
-                                .and_then(|m| m.conversation_id.as_deref()),
+                            meta_cid,
                             outbound_session_clone.as_deref(),
                             &stream_continuation_call_ids,
+                        );
+                        mark_gemini_stream_conv_conflicted(
+                            record_gemini_lineage,
+                            &gemini_lineage_store,
+                            &acct_id_str,
+                            stream_base_gemini_conv_id.as_deref(),
+                            meta_cid.or(outbound_session_clone.as_deref()),
                         );
                     }
                     let cancel_up_tier = decoder
@@ -1472,6 +1559,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     }
                     let out_bytes = encode_stream_events(
                         raw_evs,
+                        reply_stream.as_mut(),
                         &mut restorer,
                         &mut client_output_limiter,
                         encoder.as_mut(),
@@ -1482,7 +1570,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &id_map,
                         &mut mask_state,
-                    );
+                        defer_terminal_stop.then_some(&mut deferred_stop),
+                    )
+                    .await;
                     limiter_triggered = client_output_limiter
                         .as_ref()
                         .is_some_and(ClientOutputLimiter::is_triggered);
@@ -1512,6 +1602,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     CodexCancelDrainCtx {
                                         up_stream: &mut up_stream,
                                         codex_interrupt: &mut codex_graceful_interrupt,
+                                        reply_stream: &mut reply_stream,
                                         request_id: ctx_clone.request_id.as_str(),
                                         upstream_is_sse,
                                         framer: &mut framer,
@@ -1540,13 +1631,21 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             }
                             up_stream.take();
                             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                                let meta_cid = decoder
+                                    .gemini_provider_result_meta()
+                                    .and_then(|m| m.conversation_id.as_deref());
                                 clear_gemini_continuation_ids(
                                     &gemini_cont_store,
-                                    decoder
-                                        .gemini_provider_result_meta()
-                                        .and_then(|m| m.conversation_id.as_deref()),
+                                    meta_cid,
                                     outbound_session_clone.as_deref(),
                                     &stream_continuation_call_ids,
+                                );
+                                mark_gemini_stream_conv_conflicted(
+                                    record_gemini_lineage,
+                                    &gemini_lineage_store,
+                                    &acct_id_str,
+                                    stream_base_gemini_conv_id.as_deref(),
+                                    meta_cid.or(outbound_session_clone.as_deref()),
                                 );
                             }
                             let mut cancel_usage = mask_state.raw_usage;
@@ -1598,6 +1697,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             Vec::new(),
+            None,
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
@@ -1610,10 +1710,29 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             false,
             debug_resp_tap.as_mut(),
             &mut mask_state,
+            defer_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
         {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    meta_cid,
+                    outbound_session_clone.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
+                );
+            }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let mut cancel_usage = mask_state.raw_usage;
             if usage.output_tokens.is_some() {
@@ -1681,6 +1800,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 col.set_usage_iterations(Some(owned));
             }
         }
+        // 末帧可能是唯一的正文或错误；在等待翻译前按上游原始事件记时、归因。
         observe_stream_events_for_log(
             &tail_evs,
             started_at,
@@ -1691,6 +1811,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if flush_stream_tail(
             &tx,
             tail_evs,
+            reply_stream.as_mut(),
             &mut restorer,
             &mut client_output_limiter,
             encoder.as_mut(),
@@ -1703,10 +1824,29 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             truncated,
             debug_resp_tap.as_mut(),
             &mut mask_state,
+            defer_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
         .is_err()
         {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                let meta_cid = decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref());
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    meta_cid,
+                    outbound_session_clone.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+                mark_gemini_stream_conv_conflicted(
+                    record_gemini_lineage,
+                    &gemini_lineage_store,
+                    &acct_id_str,
+                    stream_base_gemini_conv_id.as_deref(),
+                    meta_cid.or(outbound_session_clone.as_deref()),
+                );
+            }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .upstream_service_tier()
@@ -1739,6 +1879,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         read.finish(mask_state.raw_usage);
     }
     let raw_history_usage = mask_state.raw_usage;
+    let cancel_persona_hide = mask_state.hide_cfg.clone();
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1749,112 +1890,224 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .gemini_provider_result_meta()
         .and_then(|m| m.conversation_id.as_deref())
         .and_then(|s| session_id_for_log(Some(s)))
-        .or(outbound_session_clone);
-    if !truncated && !saw_error_event && !limiter_triggered {
-        if let Some(col) = collector {
-            if let Ok(collected) = col.finish() {
-                if record_gemini_lineage {
-                    if let (Some(base_cid), Some(active_cid)) = (
-                        stream_base_gemini_conv_id.as_deref(),
-                        effective_outbound_session
-                            .as_deref()
-                            .filter(|s| is_valid_gemini_conversation_id(s)),
-                    ) {
-                        gemini_lineage_store.record_settled_turn(
-                            &acct_id_str,
-                            base_cid,
-                            active_cid,
-                            &base_items,
-                            &collected.blocks,
-                            decoder.gemini_observed_tool_calls(),
-                            decoder
-                                .gemini_provider_result_meta()
-                                .is_some_and(|m| m.awaiting_tool_results),
-                        );
-                    }
+        .or_else(|| outbound_session_clone.clone());
+    let collected_opt = if !truncated && !saw_error_event && !limiter_triggered {
+        collector.take().and_then(|col| col.finish().ok())
+    } else {
+        None
+    };
+    let mut terminal_send = None;
+    let gemini_log_action = if truncated || saw_error_event {
+        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+            clear_gemini_continuation_ids(
+                &gemini_cont_store,
+                decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref()),
+                effective_outbound_session.as_deref(),
+                &stream_continuation_call_ids,
+            );
+            mark_gemini_stream_conv_conflicted(
+                record_gemini_lineage,
+                &gemini_lineage_store,
+                &acct_id_str,
+                stream_base_gemini_conv_id.as_deref(),
+                effective_outbound_session.as_deref(),
+            );
+        }
+        stream_gemini_lineage_lease.take();
+        // The model did finish if its `Stop` arrived before the connection was lost.
+        if !saw_error_event && let Some(stop) = deferred_stop.take() {
+            let mut stop_bytes = bytes::BytesMut::new();
+            let _ = encoder.encode(stop, &mut stop_bytes);
+            if !stop_bytes.is_empty() {
+                let frozen = stop_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_mut() {
+                    tap.push_bytes(&frozen);
                 }
-                if record_prev {
-                    let mut full_items = base_items;
-                    append_collected_blocks_to_items(&mut full_items, &collected.blocks);
-                    let full_custom_ids = collect_response_custom_call_ids(
-                        &base_custom_call_ids,
-                        &stream_custom_tool_names,
-                        &collected,
-                    );
-                    let full_namespaced_tools =
-                        collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
-                    prev_store.record_turn_with_metadata(
-                        gateway_proto::wire::openai_responses::responses_wire_id(
-                            &collected.message_id,
-                        ),
-                        base_dirs,
-                        full_items,
-                        base_tools,
-                        full_custom_ids,
-                        stream_custom_tool_names,
-                        full_namespaced_tools,
-                        response_metadata,
-                        history_complete,
-                    );
-                }
+                let _ = tx.send(frozen).await;
             }
         }
+        GeminiTurnLogAction::Normal
+    } else {
+        let plan = evaluate_gemini_tool_continuation(
+            &gemini_cont_store,
+            target_channel,
+            is_gemini_compact,
+            &acct_id_str,
+            ctx_clone.request_id.as_str(),
+            Some(stream_session_id_for_cont.as_str()),
+            effective_outbound_session.as_deref(),
+            stream_continuation_binding.as_ref(),
+            &stream_continuation_call_ids,
+            stream_trailing_tool_result_count,
+            stream_has_trailing_tool_results,
+            decoder.gemini_provider_result_meta(),
+            decoder.gemini_observed_tool_calls(),
+            &usage,
+        );
+        // Reserve downstream capacity BEFORE committing continuation or lineage state. While
+        // waiting, `stream_gemini_lineage_lease` stays held and neither store exposes uncommitted
+        // state; once reserved, commit + lease release + terminal send run without an `.await`.
+        // Streams that did not defer `Stop` already sent their terminal frame while flushing the tail.
+        let terminal_frame = if defer_terminal_stop {
+            prepare_stream_terminal_frame(deferred_stop.take(), encoder.as_mut())
+        } else {
+            None
+        };
+        if let Some(frame) = terminal_frame {
+            let Ok(permit) = tx.reserve().await else {
+                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                if defer_gemini_terminal_stop {
+                    clear_gemini_continuation_ids(
+                        &gemini_cont_store,
+                        decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref()),
+                        effective_outbound_session.as_deref(),
+                        &stream_continuation_call_ids,
+                    );
+                    mark_gemini_stream_conv_conflicted(
+                        record_gemini_lineage,
+                        &gemini_lineage_store,
+                        &acct_id_str,
+                        stream_base_gemini_conv_id.as_deref(),
+                        effective_outbound_session.as_deref(),
+                    );
+                }
+                stream_gemini_lineage_lease.take();
+                let cancel_up_tier = decoder
+                    .upstream_service_tier()
+                    .map(|s| s.to_string())
+                    .or_else(|| initial_upstream_service_tier.clone());
+                let cancel_eff_tier = cancel_up_tier
+                    .as_deref()
+                    .or(req_service_tier_conv.as_deref());
+                if let Some((delta, staged)) = emit_conv_cancelled(
+                    &stream_diagnostics,
+                    first_token_ms,
+                    &raw_history_usage,
+                    &extra_billing,
+                    cancel_persona_hide.as_ref(),
+                    cancel_eff_tier,
+                    cancel_up_tier.as_deref(),
+                ) {
+                    let _ = auth_store
+                        .record_billing_delta_with_stage(delta, staged)
+                        .await;
+                }
+                return;
+            };
+            terminal_send = Some((permit, frame));
+        }
+        commit_gemini_tool_continuation(&gemini_cont_store, plan.store_update);
+        if record_gemini_lineage {
+            if let (Some(collected), Some(base_cid), Some(active_cid)) = (
+                collected_opt.as_ref(),
+                stream_base_gemini_conv_id.as_deref(),
+                effective_outbound_session
+                    .as_deref()
+                    .filter(|s| is_valid_gemini_conversation_id(s)),
+            ) {
+                gemini_lineage_store.record_settled_turn(
+                    &acct_id_str,
+                    base_cid,
+                    active_cid,
+                    &base_items,
+                    &collected.blocks,
+                    decoder.gemini_observed_tool_calls(),
+                    decoder
+                        .gemini_provider_result_meta()
+                        .is_some_and(|m| m.awaiting_tool_results),
+                );
+            }
+        }
+        stream_gemini_lineage_lease.take();
+        plan.action
+    };
+    if record_prev {
+        if let Some(collected) = collected_opt {
+            let mut full_items = base_items;
+            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            let full_custom_ids = collect_response_custom_call_ids(
+                &base_custom_call_ids,
+                &stream_custom_tool_names,
+                &collected,
+            );
+            let full_namespaced_tools =
+                collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            prev_store.record_turn_with_metadata(
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                base_dirs,
+                full_items,
+                base_tools,
+                full_custom_ids,
+                stream_custom_tool_names,
+                full_namespaced_tools,
+                response_metadata,
+                history_complete,
+            );
+        }
+    }
+    // `previous_response_id` must resolve too once the client sees the end of this turn.
+    if let Some((permit, frame)) = terminal_send {
+        if let Some(tap) = debug_resp_tap.as_mut() {
+            tap.push_bytes(&frame);
+        }
+        permit.send(frame);
     }
     drop(stream_gemini_lineage_lease);
 
-    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
-        let refusal_marker = if decoder
-            .stop_details_category()
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-            || extra_billing
-                .stop_details_category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-        {
-            "refusal:reasoning_extraction"
-        } else {
-            "refusal"
-        };
-        let recorded_ban = pre_dispatch
-            .record_upstream_400_refusal_or_session_ban(
-                &risk_principal,
-                ctx_clone.request_id.as_str(),
-                200,
-                None,
-                "",
-                Some(refusal_marker),
-            )
-            .await
-            .ok()
-            .flatten();
-        {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
-            let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
-            let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
-            let _ = pre_dispatch
-                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: refusal_body,
-                    headers: &refusal_hdrs,
-                    request_id: ctx_clone.request_id.as_str(),
-                    http_status: 200,
-                    error_code: None,
-                    error_message: "",
-                    stop_reason: Some(refusal_marker),
-                    device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
-                        && allow_device_ban,
-                    is_auto_mode_classifier: false,
-                    platform: risk_platform,
-                })
-                .await;
-        }
-    }
-
+    let mid_stream_verdict = stream_error
+        .as_ref()
+        .filter(|err| {
+            // Decoders prefer `error.code` over `error.type`; an `invalid_request_error` type then
+            // only survives as status 400.
+            err.status == 400
+                || gateway_proto::sse_error_type_allows_policy_refusal(err.code.as_str())
+        })
+        .and_then(|err| {
+            classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
+        })
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal = mid_stream_verdict.is_some();
+    // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
+    saw_refusal |= truncated && decoder.has_pending_refusal();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal
+        || (truncated
+            && saw_refusal
+            && !saw_error_event
+            && transport_error.is_none_or(|k| k.as_error_class() != ErrorClass::Timeout));
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
+    let stream_error_message = stream_error
+        .as_ref()
+        .map(|error| error.message.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
+    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
+    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
+    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
+    let _ = (
+        &pre_dispatch,
+        &risk_principal,
+        &risk_platform,
+        &stream_error_code,
+    );
+
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let failure = if is_committed_gemini_stream_channel(target_channel) {
+        let failure = if ended_as_refusal {
+            FailureReport {
+                http_status: 400,
+                error_class: ErrorClass::Refusal,
+                error_message: stream_error_message.clone(),
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
+        } else if is_committed_gemini_stream_channel(target_channel) {
             classify_committed_gemini_stream_failure(
                 stream_error,
                 decoder.gemini_last_error_json(),
@@ -1862,6 +2115,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 quota_hdrs,
                 exit_id,
             )
+        } else if target_channel == TargetChannel::CodexOAuth
+            && let Some(error) = stream_error
+            && matches!(error.status, 400 | 413 | 415 | 422)
+        {
+            // Input validation belongs to the request regardless of the downstream UA.
+            // Use the same account-specific exceptions as the pre-commit and collected paths.
+            super::PendingAttemptFailure::from_canonical(error, quota_hdrs, false)
+                .with_codex_account_model_unsupported(target_channel)
+                .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(
@@ -1913,41 +2175,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .clone()
         .or(req_service_tier_conv);
     let total_ms = started_at.elapsed().as_millis() as i64;
-    let (final_state, error_code) = committed_stream_log_outcome(
-        truncated || saw_error_event,
-        transport_error,
-        stream_error_code.as_deref(),
-    );
-    let gemini_log_action = if truncated || saw_error_event {
-        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-            clear_gemini_continuation_ids(
-                &gemini_cont_store,
-                decoder
-                    .gemini_provider_result_meta()
-                    .and_then(|m| m.conversation_id.as_deref()),
-                effective_outbound_session.as_deref(),
-                &stream_continuation_call_ids,
-            );
-        }
-        GeminiTurnLogAction::Normal
+    let (final_state, error_code) = if ended_as_refusal {
+        (
+            "refusal",
+            stream_error_code
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| Some("refusal".to_owned())),
+        )
     } else {
-        finalize_gemini_tool_continuation(
-            &gemini_cont_store,
-            target_channel,
-            is_gemini_compact,
-            &acct_id_str,
-            ctx_clone.request_id.as_str(),
-            Some(stream_session_id_for_cont.as_str()),
-            effective_outbound_session.as_deref(),
-            stream_continuation_binding.as_ref(),
-            &stream_continuation_call_ids,
-            stream_trailing_tool_result_count,
-            stream_has_trailing_tool_results,
-            decoder.gemini_provider_result_meta(),
-            decoder.gemini_observed_tool_calls(),
-            &usage,
+        committed_stream_log_outcome(
+            truncated || saw_error_event,
+            transport_error,
+            stream_error_code.as_deref(),
         )
     };
+    let observed_stop_reason =
+        observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact
@@ -2014,6 +2258,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
                     final_state,
                     error_code,
+                    error_message: stream_error_message,
                     upstream_service_tier: decoder
                         .responses_tier()
                         .map(|s| s.to_string())

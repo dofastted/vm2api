@@ -260,7 +260,7 @@ function OpenAiProfile({ vms }: { vms: Vm[] }) {
         ]}
       />
       <div className='ve-split'>
-        <Section title='降级检测' note='连续降智会转为受限' />
+        <Section title='降级检测' note='连续命中达到阈值才判为降级' />
         <Distribution
           parts={[
             {

@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -47,15 +48,16 @@ use crate::common::{
 };
 use crate::health;
 use crate::world::{
-    BootPort, ContainerPort, ContainerState, CragGate, EnsureOpts, KernelPort, NodeHooks,
-    SchedulerHooks, SlotRecords,
+    BootPort, ContainerPort, ContainerState, CragGate, EnsureOpts, HealthError, KernelPort,
+    NodeHooks, SchedulerHooks, SlotRecords,
 };
 
+const LOCAL_SLOT_HEALTH_TIMEOUT_MS: u64 = 800;
 /// `NODE_SLOT_HEALTH_TIMEOUT_MS`.
 pub const NODE_SLOT_HEALTH_TIMEOUT_MS: u64 = 8000;
 /// `STALE_RUNTIME_LOCK_MS`.
 pub const STALE_RUNTIME_LOCK_MS: i64 = 10 * 60_000;
-/// `NODE_SLOT_FAILURES_BEFORE_RESTART`.
+/// Also used for inconclusive local probes.
 pub const NODE_SLOT_FAILURES_BEFORE_RESTART: u32 = 3;
 /// `TIMEOUT_FAULT_PREFIX` (pool/failover-runner.mjs:116).
 pub const TIMEOUT_FAULT_PREFIX: &str = "consecutive_timeouts:";
@@ -179,11 +181,47 @@ struct Budget {
     next_at: i64,
 }
 
+impl Budget {
+    fn initial(cfg: &WatchdogConfig, at: i64) -> Self {
+        Self {
+            attempts: Vec::new(),
+            next_at: at + cfg.restart_backoff_sec[0] as i64 * 1000,
+        }
+    }
+}
+
 #[derive(Default)]
 struct WdState {
     restarts: HashMap<String, Budget>,
     fault_retry_at: HashMap<String, i64>,
-    node_probe_failures: HashMap<String, u32>,
+    probe_failures: HashMap<String, u32>,
+    /// The slot count each kernel was last reloaded for.
+    slot_reloads: HashMap<String, f64>,
+}
+
+impl WdState {
+    /// Return the current failure count only while waiting for another probe.
+    fn defer_probe(
+        &mut self,
+        id: &str,
+        node: bool,
+        probe: &Result<Value, HealthError>,
+    ) -> Option<u32> {
+        let uncertain = if node {
+            let cur = probe.as_ref().ok();
+            !health::process_up(cur)
+                && cur.and_then(|h| h.get("healthy")) != Some(&Value::Bool(false))
+        } else {
+            matches!(probe, Err(HealthError::Timeout))
+        };
+        if !uncertain {
+            self.probe_failures.remove(id);
+            return None;
+        }
+        let failures = self.probe_failures.entry(id.to_owned()).or_default();
+        *failures = failures.saturating_add(1);
+        (*failures < NODE_SLOT_FAILURES_BEFORE_RESTART).then_some(*failures)
+    }
 }
 
 pub struct WatchdogDeps {
@@ -228,14 +266,15 @@ impl KernelWatchdog {
         let mut st = self.st.lock();
         st.restarts.remove(vm_id);
         st.fault_retry_at.remove(vm_id);
-        st.node_probe_failures.remove(vm_id);
+        st.probe_failures.remove(vm_id);
+        st.slot_reloads.remove(vm_id);
         drop(st);
         self.d.scheduler.timeout_reset(vm_id);
         faulted
     }
 
     /// `watchdog.trackedIds()` (`C2` reconciler): every slot ID with holds, faults, restart
-    /// budget, fault-retry schedule, or node-probe failure state.
+    /// budget, fault-retry schedule, probe failure or slot-count reload state.
     pub fn tracked_ids(&self) -> Vec<String> {
         let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         ids.extend(self.d.holds.tracked_ids());
@@ -243,21 +282,24 @@ impl KernelWatchdog {
         let st = self.st.lock();
         ids.extend(st.restarts.keys().cloned());
         ids.extend(st.fault_retry_at.keys().cloned());
-        ids.extend(st.node_probe_failures.keys().cloned());
+        ids.extend(st.probe_failures.keys().cloned());
+        ids.extend(st.slot_reloads.keys().cloned());
         ids.into_iter().collect()
     }
 
     /// `watchdog.forget(id)` (`C2` reconciler repair): drop all in-process watchdog state for a
-    /// removed slot (holds, faults, restart budget, fault retry timers, node probe failures).
+    /// removed slot (holds, faults, restart budget, fault retry timers, probe failures, slot-count
+    /// reloads).
     pub fn forget(&self, vm_id: &str) -> bool {
         let h = self.d.holds.forget(vm_id);
         let f = self.d.faults.delete(vm_id);
         let mut st = self.st.lock();
         let r = st.restarts.remove(vm_id).is_some();
         let fr = st.fault_retry_at.remove(vm_id).is_some();
-        let np = st.node_probe_failures.remove(vm_id).is_some();
+        let np = st.probe_failures.remove(vm_id).is_some();
+        let sr = st.slot_reloads.remove(vm_id).is_some();
         drop(st);
-        h || f || r || fr || np
+        h || f || r || fr || np || sr
     }
 
     /// `restartsInWindow(id)`.
@@ -291,12 +333,11 @@ impl KernelWatchdog {
             st.fault_retry_at.insert(id, at + retry_ms);
             return true;
         }
-        let first = cfg.restart_backoff_sec[0] as i64 * 1000;
         let window = cfg.restart_window_sec as i64 * 1000;
-        let state = st.restarts.entry(id.clone()).or_insert_with(|| Budget {
-            attempts: Vec::new(),
-            next_at: at + first,
-        });
+        let state = st
+            .restarts
+            .entry(id.clone())
+            .or_insert_with(|| Budget::initial(cfg, at));
         state.attempts.retain(|t| at - t < window);
         if at < state.next_at {
             return false;
@@ -457,30 +498,37 @@ impl KernelWatchdog {
             }
             return self.revive_down(cfg, vm, observed).await;
         }
-        let timeout = if node.is_some() {
-            NODE_SLOT_HEALTH_TIMEOUT_MS
+        let current = if node.is_some() {
+            self.d.kernel.probe(vm, NODE_SLOT_HEALTH_TIMEOUT_MS).await
         } else {
-            800
+            // The UDS client's own timers bound individual reads and allow 10 s for connect.
+            tokio::time::timeout(
+                Duration::from_millis(LOCAL_SLOT_HEALTH_TIMEOUT_MS),
+                self.d.kernel.probe(vm, LOCAL_SLOT_HEALTH_TIMEOUT_MS),
+            )
+            .await
+            .unwrap_or(Err(HealthError::Timeout))
         };
-        let current = self.d.kernel.health(vm, timeout).await;
         self.d.log.log(format!("health {id}"));
-        let cur = current.as_ref();
+        let cur = current.as_ref().ok();
         if self.d.holds.is_held(&id) {
             return;
         }
         {
             let mut st = self.st.lock();
-            if node.is_some()
-                && !health::process_up(cur)
-                && cur.and_then(|h| h.get("healthy")) != Some(&Value::Bool(false))
-            {
-                let f = st.node_probe_failures.entry(id.clone()).or_insert(0);
-                *f += 1;
-                if *f < NODE_SLOT_FAILURES_BEFORE_RESTART {
-                    return;
+            if let Some(failures) = st.defer_probe(&id, node.is_some(), &current) {
+                if node.is_none() {
+                    // Count the existing initial back-off from the first missed probe.
+                    st.restarts
+                        .entry(id.clone())
+                        .or_insert_with(|| Budget::initial(cfg, self.now()));
+                    drop(st);
+                    tracing::warn!(
+                        vm = %id, failures, timeout_ms = LOCAL_SLOT_HEALTH_TIMEOUT_MS,
+                        "kernel-watchdog health probe timed out; deferring recovery"
+                    );
                 }
-            } else {
-                st.node_probe_failures.remove(&id);
+                return;
             }
         }
         if self.d.kernel.uses_cc_node(vm) && health::process_up(cur) {
@@ -516,6 +564,14 @@ impl KernelWatchdog {
                 "principal_identity_drift (locked={} expected={expected})",
                 health::locked_principal(cur)
             )
+        } else if let Err(error) = current {
+            match error {
+                HealthError::Timeout => "kernel health probe timed out",
+                HealthError::Connect => "kernel health socket connection failed",
+                HealthError::Reset => "kernel health connection reset",
+                HealthError::TooLarge => "kernel health response too large",
+            }
+            .into()
         } else {
             health::unhealthy_reason(cur)
         };
@@ -647,27 +703,58 @@ impl KernelWatchdog {
             self.d.scheduler.timeout_reset(&id);
         }
         if let Some(h) = cur {
-            if self.d.kernel.slot_mismatch(vm, h, routing) {
-                let observed = self.observe(vm).await;
-                if !self.d.holds.is_held(&id) && observed == ContainerState::Running {
-                    let run = Box::pin(async {
-                        if self.d.holds.is_held(&id) {
-                            return;
-                        }
-                        let _ = self
-                            .ensure(
-                                vm,
-                                EnsureOpts {
-                                    timeout_ms: cfg.timeout_ms,
-                                    health_timeout_ms: None,
-                                    force: false,
-                                },
-                            )
-                            .await;
-                    });
-                    let _ = self.d.crag.admitted(vm, run).await;
-                }
+            self.converge_slots(cfg, vm, h, routing).await;
+        }
+    }
+
+    /// Reload an idle kernel that runs with another slot count than its settings ask for; a busy
+    /// one is looked at again on the next tick. Not a failure: outside the restart budget.
+    async fn converge_slots(
+        &self,
+        cfg: &WatchdogConfig,
+        vm: &JsObject,
+        health: &Value,
+        routing: &JsValue,
+    ) {
+        let id = vm_id(vm);
+        let Some(wanted) = self.d.kernel.slot_mismatch(vm, health, routing) else {
+            self.st.lock().slot_reloads.remove(&id);
+            return;
+        };
+        // A kernel that comes back with yet another count is not reloaded for this one again.
+        if self.st.lock().slot_reloads.get(&id) == Some(&wanted)
+            || health::jobs_running(Some(health), self.d.kernel.configured_slots(vm)) > 0.0
+            || self.observe(vm).await != ContainerState::Running
+        {
+            return;
+        }
+        let run = Box::pin(async {
+            // A forced start cancels one already in flight.
+            if self.d.holds.is_held(&id)
+                || self.d.kernel.starting(&id)
+                || self.d.kernel.hop_inflight(&id) > 0
+            {
+                return;
             }
+            self.st.lock().slot_reloads.insert(id.clone(), wanted);
+            tracing::info!(
+                vm = %id, running = ?health::running_slots(Some(health)), wanted,
+                "kernel-watchdog: reloading the idle kernel for its slot count"
+            );
+            // `ensure` logs a failure; the next tick then finds the kernel down and recovers it.
+            let _ = self
+                .ensure(
+                    vm,
+                    EnsureOpts {
+                        timeout_ms: cfg.timeout_ms,
+                        health_timeout_ms: None,
+                        force: true,
+                    },
+                )
+                .await;
+        });
+        if let Err(code) = self.d.crag.admitted(vm, run).await {
+            self.d.log.log(format!("slot reload refused {id} {code}"));
         }
     }
 
@@ -690,7 +777,7 @@ impl KernelWatchdog {
             health_timeout_ms: Some(if node {
                 NODE_SLOT_HEALTH_TIMEOUT_MS
             } else {
-                800
+                LOCAL_SLOT_HEALTH_TIMEOUT_MS
             }),
             force,
         };
@@ -704,7 +791,7 @@ impl KernelWatchdog {
         let at = self.now();
         if matches!(result.reason.as_deref(), Some("already_up" | "busy")) {
             let mut st = self.st.lock();
-            st.node_probe_failures.remove(&id);
+            st.probe_failures.remove(&id);
             if let Some(b) = st.restarts.get_mut(&id) {
                 b.next_at = at + cfg.interval_sec as i64 * 1000;
             }
@@ -819,5 +906,290 @@ impl KernelWatchdog {
             let _g = self.d.holds.begin_check(&id);
             self.check_vm(&cfg, &vm, &routing).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::VecLog;
+    use crate::world::{BoxFut, Ensured, Inspected, Noop, PatchFn};
+    use serde_json::json;
+    use vm2_slot::lifecycle::StepError;
+
+    #[test]
+    fn local_timeout_requires_three_consecutive_probes() {
+        let mut state = WdState::default();
+        let timeout = Err(HealthError::Timeout);
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(1));
+        let busy = Ok(json!({"ok": true, "healthy": true, "ready_slots": 0, "active": 20}));
+        assert_eq!(state.defer_probe("vm", false, &busy), None);
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(1));
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(2));
+        assert_eq!(state.defer_probe("vm", false, &timeout), None);
+    }
+
+    #[test]
+    fn local_connect_failure_and_explicit_unhealthy_skip_confirmation() {
+        let mut state = WdState::default();
+        let connect = Err(HealthError::Connect);
+        let unhealthy = Ok(json!({"healthy": false}));
+        assert_eq!(state.defer_probe("vm", false, &connect), None);
+        assert_eq!(state.defer_probe("vm", false, &unhealthy), None);
+        assert_eq!(state.defer_probe("node", true, &connect), Some(1));
+        assert_eq!(state.defer_probe("node", true, &unhealthy), None);
+    }
+
+    /// A running cli-node kernel and the slot count its settings ask for.
+    #[derive(Clone, Default)]
+    struct Slots {
+        running: u32,
+        ready: u32,
+        wanted: u32,
+        leased: u32,
+        starting: bool,
+        /// Maintenance takes the slot while its reload waits for the start admission.
+        held: bool,
+        /// Comes back from a reload with the old count.
+        stuck: bool,
+        reloads: u32,
+    }
+
+    struct StubKernel(Mutex<Slots>);
+    impl KernelPort for StubKernel {
+        fn probe<'a>(
+            &'a self,
+            _vm: &'a JsObject,
+            _timeout_ms: u64,
+        ) -> BoxFut<'a, Result<Value, HealthError>> {
+            let s = self.0.lock().clone();
+            Box::pin(async move {
+                Ok(
+                    json!({"ok": true, "ready_slots": s.ready, "closed_slots": 0,
+                          "memory": {"native_host": {"slots": s.running}}}),
+                )
+            })
+        }
+        fn ensure<'a>(
+            &'a self,
+            _vm: &'a JsObject,
+            opts: EnsureOpts,
+        ) -> BoxFut<'a, Result<Ensured, String>> {
+            let mut s = self.0.lock();
+            if opts.force {
+                s.reloads += 1;
+                if !s.stuck {
+                    s.running = s.wanted;
+                    s.ready = s.wanted;
+                }
+            }
+            Box::pin(async {
+                Ok(Ensured {
+                    ok: true,
+                    ..Ensured::default()
+                })
+            })
+        }
+        fn restart<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn slot_mismatch(&self, _vm: &JsObject, h: &Value, _routing: &JsValue) -> Option<f64> {
+            let wanted = f64::from(self.0.lock().wanted);
+            (health::running_slots(Some(h)) != Some(wanted)).then_some(wanted)
+        }
+        fn hop_inflight(&self, _vm_id: &str) -> u32 {
+            self.0.lock().leased
+        }
+        fn starting(&self, _vm_id: &str) -> bool {
+            self.0.lock().starting
+        }
+    }
+
+    struct OneSlot;
+    impl SlotRecords for OneSlot {
+        fn list(&self) -> Arc<Vec<Arc<JsObject>>> {
+            let vm = JsObject::new().with("id", "vm-1").with("status", "running");
+            Arc::new(vec![Arc::new(vm)])
+        }
+        fn get(&self, _id: &str) -> Option<JsObject> {
+            None
+        }
+        fn patch<'a>(&'a self, _id: &'a str, _f: PatchFn) -> BoxFut<'a, Option<JsObject>> {
+            Box::pin(async { None })
+        }
+        fn run_serial<'a>(&'a self, _id: &'a str, _job: BoxFut<'static, ()>) -> BoxFut<'a, bool> {
+            unreachable!()
+        }
+        fn pending_deletes(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn routing(&self) -> Arc<JsValue> {
+            Arc::new(JsValue::object())
+        }
+    }
+
+    struct Containers(ContainerState);
+    impl ContainerPort for Containers {
+        fn observe<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, ContainerState> {
+            Box::pin(async { self.0 })
+        }
+        fn inspect<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<Inspected, String>> {
+            unreachable!()
+        }
+    }
+
+    struct NoBoot;
+    impl BootPort for NoBoot {
+        fn boot<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), StepError>> {
+            unreachable!()
+        }
+    }
+
+    /// Refuses the first admission.
+    struct BusyOnce {
+        refused: std::sync::atomic::AtomicBool,
+        hold: Option<Arc<Holds>>,
+    }
+    impl CragGate for BusyOnce {
+        fn admitted<'a>(
+            &'a self,
+            _vm: &'a JsObject,
+            run: BoxFut<'a, ()>,
+        ) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                if !self
+                    .refused
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err("crag_slot_start_busy".into());
+                }
+                if let Some(holds) = &self.hold {
+                    holds.hold_now("vm-1", "maintenance");
+                }
+                run.await;
+                Ok(())
+            })
+        }
+    }
+
+    fn watchdog(slots: Slots, container: ContainerState) -> (Arc<KernelWatchdog>, Arc<StubKernel>) {
+        let holds = Arc::new(Holds::default());
+        let crag = BusyOnce {
+            refused: Default::default(),
+            hold: slots.held.then(|| holds.clone()),
+        };
+        let kernel = Arc::new(StubKernel(Mutex::new(slots)));
+        let watchdog = KernelWatchdog::new(WatchdogDeps {
+            records: Arc::new(OneSlot),
+            kernel: kernel.clone(),
+            containers: Arc::new(Containers(container)),
+            boot: Arc::new(NoBoot),
+            crag: Arc::new(crag),
+            nodes: Arc::new(Noop),
+            scheduler: Arc::new(Noop),
+            holds,
+            faults: Arc::new(KernelFaults::default()),
+            bridges: None,
+            log: Arc::new(VecLog::default()),
+            now: Arc::new(|| 0),
+        });
+        (watchdog, kernel)
+    }
+
+    #[tokio::test]
+    async fn only_an_idle_kernel_is_reloaded_for_a_new_slot_count() {
+        let idle = Slots {
+            running: 4,
+            ready: 4,
+            wanted: 8,
+            ..Slots::default()
+        };
+        let running = ContainerState::Running;
+        for (case, slots, container, reloads) in [
+            ("idle", idle.clone(), running, 1),
+            (
+                "same count",
+                Slots {
+                    wanted: 4,
+                    ..idle.clone()
+                },
+                running,
+                0,
+            ),
+            (
+                "a request runs",
+                Slots {
+                    ready: 3,
+                    ..idle.clone()
+                },
+                running,
+                0,
+            ),
+            (
+                "a request is on its way",
+                Slots {
+                    leased: 1,
+                    ..idle.clone()
+                },
+                running,
+                0,
+            ),
+            (
+                "another start is in flight",
+                Slots {
+                    starting: true,
+                    ..idle.clone()
+                },
+                running,
+                0,
+            ),
+            (
+                "maintenance takes the slot",
+                Slots {
+                    held: true,
+                    ..idle.clone()
+                },
+                running,
+                0,
+            ),
+            ("container unknown", idle, ContainerState::Unknown, 0),
+        ] {
+            let (watchdog, kernel) = watchdog(slots, container);
+            // The first tick is refused by the start admission.
+            for _ in 0..3 {
+                watchdog.tick().await;
+            }
+            assert_eq!(kernel.0.lock().reloads, reloads, "{case}");
+        }
+        // The file may already hold the new count while the old kernel still runs.
+        let h = json!({"ok": true, "ready_slots": 4, "memory": {"native_host": {"slots": 4}}});
+        assert_eq!(health::jobs_running(Some(&h), Some(8.0)), 0.0);
+        let h = json!({"ok": true, "ready_slots": 4});
+        assert_eq!(health::jobs_running(Some(&h), Some(8.0)), 4.0);
+    }
+
+    #[tokio::test]
+    async fn a_kernel_is_reloaded_once_per_slot_count() {
+        let (watchdog, kernel) = watchdog(
+            Slots {
+                running: 4,
+                ready: 4,
+                wanted: 8,
+                stuck: true,
+                ..Slots::default()
+            },
+            ContainerState::Running,
+        );
+        watchdog.tick().await;
+        let mut seen = vec![kernel.0.lock().reloads];
+        for wanted in [8, 8, 10, 10, 4, 10] {
+            kernel.0.lock().wanted = wanted;
+            watchdog.tick().await;
+            seen.push(kernel.0.lock().reloads);
+        }
+        // Matching the running count (4) in between makes the last 10 a new change.
+        assert_eq!(seen, [0, 1, 1, 2, 2, 2, 3]);
+        assert_eq!(watchdog.tracked_ids(), ["vm-1"]);
+        assert!(watchdog.forget("vm-1") && watchdog.tracked_ids().is_empty());
     }
 }

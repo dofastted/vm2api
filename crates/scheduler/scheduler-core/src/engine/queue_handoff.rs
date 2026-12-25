@@ -389,6 +389,7 @@ impl SchedulerEngine {
                 false,
                 false,
                 Some(&self.daily_ledger),
+                Some(&self.daily_image_ledger),
                 Some(&self.account_caps),
                 now,
             );
@@ -506,10 +507,7 @@ impl SchedulerEngine {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
                     (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
-                        && t.only_node
-                            .as_ref()
-                            .is_none_or(|only| *only == node.node_key)
-                        && admission::request_matches_static_node(pool, member, node, &t.req)
+                        && t.accepts(pool, member, node)
                 })
             };
 
@@ -564,6 +562,7 @@ impl SchedulerEngine {
                 continuing_own_session,
                 false,
                 true,
+                &mut false,
                 false,
                 None,
                 now,
@@ -572,6 +571,9 @@ impl SchedulerEngine {
                     // Sibling pool in joint multi-pool wait already won this ticket!
                     if let Some(acc_key) = slot.daily_account_key.as_deref() {
                         self.daily_ledger.rollback(acc_key, &slot.lease_id);
+                    }
+                    if let Some(acc_key) = slot.daily_image_account_key.as_deref() {
+                        self.daily_image_ledger.rollback(acc_key, &slot.lease_id);
                     }
                     self.rollback_node_slot_raw(
                         rt,
@@ -594,6 +596,10 @@ impl SchedulerEngine {
                         // Waiter closed/timed out in the race window -> roll back and continue!
                         if let Some(acc_key) = unclaimed_slot.daily_account_key.as_deref() {
                             self.daily_ledger
+                                .rollback(acc_key, &unclaimed_slot.lease_id);
+                        }
+                        if let Some(acc_key) = unclaimed_slot.daily_image_account_key.as_deref() {
+                            self.daily_image_ledger
                                 .rollback(acc_key, &unclaimed_slot.lease_id);
                         }
                         self.rollback_node_slot_raw(

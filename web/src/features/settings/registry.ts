@@ -441,7 +441,9 @@ function scheduler(v: VendorId): SettingPage {
             say: {
               balanced: '请求平摊给各个账号。',
               fill: '先用满一个账号，再用下一个。',
-              cache_first: '优先选有缓存的账号。',
+              cache_first: g
+                ? '优先选有缓存的账号（宿主分片内按平衡运行）。'
+                : '优先选有缓存的账号。',
             },
           }
         ),
@@ -449,11 +451,19 @@ function scheduler(v: VendorId): SettingPage {
           cappedBy: p('max_accounts_per_request'),
         }),
       ]),
-      G('排队', [
-        N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
-        SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
-      ]),
-      G('套餐容量', [CAPACITY_TABLE], '单独改过的账号保留自己的上限。'),
+      G(
+        '排队',
+        [
+          N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
+          SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
+        ],
+        a ? '自定义分组池优先使用池自身设置。' : undefined
+      ),
+      G(
+        '套餐容量',
+        [CAPACITY_TABLE],
+        `单独改过的账号保留自己的上限。${a ? '内核只开「会话位 + 老会话可超出」个槽，并发设得更高不会生效。' : ''}`
+      ),
       a &&
         G(
           '用量上限',
@@ -482,7 +492,7 @@ function scheduler(v: VendorId): SettingPage {
       G('账号', [
         S('快重置的账号先用', p('reset_priority')),
         N('主会话上限', p('max_primary_sessions'), '个', 1, 20, {
-          empty: '按套餐',
+          empty: o ? '不限' : '按套餐',
         }),
         !a &&
           N('每会话子代理上限', p('max_subagents_per_session'), '个', 0, 20, {
@@ -490,7 +500,7 @@ function scheduler(v: VendorId): SettingPage {
           }),
         o &&
           N('单账号并发上限', p('account_max_concurrency'), '个', 1, 1024, {
-            empty: '按套餐',
+            empty: '不限',
           }),
         o &&
           N('单账号会话上限', 'codex.quota.max_sessions', '个', 0, 256, {
@@ -505,6 +515,10 @@ function scheduler(v: VendorId): SettingPage {
             100000,
             { hint: '0 不限。' }
           ),
+        o &&
+          N('每日生图上限', 'codex.quota.daily_image_limit', '张', 0, 100000, {
+            hint: '每个账号每天最多生成多少张，0 不限。到上限后只停生图，对话不受影响。',
+          }),
         o &&
           PCT('只接老会话的起点', 'codex.quota.new_session_ratio', 0, 100, {
             gap: 30,
@@ -565,27 +579,29 @@ function scheduler(v: VendorId): SettingPage {
         }),
         N('取消后等用量回报', p('cancel_drain_timeout_ms'), '毫秒', 0, 5000),
       ]),
-      G('连接', [
-        S('WebSocket', p('websocket_enabled'), {
-          hint: o ? '关闭后全部走 HTTP。' : undefined,
-        }),
-        o &&
-          C(
-            '上游连接',
-            'codex.upstream_transport',
-            [
-              ['prefer_websocket', '优先 WebSocket'],
-              ['http', '只用 HTTP'],
-            ],
-            { needs: p('websocket_enabled') }
-          ),
-        a && S('工具参数边生成边下发', p('eager_tool_streaming')),
-        a &&
-          C('输出方式', p('delivery_mode'), [
-            ['realtime', '实时'],
-            ['verified', '校验后'],
-          ]),
-      ]),
+      (o || a) &&
+        G('连接', [
+          o &&
+            S('WebSocket', p('websocket_enabled'), {
+              hint: '关闭后全部走 HTTP。',
+            }),
+          o &&
+            C(
+              '上游连接',
+              'codex.upstream_transport',
+              [
+                ['prefer_websocket', '优先 WebSocket'],
+                ['http', '只用 HTTP'],
+              ],
+              { needs: p('websocket_enabled') }
+            ),
+          a && S('工具参数边生成边下发', p('eager_tool_streaming')),
+          a &&
+            C('输出方式', p('delivery_mode'), [
+              ['realtime', '实时'],
+              ['verified', '校验后'],
+            ]),
+        ]),
       a &&
         G('用量保护', [
           S('5 小时上限生效', 'quota.block_on_5h'),
@@ -690,7 +706,8 @@ function session(v: VendorId): SettingPage {
         G('思考签名', [
           S(
             '保留历史思考签名',
-            'compatibility.craggemini_preserve_thought_signatures'
+            'compatibility.craggemini_preserve_thought_signatures',
+            { hint: '仅对 CRAGGemini 链路生效。' }
           ),
         ]),
       a &&
@@ -720,7 +737,10 @@ function session(v: VendorId): SettingPage {
         N('每会话排队上限', p('session_queue_max'), '个', 1, 128),
         SEC('最长等待', p('session_queue_timeout_ms'), 1000, 300000),
         S('无会话标识的请求也排队', p('gate_derived_sessions')),
-        v === 'openai' && S('同一会话允许并行', p('skip_session_gate')),
+        v === 'openai' &&
+          S('同一会话允许并行', p('skip_session_gate'), {
+            hint: '续接上一条回复的请求仍会串行。',
+          }),
       ]),
       G('变慢时换号', [
         S('原账号变慢或出错多时换号', p('sticky_escape_enabled')),
@@ -736,31 +756,44 @@ function session(v: VendorId): SettingPage {
       ]),
       !g &&
         G('身份', [
-          C('发给上游的会话标识', p('outbound_session'), [
-            ['rebuild', '重新生成'],
-            ['passthrough', '用客户端的'],
-          ]),
+          C(
+            '发给上游的会话标识',
+            p('outbound_session'),
+            [
+              ['rebuild', '重新生成'],
+              ['passthrough', '用客户端的'],
+            ],
+            a
+              ? {
+                  hint: '托管 CRAG/SHM 槽位始终重新生成；仅直连/非托管路径按客户端透传。',
+                }
+              : undefined
+          ),
         ]),
       a &&
-        G('外来会话', [
-          C(
-            '不是本平台开始的会话',
-            p('reject_foreign_session'),
-            [
-              ['off', '放行'],
-              ['observe', '只记录'],
-              ['enforce', '拒绝'],
-            ],
-            { hint: '拒绝后，用户需要新建会话。' }
-          ),
-          C('会话记录保留', p('foreign_session_retention_days'), [
-            [7, '7 天'],
-            [30, '30 天'],
-            [90, '90 天'],
-            [180, '180 天'],
-            [0, '永久'],
-          ]),
-        ]),
+        G(
+          '外来会话',
+          [
+            C(
+              '不是本平台开始的会话',
+              p('reject_foreign_session'),
+              [
+                ['off', '放行'],
+                ['observe', '只记录'],
+                ['enforce', '拒绝'],
+              ],
+              { hint: '拒绝后，用户需要新建会话。' }
+            ),
+            C('会话记录保留', p('foreign_session_retention_days'), [
+              [7, '7 天'],
+              [30, '30 天'],
+              [90, '90 天'],
+              [180, '180 天'],
+              [0, '永久'],
+            ]),
+          ],
+          '自定义分组池优先使用池自身设置。'
+        ),
       a &&
         G('实例', [
           N(
@@ -906,9 +939,18 @@ const ACCESS_ANTHROPIC: SettingPage = {
   icon: Link2,
   basic: [
     G('谁能用', [
-      S('只允许 Claude Code', c('claude_code_only'), {
-        hint: '其他客户端会收到 403。',
-      }),
+      C(
+        '客户端准入',
+        c('claude_client_policy'),
+        [
+          ['off', '全部允许'],
+          ['claude_code', '只允许 Claude Code'],
+          ['claude_code_or_omp', 'Claude Code 或 OMP'],
+        ],
+        {
+          hint: '限制后，不符合要求的客户端会收到 403。',
+        }
+      ),
       S('识别中转来的 Claude Code', c('detect_proxied_official_cc')),
     ]),
     G('回复', [
@@ -1000,7 +1042,6 @@ const ACCESS_OPENAI: SettingPage = {
       S('Responses', 'codex.protocols.openai.responses', byCodex),
       S('Chat Completions', 'codex.convert.chat_to_codex', byCodex),
       S('Completions', 'codex.convert.completions_to_codex', byCodex),
-      S('Codex 请求原样转发', 'codex.official_passthrough'),
     ]),
     G('客户端标识', [
       T('Codex 版本', 'codex.catalog_client_version', {
@@ -1009,7 +1050,7 @@ const ACCESS_OPENAI: SettingPage = {
         check: (text) =>
           /^(auto|v?\d+\.\d+\.\d+)$/i.test(text)
             ? null
-            : '请填 auto 或版本号，例如 0.170.0',
+            : '请填 auto 或版本号，例如 0.180.0',
       }),
       T('User-Agent', 'codex.user_agent', {
         required: true,
@@ -1040,8 +1081,16 @@ const ACCESS_GOOGLE: SettingPage = {
   label: '接入',
   icon: Link2,
   basic: [
-    G('谁能用', [S('开放 Google 模型', 'gemini.enabled')]),
-    G('请求', [S('默认联网搜索', 'gemini.default_google_search')]),
+    G('谁能用', [
+      S('开放 Google 模型', 'gemini.enabled', {
+        hint: '不影响独立接入点 /v1/google-ai-plan/*。',
+      }),
+    ]),
+    G('请求', [
+      S('默认联网搜索', 'gemini.default_google_search', {
+        hint: '仅对 CRAGGemini 链路生效。',
+      }),
+    ]),
   ],
   more: [
     G('接口', [
@@ -1055,14 +1104,25 @@ const ACCESS_GOOGLE: SettingPage = {
     G('请求', [
       C(
         '官方提示词',
-        gs('prompt_policy'),
+        'compatibility.craggemini_persona_preset',
         [
-          ['default', '注入'],
+          ['official_full', '注入'],
           ['zero', '不注入'],
         ],
         {
-          read: (raw) => fieldOf(raw, 'preset'),
-          write: (preset) => ({ preset }),
+          hint: '与「系统提示词 › Google」同步；更多选项请前往系统提示词页调整。',
+          read: (raw) => {
+            if (typeof raw !== 'string') return undefined
+            const norm = raw.trim().toLowerCase().replace(/_/g, '-')
+            return norm === 'zero' ||
+              norm === '0' ||
+              norm === 'replace' ||
+              norm === '0-inject' ||
+              norm === '0inject' ||
+              norm === 'zero-inject'
+              ? 'zero'
+              : 'official_full'
+          },
         }
       ),
       C(
@@ -1254,9 +1314,22 @@ function probe(v: VendorId): SettingPage {
         S('带系统提示词的不算', p('match.require_no_system')),
         S('带工具的不算', p('match.require_no_tools')),
         S('多轮对话不算', p('match.require_single_user')),
-        S('官方 Claude Code 的请求不算', p('match.skip_official')),
+        S(
+          g ? '跳过官方 Claude Code 流量' : '官方 Claude Code 的请求不算',
+          p('match.skip_official'),
+          {
+            hint:
+              v === 'openai'
+                ? '仅对 Claude Code 请求生效。'
+                : g
+                  ? '仅针对 Claude Code 客户端请求生效。'
+                  : undefined,
+          }
+        ),
         S('没写输出上限的也算', p('match.allow_missing_max_tokens')),
-        S('sub2api 的账号测试也算', p('match.sub2api_account_test')),
+        S('sub2api 的账号测试也算', p('match.sub2api_account_test'), {
+          hint: v === 'openai' ? 'Responses 接口不适用。' : undefined,
+        }),
         T('只识别这些客户端', p('match.ua_regex'), {
           placeholder: '不限',
           maxLength: 200,
@@ -1288,6 +1361,7 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
       G('上传', [
         N('上传间隔', 'telemetry.upload_interval_seconds', '分钟', 1, 1440, {
           scale: 60,
+          hint: '仅对非 CRAG 实例生效；CRAG 原生 TUI 遥测遵循客户端自身节奏。',
         }),
         C('上传记录保留', 'telemetry.audit_retention_days', [
           [1, '1 天'],
@@ -1354,8 +1428,11 @@ const INIT: SettingPage = {
       C('内存', cc('memory'), [
         ['250m', '250 MB'],
         ['500m', '500 MB'],
+        ['512m', '512 MB'],
         ['1g', '1 GB'],
         ['2g', '2 GB'],
+        ['4g', '4 GB'],
+        ['8g', '8 GB'],
       ]),
     ]),
   ],
@@ -1391,9 +1468,11 @@ const FORWARD: SettingPage = {
     G('连接', [
       T('接口地址', fw('base_url'), { placeholder: '官方地址' }),
       T('User-Agent', fw('user_agent'), { placeholder: 'pi/0.68.0' }),
-      T('OAuth Client ID', fw('oauth_client_id'), { placeholder: '内置' }),
+      T('OAuth Client ID', fw('oauth_client_id'), {
+        placeholder: '未配置（可用环境变量注入）',
+      }),
       T('OAuth Client Secret', fw('oauth_client_secret'), {
-        placeholder: '内置',
+        placeholder: '未配置（可用环境变量注入）',
         secret: true,
       }),
       L('自定义请求头', fw('custom_headers'), {
@@ -1420,8 +1499,14 @@ const FORWARD: SettingPage = {
       }),
     ]),
     G('超时', [
-      SEC('等响应', fw('header_timeout_ms'), 5000, 600000),
-      SEC('输出中断', fw('stream_idle_timeout_ms'), 10000, 3600000),
+      SEC('等响应', fw('header_timeout_ms'), 5000, 600000, {
+        empty: '跟随调度',
+        hint: '留空时跟随「调度 › 等首字」。',
+      }),
+      SEC('输出中断', fw('stream_idle_timeout_ms'), 10000, 3600000, {
+        empty: '跟随调度',
+        hint: '留空时跟随「调度 › 输出中断」。',
+      }),
       SEC('授权等待', fw('oauth_timeout_ms'), 30000, 900000),
     ]),
   ],
@@ -1453,9 +1538,9 @@ const HOST: SettingPage = {
         ],
         {
           say: {
-            low: '占内存最少。',
-            medium: '适合多数情况。',
-            high: '适合高并发和长输出。',
+            low: '占内存最少（缓冲区大小需重启分片进程生效）。',
+            medium: '适合多数情况（缓冲区大小需重启分片进程生效）。',
+            high: '适合高并发和长输出（缓冲区大小需重启分片进程生效）。',
           },
           read: (raw) => {
             if (!isRecord(raw)) return undefined
@@ -1467,22 +1552,28 @@ const HOST: SettingPage = {
           write: (tier) => SHM_TIERS[String(tier)],
         }
       ),
-      N('每个进程管几个账号', gp('accounts_per_daemon'), '个', 1, 256),
+      N('每个进程管几个账号', gp('accounts_per_daemon'), '个', 1, 256, {
+        hint: '分片模式下修改后需点击「重新分配账号」生效。',
+      }),
     ]),
   ],
   more: [
     G('进程', [
       S('进程出错时单独重启', gp('daemon_fault_isolation')),
-      N('每个账号常驻位置', gp('min_warm_slots'), '个', 0, 16),
+      N('每个账号常驻位置', gp('min_warm_slots'), '个', 0, 16, {
+        hint: '不会超过对应账号的实际并发上限。',
+      }),
       N('空闲多久回收', gp('session_idle_ttl_secs'), '秒', 0, 86400, {
         gap: 10,
         hint: '0 不回收。',
       }),
       SEC('单轮总时限', gp('timeout_ms'), 0, 3600000, {
         gap: 0.1,
-        hint: '0 使用系统上限。',
+        hint: '0 使用系统上限；重启分片进程后生效。',
       }),
-      SEC('工具调用时限', gp('mcp_tool_timeout_ms'), 100, 3600000),
+      SEC('工具调用时限', gp('mcp_tool_timeout_ms'), 100, 3600000, {
+        hint: '重启分片进程后生效。',
+      }),
     ]),
     G('故障保护', [
       N('连续失败几次停用账号', gp('circuit_failure_threshold'), '次', 0, 20, {
@@ -1578,6 +1669,17 @@ const SYSTEM: readonly SettingPage[] = [
         ]),
         N('保留', 'logging.retain_days', '天', 1, 90),
       ]),
+      G(
+        '证据文件',
+        [
+          N('拒绝和认证事件保留', 'evidence.refusal_retain_days', '天', 1, 365),
+          N('会话快照保留', 'evidence.snapshot_retain_days', '天', 1, 30, {
+            hint: '发生过拒绝的会话，快照按上一项的天数保留。',
+          }),
+          N('总量上限', 'evidence.max_total_mb', 'MiB', 64, 1048576),
+        ],
+        '超过天数或总量后，从最旧的开始删；已固定的不删。'
+      ),
     ],
     more: [
       G('完整内容', [
@@ -1679,10 +1781,6 @@ export function findRow(scope: ScopeId, path: string): SettingRow | undefined {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function fieldOf(raw: unknown, key: string): unknown {
-  return isRecord(raw) ? raw[key] : undefined
 }
 
 function headersToLines(raw: unknown): unknown {

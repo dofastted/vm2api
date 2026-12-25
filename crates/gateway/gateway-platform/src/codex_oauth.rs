@@ -87,48 +87,9 @@ pub const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
 
 /// Official Codex interactive TUI originator & wire version baseline.
 pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
-pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
+pub const DEFAULT_CODEX_VERSION: &str = "0.180.0";
 pub const DEFAULT_CODEX_USER_AGENT: &str =
-    "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)";
-
-/// O(1) lookup set of managed identity, auth, and transport headers that MUST NEVER be forwarded
-/// verbatim from downstream callers (`codex-proxy-rs/transport/headers.rs` + `codex-kernel`).
-static MANAGED_CODEX_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    HashSet::from([
-        "authorization",
-        "x-api-key",
-        "x-openai-actor-authorization",
-        "cookie",
-        "cookie2",
-        "chatgpt-account-id",
-        "chatgpt-project-id",
-        "openai-organization",
-        "openai-project",
-        "x-codex-installation-id",
-        "x-openai-internal-codex-residency",
-        "x-openai-account-routing-override",
-        "x-oai-attestation",
-        "x-oai-is",
-        "x-oai-is-update",
-        "originator",
-        "user-agent",
-        "version",
-        "openai-beta",
-        "x-codex-routing-hint",
-    ])
-});
-
-/// Returns `true` if `name` is a gateway-managed identity/auth/transport header that must be
-/// stripped from downstream callers and synthesized strictly from the selected slot/account.
-#[inline]
-pub fn is_managed_codex_header(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    MANAGED_CODEX_HEADERS.contains(lower.as_str())
-}
+    "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)";
 
 /// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
 ///

@@ -5,17 +5,19 @@
 //! `gpt-6-luna`, and `gpt-5.6-luna`):
 //!
 //! - **Signal 1 (Primary — upstream HTTP response headers)**:
-//!   - Normal frontier models (`*-astra`, `*-sol`): upstream returns
+//!   - Healthy frontier models tested above (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`) return
 //!     `x-codex-safety-buffering-enabled: true` (and typically
 //!     `x-codex-safety-buffering-faster-model: gpt-6-luna`).
 //!   - Degraded frontier models silently routed to `luna`: both headers are **absent**.
 //! - **Signal 2 (Cross-check — upstream SSE `response.created` / `response.completed` or JSON
 //!   `response.top_p`, ONLY when the inbound request did not explicitly specify `top_p`)**:
-//!   - Normal `*-astra` (`gpt-6.3-astra`, `gpt-6.2-astra`): upstream returns `top_p == 1.0`.
-//!   - Degraded `*-astra` (`luna` fallback): upstream returns `top_p == 0.98` while
+//!   - Healthy `gpt-6.3-astra` and `gpt-6.2-astra` return `top_p == 1.0`.
+//!   - On `luna` fallback these models return `top_p == 0.98` while
 //!     `response.model` still echoes `"gpt-6.3-astra"`.
 //!
-//! **Zero-false-positive invariants**:
+//! **False-positive safeguards**:
+//! - Healthy `gpt-6-astra` returned `top_p == 0.98` on all 32 sampled WS turns without
+//!   caller-specified `top_p`. Its HTTP headers are unverified, so skip both transports.
 //! - `*-sol` (`gpt-6.1-sol` natively returns `top_p == 0.98` even when healthy, while healthy
 //!   `gpt-6.2-sol` returns `top_p == 1.0`) NEVER uses `top_p == 0.98` as a standalone degradation
 //!   signal — primary detection relies on Signal 1 on HTTP responses. However, when
@@ -27,7 +29,7 @@
 //! - WebSocket turns (`x-codex-transport: ws-new | ws-reused`, 101 upgrade headers,
 //!   `x-codex-websocket-max-message-bytes`, or `kin-codex-kernel` `x-tap-turn-timing` with
 //!   `"transport":"websocket"`) lack per-turn HTTP safety-buffering headers, so WS turns rely
-//!   solely on Signal 2 for `*-astra` and return `None` (inconclusive) for `*-sol`.
+//!   solely on Signal 2 for `AstraFrontier` and return `None` (inconclusive) for `*-sol`.
 
 use gateway_proto::sse::parse_sse_frame_event;
 use http::HeaderMap;
@@ -219,6 +221,13 @@ pub fn classify_codex_model(model: &str) -> CodexModelClass {
         .map(|(head, _)| head)
         .unwrap_or(no_provider);
     let base = base.strip_suffix("-fast").unwrap_or(base);
+
+    // Healthy WS turns also return 0.98. Skip passive detection for this model only;
+    // other Astra/Sol traffic and audio probes still check the account. If healthy HTTP
+    // samples confirm x-codex-safety-buffering-enabled, use SolFrontier for header checks.
+    if base == "gpt-6-astra" {
+        return CodexModelClass::NotApplicable;
+    }
 
     // Explicit exclusions: direct luna, image, audio/realtime, and lightweight tiers.
     if has_model_token(base, "luna")
@@ -700,6 +709,23 @@ pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&
         || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
 }
 
+/// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
+/// evidence captures.
+pub(crate) fn redact_probe_audio(body: &Value) -> Value {
+    match body {
+        Value::String(s) if s.starts_with("data:audio/") => {
+            Value::String(format!("…[audio {} bytes]", s.len()))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_probe_audio).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_probe_audio(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +763,8 @@ mod tests {
         );
         // Never flag direct luna, image, mini/nano/spark, or unverified legacy models.
         for model in [
+            "gpt-6-astra",
+            "openai/gpt-6-astra-fast:high",
             "gpt-6-luna",
             "gpt-5.6-luna",
             "openai/gpt-6-luna",
@@ -888,6 +916,22 @@ mod tests {
     #[test]
     fn ws_astra_uses_top_p_and_respects_explicit_request_top_p() {
         let ws_hdrs = hdrs(&[("x-codex-transport", "ws-new"), ("upgrade", "websocket")]);
+        let unverified = CodexDegradedCell::new(
+            "vm-ws",
+            "acc-ws",
+            "req-ws-0",
+            "gpt-6-astra",
+            &ws_hdrs,
+            false,
+            false,
+            None,
+        );
+        let observation = unverified.and_then(|cell| {
+            cell.observe_frame(br#"{"model":"gpt-6-astra","top_p":0.98}"#);
+            cell.finalize_once()
+        });
+        assert!(observation.is_none());
+
         // Degraded astra on WS without explicit caller top_p
         let cell_deg = CodexDegradedCell::new(
             "vm-ws",

@@ -436,6 +436,13 @@ export function SummaryTab({
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
       !(
+        key === 'gemini_lineage_telemetry' &&
+        success &&
+        !row.errorMessage &&
+        !row.errorCode &&
+        !row.upstreamType
+      ) &&
+      !(
         key === 'upstream_type' &&
         (row.upstreamType === row.errorDetails?.upstream_type ||
           row.errorCode === row.errorDetails?.upstream_type)
@@ -1081,7 +1088,7 @@ export function SummaryTab({
                 className='border-amber-500/40 bg-amber-500/15 text-[11px] text-amber-800 dark:text-amber-300'
                 title='degraded：这条请求命中上游降级指纹'
               >
-                降级
+                降级信号
               </Badge>
               {codexDeg.model ? (
                 <Badge variant='outline' className='font-mono text-[11px]'>

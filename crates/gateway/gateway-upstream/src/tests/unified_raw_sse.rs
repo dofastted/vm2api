@@ -14,6 +14,25 @@ fn raw_sse_runner(
     Arc<MockAuthStore>,
     Arc<MockLogSink>,
 ) {
+    raw_sse_runner_with_gate(
+        url,
+        delivery_mode,
+        native_handoff,
+        Arc::new(NoopPreDispatchGate),
+    )
+}
+
+fn raw_sse_runner_with_gate(
+    url: String,
+    delivery_mode: SseMode,
+    native_handoff: bool,
+    gate: Arc<dyn PreDispatchGate>,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
     engine.bootstrap(BootstrapRequest {
@@ -102,7 +121,7 @@ fn raw_sse_runner(
         auth.clone(),
         Arc::clone(&fleet),
         logs.clone(),
-        Arc::new(NoopPreDispatchGate),
+        gate,
         Arc::new(CragUdsClient::new(
             PathBuf::from("/virtual"),
             Arc::clone(&fleet),
@@ -168,7 +187,6 @@ fn raw_request(request_id: &str) -> UnifiedRequestContext {
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -360,6 +378,53 @@ async fn raw_sse_malformed_first_frame_is_upstream_502() {
 }
 
 #[tokio::test]
+async fn converted_stream_logs_content_and_timeout_seen_only_at_eof() {
+    // 最后一帧故意不发空行，只有 EOF 才会解码。不开翻译也必须记录原事件。
+    for timeout in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, _engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(keepalive_request(true, true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let UnifiedExecutionOutcome::Stream(response) = response else {
+            panic!("expected converted SSE");
+        };
+        // 拉开首字节和首个正文事件的时间，避免首字节兜底值也能通过。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tail = if timeout {
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"stream_timeout\",\"message\":\"timeout\"}}"
+        } else {
+            concat!(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail-only\"}}"
+            )
+        };
+        chunks
+            .send(Bytes::from_static(tail.as_bytes()))
+            .await
+            .unwrap();
+        drop(chunks);
+        let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        let rows = logs.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        if timeout {
+            assert_eq!(row.error_code.as_deref(), Some("stream_timeout"));
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("tail-only"));
+            assert!(row.first_token_ms.unwrap() > row.first_byte_ms.unwrap());
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage() {
     let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
     let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
@@ -438,6 +503,77 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
     assert_eq!(deltas[0].tokens_in, 100);
     assert_eq!(deltas[0].tokens_out, 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn mid_stream_reasoning_extraction_error_frame_does_not_record_ban_on_http_200() {
+    // HTTP 200 SSE streams (even with a mid-stream `event: error` refusal frame) must NOT
+    // record session/device bans or write to `refusal_guards`; only genuine upstream HTTP 400
+    // responses may ban a session.
+    #[derive(Default)]
+    struct RecordingGate {
+        ban_calls: Mutex<Vec<u16>>,
+        remember_calls: Mutex<Vec<u16>>,
+    }
+    #[async_trait]
+    impl PreDispatchGate for RecordingGate {
+        async fn evaluate(
+            &self,
+            _input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _principal: &gateway_store::RiskPrincipal,
+            _request_id: &str,
+            http_status: u16,
+            _error_code: Option<&str>,
+            _error_message: &str,
+            _stop_reason: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
+            self.ban_calls.lock().unwrap().push(http_status);
+            Ok(None)
+        }
+        async fn remember_upstream_refusal_body(
+            &self,
+            input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
+        ) -> Result<Option<String>, RiskError> {
+            self.remember_calls.lock().unwrap().push(input.http_status);
+            Ok(None)
+        }
+    }
+
+    // `convert` drives the decoded stream task, otherwise the raw SSE one.
+    for convert in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let gate = Arc::new(RecordingGate::default());
+        let (runner, ..) = raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
+        let response = runner
+            .execute_unified(keepalive_request(convert, true))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(response) = response else {
+            panic!("expected SSE: {response:?}");
+        };
+        chunks
+            .send(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"reverse engineering or duplicating model outputs is prohibited\"}}\n\n"))
+            .await
+            .unwrap();
+        drop(chunks);
+        tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        assert!(
+            gate.ban_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not record any ban"
+        );
+        assert!(
+            gate.remember_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not poison refusal_guards"
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]

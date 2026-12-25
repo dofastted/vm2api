@@ -36,13 +36,47 @@ pub fn is_context_length_exceeded_message(msg: &str) -> bool {
     CONTEXT_OVERFLOW_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Infers the structured `details.blocked_by` classification (`device` / `session` /
+/// `similar` / `exact` / `upstream`) for a `refusal_guard` error message, matching legacy
+/// `vm2-core::errors::make_refusal_guard_error`.
+pub fn infer_refusal_guard_blocked_by(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if message.contains("设备") || lower.contains("device") {
+        "device"
+    } else if message.contains("会话") || lower.contains("session") {
+        "session"
+    } else if message.contains("相似") || lower.contains("similar") {
+        "similar"
+    } else if message.contains("完全一致")
+        || message.contains("攻击片段")
+        || lower.contains("exact")
+        || lower.contains("chunk")
+    {
+        "exact"
+    } else {
+        "upstream"
+    }
+}
+
 /// Renders a [`CanonicalStreamError`] into the inbound client's native error envelope.
 pub fn write_error_as(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
 ) -> RenderedClientResponse {
+    write_error_as_with_details(inbound_proto, err, None)
+}
+
+/// Renders a [`CanonicalStreamError`] with optional structured `error.details`.
+/// For `refusal_guard` errors without explicit details, attaches
+/// `{"blocked_by": "<device|session|similar|exact|upstream>", "retryable": false}`.
+/// Gemini wraps the details object in a single-element array.
+pub fn write_error_as_with_details(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+    explicit_details: Option<&serde_json::Value>,
+) -> RenderedClientResponse {
     let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
-    render_error(inbound_proto, err, is_ctx)
+    render_error(inbound_proto, err, is_ctx, explicit_details)
 }
 
 /// Preserve model-authored text even when it mentions a context limit.
@@ -50,13 +84,14 @@ pub fn write_error_verbatim(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
 ) -> RenderedClientResponse {
-    render_error(inbound_proto, err, false)
+    render_error(inbound_proto, err, false, None)
 }
 
 fn render_error(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
     is_ctx: bool,
+    explicit_details: Option<&serde_json::Value>,
 ) -> RenderedClientResponse {
     let raw_status = if is_ctx {
         StatusCode::BAD_REQUEST
@@ -65,8 +100,19 @@ fn render_error(
     };
 
     let code_lower = err.code.to_ascii_lowercase();
+    let effective_message: std::borrow::Cow<'_, str> = if err.message.trim().is_empty() {
+        if code_lower == "refusal_guard" {
+            std::borrow::Cow::Borrowed("Request blocked by the refusal guard.")
+        } else if !err.code.is_empty() {
+            std::borrow::Cow::Borrowed(err.code.as_str())
+        } else {
+            std::borrow::Cow::Borrowed("Request failed.")
+        }
+    } else {
+        std::borrow::Cow::Borrowed(err.message.as_str())
+    };
 
-    let body_val = match inbound_proto {
+    let mut body_val = match inbound_proto {
         WireProtocol::Anthropic => {
             let err_type = if is_ctx
                 || raw_status == StatusCode::BAD_REQUEST
@@ -109,14 +155,13 @@ fn render_error(
                 "api_error"
             };
             let msg = if is_ctx
-                && !err
-                    .message
+                && !effective_message
                     .to_ascii_lowercase()
                     .contains("prompt is too long")
             {
-                format!("prompt is too long: {}", err.message)
+                format!("prompt is too long: {effective_message}")
             } else {
-                err.message.clone()
+                effective_message.to_string()
             };
             if err.code.is_empty() {
                 json!({
@@ -183,7 +228,7 @@ fn render_error(
             };
             json!({
                 "error": {
-                    "message": err.message,
+                    "message": effective_message.as_ref(),
                     "type": err_type,
                     "param": serde_json::Value::Null,
                     "code": code_val,
@@ -237,12 +282,31 @@ fn render_error(
             json!({
                 "error": {
                     "code": raw_status.as_u16(),
-                    "message": err.message,
+                    "message": effective_message.as_ref(),
                     "status": grpc_status,
                 }
             })
         }
     };
+
+    let resolved_details = explicit_details.cloned().or_else(|| {
+        (code_lower == "refusal_guard").then(|| {
+            json!({
+                "blocked_by": infer_refusal_guard_blocked_by(&effective_message),
+                "retryable": false,
+            })
+        })
+    });
+    if let Some(details) = resolved_details {
+        // Google's error format defines `details` as an array.
+        let details = match inbound_proto {
+            WireProtocol::Gemini => json!([details]),
+            _ => details,
+        };
+        if let Some(err_obj) = body_val.get_mut("error").and_then(|v| v.as_object_mut()) {
+            err_obj.insert("details".to_owned(), details);
+        }
+    }
 
     let bytes = Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
     RenderedClientResponse::json(raw_status, bytes)
@@ -332,6 +396,75 @@ mod tests {
             let (st_oai, v_oai) = parse_body(write_error_as(WireProtocol::OpenAiChat, &ctx_err));
             assert_eq!(st_oai, StatusCode::BAD_REQUEST);
             assert_eq!(v_oai["error"]["code"], "context_length_exceeded");
+        }
+    }
+
+    #[test]
+    fn refusal_guard_emits_structured_details_blocked_by_across_protocols() {
+        let cases = [
+            (
+                "Request blocked by the refusal guard. 该设备此前已被封禁（upstream:api_error_refusal）。",
+                "device",
+            ),
+            ("此会话已封禁，请开启新会话。", "session"),
+            ("当前提示词与曾被拒答的内容相似（相似度 100%）。", "similar"),
+            ("当前提示词与曾被拒答的内容完全一致。", "exact"),
+            ("当前提示词包含曾被拒答的攻击片段，请修改后再试。", "exact"),
+            (
+                "Anthropic refused this request under its usage policy.",
+                "upstream",
+            ),
+        ];
+
+        for (msg, expected) in cases {
+            let err = make_err(400, "refusal_guard", msg);
+            for proto in [
+                WireProtocol::Anthropic,
+                WireProtocol::OpenAiChat,
+                WireProtocol::OpenAiResponses,
+                WireProtocol::Gemini,
+            ] {
+                let (st, v) = parse_body(write_error_as(proto, &err));
+                assert_eq!(st, StatusCode::BAD_REQUEST);
+                let object = json!({ "blocked_by": expected, "retryable": false });
+                let details = match proto {
+                    WireProtocol::Gemini => json!([object]),
+                    _ => object,
+                };
+                assert_eq!(v["error"]["details"], details, "proto={proto:?} msg={msg}");
+            }
+        }
+
+        // Non-refusal errors do not get synthetic details
+        let other = make_err(400, "invalid_request_error", "bad param");
+        let (_, v_other) = parse_body(write_error_as(WireProtocol::Anthropic, &other));
+        assert!(v_other["error"].get("details").is_none());
+
+        // Explicit details override works
+        let err = make_err(400, "refusal_guard", "generic message");
+        let explicit = json!({ "blocked_by": "device", "retryable": false });
+        let (_, v_exp) = parse_body(write_error_as_with_details(
+            WireProtocol::Anthropic,
+            &err,
+            Some(&explicit),
+        ));
+        assert_eq!(v_exp["error"]["details"]["blocked_by"], "device");
+
+        // Empty message on refusal_guard never produces an empty error message on any protocol
+        let empty_refusal = make_err(400, "refusal_guard", "   ");
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::OpenAiResponses,
+            WireProtocol::Gemini,
+        ] {
+            let (st, v) = parse_body(write_error_as(proto, &empty_refusal));
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let msg = v["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                !msg.trim().is_empty(),
+                "proto={proto:?} must not emit empty message on refusal_guard"
+            );
         }
     }
 }

@@ -169,7 +169,7 @@ export function NotifyAuditTable({
           </div>
         ) : (
           <div className='overflow-x-auto rounded-md border'>
-            <table className='w-full text-xs'>
+            <table className='m-cards w-full text-xs'>
               <caption className='sr-only'>发送记录</caption>
               <thead>
                 <tr className='border-b bg-muted/35 text-muted-foreground'>
@@ -207,10 +207,17 @@ export function NotifyAuditTable({
                         isActive ? 'bg-muted/50' : ''
                       }`}
                     >
-                      <td className='px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums'>
+                      <td
+                        data-label='时间'
+                        data-half
+                        className='px-3 py-2 whitespace-nowrap text-muted-foreground tabular-nums'
+                      >
                         {fmtExpiresAt(row.created_at)}
                       </td>
-                      <td className='max-w-[220px] truncate px-3 py-2 font-medium text-foreground'>
+                      <td
+                        data-m='head'
+                        className='max-w-[220px] truncate px-3 py-2 font-medium text-foreground'
+                      >
                         <button
                           type='button'
                           aria-expanded={isActive}
@@ -225,10 +232,16 @@ export function NotifyAuditTable({
                           {row.title || row.event_type}
                         </button>
                       </td>
-                      <td className='px-2.5 py-2 text-muted-foreground uppercase tabular-nums'>
+                      <td
+                        data-label='级别'
+                        className='px-2.5 py-2 text-muted-foreground uppercase tabular-nums'
+                      >
                         {row.severity}
                       </td>
-                      <td className='px-2.5 py-2 whitespace-nowrap'>
+                      <td
+                        data-m='end'
+                        className='px-2.5 py-2 whitespace-nowrap'
+                      >
                         <StatusMark
                           tone={{
                             key: `dec-${row.id}`,
@@ -238,10 +251,17 @@ export function NotifyAuditTable({
                           variant='pill'
                         />
                       </td>
-                      <td className='max-w-[280px] truncate px-3 py-2 text-muted-foreground'>
+                      <td
+                        data-m='full'
+                        data-label='原因'
+                        className='max-w-[280px] truncate px-3 py-2 text-muted-foreground'
+                      >
                         {row.error_message || row.reason || '—'}
                       </td>
-                      <td className='px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums'>
+                      <td
+                        data-label='耗时'
+                        className='px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums'
+                      >
                         {row.latency_ms == null ? '—' : `${row.latency_ms}ms`}
                       </td>
                     </tr>

@@ -65,10 +65,6 @@ pub trait RoutingHooks: Send + Sync {
     fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
-    /// `getCragZombieGuard()?.setConfig(crag_zombie_guard)`.
-    fn crag_zombie_guard(&self, _cfg: &Value) {}
-    /// `getDeadSlotReaper()?.setConfig(dead_slot_reap)`.
-    fn dead_slot_reap(&self, _cfg: &Value) {}
     /// `configureSlotCapacity(slot_capacity)`.
     fn slot_capacity(&self, _cfg: &Value) {}
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
@@ -109,11 +105,6 @@ pub trait RoutingHooks: Send + Sync {
     }
     /// `notifySchedulerTelemetry()` after a successful save.
     fn scheduler_telemetry(&self) {}
-    /// `ensureRedaction(draft)` before the write (the kin-redact helper; `Err(code, message)`
-    /// rejects the save like Node's throw).
-    async fn ensure_redaction(&self, _redaction: &Value) -> Result<(), (String, String)> {
-        Ok(())
-    }
     fn routing_version(&self) -> Option<u64> {
         None
     }
@@ -174,10 +165,18 @@ fn catalogs() -> &'static Value {
 }
 
 impl RoutingRuntime {
+    // Startup may fall back to the raw gateway snapshot when migration fails.
+    fn panel_document(mut doc: Value) -> Arc<Value> {
+        if let Some(gemini) = doc.get_mut("gemini").and_then(Value::as_object_mut) {
+            gemini.shift_remove("official_forward");
+        }
+        Arc::new(doc)
+    }
+
     pub fn new(path: PathBuf, doc: Value, hooks: Arc<dyn RoutingHooks>) -> Self {
         Self {
             path,
-            doc: parking_lot::RwLock::new(Arc::new(doc)),
+            doc: parking_lot::RwLock::new(Self::panel_document(doc)),
             hooks,
             queue: tokio::sync::Mutex::new(()),
             usage: None,
@@ -205,7 +204,7 @@ impl RoutingRuntime {
         if let Some(n) = &self.notify {
             n.set_config(doc.get("notify").unwrap_or(&Value::Null));
         }
-        *self.doc.write() = Arc::new(doc);
+        *self.doc.write() = Self::panel_document(doc);
     }
 
     pub fn apply_log(&self) -> Vec<Value> {
@@ -237,8 +236,9 @@ impl RoutingRuntime {
                 applied &= snapshot.version == version;
             }
             applied &= if wait {
+                let expected = config::with_gateway_gemini(doc, &snapshot.raw);
                 vm2_core::routing::serialize_routing(&snapshot.raw)
-                    == vm2_core::routing::serialize_routing(doc)
+                    == vm2_core::routing::serialize_routing(&expected)
             } else {
                 tokio::fs::read(&self.path)
                     .await
@@ -256,6 +256,13 @@ impl RoutingRuntime {
         config::fill_effective_settings(data, effective, self.max_body_bytes);
         data["routing_version"] = json!(snapshot.as_ref().map(|s| s.version));
         data["vendors"] = loaded.cloned().unwrap_or(Value::Null);
+        // Only the retention keys, with defaults filled the way cleanup reads them.
+        let evidence = crate::p5::EvidenceStore::normalize_evidence_config(&doc["evidence"], None);
+        data["evidence"] = validate::EVIDENCE_RETENTION
+            .iter()
+            .map(|&(key, ..)| (key.to_owned(), evidence[key].clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         for name in vendors::NAMES {
             let policy = &data["vendors"][name]["redaction"];
             let enabled = policy["enabled"] == true;
@@ -433,7 +440,7 @@ impl RoutingRuntime {
         if !apply {
             let mut doc = cur.clone();
             doc["capacity_defaults"] = next.clone();
-            vm2_core::routing::persist_routing(&self.path, &doc).map_err(|err| {
+            config::persist_panel_routing(&self.path, &doc).map_err(|err| {
                 tracing::warn!(error = %err, "capacity defaults write failed");
                 reject(503, "routing_persist_failed", "套餐默认值保存失败")
             })?;
@@ -479,6 +486,7 @@ impl RoutingRuntime {
             validate::anthropic(&body)?;
             validate::quota(&body, prop(Some(&cur), "quota"))?;
             validate::logging(&body, prop(Some(&cur), "logging"))?;
+            validate::evidence(&body)?;
             validate::redaction(&body)?;
             Ok(())
         })();
@@ -601,12 +609,23 @@ impl RoutingRuntime {
                 ));
             }
         }
+        if plain_object(fo).is_some_and(|m| m.contains_key("max_request_mib")) {
+            let mib = prop(fo, "max_request_mib");
+            let ok = int_of(mib).is_some_and(|n| (8.0..=128.0).contains(&n));
+            if !ok {
+                return Err(validate::bad(
+                    "invalid_failover_max_request_mib",
+                    "请求体上限必须为 8–128 的整数 MiB",
+                ));
+            }
+        }
         validate::notify(body)?;
         validate::websocket(body)?;
         validate::gemini(body)?;
         validate::anthropic(body)?;
         validate::quota(body, prop(c, "quota"))?;
         validate::logging(body, prop(c, "logging"))?;
+        validate::evidence(body)?;
         if let Some(compat) = prop(b, "compatibility").filter(|v| truthy(Some(v))) {
             let p = validate::craggemini_inbound(compat);
             if !p.is_empty() {
@@ -636,7 +655,7 @@ impl RoutingRuntime {
             Some(&vendors::project(&cur, "anthropic")),
             self.stream_idle_fallback_ms,
         );
-        let prev_bytes = vm2_core::config::max_request_bytes(c, 32.0 * 1024.0 * 1024.0);
+        let prev_bytes = vm2_core::config::inbound_body_limit(c, self.max_body_bytes);
         let prev_interval = telemetry_upload_interval(&cur);
         let prev_audit = telemetry_audit_retention_days(&cur);
         let prev_default_enabled = is_true(prop(prop(c, "telemetry"), "default_enabled"));
@@ -723,8 +742,10 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
-            if cpm.contains_key("claude_code_only") && !cpm.contains_key("claude_client_policy") {
-                nc.remove("claude_client_policy");
+            // Keep explicit `claude_client_policy` intact when a legacy caller only patches `claude_code_only`.
+            // Conversely, an explicit `claude_client_policy` update supersedes the legacy boolean key.
+            if let Some(pol) = cpm.get("claude_client_policy").and_then(Value::as_str) {
+                set(&mut nc, "claude_code_only", Value::Bool(pol != "off"));
             }
             if let Some(patch) = cpm.get("min_max_tokens") {
                 let limits = config::merge_min_max_tokens(
@@ -952,7 +973,19 @@ impl RoutingRuntime {
                 Value::Object(config::normalize_logging_config(&Value::Object(m))),
             );
         }
-        let touches_redaction = next_redaction.is_some();
+        if let Some(patch) = prop(b, "evidence").and_then(|v| plain_object(Some(v))) {
+            let mut block = spread(draft.get("evidence"));
+            let mut changed = false;
+            for (key, ..) in validate::EVIDENCE_RETENTION {
+                if let Some(v) = patch.get(key) {
+                    set(&mut block, key, v.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                draft.insert("evidence".into(), Value::Object(block));
+            }
+        }
         if let Some(r) = next_redaction {
             draft.insert("redaction".into(), r);
         }
@@ -989,31 +1022,8 @@ impl RoutingRuntime {
             std::fs::create_dir_all(dir)
                 .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
         }
-        // Only the redaction helper can change before commit. Replaying other hooks on
-        // rejection would advance the routing version and override the startup log mode.
-        let write = async {
-            if touches_redaction {
-                self.hooks
-                    .ensure_redaction(&next["redaction"])
-                    .await
-                    .map_err(|(code, msg)| validate::bad(&code, msg))?;
-            }
-            let text = vm2_core::routing::serialize_routing(&next);
-            vm2_core::routing::atomic_write(&self.path, text.as_bytes(), 0o600)
-                .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))
-        };
-        if let Err(err) = write.await {
-            if touches_redaction
-                && self
-                    .hooks
-                    .ensure_redaction(&cur["redaction"])
-                    .await
-                    .is_err()
-            {
-                tracing::warn!("failed to restore redaction after rejected routing save");
-            }
-            return Err(err);
-        }
+        config::persist_panel_routing(&self.path, &next)
+            .map_err(|e| validate::bad("routing_persist_failed", e.to_string()))?;
         *self.doc.write() = Arc::new(next.clone());
         Ok(self
             .hot_apply(
@@ -1070,14 +1080,6 @@ impl RoutingRuntime {
             h.warmup(&r["warmup"]);
             self.record("warmup", r["warmup"].clone());
         }
-        if present("crag_zombie_guard") {
-            h.crag_zombie_guard(&r["crag_zombie_guard"]);
-            self.record("crag_zombie_guard", r["crag_zombie_guard"].clone());
-        }
-        if present("dead_slot_reap") {
-            h.dead_slot_reap(&r["dead_slot_reap"]);
-            self.record("dead_slot_reap", r["dead_slot_reap"].clone());
-        }
         if present("notify") {
             if let Some(n) = &self.notify {
                 n.set_config(&r["notify"]);
@@ -1101,7 +1103,7 @@ impl RoutingRuntime {
             self.stream_idle_fallback_ms,
         ) != prev_idle;
         let bytes_changed =
-            vm2_core::config::max_request_bytes(rv, 32.0 * 1024.0 * 1024.0) != prev_bytes;
+            vm2_core::config::inbound_body_limit(rv, self.max_body_bytes) != prev_bytes;
         let audit_changed = telemetry_audit_retention_days(r) != prev_audit;
         let interval_changed = telemetry_upload_interval(r) != prev_interval;
         let compat_touches = plain_object(prop(b, "compatibility")).is_some_and(|m| {
@@ -1111,6 +1113,8 @@ impl RoutingRuntime {
                 "crag_persona_preset",
                 "cch_enabled",
                 "cc_entrypoint",
+                "thinking_display",
+                "auto_compact_window",
             ]
             .iter()
             .any(|k| m.contains_key(*k))
@@ -1214,7 +1218,14 @@ impl RoutingRuntime {
                             | "side_request_block_list"
                     )
                 })
-            });
+            })
+            || body
+                .pointer("/vendors/google/session")
+                .and_then(Value::as_object)
+                .is_some_and(|m| {
+                    m.keys()
+                        .any(|k| matches!(k.as_str(), "enabled" | "session_ttl_seconds"))
+                });
         let gemini_sync = if gem_touches || host_patch {
             let res = h.gemini_apply(&gemini_policy_with_mode).await;
             let v = match res {
@@ -1514,6 +1525,53 @@ mod tests {
             .await
             .unwrap();
         assert!(reloaded.view().await["data"]["logging"]["debug_body_chars"].is_null());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn evidence_retention_round_trips_and_rejects_values_cleanup_would_skip() {
+        let path = std::env::temp_dir().join(format!("vm2-evidence-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(
+            path.clone(),
+            json!({"evidence":{"pin_days":45}}),
+            Arc::new(NoRoutingHooks),
+        );
+        assert_eq!(
+            rt.view().await["data"]["evidence"],
+            json!({"refusal_retain_days":30,"snapshot_retain_days":7,"max_total_mb":10240})
+        );
+        let want = json!({"refusal_retain_days":90,"snapshot_retain_days":7,"max_total_mb":2048});
+        let saved = rt
+            .put(json!({"evidence":{"refusal_retain_days":90,"max_total_mb":2048,"enabled":false}}))
+            .await
+            .unwrap();
+        assert_eq!(saved["evidence"], want);
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        assert_eq!(reloaded.view().await["data"]["evidence"], want);
+        assert_eq!(
+            reloaded.current()["evidence"],
+            json!({"pin_days":45,"refusal_retain_days":90,"max_total_mb":2048})
+        );
+
+        let stored = std::fs::read(&path).unwrap();
+        for invalid in [
+            json!(false),
+            json!({"refusal_retain_days":0}),
+            json!({"refusal_retain_days":366}),
+            json!({"snapshot_retain_days":31}),
+            json!({"snapshot_retain_days":3.5}),
+            json!({"max_total_mb":63}),
+            json!({"max_total_mb":1_048_577}),
+            json!({"max_total_mb":"2048"}),
+        ] {
+            let err = reloaded
+                .put(json!({ "evidence": invalid }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400, "{invalid}");
+            assert_eq!(err.body["error"]["code"], "invalid_evidence_config");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2049,10 +2107,17 @@ mod tests {
         rt.put(json!({"vendors":{"anthropic":{"scheduler":{"strategy":"cache_first"}}}}))
             .await
             .unwrap();
+        rt.put(
+            json!({"vendors":{"google":{"session":{"enabled":false,"session_ttl_seconds":900}}}}),
+        )
+        .await
+        .unwrap();
         let applies = hooks.applies.lock().unwrap();
-        assert_eq!(applies.len(), 1);
+        assert_eq!(applies.len(), 2);
         assert_eq!(applies[0]["pool"]["strategy"], "fill");
         assert_eq!(applies[0]["attach_native_side_requests"], false);
+        assert_eq!(applies[1]["sticky"]["enabled"], false);
+        assert_eq!(applies[1]["sticky"]["ttl_seconds"], 900);
         assert!(hooks.broadcasts.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

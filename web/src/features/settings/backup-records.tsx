@@ -158,7 +158,7 @@ export function BackupRecords() {
           </p>
         )
       ) : (
-        <Table>
+        <Table className='m-cards'>
           <caption className='sr-only'>备份记录列表</caption>
           <TableHeader>
             <TableRow>
@@ -185,11 +185,13 @@ export function BackupRecords() {
               const missingFile = statusOk && b.file_exists !== true
               return (
                 <TableRow key={b.id}>
-                  <TableCell className='font-mono text-xs'>{b.id}</TableCell>
-                  <TableCell className='text-xs'>
+                  <TableCell data-m='head' className='font-mono text-xs'>
+                    {b.id}
+                  </TableCell>
+                  <TableCell data-label='类型' className='text-xs'>
                     {backupKindLabel(b.kind)}
                   </TableCell>
-                  <TableCell className='text-xs'>
+                  <TableCell data-label='引擎 / 格式' className='text-xs'>
                     {formatBadge ? (
                       <Badge
                         variant={crossEngine ? 'destructive' : 'outline'}
@@ -201,13 +203,16 @@ export function BackupRecords() {
                       <span className='text-muted-foreground'>—</span>
                     )}
                   </TableCell>
-                  <TableCell className='text-xs tabular-nums'>
+                  <TableCell data-label='时间' className='text-xs tabular-nums'>
                     {fmtExpiresAt(b.created_at)}
                   </TableCell>
-                  <TableCell className='font-mono text-xs tabular-nums'>
+                  <TableCell
+                    data-label='大小'
+                    className='font-mono text-xs tabular-nums'
+                  >
                     {sizeValue != null ? fmtBytes(sizeValue) : '—'}
                   </TableCell>
-                  <TableCell className='space-y-1'>
+                  <TableCell data-m='end' className='space-y-1'>
                     <Badge
                       variant={
                         statusOk && !missingFile ? 'secondary' : 'destructive'
@@ -226,7 +231,10 @@ export function BackupRecords() {
                       </p>
                     ) : null}
                   </TableCell>
-                  <TableCell className='space-x-1 text-right whitespace-nowrap'>
+                  <TableCell
+                    data-m='full'
+                    className='space-x-1 text-right whitespace-nowrap max-md:space-x-2'
+                  >
                     <Button
                       size='sm'
                       variant='outline'

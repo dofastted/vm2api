@@ -1466,7 +1466,7 @@ mod tests {
     }
 
     /// The promoted standby must pick up what the outgoing leader flushed to PostgreSQL. Uses a live PG when
-    /// `VM2API_TEST_PG_URL` / `TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
+    /// `VM2API_TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
     /// skipped like the PG-backed tests in `wiring.rs`.
     #[tokio::test]
     async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
@@ -1474,12 +1474,7 @@ mod tests {
         use gateway_store::{StoreDatabase, build_pg_pool};
         use scheduler_proto::{ModelFamily, StickyQuery, StickyScopeKind};
 
-        let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
-            .ok()
-            .or_else(|| std::env::var("TEST_PG_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(base_pg) = gateway_store::test_pg_url() else {
             return;
         };
         let schema = format!(

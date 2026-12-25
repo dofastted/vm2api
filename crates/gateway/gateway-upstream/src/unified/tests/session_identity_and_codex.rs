@@ -41,7 +41,6 @@ fn claude_progress_labels_fork_only_the_current_verified_agent_instruction() {
             api_key: ApiKeyAuthRecord::default(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let mut facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
             .unwrap()
@@ -113,6 +112,11 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
         {"type":"text","text":previous},
         {"type":"text","text":"<total_tokens>12 tokens left</total_tokens>"}
     ]);
+    // The same complete template is what exempts a refusal from being written back.
+    for body in [&transcript, &reminder, &tool_history] {
+        assert!(request_prep::is_verified_client_background(body, true));
+        assert!(!request_prep::is_verified_client_background(body, false));
+    }
     // With client restrictions off the legacy verifier can miss a beta-less
     // label. Use the parsed origin as-is, without injecting an admission tier.
     let unverified = resolve(&label, false, "agent1", false);
@@ -182,6 +186,10 @@ Bad (branch name): "Analyzed adam/background-summary branch diff""#;
     ] {
         transcript["messages"][2]["content"] = content;
         ordinary(&transcript);
+        assert!(!request_prep::is_verified_client_background(
+            &transcript,
+            true
+        ));
     }
 }
 
@@ -207,7 +215,6 @@ fn responses_parent_requires_codex_cli_identity() {
             api_key: ApiKeyAuthRecord::default(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
             .unwrap()
@@ -251,7 +258,6 @@ fn codex_turn_identity(
         api_key: ApiKeyAuthRecord::default(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let facts = parse_inbound_normalized(&ctx.endpoint_kind, &ctx.raw_body, &ctx.headers)
         .unwrap()
@@ -448,7 +454,6 @@ pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let anth_facts =
         gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
@@ -494,7 +499,6 @@ pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_
         api_key,
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let gem_facts = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
     let gem_res = resolve_unified_scheduler_identity(
@@ -653,7 +657,6 @@ pub(super) fn bug_q4_unified_identity_exempts_official_auxiliary_and_side_calls_
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let mut aux_facts =
         gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-haiku-4-5", false);
@@ -1121,7 +1124,6 @@ pub(super) fn previous_response_store_chains_root_session_and_unified_identity_h
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let ctx_empty = make_ctx(HeaderMap::new());
     let f_h = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-4-hydrogen", true);
@@ -1670,7 +1672,6 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
             api_key: ant_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         runner.execute_unified(ctx)
     };
@@ -1783,7 +1784,6 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
             api_key: gem_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         runner.execute_unified(ctx)
     };
@@ -2121,7 +2121,6 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2218,7 +2217,6 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2245,7 +2243,6 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2526,7 +2523,6 @@ fn codex_audio_request(
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -2576,7 +2572,6 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
     let run = |ctx| async {
@@ -3100,7 +3095,6 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3138,7 +3132,6 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3175,7 +3168,6 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4122,7 +4114,6 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4156,7 +4147,6 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4184,7 +4174,6 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4451,7 +4440,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     hdrs.insert("originator", "codex-tui".parse().unwrap());
     hdrs.insert(
         http::header::USER_AGENT,
-        "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+        "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
             .parse()
             .unwrap(),
     );
@@ -4501,7 +4490,6 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
     };
     for attempt in 0..=usize::from(truncate_first) {
@@ -4590,7 +4578,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     );
     assert_eq!(
         sent_hdrs.get("version").map(String::as_str),
-        Some("0.177.4")
+        Some("0.180.0")
     );
     let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
     assert!(tm_hdr.is_ascii());
@@ -5083,7 +5071,6 @@ async fn unknown_file_ids_still_reach_api_endpoints() {
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();

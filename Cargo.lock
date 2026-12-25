@@ -2631,16 +2631,26 @@ name = "proxy-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
  "futures-util",
+ "gateway-upstream",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "proxy-core",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "socket2 0.6.5",
+ "subtle",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -4568,6 +4578,7 @@ dependencies = [
 name = "vm2-slotjobs"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "parking_lot",
  "serde_json",
  "tokio",

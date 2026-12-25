@@ -109,17 +109,72 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Same wording as `CLIENT_POOL_*_MESSAGE` in `src/lib/core/errors.mjs`.
-pub(super) const CLIENT_POOL_UNAVAILABLE_MESSAGE: &str = "号池当前没有可用账号";
+/// The one client wording for "the pool cannot take this request right now". Same text as
+/// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
+pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
 
-pub(crate) const CLIENT_POOL_RATE_LIMITED_MESSAGE: &str = "号池账号均被上游限流，稍后再试";
+/// Cooldown expiry can be days away; clients must not sleep that long.
+const BUSY_RETRY_AFTER_MAX_SEC: u64 = 60;
+
+/// `429 pool_overloaded`: replaces every internal capacity / account-pool error in client replies.
+/// Usage logs keep the original code and explain.
+pub fn pool_busy_canonical() -> CanonicalStreamError {
+    CanonicalStreamError {
+        code: CompactString::const_new("pool_overloaded"),
+        message: CLIENT_POOL_BUSY_MESSAGE.to_owned(),
+        status: 429,
+        retryable: true,
+        is_context_length_exceeded: false,
+    }
+}
+
+/// `Some(retry_after_sec)` when the scheduler could not give the request an execution position.
+/// Authorization, bad-request and unsupported-model rejections keep their own answers.
+pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> Option<u64> {
+    use scheduler_proto::ScheduleError as E;
+    match sched_err {
+        E::PoolExhausted { explain, .. }
+            if !explain.excluded.is_empty()
+                && explain.order.is_empty()
+                && explain
+                    .excluded
+                    .iter()
+                    .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported) =>
+        {
+            None
+        }
+        E::PoolExhausted { .. }
+        | E::PoolQueueFull { .. }
+        | E::SessionQueueFull
+        | E::SessionQueueTimeout
+        | E::SessionInFlight
+        | E::NodeBusy { .. }
+        | E::SessionNodeBusy { .. }
+        | E::NotBootstrapped
+        | E::ConfigVersionTimeout { .. } => Some(
+            sched_err
+                .retry_after_sec()
+                .unwrap_or(1)
+                .clamp(1, BUSY_RETRY_AFTER_MAX_SEC),
+        ),
+        _ => None,
+    }
+}
 
 /// An explicit upstream content-policy refusal (usage policy, content filter, "unable to
 /// respond") judges the prompt, not the account. It keeps its request-level handling even when
 /// it arrives with a 403 that the status-only classifier files under `AuthError`.
 pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
+    if canonical.code.as_str() == "refusal_guard" {
+        return true;
+    }
+    let check_status = if canonical.status == 403 {
+        400
+    } else {
+        canonical.status
+    };
     gateway_risk::pre_dispatch::classify_upstream_400_error(
-        canonical.status,
+        check_status,
         Some(canonical.code.as_str()),
         canonical.message.as_str(),
         None,
@@ -413,7 +468,7 @@ impl PendingAttemptFailure {
 
     /// What the client sees when this failure ends the request. Account-side failures (ban,
     /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
-    /// accounts, not the request, so the client gets a generic pool error; the upstream text stays
+    /// accounts, not the request, so the client gets the pool-busy answer; the upstream text stays
     /// in usage logs and failure reports.
     pub(super) fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
@@ -428,25 +483,15 @@ impl PendingAttemptFailure {
         ) {
             return std::borrow::Cow::Borrowed(c);
         }
-        let (status, code, message) = if matches!(
+        if matches!(
             self.error_class,
             ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted
-        ) {
-            (429, "pool_rate_limited", CLIENT_POOL_RATE_LIMITED_MESSAGE)
-        } else if is_account_side_failure_class(self.error_class)
+        ) || is_account_side_failure_class(self.error_class)
             || c.code.as_str() == "crag_license_denied"
         {
-            (503, "pool_unavailable", CLIENT_POOL_UNAVAILABLE_MESSAGE)
-        } else {
-            return std::borrow::Cow::Borrowed(c);
-        };
-        std::borrow::Cow::Owned(CanonicalStreamError {
-            code: CompactString::const_new(code),
-            message: message.to_owned(),
-            status,
-            retryable: c.retryable,
-            is_context_length_exceeded: false,
-        })
+            return std::borrow::Cow::Owned(pool_busy_canonical());
+        }
+        std::borrow::Cow::Borrowed(c)
     }
 
     pub(super) fn with_sse_timeout_signature(
@@ -1379,16 +1424,10 @@ pub(super) fn desensitized_capacity_exhausted_response(
     if panel_diagnostics {
         return write_error_as(inbound_proto, fallback_canonical);
     }
-    let retry_sec = retry_after_sec.unwrap_or(5).max(1);
-    let canonical = CanonicalStreamError {
-        code: CompactString::const_new("pool_capacity_exhausted"),
-        message: "All candidate upstream capacity is currently saturated; please retry shortly."
-            .to_owned(),
-        status: 503,
-        retryable: true,
-        is_context_length_exceeded: false,
-    };
-    let mut rendered = write_error_as(inbound_proto, &canonical);
+    let retry_sec = retry_after_sec
+        .unwrap_or(5)
+        .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
+    let mut rendered = write_error_as(inbound_proto, &pool_busy_canonical());
     if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
         rendered.headers.insert(http::header::RETRY_AFTER, val);
     }
@@ -1564,7 +1603,7 @@ pub(super) fn render_pending_terminal_response(
     // Account-side failures (429 / quota / auth / ban) use the generic pool wording from
     // `client_canonical` (dev #92204cfb2, kept in step with `errors.mjs`). Only what that mapping
     // leaves verbatim and is still capacity exhaustion (529 overload, an upstream
-    // `pool_capacity_exhausted`) gets the #3755 desensitized 503 + Retry-After.
+    // `pool_capacity_exhausted`) gets the #3755 desensitized pool-busy 429 + Retry-After.
     let client = pending.client_canonical();
     let keeps_gateway_wording = is_explicit_policy_refusal(&pending.canonical)
         || matches!(
@@ -1582,12 +1621,15 @@ pub(super) fn render_pending_terminal_response(
             &pending.canonical,
         );
     }
-    let pool_rate_limited = client.code.as_str() == "pool_rate_limited";
+    let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
     // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
     // hammering a cooling pool.
-    if pool_rate_limited && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
-        let retry_sec = pending.retry_after_sec.unwrap_or(5).max(1);
+    if pool_busy && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
+        let retry_sec = pending
+            .retry_after_sec
+            .unwrap_or(5)
+            .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
         if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
             rendered.headers.insert(http::header::RETRY_AFTER, val);
         }
@@ -2211,6 +2253,22 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+pub(super) fn merge_gemini_lineage_telemetry_for_error(
+    attempt_details: &serde_json::Map<String, Value>,
+    existing_json: Option<String>,
+) -> Option<String> {
+    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+        return existing_json;
+    };
+    let mut map = existing_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(map)).ok()
+}
+
 pub(super) fn extract_readable_upstream_error(
     raw: &str,
     status: StatusCode,
@@ -2273,10 +2331,12 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
+    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
+    // conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace('`', "");
     status == StatusCode::BAD_REQUEST
-        && body_text
-            .to_ascii_lowercase()
-            .contains("invalid signature in thinking")
+        && lower.contains("invalid signature in thinking")
+        && !lower.contains("bound to a different conversation")
 }
 
 #[cfg(test)]

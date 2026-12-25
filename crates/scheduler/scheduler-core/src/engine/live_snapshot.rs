@@ -96,30 +96,52 @@ impl SchedulerEngine {
         // Until a VM claims a joint wait, display the child once on the first
         // verified parent in pool ID order. An unverified pool cannot consume it.
         let mut seen_tickets = std::collections::HashSet::new();
+        // The only VM that may take a queued request, `None` when there are several.
+        let mut sole_takers = HashMap::<u64, Option<NodeKey>>::new();
         let mut waiting_pools = self.pool_queues.waiting_pool_ids();
         waiting_pools.sort_unstable();
         for pool_id in waiting_pools {
             // Queue entries outlive topology changes. Leave the shared ticket
             // for another pool if this one has no row in the current snapshot.
-            if !snap.get_pool(&pool_id).is_some_and(|pool| {
+            let Some(pool) = snap.get_pool(&pool_id).filter(|pool| {
                 pool.members
                     .iter()
                     .any(|member| member.enabled && snap.get_node(&member.node_key).is_some())
-            }) {
+            }) else {
                 continue;
-            }
+            };
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
+                    if ticket.is_claimed() || ticket.tx.is_closed() {
+                        continue;
+                    }
                     if let Some(root) = &ticket.queued_root
-                        && !ticket.is_claimed()
-                        && !ticket.tx.is_closed()
                         && seen_tickets.insert(ticket.ticket_id)
                     {
                         *queued.entry(root.clone()).or_default() += 1;
                     }
+                    for member in &pool.members {
+                        if !snap
+                            .get_node(&member.node_key)
+                            .is_some_and(|node| ticket.accepts(pool, member, node))
+                        {
+                            continue;
+                        }
+                        let taker = sole_takers
+                            .entry(ticket.ticket_id)
+                            .or_insert_with(|| Some(member.node_key.clone()));
+                        if taker.as_ref() != Some(&member.node_key) {
+                            *taker = None;
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        let mut node_waiters = node_gate_waiters;
+        for node in sole_takers.into_values().flatten() {
+            *node_waiters.entry(node).or_default() += 1;
         }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
@@ -130,6 +152,7 @@ impl SchedulerEngine {
                 let mut queued_for = |key: &scheduler_proto::ScopedSessionKey| {
                     children.remove(key).unwrap_or(0) + queued.remove(key).unwrap_or(0)
                 };
+                let session_queue_depth = node_waiters.get(&cfg.node_key).copied().unwrap_or(0);
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
                 let max_subagents = cap.max_subagents_per_session;
@@ -168,6 +191,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
@@ -306,10 +330,7 @@ impl SchedulerEngine {
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: node_gate_waiters
-                            .get(&cfg.node_key)
-                            .copied()
-                            .unwrap_or(0),
+                        session_queue_depth,
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
                         sub_weight,
@@ -349,6 +370,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        None,
                         Some(&self.account_caps),
                         now,
                     );
@@ -379,7 +401,7 @@ impl SchedulerEngine {
                         max_primary_sessions: max_primary,
                         max_subagents_per_session: max_subagents,
                         sessions,
-                        session_queue_depth: 0,
+                        session_queue_depth,
                         recent_rpm: 0,
                         weight_tier,
                         sub_weight,

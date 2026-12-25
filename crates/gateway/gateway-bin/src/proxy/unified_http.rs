@@ -17,8 +17,7 @@ use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::ApiKeyAuthRecord;
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, UnifiedExecutionOutcome,
-    UnifiedRequestContext,
+    GatewayError, InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
@@ -53,6 +52,16 @@ pub(crate) fn localized_error_response(
         is_context_length_exceeded: false,
     };
     rendered_to_axum_response(write_error_as(proto, &canonical))
+}
+
+/// The pool-busy `429` in `proto`'s error envelope.
+pub(crate) fn pool_busy_response(proto: WireProtocol, retry_after_sec: u64) -> Response {
+    let canonical = gateway_upstream::pool_busy_canonical();
+    let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
+    if let Ok(val) = HeaderValue::from_str(&retry_after_sec.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 /// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
@@ -298,7 +307,14 @@ async fn handle_unified_http_inner(
             .get::<super::CredentialTiming>()
             .copied()
             .unwrap_or_default();
+        // This event runs after credential policy. Keep the router clock
+        // separate so delayed auth isn't counted as socket backlog.
+        let route_to_http_us = req
+            .extensions()
+            .get::<super::IngressStart>()
+            .map(|start| start.0.elapsed().as_micros() as u64);
         tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            route_to_http_us,
             credentials_us = timing.checked_us, lookup_us = timing.lookup_us,
             presented = timing.presented, lookups = timing.lookups);
     }
@@ -511,7 +527,6 @@ async fn handle_unified_http_inner(
         api_key,
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
-        enabled_platforms: EnabledTargetPlatforms::all(),
     });
     let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
         Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
@@ -573,7 +588,16 @@ async fn handle_unified_http_inner(
         )
         .await
         {
-            Ok(Ok(permit)) => permit,
+            Ok(Ok(permit)) => {
+                // This permit has its own token. An earlier combined admission
+                // was refused, voided or never sent. Record which one is live.
+                if tracing::enabled!(target: "gateway_dispatch::permit_fallback", tracing::Level::DEBUG)
+                {
+                    let lease_digest = gateway_store::sha256_hex(permit.slot_token.as_bytes());
+                    tracing::debug!(target: "gateway_dispatch::permit_fallback", request_id = %req_id, %lease_digest);
+                }
+                permit
+            }
             Ok(Err(resp)) => {
                 if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(
@@ -682,6 +706,9 @@ async fn handle_unified_http_inner(
             )
             .await
     };
+    // Scope the execution future itself so the keepalive task also passes
+    // admission ownership to its board grants, even on an early disconnect.
+    let (conc_permit, exec) = crate::execution::with_admission(conc_permit, exec);
     let result = match keepalive_plan {
         None => exec.await,
         Some(plan) => {
@@ -692,6 +719,7 @@ async fn handle_unified_http_inner(
                 user_agent: keepalive_user_agent,
                 pool_binding_mode,
                 is_explicit_gap,
+                panel_diagnostics,
             };
             let finish = move |res: Result<
                 Result<UnifiedExecutionOutcome, GatewayError>,
@@ -752,8 +780,13 @@ async fn handle_unified_http_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
-            let (canonical, retry_after) =
-                unified_error_canonical(dp, pool_binding_mode, is_explicit_gap, e);
+            let (canonical, retry_after) = unified_error_canonical(
+                dp,
+                pool_binding_mode,
+                is_explicit_gap,
+                panel_diagnostics,
+                e,
+            );
             let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             if let Some(sec) = retry_after {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
@@ -770,6 +803,7 @@ fn unified_error_canonical(
     dp: &GatewayDataPlane,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
     err: GatewayError,
 ) -> (CanonicalStreamError, Option<u64>) {
     match err {
@@ -788,6 +822,20 @@ fn unified_error_canonical(
             None,
         ),
         GatewayError::Schedule(sched_err) => {
+            // Panel diagnostics keep the raw scheduler error. A strict Google AI Plan pool keeps
+            // its configuration hint below.
+            if !panel_diagnostics
+                && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                && !(is_explicit_gap
+                    && crate::google_ai_plan_routes::strict_pool_google_ai_plan_exhausted_hint(
+                        dp,
+                        pool_binding_mode,
+                        &sched_err,
+                    )
+                    .is_some())
+            {
+                return (gateway_upstream::pool_busy_canonical(), Some(sec));
+            }
             let is_model_unsupported = matches!(
                 &sched_err,
                 scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
@@ -868,6 +916,7 @@ struct PreCommitErrorCtx {
     user_agent: String,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
 }
 
 impl PreCommitErrorCtx {
@@ -926,6 +975,7 @@ impl PreCommitErrorCtx {
                     &self.dp,
                     self.pool_binding_mode,
                     self.is_explicit_gap,
+                    self.panel_diagnostics,
                     e,
                 );
                 self.sse_error(canonical)

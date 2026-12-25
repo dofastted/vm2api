@@ -84,8 +84,9 @@ ok() { echo -e "${GREEN}[成功]${NC} $*"; }
 warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
+# Open it: without a controlling terminal /dev/tty still exists with rw bits, only open() fails.
 is_interactive() {
-  [ -e /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+  (: <>/dev/tty) 2>/dev/null
 }
 
 semver_ge() {
@@ -126,11 +127,42 @@ resolve_host_data_dir() {
   echo "${INSTALL_DIR}/data"
 }
 
+# The SQLite file on the host: the one .env's KIN_DB_PATH names, else data/kin.db. KIN_DB_PATH reaches
+# the container through env_file and is a path inside it (old releases ran in /opt/vm2api). KIN_DATA_DIR
+# in .env does not reach the container, because every release's compose file sets it.
+resolve_host_sqlite_file() {
+  local data_dir path
+  data_dir="$(resolve_host_data_dir "${1:-}")"
+  path="$(env_get KIN_DB_PATH)"
+  case "$path" in
+    "") ;;
+    /opt/vm2api/*) path="${data_dir%/data}/${path#/opt/vm2api/}" ;;
+    /*) ;;
+    *) path="${data_dir%/data}/${path#./}" ;;
+  esac
+  if [ -n "$path" ] && [ -f "$path" ]; then
+    echo "$path"
+  else
+    echo "${data_dir}/kin.db"
+  fi
+}
+
+# For messages: the file found on the host and the KIN_DB_PATH that names it.
+sqlite_db_label() {
+  local db custom
+  db="$(resolve_host_sqlite_file "${1:-}")"
+  custom="$(env_get KIN_DB_PATH)"
+  [ -f "$db" ] || db=""
+  echo "${db}${custom:+${db:+，}KIN_DB_PATH=${custom}}"
+}
+
 has_unmigrated_sqlite() {
-  local mode="${1:-}" data_dir driver
-  data_dir="$(resolve_host_data_dir "$mode")"
-  [ -f "${data_dir}/kin.db" ] || return 1
+  local mode="${1:-}" driver
   driver="$(env_get VM2API_DB_DRIVER)"
+  if [ ! -f "$(resolve_host_sqlite_file "$mode")" ]; then
+    # Still configured for SQLite, at a KIN_DB_PATH the host cannot see.
+    { [ "$driver" = sqlite ] || [ "$driver" = sqlite3 ]; } && [ -n "$(env_get KIN_DB_PATH)" ] || return 1
+  fi
   if [ "$driver" = "postgres" ]; then
     return 1
   fi
@@ -165,7 +197,7 @@ usage() {
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
   status               当前版本、容器、数据库引擎、探活
-  db-migrate           将现有 SQLite 数据库平滑迁移替换为 PostgreSQL（调用 replace-db-to-pg.sh）
+  db-migrate           本版不能迁移 SQLite，只打印两步升级命令（调用 replace-db-to-pg.sh）
   db-status            查看当前数据库引擎、PG/Redis 容器与迁移状态
   db-rollback          一键回滚回原 SQLite 配置并重启控制面
   uninstall            停控制面（默认保留 .env / vms / data）
@@ -763,7 +795,7 @@ ensure_env() {
   env_set_if_empty VM2API_REDIS_STATE_PORT "6380" || true
 
   host_data_dir="$(resolve_host_data_dir "$mode")"
-  sqlite_db="${host_data_dir}/kin.db"
+  sqlite_db="$(resolve_host_sqlite_file "$mode")"
 
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
   # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
@@ -991,7 +1023,11 @@ IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
   docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
   deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
   config/claude-code-spec.json
-  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs"
+  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs
+  deploy/bluegreen/bg-deploy.sh deploy/bluegreen/bg-deploy.sh.bak
+  deploy/bluegreen/compose.bluegreen.yml deploy/bluegreen/compose.bluegreen.yml.bak
+  deploy/bluegreen/migration-guard.mjs deploy/bluegreen/migration-guard.mjs.bak
+  deploy/bluegreen/haproxy.cfg.example"
 
 image_upgrade_begin() {
   local f
@@ -1043,6 +1079,29 @@ image_upgrade_commit() {
   IMAGE_UPGRADE_SNAPSHOT=""
 }
 
+# Blue/green scripts belong to the release: the overlay has to match the image bg-deploy.sh
+# starts. Operator settings live in bluegreen/ and /etc/haproxy and are never written here.
+fetch_bluegreen_kit() {
+  local tag="$1" dir="${INSTALL_DIR}/deploy/bluegreen" name file
+  [ -d "$dir" ] || [ -f "${INSTALL_DIR}/bluegreen/active" ] || return 0
+  # Older releases ship only part of the kit or none of it; leave what is there.
+  semver_ge "$tag" v1.4.203 || return 0
+  mkdir -p "$dir"
+  for name in bg-deploy.sh compose.bluegreen.yml migration-guard.mjs; do
+    file="${dir}/${name}"
+    fetch_file "$tag" "deploy/bluegreen/${name}" "${file}.upstream"
+    if [ -f "$file" ] && ! cmp -s "$file" "${file}.upstream"; then
+      cp -p "$file" "${file}.bak"
+      warn "deploy/bluegreen/${name} 已换成 ${tag} 的版本（原文件备份为 ${name}.bak）"
+    fi
+    mv -f "${file}.upstream" "$file"
+    [ "$name" != bg-deploy.sh ] || chmod +x "$file"
+  done
+  # A template the operator may have edited in place: only supply it when missing.
+  [ -f "${dir}/haproxy.cfg.example" ] ||
+    fetch_file "$tag" deploy/bluegreen/haproxy.cfg.example "${dir}/haproxy.cfg.example"
+}
+
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
@@ -1091,6 +1150,7 @@ fetch_release_files() {
       exit 1
     fi
   fi
+  fetch_bluegreen_kit "$tag"
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
     "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/config"
 }
@@ -1818,7 +1878,13 @@ prepare_gemini_host() (
     err "Gemini 宿主目录必须由 root 拥有且不可由其他用户写入: ${host_dir}"
     return 1
   fi
-  local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
+  local host_egress="${host_dir}/bin/kin-egress"
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ] && [ ! -f "${staging}/deploy/payload.json" ] &&
+    ! fetch_gemini_host_file "$tag" "$mode" deploy/payload.json "${staging}/deploy/payload.json"; then
+    err "无法获取 ${tag} 的 deploy/payload.json；请检查网络或本地源码"
+    return 1
+  fi
+  local default_manifest_sha="" default_pubkey_sha=""
   if [ "$use_default" = 1 ]; then
     for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
       if [ ! -f "${staging}/${file}" ] && ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1846,16 +1912,11 @@ d = data.get("geminiDefaultLinuxAmd64") or {}
 assets = d.get("assets") or {}
 m = (assets.get("manifest.json") or {}).get("sha256") or ""
 p = (assets.get("crag-license-public.pem") or {}).get("sha256") or ""
-e = ""
-for f in data.get("files") or []:
-    if isinstance(f, dict) and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress":
-        e = f.get("sha256") or ""
-        break
 hex64 = lambda v: v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) else ""
-print(hex64(m), hex64(p), hex64(e))
+print(hex64(m), hex64(p))
 PY
     )" || pin_meta=""
-    read -r default_manifest_sha default_pubkey_sha pinned_egress_sha <<< "$pin_meta"
+    read -r default_manifest_sha default_pubkey_sha <<< "$pin_meta"
     # Verify that an existing CRAG installation actually trusts the pinned default issuer key
     # before treating it as default-managed; custom-signed payloads must never be overwritten.
     if [ "$installed" = 1 ] && [ -n "$default_pubkey_sha" ] &&
@@ -1940,17 +2001,11 @@ PY
   elif [ -n "$existing_public_key" ] && [ -f "$existing_public_key" ]; then
     public_key_path="$existing_public_key"
   fi
+  # The unit keeps the exit helper it points at; the host copy itself is brought to this
+  # release's pin below.
   local egress_path="${INSTALL_DIR}/bin/kin-egress"
-  if [ "$existing_egress" = "${host_dir}/bin/kin-egress" ] && [ -x "${host_dir}/bin/kin-egress" ] && [ ! -L "${host_dir}/bin/kin-egress" ]; then
-    if [ ! -x "$egress_path" ] || [ -L "$egress_path" ] ||
-      { [ -n "$pinned_egress_sha" ] && python3 - "${host_dir}/bin/kin-egress" "$egress_path" "$pinned_egress_sha" <<'PY'
-import hashlib, sys
-h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-raise SystemExit(0 if h(sys.argv[1]) == sys.argv[3] and h(sys.argv[2]) != sys.argv[3] else 1)
-PY
-      }; then
-      egress_path="${host_dir}/bin/kin-egress"
-    fi
+  if [ "$existing_egress" = "$host_egress" ] && [ -x "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    egress_path="$host_egress"
   fi
   local crag_host_dir="${crag_data_dir}/crag-gemini-subscription/public"
   sed -e "s|@INSTALL_DIR@/data/crag-gemini-subscription/public|${crag_host_dir}|g" \
@@ -2107,12 +2162,76 @@ PY
     fi
   fi
 
+  # Bring the host copy of the exit helper to this release's pin, taking the bytes from the
+  # install copy. Its previous file is kept beside it until the service has restarted.
+  local egress_prev=""
+  if [ -f "$host_egress" ] && [ ! -L "$host_egress" ]; then
+    if [ -e /var/lib/vm2api-gemini/maintenance.pending ] || [ -L /var/lib/vm2api-gemini/maintenance.pending ]; then
+      warn "Gemini 维护任务未完成；本次不更新宿主出口程序，请在面板恢复后重试 prepare-gemini"
+    else
+      local egress_rc=0
+      python3 - "${staging}/deploy/payload.json" "${INSTALL_DIR}/bin/kin-egress" "$host_egress" <<'PY' || egress_rc=$?
+import hashlib, json, os, sys, tempfile
+payload, source, target = sys.argv[1:]
+with open(payload, "rb") as handle:
+    files = json.load(handle).get("files") or []
+pins = [f for f in files if isinstance(f, dict)
+        and f.get("path") == "bin/kin-egress" and f.get("asset") == "kin-egress"]
+if len(pins) != 1:
+    raise SystemExit(3)
+
+def pinned(path):
+    try:
+        if os.path.islink(path):
+            return None
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    ok = len(data) == pins[0].get("size") and hashlib.sha256(data).hexdigest() == pins[0].get("sha256")
+    return data if ok else None
+
+if pinned(target) is not None:
+    os.chmod(target, 0o755)
+    raise SystemExit(0)
+data = pinned(source)
+if data is None:
+    raise SystemExit(3)
+previous = target + ".prev"
+if os.path.lexists(previous):
+    os.unlink(previous)
+fd, temporary = tempfile.mkstemp(prefix=".kin-egress.", dir=os.path.dirname(target))
+try:
+    with os.fdopen(fd, "wb") as handle:
+        os.fchmod(handle.fileno(), 0o755)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.link(target, previous)
+    os.replace(temporary, target)
+finally:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+raise SystemExit(10)
+PY
+      case "$egress_rc" in
+        0) ;;
+        10) egress_prev="${host_egress}.prev" ;;
+        3) warn "${INSTALL_DIR}/bin/kin-egress 与 ${tag} 的钉住值不符；保留 Gemini 宿主现有的出口程序；控制面换到新版本（蓝绿为 bg-deploy 接管）后请再执行 prepare-gemini" ;;
+        *) err "无法更新 Gemini 宿主出口程序 ${host_egress}"; return 1 ;;
+      esac
+    fi
+  fi
+
   local unit_backup=""
-  if [ -n "$swapped_old" ] && [ -f "$unit" ]; then
+  if { [ -n "$swapped_old" ] || [ -n "$egress_prev" ]; } && [ -f "$unit" ]; then
     unit_backup="${staging}/vm2api-gemini.service.prev"
     cp -p -- "$unit" "$unit_backup" || unit_backup=""
   fi
-  install -m 644 "${staging}/vm2api-gemini.service" "$unit" || return 1
+  if ! install -m 644 "${staging}/vm2api-gemini.service" "$unit"; then
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress"
+    return 1
+  fi
   if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
     if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
       python3 - "$swapped_old" "$current" <<'PY' || true
@@ -2127,17 +2246,22 @@ if libc.renameat2(-100, os.fsencode(old_dir), -100, os.fsencode(cur_dir), 2) != 
     os.rename(bak, old_dir)
 PY
       rm -rf -- "$swapped_old"
-      if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
-        install -m 644 "$unit_backup" "$unit" || true
-        systemctl daemon-reload || true
-        systemctl restart vm2api-gemini.service || true
-      fi
+    fi
+    [ -z "$egress_prev" ] || mv -f -- "$egress_prev" "$host_egress" || true
+    if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
+      install -m 644 "$unit_backup" "$unit" || true
+      systemctl daemon-reload || true
+      systemctl restart vm2api-gemini.service || true
     fi
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi
   if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
     rm -rf -- "$swapped_old"
+  fi
+  if [ -n "$egress_prev" ]; then
+    rm -f -- "$egress_prev"
+    ok "Gemini 宿主出口程序已按 ${tag} 更新"
   fi
 
   if [ -n "$source" ] || [ "$installed" = 1 ]; then
@@ -3003,11 +3127,11 @@ control_container() {
 refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
-  # slots, moves node slots onto a rebuilt slot image, then restarts
-  # kin-worker/kin-egress everywhere.
-  # A stale kin-egress can keep the old binary and its listen port after this
-  # refresh. Leaving that as a warning reports the upgrade done while the old
-  # exit is still serving traffic.
+  # slots, moves node slots onto a rebuilt slot image, then rebuilds this host's
+  # exit helpers that run an older program (Go, or an earlier Rust build), one at a
+  # time (each drops its connections once). A helper already current is not touched.
+  # A failed switch fails the refresh: reporting the upgrade done would hide an
+  # exit that no longer forwards.
   local -a OPS
   local container
   container="$(control_container)"
@@ -3015,7 +3139,7 @@ refresh_slot_services() {
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
   elif ! docker exec "$container" "${OPS[@]}"; then
-    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
+    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node，出口代理见报告中的 egress_refresh"
     exit 1
   fi
 }
@@ -3452,11 +3576,9 @@ resolve_sqlite_upgrade_choice() {
 
   # When target is >= PG_ONLY_MIN_VERSION and host still runs SQLite, require an explicit choice
   if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
-    local existing_pin=""
-    existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
     if is_interactive; then
       echo ""
-      warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      warn "检测到当前实例仍在使用 SQLite（$(sqlite_db_label "$mode")），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       echo "请选择本次更新方式："
       if [ "$bridge" = 1 ]; then
         echo "  [1] 迁移到 PostgreSQL 18 + Redis 8（推荐；先升到 ${SQLITE_MIGRATE_TAG} 完成迁移，再升到 ${target_tag}，这里只给出命令）"
@@ -3485,24 +3607,57 @@ resolve_sqlite_upgrade_choice() {
           exit 1
           ;;
       esac
-    elif [ -n "$existing_pin" ]; then
-      KEEP_SQLITE=1
-      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
-      UPGRADE_SQLITE_ACTION="keep_sqlite"
-      warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
-      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请分两步执行:"
-      sqlite_migrate_steps
-      return 0
     else
-      err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      err "检测到未迁移的 SQLite 数据库（$(sqlite_db_label "$mode")），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
       info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}（两步）:"
       sqlite_migrate_steps
       info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
       info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      [ -z "$(env_get VM2API_LEGACY_SQLITE_PIN)" ] || info "之前选择过保持 SQLite，要继续保持请加 --keep-sqlite。"
       exit 1
     fi
   fi
+}
+
+# $@ = a psql command. t once a migration or a control plane has written here, f on a blank or bare schema.
+pg_target_used() {
+  local out
+  out="$("$@" -tAc "select to_regclass('settings') is not null")" || return 1
+  [ "$out" != f ] || { echo f; return 0; }
+  [ "$out" = t ] || { echo "$out"; return 0; }
+  "$@" -tAc "select exists(select 1 from settings) or exists(select 1 from users) or exists(select 1 from api_keys)"
+}
+
+# Step 1 does not empty PostgreSQL. Over a used database the released migrator overwrites groups,
+# then fails with the control plane already stopped. Check before anything changes.
+require_unused_pg_target() {
+  local name user db names used="" started=0
+  if [ -n "$DATABASE_URL_ARG" ]; then
+    used="$(PGCONNECT_TIMEOUT=10 pg_target_used psql -X -w -d "$DATABASE_URL_ARG" 2>/dev/null)" && [[ $used == [tf] ]] ||
+      { warn "查不了外部 PostgreSQL 里有没有旧数据，继续迁移；目标库非空时会在停服后失败"; return 0; }
+  else
+    name="$(env_get VM2API_PG_CONTAINER_NAME)"; name="${name:-vm2api-postgres}"
+    user="$(env_get POSTGRES_USER)"; user="${user:-vm2api}"
+    db="$(env_get POSTGRES_DB)"; db="${db:-vm2api}"
+    names="$(docker ps -a --format '{{.Names}}')" || { err "查不出有没有 PostgreSQL 容器，已中止（未做任何改动）"; exit 1; }
+    grep -qxF "$name" <<<"$names" || return 0
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] && docker start "$name" >/dev/null; then
+      started=1
+    fi
+    for _ in $(seq 1 30); do
+      docker exec "$name" pg_isready -q -h 127.0.0.1 -U "$user" >/dev/null 2>&1 && break
+      sleep 2
+    done
+    used="$(pg_target_used docker exec "$name" psql -X -U "$user" -d "$db")" || used=""
+    [ "$started" = 0 ] || docker stop "$name" >/dev/null || warn "${name} 原本是停着的，请手动停掉"
+  fi
+  [ "$used" != f ] || return 0
+  [ "$used" = t ] || { err "查不出 ${name} 的数据库 ${db} 里有没有旧数据（原因见上），已中止（控制面未停，数据未改）"; exit 1; }
+  err "PostgreSQL 里已有上次迁移或使用过的数据，直接迁移会失败。已中止（控制面未停，数据未改）"
+  info "本机容器里的库：按「回滚到 SQLite 之后，想再次迁移」一节先改名保留旧库，再重跑本命令；外部数据库请换一个空库"
+  info "  https://github.com/${GITHUB_REPO}/blob/main/docs/POSTGRES_MIGRATION.md"
+  exit 1
 }
 
 cmd_upgrade() {
@@ -3522,6 +3677,10 @@ cmd_upgrade() {
 
   resolve_sqlite_upgrade_choice "$tag" "$mode"
   tag="$UPGRADE_RESOLVED_TAG"
+  # Both migration paths below: Migrate-Before-Boot, and migrate after a pre-2.0 upgrade.
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    require_unused_pg_target
+  fi
 
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
@@ -3723,7 +3882,11 @@ cmd_status() {
 cmd_uninstall() {
   need_root
   print_banner
-  if [ "$ASSUME_YES" != 1 ] && is_interactive; then
+  if [ "$ASSUME_YES" != 1 ]; then
+    if ! is_interactive; then
+      err "没有终端，无法确认（未做任何改动）。确认要停止并删除控制面容器，请加 --yes"
+      exit 1
+    fi
     echo -n "停止并删除控制面容器，保留 .env / vms / data。继续? [y/N] " >/dev/tty
     read -r ans </dev/tty || true
     case "$ans" in
@@ -3738,10 +3901,38 @@ cmd_uninstall() {
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
 }
 
+# curl | bash has no script of its own beside it, and the installed one may predate a rollback fix.
+# Takes main's, like this installer. Anything short of a complete script leaves the installed one.
+refresh_piped_rollback_script() {
+  local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
+  local next="${script}.next"
+  [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "${BASH_SOURCE[0]}" ] || return 0
+  # A source checkout tracks this file: a changed copy stops rollback from checking out the old commit.
+  [ "$(install_mode)" = image ] && [ -f "$script" ] || return 0
+  # v2.0.0-v2.0.145 never recorded the source database identity. Their own rollback works; the
+  # current one would refuse those backups, and db-rollback cannot pass --sqlite.
+  grep -q 'sqlite-source-id' "$script" 2>/dev/null || return 0
+  rm -f "$next" 2>/dev/null || true
+  # The last check is the dispatch near the end of the file, so a cut-off copy cannot pass.
+  if fetch_file main deploy/replace-db-to-pg.sh "$next" 1 2>/dev/null &&
+    [ -s "$next" ] && bash -n "$next" 2>/dev/null && grep -q 'select_rollback_backup' "$next" &&
+    grep -qx '  do_rollback' "$next" &&
+    chmod +x "$next" 2>/dev/null && mv -f "$next" "$script" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$next" "${next}.new" 2>/dev/null || true
+  warn "没能取到 main 上的迁移脚本，改用本机已有的脚本" >&2
+}
+
+# $1 = rollback 时，curl | bash 会先换掉已装的旧脚本；迁移不传。
 ensure_migrate_script() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  local purpose="${1:-}" self_dir="" old_target=0
+  # Only releases up to LAST_NODE_RELEASE can migrate SQLite, and they do it with their own script.
+  if [ -n "$TARGET_VERSION" ] && semver_ge "$LAST_NODE_RELEASE" "$TARGET_VERSION"; then
+    old_target=1
+  fi
+  if [ "$old_target" = 0 ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if [ -f "${self_dir}/replace-db-to-pg.sh" ]; then
       if [ "${self_dir}/replace-db-to-pg.sh" != "$script" ]; then
@@ -3753,13 +3944,17 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
+  [ "$purpose" != rollback ] || refresh_piped_rollback_script
+  # Migrating needs a script that can migrate; db-status and db-rollback work with the current one too.
+  local marker='verify_pg_migrator_ready'
+  [ "$old_target" = 1 ] || marker='verify_pg_migrator_ready|select_rollback_backup'
+  if [ -f "$script" ] && grep -qE "$marker" "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
   local ref="${TARGET_VERSION:-main}"
   mkdir -p "${INSTALL_DIR}/deploy"
-  info "未检测到最新版迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..."
+  info "未检测到可用的迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
   fetch_file "$ref" deploy/replace-db-to-pg.sh "$script" 0
   chmod +x "$script" 2>/dev/null || true
   echo "$script"
@@ -3789,6 +3984,7 @@ cmd_db_migrate() {
 cmd_db_status() {
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
   if [ -f "$script" ]; then
+    refresh_piped_rollback_script
     bash "$script" --dir "$INSTALL_DIR" --status
   else
     cmd_status
@@ -3798,7 +3994,7 @@ cmd_db_status() {
 cmd_db_rollback() {
   need_root
   local script
-  script="$(ensure_migrate_script)"
+  script="$(ensure_migrate_script rollback)"
   bash "$script" --dir "$INSTALL_DIR" --rollback
 }
 

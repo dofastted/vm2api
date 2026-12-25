@@ -389,7 +389,8 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         "gemini_turn_bindings".into(),
         Value::Object(gemini_turn_bindings),
     );
-    snap.insert("codex_quota".into(), pools::codex_quota(routing));
+    let openai_resolved = vm2_core::routing::vendors::project(&input.routing, "openai");
+    snap.insert("codex_quota".into(), pools::codex_quota(&openai_resolved));
     if !codex_grant_versions.is_empty() {
         snap.insert(
             "codex_grant_versions".into(),

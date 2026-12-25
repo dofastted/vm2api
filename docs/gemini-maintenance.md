@@ -36,7 +36,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 
 ## 管理 API
 
-- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。
+- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。维护服务连不上（`gemini_maintenance_unavailable`）时另带 `host_installed`：`true` 装过 Google 宿主，`false` 没装过，`null` 读取安装目录出错。面板升级结果据此决定是否提示更新宿主。
 - `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。
 
 响应使用面板 `{ok,data}` 包装。不可用状态会区分权限、bootstrap、超时和传输失败；提交任务失败不能当作安装成功。维护结果不包含子进程原始 stdout/stderr、Google 凭据或兑换码。

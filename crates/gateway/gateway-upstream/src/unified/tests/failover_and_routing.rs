@@ -405,17 +405,16 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1) Non-switched single-node 429 (`max_account_switches = 0`): must release lease with
     //    `retry_after_sec = Some(2)` + `quota_headers`, enter timed cooldown (no sink), and
-    //    answer the client with the generic pool 429 (`client_canonical`) plus Retry-After.
+    //    answer the client with the pool-busy 429 (`client_canonical`) plus Retry-After.
     let out1 = runner.execute_unified(req_ctx("req-429-a")).await.unwrap();
     match out1 {
         UnifiedExecutionOutcome::Immediate(resp) => {
             assert_eq!(resp.status.as_u16(), 429);
-            assert!(String::from_utf8_lossy(&resp.body).contains("pool_rate_limited"));
+            assert!(String::from_utf8_lossy(&resp.body).contains("pool_overloaded"));
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -423,7 +422,7 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                 Some("2")
             );
         }
-        other => panic!("expected Immediate 429 pool_rate_limited, got {other:?}"),
+        other => panic!("expected Immediate 429 pool_overloaded, got {other:?}"),
     }
     let snap_cooling = engine.live_snapshot();
     let view_cooling = snap_cooling
@@ -514,7 +513,7 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     srv_handle.abort();
 }
 
-pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches()
+pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches()
 {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -721,7 +720,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // Prime session stick onto `api_endpoint:anth-home` (first turn committed 200 OK).
@@ -740,13 +738,13 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .expect("stable scheduler session");
 
     // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
-    //    and returns 529 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
+    //    and returns 429 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(503, Ordering::SeqCst);
     let out_busy = runner.execute_unified(mk_ctx("req-busy")).await.unwrap();
     match out_busy {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -757,7 +755,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert_eq!(v["error"]["code"], "pool_overloaded");
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(
         home_hits.load(Ordering::SeqCst) >= 2,
@@ -771,14 +769,14 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
 
     // B) The wrap kernel's own no-capacity envelope is `KernelBusy` too, so it follows the same
     //    home policy as `runtime_queue_full`: waits on `anth-home`, never touches `anth-other`,
-    //    and ends with the home-busy 529 instead of the kernel's body. (Before C: a 5xx bans
+    //    and ends with the home-busy 429 instead of the kernel's body. (Before C: a 5xx bans
     //    `anth-home` for 30s, which would send the next turn to `anth-other`.)
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_CAPACITY_MODE, Ordering::SeqCst);
     let out_kernel = runner.execute_unified(mk_ctx("req-kernel")).await.unwrap();
     match out_kernel {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -791,7 +789,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert_eq!(v["error"]["code"], "pool_overloaded");
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(
         home_hits.load(Ordering::SeqCst) >= 2,
@@ -804,7 +802,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
     );
 
     // B2) The same envelope marked `x-should-failover: false` is not retried, and the client
-    //     still gets the generic pool 503 with a Retry-After, never the kernel's body.
+    //     still gets the pool-busy 429 with a Retry-After, never the kernel's body.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_FAILOVER_MODE, Ordering::SeqCst);
     let out_no_failover = runner
@@ -813,7 +811,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .unwrap();
     match out_no_failover {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 503);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -824,15 +822,15 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert!(!body.contains("no compatible capacity"), "{body}");
             assert!(!body.contains("worker_error"), "{body}");
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            assert_eq!(v["error"]["code"], "pool_overloaded");
         }
-        other => panic!("expected Immediate 503, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert_eq!(home_hits.load(Ordering::SeqCst), 1);
     assert_eq!(other_hits.load(Ordering::SeqCst), 0);
 
     // B3) With the default wait (`home_slot_busy_max_wait_ms = 0`: wait until the deadline), a
-    //     wait that uses up the whole budget ends as the home-busy 529. It must not dispatch
+    //     wait that uses up the whole budget ends as the home-busy 429. It must not dispatch
     //     once more into an expired deadline: that times out and charges the home node a
     //     timeout failure for a slot that is merely busy.
     let fleet_short = Arc::new(QaTestFleetStore {
@@ -871,11 +869,11 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .unwrap();
     match out_deadline {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert_eq!(
         home_hits.load(Ordering::SeqCst),
@@ -1108,7 +1106,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let banned = |id: &str| {
         let (until_ms, _, _) = engine.transient_ban_snapshot(&format!("api_endpoint:{id}"));
@@ -1154,7 +1151,7 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         "kernel no-capacity must not count as a node failure"
     );
 
-    // 3) No other node has room either: the client gets the generic pool 503 with a
+    // 3) No other node has room either: the client gets the pool-busy 429 with a
     //    Retry-After, never the kernel's body, and still no ban.
     other_mode.store(KERNEL, Ordering::SeqCst);
     let exhausted = runner
@@ -1163,7 +1160,7 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         .unwrap();
     match exhausted {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 503);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -1174,9 +1171,9 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
             assert!(!body.contains("no compatible capacity"), "{body}");
             assert!(!body.contains("worker_error"), "{body}");
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            assert_eq!(v["error"]["code"], "pool_overloaded");
         }
-        other => panic!("expected Immediate 503, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(!banned("anth-home"));
     assert!(!banned("anth-other"));
@@ -1276,8 +1273,8 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
         false,
         false,
     );
-    assert_eq!(rendered.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(code_of(&rendered), "pool_capacity_exhausted");
+    assert_eq!(rendered.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code_of(&rendered), "pool_overloaded");
     assert_eq!(
         rendered
             .headers
@@ -1328,9 +1325,9 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     );
     assert!(revoked.canonical.retryable);
     let shown = revoked.client_canonical();
-    assert_eq!(shown.status, 503);
-    assert_eq!(shown.code.as_str(), "pool_unavailable");
-    assert_eq!(shown.message, CLIENT_POOL_UNAVAILABLE_MESSAGE);
+    assert_eq!(shown.status, 429);
+    assert_eq!(shown.code.as_str(), "pool_overloaded");
+    assert_eq!(shown.message, CLIENT_POOL_BUSY_MESSAGE);
     // The raw text is still what failure reports carry.
     assert!(revoked.canonical.message.contains("revoked"));
 
@@ -1346,14 +1343,14 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     assert!(limited.canonical.retryable);
     let shown = limited.client_canonical();
     assert_eq!(shown.status, 429);
-    assert_eq!(shown.message, CLIENT_POOL_RATE_LIMITED_MESSAGE);
+    assert_eq!(shown.message, CLIENT_POOL_BUSY_MESSAGE);
 
     let gemini_verify = PendingAttemptFailure::from_gemini_canonical(
         mk(403, "permission_denied", "Verify your account to continue."),
         None,
         None,
     );
-    assert_eq!(gemini_verify.client_canonical().status, 503);
+    assert_eq!(gemini_verify.client_canonical().status, 429);
     assert!(!gemini_verify.client_canonical().message.contains("Verify"));
 
     let escaped_raw = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1\u0026scc=1\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\u0026plt=AKgnsbt7_xyz"}}]}}"#;
@@ -1385,7 +1382,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         canonical: mk(403, "crag_license_denied", "license_invalid"),
         ..PendingAttemptFailure::from_canonical(mk(403, "x", "y"), None, false)
     };
-    assert_eq!(license.client_canonical().status, 503);
+    assert_eq!(license.client_canonical().status, 429);
 
     // Request-side failures pass through untouched.
     let bad_request = PendingAttemptFailure::from_canonical(
@@ -1436,7 +1433,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(plain_403.canonical.retryable);
-    assert_eq!(plain_403.client_canonical().status, 503);
+    assert_eq!(plain_403.client_canonical().status, 429);
     // A disabled organization is an account fault too.
     let disabled_org = PendingAttemptFailure::from_canonical(
         mk(
@@ -1448,7 +1445,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(disabled_org.canonical.retryable);
-    assert_eq!(disabled_org.client_canonical().status, 503);
+    assert_eq!(disabled_org.client_canonical().status, 429);
     // A 400 that the refusal classifier labels (billing, not policy) is account-side as well: only a
     // policy verdict opts out, not any verdict.
     let no_credit = PendingAttemptFailure::from_canonical(
@@ -1461,7 +1458,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(no_credit.canonical.retryable);
-    assert_eq!(no_credit.client_canonical().status, 503);
+    assert_eq!(no_credit.client_canonical().status, 429);
 }
 
 pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_failure() {
@@ -2207,7 +2204,6 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let drain = |out: UnifiedExecutionOutcome| async move {
         match out {
@@ -2492,7 +2488,6 @@ pub(super) async fn anthropic_advisor_result_unprocessable_400_self_heals_on_sam
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2937,7 +2932,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2969,6 +2963,15 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             .unwrap_or("")
             .contains("toolu_01abc")
     );
+    let details1: Value = serde_json::from_str(
+        rows[0]
+            .error_details
+            .as_deref()
+            .expect("triggering 400 usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details1["ban_reason"], "upstream_400:tool_pair_broken");
+    assert_eq!(details1["upstream_status"], 400);
 
     // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
     let res2 = runner
@@ -2985,7 +2988,20 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     assert!(!body2.contains("此会话已封禁，请开启新会话。"));
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-    // 3) Clear active ban and trigger 200 non-stream refusal with stop_details.category = "reasoning_extraction"
+    let rows2 = usage_rows.lock().unwrap().clone();
+    assert_eq!(rows2.len(), 2);
+    let details2: Value = serde_json::from_str(
+        rows2[1]
+            .error_details
+            .as_deref()
+            .expect("pre-dispatch blocked usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details2["ban_scope"], "session");
+    assert_eq!(details2["ban_reason"], "upstream_400:tool_pair_broken");
+
+    // 3) Clear active ban and trigger 200 non-stream refusal: HTTP 200 must NOT record a ban
+    //    (only genuine upstream HTTP 400 responses may ban a session).
     *risk_store.active_ban.lock().unwrap() = None;
     let _res3 = runner
         .execute_unified(make_req("req-re-3", "sess-copy-2"))
@@ -2999,9 +3015,10 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
         "expected 60_000ms session ban for tool_pair_broken, got: {bans:?}"
     );
     assert!(
-        bans.iter()
-            .any(|(reason, ttl)| reason == "upstream:reasoning_extraction" && *ttl == 60_000),
-        "expected reasoning_extraction 60_000ms session ban, got: {bans:?}"
+        !bans
+            .iter()
+            .any(|(reason, _)| reason == "upstream:reasoning_extraction"),
+        "HTTP 200 refusal must not record a session ban, got: {bans:?}"
     );
 
     srv_handle.abort();
@@ -3231,7 +3248,6 @@ pub(super) async fn upstream_refusal_stalled_risk_store_retains_inflight_token_a
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -3505,7 +3521,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 

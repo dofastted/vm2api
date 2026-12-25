@@ -4179,7 +4179,7 @@ impl IntegrationRuntime {
 mod contract_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
     use super::*;
 
@@ -4244,18 +4244,11 @@ mod tests {
         );
     }
 
-    pub(super) fn test_pg_url() -> Option<String> {
-        ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    pub(in crate::cp_routes) use gateway_store::test_pg_url;
 
     pub(super) const DISPATCH_TOKEN: &str = "sk-int-it3351-scoped-token-0123456789abcdef";
 
-    pub(super) async fn dispatch_store(
+    pub(in crate::cp_routes) async fn dispatch_store(
         base_url: &str,
         case: &str,
     ) -> (

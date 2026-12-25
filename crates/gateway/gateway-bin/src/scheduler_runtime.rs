@@ -24,6 +24,31 @@ pub fn spawn_lease_reaper(
     })
 }
 
+/// Drop the socket and capability file an older image's scheduler left in `run_dir`, for this
+/// colour and the colourless name only. A socket that still accepts belongs to a running
+/// controller, so it stays. `scheduler*.token` is still in use.
+#[cfg(unix)]
+pub fn remove_stale_scheduler_files(run_dir: &Path, color: Option<&str>) {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let own = color.filter(|c| matches!(*c, "blue" | "green"));
+    let stems =
+        std::iter::once("scheduler".to_owned()).chain(own.map(|c| format!("scheduler-{c}")));
+    for stem in stems {
+        let sock = run_dir.join(format!("{stem}.sock"));
+        match std::os::unix::net::UnixStream::connect(&sock) {
+            Err(e) if matches!(e.kind(), ConnectionRefused | NotFound) => {}
+            _ => continue,
+        }
+        for file in [sock, run_dir.join(format!("{stem}.cap.json"))] {
+            if let Err(e) = fs::remove_file(&file)
+                && e.kind() != NotFound
+            {
+                warn!(error = %e, file = %file.display(), "failed to remove stale scheduler file");
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -68,6 +93,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "second");
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn run_dir_with_scheduler_files(case: &str) -> (std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("kin-stale-{}-{case}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let names = ["scheduler", "scheduler-blue", "scheduler-green"]
+            .iter()
+            .flat_map(|stem| ["sock", "cap.json", "token"].map(|ext| format!("{stem}.{ext}")))
+            .collect::<Vec<_>>();
+        for name in &names {
+            fs::write(dir.join(name), "placeholder").unwrap();
+        }
+        (dir, names)
+    }
+
+    #[test]
+    fn stale_scheduler_files_of_the_other_colour_and_tokens_are_kept() {
+        let cases: [(Option<&str>, &[&str]); 3] = [
+            (Some("blue"), &["scheduler", "scheduler-blue"]),
+            (Some("green"), &["scheduler", "scheduler-green"]),
+            (None, &["scheduler"]),
+        ];
+        for (color, cleaned) in cases {
+            let (dir, names) = run_dir_with_scheduler_files(color.unwrap_or("none"));
+            remove_stale_scheduler_files(&dir, color);
+            for name in &names {
+                let (stem, ext) = name.split_once('.').unwrap();
+                let removed = ext != "token" && cleaned.contains(&stem);
+                assert_eq!(dir.join(name).exists(), !removed, "{color:?}: {name}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Blue/green installs older than `KIN_BG_COLOR` share the bare name across colours.
+    #[test]
+    fn scheduler_socket_with_a_listener_is_kept_with_its_capability_file() {
+        let (dir, _) = run_dir_with_scheduler_files("live");
+        let sock = dir.join("scheduler.sock");
+        fs::remove_file(&sock).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        remove_stale_scheduler_files(&dir, Some("blue"));
+        assert!(sock.exists() && dir.join("scheduler.cap.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

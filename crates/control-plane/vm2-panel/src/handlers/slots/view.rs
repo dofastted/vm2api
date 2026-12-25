@@ -87,6 +87,9 @@ pub struct ListInputs {
     /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
     /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
     pub account_index: std::sync::OnceLock<AccountIndex>,
+    /// [`ProxyIndex`] over `proxy_pool.proxies`, built on the first lookup of a build so every
+    /// slot's `merge_vm_proxy` is an O(1) hash probe instead of scanning 1000+ proxies twice.
+    pub proxy_index: std::sync::OnceLock<ProxyIndex>,
 }
 
 fn accounts(i: &ListInputs) -> &[Value] {
@@ -535,6 +538,70 @@ fn node_name_of(nodes: &[Value], id: &str) -> Value {
     }
 }
 
+/// First-seen positions of proxies by bound VM id and string proxy id, so [`merge_vm_proxy`]
+/// resolves each slot in O(1) instead of scanning every proxy and rebuilding `bound_vm_ids` per slot.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyIndex {
+    len: usize,
+    by_vm: HashMap<String, usize>,
+    by_id: HashMap<String, usize>,
+}
+
+impl ProxyIndex {
+    pub fn new(proxies: &[Value]) -> Self {
+        let mut ix = Self {
+            len: proxies.len(),
+            by_vm: HashMap::with_capacity(proxies.len()),
+            by_id: HashMap::with_capacity(proxies.len()),
+        };
+        for (n, p) in proxies.iter().enumerate() {
+            for vid in bound_vm_ids(p) {
+                ix.by_vm.entry(vid).or_insert(n);
+            }
+            if let Some(Value::String(id)) = p.get("id") {
+                ix.by_id.entry(id.clone()).or_insert(n);
+            }
+        }
+        ix
+    }
+
+    pub fn find<'a>(
+        &self,
+        proxies: &'a [Value],
+        vid: &str,
+        id: Option<&Value>,
+    ) -> Option<&'a Value> {
+        if proxies.len() != self.len {
+            return find_proxy_linear(proxies, vid, id);
+        }
+        if !vid.is_empty()
+            && let Some(&n) = self.by_vm.get(vid)
+        {
+            return Some(&proxies[n]);
+        }
+        if truthy(id) {
+            if let Some(Value::String(s)) = id {
+                return self.by_id.get(s.as_str()).map(|&n| &proxies[n]);
+            }
+            return proxies.iter().find(|p| p.get("id") == id);
+        }
+        None
+    }
+}
+
+fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) -> Option<&'a Value> {
+    proxies
+        .iter()
+        .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
+        .or_else(|| {
+            if truthy(id) {
+                proxies.iter().find(|p| p.get("id") == id)
+            } else {
+                None
+            }
+        })
+}
+
 /// `mergeVmProxy(v, poolSnap, { role, nodes })`.
 fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) {
     let list = i
@@ -549,15 +616,9 @@ fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) 
     let hit = if list.is_empty() {
         None
     } else {
-        list.iter()
-            .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid))
-            .or_else(|| {
-                if truthy(id) {
-                    list.iter().find(|p| p.get("id") == id)
-                } else {
-                    None
-                }
-            })
+        i.proxy_index
+            .get_or_init(|| ProxyIndex::new(list))
+            .find(list, &vid, id)
     };
     let base = v
         .get("proxy")
@@ -2424,13 +2485,14 @@ pub fn enrich_vm_with(
         )
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
-        o.set(
-            "openai_quota_inherited",
-            json!({
-                "limit_5h": open_ai_global["limit_5h"],
-                "limit_7d": open_ai_global["limit_7d"],
-            }),
-        );
+        let mut inherited = json!({
+            "limit_5h": open_ai_global["limit_5h"],
+            "limit_7d": open_ai_global["limit_7d"],
+        });
+        if let Some(limit) = open_ai_global.get("daily_image_limit") {
+            inherited["daily_image_limit"] = limit.clone();
+        }
+        o.set("openai_quota_inherited", inherited);
     }
     o.set(
         "quota_policy",
@@ -2936,6 +2998,10 @@ pub fn enrich_vm_with(
     .opt("session_active", is_codex.then(|| num(codex_active)))
     .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
+    .opt(
+        "effective_max_concurrency",
+        at(live_node, "effective_max_concurrency").cloned(),
+    )
     .opt("sticky_overflow", at(live_node, "sticky_overflow").cloned())
     .opt(
         "sticky_overflow_usable",
@@ -3460,6 +3526,7 @@ mod codex_computer_profile_tests {
                 "active_sessions": 2,
                 "recent_rpm": 19,
                 "online_sessions": 1, "held_sessions": 1,
+                "effective_max_concurrency": 2,
                 "max_subagents_per_session": 3,
                 "health_mode": "enforce",
                 "health_verdict": {
@@ -3494,6 +3561,7 @@ mod codex_computer_profile_tests {
         assert_eq!(out["warmup"], Value::Null);
         assert_eq!(out["rpm"], json!(19));
         assert_eq!(out["inflight"], json!(1));
+        assert_eq!(out["effective_max_concurrency"], json!(2));
         // The idle session is listed but takes no seat.
         assert_eq!(out["session_active"], json!(1));
         assert_eq!(out["sessions"]["active"], json!(1));
@@ -3686,5 +3754,53 @@ mod codex_computer_profile_tests {
         );
         assert!(i.account_index.get().is_some());
         assert_eq!(out["id"], "vm-2");
+    }
+
+    #[test]
+    fn proxy_index_matches_linear_lookup_for_bound_vm_and_proxy_id() {
+        let proxies = vec![
+            json!({ "id": "px-1", "bound_vm_id": "vm-1", "host": "1.1.1.1" }),
+            json!({ "id": "px-2", "bound_vm_ids": ["vm-2", "vm-3"], "host": "2.2.2.2" }),
+            json!({ "id": "px-2", "bound_vm_id": "vm-2", "host": "2.2.2.9" }),
+            json!({ "id": "px-free", "host": "3.3.3.3" }),
+            json!({ "id": 99, "host": "4.4.4.4" }),
+        ];
+        let ix = ProxyIndex::new(&proxies);
+        let cases: &[(&str, Option<Value>)] = &[
+            ("vm-1", None),
+            ("vm-2", Some(json!("px-free"))),
+            ("vm-3", None),
+            ("vm-unbound", Some(json!("px-free"))),
+            ("vm-dup-id", Some(json!("px-2"))),
+            ("vm-num-id", Some(json!(99))),
+            ("vm-miss", Some(json!("px-missing"))),
+            ("", Some(json!("px-1"))),
+            ("", None),
+        ];
+        for (vid, pid) in cases {
+            let scan = find_proxy_linear(&proxies, vid, pid.as_ref()).map(|p| p as *const Value);
+            let hit = ix
+                .find(&proxies, vid, pid.as_ref())
+                .map(|p| p as *const Value);
+            assert_eq!(hit, scan, "vid={vid:?} pid={pid:?}");
+        }
+        // Length mismatch falls back safely to linear lookup.
+        assert_eq!(
+            ix.find(&proxies[..2], "vm-2", None),
+            find_proxy_linear(&proxies[..2], "vm-2", None)
+        );
+        // Enriching a VM memoizes proxy_index on ListInputs.
+        let i = ListInputs {
+            proxy_pool: Some(json!({ "proxies": proxies })),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({ "id": "vm-3", "platform": "anthropic" }),
+            &i,
+            "admin",
+            0.0,
+        );
+        assert!(i.proxy_index.get().is_some());
+        assert_eq!(out["proxy"]["host"], "2.2.2.2");
     }
 }

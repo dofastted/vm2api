@@ -33,6 +33,13 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) is_auxiliary_or_side_call: bool,
 }
 
+/// Background prompt a verified Claude Code sends by itself; its refusal must not be written back.
+pub(super) fn is_verified_client_background(body: &Value, verified: bool) -> bool {
+    verified
+        && (agent_summary::is_action_summary(body)
+            || gateway_risk::vm2_engine::client_background_template_of_json(body).is_some())
+}
+
 pub(super) fn resolve_unified_scheduler_identity(
     ctx: &UnifiedRequestContext,
     facts: &gateway_ir::RoutingFacts,
@@ -215,54 +222,6 @@ pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
     })
 }
 
-/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EnabledTargetPlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl EnabledTargetPlatforms {
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
-        let oauth_ok = match family {
-            ModelFamily::Claude => self.anthropic,
-            ModelFamily::Openai => self.codex,
-            ModelFamily::Gemini => self.gemini,
-            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
-        };
-        oauth_ok || (has_api_candidate && self.api)
-    }
-
-    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
-    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
-    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
-    /// `api` explicitly covers all three `ApiDirect` protocols.
-    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
-        match channel {
-            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
-            TargetChannel::CodexOAuth => self.codex,
-            TargetChannel::GeminiCrag => self.gemini,
-            TargetChannel::GoogleAiPlan => true,
-            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
-            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
-                self.api || self.codex
-            }
-            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
-        }
-    }
-}
-
 /// Explicit request-level override for Gemini transport selection (standalone access point
 /// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,7 +270,6 @@ pub struct UnifiedRequestContext {
     pub api_key: ApiKeyAuthRecord,
     pub client_ip: Option<CompactString>,
     pub device_id: Option<CompactString>,
-    pub enabled_platforms: EnabledTargetPlatforms,
 }
 
 impl UnifiedRequestContext {
@@ -328,7 +286,7 @@ impl UnifiedRequestContext {
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
-    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    /// An extension handed this request to another node (`KeyScopeOverlay::delegate_to_node`).
     FallbackToNode,
     /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
     Immediate(RenderedClientResponse),
@@ -838,14 +796,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 
@@ -987,6 +941,9 @@ pub(crate) fn resolve_gemini_model_group(
 }
 
 pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    if s.is_ascii() {
+        return (s.len() as u64).div_ceil(3);
+    }
     let mut cjk = 0u64;
     let mut non_cjk_bytes = 0u64;
     for ch in s.chars() {
@@ -1002,6 +959,19 @@ pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
         }
     }
     cjk + non_cjk_bytes.div_ceil(3)
+}
+
+#[test]
+fn large_prompt_estimate_preserves_rounding_and_mixed_text() {
+    for n in [0, 1, 2, 3, 399_999, 400_000, 400_001] {
+        let mut text = "a".repeat(n);
+        assert_eq!(estimate_str_tokens_cjk_aware(&text), (n as u64).div_ceil(3));
+        text.push_str("中あ한🦀");
+        assert_eq!(
+            estimate_str_tokens_cjk_aware(&text),
+            3 + (n as u64 + 4).div_ceil(3)
+        );
+    }
 }
 
 pub(super) fn estimate_value_tokens(v: &Value) -> u64 {
@@ -1346,25 +1316,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)

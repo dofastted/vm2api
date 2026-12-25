@@ -125,6 +125,7 @@ import {
   type WindowReadout,
 } from './vm-rack-model'
 import { VmSchedulingBlock } from './vm-scheduling'
+import { vmOpenButton } from './vm-tree-model'
 import { useCloseGuard, useWriteBusy } from './vm-write-guard'
 import { windowTiming } from './window-timing'
 
@@ -694,7 +695,9 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
             : '尚未拉取模型'}
         </Item>
         <Item label='认证方式'>
-          {env.auth_method === 'api_key' ? 'API Key，按量计费' : 'OAuth'}
+          {env.auth_method === 'api_key'
+            ? 'API Key（已停用，请改用 API 渠道）'
+            : 'OAuth'}
         </Item>
         <Item label='最近测试'>
           {status.inference.text}
@@ -1391,11 +1394,7 @@ export function VmDrawer({
         onCloseAutoFocus={(e) => {
           e.preventDefault()
           if (!shown) return
-          document
-            .querySelector<HTMLElement>(
-              `[data-vm-open="${CSS.escape(shown.id)}"]`
-            )
-            ?.focus({ preventScroll: true })
+          vmOpenButton(shown.id)?.focus({ preventScroll: true })
         }}
       >
         {shown ? (

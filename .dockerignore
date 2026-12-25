@@ -15,7 +15,7 @@ data
 **/*.dek
 docs/images
 test
-scripts/ci
+tools
 patches
 .local
 local-src

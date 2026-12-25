@@ -543,7 +543,7 @@ export function ArtifactDownload({
                   <Button
                     type='button'
                     variant={canInstallToSystem ? 'outline' : 'default'}
-                    className='min-h-11'
+                    className='min-h-11 max-md:h-auto max-md:max-w-full max-md:whitespace-normal'
                     disabled={!effectiveTag || Boolean(pendingMode)}
                     loading={pendingMode === 'package'}
                     onClick={() => void downloadGeminiPackage()}

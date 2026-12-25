@@ -17,6 +17,7 @@ import {
   CheckSquare,
   Hash,
   Import,
+  Layers,
   LayoutList,
   Network,
   Plus,
@@ -95,6 +96,7 @@ import {
   TREE_GROUPS,
   treeIds,
   useTreePrefs,
+  visibleTreeGroup,
   VM_THEMES,
   type TreeGroupBy,
   type TreeMove,
@@ -218,6 +220,8 @@ export function VmListPage({
     geminiInventory,
     geminiNeedsMaintenance,
     isAdmin,
+    poolsReady,
+    poolsFailed,
     readOnly,
     vms,
     slots,
@@ -287,16 +291,18 @@ export function VmListPage({
   // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
   const [restoreY, setRestoreY] = useState(savedView?.scrollY ?? 0)
   const scrollRestored = useRef(false)
+  const waitingForPools =
+    isTree && prefs.groupBy === 'pool' && isAdmin && !poolsReady && !poolsFailed
   useEffect(() => {
     // 详细表自己滚动，由 VmTable 恢复。
-    if (!vmsLoaded || !cards || restoreY <= 0) return
+    if (!vmsLoaded || waitingForPools || !cards || restoreY <= 0) return
     const frame = requestAnimationFrame(() => {
       if (scrollRestored.current) return
       scrollRestored.current = true
       window.scrollTo(0, restoreY)
     })
     return () => cancelAnimationFrame(frame)
-  }, [vmsLoaded, cards, restoreY])
+  }, [vmsLoaded, waitingForPools, cards, restoreY])
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.title = `${VIEW_TITLES.vm} · vm2api`
@@ -395,6 +401,8 @@ export function VmListPage({
   )
   // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
   const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
+  const hasList = showGoogleFirst || vmsQ.data !== undefined
+  const listError = kind === 'gemini' ? null : vmsQ.error
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -406,14 +414,15 @@ export function VmListPage({
   // 看不到节点的账号只能按厂牌分。
   const canGroupByNode =
     me.data != null && capabilitiesFor(me.data).revealNode === true
+  const groupBy = visibleTreeGroup(prefs.groupBy, canGroupByNode, poolsReady)
   const treeOptions = useMemo(
     () => ({
-      groupBy: canGroupByNode ? prefs.groupBy : ('platform' as const),
+      groupBy,
       manual: prefs.manual,
       order: prefs.order,
       branches: prefs.branches,
     }),
-    [canGroupByNode, prefs]
+    [groupBy, prefs]
   )
   const tree = useMemo(
     () => (isTree ? buildTree(list, treeOptions, pinAttention) : []),
@@ -481,7 +490,7 @@ export function VmListPage({
         <div className='live'>
           {vmsQ.dataUpdatedAt ? <SyncNote at={vmsQ.dataUpdatedAt} /> : null}
           {poolQueue ? (
-            <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
+            <span title='各账号池里排队的请求数 / 单个池的排队上限（各池不同时取最大的）。只能等某个账号的请求，看该账号的「排队」'>
               全局排队{' '}
               <b
                 className={cn(
@@ -568,8 +577,8 @@ export function VmListPage({
             ? gemini.isLoading
             : vmsQ.isLoading && !showGoogleFirst
         }
-        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
-        staleError={showGoogleFirst ? vmsQ.error : null}
+        error={hasList ? null : listError}
+        staleError={hasList ? listError : null}
         isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
@@ -648,9 +657,31 @@ export function VmListPage({
               forceShow={isAfoMode}
             />
           )}
+          {!isTree && isAdmin && canGroupByNode ? (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              disabled={!poolsReady}
+              onClick={() => {
+                setPrefs({ groupBy: 'pool' })
+                changeTheme('tree')
+              }}
+            >
+              <Layers aria-hidden />
+              按分组池
+            </Button>
+          ) : null}
+          {isAdmin && poolsFailed ? (
+            <span role='status' className='text-sm text-muted-foreground'>
+              {poolsReady
+                ? '分组池刷新失败，显示上次结果'
+                : '分组池加载失败，请刷新重试'}
+            </span>
+          ) : null}
           {isTree && canGroupByNode ? (
             <Select
-              value={prefs.groupBy}
+              value={groupBy}
               onValueChange={(next) =>
                 setPrefs({ groupBy: next as TreeGroupBy })
               }
@@ -659,11 +690,17 @@ export function VmListPage({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TREE_GROUPS.map(([key, label]) => (
-                  <SelectItem key={key} value={key}>
-                    {label}
-                  </SelectItem>
-                ))}
+                {TREE_GROUPS.filter(([key]) => key !== 'pool' || isAdmin).map(
+                  ([key, label]) => (
+                    <SelectItem
+                      key={key}
+                      value={key}
+                      disabled={key === 'pool' && !poolsReady}
+                    >
+                      {label}
+                    </SelectItem>
+                  )
+                )}
               </SelectContent>
             </Select>
           ) : null}
@@ -827,7 +864,7 @@ export function VmListPage({
             <Suspense fallback={<Skeleton className='h-96 w-full' />}>
               <VmTree
                 tree={tree}
-                node={treeOptions.groupBy === 'node'}
+                groupBy={treeOptions.groupBy}
                 detail={mode === 'detail'}
                 showSlotCode={showSlotCode}
                 collapsed={prefs.collapsed}

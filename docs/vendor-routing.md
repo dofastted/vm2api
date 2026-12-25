@@ -4,7 +4,7 @@
 
 以下路径相对 `vendors.anthropic`、`vendors.openai`、`vendors.google`。A、O、G 分别表示这三家。`_ms` 单位毫秒，`_seconds` 单位秒，计数和时长为整数，开关为布尔。默认按安装模板，首次加载旧文件按实际值固化，含旧文件缺项时 Rust 的缺省值。厂牌已有专用的完整设置对象保留原路径，复用既有校验和宿主协议，避免两套可写副本。
 
-付费 API 按渠道出站协议选 A（Anthropic）、O（OpenAI Chat / Responses）或 G（Gemini）。混合默认池 Virtual Legacy API 和 Virtual Legacy All 在请求时按目标模型厂牌选择默认策略，绑定渠道以渠道厂牌为准。混合分组池保留迁移时的策略，单厂牌分组池继承所属厂牌。
+付费 API 按渠道出站协议选 A（Anthropic）、O（OpenAI Chat / Responses）或 G（Gemini）。混合默认池 Virtual Legacy API 和 Virtual Legacy All 在请求时按目标模型厂牌选择默认策略，绑定渠道以渠道厂牌为准。混合分组池保留迁移时的策略，单厂牌分组池继承所属厂牌。四个 `sticky_escape_*` 在分组池里没有单独设置：单厂牌池用所属厂牌的值，混合池用安装默认。
 
 `routing_version` 是网关运行时快照的整数版本。`vendors` 取自已加载快照，加载失败时 `applied=false`，返回上次已加载的值和版本，无法读取快照时两者为 null。`applied` 为布尔值。Google 宿主需要同步时检查 `gemini_sync.ok`，false 表示宿主未完全应用，此时 `applied=false`，`vendors` 仍表示网关值。`gemini_sync=null` 表示本次无需同步。
 
@@ -116,10 +116,12 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|仅 Anthropic 付费 API 直连。订阅请求沿用官方输出基线。思考预算不足时始终补到预算加 4096，随后仅在开启且为 floor 时应用 value 下限。preserve 和关闭均保留原有自动补足。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 
+证据文件保留设置三家共用，在 `evidence` 下：`refusal_retain_days`（拒绝和认证事件，默认 30，1–365 天）、`snapshot_retain_days`（会话快照，默认 7，1–30 天；发生过拒绝的会话按前一项保留）、`max_total_mb`（总量，默认 10240，64–1048576 MiB）。超过后从最旧的开始删，已固定的不删，下一次清理生效。PUT 只写这三项且只接受范围内的整数，`evidence` 下其他键保持原值。
+
 GET 和 PUT 回执按运行时读取规则补齐省略的设置，缺省值仅用于返回。
 
 - `quota.exhaustion_guard` 默认 false，`quota.exhaustion_guard_new_session` 默认 0.85，取值不超过 `quota.exhaustion_guard_stop`（默认 0.95）。`inference.prewarm_enabled` 默认 false。
-- `codex.quota.daily_session_limit` 和 `codex.quota.new_session_ratio` 默认 0。`gemini.default_google_search` 默认 true。`failover.max_request_mib` 默认 32 MiB，受进程 `KIN_MAX_BODY` 字节上限约束。
+- `codex.quota.daily_session_limit`、`codex.quota.daily_image_limit` 和 `codex.quota.new_session_ratio` 默认 0。`gemini.default_google_search` 默认 true。`failover.max_request_mib` 默认 32 MiB，受进程 `KIN_MAX_BODY` 字节上限约束。
 - `compatibility` 下 `detect_proxied_official_cc` 默认 true，`cc_entrypoint` 默认 `cli`，`official_cc_passthrough`、`blocked_clients.openclaw`、`blocked_clients.t3_code`、`claude_code_only` 默认 false。全局 `claude_client_policy` 有效且非 `off` 或 `claude_code_only` 开启时，回执显示 `claude_code_only=true`。单独保存开关时清除全局旧策略，分组池仍可覆盖。
 
 以下沿用原路径、字段、范围、单位和安装默认。A 使用 `tiers`、`quota`、`inference.prewarm_enabled`、`inference.mode_b_*`、`inference.session_idle_ttl_seconds`、`anthropic.brand_sanitizer`、`compatibility.preserve_thinking_signatures`。签名修复移至 `vendors.anthropic.scheduler.signature_repair`，默认 false，failure_and_retry 在保留签名时读取。O 使用 `codex.quota` 其余字段及 `codex.upstream_transport`。G 使用 `gemini.pool` 其余宿主参数、`gemini.shm`、`gemini.waf_sanitizer`、`compatibility.craggemini_preserve_thought_signatures`。`ABV_TEXT_DATA_URL_MODE` 仅曾参与面板展示，实际以 `gemini.waf_sanitizer.text_data_url_mode` 为准。套餐表和单账号覆盖沿用原接口。

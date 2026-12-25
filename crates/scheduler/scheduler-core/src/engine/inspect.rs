@@ -61,7 +61,9 @@ impl SchedulerEngine {
         };
         std::array::from_fn(|i| CodexPanelSample {
             // A promotion can replace a passive reading without adding a new traffic sample.
-            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            used: st.quota_reading_sampled_ms[i]
+                .filter(|_| i != 0 || !st.codex_5h_absent)
+                .map(|at| (used[i], at)),
             reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
             used_pending: pending(i),
             reset_pending: pending(i + 3),
@@ -143,6 +145,12 @@ impl SchedulerEngine {
             .unwrap_or(0);
         self.daily_ledger
             .usage_counts(account_key, node_used, reset_tz, now_ms)
+    }
+
+    /// Read-only `(used, pending)` daily image generation counts for observability and tests.
+    pub fn daily_image_counts(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> (u32, u32) {
+        self.daily_image_ledger
+            .usage_counts(account_key, reset_tz, now_ms)
     }
 
     /// `(rolling-hour new sessions incl. pending, ms when the oldest one ages out)`.

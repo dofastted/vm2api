@@ -10,6 +10,7 @@ pub mod decompress;
 pub mod events;
 mod execution;
 pub mod extensions;
+pub mod fd_limit;
 pub mod foreign_load;
 pub mod google_ai_plan_routes;
 pub mod handover;
@@ -380,10 +381,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kin-gw-wired-rt-test-{}", std::process::id()));
         let data_dir = tmp.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
-        let db_url = std::env::var("TEST_PG_URL")
-            .or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let db_url = gateway_store::test_pg_url()
             .unwrap_or_else(|| "postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned());
         let cfg = GatewayConfig {
             project_root: tmp.clone(),
@@ -1056,7 +1054,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(r_usage.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r_usage.status(), StatusCode::TOO_MANY_REQUESTS);
 
             let r_input_tok = app
                 .clone()
@@ -1173,6 +1171,11 @@ mod tests {
 
         // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
         //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
+        // RPM counts per wall-clock minute: keep the slot and the reads below in one of them.
+        let left_ms = 60_000 - crate::proxy::current_time_ms() % 60_000;
+        if left_ms < 15_000 {
+            tokio::time::sleep(Duration::from_millis(left_ms + 100)).await;
+        }
         let acq = auth_store
             .check_and_incr_rpm("ak_rpm1_all", 1, crate::proxy::current_time_ms())
             .await

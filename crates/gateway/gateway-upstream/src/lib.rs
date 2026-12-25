@@ -21,6 +21,7 @@ pub mod output_limiter;
 pub mod pricing;
 pub mod prompt_translation;
 pub mod quota_headers;
+mod reply_injection;
 pub mod routing_gates;
 mod tool_history;
 pub mod unified;

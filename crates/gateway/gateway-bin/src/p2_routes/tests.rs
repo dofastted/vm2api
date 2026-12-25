@@ -1864,3 +1864,54 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
 }
+
+#[tokio::test]
+async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
+    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(86_400),
+        explain: Box::new(DecisionExplain {
+            excluded: vec![ExcludedEntry {
+                pool_id: "__virtual_codex__".into(),
+                node: "codex_vm:vm-7".into(),
+                reason: ExcludeReason::QuotaExhausted,
+                detail: "7d".to_owned(),
+                transient_ban: None,
+            }],
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "60");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "pool_overloaded");
+    assert_eq!(body["error"]["message"], "号池负载过高，稍后再试");
+    let text = body.to_string();
+    for leaked in ["vm-7", "__virtual_codex__", "details", "no eligible"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
+}

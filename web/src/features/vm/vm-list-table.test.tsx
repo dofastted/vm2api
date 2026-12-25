@@ -1225,11 +1225,13 @@ describe('VM list summary', () => {
         'inflight'
       )
     expect(cell({ inflight: 1, max_concurrency: 4 })).toMatch(
-      /title="当前执行中请求 1\/4">1</
+      /title="当前执行中请求 1\/4">1\/4</
     )
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
-    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(
+      /请求 3\/2">3\/2</
+    )
     expect(
       cell({
         inflight: 2,
@@ -1239,6 +1241,18 @@ describe('VM list summary', () => {
         sticky_overflow_limit: 'kernel_capacity',
       })
     ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    expect(
+      cell({
+        inflight: 5,
+        max_concurrency: 8,
+        effective_max_concurrency: 5,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
+      })
+    ).toContain(
+      '请求 5/5；设置为 8，运行中的内核现在最多 5；老会话可超出 0/3，内核重载后生效'
+    )
     const google = geminiSlot({
       id: 'gem-1',
       name: 'gem-1',
@@ -1246,13 +1260,14 @@ describe('VM list summary', () => {
       auth_method: 'oauth',
       models: [],
       inflight: 2,
-      max_concurrency: 2,
+      max_concurrency: 4,
+      effective_max_concurrency: 2,
       sticky_overflow: 1,
       sticky_overflow_usable: 0,
       sticky_overflow_limit: 'kernel_not_reloaded',
     } as unknown as Parameters<typeof geminiSlot>[0])
     expect(html(<Table vms={[google]} />)).toContain(
-      '老会话可超出 0/1，宿主未更新或上限未应用'
+      '请求 2/2；设置为 4，运行中的内核现在最多 2；老会话可超出 0/1，宿主未更新或上限未应用'
     )
   })
 })
@@ -1568,6 +1583,9 @@ describe('Gemini VM page full UI alignment', () => {
       expect(view).not.toMatch(/剩余 \d+%/)
       expect(view).not.toContain('class="ve-tr"')
     }
+    expect(html(<Drawer vm={apiKeySlot} />)).toContain(
+      'API Key（已停用，请改用 API 渠道）'
+    )
   })
 
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
@@ -3721,6 +3739,14 @@ describe('状态、额度与占位', () => {
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
     )
+
+    expect(
+      html(
+        <VmSchedulingBlock
+          vm={{ ...cappedCodex, effective_max_concurrency: 3 }}
+        />
+      )
+    ).toContain('>1/3<')
 
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')

@@ -211,7 +211,8 @@ export function TodoPage() {
     <Main fluid className='vm-ed ve-page m-page m-home grow'>
       <QueryGate
         loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        error={vmsQ.data ? null : vmsQ.error}
+        staleError={vmsQ.data ? vmsQ.error : null}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >

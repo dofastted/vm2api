@@ -113,8 +113,13 @@ fn is_reasoning_extraction_text(lower_text: &[u16]) -> bool {
 }
 
 /// refusal-guard.mjs:389 `isUpstreamRefusal(result, extra = {})`.
+/// Only genuine upstream HTTP 400 responses may be classified as upstream refusals;
+/// HTTP 200 `stop_reason == "refusal"`, 403, and 422 never poison refusal guards or bans.
 pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
     let r = Some(result);
+    if http_status(result) != 400.0 {
+        return false;
+    }
     let body = get(r, "body");
     if is_upstream_authentication_error(get(r, "status"), body) {
         return false;
@@ -305,8 +310,10 @@ pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static st
     if is_third_party_client_message(&text) {
         return "";
     }
-    let rejection = |n: f64| n == 400.0 || n == 403.0 || n == 422.0;
-    let is_rejection = rejection(status) || rejection(http);
+    let is_rejection = status == 400.0 || http == 400.0;
+    if !is_rejection {
+        return "";
+    }
     let failed = is_rejection || js::is_false(get(r, "ok")) || truthy(error);
     if is_rejection && FLAGGED_SESSION_RE.test(&text) {
         return "upstream:flagged_session";
@@ -1058,5 +1065,63 @@ mod tests {
             ),
             crate::replay400::RememberOutcome::Skipped(_)
         ));
+    }
+
+    #[test]
+    fn non_400_responses_never_classify_as_upstream_refusal_or_risk_reason() {
+        use crate::index::from_json;
+        let http_200_refusal = from_json(&serde_json::json!({
+            "ok": true,
+            "status": 200,
+            "stopReason": "refusal",
+            "body": {
+                "stop_reason": "refusal",
+                "content": []
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_200_refusal, None));
+        assert_eq!(upstream_risk_reason(&http_200_refusal, &[]), "");
+
+        let http_403_policy = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 403,
+            "body": {
+                "error": {
+                    "type": "permission_error",
+                    "message": "Output blocked by content filtering policy"
+                }
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_403_policy, None));
+        assert_eq!(upstream_risk_reason(&http_403_policy, &[]), "");
+
+        let http_422_policy = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 422,
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Unable to respond due to usage policy"
+                }
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_422_policy, None));
+        assert_eq!(upstream_risk_reason(&http_422_policy, &[]), "");
+
+        let genuine_400 = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 400,
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Output blocked by content filtering policy (Usage Policy)"
+                }
+            }
+        }));
+        assert!(is_upstream_refusal(&genuine_400, None));
+        assert_eq!(
+            upstream_risk_reason(&genuine_400, &[]),
+            "upstream:usage_policy"
+        );
     }
 }

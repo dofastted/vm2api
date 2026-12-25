@@ -57,8 +57,7 @@ pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_valid
 /// Same as `routing.gemini.pool.first_byte_timeout_ms` (180s): both bound the wait for the
 /// first upstream byte of one Gemini turn.
 pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 180_000;
-/// Pre-180s default; every panel save persisted it, so it is treated as "not set".
-pub const LEGACY_DEFAULT_HEADER_TIMEOUT_MS: u64 = 120_000;
+/// Pre-180s default kept only for docs/history; no longer treated as unset.
 pub const MIN_HEADER_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_HEADER_TIMEOUT_MS: u64 = 600_000;
 
@@ -454,10 +453,10 @@ pub struct GoogleAiPlanConfig {
     pub system_prompt_mode: GoogleAiPlanSystemPromptMode,
     #[serde(default)]
     pub system_prompt_text: String,
-    #[serde(default = "default_header_timeout_ms")]
-    pub header_timeout_ms: u64,
-    #[serde(default = "default_stream_idle_timeout_ms")]
-    pub stream_idle_timeout_ms: u64,
+    #[serde(default)]
+    pub header_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub stream_idle_timeout_ms: Option<u64>,
     #[serde(default = "default_oauth_timeout_ms")]
     pub oauth_timeout_ms: u64,
 }
@@ -486,14 +485,6 @@ fn default_user_agent() -> String {
     DEFAULT_GOOGLE_AI_PLAN_USER_AGENT.to_owned()
 }
 
-fn default_header_timeout_ms() -> u64 {
-    DEFAULT_HEADER_TIMEOUT_MS
-}
-
-fn default_stream_idle_timeout_ms() -> u64 {
-    DEFAULT_STREAM_IDLE_TIMEOUT_MS
-}
-
 fn default_oauth_timeout_ms() -> u64 {
     DEFAULT_OAUTH_TIMEOUT_MS
 }
@@ -510,30 +501,52 @@ impl Default for GoogleAiPlanConfig {
             custom_headers: BTreeMap::new(),
             system_prompt_mode: GoogleAiPlanSystemPromptMode::Passthrough,
             system_prompt_text: String::new(),
-            header_timeout_ms: DEFAULT_HEADER_TIMEOUT_MS,
-            stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+            header_timeout_ms: None,
+            stream_idle_timeout_ms: None,
             oauth_timeout_ms: DEFAULT_OAUTH_TIMEOUT_MS,
         }
     }
 }
 
 impl GoogleAiPlanConfig {
+    /// Effective first-byte header timeout: explicit override when set, otherwise inherits
+    /// `gemini.pool.first_byte_timeout_ms` / `vendors.google.scheduler.first_byte_timeout_ms`,
+    /// falling back to `DEFAULT_HEADER_TIMEOUT_MS` (180s).
+    pub fn effective_header_timeout_ms(&self, routing_raw: &Value) -> u64 {
+        if let Some(v) = self.header_timeout_ms {
+            return v.clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
+        }
+        routing_raw
+            .pointer("/gemini/pool/first_byte_timeout_ms")
+            .or_else(|| routing_raw.pointer("/vendors/google/scheduler/first_byte_timeout_ms"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v.round() as u64).clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS))
+            .unwrap_or(DEFAULT_HEADER_TIMEOUT_MS)
+    }
+
+    /// Effective stream idle timeout: explicit override when set, otherwise inherits
+    /// `gemini.pool.idle_timeout_ms` / `vendors.google.scheduler.stream_idle_timeout_ms`,
+    /// falling back to `DEFAULT_STREAM_IDLE_TIMEOUT_MS` (180s).
+    pub fn effective_stream_idle_timeout_ms(&self, routing_raw: &Value) -> u64 {
+        if let Some(v) = self.stream_idle_timeout_ms {
+            return v.clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS);
+        }
+        routing_raw
+            .pointer("/gemini/pool/idle_timeout_ms")
+            .or_else(|| routing_raw.pointer("/vendors/google/scheduler/stream_idle_timeout_ms"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| {
+                (v.round() as u64).clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS)
+            })
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+    }
+
     /// Extracts and normalizes `routing.gemini.official_forward` from a raw `routing.json` Value.
     /// Falls back safely to defaults on any missing/malformed fields.
     pub fn from_routing_json(routing_raw: &Value) -> Self {
         let mut cfg = Self::default();
-        // Without an explicit `official_forward.header_timeout_ms`, the Google AI Plan first-byte
-        // wait follows the Gemini pool's `first_byte_timeout_ms` so one setting governs both.
-        if let Some(v) = routing_raw
-            .get("gemini")
-            .and_then(|g| g.get("pool"))
-            .and_then(|p| p.get("first_byte_timeout_ms"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-        {
-            cfg.header_timeout_ms =
-                (v.round() as u64).clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
-        }
         let Some(obj) = routing_raw
             .get("gemini")
             .and_then(|g| g.get("official_forward"))
@@ -588,18 +601,12 @@ impl GoogleAiPlanConfig {
         if let Some(spt) = obj.get("system_prompt_text").and_then(Value::as_str) {
             cfg.system_prompt_text = spt.to_owned();
         }
-        // A stored 120_000 is the old default the panel always wrote back on save, not an
-        // operator choice: keep following the Gemini first-byte timeout (like `isLegacyTimeoutPair`).
-        if let Some(v) = obj
-            .get("header_timeout_ms")
-            .and_then(Value::as_u64)
-            .filter(|&v| v != LEGACY_DEFAULT_HEADER_TIMEOUT_MS)
-        {
-            cfg.header_timeout_ms = v.clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
+        if let Some(v) = obj.get("header_timeout_ms").and_then(Value::as_u64) {
+            cfg.header_timeout_ms = Some(v.clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS));
         }
         if let Some(v) = obj.get("stream_idle_timeout_ms").and_then(Value::as_u64) {
             cfg.stream_idle_timeout_ms =
-                v.clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS);
+                Some(v.clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS));
         }
         if let Some(v) = obj.get("oauth_timeout_ms").and_then(Value::as_u64) {
             cfg.oauth_timeout_ms = v.clamp(MIN_OAUTH_TIMEOUT_MS, MAX_OAUTH_TIMEOUT_MS);
@@ -641,35 +648,45 @@ impl GoogleAiPlanConfig {
             };
         }
         if let Some(v) = obj.get("oauth_client_id") {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "oauth_client_id must be a string".to_owned())?;
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                next.oauth_client_id = default_client_id();
+            if v.is_null() {
+                next.oauth_client_id.clear();
             } else {
-                if trimmed.bytes().any(|b| b.is_ascii_control()) {
-                    return Err("oauth_client_id must not contain control characters".to_owned());
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "oauth_client_id must be a string or null".to_owned())?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    next.oauth_client_id.clear();
+                } else {
+                    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(
+                            "oauth_client_id must not contain control characters".to_owned()
+                        );
+                    }
+                    next.oauth_client_id = trimmed.to_owned();
                 }
-                next.oauth_client_id = trimmed.to_owned();
             }
         }
         if let Some(v) = obj.get("oauth_client_secret") {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "oauth_client_secret must be a string".to_owned())?;
-            let trimmed = s.trim();
-            if trimmed == GOOGLE_AI_PLAN_SECRET_MASK {
-                // Keep existing secret untouched.
-            } else if trimmed.is_empty() {
-                next.oauth_client_secret = default_client_secret();
+            if v.is_null() {
+                next.oauth_client_secret.clear();
             } else {
-                if trimmed.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(
-                        "oauth_client_secret must not contain control characters".to_owned()
-                    );
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "oauth_client_secret must be a string or null".to_owned())?;
+                let trimmed = s.trim();
+                if trimmed == GOOGLE_AI_PLAN_SECRET_MASK {
+                    // Keep existing secret untouched.
+                } else if trimmed.is_empty() {
+                    next.oauth_client_secret.clear();
+                } else {
+                    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(
+                            "oauth_client_secret must not contain control characters".to_owned()
+                        );
+                    }
+                    next.oauth_client_secret = trimmed.to_owned();
                 }
-                next.oauth_client_secret = trimmed.to_owned();
             }
         }
         if let Some(v) = obj.get("user_agent") {
@@ -710,26 +727,34 @@ impl GoogleAiPlanConfig {
                 .to_owned();
         }
         if let Some(v) = obj.get("header_timeout_ms") {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "header_timeout_ms must be a positive integer".to_owned())?;
-            if !(MIN_HEADER_TIMEOUT_MS..=MAX_HEADER_TIMEOUT_MS).contains(&n) {
-                return Err(format!(
-                    "header_timeout_ms must be between {MIN_HEADER_TIMEOUT_MS} and {MAX_HEADER_TIMEOUT_MS}"
-                ));
+            if v.is_null() {
+                next.header_timeout_ms = None;
+            } else {
+                let n = v.as_u64().ok_or_else(|| {
+                    "header_timeout_ms must be a positive integer or null".to_owned()
+                })?;
+                if !(MIN_HEADER_TIMEOUT_MS..=MAX_HEADER_TIMEOUT_MS).contains(&n) {
+                    return Err(format!(
+                        "header_timeout_ms must be between {MIN_HEADER_TIMEOUT_MS} and {MAX_HEADER_TIMEOUT_MS}"
+                    ));
+                }
+                next.header_timeout_ms = Some(n);
             }
-            next.header_timeout_ms = n;
         }
         if let Some(v) = obj.get("stream_idle_timeout_ms") {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "stream_idle_timeout_ms must be a positive integer".to_owned())?;
-            if !(MIN_STREAM_IDLE_TIMEOUT_MS..=MAX_STREAM_IDLE_TIMEOUT_MS).contains(&n) {
-                return Err(format!(
-                    "stream_idle_timeout_ms must be between {MIN_STREAM_IDLE_TIMEOUT_MS} and {MAX_STREAM_IDLE_TIMEOUT_MS}"
-                ));
+            if v.is_null() {
+                next.stream_idle_timeout_ms = None;
+            } else {
+                let n = v.as_u64().ok_or_else(|| {
+                    "stream_idle_timeout_ms must be a positive integer or null".to_owned()
+                })?;
+                if !(MIN_STREAM_IDLE_TIMEOUT_MS..=MAX_STREAM_IDLE_TIMEOUT_MS).contains(&n) {
+                    return Err(format!(
+                        "stream_idle_timeout_ms must be between {MIN_STREAM_IDLE_TIMEOUT_MS} and {MAX_STREAM_IDLE_TIMEOUT_MS}"
+                    ));
+                }
+                next.stream_idle_timeout_ms = Some(n);
             }
-            next.stream_idle_timeout_ms = n;
         }
         if let Some(v) = obj.get("oauth_timeout_ms") {
             let n = v
@@ -1466,21 +1491,6 @@ fn normalize_interactions_tool_schema(schema: &Value) -> Value {
 // Direct `pi` / Native Google Interactions Pass-through + Rewrite Helper
 // ============================================================================
 
-/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
-/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
-/// - Validates model against the 4-model catalog (normalizing aliases).
-/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
-/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
-/// - Clamps `generation_config.thinking_level` to the model's supported range.
-/// - Enforces 100 MiB body limit and 3,600 inline image limit.
-pub fn rewrite_native_interactions_request(
-    raw_body: &[u8],
-    config: &GoogleAiPlanConfig,
-) -> Result<(Vec<u8>, &'static GoogleAiPlanModelSpec, bool), String> {
-    let request = prepare_native_interactions_request(raw_body, config)?;
-    Ok((request.body, request.spec, request.stream))
-}
-
 pub struct NativeInteractionsRequest {
     pub body: Vec<u8>,
     pub spec: &'static GoogleAiPlanModelSpec,
@@ -1488,6 +1498,13 @@ pub struct NativeInteractionsRequest {
     pub caller_system: Option<String>,
 }
 
+/// Validates and rewrites a native `pi` / Google Interactions API JSON payload for
+/// `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
+/// - Validates model against the 4-model catalog (normalizing aliases).
+/// - Enforces `store: false`, strips forbidden sampling params (`temperature`, `top_p`, `top_k`).
+/// - Applies `config.system_prompt_mode` / `system_prompt_text` rewrite.
+/// - Clamps `generation_config.thinking_level` to the model's supported range.
+/// - Enforces 100 MiB body limit and 3,600 inline image limit.
 pub fn prepare_native_interactions_request(
     raw_body: &[u8],
     config: &GoogleAiPlanConfig,
@@ -2422,47 +2439,85 @@ mod tests {
     }
 
     #[test]
-    fn header_timeout_defaults_to_180s_and_follows_gemini_first_byte_unless_explicit() {
+    fn header_and_idle_timeouts_default_none_and_follow_gemini_scheduler_unless_explicit() {
         assert_eq!(DEFAULT_HEADER_TIMEOUT_MS, 180_000);
+        assert_eq!(DEFAULT_STREAM_IDLE_TIMEOUT_MS, 180_000);
+        let empty = GoogleAiPlanConfig::from_routing_json(&json!({}));
+        assert_eq!(empty.header_timeout_ms, None);
+        assert_eq!(empty.stream_idle_timeout_ms, None);
+        assert_eq!(empty.effective_header_timeout_ms(&json!({})), 180_000);
+        assert_eq!(empty.effective_stream_idle_timeout_ms(&json!({})), 180_000);
+
+        // Inherits `gemini.pool.{first_byte_timeout_ms,idle_timeout_ms}` (or vendor scheduler).
+        let pool_only = json!({
+            "gemini": {
+                "pool": {
+                    "first_byte_timeout_ms": 240_000,
+                    "idle_timeout_ms": 260_000
+                }
+            }
+        });
+        let cfg_pool = GoogleAiPlanConfig::from_routing_json(&pool_only);
+        assert_eq!(cfg_pool.header_timeout_ms, None);
+        assert_eq!(cfg_pool.stream_idle_timeout_ms, None);
+        assert_eq!(cfg_pool.effective_header_timeout_ms(&pool_only), 240_000);
         assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&json!({})).header_timeout_ms,
-            180_000
+            cfg_pool.effective_stream_idle_timeout_ms(&pool_only),
+            260_000
         );
-        // Inherits `gemini.pool.first_byte_timeout_ms`, with or without an `official_forward` block.
-        let pool_only = json!({"gemini": {"pool": {"first_byte_timeout_ms": 240_000}}});
+
+        let vendor_only = json!({
+            "vendors": {
+                "google": {
+                    "scheduler": {
+                        "first_byte_timeout_ms": 210_000,
+                        "stream_idle_timeout_ms": 220_000
+                    }
+                }
+            }
+        });
+        let cfg_vendor = GoogleAiPlanConfig::from_routing_json(&vendor_only);
         assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&pool_only).header_timeout_ms,
-            240_000
+            cfg_vendor.effective_header_timeout_ms(&vendor_only),
+            210_000
         );
-        let with_forward = json!({"gemini": {
-            "pool": {"first_byte_timeout_ms": 300_000},
-            "official_forward": {"enabled": true}
-        }});
         assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&with_forward).header_timeout_ms,
-            300_000
+            cfg_vendor.effective_stream_idle_timeout_ms(&vendor_only),
+            220_000
         );
-        // An explicit header timeout wins; inherited values stay inside the panel range.
+
+        // An explicit header/idle timeout wins, including 120_000 (no longer a magic legacy sentinel).
         let explicit = json!({"gemini": {
-            "pool": {"first_byte_timeout_ms": 300_000},
-            "official_forward": {"header_timeout_ms": 60_000}
+            "pool": {"first_byte_timeout_ms": 300_000, "idle_timeout_ms": 300_000},
+            "official_forward": {"header_timeout_ms": 60_000, "stream_idle_timeout_ms": 45_000}
         }});
-        assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&explicit).header_timeout_ms,
-            60_000
-        );
-        // A stored 120_000 is the legacy panel default, not a choice: it still follows the pool.
-        let legacy = json!({"gemini": {
+        let cfg_exp = GoogleAiPlanConfig::from_routing_json(&explicit);
+        assert_eq!(cfg_exp.header_timeout_ms, Some(60_000));
+        assert_eq!(cfg_exp.stream_idle_timeout_ms, Some(45_000));
+        assert_eq!(cfg_exp.effective_header_timeout_ms(&explicit), 60_000);
+        assert_eq!(cfg_exp.effective_stream_idle_timeout_ms(&explicit), 45_000);
+
+        let exact_120s = json!({"gemini": {
             "pool": {"first_byte_timeout_ms": 180_000},
             "official_forward": {"header_timeout_ms": 120_000}
         }});
-        assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&legacy).header_timeout_ms,
-            180_000
-        );
+        let cfg_120s = GoogleAiPlanConfig::from_routing_json(&exact_120s);
+        assert_eq!(cfg_120s.header_timeout_ms, Some(120_000));
+        assert_eq!(cfg_120s.effective_header_timeout_ms(&exact_120s), 120_000);
+
+        // Clearing via null restores inheritance.
+        let cleared = cfg_120s
+            .apply_validated_patch(
+                &json!({"header_timeout_ms": null, "stream_idle_timeout_ms": null}),
+            )
+            .unwrap();
+        assert_eq!(cleared.header_timeout_ms, None);
+        assert_eq!(cleared.stream_idle_timeout_ms, None);
+        assert_eq!(cleared.effective_header_timeout_ms(&exact_120s), 180_000);
+
         let huge = json!({"gemini": {"pool": {"first_byte_timeout_ms": 3_600_000}}});
         assert_eq!(
-            GoogleAiPlanConfig::from_routing_json(&huge).header_timeout_ms,
+            GoogleAiPlanConfig::from_routing_json(&huge).effective_header_timeout_ms(&huge),
             MAX_HEADER_TIMEOUT_MS
         );
     }
@@ -2978,12 +3033,12 @@ mod tests {
             },
             "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "hi" }] }]
         });
-        let (encoded, spec, client_stream) =
-            rewrite_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
+        let request =
+            prepare_native_interactions_request(&serde_json::to_vec(&input).unwrap(), &cfg)
                 .unwrap();
-        assert_eq!(spec.id, "gemini-4-carbon");
-        assert!(!client_stream);
-        let out: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(request.spec.id, "gemini-4-carbon");
+        assert!(!request.stream);
+        let out: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(out["model"], "gemini-4-carbon");
         assert_eq!(out["store"], false);
         assert_eq!(out["stream"], true);

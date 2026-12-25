@@ -59,9 +59,8 @@ pub struct Egress<'a, D: EgressDocker, H: HostNet, P: HostProcs> {
     /// `settings.proxy_pool_config` (subnet pool, DNS primary, SVCB default, probe/fsm fields, ipv6).
     pub pool_config: Option<&'a JsObject>,
     pub runtime: Runtime,
-    /// Resolved helper binary (`resolveEgressBin`), and whether it is Go kin-egress.
+    /// Resolved helper binary (`resolveEgressBin`).
     pub bin: &'a str,
-    pub engine_go: bool,
     /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
     /// Container → host path (`toHostPath`), for helper container mounts.
@@ -273,7 +272,6 @@ impl<'a, D: EgressDocker, H: HostNet, P: HostProcs> Egress<'a, D, H, P> {
             routes: Vec::new(),
             pool_config: self.pool_config,
             proxy: Some(proxy),
-            engine_go: self.engine_go,
             internal_probe_env: self.internal_probe_env,
         })
     }

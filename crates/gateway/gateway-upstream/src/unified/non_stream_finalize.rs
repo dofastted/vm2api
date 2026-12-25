@@ -8,21 +8,21 @@ use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
     ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
     CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
-    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
-    GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
-    MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
-    PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
-    RiskPrincipal, SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
-    ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
-    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    FlatBlock, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry, GeminiTurnLogAction,
+    HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant, MAX_UPSTREAM_JSON_BYTES,
+    NormalizedFlatRequest, ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig,
+    ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog, SlotContext, SseCollectionDeadline,
+    SseEventData, StatusCode, TargetChannel, ToolContinuationRecord, UnifiedRawStream,
+    UnifiedRequestContext, UnifiedUsageLogMeta, Value, WireProtocol,
+    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_id_map,
     build_client_response_renderer, collect_response_custom_call_ids,
     collect_response_namespaced_tools, finalize_gemini_tool_continuation,
-    finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log, flatten_headers_lowercase,
+    finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
-    observe_sse_billing_frame, record_session_last_message_id, resolve_risk_session_id,
-    response_history_directives, session_id_for_log,
+    observe_sse_billing_frame, record_session_last_message_id, response_history_directives,
+    session_id_for_log,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -255,8 +255,38 @@ impl FailoverRunner {
         &self,
         mut native: gateway_proto::wire::anthropic::NativeAnthropicMessageResult,
         cancel_state: &mut ClientCancelDropState,
+        reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
+        // The response side of `claude-translation`: the native passthrough keeps its raw
+        // Anthropic body, so the segments are appended to the content blocks directly —
+        // display copy only, never touching usage or the gateway's records.
+        if let Some(reply) = reply_injection
+            && let Ok(mut body) = serde_json::from_slice::<Value>(&native.body_bytes)
+            && let Some(Value::Array(content)) = body.get_mut("content")
+        {
+            for block in content.iter_mut() {
+                let Some(obj) = block.as_object_mut() else {
+                    continue;
+                };
+                if obj.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let has_citations = obj
+                    .get("citations")
+                    .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()));
+                let empty = Value::String(String::new());
+                let text = obj.get("text").unwrap_or(&empty).as_str().unwrap_or("");
+                if has_citations || text.is_empty() {
+                    continue;
+                }
+                let tail = crate::reply_injection::suffix(reply.as_ref(), text, false).await;
+                if !tail.is_empty() {
+                    obj.insert("text".to_owned(), Value::String(format!("{text}{tail}")));
+                }
+            }
+            native.body_bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
+        }
         let NativeAnthropicFinalizeArgs {
             ctx,
             parsed_inbound,
@@ -308,59 +338,14 @@ impl FailoverRunner {
                 );
             }
         }
-        if let Some(risk_platform) =
-            risk_platform.filter(|_| native.stop_reason == FlatStopReason::Refusal)
-        {
-            let risk_principal = RiskPrincipal::for_api_key(
-                &ctx.api_key,
-                resolve_risk_session_id(
-                    &ctx.headers,
-                    effective_pre_session_id.as_ref(),
-                    facts.session_key.as_deref(),
-                ),
-                effective_device_id.clone(),
-                ctx.client_ip.clone(),
-            );
-            let refusal_marker = if native
-                .stop_details_category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-            {
-                "refusal:reasoning_extraction"
-            } else {
-                "refusal"
-            };
-            let recorded_ban = self
-                .record_upstream_refusal_bounded(
-                    risk_principal,
-                    ctx.request_id.to_string(),
-                    200,
-                    None,
-                    String::new(),
-                    Some(refusal_marker),
-                    deadline,
-                    inflight_token.clone(),
-                )
-                .await;
-            {
-                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
-                self.remember_vm2_upstream_refusal_bounded(
-                    inbound_body_json.clone(),
-                    flatten_headers_lowercase(&ctx.headers),
-                    ctx.request_id.to_string(),
-                    200,
-                    None,
-                    String::new(),
-                    Some(refusal_marker),
-                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    risk_platform,
-                    deadline,
-                    inflight_token.clone(),
-                )
-                .await;
-            }
-        }
+        // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
+        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
+        let _ = (
+            inbound_body_json,
+            &risk_platform,
+            &deadline,
+            &inflight_token,
+        );
         let mut extra_billing = ExtraBillingUsage::default();
         if native.web_search_requests > 0 {
             extra_billing.web_search_requests = native.web_search_requests;
@@ -469,6 +454,7 @@ impl FailoverRunner {
                 generation_ms: None,
                 final_state: "verified",
                 error_code: None,
+                error_message: None,
                 upstream_service_tier: native.service_tier.as_deref().map(str::to_owned),
                 log_cfg,
                 outbound_capture: attempt_outbound_capture,
@@ -481,6 +467,7 @@ impl FailoverRunner {
         rendered
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finalize_collected_non_stream_response(
         &self,
         mut collected: CollectedFlatResponse,
@@ -488,6 +475,7 @@ impl FailoverRunner {
         extra_billing: ExtraBillingUsage,
         decoder: &mut AnyUpstreamDecoder,
         cancel_state: &mut ClientCancelDropState,
+        reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
@@ -581,63 +569,14 @@ impl FailoverRunner {
             );
         }
 
-        if let Some(risk_platform) =
-            risk_platform.filter(|_| collected.stop_reason == FlatStopReason::Refusal)
-        {
-            let risk_principal = RiskPrincipal::for_api_key(
-                &ctx.api_key,
-                resolve_risk_session_id(
-                    &ctx.headers,
-                    effective_pre_session_id.as_ref(),
-                    facts.session_key.as_deref(),
-                ),
-                effective_device_id.clone(),
-                ctx.client_ip.clone(),
-            );
-            let refusal_marker = if extra_billing
-                .stop_details_category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-                || decoder
-                    .stop_details_category()
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
-            {
-                "refusal:reasoning_extraction"
-            } else {
-                "refusal"
-            };
-            let recorded_ban = self
-                .record_upstream_refusal_bounded(
-                    risk_principal,
-                    ctx.request_id.to_string(),
-                    200,
-                    None,
-                    String::new(),
-                    Some(refusal_marker),
-                    deadline,
-                    inflight_token.clone(),
-                )
-                .await;
-            {
-                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
-                self.remember_vm2_upstream_refusal_bounded(
-                    inbound_body_json.clone(),
-                    flatten_headers_lowercase(&ctx.headers),
-                    ctx.request_id.to_string(),
-                    200,
-                    None,
-                    String::new(),
-                    Some(refusal_marker),
-                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                    risk_platform,
-                    deadline,
-                    inflight_token.clone(),
-                )
-                .await;
-            }
-        }
+        // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
+        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
+        let _ = (
+            inbound_body_json,
+            &risk_platform,
+            &deadline,
+            &inflight_token,
+        );
 
         let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
             v.get("service_tier")
@@ -670,6 +609,14 @@ impl FailoverRunner {
         }
         if let Some(hide_cfg) = attempt_persona_hide {
             apply_persona_hide_to_flat_usage(&mut collected.usage, hide_cfg);
+        }
+        // The response side of `claude-translation`: the answer is committed; each text
+        // block gets its Chinese segment appended before the renderer sees it.
+        if let Some(reply) = reply_injection {
+            // The non-streaming answer is already committed; the client's own cancellation
+            // is the request's, and the reply translation bounds itself by its timeout.
+            crate::reply_injection::translate_collected(&mut collected, reply.as_ref(), false)
+                .await;
         }
         let mut rendered = build_client_response_renderer(
             &ctx.endpoint_kind,
@@ -800,6 +747,7 @@ impl FailoverRunner {
                         generation_ms: None,
                         final_state: "verified",
                         error_code: None,
+                        error_message: None,
                         upstream_service_tier: decoder
                             .responses_tier()
                             .or(up_service_tier)

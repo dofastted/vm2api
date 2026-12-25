@@ -7,6 +7,7 @@ use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
     extract_client_ip, extract_device_id, flatten_headers_lowercase, localized_error_response,
+    pool_busy_response,
 };
 use axum::Json;
 use axum::extract::Request;
@@ -540,6 +541,16 @@ pub(super) fn resolve_action_session_identity(
     (session_id, is_ephemeral_probe)
 }
 
+pub(super) fn requested_image_count_for_action(protocol: &str, body: Option<&Value>) -> u32 {
+    if protocol != "openai.images" {
+        return 0;
+    }
+    body.and_then(|b| b.get("n"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 100) as u32)
+        .unwrap_or(1)
+}
+
 pub(crate) fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -658,6 +669,7 @@ pub(crate) fn build_action_acquire_request(
         model_group: None,
         bypass_model_group_quota: false,
         max_wait_ms,
+        requested_image_count: requested_image_count_for_action(protocol, codex_body),
         ..Default::default()
     })
 }
@@ -764,6 +776,25 @@ fn standard_action_scope(
 }
 
 pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
+    let (summary, details_json) = summarize_schedule_error(&err);
+    if err.explain().is_some_and(|e| e.daily_image_limit_exhausted) {
+        tracing::warn!(error_code = "daily_image_limit", excluded_summary = %summary, "scheduler rejected request");
+        let mut resp = localized_error_response(
+            WireProtocol::OpenAiResponses,
+            429,
+            "daily_image_limit",
+            "今日剩余生图额度不足，请减少张数或等每日重置后再试。Daily image generation limit reached; request fewer images or try again after the daily reset.",
+        );
+        if let Some(sec) = err.retry_after_sec() {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(sec));
+        }
+        return resp;
+    }
+    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&err) {
+        tracing::warn!(error_code = err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+        return pool_busy_response(WireProtocol::OpenAiResponses, sec);
+    }
     let is_model_unsupported = matches!(
         &err,
         ScheduleError::PoolExhausted { explain, .. }
@@ -774,16 +805,11 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
                     .iter()
                     .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
     );
-    let is_queue_full = matches!(&err, ScheduleError::PoolQueueFull { .. });
     let (status, code_str) = if is_model_unsupported {
         (404, "model_not_found".to_owned())
-    } else if is_queue_full {
-        (503, "pool_capacity_exhausted".to_owned())
     } else {
-        let (orig_code, _) = summarize_schedule_error(&err);
-        (err.http_status_code(), orig_code)
+        (err.http_status_code(), summary)
     };
-    let (_, details_json) = summarize_schedule_error(&err);
     let body = json!({
         "error": {
             "type": if status == 403 { "permission_error" } else if status == 429 { "rate_limit_error" } else if status >= 500 { "api_error" } else { "invalid_request_error" },
@@ -797,8 +823,7 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
         Json(body),
     )
         .into_response();
-    let retry_after = err.retry_after_sec().or_else(|| is_queue_full.then_some(1));
-    if let Some(sec) = retry_after {
+    if let Some(sec) = err.retry_after_sec() {
         if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, hv);
         }
@@ -1003,12 +1028,12 @@ pub(super) fn desensitize_action_terminal_outcome(
     }
     *payload = json!({
         "error": {
-            "type": "api_error",
-            "code": "pool_capacity_exhausted",
-            "message": "All candidate upstream capacity is currently saturated; please retry shortly.",
+            "type": "rate_limit_error",
+            "code": "pool_overloaded",
+            "message": gateway_upstream::CLIENT_POOL_BUSY_MESSAGE,
         }
     });
-    StatusCode::SERVICE_UNAVAILABLE
+    StatusCode::TOO_MANY_REQUESTS
 }
 
 pub(super) fn prepare_redacted_action_body(
@@ -1045,6 +1070,8 @@ pub(super) struct ActionBillingLogSpec<'a> {
     pub(super) duration_ms: i64,
     pub(super) usage_json: Option<&'a Value>,
     pub(super) is_images: bool,
+    /// Images a Codex account produced; the daily limit is restored from it after a restart.
+    pub(super) codex_images: Option<u32>,
     pub(super) inbound_val: Option<&'a Value>,
     pub(super) outbound_val: Option<&'a Value>,
     pub(super) response_val: Option<&'a Value>,
@@ -1213,6 +1240,20 @@ pub(super) async fn acquire_action_conc_and_recheck_quota(
     }
 }
 
+/// `usage_logs.image_usage`: the upstream usage object, plus `generated_images` when the count is
+/// not one (the count a row without the field stands for).
+pub(super) fn logged_image_usage(usage: Option<&Value>, images: Option<u32>) -> Option<String> {
+    let Some(n) = images.filter(|&n| n != 1) else {
+        return usage.map(|v| serde_json::to_string(v).unwrap_or_default());
+    };
+    let mut fields = usage
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    fields.insert("generated_images".to_owned(), json!(n));
+    Some(Value::Object(fields).to_string())
+}
+
 pub(super) async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -1237,6 +1278,7 @@ pub(super) async fn record_action_billing_and_log(
         duration_ms,
         usage_json,
         is_images,
+        codex_images,
         inbound_val,
         outbound_val,
         response_val,
@@ -1387,7 +1429,7 @@ pub(super) async fn record_action_billing_and_log(
         ),
         attempt_count: Some(attempt_count),
         image_cost: cost.as_ref().filter(|c| c.known).and_then(|c| c.image_cost),
-        image_usage: usage_json.map(|v| serde_json::to_string(v).unwrap_or_default()),
+        image_usage: logged_image_usage(usage_json, codex_images),
         total_cost: cost.as_ref().filter(|c| c.known).map(|c| c.total_cost),
         actual_cost: cost.as_ref().filter(|c| c.known).map(|c| c.actual_cost),
         pricing_model: cost.as_ref().map(|c| c.db_pricing_model().to_owned()),

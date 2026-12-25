@@ -524,6 +524,34 @@ impl EgressRunner for HostEgress {
         };
         exec.ensure_proxy(&proxy, cfg.as_ref()).await.map(|_| ())
     }
+    async fn refresh_helpers(&self) -> Value {
+        if self.mock {
+            return json!({ "ok": true, "items": [] });
+        }
+        let (Some(exec), Some(svc)) = (
+            self.exec.get(),
+            self.proxies.get().and_then(std::sync::Weak::upgrade),
+        ) else {
+            return json!({ "ok": false, "error": SLOT_RUNTIME_UNWIRED, "items": [] });
+        };
+        let ids: Vec<String> = {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool
+                .rows()
+                .iter()
+                .filter_map(|r| {
+                    let id = r.get("id")?.to_js_string();
+                    let row = JsValue::Object(r.clone());
+                    (!vm2_slot::naming::is_local_egress_proxy(Some(&row))).then_some(id)
+                })
+                .collect()
+        };
+        let helpers = vm2_hostports::egress::replace::ExitHelpers {
+            exec: exec.as_ref(),
+            current: &|id: String| Box::pin(async move { self.row_and_config(&id).await }),
+        };
+        vm2_hostports::egress::replace::refresh_helpers(&helpers, &ids).await
+    }
     async fn stop(&self, proxy_id: &str) {
         if let Some(exec) = self.exec.get() {
             let (_, cfg) = self.row_and_config(proxy_id).await;
@@ -829,7 +857,9 @@ pub fn slot_payload_source(
         package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
         env: env.clone(),
         egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(&env2, &root2, true).0)
+            Ok(crate::cp_wire::egress::resolve_egress_bin(
+                &env2, &root2, true,
+            ))
         }),
         cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
     })
@@ -1338,8 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn pg_mirror_delete_and_retry_clear_slot_state_before_id_reuse() {
         use vm2_slot::lifecycle::VmPgMirror;
-        let Ok(url) = std::env::var("TEST_PG_URL").or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
-        else {
+        let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
         let schema = format!("mirror_{}", uuid::Uuid::new_v4().simple());
@@ -1617,5 +1646,208 @@ mod tests {
         assert!(!hooks.handover_overlap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use vm2_hostports::egress::replace::Program;
+    use vm2_panel::handlers::proxies::{ProxyNet, ProxyPersistence};
+
+    const GO: &[u8] = b"Go buildinf:";
+
+    /// Exit executor during whose first forwarding check an operator changes the proxy.
+    struct EditingExec {
+        proxies: Arc<ProxyService>,
+        disable: bool,
+        /// `ensure_proxy` keeps the container, as when its label already names the new program.
+        reused: bool,
+        running: parking_lot::Mutex<Program>,
+        rebuilt: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl vm2_hostports::egress::VmEgress for EditingExec {
+        fn wanted_program(&self) -> Result<Program, String> {
+            Ok(Program::of(b"new"))
+        }
+        fn running_program<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<Program>, String>> {
+            let running = self.running.lock().clone();
+            Box::pin(async move { Ok(Some(running)) })
+        }
+        fn restart_helper<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            *self.running.lock() = Program::of(b"new");
+            Box::pin(async { Ok(()) })
+        }
+        fn forwards<'a>(&'a self, id: &'a str) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                if self.rebuilt.lock().is_empty() {
+                    let mut ctl = self.proxies.ctl.lock().await;
+                    if self.disable {
+                        ctl.pool.set_enabled(id, false).unwrap();
+                    } else {
+                        let patch = JsObject::new().with("host", "10.0.0.2");
+                        ctl.pool.update(id, &patch).unwrap();
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn ensure_proxy<'a>(
+            &'a self,
+            proxy: &'a JsValue,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            let host = proxy.get("host").map(JsValue::to_js_string);
+            self.rebuilt.lock().push(host.unwrap_or_default());
+            if !self.reused {
+                *self.running.lock() = Program::of(b"new");
+            }
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn ensure_for_vm<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn stop_proxy<'a>(
+            &'a self,
+            _id: &'a str,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, ()> {
+            unreachable!()
+        }
+        fn network<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<vm2_slot::egress::NetworkView>, String>>
+        {
+            unreachable!()
+        }
+        fn container_follows<'a>(
+            &'a self,
+            _vm: &'a str,
+            _proxy: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn set_proxy_egress_enabled<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _on: bool,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn shared_routes(&self, _node: &str) -> usize {
+            unreachable!()
+        }
+        fn helper_status<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, vm2_hostports::egress::HelperStatus> {
+            unreachable!()
+        }
+        fn repair_proxy<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _should_start: &'a (dyn Fn() -> bool + Send + Sync),
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            unreachable!()
+        }
+    }
+
+    struct NoPersistence;
+    #[async_trait::async_trait]
+    impl ProxyPersistence for NoPersistence {
+        async fn save(&self, _rows: &[JsObject], _config: &JsObject) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoNet;
+    #[async_trait::async_trait]
+    impl ProxyNet for NoNet {
+        async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn probe_all(&self, _svc: &ProxyService) -> Value {
+            unreachable!()
+        }
+        async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
+            unreachable!()
+        }
+        async fn geo_all(&self, _svc: &ProxyService, _enabled: bool, _force: bool) -> Value {
+            unreachable!()
+        }
+    }
+
+    struct NoClusterNodes;
+    impl NodeList for NoClusterNodes {
+        fn nodes(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    async fn switch_while_editing(
+        disable: bool,
+        running: &[u8],
+        reused: bool,
+    ) -> (Value, Vec<String>) {
+        let row = JsObject::new()
+            .with("id", "px-1")
+            .with("host", "10.0.0.1")
+            .with("port", 1080.0)
+            .with("enabled", true);
+        let runner = Arc::new(HostEgress::default());
+        let proxies = Arc::new(ProxyService::new(
+            ProxyPool::load(&[row], None, 1_700_000_000_000),
+            SharedSlots::new(
+                Box::new(vm2_slot::exit_control::MemSlots::default()),
+                Arc::new(|| 1_700_000_000_000),
+            ),
+            Arc::new(NoPersistence),
+            runner.clone(),
+            Arc::new(NoNet),
+            Arc::new(NoClusterNodes),
+        ));
+        let exec = Arc::new(EditingExec {
+            proxies: proxies.clone(),
+            disable,
+            reused,
+            running: parking_lot::Mutex::new(Program::of(running)),
+            rebuilt: parking_lot::Mutex::default(),
+        });
+        let _ = runner.exec.set(exec.clone());
+        let _ = runner.proxies.set(Arc::downgrade(&proxies));
+        let report = runner.refresh_helpers().await;
+        let rebuilt = exec.rebuilt.lock().clone();
+        (report, rebuilt)
+    }
+
+    #[tokio::test]
+    async fn a_proxy_changed_during_the_check_is_rebuilt_from_its_current_row() {
+        let (report, rebuilt) = switch_while_editing(false, GO, false).await;
+        assert_eq!(rebuilt, ["10.0.0.2"], "{report}");
+
+        let (report, rebuilt) = switch_while_editing(true, GO, false).await;
+        assert!(rebuilt.is_empty(), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "skipped", "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_container_kept_by_its_label_is_restarted_onto_the_current_program() {
+        let (report, _) = switch_while_editing(false, b"old", true).await;
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "replaced", "{report}");
     }
 }

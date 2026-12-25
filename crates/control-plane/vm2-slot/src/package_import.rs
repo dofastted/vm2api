@@ -664,7 +664,7 @@ fn parse_quota(raw: Option<&JsValue>) -> Result<JsValue, PkgError> {
         let kind = match k {
             "limit_5h" | "limit_7d" => "ratio",
             "block_on_5h" | "block_on_7d" | "weekly_split" => "bool",
-            "daily_session_limit" => "int",
+            "daily_session_limit" | "daily_image_limit" => "int",
             _ => {
                 return Err(fail(
                     "invalid_package",

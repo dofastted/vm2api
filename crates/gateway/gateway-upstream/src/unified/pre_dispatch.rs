@@ -16,22 +16,22 @@ use super::{
     UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
     build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, claude_code_only_from_routing,
-    decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
-    derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
-    detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
-    estimate_anthropic_large_cold, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates_from_parts, extract_device_id_from_body,
-    extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
-    flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
-    is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
-    is_valid_previous_response_id, json, keep_pin_on_model_gate_enabled,
-    pool_chain_supports_model_family, quota_group_for_model, quota_reads,
-    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
-    render_responses_input_tokens, render_wire_error_response, request_prep::AnthropicPromptRisk,
-    resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
-    resolve_gemini_transport_override, resolve_google_ai_plan_model, resolve_pinned_node_key,
-    resolve_request_log, resolve_unified_scheduler_identity, session_affinity_first_enabled,
-    warmup_mock_message, with_no_retry_header, write_error_as,
+    continuation_binding_matches_inbound, decide_health_probe_intercept,
+    derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
+    derive_scoped_gemini_conversation_id, detect_warmup_intercept,
+    effective_pre_commit_deadline_ms, effective_target_model_family, estimate_anthropic_large_cold,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
+    extract_device_id_from_body, extract_inbound_parent_session_id,
+    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
+    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
+    is_panel_diagnostics_request, is_valid_previous_response_id, json,
+    keep_pin_on_model_gate_enabled, pool_chain_supports_model_family, quota_group_for_model,
+    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
+    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
+    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
+    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
+    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
+    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
 };
 
 pub(super) struct PreDispatchIngressState {
@@ -64,6 +64,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
     pub(super) direct_continuation_binding: Option<GeminiToolContinuationEntry>,
+    pub(super) conflicting_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) gemini_prefix_seed: String,
     pub(super) gemini_owner_scope_str: Option<String>,
     pub(super) gemini_ban_model: String,
@@ -428,20 +429,6 @@ impl FailoverRunner {
             origin_pool_id = first.pool_id.clone();
         }
 
-        // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
-        // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
-        // policy gates so disabled platforms transparently delegate to Node).
-        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
-        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
-            && !ctx
-                .enabled_platforms
-                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
-        {
-            return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                UnifiedExecutionOutcome::FallbackToNode,
-            ));
-        }
-
         // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
         // Reject non-Gemini models (`claude-*`, `gpt-*`, etc.) even on `group_type == "gemini"` keys.
         if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
@@ -655,7 +642,10 @@ impl FailoverRunner {
 
         // A disabled legacy converter must reject even a probe-shaped prompt.
         let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
-            && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
+            && !crate::routing_gates::codex_conversion_enabled(
+                &routing_snap.raw,
+                "openai.completions",
+            );
         // Step 1c1d: When the target vendor enables cached probes, short-circuit them
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
@@ -1359,12 +1349,26 @@ impl FailoverRunner {
                 (Vec::new(), 0)
             };
         let has_trailing_tool_results = trailing_tool_result_count > 0;
-        let direct_continuation_binding = if !continuation_call_ids.is_empty() {
+        let raw_direct_continuation = if !continuation_call_ids.is_empty() {
             self.gemini_tool_continuations()
                 .resolve_by_call_ids(&continuation_call_ids)
         } else {
             None
         };
+        let (direct_continuation_binding, conflicting_continuation_binding) =
+            match raw_direct_continuation {
+                Some(binding)
+                    if continuation_binding_matches_inbound(
+                        &binding,
+                        &continuation_call_ids,
+                        trailing_tool_result_count,
+                    ) =>
+                {
+                    (Some(binding), None)
+                }
+                Some(conflict) => (None, Some(conflict)),
+                None => (None, None),
+            };
         if let Some(ref binding) = direct_continuation_binding {
             if let Some(ref sid) = binding.session_id {
                 if !sid.is_empty() {
@@ -1456,6 +1460,7 @@ impl FailoverRunner {
                 trailing_tool_result_count,
                 has_trailing_tool_results,
                 direct_continuation_binding,
+                conflicting_continuation_binding,
                 gemini_prefix_seed,
                 gemini_owner_scope_str,
                 gemini_ban_model,
@@ -1585,14 +1590,27 @@ impl FailoverRunner {
         };
         let zero_inject = routing_snap
             .raw
-            .pointer("/gemini/prompt_policy/preset")
+            .pointer("/compatibility/craggemini_persona_preset")
             .and_then(Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
-            || routing_snap
-                .raw
-                .pointer("/crag_gemini/prompt_policy/preset")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
+            .map(|p| {
+                let norm = p.trim().to_ascii_lowercase().replace('_', "-");
+                matches!(
+                    norm.as_str(),
+                    "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject"
+                )
+            })
+            .unwrap_or_else(|| {
+                routing_snap
+                    .raw
+                    .pointer("/gemini/prompt_policy/preset")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+                    || routing_snap
+                        .raw
+                        .pointer("/crag_gemini/prompt_policy/preset")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+            });
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {
@@ -1628,6 +1646,12 @@ impl FailoverRunner {
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
             let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            let admission_details = serde_json::json!({
+                "blocked_by": "admission",
+                "ban_scope": "request",
+                "ban_reason": code.as_str(),
+                "model": pre_input.model.as_str(),
+            });
             self.record_pre_dispatch_block_log(
                 ctx,
                 facts,
@@ -1642,6 +1666,7 @@ impl FailoverRunner {
                 &rendered,
                 None,
                 None,
+                Some(&admission_details),
             );
             return PreDispatchGateOutcome::ShortCircuit(UnifiedExecutionOutcome::Immediate(
                 rendered,
@@ -1758,6 +1783,7 @@ impl FailoverRunner {
                 message,
                 intercept: outcome.intercept,
                 labels: outcome.block_labels,
+                block_details: outcome.block_details,
             },
         })
     }
@@ -2074,6 +2100,8 @@ pub(super) enum SelectedAccountVerdict {
         intercept: Option<String>,
         /// `via` / `final_state` of the usage row when the gate names them.
         labels: Option<gateway_risk::BlockLabels>,
+        /// Structured metadata explaining specifically what was blocked.
+        block_details: Option<Value>,
     },
     TimedOut,
 }
@@ -2132,11 +2160,20 @@ fn render_risk_block(
     code: &CompactString,
     message: &str,
 ) -> RenderedClientResponse {
+    let effective_message = if message.trim().is_empty() {
+        if code.as_str() == "refusal_guard" {
+            "Request blocked by the refusal guard.".to_owned()
+        } else {
+            format!("Request blocked by gateway policy ({code}).")
+        }
+    } else {
+        message.to_owned()
+    };
     let mut rendered = write_error_as(
         proto,
         &CanonicalStreamError {
             code: code.clone(),
-            message: message.to_owned(),
+            message: effective_message,
             status: http_status,
             retryable: false,
             is_context_length_exceeded: false,

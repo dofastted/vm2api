@@ -1,7 +1,8 @@
 //! Rust `CodexKernelSupervisor` — 1:1 port of:
 //! - `src/lib/transport/codex-kernel-selection.mjs`
 //! - `src/lib/transport/codex-kernel-supervisor.mjs`
-//! - `scripts/codex-kernel-owner.py` detached ownership transfer / stop helper
+//! - `scripts/codex-kernel-owner.py` detached ownership transfer / stop helper, now
+//!   [`crate::cli_ops::codex_kernel_owner`]
 //! - `src/server.mjs:3757-3792` startup verified shared ABI 2 account reconciliation
 //!
 //! Directly reuses `gateway_upstream::codex_uds::{codex_uds_json_request, is_codex_per_slot_mode, read_codex_token_file}`
@@ -239,7 +240,7 @@ fn cas_unlink_socket(path: &Path, expected: (u64, u64)) -> bool {
     fs::remove_file(path).is_ok()
 }
 
-/// Parse `scripts/codex-kernel-owner.py` output (`P1-I`): the helper exits with status 0 even on
+/// Parse `codex-kernel-owner` output (`P1-I`): the helper exits with status 0 even on
 /// `{"ok": false, "reason": "..."}`, so BOTH exit status 0 AND JSON `{"ok": true}` are strictly
 /// required. Malformed JSON, missing `ok`, or `ok: false` all return `false` (fail closed).
 fn parse_codex_owner_helper_output(out: &std::process::Output) -> bool {
@@ -573,6 +574,8 @@ pub struct CodexKernelSupervisor {
     #[cfg(test)]
     bin_override: Option<PathBuf>,
     #[cfg(test)]
+    owner_stub: Option<PathBuf>,
+    #[cfg(test)]
     oauth_token_url: Option<String>,
 }
 
@@ -597,6 +600,8 @@ impl CodexKernelSupervisor {
             stats: SupervisorStats::default(),
             #[cfg(test)]
             bin_override: None,
+            #[cfg(test)]
+            owner_stub: None,
             #[cfg(test)]
             oauth_token_url: None,
         }
@@ -1324,7 +1329,7 @@ impl CodexKernelSupervisor {
     }
 
     // ------------------------------------------------------------------------
-    // Single-Writer Red Line & Detached Process Stopping (`codex-kernel-owner.py`)
+    // Single-Writer Red Line & Detached Process Stopping (`codex-kernel-owner`)
     // ------------------------------------------------------------------------
 
     /// True if a live per-slot `kin-codex-kernel` is still serving `<vm_id>/run/codex-kernel.sock`.
@@ -1372,7 +1377,25 @@ impl CodexKernelSupervisor {
         Ok(())
     }
 
-    /// Stop a detached `kin-codex-kernel` process via `scripts/codex-kernel-owner.py` when we did
+    /// Runs `kin-gateway codex-kernel-owner`. `/proc/self/exe` stays this build even after the
+    /// file under `bin/` has been replaced by an upgrade.
+    #[cfg(not(test))]
+    fn owner_helper(&self) -> Option<Command> {
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg0("kin-gateway")
+            .arg(crate::cli_ops::codex_kernel_owner::NAME);
+        Some(cmd)
+    }
+
+    /// The test binary is not `kin-gateway`: tests supply a stub, or nothing is signalled.
+    #[cfg(test)]
+    fn owner_helper(&self) -> Option<Command> {
+        let mut cmd = Command::new("sh");
+        cmd.arg(self.owner_stub.as_ref()?);
+        Some(cmd)
+    }
+
+    /// Stop a detached `kin-codex-kernel` process via `codex-kernel-owner` when we did
     /// not spawn it directly (e.g., adopted across handover or blue-green switch).
     async fn stop_detached_kernel(
         &self,
@@ -1381,30 +1404,19 @@ impl CodexKernelSupervisor {
         term_ms: u64,
         kill_ms: u64,
     ) -> bool {
-        let helper = self
-            .project_root
-            .join("scripts")
-            .join("codex-kernel-owner.py");
-        if !helper.is_file() {
+        let Some(mut cmd) = self.owner_helper() else {
             return false;
-        }
-        let sock_s = sock_path.to_string_lossy().into_owned();
-        let cfg_s = cfg_path.to_string_lossy().into_owned();
-        let helper_s = helper.to_string_lossy().into_owned();
+        };
+        cmd.arg(sock_path.to_string_lossy().as_ref())
+            .arg(cfg_path.to_string_lossy().as_ref())
+            .arg(term_ms.to_string())
+            .arg(kill_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let timeout_dur =
             Duration::from_millis(term_ms.saturating_add(kill_ms).saturating_add(3000));
-        let fut = tokio::task::spawn_blocking(move || {
-            Command::new("python3")
-                .arg(&helper_s)
-                .arg(&sock_s)
-                .arg(&cfg_s)
-                .arg(term_ms.to_string())
-                .arg(kill_ms.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-        });
+        let fut = tokio::task::spawn_blocking(move || cmd.output());
         match tokio::time::timeout(timeout_dur, fut).await {
             Ok(Ok(Ok(out))) => parse_codex_owner_helper_output(&out),
             _ => false,
@@ -1413,7 +1425,7 @@ impl CodexKernelSupervisor {
 
     /// Gracefully stop a verified locally-owned child (SIGTERM -> wait -> SIGKILL) and clean up
     /// its owned socket. Returns `true` if teardown succeeded (or nothing remained to stop),
-    /// `false` if termination failed or `codex-kernel-owner.py` rejected/failed to verify owner.
+    /// `false` if termination failed or `codex-kernel-owner` rejected/failed to verify owner.
     ///
     /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11` / `P1-I`):
     /// - Signals ONLY a verified locally-owned `Child` handle (`!mc.adopted && mc.child.is_some()`).
@@ -1426,7 +1438,7 @@ impl CodexKernelSupervisor {
     ///   shutdown / Standby), never signals detached processes or unlinks `sock_path`.
     /// - When `allow_detached_stop` is `true` (explicit exclusive-Leader stale recycle or
     ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which requires BOTH
-    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner.py`) and only CAS-unlinks
+    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner`) and only CAS-unlinks
     ///   `sock_path` if termination succeeded AND the inode still matches `pre_key`.
     async fn finish_codex_recycle(
         &self,
@@ -3656,7 +3668,8 @@ async fn acquire_shared_socket_flock_bounded(
 /// Serializes `UnixListener::drop()` + `connect()` probes in `handover_tests` (write lock)
 /// against subprocess `fork()`/`execve()` in `cli_contract_tests` (read lock) so a sibling
 /// child between `fork()` and `execve()` never transiently keeps the dropped listener FD open.
-static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(crate) static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> =
+    tokio::sync::RwLock::const_new(());
 
 #[cfg(test)]
 mod handover_tests {
@@ -4674,13 +4687,12 @@ mod diagnose_kernel_tests {
     async fn p1_i_codex_owner_helper_requires_json_ok_true_not_just_exit_0() {
         let root =
             std::env::temp_dir().join(format!("vm2-codex-p1i-{}-{}", std::process::id(), now_ms()));
-        let scripts_dir = root.join("scripts");
         let vms_dir = root.join("vms");
-        fs::create_dir_all(&scripts_dir).unwrap();
         fs::create_dir_all(&vms_dir).unwrap();
-        let helper = scripts_dir.join("codex-kernel-owner.py");
+        let helper = root.join("owner-stub.sh");
 
-        let sup = CodexKernelSupervisor::new(root.clone());
+        let mut sup = CodexKernelSupervisor::new(root.clone());
+        sup.owner_stub = Some(helper.clone());
         let ps_paths = sup.per_slot_paths("vm-helper-1");
         fs::create_dir_all(&ps_paths.run_dir).unwrap();
         // Even a stale socket file (without an active listener) MUST NOT be unlinked if helper
@@ -4691,7 +4703,7 @@ mod diagnose_kernel_tests {
         // closed, NOT unlink socket, and return Err from `stop_per_slot_codex_kernel`!
         fs::write(
             &helper,
-            "import sys\nprint('{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}')\nsys.exit(0)\n",
+            "echo '{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}'\n",
         )
         .unwrap();
         assert!(
@@ -4709,11 +4721,7 @@ mod diagnose_kernel_tests {
         );
 
         // 2. Helper exits 0 with malformed non-JSON stdout -> MUST fail closed & NOT unlink socket!
-        fs::write(
-            &helper,
-            "import sys\nprint('not-json-output')\nsys.exit(0)\n",
-        )
-        .unwrap();
+        fs::write(&helper, "echo not-json-output\n").unwrap();
         assert!(
             !sup.stop_detached_kernel(&ps_paths.sock_path, &ps_paths.cfg_path, 200, 100)
                 .await
@@ -4730,11 +4738,7 @@ mod diagnose_kernel_tests {
 
         // 3. Helper exits 0 with `{"ok": true}` (after listener drops) -> succeeds & unlinks socket!
         drop(_listener);
-        fs::write(
-            &helper,
-            "import sys\nprint('{\"ok\":true,\"pid\":123}')\nsys.exit(0)\n",
-        )
-        .unwrap();
+        fs::write(&helper, "echo '{\"ok\":true,\"pid\":123}'\n").unwrap();
         assert!(
             sup.stop_per_slot_codex_kernel("vm-helper-1").await.is_ok(),
             "exit 0 with ok:true should succeed"
@@ -4751,10 +4755,8 @@ mod diagnose_kernel_tests {
     async fn p2_2_stale_binary_readoption_keeps_replacement_pending_and_reports_recycled_false() {
         let root =
             std::env::temp_dir().join(format!("vm2-codex-p22-{}-{}", std::process::id(), now_ms()));
-        let scripts_dir = root.join("scripts");
         let vms_dir = root.join("vms");
         let fake_bin = root.join("bin/kin-codex-kernel");
-        fs::create_dir_all(&scripts_dir).unwrap();
         fs::create_dir_all(&vms_dir).unwrap();
         fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
         fs::write(&fake_bin, b"#!/bin/sh\necho new-binary-v2\n").unwrap();
@@ -4765,13 +4767,14 @@ mod diagnose_kernel_tests {
         }
         // Helper refuses detached stop so stale binary cannot be stopped!
         fs::write(
-            scripts_dir.join("codex-kernel-owner.py"),
-            "import sys\nprint('{\"ok\":false,\"reason\":\"still_owned_by_peer\"}')\nsys.exit(0)\n",
+            root.join("owner-stub.sh"),
+            "echo '{\"ok\":false,\"reason\":\"still_owned_by_peer\"}'\n",
         )
         .unwrap();
 
         let mut sup = CodexKernelSupervisor::new(root.clone());
         sup.mode = CodexKernelMode::Shared;
+        sup.owner_stub = Some(root.join("owner-stub.sh"));
         sup.bin_override = Some(fake_bin.clone());
         sup.startup_reconcile_incomplete
             .store(true, Ordering::Release);

@@ -75,6 +75,12 @@ pub struct StreamOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details_category: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
+    /// Captured `error.type` (or `error.code`) from a committed mid-stream `event: error` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<CompactString>,
+    /// Captured `error.message` from a committed mid-stream `event: error` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_iterations: Option<Vec<Value>>,
@@ -365,14 +371,98 @@ fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
     }
 }
 
+fn is_policy_refusal_code(code_lower: &str) -> bool {
+    matches!(
+        code_lower,
+        "content_filter"
+            | "content_filter_refusal"
+            | "refusal"
+            | "content_policy"
+            | "cyber_policy"
+            | "moderation_blocked"
+            | "safety_violation"
+            | "usage_policy"
+    )
+}
+
+/// Whether an SSE error of this `type`/`code` may be a policy refusal at all. Account faults such
+/// as `authentication_error` can quote the usage policy too and must keep their own class.
+pub fn sse_error_type_allows_policy_refusal(error_type: &str) -> bool {
+    let ty = error_type.trim().to_ascii_lowercase();
+    ty.is_empty() || ty == "invalid_request_error" || is_policy_refusal_code(&ty)
+}
+
+fn is_sse_policy_refusal_error(error_type_lower: &str, msg: &str) -> bool {
+    if !sse_error_type_allows_policy_refusal(error_type_lower) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let combined = if error_type_lower.is_empty() {
+        lower.clone()
+    } else {
+        format!(
+            "{error_type_lower}
+{lower}"
+        )
+    };
+    let is_third_party_client = combined.contains("third-party apps")
+        || combined.contains("third party apps")
+        || combined.contains("claude code is only authorized")
+        || (combined.contains("extra usage") && combined.contains("third-party"));
+    if is_third_party_client {
+        return false;
+    }
+    if is_policy_refusal_code(error_type_lower) {
+        return true;
+    }
+    combined.contains("unable to respond")
+        || combined.contains("usage policy")
+        || combined.contains("content filtering policy")
+        || combined.contains("content filter")
+        || combined.contains("api error: refusal")
+        || combined.contains("output blocked by content filtering")
+        || combined.contains("reasoning_extraction")
+        || combined.contains("reverse engineering or duplicating model outputs")
+        || combined.contains("flagged session")
+        || combined.contains("flag session")
+        || combined.contains("flagged this session")
+        || combined.contains("flagged the session")
+        || combined.contains("session was flagged")
+        || combined.contains("session has been flagged")
+        || combined.contains("session_flagged")
+}
+
+fn extract_sse_error_parts(event: &Value) -> (Option<CompactString>, Option<String>) {
+    let err = event.get("error").unwrap_or(event);
+    let ty = err
+        .get("type")
+        .or_else(|| err.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (ty, msg)
+}
+
 fn error_class_from_sse_error(event: &Value) -> ErrorClass {
     let err = event.get("error").unwrap_or(event);
     let ty = err
         .get("type")
+        .or_else(|| err.get("code"))
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+    if is_sse_policy_refusal_error(&ty, msg) {
+        return ErrorClass::Refusal;
+    }
     match ty.as_str() {
         "rate_limit_error" => ErrorClass::RateLimit429,
         "overloaded_error" => ErrorClass::Overloaded529,
@@ -1132,6 +1222,9 @@ impl SseStreamProcessor {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
                 self.outcome.error_class = Some(error_class_from_sse_error(&event));
+                let (err_ty, err_msg) = extract_sse_error_parts(&event);
+                self.outcome.error_type = err_ty;
+                self.outcome.error_message = err_msg;
                 if self.mode == SseMode::Realtime
                     && self.config.defer_pre_commit_frames
                     && !self.outcome.committed
@@ -1172,6 +1265,9 @@ impl SseStreamProcessor {
                 if remapped {
                     modified = true;
                     self.outcome.error_class = Some(error_class_from_sse_error(&event));
+                    let (err_ty, err_msg) = extract_sse_error_parts(&event);
+                    self.outcome.error_type = err_ty;
+                    self.outcome.error_message = err_msg;
                 }
             }
         } else if self.config.tool_id_seed.is_some() {
@@ -2148,5 +2244,49 @@ mod tests {
         assert!(combined.contains("custom_init"));
         assert!(!combined.contains("event: ping"));
         assert!(combined.contains("message_start"));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_usage_policy_sse_error_classifies_as_refusal_and_captures_message() {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut proc =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx);
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_refusal_mid\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me\"}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup).\"}}\n\n",
+        );
+        proc.push_chunk(stream.as_bytes()).await.unwrap();
+        let outcome = proc.finish().await.unwrap();
+        assert!(outcome.committed);
+        assert_eq!(outcome.error_class, Some(ErrorClass::Refusal));
+        assert_eq!(outcome.error_type.as_deref(), Some("invalid_request_error"));
+        assert!(
+            outcome
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Usage Policy"))
+        );
+
+        // Ordinary invalid_request_error and third-party billing errors must not be misclassified as Refusal.
+        let ordinary = serde_json::json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "max_tokens must be positive" }
+        });
+        assert_eq!(error_class_from_sse_error(&ordinary), ErrorClass::Client4xx);
+
+        let third_party = serde_json::json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "Claude Code is only authorized for official clients" }
+        });
+        assert_eq!(
+            error_class_from_sse_error(&third_party),
+            ErrorClass::Client4xx
+        );
     }
 }

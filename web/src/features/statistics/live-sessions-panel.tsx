@@ -19,7 +19,7 @@ const PING_COLOR: Record<string, string> = {
 
 const NAME_COLOR: Record<string, string> = {
   FAIL: 'text-rose-500 dark:text-rose-400',
-  LIVE: 'text-blue-500 dark:text-blue-400',
+  LIVE: 'text-blue-500 max-md:text-blue-700 dark:text-blue-400',
   IDLE: 'text-muted-foreground',
 }
 

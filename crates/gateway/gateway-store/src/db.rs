@@ -615,20 +615,25 @@ impl StoreDatabase {
     }
 }
 
+/// Database address for the tests that need PostgreSQL, shared by every crate's tests. Without it
+/// they skip, except in CI, where a skipped test would be reported as passed.
+pub fn test_pg_url() -> Option<String> {
+    let url = std::env::var("VM2API_TEST_PG_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    assert!(
+        url.is_some() || std::env::var_os("CI").is_none(),
+        "VM2API_TEST_PG_URL is required when CI is set"
+    );
+    url
+}
+
 #[cfg(test)]
 pub(crate) mod test_pg {
     use super::*;
 
-    pub(crate) fn test_pg_url() -> Option<String> {
-        ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            })
-    }
+    pub(crate) use super::test_pg_url;
 
     pub(crate) fn with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };

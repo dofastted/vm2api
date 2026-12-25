@@ -14,8 +14,8 @@ use super::{
     is_gemini_routed_image_model, is_multipart_form_data, map_remote_image_materialize_error,
     materialize_images_request_body, normalize_gemini_image_outbound_body,
     normalize_image_edit_body, parse_json_object_or_400, parse_retry_after_header,
-    prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
-    render_image_model_answer, schedule_error_to_response,
+    payload_image_count, prepare_redacted_action_body, read_decompressed_request_parts,
+    record_action_billing_and_log, render_image_model_answer, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -1227,6 +1227,7 @@ async fn execute_images_authorized(
                 duration_ms: started_at.elapsed().as_millis() as i64,
                 usage_json: usage_val.as_ref(),
                 is_images: true,
+                codex_images: None,
                 inbound_val: Some(&body),
                 outbound_val: None,
                 response_val: Some(&payload),
@@ -1562,7 +1563,7 @@ async fn execute_images_authorized(
 
             if let Some(guard) = lease_opt {
                 if success {
-                    guard.commit();
+                    guard.commit_images(evidence.completed);
                     guard.release_ok(None, None, None);
                 } else {
                     guard.release_failure(
@@ -1603,6 +1604,7 @@ async fn execute_images_authorized(
                     duration_ms: started_at.elapsed().as_millis() as i64,
                     usage_json: evidence.usage.as_ref(),
                     is_images: true,
+                    codex_images: success.then_some(evidence.completed),
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
                     response_val: None,
@@ -1647,6 +1649,7 @@ async fn execute_images_authorized(
         panel_diagnostics,
     );
     let mut usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
+    let images = payload_image_count(&payload);
     let mut events = None;
     if wants_stream && status.is_success() {
         if delivery::has_completed_images(&payload)
@@ -1679,7 +1682,7 @@ async fn execute_images_authorized(
     };
     if let Some(guard) = json_lease {
         if events.is_some() {
-            guard.commit();
+            guard.commit_images(images);
             guard.release_ok(None, None, None);
         } else {
             guard.release_failure(
@@ -1718,6 +1721,7 @@ async fn execute_images_authorized(
             duration_ms: started_at.elapsed().as_millis() as i64,
             usage_json: usage_val.as_ref(),
             is_images: true,
+            codex_images: status.is_success().then_some(images),
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: events.is_none().then_some(&payload),

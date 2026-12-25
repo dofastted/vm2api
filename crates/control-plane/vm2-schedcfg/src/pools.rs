@@ -249,6 +249,12 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
         "session_overflow_policy".into(),
         str_or("session_overflow_policy", "spill_immediately"),
     );
+    // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
+    if let Some(vendor) = main_pool {
+        for key in STICKY_ESCAPE_KEYS {
+            m.insert(key.into(), vcfg.policies[vendor]["session"][key].clone());
+        }
+    }
     if let Some(mode) = prop(pv, "reject_foreign_session").and_then(Value::as_str) {
         m.insert("reject_foreign_session".into(), s(mode));
     }
@@ -329,6 +335,14 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     m.insert("members".into(), Value::Array(members));
     Value::Object(m)
 }
+
+/// When a session leaves an account that turned slow or failing.
+const STICKY_ESCAPE_KEYS: [&str; 4] = [
+    "sticky_escape_enabled",
+    "sticky_escape_ttft_ms",
+    "sticky_escape_error_rate",
+    "sticky_escape_cooldown_ms",
+];
 
 /// Materialized defaults. Mixed user pools retain their migration-time values.
 pub struct VirtualCfg {
@@ -434,11 +448,10 @@ impl VirtualCfg {
             "session_queue_timeout_ms",
             "session_busy_wait_ms",
             "session_overflow_policy",
-            "sticky_escape_enabled",
-            "sticky_escape_ttft_ms",
-            "sticky_escape_error_rate",
-            "sticky_escape_cooldown_ms",
-        ] {
+        ]
+        .into_iter()
+        .chain(STICKY_ESCAPE_KEYS)
+        {
             m.insert(key.into(), session[key].clone());
         }
         m.insert("system_prompt_mode".into(), s(prompt_mode));
@@ -649,6 +662,12 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_session_limit"] = n(value);
     }
+    if let Some(value) = prop(src, "daily_image_limit")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+    {
+        result["daily_image_limit"] = n(value);
+    }
     // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
     // Absent / invalid = off, which keeps the snapshot byte-identical to before.
     if let Some(value) = prop(src, "account_max_concurrency")
@@ -838,6 +857,39 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
     }
+}
+
+#[test]
+fn codex_daily_image_limit_survives_panel_normalization_and_snapshot_projection() {
+    use vm2_sched_helpers::panel::slots::summary::{
+        codex_window_override, normalize_openai_quota_policy,
+    };
+    for (input, expected) in [
+        (json!(20), Some(json!(20))),
+        (json!(0), None),
+        (json!(0.5), None),
+        (json!(-1), None),
+        (json!("1"), None),
+    ] {
+        let quota = normalize_openai_quota_policy(Some(&json!({"daily_image_limit":input})));
+        let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
+        assert_eq!(snapshot.get("daily_image_limit"), expected.as_ref());
+    }
+    // Per-slot 3-way override: 0 (unlimited) and positive integer both project; invalid is dropped.
+    assert_eq!(
+        codex_window_override(&json!({"quota_override": {"daily_image_limit": 0}})),
+        Some(json!({"daily_image_limit": 0}))
+    );
+    assert_eq!(
+        codex_window_override(
+            &json!({"policy": {"quota": {"limit_5h": 0.9, "daily_image_limit": 15}}})
+        ),
+        Some(json!({"limit_5h": 0.9, "daily_image_limit": 15}))
+    );
+    assert_eq!(
+        codex_window_override(&json!({"quota_override": {"daily_image_limit": -3}})),
+        None
+    );
 }
 
 #[test]
@@ -1152,4 +1204,47 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
     );
     assert_eq!(mapped_oai["intra_tier_strategy"], json!("fill"));
     assert_eq!(mapped_gem["intra_tier_strategy"], json!("cache_first"));
+}
+
+#[test]
+fn db_pools_of_one_vendor_follow_its_switch_when_slow_settings() {
+    let escape = |enabled: bool, ttft: u64, rate: f64, cooldown: u64| {
+        json!({
+            "sticky_escape_enabled": enabled,
+            "sticky_escape_ttft_ms": ttft,
+            "sticky_escape_error_rate": rate,
+            "sticky_escape_cooldown_ms": cooldown,
+        })
+    };
+    let wanted = [
+        ("anthropic", escape(false, 1_000, 0.1, 10_000)),
+        ("openai", escape(true, 2_000, 0.2, 20_000)),
+        ("google", escape(true, 3_000, 0.3, 30_000)),
+    ];
+    let mut routing = json!({"vendors": {}});
+    for (vendor, session) in &wanted {
+        let mut policy = vm2_core::routing::vendors::legacy_policy(&json!({}), vendor);
+        for (key, value) in session.as_object().unwrap() {
+            policy["session"][key] = value.clone();
+        }
+        routing["vendors"][vendor] = policy;
+    }
+    let vcfg = VirtualCfg::from_routing(&routing);
+    let map = |scope: &str| {
+        let row = json!({"id": "p", "provider_scope": scope, "members": []});
+        map_db_pool(&row, None, &vcfg)
+    };
+    for (vendor, session) in &wanted {
+        let mapped = map(vendor);
+        for (key, value) in session.as_object().unwrap() {
+            assert_eq!(&mapped[key], value, "{vendor} {key}");
+        }
+    }
+    // Mixed pools keep their own policy: no vendor's settings, so the scheduler's defaults.
+    for scope in ["mixed", "api"] {
+        let mapped = map(scope);
+        for key in wanted[0].1.as_object().unwrap().keys() {
+            assert_eq!(mapped.get(key), None, "{scope} {key}");
+        }
+    }
 }

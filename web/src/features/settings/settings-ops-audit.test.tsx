@@ -610,8 +610,8 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
       file_name: 'kin-backup-2.pg.ndjson.gz',
       includes: null,
     }
-    const legacySqliteTar = {
-      id: 'bak_sqlite_legacy',
+    const unannotatedTar = {
+      id: 'bak_tar_unknown',
       status: 'ok',
       file_exists: true,
       file_name: 'kin-backup-legacy.tar.gz',
@@ -629,14 +629,18 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
     expect(backupFormatBadge(pgDumpItem)).toBe('PostgreSQL · pg_dump')
     expect(backupEngineOf(pgNdjsonOrphan)).toBe('postgres')
     expect(backupFormatBadge(pgNdjsonOrphan)).toBe('PostgreSQL · NDJSON')
-    expect(backupEngineOf(legacySqliteTar)).toBe('sqlite')
-    expect(backupFormatBadge(legacySqliteTar)).toBe('SQLite')
+    // PostgreSQL archives also use .tar.gz, so missing includes.engine stays unknown (let backend validate).
+    expect(backupEngineOf(unannotatedTar)).toBeNull()
+    expect(backupFormatBadge(unannotatedTar)).toBeNull()
+    expect(backupRestoreDisabled(unannotatedTar, 'postgres')).toEqual({
+      disabled: false,
+    })
     expect(backupEngineOf(sqliteDbGz)).toBe('sqlite')
     expect(backupFormatBadge(sqliteDbGz)).toBe('SQLite · db.gz')
 
-    // Cross-engine: SQLite backup on PostgreSQL server -> download allowed, restore disabled with Chinese reason
-    expect(backupActionDisabled(legacySqliteTar)).toBe(false)
-    expect(backupRestoreDisabled(legacySqliteTar, 'postgres')).toEqual({
+    // Cross-engine: SQLite .db.gz backup on PostgreSQL server -> download allowed, restore disabled with Chinese reason
+    expect(backupActionDisabled(sqliteDbGz)).toBe(false)
+    expect(backupRestoreDisabled(sqliteDbGz, 'postgres')).toEqual({
       disabled: true,
       reason:
         '备份引擎（SQLite）与当前数据库（PostgreSQL）不一致，无法直接恢复',
@@ -692,7 +696,7 @@ describe('P2-14: BackupRecords localized config form, item metadata, disabled ac
             id: 'bak_imported_sqlite',
             kind: 'imported',
             created_at: '2026-11-25T09:30:00Z',
-            file_name: 'kin-backup-legacy.tar.gz',
+            file_name: 'kin-backup-legacy.db.gz',
             size_bytes: 4096,
             status: 'ok',
             file_exists: true,
