@@ -18,20 +18,33 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use gateway_ir::{CollectedFlatResponse, FlatBlock, FlatStreamEvent};
+use tokio::sync::mpsc;
 
+use crate::codex_ws::CancelToken;
 use crate::prompt_translation::ReplyInjection;
 
 /// #4058's `MAX_BLOCK` of `suffix()`: a block longer than this is not translated.
 const MAX_BLOCK: usize = 512 * 1024;
 
-/// `suffix(reply, text)`: the Chinese segment to append to one English text block, or an
-/// empty string when the text is empty, oversized, cancelled, or came back unchanged.
-pub(crate) async fn suffix(reply: &dyn ReplyInjection, text: &str, cancelled: bool) -> String {
+/// The translation of one English text block, or an empty string when the text is empty,
+/// oversized, cancelled, or came back unchanged.
+async fn translate(reply: &dyn ReplyInjection, text: &str, cancelled: bool) -> String {
     if text.is_empty() || text.len() >= MAX_BLOCK || cancelled {
         return String::new();
     }
-    reply.suffix(text, cancelled).await
+    reply.translate(text, cancelled).await
+}
+
+/// `suffix(reply, text)`: the Chinese segment to append to one English text block whose text
+/// is already what the client receives.
+pub(crate) async fn suffix(reply: &dyn ReplyInjection, text: &str, cancelled: bool) -> String {
+    let translated = translate(reply, text, cancelled).await;
+    if translated.is_empty() {
+        return translated;
+    }
+    reply.segment(text, &translated)
 }
 
 /// `translateMessage(message, reply, signal)`: the non-streaming shape. Every text block of
@@ -95,7 +108,11 @@ struct OpenText {
 /// 仅供客户端展示。原事件始终由调用者持有，不能从展开后的数组位置猜来源。
 pub(crate) enum ReplyDisplay {
     Echo(String),
-    Suffix { index: u32, text: String },
+    /// 只有译文；等还原、遮罩后再由 [`ReplyStream::segment`] 封成可校验的段。
+    Suffix {
+        index: u32,
+        text: String,
+    },
 }
 
 impl ReplyDisplay {
@@ -105,13 +122,6 @@ impl ReplyDisplay {
             Self::Suffix { index, .. },
             FlatStreamEvent::TextDelta { index: previous, .. }
         ) if index == previous)
-    }
-
-    pub(crate) fn into_parts(self) -> (u32, String) {
-        match self {
-            Self::Echo(text) => (ECHO_INDEX, text),
-            Self::Suffix { index, text } => (index, text),
-        }
     }
 }
 
@@ -134,10 +144,19 @@ pub(crate) struct ReplyStream {
     /// Indexes that carried a signature or citations before their text: a citation can
     /// arrive ahead of the deltas, so the block freezes the moment it opens.
     frozen: std::collections::HashSet<u32>,
+    /// 客户端在当前块里实际收到的英文；还原、遮罩后可能与上游原文不同。
+    shown: Option<(u32, String)>,
+    client: mpsc::Sender<Bytes>,
+    client_cancel: Option<CancelToken>,
 }
 
 impl ReplyStream {
-    pub(crate) fn new(reply: Arc<dyn ReplyInjection>) -> Self {
+    /// `client` and `client_cancel` are the stream task's own disconnect signals.
+    pub(crate) fn new(
+        reply: Arc<dyn ReplyInjection>,
+        client: mpsc::Sender<Bytes>,
+        client_cancel: Option<CancelToken>,
+    ) -> Self {
         let echo = reply.echo();
         Self {
             reply,
@@ -145,6 +164,9 @@ impl ReplyStream {
             pending_echo: (!echo.is_empty()).then_some(echo),
             open: None,
             frozen: std::collections::HashSet::new(),
+            shown: None,
+            client,
+            client_cancel,
         }
     }
 
@@ -156,6 +178,39 @@ impl ReplyStream {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn client_gone(&self) {
+        tokio::select! {
+            () = self.client.closed() => {}
+            () = async {
+                match self.client_cancel.as_ref() {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+
+    /// 记下一条真正发给客户端的事件。
+    pub(crate) fn observe_shown(&mut self, event: &FlatStreamEvent) {
+        let FlatStreamEvent::TextDelta { index, text, .. } = event else {
+            return;
+        };
+        match &mut self.shown {
+            Some((open, shown)) if open == index => shown.push_str(text),
+            shown => *shown = Some((*index, text.clone())),
+        }
+    }
+
+    /// 下一轮用客户端存下的英文校验这一段，所以按实际发出的文本封装。
+    pub(crate) fn segment(&mut self, index: u32, translated: &str) -> String {
+        let shown = self
+            .shown
+            .take()
+            .filter(|(open, _)| *open == index)
+            .map_or_else(String::new, |(_, shown)| shown);
+        self.reply.segment(&shown, translated)
     }
 
     /// 只借用上游原文，避免把本地还原的路径和脱敏值交给翻译服务。
@@ -226,7 +281,15 @@ impl ReplyStream {
         if open.frozen {
             return None;
         }
-        let text = suffix(&*self.reply, &open.text, self.is_cancelled()).await;
+        // 等待期间占着执行位：客户端一走就丢弃翻译，让调用者立刻去释放。
+        let text = tokio::select! {
+            biased;
+            () = self.client_gone() => {
+                self.cancel();
+                return None;
+            }
+            text = translate(&*self.reply, &open.text, self.is_cancelled()) => text,
+        };
         (!text.is_empty()).then_some(ReplyDisplay::Suffix {
             index: open.index,
             text,
@@ -237,4 +300,4 @@ impl ReplyStream {
 /// The reserved upstream index of the injected echo block: above every real index, so the
 /// client encoder (which hands out client indexes in first-seen order) opens it first and
 /// shifts every real block by one — #4058's `shift = 1`.
-const ECHO_INDEX: u32 = u32::MAX;
+pub(crate) const ECHO_INDEX: u32 = u32::MAX;

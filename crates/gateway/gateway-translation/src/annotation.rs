@@ -152,8 +152,12 @@ pub fn strip(text: &[u16]) -> Stripped {
             || !eq_str(sum, &checksum(kind, src, payload))
             || (eq_str(kind, "en") && (src.is_empty() || m.start() != from))
             || (eq_str(kind, "zh")
-                && (end != text.len()
-                    || (!src.is_empty() && !eq_str(src, &digest(&text[..m.start()])))))
+                && if src.is_empty() {
+                    end != text.len()
+                } else {
+                    // OpenAI Chat 把回显和各文本块拼成一个字符串，`src` 只绑定上一段之后的正文。
+                    !eq_str(src, &digest(&text[from..m.start()]))
+                })
             || !starts_with(payload, &[NEWLINE])
         {
             last_index = m.start() + 1; // HEADER.lastIndex = m.index + 1
@@ -321,9 +325,7 @@ fn strip_assistant(
             continue;
         }
         let r = strip(&units);
-        if r.found == 0
-            || (!r.echoes.is_empty() && (!content.is_empty() || found > 0 || !r.text.is_empty()))
-        {
+        if r.found == 0 || (!r.echoes.is_empty() && (!content.is_empty() || found > 0)) {
             content.push(item.clone());
             continue;
         }
@@ -749,6 +751,27 @@ mod tests {
         // cannot shorten the array); the answer stayed.
         assert_eq!(text_of(&next[1]), "");
         assert_eq!(text_of(&next[2]), "The answer.");
+    }
+
+    #[test]
+    fn project_restores_blocks_an_openai_chat_client_joined_into_one_string() {
+        let zh = |shown: &str, text: &str| {
+            string::lossy(&segment(SegmentKind::Zh, &w(text), &w(&digest(&w(shown)))))
+        };
+        let mut items = bilingual_turn("你好", "Hello");
+        let echo = text_of(&items[1]).to_owned();
+        items.truncate(1);
+        items.push(FlatItem::assistant_text(
+            1,
+            format!(
+                "{echo}Checking.{}Done.{}",
+                zh("Checking.", "检查中。"),
+                zh("Done.", "完成。")
+            ),
+        ));
+        let (next, ..) = project(&items).expect("every segment verifies");
+        assert_eq!(text_of(&next[0]), "Hello");
+        assert_eq!(text_of(&next[1]), "Checking.Done.");
     }
 
     #[test]

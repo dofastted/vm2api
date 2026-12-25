@@ -1189,7 +1189,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let _stream_inflight = stream_inflight;
     // The bilingual transcript's response side: created once per stream, so the per-request
     // attempt budget and the echo block live across the whole answer.
-    let mut reply_stream = reply_injection.map(crate::reply_injection::ReplyStream::new);
+    let mut reply_stream = reply_injection.map(|reply| {
+        crate::reply_injection::ReplyStream::new(reply, tx.clone(), client_cancel.clone())
+    });
     let stream_gemini_lineage_lease = stream_gemini_lineage_lease;
     let mut up_stream = Some(up_stream);
     let mut inflight_guard = inflight_guard;

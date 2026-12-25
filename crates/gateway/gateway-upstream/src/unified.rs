@@ -1680,8 +1680,28 @@ impl FailoverRunner {
                     .await
                 {
                     Ok(parsed) => {
+                        // 标题、分类器等旁路请求和结构化输出由程序解析，插入展示段会破坏结果；
+                        // 压缩摘要会作为用户消息回来，那里不剥展示段。
+                        let program_read = is_auto_mode_classifier
+                            || is_auxiliary_or_side_call
+                            || ctx
+                                .headers
+                                .get("x-claude-code-request-class")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|class| {
+                                    ["compaction", "auxiliary", "classifier"]
+                                        .iter()
+                                        .any(|c| class.trim().eq_ignore_ascii_case(c))
+                                })
+                            || parsed
+                                .params
+                                .response_format
+                                .as_ref()
+                                .is_some_and(|format| {
+                                    format.get("type").and_then(Value::as_str) != Some("text")
+                                });
+                        reply_translation = reply_injection.filter(|_| !program_read);
                         shared_flat_opt = Some(parsed);
-                        reply_translation = reply_injection;
                     }
                     Err(attempt_prep::Step2NormalizeAbort::ParseError(e)) => {
                         return Ok(UnifiedExecutionOutcome::Immediate(

@@ -123,11 +123,14 @@ pub trait ReplyInjection: Send + Sync {
     /// The echo block to inject ahead of the first upstream block; empty when there is
     /// none. Asked once, before the stream starts.
     fn echo(&self) -> String;
-    /// The verified Chinese segment to append to one English text block (#4058's
-    /// annotation format, implementation-defined), or an empty string when the block
-    /// passes through unchanged. Never blocks the answer: the implementation bounds
-    /// itself and returns empty on failure, timeout or cancellation.
-    async fn suffix(&self, text: &str, cancelled: bool) -> String;
+    /// The translation of one English text block, or an empty string when the block passes
+    /// through unchanged. The implementation bounds itself and returns empty on failure,
+    /// timeout or cancellation; dropping the future aborts the provider call.
+    async fn translate(&self, text: &str, cancelled: bool) -> String;
+    /// The verified segment (#4058's annotation format, implementation-defined) that carries
+    /// `translated` behind `shown`. Both are the exact text the client receives: the next
+    /// request verifies the segment against what the client stored.
+    fn segment(&self, shown: &str, translated: &str) -> String;
 }
 
 /// The `claude-translation` plugin, as the gateway sees it.
@@ -363,8 +366,12 @@ mod tests {
                 panic!("准备请求时不应读取回显")
             }
 
-            async fn suffix(&self, _: &str, _: bool) -> String {
+            async fn translate(&self, _: &str, _: bool) -> String {
                 panic!("准备请求时不应翻译回复")
+            }
+
+            fn segment(&self, _: &str, _: &str) -> String {
+                panic!("准备请求时不应生成展示段")
             }
         }
 

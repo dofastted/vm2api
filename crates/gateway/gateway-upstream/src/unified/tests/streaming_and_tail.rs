@@ -301,13 +301,84 @@ impl crate::prompt_translation::ReplyInjection for BilingualReply {
         "提示回显".into()
     }
 
-    async fn suffix(&self, text: &str, cancelled: bool) -> String {
+    async fn translate(&self, text: &str, cancelled: bool) -> String {
         assert!(!cancelled);
         match text {
-            "Now the API files in /home/slot/workspace." => "文件译文".into(),
+            "Now the API files in /home/slot/workspace." => "文件译文 /home/slot/workspace".into(),
             "EOF text" => "结尾译文".into(),
             _ => panic!("意外的翻译原文：{text:?}"),
         }
+    }
+
+    fn segment(&self, shown: &str, translated: &str) -> String {
+        format!("〔{shown}〕{translated}")
+    }
+}
+
+/// 永远等不到结果的翻译服务。
+struct StalledReply;
+
+#[async_trait::async_trait]
+impl crate::prompt_translation::ReplyInjection for StalledReply {
+    fn echo(&self) -> String {
+        String::new()
+    }
+
+    async fn translate(&self, _: &str, _: bool) -> String {
+        std::future::pending().await
+    }
+
+    fn segment(&self, _: &str, _: &str) -> String {
+        unreachable!("没有译文就不会封装")
+    }
+}
+
+/// 翻译等待期间占着执行位：客户端断开后必须马上返回，同批用量仍要记下供取消计费。
+#[tokio::test]
+async fn reply_translation_stops_when_the_client_disconnects_and_keeps_usage() {
+    for by_token in [false, true] {
+        let (tx, rx) = mpsc::channel(1);
+        let token = crate::codex_ws::CancelToken::new();
+        let mut reply = crate::reply_injection::ReplyStream::new(
+            Arc::new(StalledReply),
+            tx,
+            Some(token.clone()),
+        );
+        let mut output = TailOutput::new();
+        let mut mask = GenericStreamMaskState::default();
+        let mut reason = None;
+        let mut limiter = None;
+        let encode = encode_stream_events(
+            completed_tail(),
+            Some(&mut reply),
+            &mut output.restorer,
+            &mut limiter,
+            &mut output.encoder,
+            &mut output.usage,
+            &mut output.collector,
+            &mut output.saw_error_event,
+            &mut output.saw_refusal,
+            &mut reason,
+            &output.id_map,
+            &mut mask,
+        );
+        let disconnect = async {
+            tokio::task::yield_now().await;
+            if by_token {
+                token.cancel();
+                Some(rx)
+            } else {
+                drop(rx);
+                None
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(encode, disconnect)
+        })
+        .await
+        .expect("断开后不能继续等翻译");
+        assert_eq!(mask.raw_usage.output_tokens, Some(2));
+        assert!(reason.is_some());
     }
 }
 
@@ -328,7 +399,9 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
 
     // 两个停止词只出现在展示段里，同时让限额器跨帧暂存英文尾字。
     let mut limiter = ClientOutputLimiter::new(&["回显".into(), "译文".into()], None, None, false);
-    let mut reply = crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply));
+    let (client, _connected) = mpsc::channel(1);
+    let mut reply =
+        crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
     let mut output = TailOutput::new();
     output
         .id_map
@@ -373,7 +446,7 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
     }
     assert_eq!(
         transcript,
-        "提示回显Now the API files in /Users/alice/project.文件译文<tool>EOF text结尾译文<stop>"
+        "提示回显Now the API files in /Users/alice/project.〔Now the API files in /Users/alice/project.〕文件译文 /Users/alice/project<tool>EOF text〔EOF text〕结尾译文<stop>"
     );
     assert!(!limiter.unwrap().is_triggered());
     assert_eq!(reason.as_deref(), Some("tool_use"));
@@ -393,7 +466,9 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
 #[tokio::test]
 async fn reply_display_does_not_bypass_a_real_stop_sequence() {
     let mut output = TailOutput::new();
-    let mut reply = crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply));
+    let (client, _connected) = mpsc::channel(1);
+    let mut reply =
+        crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
     let mut limiter = ClientOutputLimiter::new(&["text".into()], None, None, false);
     let mut reason = None;
     let bytes = encode_stream_events(
@@ -451,7 +526,9 @@ async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
             };
         }
         let mut output = TailOutput::new();
-        let mut reply = crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply));
+        let (client, _connected) = mpsc::channel(1);
+        let mut reply =
+            crate::reply_injection::ReplyStream::new(Arc::new(BilingualReply), client, None);
         let mut mask = GenericStreamMaskState::default();
         let mut reason = None;
         // 两个 token 刚好容纳八个英文字节，回显和译文都不能占用额度。

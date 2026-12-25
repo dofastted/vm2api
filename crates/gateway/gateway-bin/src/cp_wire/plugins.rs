@@ -707,14 +707,18 @@ impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInject
         self.0.echo().to_owned()
     }
 
-    async fn suffix(&self, text: &str, cancelled: bool) -> String {
+    async fn translate(&self, text: &str, cancelled: bool) -> String {
         if cancelled {
             return String::new();
         }
         // The handle bounds itself: its own timeout, its per-request attempt budget, and a
         // passthrough (empty) on failure — the gateway's answer never waits on the provider.
         let cancel = gateway_translation::cancel::Cancel::new();
-        self.0.suffix_segment(text, &cancel).await
+        self.0.translate_block(text, &cancel).await
+    }
+
+    fn segment(&self, shown: &str, translated: &str) -> String {
+        self.0.segment(shown, translated)
     }
 }
 #[async_trait::async_trait]

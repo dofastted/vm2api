@@ -280,7 +280,7 @@ impl FailoverRunner {
                 if has_citations || text.is_empty() {
                     continue;
                 }
-                let tail = reply.suffix(text, false).await;
+                let tail = crate::reply_injection::suffix(reply.as_ref(), text, false).await;
                 if !tail.is_empty() {
                     obj.insert("text".to_owned(), Value::String(format!("{text}{tail}")));
                 }

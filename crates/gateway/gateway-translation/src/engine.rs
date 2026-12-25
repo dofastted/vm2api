@@ -344,11 +344,10 @@ impl ReplyHandle {
         &self.echo
     }
 
-    /// `suffix(reply, text)` of #4058: the verified Chinese segment of one block, or an
+    /// The translating half of #4058's `suffix(reply, text)`: the Chinese of one block, or an
     /// empty string when the block passes through unchanged (empty, oversized, cancelled,
-    /// provider failure, or a translation that came back empty or equal). The digest of the
-    /// English binds the segment to the text it translates.
-    pub async fn suffix_segment(&self, text: &str, cancel: &Cancel) -> String {
+    /// provider failure, or a translation that came back empty or equal).
+    pub async fn translate_block(&self, text: &str, cancel: &Cancel) -> String {
         const MAX_BLOCK: usize = 512 * 1024;
         if text.is_empty() || text.len() >= MAX_BLOCK || cancel.is_cancelled() {
             return String::new();
@@ -361,10 +360,16 @@ impl ReplyHandle {
         if translated.trim().is_empty() || translated == text {
             return String::new();
         }
+        translated
+    }
+
+    /// The sealing half of `suffix`: the digest of `shown`, the English as the client stores
+    /// it, binds the segment to the text it follows.
+    pub fn segment(&self, shown: &str, translated: &str) -> String {
         string::lossy(&crate::annotation::segment(
             crate::annotation::SegmentKind::Zh,
-            &string::w(&translated),
-            &string::w(&crate::annotation::digest(&string::w(text))),
+            &string::w(translated),
+            &string::w(&crate::annotation::digest(&string::w(shown))),
         ))
     }
 
