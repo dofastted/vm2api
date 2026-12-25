@@ -20,6 +20,7 @@ import {
 import { VmDrawerBody, VmDrawerHead } from '@/features/vm/vm-drawer'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { VM_STATES, vmListState } from '@/features/vm/vm-rack-model'
+import { vmOpenButton } from '@/features/vm/vm-tree-model'
 import { useCloseGuard, useWriteBusy } from '@/features/vm/vm-write-guard'
 import { BottomSheet } from './bottom-sheet'
 
@@ -125,11 +126,7 @@ export function VmSheet({
       }
       onCloseAutoFocus={(e) => {
         e.preventDefault()
-        document
-          .querySelector<HTMLElement>(
-            `[data-vm-open="${CSS.escape(shown.id)}"]`
-          )
-          ?.focus({ preventScroll: true })
+        vmOpenButton(shown.id)?.focus({ preventScroll: true })
       }}
       footer={
         <>

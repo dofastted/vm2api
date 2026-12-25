@@ -125,6 +125,7 @@ import {
   type WindowReadout,
 } from './vm-rack-model'
 import { VmSchedulingBlock } from './vm-scheduling'
+import { vmOpenButton } from './vm-tree-model'
 import { useCloseGuard, useWriteBusy } from './vm-write-guard'
 import { windowTiming } from './window-timing'
 
@@ -1393,11 +1394,7 @@ export function VmDrawer({
         onCloseAutoFocus={(e) => {
           e.preventDefault()
           if (!shown) return
-          document
-            .querySelector<HTMLElement>(
-              `[data-vm-open="${CSS.escape(shown.id)}"]`
-            )
-            ?.focus({ preventScroll: true })
+          vmOpenButton(shown.id)?.focus({ preventScroll: true })
         }}
       >
         {shown ? (
