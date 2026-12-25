@@ -322,6 +322,7 @@ impl GeminiPanel {
         }
         self.test_runs.invalidate(id);
         self.deps.scheduler.credential_replaced(id).await;
+        self.post_proxy_bind_recovery(id, &result, &proxy_id, &url, egress.clone());
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_proxy").await;
         let view = self.to_env_view(
@@ -334,6 +335,93 @@ impl GeminiPanel {
             },
         )?;
         Ok(ok(view))
+    }
+
+    /// Clear stale proxy fault verdicts and enqueue non-blocking async model discovery when a
+    /// newly proxy-bound authorized environment has not discovered models yet.
+    pub(crate) fn post_proxy_bind_recovery(
+        self: &Arc<Self>,
+        id: &str,
+        result: &Value,
+        proxy_id: &str,
+        proxy_url: &str,
+        egress: Option<Value>,
+    ) {
+        self.deps.scheduler.model_result(
+            id,
+            "",
+            &serde_json::json!({
+                "error_code": "gemini_proxy_restored",
+                "credential_generation": result["credential_generation"],
+            }),
+        );
+        self.invalidate_inventory_cache(Some(id));
+
+        let needs_discovery = result.get("models_discovered") != Some(&Value::Bool(true))
+            && result
+                .get("call_models")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && result.get("auth_state").and_then(Value::as_str) == Some("authorized")
+            && result.get("auth_method").and_then(Value::as_str) != Some("api_key")
+            && result.get("oauth_imported") != Some(&Value::Bool(true));
+        if !needs_discovery {
+            return;
+        }
+        {
+            let mut inflight = self.proxy_discovery_inflight.lock();
+            if !inflight.insert(id.to_owned()) {
+                return;
+            }
+        }
+        let panel = self.clone();
+        let env_id = id.to_owned();
+        let pid = proxy_id.to_owned();
+        let purl = proxy_url.to_owned();
+        tokio::spawn(async move {
+            struct DiscoveryGuard {
+                panel: Arc<GeminiPanel>,
+                env_id: String,
+            }
+            impl Drop for DiscoveryGuard {
+                fn drop(&mut self) {
+                    self.panel
+                        .proxy_discovery_inflight
+                        .lock()
+                        .remove(&self.env_id);
+                }
+            }
+            let _guard = DiscoveryGuard {
+                panel: panel.clone(),
+                env_id: env_id.clone(),
+            };
+            let mut payload = Map::new();
+            payload.insert("id".into(), Value::from(env_id.as_str()));
+            payload.insert("proxy_id".into(), Value::from(pid.as_str()));
+            payload.insert("proxy_url".into(), Value::from(purl.as_str()));
+            if let Some(e) = egress {
+                payload.insert("egress_options".into(), e);
+            }
+            match panel.deps.host.call("models", Value::Object(payload)).await {
+                Ok(discovered) => {
+                    panel.deps.catalog_sync.sync_discovered_models(&discovered);
+                    panel.deps.scheduler.invalidate_catalog_cache();
+                    panel.invalidate_inventory_cache(Some(&env_id));
+                    panel
+                        .deps
+                        .scheduler
+                        .sync_config_now("gemini_proxy_models_discovered")
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        env = %env_id,
+                        code = %err.code(),
+                        "async model discovery after proxy-bind failed"
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -501,5 +589,180 @@ mod tests {
         ];
         let holders = active_proxy_seat_holders(&envs, "px-1");
         assert_eq!(holders, vec!["env-active", "env-reauth"]);
+    }
+
+    use crate::collab::{CatalogSync, ProxyPoolView, SchedulerView};
+    use crate::host_api::HostApi;
+    use crate::panel::{GeminiPanelDeps, MaintenanceApi};
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct DummyMaint;
+    #[async_trait]
+    impl MaintenanceApi for DummyMaint {
+        async fn call(
+            &self,
+            _op: crate::gemini_host::maintenance::MaintenanceOp,
+            _body: Value,
+        ) -> Result<Value, crate::gemini_host::GeminiError> {
+            Ok(json!({}))
+        }
+    }
+
+    struct ProxyBindHost {
+        models_discovered: bool,
+        models_gate: Arc<Notify>,
+        models_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl HostApi for ProxyBindHost {
+        async fn call(&self, op: &str, body: Value) -> Result<Value, PanelError> {
+            match op {
+                "get" => Ok(json!({
+                    "id": body["id"],
+                    "proxy_id": "px-old",
+                    "auth_state": "authorized",
+                    "auth_method": "oauth",
+                    "models_discovered": self.models_discovered,
+                    "credential_generation": "gen-1"
+                })),
+                "proxy-bind" => Ok(json!({
+                    "id": body["id"],
+                    "proxy_id": body["proxy_id"],
+                    "auth_state": "authorized",
+                    "auth_method": "oauth",
+                    "models_discovered": self.models_discovered,
+                    "credential_generation": "gen-1"
+                })),
+                "models" => {
+                    self.models_called.store(true, Ordering::SeqCst);
+                    self.models_gate.notified().await;
+                    Ok(json!({
+                        "id": body["id"],
+                        "proxy_id": body["proxy_id"],
+                        "auth_state": "authorized",
+                        "auth_method": "oauth",
+                        "models_discovered": true,
+                        "models": ["gemini-4-neon"]
+                    }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    struct MockProxyPool;
+    impl ProxyPoolView for MockProxyPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            vec![json!({
+                "id": "px-new",
+                "enabled": true,
+                "status": "ok",
+                "url": "http://203.0.113.20:8080"
+            })]
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            (id == "px-new").then(|| {
+                json!({
+                    "id": "px-new",
+                    "enabled": true,
+                    "status": "ok",
+                    "url": "http://203.0.113.20:8080"
+                })
+            })
+        }
+    }
+
+    struct RecordingScheduler {
+        model_results: Arc<Mutex<Vec<(String, Value)>>>,
+        sync_reasons: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl SchedulerView for RecordingScheduler {
+        fn model_result(&self, id: &str, _model: &str, result: &Value) {
+            self.model_results.lock().push((id.to_owned(), result.clone()));
+        }
+        async fn sync_config_now(&self, reason: &str) {
+            self.sync_reasons.lock().push(reason.to_owned());
+        }
+    }
+
+    struct RecordingCatalogSync {
+        synced: Arc<AtomicBool>,
+    }
+    impl CatalogSync for RecordingCatalogSync {
+        fn sync_discovered_models(&self, _env: &Value) {
+            self.synced.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_bind_clears_proxy_fault_and_spawns_async_model_discovery() {
+        let gate = Arc::new(Notify::new());
+        let models_called = Arc::new(AtomicBool::new(false));
+        let model_results = Arc::new(Mutex::new(Vec::new()));
+        let sync_reasons = Arc::new(Mutex::new(Vec::new()));
+        let catalog_synced = Arc::new(AtomicBool::new(false));
+
+        let mut deps = GeminiPanelDeps::new(
+            Arc::new(ProxyBindHost {
+                models_discovered: false,
+                models_gate: gate.clone(),
+                models_called: models_called.clone(),
+            }),
+            Arc::new(DummyMaint),
+        );
+        deps.proxy_pool = Some(Arc::new(MockProxyPool));
+        deps.scheduler = Arc::new(RecordingScheduler {
+            model_results: model_results.clone(),
+            sync_reasons: sync_reasons.clone(),
+        });
+        deps.catalog_sync = Arc::new(RecordingCatalogSync {
+            synced: catalog_synced.clone(),
+        });
+        let panel = Arc::new(GeminiPanel::new(deps));
+
+        let req = PanelRequest::new("PUT", "/api/panel/gemini/environments/env-bind-1/proxy")
+            .with_body(r#"{"proxy_id":"px-new"}"#);
+        // proxy_route must return immediately without blocking on the gated `models` host call.
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            panel.proxy_route(&req, "env-bind-1"),
+        )
+        .await
+        .expect("proxy_route must not block on async model discovery")
+        .expect("proxy_route ok");
+        assert_eq!(answer.status, 200);
+
+        // Stale proxy fault is cleared via gemini_proxy_restored.
+        assert!(model_results.lock().iter().any(|(id, v)| {
+            id == "env-bind-1" && v["error_code"] == "gemini_proxy_restored"
+        }));
+
+        // Wait briefly for the spawned discovery task to reach the host `models` call, then release gate.
+        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            if models_called.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(models_called.load(Ordering::SeqCst));
+        gate.notify_waiters();
+
+        for _ in 0..20 {
+            if catalog_synced.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(catalog_synced.load(Ordering::SeqCst));
+        assert!(sync_reasons
+            .lock()
+            .iter()
+            .any(|r| r == "gemini_proxy_models_discovered"));
     }
 }

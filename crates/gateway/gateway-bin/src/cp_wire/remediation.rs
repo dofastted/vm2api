@@ -309,6 +309,49 @@ pub fn build_remediation_event_payload(
     pool_active: i64,
     pool_total: i64,
 ) -> Value {
+    build_remediation_event_payload_with_risk(
+        event_id,
+        event_type,
+        platform,
+        pool,
+        node_type,
+        node_id,
+        vm_id,
+        email_masked,
+        ownership,
+        severity_class,
+        reason_code,
+        evidence_summary,
+        action_url,
+        actions_taken,
+        pool_active,
+        pool_total,
+        &[],
+    )
+}
+
+/// Build the AFO webhook JSON payload with supplier remediation metadata
+/// (`recommended_action` and `proxy_risk_flags`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_remediation_event_payload_with_risk(
+    event_id: &str,
+    event_type: &str,
+    platform: &str,
+    pool: &str,
+    node_type: &str,
+    node_id: &str,
+    vm_id: Option<&str>,
+    email_masked: &str,
+    ownership: &OwnershipInfo,
+    severity_class: &str,
+    reason_code: &str,
+    evidence_summary: &str,
+    action_url: &str,
+    actions_taken: &[String],
+    pool_active: i64,
+    pool_total: i64,
+    proxy_risk_flags: &[String],
+) -> Value {
     let mut obj = build_afo_event_base(
         event_id,
         event_type,
@@ -324,11 +367,19 @@ pub fn build_remediation_event_payload(
         pool_active,
         pool_total,
     );
+    let recommended_action = vm2_gemini_admin::envview::derive_recommended_action(
+        false,
+        reason_code,
+        "",
+        proxy_risk_flags,
+    );
     obj.insert("email_masked".into(), json!(email_masked));
     obj.insert("ownership_type".into(), json!(ownership.ownership_type));
     obj.insert("severity_class".into(), json!(severity_class));
     obj.insert("reason_code".into(), json!(reason_code));
     obj.insert("action_url".into(), json!(action_url));
+    obj.insert("recommended_action".into(), json!(recommended_action));
+    obj.insert("proxy_risk_flags".into(), json!(proxy_risk_flags));
     Value::Object(obj)
 }
 
@@ -669,6 +720,11 @@ impl RemediationRuntime {
                 .and_then(Value::as_array);
             if let Some(arr) = envs_arr {
             let (mut gem_active, gem_total) = self.gemini_pool_watermark(arr);
+            let shared_slash24_envs = vm2_gemini_admin::envview::shared_slash24_env_ids(
+                arr,
+                self.gemini_plane.proxy_view.as_ref(),
+                |id| self.gemini_plane.panel.env_owner_of(id),
+            );
             let env_by_id: HashMap<&str, &Value> = arr
                 .iter()
                 .filter_map(|e| e.get("id").and_then(Value::as_str).map(|id| (id, e)))
@@ -779,7 +835,24 @@ impl RemediationRuntime {
                         "account.class_b_action_required"
                     };
                     let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
-                    let payload = build_remediation_event_payload(
+                    let proxy_id = env_val.get("proxy_id").and_then(Value::as_str);
+                    let owner = self.gemini_plane.panel.env_owner_of(&cand.node_id);
+                    let proxy_row = proxy_id.and_then(|pid| {
+                        vm2_gemini_admin::envview::proxy_record_for(
+                            self.gemini_plane.proxy_view.as_ref(),
+                            pid,
+                            owner.as_deref(),
+                        )
+                        .or_else(|| {
+                            use vm2_gemini_admin::collab::ProxyPoolView;
+                            self.gemini_plane.proxy_view.with_auth(pid)
+                        })
+                    });
+                    let proxy_risk_flags = vm2_gemini_admin::envview::proxy_risk_flags_for(
+                        proxy_row.as_ref(),
+                        shared_slash24_envs.contains(&cand.node_id),
+                    );
+                    let payload = build_remediation_event_payload_with_risk(
                         &event_id,
                         event_type,
                         "gemini",
@@ -796,6 +869,7 @@ impl RemediationRuntime {
                         &actions_taken,
                         gem_active,
                         gem_total,
+                        &proxy_risk_flags,
                     );
                     let _ = self
                         .store
@@ -1387,6 +1461,39 @@ impl RemediationRecoveryHook for RemediationRuntime {
 
         (self.on_resync)("remediation_recover");
 
+        let mut recover_proxy_risk_flags: Vec<String> = Vec::new();
+        if is_gemini {
+            if let Ok(list) = self.gemini_plane.host.call("list", json!({})).await {
+                if let Some(arr) = list.get("environments").and_then(Value::as_array) {
+                    let shared = vm2_gemini_admin::envview::shared_slash24_env_ids(
+                        arr,
+                        self.gemini_plane.proxy_view.as_ref(),
+                        |id| self.gemini_plane.panel.env_owner_of(id),
+                    );
+                    let proxy_row = arr
+                        .iter()
+                        .find(|e| e.get("id").and_then(Value::as_str) == Some(node_id))
+                        .and_then(|e| e.get("proxy_id").and_then(Value::as_str))
+                        .and_then(|pid| {
+                            let owner = self.gemini_plane.panel.env_owner_of(node_id);
+                            vm2_gemini_admin::envview::proxy_record_for(
+                                self.gemini_plane.proxy_view.as_ref(),
+                                pid,
+                                owner.as_deref(),
+                            )
+                            .or_else(|| {
+                                use vm2_gemini_admin::collab::ProxyPoolView;
+                                self.gemini_plane.proxy_view.with_auth(pid)
+                            })
+                        });
+                    recover_proxy_risk_flags = vm2_gemini_admin::envview::proxy_risk_flags_for(
+                        proxy_row.as_ref(),
+                        shared.contains(node_id),
+                    );
+                }
+            }
+        }
+
         Ok(json!({
             "platform": norm_platform,
             "node_id": canonical_node_id,
@@ -1395,6 +1502,8 @@ impl RemediationRecoveryHook for RemediationRuntime {
             "cleared_health_rows": cleared_health,
             "reenabled": reenabled,
             "event_id": event_id,
+            "recommended_action": "none",
+            "proxy_risk_flags": recover_proxy_risk_flags,
         }))
     }
 }
@@ -1627,6 +1736,57 @@ mod tests {
         assert_eq!(claude_p["supplier_id"], "sup-42");
         assert_eq!(claude_p["supplier_name"], "Acme");
         assert_eq!(claude_p["supplier_user_id"], "sup-42");
+        assert_eq!(claude_p["recommended_action"], "replace_banned");
+        assert_eq!(claude_p["proxy_risk_flags"], json!([]));
+
+        // Gemini verify_account with proxy risk flags -> rebind_proxy_first
+        let gem_risky = build_remediation_event_payload_with_risk(
+            "rem_risk_100",
+            "account.class_b_action_required",
+            "gemini",
+            "google",
+            "gemini_env",
+            "env-risky",
+            None,
+            "ge***@gmail.com",
+            &own,
+            "B",
+            "verify_account",
+            "source=runtime_403",
+            "https://accounts.google.com/ServiceLogin",
+            &["schedulable=0".to_owned()],
+            3,
+            10,
+            &["shared_slash24".to_owned(), "high_risk_isp".to_owned()],
+        );
+        assert_eq!(gem_risky["recommended_action"], "rebind_proxy_first");
+        assert_eq!(
+            gem_risky["proxy_risk_flags"],
+            json!(["shared_slash24", "high_risk_isp"])
+        );
+
+        // Gemini verify_account without proxy risk flags -> verify
+        let gem_clean = build_remediation_event_payload_with_risk(
+            "rem_clean_100",
+            "account.class_b_action_required",
+            "gemini",
+            "google",
+            "gemini_env",
+            "env-clean",
+            None,
+            "ge***@gmail.com",
+            &own,
+            "B",
+            "verify_account",
+            "source=runtime_403",
+            "https://accounts.google.com/ServiceLogin",
+            &["schedulable=0".to_owned()],
+            3,
+            10,
+            &[],
+        );
+        assert_eq!(gem_clean["recommended_action"], "verify");
+        assert_eq!(gem_clean["proxy_risk_flags"], json!([]));
 
         // Claude without vm_id -> external_id falls back to account_id
         let claude_no_vm = build_remediation_event_payload(

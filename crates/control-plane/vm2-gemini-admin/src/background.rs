@@ -663,14 +663,29 @@ impl Background {
             {
                 continue;
             }
-            let due = health["next_probe_at_ms"]
-                .as_i64()
-                .is_some_and(|at| at <= now);
             let initial_limit = health["initial_group_limit"] == true;
             let groups = health["groups"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            let group_due = groups.iter().any(|g| {
+                g["recovery"]["next_probe_at_ms"]
+                    .as_i64()
+                    .is_some_and(|at| at <= now)
+            });
+            let due = health["next_probe_at_ms"]
+                .as_i64()
+                .is_some_and(|at| at <= now)
+                || group_due;
+            let quota_or_rate_limited = health["reason"]
+                .as_str()
+                .is_some_and(|r| {
+                    let lower = r.to_ascii_lowercase();
+                    lower.contains("quota_exhausted")
+                        || lower.contains("rate_limit")
+                        || lower == "resource_exhausted"
+                })
+                || !groups.is_empty();
             let missing = due && health["last_test"]["http_status"] == 404;
             let proxy_retry =
                 due && health["runtime_fault"] == "gemini_proxy_unavailable" && !groups.is_empty();
@@ -698,7 +713,12 @@ impl Background {
             } else if initial_limit {
                 None
             } else {
-                self.scheduler().recheck_model(id)
+                // Only keep a scheduler-suggested recheck model if this account can actually see it;
+                // otherwise let `retest` pick from the environment's visible models (neon > helium > gemini-*).
+                self.scheduler().recheck_model(id).and_then(|suggested| {
+                    self.panel
+                        .test_model(env, Some(&suggested), None, |m| m == suggested)
+                })
             };
             if !due
                 && requested.is_none()
@@ -733,7 +753,11 @@ impl Background {
                     })
                     .min_by_key(|(at, _)| *at)
                     .map(|(_, scope)| scope.to_owned());
-                if group.is_none() && health["status"] != "initializing" {
+                if group.is_none()
+                    && health["status"] != "initializing"
+                    && !(quota_or_rate_limited
+                        && self.panel.test_model(env, None, None, |_| true).is_some())
+                {
                     continue;
                 }
             }
@@ -1098,5 +1122,265 @@ mod quarantine_tests {
         assert!(is_quarantined_health_verdict(&json!({
             "gemini": { "status": "reauth_required" }
         })));
+    }
+
+    use super::Background;
+    use crate::collab::{ProxyPoolView, SchedulerView};
+    use crate::error::PanelError;
+    use crate::host_api::HostApi;
+    use crate::panel::{GeminiPanel, GeminiPanelDeps, MaintenanceApi};
+    use crate::testchat::{LoopbackPost, LoopbackResponse, LoopbackTarget, TestChatModels};
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct DummyMaint;
+    #[async_trait]
+    impl MaintenanceApi for DummyMaint {
+        async fn call(
+            &self,
+            _op: crate::gemini_host::maintenance::MaintenanceOp,
+            _body: Value,
+        ) -> Result<Value, crate::gemini_host::GeminiError> {
+            Ok(json!({}))
+        }
+    }
+
+    struct MockHost {
+        envs: Value,
+    }
+    #[async_trait]
+    impl HostApi for MockHost {
+        async fn call(&self, op: &str, body: Value) -> Result<Value, PanelError> {
+            match op {
+                "list" => Ok(json!({ "environments": self.envs })),
+                "get" => {
+                    let id = body["id"].as_str().unwrap_or("");
+                    let found = self
+                        .envs
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|e| e["id"] == id))
+                        .cloned()
+                        .ok_or_else(|| PanelError::host("gemini_environment_not_found", 404))?;
+                    Ok(found)
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    struct MockProxyPool;
+    impl ProxyPoolView for MockProxyPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            vec![json!({
+                "id": "px-1",
+                "enabled": true,
+                "status": "ok",
+                "url": "http://203.0.113.10:8080"
+            })]
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            (id == "px-1").then(|| {
+                json!({
+                    "id": "px-1",
+                    "enabled": true,
+                    "status": "ok",
+                    "url": "http://203.0.113.10:8080"
+                })
+            })
+        }
+    }
+
+    struct QuotaScheduler {
+        restrictions: HashMap<String, Value>,
+        recheck_suggestion: Option<String>,
+        results: Mutex<Vec<(String, String, Value)>>,
+    }
+    #[async_trait]
+    impl SchedulerView for QuotaScheduler {
+        fn environment_restriction(&self, env_id: &str) -> Value {
+            self.restrictions
+                .get(env_id)
+                .cloned()
+                .unwrap_or_else(|| json!({ "restriction": null, "circuit": null }))
+        }
+        fn recheck_model(&self, _id: &str) -> Option<String> {
+            self.recheck_suggestion.clone()
+        }
+        fn quota_group(&self, model: &str) -> Option<String> {
+            if model.starts_with("gemini-4-neon") {
+                Some("neon".into())
+            } else if model.starts_with("gemini-helium") {
+                Some("helium".into())
+            } else {
+                Some("flash".into())
+            }
+        }
+        fn model_result(&self, id: &str, model: &str, result: &Value) {
+            self.results
+                .lock()
+                .push((id.to_owned(), model.to_owned(), result.clone()));
+        }
+    }
+
+    struct SelectiveModels {
+        rejected: Vec<String>,
+    }
+    impl TestChatModels for SelectiveModels {
+        fn resolve(
+            &self,
+            model: &str,
+            _requested_effort: Option<&str>,
+            _thinking_disabled: bool,
+            _raw_env: &Value,
+            _env_view: &Value,
+        ) -> Option<(String, Option<String>)> {
+            if self.rejected.iter().any(|r| r == model) {
+                return None;
+            }
+            Some((model.to_owned(), None))
+        }
+        fn normalize_effort(&self, _raw: &str) -> Option<String> {
+            None
+        }
+        fn payload(
+            &self,
+            model: &str,
+            prompt: &str,
+            _effort: Option<&str>,
+            _thinking_disabled: bool,
+        ) -> Value {
+            json!({ "model": model, "prompt": prompt })
+        }
+    }
+
+    struct OkLoopback {
+        tested_models: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl LoopbackPost for OkLoopback {
+        async fn post(
+            &self,
+            url: &str,
+            _headers: Vec<(String, String)>,
+            body: String,
+        ) -> Result<LoopbackResponse, String> {
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let model = parsed["model"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| url.to_owned());
+            self.tested_models.lock().push(model);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let _ = tx
+                .send(Ok(
+                    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+                        .to_vec(),
+                ))
+                .await;
+            Ok(LoopbackResponse {
+                evidence: None,
+                status: 200,
+                content_type: "text/event-stream".into(),
+                chunks: rx,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_starter_account_retests_with_visible_fallback_model() {
+        let now_ms: i64 = 1_800_000_000_000;
+        let envs = json!([{
+            "id": "starter-env-1",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-helium", "gemini-2.5-flash"],
+            "call_models": []
+        }]);
+        let mut restrictions = HashMap::new();
+        restrictions.insert(
+            "starter-env-1".to_owned(),
+            json!({
+                "liveNode": {
+                    "health_verdict": {
+                        "gemini": {
+                            "status": "restricted",
+                            "reason": "QUOTA_EXHAUSTED",
+                            "next_probe_at_ms": now_ms - 1_000,
+                            "groups": [{
+                                "scope": { "id": "neon" },
+                                "recovery": { "next_probe_at_ms": now_ms - 1_000 }
+                            }]
+                        }
+                    }
+                }
+            }),
+        );
+        let tested = Arc::new(Mutex::new(Vec::new()));
+        let sched = Arc::new(QuotaScheduler {
+            restrictions,
+            // Even if scheduler suggests gemini-4-neon (unavailable on Starter), fallback must pick visible model.
+            recheck_suggestion: Some("gemini-4-neon".into()),
+            results: Mutex::new(Vec::new()),
+        });
+        let mut deps = GeminiPanelDeps::new(Arc::new(MockHost { envs }), Arc::new(DummyMaint));
+        deps.proxy_pool = Some(Arc::new(MockProxyPool));
+        deps.scheduler = sched;
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://127.0.0.1:9999".into(),
+            api_key: "test-key".into(),
+        });
+        deps.loopback_post = Some(Arc::new(OkLoopback {
+            tested_models: tested.clone(),
+        }));
+        deps.test_chat_models = Some(Arc::new(SelectiveModels { rejected: vec![] }));
+        deps.clock = Arc::new(move || now_ms);
+
+        let panel = Arc::new(GeminiPanel::new(deps));
+        let bg = Background {
+            panel: panel.clone(),
+        };
+        bg.check_models().await.expect("check_models succeeds");
+        assert_eq!(*tested.lock(), vec!["gemini-helium".to_owned()]);
+
+        // If gemini-helium itself is rejected with 409 by model resolver, retest falls back to gemini-2.5-flash.
+        tested.lock().clear();
+        let envs2 = json!([{
+            "id": "starter-env-2",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-helium", "gemini-2.5-flash"]
+        }]);
+        let mut deps2 = GeminiPanelDeps::new(Arc::new(MockHost { envs: envs2 }), Arc::new(DummyMaint));
+        deps2.proxy_pool = Some(Arc::new(MockProxyPool));
+        deps2.scheduler = Arc::new(QuotaScheduler {
+            restrictions: HashMap::new(),
+            recheck_suggestion: None,
+            results: Mutex::new(Vec::new()),
+        });
+        deps2.loopback = Some(LoopbackTarget {
+            base_url: "http://127.0.0.1:9999".into(),
+            api_key: "test-key".into(),
+        });
+        deps2.loopback_post = Some(Arc::new(OkLoopback {
+            tested_models: tested.clone(),
+        }));
+        deps2.test_chat_models = Some(Arc::new(SelectiveModels {
+            rejected: vec!["gemini-helium".into()],
+        }));
+        deps2.clock = Arc::new(move || now_ms);
+        let panel2 = Arc::new(GeminiPanel::new(deps2));
+        let run = panel2
+            .retest("starter-env-2", Some("gemini-4-neon"), Some("neon"))
+            .await
+            .expect("retest falls back to first visible gemini model without 409 deadlock");
+        assert_eq!(run.state, "completed");
+        assert_eq!(*tested.lock(), vec!["gemini-2.5-flash".to_owned()]);
     }
 }
