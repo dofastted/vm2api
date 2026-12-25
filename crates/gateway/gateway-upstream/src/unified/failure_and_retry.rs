@@ -2245,6 +2245,22 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+pub(super) fn merge_gemini_lineage_telemetry_for_error(
+    attempt_details: &serde_json::Map<String, Value>,
+    existing_json: Option<String>,
+) -> Option<String> {
+    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+        return existing_json;
+    };
+    let mut map = existing_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(map)).ok()
+}
+
 pub(super) fn extract_readable_upstream_error(
     raw: &str,
     status: StatusCode,

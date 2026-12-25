@@ -5929,3 +5929,29 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
         );
     }
 }
+
+/// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
+/// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
+#[test]
+fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() {
+    let store = GeminiToolContinuationStore::new();
+    let conv = "cs_aabbccdd0011223344556677";
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let call = |id: &str| {
+        [GeminiObservedToolCall {
+            call_id: id.to_owned(),
+            raw_call_id: Some(id.to_owned()),
+            name: "read_file".to_owned(),
+        }]
+    };
+    store.record("acct", conv, None, "req-1", &call("call_1"), &[]);
+    let first = ids(&["call_1"]);
+    store.record("acct", conv, None, "req-1", &call("call_2"), &first);
+
+    let merged = ids(&["call_1", "call_2"]);
+    let binding = store.resolve_by_call_ids(&merged).unwrap();
+    assert!(continuation_binding_matches_inbound(&binding, &merged, 2));
+    let foreign = ids(&["call_x", "call_2"]);
+    assert!(!continuation_binding_matches_inbound(&binding, &foreign, 2));
+    assert!(!continuation_binding_matches_inbound(&binding, &first, 1));
+}
