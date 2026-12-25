@@ -16,25 +16,13 @@ use vm2_slot::json_bridge::from_serde;
 
 /// `resolveEgressBin({ projectRoot, cluster })` (egress.mjs:91): explicit env first, then the
 /// first existing `kin-proxy` (`cluster-bin-amd64/`, `<project>/bin`, `/opt/vm2api/bin`,
-/// `/opt/kin-gateway/bin`). Returns (bin, is_go).
-///
-/// `is_go` is always false: `KIN_EGRESS_ENGINE=go` no longer selects anything, and a custom Go
-/// program is given the Rust config too (it ignores the fields it does not know). The value and
-/// the branches that read it go away with the Go program.
+/// `/opt/kin-gateway/bin`).
 ///
 /// A panel upgrade never rewrites compose files or `.env`, and they may still pin
 /// `KIN_EGRESS_BIN` / `KIN_CLUSTER_EGRESS_BIN` to a default `kin-egress`: such a value counts
 /// as unset.
-pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> (PathBuf, bool) {
+pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> PathBuf {
     let get = |k: &str| env.get(k).map(str::trim).filter(|v| !v.is_empty());
-    if get("KIN_EGRESS_ENGINE") == Some("go") {
-        static RETIRED: Once = Once::new();
-        RETIRED.call_once(|| {
-            tracing::warn!(
-                "[egress] KIN_EGRESS_ENGINE=go no longer has any effect; exit helpers run kin-proxy"
-            );
-        });
-    }
     let default_bin_dirs = [
         project_root.join("bin"),
         PathBuf::from(concat!("/opt", "/vm2api/bin")),
@@ -66,22 +54,21 @@ pub fn resolve_egress_bin(env: &EnvMap, project_root: &Path, cluster: bool) -> (
         None
     };
     if cluster && let Some(bin) = custom("KIN_CLUSTER_EGRESS_BIN") {
-        return (bin, false);
+        return bin;
     }
     if let Some(bin) = custom("KIN_EGRESS_BIN") {
-        return (bin, false);
+        return bin;
     }
     let mut candidates = Vec::new();
     if cluster {
         candidates.push(project_root.join("cluster-bin-amd64/kin-proxy"));
     }
     candidates.extend(default_bin_dirs.iter().map(|dir| dir.join("kin-proxy")));
-    let bin = candidates
+    candidates
         .iter()
         .find(|p| p.exists())
         .cloned()
-        .unwrap_or_else(|| candidates[0].clone());
-    (bin, false)
+        .unwrap_or_else(|| candidates[0].clone())
 }
 
 /// The start path's exit (see module docs).
@@ -202,16 +189,12 @@ fn old_default_kin_egress_path_resolves_to_kin_proxy() {
         "/opt/kin-gateway/bin/kin-egress",
         project.to_str().unwrap(),
     ] {
-        let pinned = EnvMap::from_pairs([("KIN_EGRESS_BIN", old)]);
-        let rust = EnvMap::from_pairs([("KIN_EGRESS_BIN", old), ("KIN_EGRESS_ENGINE", "rust")]);
-        let go = EnvMap::from_pairs([("KIN_EGRESS_BIN", old), ("KIN_EGRESS_ENGINE", "go")]);
-        for env in [pinned, rust, go] {
-            assert_eq!(
-                resolve_egress_bin(&env, &root, false),
-                (root.join("bin/kin-proxy"), false),
-                "{old}"
-            );
-        }
+        let env = EnvMap::from_pairs([("KIN_EGRESS_BIN", old)]);
+        assert_eq!(
+            resolve_egress_bin(&env, &root, false),
+            root.join("bin/kin-proxy"),
+            "{old}"
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -223,30 +206,28 @@ fn go_engine_setting_no_longer_selects_the_go_program() {
     let env = EnvMap::from_pairs([("KIN_EGRESS_ENGINE", "go")]);
     assert_eq!(
         resolve_egress_bin(&env, &root, false),
-        (root.join("bin/kin-proxy"), false)
+        root.join("bin/kin-proxy")
     );
     assert_eq!(
         resolve_egress_bin(&env, &root, true),
-        (root.join("cluster-bin-amd64/kin-proxy"), false)
+        root.join("cluster-bin-amd64/kin-proxy")
     );
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn custom_egress_path_is_used_as_is_with_the_rust_config() {
+fn custom_egress_path_is_used_as_is() {
     for path in [
         "/srv/custom/kin-egress",
         "/opt/vm2api/bin/kin-egress-next",
         "/srv/custom/kin-proxy",
     ] {
-        for engine in ["rust", "go"] {
-            let env = EnvMap::from_pairs([("KIN_EGRESS_BIN", path), ("KIN_EGRESS_ENGINE", engine)]);
-            assert_eq!(
-                resolve_egress_bin(&env, Path::new("/opt/vm2api"), false),
-                (PathBuf::from(path), false),
-                "{path} {engine}"
-            );
-        }
+        let env = EnvMap::from_pairs([("KIN_EGRESS_BIN", path)]);
+        assert_eq!(
+            resolve_egress_bin(&env, Path::new("/opt/vm2api"), false),
+            PathBuf::from(path),
+            "{path}"
+        );
     }
 }
 
@@ -254,7 +235,7 @@ fn custom_egress_path_is_used_as_is_with_the_rust_config() {
 fn cluster_egress_override_stays_and_old_defaults_are_ignored() {
     let root = proxy_tree("cluster");
     let old = ("KIN_EGRESS_BIN", "/opt/vm2api/bin/kin-egress");
-    let rust = (root.join("cluster-bin-amd64/kin-proxy"), false);
+    let rust = root.join("cluster-bin-amd64/kin-proxy");
     assert_eq!(
         resolve_egress_bin(&EnvMap::from_pairs([old]), &root, true),
         rust
@@ -270,10 +251,7 @@ fn cluster_egress_override_stays_and_old_defaults_are_ignored() {
     }
     let custom = "/srv/custom/kin-egress";
     let env = EnvMap::from_pairs([old, ("KIN_CLUSTER_EGRESS_BIN", custom)]);
-    assert_eq!(
-        resolve_egress_bin(&env, &root, true),
-        (PathBuf::from(custom), false)
-    );
+    assert_eq!(resolve_egress_bin(&env, &root, true), PathBuf::from(custom));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -287,7 +265,7 @@ fn cluster_resolution_falls_back_to_the_native_program_without_an_amd64_one() {
     std::fs::write(root.join("cluster-bin-amd64/kin-egress"), "").unwrap();
     assert_eq!(
         resolve_egress_bin(&EnvMap::default(), &root, true),
-        (root.join("bin/kin-proxy"), false)
+        root.join("bin/kin-proxy")
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -349,7 +327,7 @@ pub fn host_executor(
     project_root: &Path,
     engine: Arc<Engine<UnixConnector>>,
 ) -> Arc<vm2_hostports::egress::HostEgressExec> {
-    let (bin, engine_go) = resolve_egress_bin(env, project_root, false);
+    let bin = resolve_egress_bin(env, project_root, false);
     let prefix: Vec<String> = env
         .get("KIN_EGRESS_CMD_PREFIX")
         .unwrap_or("")
@@ -369,7 +347,6 @@ pub fn host_executor(
         },
         project_root: project_root.to_string_lossy().into_owned(),
         bin,
-        engine_go,
         internal_probe_env: env.get("KIN_PROXY_INTERNAL_PROBE") == Some("1"),
         ops: vm2_slot::egress::NetOps::new(),
         poll: std::time::Duration::from_millis(50),

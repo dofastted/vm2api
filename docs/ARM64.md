@@ -19,7 +19,7 @@ KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
 | --- | --- | --- |
 | 控制面镜像（单架构） | `ghcr.io/dofastted/vm2api:vX.Y.Z-amd64` | `ghcr.io/dofastted/vm2api:vX.Y.Z-arm64` |
 | 控制面镜像（多架构） | `vX.Y.Z` / `latest`，按拉取平台选择 | 同左，ARM64 构建通过时才含 arm64 |
-| Release 附件 | 无后缀：`kin-kernel`、`cli-node`、`kin-worker` 等 | `kin-worker-linux-arm64`、`kin-egress-linux-arm64` |
+| Release 附件 | 无后缀：`kin-kernel`、`cli-node`、`kin-worker` 等 | `kin-worker-linux-arm64`、`kin-proxy-linux-arm64` |
 
 `vX.Y.Z` 与 `latest` 只要 amd64 镜像推成功就会发布：ARM64 job 失败时这两个 tag
 降级为 amd64 单架构，并在 release 流水线里留一条 warning，不会让它们停在上一个
@@ -29,7 +29,7 @@ KVM 和远程 amd64 节点仍需各自的 amd64 载荷。
 
 无后缀附件保持 linux amd64。标准内核、OAuth 和控制面造机服务 `kin-computer` 使用
 amd64/QEMU。本机 Docker CRAG 使用包内的 ARM64 Claude Code，wrap 使用 ARM64 overlay。
-Go `kin-worker`、`kin-egress` 与 Rust `kin-proxy`、`kin-gateway` 也有原生 ARM64 版本。本机槽用 `kin-proxy`；下发给 amd64 集群节点的是镜像里的 `cluster-bin-amd64/kin-proxy`（来自安装包的 amd64 版本）。节点二进制不是 linux amd64 时拒绝推送（`slot_payload_invalid`）。旧 compose 里指向 `cluster-bin-amd64/kin-egress` 的 `KIN_CLUSTER_EGRESS_BIN` 按未设置处理。
+Go `kin-worker` 与 Rust `kin-proxy`、`kin-gateway` 也有原生 ARM64 版本。本机槽用 `kin-proxy`（镜像里的 `image-bin/kin-egress` 是它的同一份拷贝，旧版本建的出口容器重启时仍按这个文件名启动）；下发给 amd64 集群节点的是镜像里的 `cluster-bin-amd64/kin-proxy`（来自安装包的 amd64 版本）。节点二进制不是 linux amd64 时拒绝推送（`slot_payload_invalid`）。旧 compose 里指向 `cluster-bin-amd64/kin-egress` 的 `KIN_CLUSTER_EGRESS_BIN` 按未设置处理。
 
 版本参数可带架构后缀：`v1.2.3`、`v1.2.3-arm64`、`v1.2.3-aarch64` 都解析为
 版本 `v1.2.3`；后缀只用于核对，与宿主架构不一致时一键脚本和面板都会拒绝。
@@ -41,7 +41,7 @@ Go `kin-worker`、`kin-egress` 与 Rust `kin-proxy`、`kin-gateway` 也有原生
 ## 支持范围与已验证情况
 
 控制镜像中的 Python、iptables、Docker 27 CLI、Rust 二进制，以及静态 Go
-worker 和 egress 二进制均为 ARM64。镜像不含 Node.js。本机 Docker CRAG 显式使用 `linux/arm64`。
+worker 二进制均为 ARM64。镜像不含 Node.js。本机 Docker CRAG 显式使用 `linux/arm64`。
 构建从固定的 Ubuntu 24.04 amd64 stage 只提取 x86 payload 实际加载的 9 个库
 （glibc 2.39 的 `ld-linux-x86-64.so.2`、`libc`、`libm`、`libdl`、`libpthread`、`librt`，
 以及 `libgcc_s`、`libstdc++`、`libz`），约 6M，取代原先整个 48M 的
@@ -250,7 +250,7 @@ QEMU 准备失败时先阅读脚本错误，再运行 `--check` 核对恢复后�
 
 ## Native CLI for local ARM64 Docker slots
 
-The ARM control image now builds a native CLI overlay. The Rust binaries (`kin-gateway`, `kin-proxy`) and the Go `kin-worker`/`kin-egress` are compiled natively for ARM64, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`. The slot kernels (`kin-kernel`, `kin-codex-kernel`) and OAuth/computer payloads remain amd64/QEMU; only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
+The ARM control image now builds a native CLI overlay. The Rust binaries (`kin-gateway`, `kin-proxy`) and the Go `kin-worker` are compiled natively for ARM64, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`. The slot kernels (`kin-kernel`, `kin-codex-kernel`) and OAuth/computer payloads remain amd64/QEMU; only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
 
 `deploy/arm64-cli.json` pins the existing CLI, its embedded JavaScript, Bun
 and the unpacking tool by SHA-256. `deploy/build-native-cli.py` extracts only

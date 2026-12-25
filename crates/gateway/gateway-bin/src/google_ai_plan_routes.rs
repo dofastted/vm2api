@@ -1074,16 +1074,18 @@ async fn handle_native_interactions_inner(
             }
             break;
         }
-        // A streaming turn may wait the full `header_timeout_ms` (180s by default, inherited from
-        // `gemini.pool.first_byte_timeout_ms`) for its first byte even past the 120s retry budget;
-        // non-streaming requests keep the request deadline.
+        // A streaming turn may wait the full effective `header_timeout_ms` (explicit override, or
+        // inherited from `gemini.pool.first_byte_timeout_ms`, default 180s) for its first byte
+        // even past the 120s retry budget; non-streaming requests keep the request deadline.
         let (eff_fb_timeout, dispatch_deadline) = streaming_first_byte_window(
             client_stream,
-            cfg.header_timeout_ms,
+            cfg.effective_header_timeout_ms(&routing_snap.raw),
             req_deadline,
             tokio::time::Instant::now(),
         );
-        let eff_idle_timeout = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+        let eff_idle_timeout = std::time::Duration::from_millis(
+            cfg.effective_stream_idle_timeout_ms(&routing_snap.raw),
+        );
         let dispatched = match tokio::time::timeout_at(
             dispatch_deadline,
             gap_client.dispatch_prewritten_native_interactions_with_timeouts(
@@ -2285,17 +2287,6 @@ async fn handle_panel_put_config(
     };
 
     let current = GoogleAiPlanConfig::from_routing_json(&root);
-    // `header_timeout_ms` follows `gemini.pool.first_byte_timeout_ms` until someone sets it;
-    // writing the inherited value back would silently pin it.
-    let header_timeout_explicit = patch.get("header_timeout_ms").is_some()
-        || root
-            .get("gemini")
-            .and_then(|g| g.get("official_forward"))
-            .and_then(|o| o.get("header_timeout_ms"))
-            .and_then(Value::as_u64)
-            .is_some_and(|v| {
-                v != gateway_platform::google_interactions::LEGACY_DEFAULT_HEADER_TIMEOUT_MS
-            });
     let updated = match current.apply_validated_patch(patch) {
         Ok(c) => c,
         Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_config", e),
@@ -2310,12 +2301,7 @@ async fn handle_panel_put_config(
         }
         if let Some(gemini_obj) = gemini_entry.as_object_mut() {
             match serde_json::to_value(&updated) {
-                Ok(mut v) => {
-                    if !header_timeout_explicit {
-                        if let Some(o) = v.as_object_mut() {
-                            o.remove("header_timeout_ms");
-                        }
-                    }
+                Ok(v) => {
                     gemini_obj.insert("official_forward".to_owned(), v);
                 }
                 Err(e) => {

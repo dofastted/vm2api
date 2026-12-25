@@ -56,9 +56,11 @@ if crag.exists():
         elf(crag / member, 183)
         subprocess.run([str(crag / member), '--version'], check=True, timeout=30)
 
-for name in ('kin-worker', 'kin-egress'):
-    elf(root / 'image-bin' / name, 183, static=True)
-    elf(root / 'cluster-bin-amd64' / name, 62, static=True)
+elf(root / 'image-bin' / 'kin-worker', 183, static=True)
+elf(root / 'cluster-bin-amd64' / 'kin-worker', 62, static=True)
+# The exit proxy under its old file name is the same native program as kin-proxy.
+assert (root / 'image-bin' / 'kin-egress').read_bytes() == (root / 'image-bin' / 'kin-proxy').read_bytes()
+assert not (root / 'cluster-bin-amd64' / 'kin-egress').exists()
 elf(root / 'image-bin' / 'kin-proxy', 183, static=True)
 # What node slots are given: the payload's amd64 Rust proxy, not the arm64 one.
 elf(root / 'cluster-bin-amd64' / 'kin-proxy', 62, static=True)

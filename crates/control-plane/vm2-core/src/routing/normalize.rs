@@ -703,7 +703,6 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
         "rewrite_codemode": not_false(prop(src, "rewrite_codemode")),
         "text_data_url_mode": data_url,
         "sanitize_tools_description": not_false(prop(src, "sanitize_tools_description")),
-        "apply_to_google_direct": false,
         "custom_rules": normalize_custom_rules(prop(src, "custom_rules"), "waf-rule-"),
     })
 }

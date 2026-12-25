@@ -300,7 +300,6 @@ fn tools_track_scrubs_cli_identities_and_routing_json_switches_and_json_tool_out
             "waf_sanitizer": {
                 "enabled": true,
                 "strip_billing_headers": true,
-                "strip_sdk_intro": true,
                 "strip_ctf_policy": "auto",
                 "rewrite_agent_guidelines": true,
                 "rewrite_codemode": true,

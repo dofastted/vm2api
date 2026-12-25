@@ -1590,14 +1590,27 @@ impl FailoverRunner {
         };
         let zero_inject = routing_snap
             .raw
-            .pointer("/gemini/prompt_policy/preset")
+            .pointer("/compatibility/craggemini_persona_preset")
             .and_then(Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
-            || routing_snap
-                .raw
-                .pointer("/crag_gemini/prompt_policy/preset")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
+            .map(|p| {
+                let norm = p.trim().to_ascii_lowercase().replace('_', "-");
+                matches!(
+                    norm.as_str(),
+                    "zero" | "0" | "replace" | "zero-inject" | "0-inject" | "0inject"
+                )
+            })
+            .unwrap_or_else(|| {
+                routing_snap
+                    .raw
+                    .pointer("/gemini/prompt_policy/preset")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+                    || routing_snap
+                        .raw
+                        .pointer("/crag_gemini/prompt_policy/preset")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+            });
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {

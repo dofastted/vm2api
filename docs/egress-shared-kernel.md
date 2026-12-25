@@ -6,10 +6,8 @@
 
 控制面通过单一 helper `resolve_egress_bin()` 选择出口二进制（优先级从高到低）：
 
-1. **`KIN_EGRESS_BIN`**（集群节点分发优先 **`KIN_CLUSTER_EGRESS_BIN`**）：显式指定自定义程序路径时原样使用，按 Rust 格式生成配置。指向旧默认位置 `kin-egress`（`bin/` 或 `cluster-bin-amd64/` 下）时按未设置处理（旧 compose 写死了这些值，面板升级不会改它们）。
+1. **`KIN_EGRESS_BIN`**（集群节点分发优先 **`KIN_CLUSTER_EGRESS_BIN`**）：显式指定自定义程序路径时原样使用。指向旧默认位置 `kin-egress`（`bin/` 或 `cluster-bin-amd64/` 下）时按未设置处理（旧 compose 写死了这些值，面板升级不会改它们）。
 2. 否则用第一个存在的默认 `bin/kin-proxy`（节点分发优先 `cluster-bin-amd64/kin-proxy`）。
-
-`KIN_EGRESS_ENGINE` 已不生效，设为 `go` 时启动打印一次告警。没有切回 Go 的开关；要回到 Go 需要回滚到旧版本。
 
 - **ARM64 控制面 + amd64 远端集群节点**：本地槽位运行原生静态 `aarch64` `bin/kin-proxy`；下发给节点的是镜像里的 amd64 `cluster-bin-amd64/kin-proxy`。非 linux amd64 的二进制不会推送到节点。
 - **内置主动探活开关（`KIN_PROXY_INTERNAL_PROBE`）**：为避免与控制面串行 `probeAll()` 叠加造成双倍探活风暴，控制面下发的 `egress.json` 默认固定 `probe.enabled = false`；仅在显式设置 `KIN_PROXY_INTERNAL_PROBE=1` 且面板代理池启用开关为开时置为 `true`。

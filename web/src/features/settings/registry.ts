@@ -441,7 +441,9 @@ function scheduler(v: VendorId): SettingPage {
             say: {
               balanced: '请求平摊给各个账号。',
               fill: '先用满一个账号，再用下一个。',
-              cache_first: '优先选有缓存的账号。',
+              cache_first: g
+                ? '优先选有缓存的账号（宿主分片内按平衡运行）。'
+                : '优先选有缓存的账号。',
             },
           }
         ),
@@ -704,7 +706,8 @@ function session(v: VendorId): SettingPage {
         G('思考签名', [
           S(
             '保留历史思考签名',
-            'compatibility.craggemini_preserve_thought_signatures'
+            'compatibility.craggemini_preserve_thought_signatures',
+            { hint: '仅对 CRAGGemini 链路生效。' }
           ),
         ]),
       a &&
@@ -1078,8 +1081,16 @@ const ACCESS_GOOGLE: SettingPage = {
   label: '接入',
   icon: Link2,
   basic: [
-    G('谁能用', [S('开放 Google 模型', 'gemini.enabled')]),
-    G('请求', [S('默认联网搜索', 'gemini.default_google_search')]),
+    G('谁能用', [
+      S('开放 Google 模型', 'gemini.enabled', {
+        hint: '不影响独立接入点 /v1/google-ai-plan/*。',
+      }),
+    ]),
+    G('请求', [
+      S('默认联网搜索', 'gemini.default_google_search', {
+        hint: '仅对 CRAGGemini 链路生效。',
+      }),
+    ]),
   ],
   more: [
     G('接口', [
@@ -1093,14 +1104,25 @@ const ACCESS_GOOGLE: SettingPage = {
     G('请求', [
       C(
         '官方提示词',
-        gs('prompt_policy'),
+        'compatibility.craggemini_persona_preset',
         [
-          ['default', '注入'],
+          ['official_full', '注入'],
           ['zero', '不注入'],
         ],
         {
-          read: (raw) => fieldOf(raw, 'preset'),
-          write: (preset) => ({ preset }),
+          hint: '与「系统提示词 › Google」同步；更多选项请前往系统提示词页调整。',
+          read: (raw) => {
+            if (typeof raw !== 'string') return undefined
+            const norm = raw.trim().toLowerCase().replace(/_/g, '-')
+            return norm === 'zero' ||
+              norm === '0' ||
+              norm === 'replace' ||
+              norm === '0-inject' ||
+              norm === '0inject' ||
+              norm === 'zero-inject'
+              ? 'zero'
+              : 'official_full'
+          },
         }
       ),
       C(
@@ -1292,9 +1314,18 @@ function probe(v: VendorId): SettingPage {
         S('带系统提示词的不算', p('match.require_no_system')),
         S('带工具的不算', p('match.require_no_tools')),
         S('多轮对话不算', p('match.require_single_user')),
-        S('官方 Claude Code 的请求不算', p('match.skip_official'), {
-          hint: v === 'openai' ? '仅对 Claude Code 请求生效。' : undefined,
-        }),
+        S(
+          g ? '跳过官方 Claude Code 流量' : '官方 Claude Code 的请求不算',
+          p('match.skip_official'),
+          {
+            hint:
+              v === 'openai'
+                ? '仅对 Claude Code 请求生效。'
+                : g
+                  ? '仅针对 Claude Code 客户端请求生效。'
+                  : undefined,
+          }
+        ),
         S('没写输出上限的也算', p('match.allow_missing_max_tokens')),
         S('sub2api 的账号测试也算', p('match.sub2api_account_test'), {
           hint: v === 'openai' ? 'Responses 接口不适用。' : undefined,
@@ -1437,9 +1468,11 @@ const FORWARD: SettingPage = {
     G('连接', [
       T('接口地址', fw('base_url'), { placeholder: '官方地址' }),
       T('User-Agent', fw('user_agent'), { placeholder: 'pi/0.68.0' }),
-      T('OAuth Client ID', fw('oauth_client_id'), { placeholder: '内置' }),
+      T('OAuth Client ID', fw('oauth_client_id'), {
+        placeholder: '未配置（可用环境变量注入）',
+      }),
       T('OAuth Client Secret', fw('oauth_client_secret'), {
-        placeholder: '内置',
+        placeholder: '未配置（可用环境变量注入）',
         secret: true,
       }),
       L('自定义请求头', fw('custom_headers'), {
@@ -1466,8 +1499,14 @@ const FORWARD: SettingPage = {
       }),
     ]),
     G('超时', [
-      SEC('等响应', fw('header_timeout_ms'), 5000, 600000),
-      SEC('输出中断', fw('stream_idle_timeout_ms'), 10000, 3600000),
+      SEC('等响应', fw('header_timeout_ms'), 5000, 600000, {
+        empty: '跟随调度',
+        hint: '留空时跟随「调度 › 等首字」。',
+      }),
+      SEC('输出中断', fw('stream_idle_timeout_ms'), 10000, 3600000, {
+        empty: '跟随调度',
+        hint: '留空时跟随「调度 › 输出中断」。',
+      }),
       SEC('授权等待', fw('oauth_timeout_ms'), 30000, 900000),
     ]),
   ],
@@ -1499,9 +1538,9 @@ const HOST: SettingPage = {
         ],
         {
           say: {
-            low: '占内存最少。',
-            medium: '适合多数情况。',
-            high: '适合高并发和长输出。',
+            low: '占内存最少（缓冲区大小需重启分片进程生效）。',
+            medium: '适合多数情况（缓冲区大小需重启分片进程生效）。',
+            high: '适合高并发和长输出（缓冲区大小需重启分片进程生效）。',
           },
           read: (raw) => {
             if (!isRecord(raw)) return undefined
@@ -1513,22 +1552,28 @@ const HOST: SettingPage = {
           write: (tier) => SHM_TIERS[String(tier)],
         }
       ),
-      N('每个进程管几个账号', gp('accounts_per_daemon'), '个', 1, 256),
+      N('每个进程管几个账号', gp('accounts_per_daemon'), '个', 1, 256, {
+        hint: '分片模式下修改后需点击「重新分配账号」生效。',
+      }),
     ]),
   ],
   more: [
     G('进程', [
       S('进程出错时单独重启', gp('daemon_fault_isolation')),
-      N('每个账号常驻位置', gp('min_warm_slots'), '个', 0, 16),
+      N('每个账号常驻位置', gp('min_warm_slots'), '个', 0, 16, {
+        hint: '不会超过对应账号的实际并发上限。',
+      }),
       N('空闲多久回收', gp('session_idle_ttl_secs'), '秒', 0, 86400, {
         gap: 10,
         hint: '0 不回收。',
       }),
       SEC('单轮总时限', gp('timeout_ms'), 0, 3600000, {
         gap: 0.1,
-        hint: '0 使用系统上限。',
+        hint: '0 使用系统上限；重启分片进程后生效。',
       }),
-      SEC('工具调用时限', gp('mcp_tool_timeout_ms'), 100, 3600000),
+      SEC('工具调用时限', gp('mcp_tool_timeout_ms'), 100, 3600000, {
+        hint: '重启分片进程后生效。',
+      }),
     ]),
     G('故障保护', [
       N('连续失败几次停用账号', gp('circuit_failure_threshold'), '次', 0, 20, {
@@ -1736,10 +1781,6 @@ export function findRow(scope: ScopeId, path: string): SettingRow | undefined {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function fieldOf(raw: unknown, key: string): unknown {
-  return isRecord(raw) ? raw[key] : undefined
 }
 
 function headersToLines(raw: unknown): unknown {
