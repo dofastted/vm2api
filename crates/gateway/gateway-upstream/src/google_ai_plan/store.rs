@@ -648,6 +648,7 @@ impl GoogleAiPlanStore {
 
     pub async fn remove_credential(&self, env_id: &str) -> Result<bool, String> {
         let removed = self.credentials.write().remove(env_id).is_some();
+        self.refresh_locks.remove(env_id);
         if removed {
             self.persist_credentials().await?;
         }
@@ -673,6 +674,14 @@ impl GoogleAiPlanStore {
     }
 
     fn refresh_lock_for(&self, env_id: &str) -> Arc<AsyncMutex<()>> {
+        const MAX_REFRESH_LOCKS: usize = 512;
+        if !self.refresh_locks.contains_key(env_id)
+            && self.refresh_locks.len() >= MAX_REFRESH_LOCKS
+        {
+            // Evict idle locks with no active holder/waiter outside the map.
+            self.refresh_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.refresh_locks
             .entry(env_id.to_owned())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))

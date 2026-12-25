@@ -1471,25 +1471,16 @@ pub(super) fn resolve_risk_session_id(
     if let Some(s) = facts_session.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(CompactString::from(s));
     }
-    [
-        "x-claude-code-session-id",
-        "x-session-id",
-        "x-conversation-id",
-        "x-opencode-session",
-        "x-opencode-session-id",
-        "session-id",
-        "session_id",
-        "thread-id",
-    ]
-    .iter()
-    .find_map(|hdr| {
-        headers
-            .get(*hdr)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-    })
+    gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+        .iter()
+        .find_map(|hdr| {
+            headers
+                .get(*hdr)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+        })
 }
 
 pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {

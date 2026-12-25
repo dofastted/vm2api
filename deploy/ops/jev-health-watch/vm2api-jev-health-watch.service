@@ -1,0 +1,7 @@
+[Unit]
+Description=vm2api JEV 5-minute health watchdog (read-only)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vm2api/bin/jev-health-watch.sh

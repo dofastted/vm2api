@@ -44,6 +44,12 @@ pub fn refusal_prompt_signature(inbound: &Value, body: Option<&Value>) -> Option
     r::refusal_prompt_signature(Some(inbound), Some(body.unwrap_or(inbound)))
 }
 
+/// Safe opt-in variant of [`refusal_prompt_signature`] that skips MinHash on degenerate multi-turn
+/// Agent conversations where shared history dominates the latest short user turn.
+pub fn refusal_prompt_signature_strict(inbound: &Value, body: Option<&Value>) -> Option<String> {
+    r::refusal_prompt_signature_strict(Some(inbound), Some(body.unwrap_or(inbound)))
+}
+
 /// `refusalSignature(refusalStrictDocument(inbound, body))`.
 pub fn refusal_request_signature(inbound: &Value, body: Option<&Value>) -> Option<Vec<u32>> {
     r::refusal_signature(&refusal_strict_document(inbound, body))

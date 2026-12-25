@@ -316,8 +316,77 @@ pub struct Opts {
     pub enforce_rate_limit: bool,
 }
 
+/// Resolved Telegram delivery target `(bot_token, chat_id, thread_id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedTelegramTarget {
+    pub bot_token: String,
+    pub chat_id: String,
+    pub thread_id: String,
+    pub route_key: Option<&'static str>,
+}
+
+/// Resolve the Telegram target for `message` using optional `telegram.routes`
+/// (`ops_alert`, `ops_summary`, `supplier_notice`), falling back to top-level
+/// `bot_token` / `chat_id` / `thread_id`.
+pub fn resolve_route_target(tg: Option<&Value>, message: &Value) -> ResolvedTelegramTarget {
+    let g = |k: &str| tg.and_then(|t| t.get(k));
+    let s_or_empty = |v: Option<&Value>| if truthy(v) { js_str(v) } else { String::new() };
+    let default_token = s_or_empty(g("bot_token")).trim().to_owned();
+    let default_chat = s_or_empty(g("chat_id")).trim().to_owned();
+    let default_thread = s_or_empty(g("thread_id")).trim().to_owned();
+
+    let explicit = message
+        .get("telegram_route")
+        .or_else(|| message.get("route"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let route_key: Option<&'static str> = match explicit {
+        Some("ops_alert") => Some("ops_alert"),
+        Some("ops_summary") => Some("ops_summary"),
+        Some("supplier_notice") => Some("supplier_notice"),
+        _ => {
+            let category = message.get("category").and_then(Value::as_str);
+            let severity = message.get("severity").and_then(Value::as_str);
+            match (category, severity) {
+                (Some("report" | "summary"), _) => Some("ops_summary"),
+                (Some("incident"), _) | (_, Some("p0" | "p1")) => Some("ops_alert"),
+                _ => None,
+            }
+        }
+    };
+
+    if let Some(rk) = route_key {
+        if let Some(route_obj) = g("routes").and_then(|r| r.get(rk)).and_then(Value::as_object) {
+            let r_chat = s_or_empty(route_obj.get("chat_id")).trim().to_owned();
+            let r_thread = s_or_empty(route_obj.get("thread_id")).trim().to_owned();
+            let r_token = s_or_empty(route_obj.get("bot_token")).trim().to_owned();
+            if !r_chat.is_empty() {
+                let token = if r_token.is_empty() {
+                    default_token
+                } else {
+                    r_token
+                };
+                return ResolvedTelegramTarget {
+                    bot_token: token,
+                    chat_id: r_chat,
+                    thread_id: r_thread,
+                    route_key: Some(rk),
+                };
+            }
+        }
+    }
+
+    ResolvedTelegramTarget {
+        bot_token: default_token,
+        chat_id: default_chat,
+        thread_id: default_thread,
+        route_key: None,
+    }
+}
+
 /// telegram-client.mjs:170 `sendTelegramMessage(cfg, message, opts)`. `message` is the Node
-/// message object (`title`, `text`, `html`, `severity`). The proxy (if any) is the transport's.
+/// message object (`title`, `text`, `html`, `severity`, optional `telegram_route`). The proxy
+/// (if any) is the transport's.
 pub async fn send_message(
     cfg: &Value,
     message: &Value,
@@ -329,8 +398,9 @@ pub async fn send_message(
     let tg = cfg.get("telegram").filter(|v| truthy(Some(v)));
     let g = |k: &str| tg.and_then(|t| t.get(k));
     let s_or_empty = |v: Option<&Value>| if truthy(v) { js_str(v) } else { String::new() };
-    let token = s_or_empty(g("bot_token")).trim().to_owned();
-    let chat = s_or_empty(g("chat_id")).trim().to_owned();
+    let target = resolve_route_target(tg, message);
+    let token = target.bot_token;
+    let chat = target.chat_id;
     if token.is_empty() || chat.is_empty() {
         return Err("telegram_not_configured".into());
     }
@@ -368,7 +438,7 @@ pub async fn send_message(
             n.clamp(0.0, 4.0)
         }
     };
-    let thread_raw = s_or_empty(g("thread_id")).trim().to_owned();
+    let thread_raw = target.thread_id;
     let thread_id = (!thread_raw.is_empty() && thread_raw.bytes().all(|b| b.is_ascii_digit()))
         .then(|| {
             vm2_core::jscompat_local::value::to_number(Some(&Value::String(thread_raw.clone())))
@@ -561,4 +631,52 @@ fn net_codes(e: &reqwest::Error) -> Vec<String> {
         src = s.source();
     }
     out
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_explicit_and_severity_routes_with_fallback() {
+        let tg = json!({
+            "bot_token": "tok-default",
+            "chat_id": "-100default",
+            "thread_id": "10",
+            "routes": {
+                "ops_alert": { "chat_id": "-100ops", "thread_id": "20" },
+                "ops_summary": { "chat_id": "-100summary", "thread_id": "30" },
+                "supplier_notice": { "chat_id": "-100supplier", "thread_id": "", "bot_token": "tok-sup" }
+            }
+        });
+
+        let sup = resolve_route_target(Some(&tg), &json!({ "telegram_route": "supplier_notice" }));
+        assert_eq!(sup.chat_id, "-100supplier");
+        assert_eq!(sup.thread_id, "");
+        assert_eq!(sup.bot_token, "tok-sup");
+        assert_eq!(sup.route_key, Some("supplier_notice"));
+
+        let alert = resolve_route_target(Some(&tg), &json!({ "severity": "p1", "category": "incident" }));
+        assert_eq!(alert.chat_id, "-100ops");
+        assert_eq!(alert.thread_id, "20");
+        assert_eq!(alert.bot_token, "tok-default");
+        assert_eq!(alert.route_key, Some("ops_alert"));
+
+        let report = resolve_route_target(Some(&tg), &json!({ "category": "report", "severity": "info" }));
+        assert_eq!(report.chat_id, "-100summary");
+        assert_eq!(report.thread_id, "30");
+        assert_eq!(report.route_key, Some("ops_summary"));
+
+        // Fallback when no routes configured
+        let plain_tg = json!({
+            "bot_token": "tok-default",
+            "chat_id": "-100default",
+            "thread_id": "10"
+        });
+        let fb = resolve_route_target(Some(&plain_tg), &json!({ "telegram_route": "ops_alert" }));
+        assert_eq!(fb.chat_id, "-100default");
+        assert_eq!(fb.thread_id, "10");
+        assert_eq!(fb.bot_token, "tok-default");
+        assert_eq!(fb.route_key, None);
+    }
 }

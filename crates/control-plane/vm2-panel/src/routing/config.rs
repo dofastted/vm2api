@@ -1082,6 +1082,7 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
     let real = g("real").filter(|v| is_objlike(Some(v)));
     let gem = g("gemini").filter(|v| is_objlike(Some(v)));
     let matc = g("match").filter(|v| is_objlike(Some(v)));
+    let blk = g("block").filter(|v| is_objlike(Some(v)));
     let explicit = objp(g("anthropic"))
         || objp(g("openai"))
         || objp(g("google"))
@@ -1335,6 +1336,17 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
             "sub2api_account_test": as_bool(prop(matc, "sub2api_account_test"), true),
             "ua_regex": slice16(trim(&to_js_string_or_empty(prop(matc, "ua_regex"))), 200),
         },
+        "block": {
+            "enabled": as_bool(prop(blk, "enabled"), true),
+            "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
+            "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
+            "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),
+            "tiny_max_prompt_chars": num(clamp_pos_int(prop(blk, "tiny_max_prompt_chars"), 1.0, 512.0, 64.0)),
+            "block_standard_probes": as_bool(prop(blk, "block_standard_probes"), false),
+            "skip_official": as_bool(prop(blk, "skip_official"), false),
+            "status_code": num(clamp_pos_int(prop(blk, "status_code"), 400.0, 499.0, 403.0)),
+            "message": text_or(prop(blk, "message"), "Probe requests are not allowed on this endpoint.", 300),
+        },
     })
 }
 
@@ -1389,6 +1401,7 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
                 "model_fallback" => !s.trim().is_empty() && s.chars().count() <= 120,
                 "cache_model" => s.chars().count() <= 120,
                 "text" | "pong_text" => !s.trim().is_empty() && s.chars().count() <= 200,
+                "message" => !s.trim().is_empty() && s.chars().count() <= 300,
                 "ua_regex" => s.chars().count() <= 200 && regex::Regex::new(s).is_ok(),
                 _ => true,
             }),
@@ -1406,6 +1419,9 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
                     && match key.as_str() {
                         "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
                         "max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "tiny_max_tokens_threshold" => (1.0..=64.0).contains(&n),
+                        "tiny_max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "status_code" => (400.0..=499.0).contains(&n),
                         "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),
                         _ => true,
                     }
@@ -1538,6 +1554,82 @@ const NOTIFY_EVENTS: [(&str, bool); 24] = [
     ("crag_license_expiring", true),
 ];
 
+/// Optional per-route Telegram target override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramRouteTarget {
+    pub chat_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
+}
+
+/// Optional multi-route Telegram overrides (`ops_alert`, `ops_summary`, `supplier_notice`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramRoutes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_alert: Option<TelegramRouteTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_summary: Option<TelegramRouteTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_notice: Option<TelegramRouteTarget>,
+}
+
+/// Typed view of `notify.telegram` config (backward-compatible with top-level `chat_id`/`thread_id`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub parse_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub disable_notification_low: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<TelegramRoutes>,
+}
+
+const TELEGRAM_ROUTE_KEYS: [&str; 3] = ["ops_alert", "ops_summary", "supplier_notice"];
+
+fn normalize_telegram_routes(raw: Js<'_>) -> Option<Value> {
+    let src = raw.filter(|v| truthy(Some(v)) && is_objlike(Some(v)))?;
+    let mut out = Obj::new();
+    for key in TELEGRAM_ROUTE_KEYS {
+        let Some(item) = prop(Some(src), key).filter(|v| truthy(Some(v)) && is_objlike(Some(v)))
+        else {
+            continue;
+        };
+        let chat_id = slice16(trim(&to_js_string_or_empty(prop(Some(item), "chat_id"))), 80);
+        let thread_id = slice16(
+            trim(&to_js_string_or_empty(prop(Some(item), "thread_id"))),
+            32,
+        );
+        let bot_token = trim(&to_js_string_or_empty(prop(Some(item), "bot_token"))).to_owned();
+        if chat_id.is_empty() && thread_id.is_empty() && bot_token.is_empty() {
+            continue;
+        }
+        let mut t = Obj::new();
+        t.insert("chat_id".into(), s(&chat_id));
+        t.insert("thread_id".into(), s(&thread_id));
+        if !bot_token.is_empty() {
+            t.insert("bot_token".into(), s(&bot_token));
+        }
+        out.insert(key.into(), Value::Object(t));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
 /// notify.mjs:265 `normalizeNotifyConfig(raw)`.
 pub fn normalize_notify(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| is_objlike(Some(v)));
@@ -1567,6 +1659,26 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
     }
     let th_ = |k: &str, min: f64, max: f64, d: f64| num(notify_clamp_int(prop(th, k), min, max, d));
     let st = |v: Js<'_>| trim(&to_js_string_or_empty(v)).to_owned();
+    let tg_value = {
+        let mut tg_obj = serde_json::Map::new();
+        tg_obj.insert("enabled".into(), Value::Bool(as_bool(prop(tg, "enabled"), false)));
+        tg_obj.insert("bot_token".into(), s(&st(prop(tg, "bot_token"))));
+        tg_obj.insert("chat_id".into(), s(&slice16(&st(prop(tg, "chat_id")), 80)));
+        tg_obj.insert("thread_id".into(), s(&slice16(&st(prop(tg, "thread_id")), 32)));
+        tg_obj.insert(
+            "parse_mode".into(),
+            s(if parse_mode == "TEXT" { "TEXT" } else { "HTML" }),
+        );
+        tg_obj.insert("proxy_url".into(), s(&slice16(&st(prop(tg, "proxy_url")), 500)));
+        tg_obj.insert(
+            "disable_notification_low".into(),
+            Value::Bool(as_bool(prop(tg, "disable_notification_low"), true)),
+        );
+        if let Some(routes) = normalize_telegram_routes(prop(tg, "routes")) {
+            tg_obj.insert("routes".into(), routes);
+        }
+        Value::Object(tg_obj)
+    };
     json!({
         "enabled": as_bool(prop(src, "enabled"), false),
         "timezone": if tz.is_empty() { "Asia/Shanghai".to_owned() } else { tz },
@@ -1622,15 +1734,7 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
             "from": slice16(trim(&to_js_string_or_empty(if truthy(prop(email, "from")) { prop(email, "from") } else { prop(email, "user") })), 200),
             "to": norm_emails(prop(email, "to")),
         },
-        "telegram": {
-            "enabled": as_bool(prop(tg, "enabled"), false),
-            "bot_token": st(prop(tg, "bot_token")),
-            "chat_id": slice16(&st(prop(tg, "chat_id")), 80),
-            "thread_id": slice16(&st(prop(tg, "thread_id")), 32),
-            "parse_mode": if parse_mode == "TEXT" { "TEXT" } else { "HTML" },
-            "proxy_url": slice16(&st(prop(tg, "proxy_url")), 500),
-            "disable_notification_low": as_bool(prop(tg, "disable_notification_low"), true),
-        },
+        "telegram": tg_value,
         "wecom": {
             "enabled": as_bool(prop(wecom, "enabled"), false),
             "webhook": slice16(&st(prop(wecom, "webhook")), 500),
@@ -1751,6 +1855,33 @@ pub fn merge_notify(previous: Js<'_>, patch: Js<'_>) -> Value {
     if keep(prop(tp, "bot_token")) {
         merged["telegram"]["bot_token"] = pick(["telegram", "bot_token"]);
     }
+    if let (Some(prev_routes), Some(patch_routes)) = (
+        prev["telegram"].get("routes").and_then(Value::as_object),
+        prop(tp, "routes").and_then(Value::as_object),
+    ) {
+        if let Some(merged_routes) = merged["telegram"]
+            .get_mut("routes")
+            .and_then(Value::as_object_mut)
+        {
+            for key in TELEGRAM_ROUTE_KEYS {
+                let patch_tok = patch_routes.get(key).and_then(|r| r.get("bot_token"));
+                if keep(patch_tok) {
+                    if let Some(prev_tok) = prev_routes
+                        .get(key)
+                        .and_then(|r| r.get("bot_token"))
+                        .cloned()
+                    {
+                        if let Some(target) = merged_routes
+                            .get_mut(key)
+                            .and_then(Value::as_object_mut)
+                        {
+                            target.insert("bot_token".into(), prev_tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let proxy = prop(tp, "proxy_url");
     if is_true(prop(tp, "clear_proxy_url")) {
         merged["telegram"]["proxy_url"] = s("");
@@ -1820,6 +1951,17 @@ pub fn public_notify(raw: Js<'_>) -> Value {
     );
     tg.insert("proxy_url_set".into(), Value::Bool(!proxy.is_empty()));
     tg.insert("proxy_url_has_auth".into(), Value::Bool(auth));
+    if let Some(routes) = tg.get_mut("routes").and_then(Value::as_object_mut) {
+        for key in TELEGRAM_ROUTE_KEYS {
+            if let Some(target) = routes.get_mut(key).and_then(Value::as_object_mut) {
+                let has_tok = truthy(target.get("bot_token"));
+                if target.contains_key("bot_token") {
+                    target.insert("bot_token".into(), s(""));
+                }
+                target.insert("bot_token_set".into(), Value::Bool(has_tok));
+            }
+        }
+    }
     out.insert("telegram".into(), Value::Object(tg));
     let mut wc = cfg["wecom"].as_object().cloned().unwrap_or_default();
     wc.insert("webhook".into(), s(""));

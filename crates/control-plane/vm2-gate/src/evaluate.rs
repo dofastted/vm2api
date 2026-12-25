@@ -24,7 +24,9 @@ use vm2_review::jev::verdict::Verdict;
 use vm2_review::prepare::{
     PrepareOptions, PreparedText, prepare_intercept_text, prepare_policy_document,
 };
-use vm2_review::refusal::{refusal_fingerprint, refusal_preview, refusal_prompt_signature};
+use vm2_review::refusal::{
+    refusal_fingerprint, refusal_preview, refusal_prompt_signature, refusal_prompt_signature_strict,
+};
 use vm2_review::sensitive::capture::scan_capture_request;
 use vm2_review::sensitive::population::{
     PopulationScan, ScanSource, population_block_message, population_egress_scan,
@@ -601,7 +603,12 @@ pub fn prepare(
             d.category = Some(lossy(&hard.category));
             d.device_id = Some(device_id);
             d.fingerprint = Some(fingerprint());
-            d.signature = Some(refusal_prompt_signature(inbound, body));
+            let strict_minhash = vm2_risk::gate::refusal_minhash_strict_enabled(Some(&cfg.policy));
+            d.signature = Some(if strict_minhash {
+                refusal_prompt_signature_strict(inbound, body)
+            } else {
+                refusal_prompt_signature(inbound, body)
+            });
             d.model = Some(model_or_empty(req));
             d.preview = Some(refusal_preview(body, inbound));
             d.ban_device = Some(!ectx.enforce_mode);
@@ -711,7 +718,11 @@ pub fn prepare(
         scanned,
         device_id,
         fingerprint: fingerprint(),
-        signature: refusal_prompt_signature(inbound, body),
+        signature: if vm2_risk::gate::refusal_minhash_strict_enabled(Some(&cfg.policy)) {
+            refusal_prompt_signature_strict(inbound, body)
+        } else {
+            refusal_prompt_signature(inbound, body)
+        },
         model: model_or_empty(req),
         preview: refusal_preview(body, inbound),
     }))
@@ -943,10 +954,14 @@ pub fn after_judge(
         } else {
             category.clone()
         };
-        let mut d = block_base("jev", "jev", "policy_blocked");
+        let from_fallback = reason_is("fallback")
+            || reason_is("fallback_replay")
+            || matches!(verdict.fields.get("fallback"), Some(Value::Bool(true)));
+        let block_by = if from_fallback { "jev_fallback" } else { "jev" };
+        let mut d = block_base("jev", block_by, "policy_blocked");
         d.error = Some(error);
         d.error_message = Some(error_message);
-        d.intercept = Some(gate_verdict(false, "jev", &keyword, &[]));
+        d.intercept = Some(gate_verdict(false, block_by, &keyword, &[]));
         d.category = Some(if unavailable {
             "unavailable".into()
         } else {
@@ -985,8 +1000,15 @@ pub fn after_judge(
         }
         return d;
     }
-    let by = if reason_is("safe") || reason_is("replay") {
+    let by = if reason_is("fallback_safe")
+        || reason_is("fallback_replay")
+        || (reason_is("replay") && matches!(verdict.fields.get("fallback"), Some(Value::Bool(true))))
+    {
+        "jev_fallback"
+    } else if reason_is("safe") || reason_is("replay") {
         "jev"
+    } else if reason_is("user_empty") {
+        "user-empty"
     } else if reason_is("skip") {
         if step.scanned { "regex" } else { "unchecked" }
     } else {
@@ -1002,7 +1024,7 @@ pub fn after_judge(
     };
     let mut d = Decision::pass(by, &keyword);
     d.document_hash = Some(doc_hash);
-    if by == "jev" {
+    if by == "jev" || by == "jev_fallback" {
         d.strike = Some(step.strike.clone());
         d.jev_margin = jev_margin;
     }
@@ -1097,5 +1119,26 @@ mod tests {
         assert!(rev_dec.is_pass());
         let r_margin = rev_dec.jev_margin.expect("margin present on reverse pass");
         assert!((r_margin - 0.08).abs() < 1e-9, "got {r_margin}");
+    }
+
+    #[test]
+    fn after_judge_maps_user_empty_without_fail_open_mislabeling() {
+        let (cfg, req, ectx, step) = test_step(0.5, true);
+
+        let empty_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::pass("user_empty"));
+        assert!(empty_dec.is_pass());
+        let empty_json = vm2_jscompat::string::lossy(empty_dec.intercept.as_deref().unwrap());
+        assert_eq!(
+            empty_json,
+            r#"{"kind":"pass","by":"user-empty","keyword":"","rule":""}"#
+        );
+
+        let unavail_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::unavailable(true, &[]));
+        assert!(unavail_dec.is_pass());
+        let unavail_json = vm2_jscompat::string::lossy(unavail_dec.intercept.as_deref().unwrap());
+        assert_eq!(
+            unavail_json,
+            r#"{"kind":"pass","by":"fail-open","keyword":"","rule":""}"#
+        );
     }
 }

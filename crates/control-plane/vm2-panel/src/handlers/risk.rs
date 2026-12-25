@@ -932,15 +932,20 @@ async fn session_blocks_post(State(state): State<PanelState>, body: Body) -> Res
                     last_seen_at = EXCLUDED.last_seen_at,
                     source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_session_blocks.source_request_id),
                     reason = EXCLUDED.reason",
-                &[&sess, &now_iso, &request_id, &reason],
+                &[&subject_key, &now_iso, &request_id, &reason],
             )
             .await
         {
             return store_failed(&e);
         }
     } else if expires_at.is_some() && !sess.starts_with("risk:") {
-        if let Err(e) = d.risk.session_remove(&sess).await {
+        if let Err(e) = d.risk.session_remove(&subject_key).await {
             return store_failed(&e);
+        }
+        if subject_key != sess {
+            if let Err(e) = d.risk.session_remove(&sess).await {
+                return store_failed(&e);
+            }
         }
     }
 
@@ -3577,6 +3582,7 @@ fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
             "jev" => "Jev 模型放行".into(),
             "regex" => "正则未命中".into(),
             "fail-open" => "模型故障放行".into(),
+            "user-empty" => "无用户输入豁免".into(),
             "classifier" => "内置分类器豁免".into(),
             "unchecked" => "未检查".into(),
             "platform" => "OpenAI 平台未接入".into(),

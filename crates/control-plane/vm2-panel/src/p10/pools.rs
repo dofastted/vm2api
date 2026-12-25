@@ -1135,8 +1135,11 @@ pub fn evaluate_member_conflicts(
 
 /// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
 /// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
+///
+/// Prefers the in-memory `ProxyService::cached_copy()` snapshot when available to avoid
+/// full-table `proxies().load_all()` PG queries on every pool write.
 async fn evaluate_pool_risk_guards(
-    store: &vm2_store::Store,
+    p7: &crate::p7::P7Deps,
     target: &Value,
     members: &[Value],
     vm_by_id: &HashMap<String, Value>,
@@ -1207,34 +1210,78 @@ async fn evaluate_pool_risk_guards(
         }
     }
 
-    if let Ok(rows) = store.proxies().load_all().await {
-        let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
-        let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
-        for row in rows {
-            let rv = Value::Object(row);
-            let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
-            let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
-            let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
-            let bound = vm2_slot::exit::parse_bound_vm_ids(
-                rv.get("bound_vm_id")
-                    .map(vm2_slot::json_bridge::from_serde)
-                    .as_ref(),
-            );
-            for vm_id in bound {
-                if let Some(ref s) = subnet {
-                    vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
-                }
-                if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
-                    vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
-                }
-            }
-        }
-        let conflicts = vm2_slot::proxy_risk::audit_pool_member_subnets(
+    let rows: Option<Vec<Map<String, Value>>> = if let Some(svc) = p7.proxies.as_deref() {
+        let snap = svc.cached_copy();
+        Some(
+            snap.rows
+                .iter()
+                .map(|p| {
+                    let mut m = vm2_slot::json_bridge::obj_to_serde(p);
+                    let ids = vm2_slot::exit::bound_vm_ids_of(p);
+                    m.insert(
+                        "bound_vm_id".into(),
+                        vm2_slot::exit::encode_bound_vm_ids(&ids)
+                            .map_or(Value::Null, Value::String),
+                    );
+                    m
+                })
+                .collect(),
+        )
+    } else {
+        p7.store.proxies().load_all().await.ok()
+    };
+    if let Some(rows) = rows {
+        let enforce = crate::handlers::proxies::proxy_risk_enforce_enabled();
+        warnings.extend(evaluate_pool_proxy_risk(
             &pool_id,
             &pool_name,
-            &vm_subnets,
+            target_is_zero,
             &claude_ids,
+            &rows,
+            enforce,
+        )?);
+    }
+
+    Ok(warnings)
+}
+
+/// Evaluate same-pool `/24` subnet collision and zero-inject datacenter ISP risk over loaded
+/// proxy rows. Defaults to warn-only (`enforce == false`): logs structured warnings and returns
+/// them in `Ok(warnings)` so downstream UIs can highlight risk in red; returns 409 CONFLICT only
+/// when `KIN_PROXY_RISK_ENFORCE` is explicitly enabled (`enforce == true`).
+fn evaluate_pool_proxy_risk(
+    pool_id: &str,
+    pool_name: &str,
+    target_is_zero: bool,
+    claude_ids: &[String],
+    rows: &[Map<String, Value>],
+    enforce: bool,
+) -> Result<Vec<Value>, PoolErr> {
+    let mut warnings = Vec::new();
+    let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
+    for row in rows {
+        let rv = Value::Object(row.clone());
+        let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
+        let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
+        let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
+        let bound = vm2_slot::exit::parse_bound_vm_ids(
+            rv.get("bound_vm_id")
+                .map(vm2_slot::json_bridge::from_serde)
+                .as_ref(),
         );
+        for vm_id in bound {
+            if let Some(ref s) = subnet {
+                vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
+            }
+            if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+                vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
+            }
+        }
+    }
+    let conflicts =
+        vm2_slot::proxy_risk::audit_pool_member_subnets(pool_id, pool_name, &vm_subnets, claude_ids);
+    if enforce {
         if let Some(first) = conflicts.first() {
             return Err(PoolErr {
                 status: Some(StatusCode::CONFLICT.as_u16()),
@@ -1246,9 +1293,43 @@ async fn evaluate_pool_risk_guards(
                 conflicting_pools: None,
             });
         }
-        if target_is_zero {
-            for vm_id in &claude_ids {
-                if let Some((_pid, isp)) = vm_dc_isp.get(vm_id) {
+    } else {
+        for c in &conflicts {
+            let msg = format!(
+                "同池 /24 子网风控告警：活跃账号 {} 与 {} 共用 {}，存在连坐封号风险。",
+                c.vm_id, c.peer_vm_id, c.subnet
+            );
+            tracing::warn!(
+                target: "proxy_risk_warn",
+                code = "proxy_subnet_conflict",
+                severity = "danger",
+                pool_id = %c.pool_id,
+                pool_name = %c.pool_name,
+                subnet = %c.subnet,
+                vm_id = %c.vm_id,
+                peer_vm_id = %c.peer_vm_id,
+                "[proxy-risk-warn] {msg}"
+            );
+            warnings.push(json!({
+                "code": "proxy_subnet_conflict",
+                "severity": "danger",
+                "message": msg,
+                "details": {
+                    "pool_id": c.pool_id,
+                    "pool_name": c.pool_name,
+                    "subnet": c.subnet,
+                    "vm_id": c.vm_id,
+                    "peer_vm_id": c.peer_vm_id,
+                    "proxy_id": c.proxy_id,
+                    "peer_proxy_id": c.peer_proxy_id,
+                }
+            }));
+        }
+    }
+    if target_is_zero {
+        for vm_id in claude_ids {
+            if let Some((pid, isp)) = vm_dc_isp.get(vm_id) {
+                if enforce {
                     return Err(PoolErr {
                         status: Some(StatusCode::CONFLICT.as_u16()),
                         code: "proxy_datacenter_isp_forbidden".into(),
@@ -1258,10 +1339,35 @@ async fn evaluate_pool_risk_guards(
                         conflicting_pools: None,
                     });
                 }
+                let msg = format!(
+                    "零注入池机房代理风控告警：账号 {vm_id} 使用高危机房代理（{isp}），建议换绑家宽 ISP 代理。"
+                );
+                tracing::warn!(
+                    target: "proxy_risk_warn",
+                    code = "proxy_datacenter_isp_risk",
+                    severity = "danger",
+                    pool_id,
+                    pool_name,
+                    vm_id = %vm_id,
+                    proxy_id = ?pid,
+                    matched_isp = isp,
+                    "[proxy-risk-warn] {msg}"
+                );
+                warnings.push(json!({
+                    "code": "proxy_datacenter_isp_risk",
+                    "severity": "danger",
+                    "message": msg,
+                    "details": {
+                        "pool_id": pool_id,
+                        "pool_name": pool_name,
+                        "vm_id": vm_id,
+                        "proxy_id": pid,
+                        "matched_isp": isp,
+                    }
+                }));
             }
         }
     }
-
     Ok(warnings)
 }
 
@@ -2383,10 +2489,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         let unsched_reason = if schedulable {
             Value::Null
         } else {
-            nn(lnv("unschedulable_reason"))
-                .or_else(|| lnv("unavailable_reasons")?.get(0))
-                .cloned()
-                .unwrap_or(json!("model_test_pending"))
+            resolve_pool_gemini_unschedulable_reason(ln, env, ctx.credential_health.get(&node_key))
         };
         let (state, restricted, rr, ur) = two_state(
             ln,
@@ -3216,7 +3319,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
             )?);
             warnings.extend(
                 evaluate_pool_risk_guards(
-                    &p7.store,
+                    &p7,
                     &target,
                     &list,
                     &ctx.vm_by_id,
@@ -3331,7 +3434,7 @@ async fn pool_patch(
             )?);
             warnings.extend(
                 evaluate_pool_risk_guards(
-                    &p7.store,
+                    &p7,
                     &target,
                     members,
                     &ctx.vm_by_id,
@@ -3432,7 +3535,7 @@ async fn pool_members(
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
         warnings.extend(
             evaluate_pool_risk_guards(
-                &p7.store,
+                &p7,
                 &existing,
                 &members,
                 &ctx.vm_by_id,
@@ -3469,6 +3572,151 @@ async fn pool_members(
             )
         }
         Err(e) => pool_failure(&e, "update_members_failed"),
+    }
+}
+
+fn pool_reason_priority(raw: &str) -> Option<(u8, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "permanent_ban" | "account_banned" | "tos_violation" | "banned" | "accountbanned" => {
+            Some((1, "permanent_ban".to_owned()))
+        }
+        "account_ineligible"
+        | "gemini_account_ineligible"
+        | "check_eligibility"
+        | "checkeligibility"
+        | "ineligible" => Some((2, "account_ineligible".to_owned())),
+        "verification_required" | "verify_account" | "verifyaccount" => {
+            Some((3, "verification_required".to_owned()))
+        }
+        "reauth_required"
+        | "reauth"
+        | "oauth_reauth_required"
+        | "oauth_revoked"
+        | "credential_revoked"
+        | "invalid_grant"
+        | "host_reauth_required"
+        | "revoked"
+        | "credentialrevoked"
+        | "new_credential"
+        | "newcredential" => Some((4, "reauth_required".to_owned())),
+        "gemini_proxy_unavailable" | "proxy_unavailable" | "proxy_egress" => {
+            Some((5, "gemini_proxy_unavailable".to_owned()))
+        }
+        "manual_off" => Some((7, "manual_off".to_owned())),
+        "model_test_pending" => Some((8, "model_test_pending".to_owned())),
+        "ok" | "available" | "ready" | "initializing" | "eligible" | "valid" | "restricted"
+        | "unavailable" | "disabled" | "needs_user_action" | "needsuseraction" => None,
+        _ => Some((6, trimmed.to_owned())),
+    }
+}
+
+fn push_pool_health_reasons(val: &Value, out: &mut Vec<String>) {
+    if let Some(s) = val.as_str() {
+        out.push(s.to_owned());
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(cred) = obj.get("credential") {
+        push_pool_health_reasons(cred, out);
+    }
+    if let (Some(kind), action) = (
+        obj.get("kind").and_then(Value::as_str),
+        obj.get("action").and_then(Value::as_str),
+    ) {
+        match (kind, action) {
+            ("banned", _) => out.push("permanent_ban".to_owned()),
+            ("revoked", _) => out.push("reauth_required".to_owned()),
+            ("needs_user_action", Some("verify_account")) => {
+                out.push("verification_required".to_owned())
+            }
+            ("needs_user_action", Some("check_eligibility")) => {
+                out.push("account_ineligible".to_owned())
+            }
+            ("needs_user_action", Some("reauth" | "new_credential")) => {
+                out.push("reauth_required".to_owned())
+            }
+            _ => {}
+        }
+    }
+    if let Some(findings) = obj.get("findings").and_then(Value::as_array) {
+        for finding in findings {
+            for k in ["code", "reason"] {
+                if let Some(s) = finding.get(k).and_then(Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(gem) = obj.get("gemini") {
+        push_pool_health_reasons(gem, out);
+    }
+    for k in [
+        "reason_code",
+        "reason",
+        "code",
+        "error_code",
+        "runtime_fault",
+        "status",
+    ] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            out.push(s.to_owned());
+        }
+    }
+}
+
+/// Resolve the highest-priority unschedulable reason for a Gemini pool member so terminal
+/// health/remediation reasons never collapse to `model_test_pending`.
+fn resolve_pool_gemini_unschedulable_reason(
+    ln: Option<&Value>,
+    env: Option<&Value>,
+    credential_health: Option<&Value>,
+) -> Value {
+    let mut candidates: Vec<String> = Vec::new();
+    for src in [ln, env].into_iter().flatten() {
+        for key in [
+            "health_verdict",
+            "credential_health",
+            "account_health",
+            "remediation",
+        ] {
+            if let Some(v) = src.get(key) {
+                push_pool_health_reasons(v, &mut candidates);
+            }
+        }
+        for key in ["unschedulable_reason", "disabled_reason"] {
+            if let Some(s) = src.get(key).and_then(Value::as_str) {
+                candidates.push(s.to_owned());
+            }
+        }
+        if let Some(arr) = src.get("unavailable_reasons").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    candidates.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ch) = credential_health {
+        push_pool_health_reasons(ch, &mut candidates);
+    }
+    let mut best: Option<(u8, String)> = None;
+    for raw in candidates {
+        let Some((prio, canon)) = pool_reason_priority(&raw) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
+            best = Some((prio, canon));
+        }
+    }
+    match best {
+        Some((_, canon)) => Value::String(canon),
+        None => json!("model_test_pending"),
     }
 }
 
@@ -3763,5 +4011,116 @@ mod saturation_attribute_tests {
         );
         assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_p1["base_weight_tier"], json!(1));
+    }
+
+    #[test]
+    fn pool_proxy_risk_warns_by_default_and_blocks_only_when_enforced() {
+        use serde_json::{Map, Value};
+        let rows: Vec<Map<String, Value>> = vec![
+            json!({
+                "id": "px-1",
+                "host": "192.0.2.10",
+                "geo_ip": "192.0.2.10",
+                "geo_isp": "Cogent Communications",
+                "bound_vm_id": "vm-a"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            json!({
+                "id": "px-2",
+                "host": "192.0.2.20",
+                "geo_ip": "192.0.2.20",
+                "geo_isp": "AT&T Enterprises, LLC",
+                "bound_vm_id": "vm-b"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+        let members = vec!["vm-a".to_owned(), "vm-b".to_owned()];
+
+        // Default warn-only mode (enforce=false): allows pool mutation and returns structured warnings.
+        let warnings = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &members,
+            &rows,
+            false,
+        )
+        .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0]["code"], json!("proxy_subnet_conflict"));
+        assert_eq!(warnings[0]["severity"], json!("danger"));
+        assert_eq!(warnings[1]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(warnings[1]["severity"], json!("danger"));
+
+        // Explicit enforce=true returns 409 CONFLICT.
+        let err_subnet = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &members,
+            &rows,
+            true,
+        )
+        .expect_err("enforce=true must reject /24 conflict with 409");
+        assert_eq!(err_subnet.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_subnet.code, "proxy_subnet_conflict");
+
+        let dc_only_members = vec!["vm-a".to_owned()];
+        let err_dc = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &dc_only_members,
+            &rows,
+            true,
+        )
+        .expect_err("enforce=true must reject DC ISP in zero_inject pool with 409");
+        assert_eq!(err_dc.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_dc.code, "proxy_datacenter_isp_forbidden");
+    }
+
+    #[test]
+    fn pool_gemini_unschedulable_reason_preserves_terminal_root_cause_over_model_test_pending() {
+        let ln = json!({
+            "unschedulable_reason": "model_test_pending",
+            "health_verdict": {
+                "gemini": { "status": "initializing", "reason": "model_test_pending" },
+                "findings": [{ "code": "account_banned" }]
+            }
+        });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(Some(&ln), None, None),
+            json!("permanent_ban")
+        );
+
+        let ln_pending = json!({ "unschedulable_reason": "model_test_pending" });
+        let ch_verify = json!({ "code": "verify_account" });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(
+                Some(&ln_pending),
+                None,
+                Some(&ch_verify)
+            ),
+            json!("verification_required")
+        );
+
+        let env_reauth = json!({ "remediation": { "reason_code": "oauth_reauth_required" } });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(
+                Some(&ln_pending),
+                Some(&env_reauth),
+                None
+            ),
+            json!("reauth_required")
+        );
+
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(Some(&ln_pending), None, None),
+            json!("model_test_pending")
+        );
     }
 }

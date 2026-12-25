@@ -128,9 +128,10 @@ describe('risk audit navigation', () => {
     )
   })
 
-  it('covers classifier, trusted, and jev-downgrade pass reasons and unified key status tones', () => {
+  it('covers classifier, trusted, user-empty, and jev-downgrade pass reasons and unified key status tones', () => {
     expect(PASS_REASONS).toHaveProperty('classifier')
     expect(PASS_REASONS).toHaveProperty('trusted')
+    expect(PASS_REASONS).toHaveProperty('user-empty')
     expect(PASS_REASONS).toHaveProperty('jev-downgrade')
 
     expect(jevKeyStatusTone('cooling', { seconds_left: 15 })).toMatchObject({

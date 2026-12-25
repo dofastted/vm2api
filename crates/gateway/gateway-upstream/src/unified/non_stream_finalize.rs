@@ -360,8 +360,11 @@ impl FailoverRunner {
                 )
                 .await;
             {
-                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
+                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                    Some(refusal_marker),
+                    None,
+                    recorded_ban.ban().map(|b| b.scope.as_str()),
+                );
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -372,6 +375,13 @@ impl FailoverRunner {
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
                     risk_platform,
+                    gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                        &ctx.api_key,
+                        None,
+                        None,
+                        None,
+                    ))
+                    .to_string(),
                     deadline,
                     inflight_token.clone(),
                 )
@@ -655,8 +665,11 @@ impl FailoverRunner {
                 )
                 .await;
             {
-                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
+                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                    Some(refusal_marker),
+                    None,
+                    recorded_ban.ban().map(|b| b.scope.as_str()),
+                );
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -667,6 +680,13 @@ impl FailoverRunner {
                     Some(refusal_marker),
                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
                     risk_platform,
+                    gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                        &ctx.api_key,
+                        None,
+                        None,
+                        None,
+                    ))
+                    .to_string(),
                     deadline,
                     inflight_token.clone(),
                 )

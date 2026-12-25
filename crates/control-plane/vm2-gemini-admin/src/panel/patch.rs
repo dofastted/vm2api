@@ -211,6 +211,7 @@ impl GeminiPanel {
             .unwrap_or_default();
         let proxy_changed = next_proxy.as_ref().is_some_and(|p| *p != current_proxy);
         let mut proxy_payload: Option<Map<String, Value>> = None;
+        let mut bound_proxy_info: Option<(String, String, Option<Value>)> = None;
         let mut synced: Option<(Value, Value, Option<String>, bool)> = None;
         let mut backfilled: Option<Value> = None;
         let mut seat = None;
@@ -301,10 +302,11 @@ impl GeminiPanel {
                 current.get("proxy_id").cloned().unwrap_or(Value::Null),
             );
             p.insert("proxy_id".into(), Value::from(np.as_str()));
-            p.insert("proxy_url".into(), Value::from(url));
-            if let Some(e) = egress {
-                p.insert("egress_options".into(), e);
+            p.insert("proxy_url".into(), Value::from(url.as_str()));
+            if let Some(e) = &egress {
+                p.insert("egress_options".into(), e.clone());
             }
+            bound_proxy_info = Some((np, url, egress));
             if let Some(sync) = identity_sync {
                 p.insert(
                     "computer_profile".into(),
@@ -497,7 +499,12 @@ impl GeminiPanel {
                 merged.insert("schedulable".into(), Value::Bool(false));
             }
             let _ = self.deps.prefs.patch(id, &merged);
-            self.deps.scheduler.invalidate_catalog_cache();
+            if let Some((pid, purl, egress)) = bound_proxy_info {
+            self.test_runs.invalidate(id);
+            self.deps.scheduler.credential_replaced(id).await;
+            self.post_proxy_bind_recovery(id, &host_env, &pid, &purl, egress);
+        }
+        self.deps.scheduler.invalidate_catalog_cache();
             return Err(err);
         }
         if pref_patch.contains_key("display_name") {
@@ -528,6 +535,11 @@ impl GeminiPanel {
                     Value::from(if healthy { "authorized" } else { "disabled" }),
                 ),
             ]));
+        }
+        if let Some((pid, purl, egress)) = bound_proxy_info {
+            self.test_runs.invalidate(id);
+            self.deps.scheduler.credential_replaced(id).await;
+            self.post_proxy_bind_recovery(id, &host_env, &pid, &purl, egress);
         }
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_patch").await;

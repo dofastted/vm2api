@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +20,10 @@ import (
 	"github.com/dofastted/kin-gateway/worker/internal/credential"
 )
 
-const DefaultClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+const (
+	DefaultClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+	maxRetryAfter   = 30 * time.Second
+)
 
 type Refresher struct {
 	Store     *credential.Store
@@ -66,10 +70,11 @@ type tokenResponse struct {
 }
 
 type RefreshError struct {
-	Status    int
-	Code      string
-	Message   string
-	Retryable bool
+	Status     int
+	Code       string
+	Message    string
+	Retryable  bool
+	RetryAfter time.Duration
 }
 
 func (e *RefreshError) Error() string {
@@ -279,16 +284,59 @@ func attemptErrorCode(err error) string {
 	return "refresh_failed"
 }
 
+// parseRetryAfter parses an RFC 7231 Retry-After header (delta-seconds or HTTP-date)
+// and clamps positive durations to maxRetryAfter (30s).
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	if target, err := http.ParseTime(trimmed); err == nil {
+		d := target.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return 0
+}
+
+func retryDelay(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return retryAfter
+	}
+	delay := time.Duration(300*(1<<(attempt-1))) * time.Millisecond
+	delay += time.Duration(rand.Intn(151)) * time.Millisecond
+	return delay
+}
+
 func (r *Refresher) requestWithRetry(ctx context.Context, current credential.Credential) (credential.Credential, error) {
 	tries := r.MaxTries
 	if tries <= 0 {
 		tries = 3
 	}
 	var lastErr error
+	var nextRetryAfter time.Duration
 	for attempt := 0; attempt < tries; attempt++ {
 		if attempt > 0 {
-			delay := time.Duration(300*(1<<(attempt-1))) * time.Millisecond
-			delay += time.Duration(rand.Intn(151)) * time.Millisecond
+			delay := retryDelay(attempt, nextRetryAfter)
+			nextRetryAfter = 0
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -303,8 +351,13 @@ func (r *Refresher) requestWithRetry(ctx context.Context, current credential.Cre
 		}
 		lastErr = err
 		var refreshErr *RefreshError
-		if errors.As(err, &refreshErr) && !refreshErr.Retryable {
-			break // includes an unknown outcome: the same token must not go out twice
+		if errors.As(err, &refreshErr) {
+			if !refreshErr.Retryable {
+				break // includes an unknown outcome: the same token must not go out twice
+			}
+			nextRetryAfter = refreshErr.RetryAfter
+		} else {
+			nextRetryAfter = 0
 		}
 	}
 	return credential.Credential{}, lastErr
@@ -366,11 +419,16 @@ func (r *Refresher) request(ctx context.Context, current credential.Credential) 
 		if code == "invalid_grant" || code == "invalid_refresh_token" || response.StatusCode == http.StatusBadRequest {
 			retryable = false
 		}
+		var retryAfter time.Duration
+		if retryable {
+			retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		}
 		return credential.Credential{}, &RefreshError{
-			Status:    response.StatusCode,
-			Code:      code,
-			Message:   message,
-			Retryable: retryable,
+			Status:     response.StatusCode,
+			Code:       code,
+			Message:    message,
+			Retryable:  retryable,
+			RetryAfter: retryAfter,
 		}
 	}
 	if decodeErr != nil || strings.TrimSpace(decoded.AccessToken) == "" {

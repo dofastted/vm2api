@@ -2423,7 +2423,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 
     // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
     // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_rate_limited` + Retry-After, dev `client_canonical` wording).
+    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -2535,12 +2535,12 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-        panic!("expected Immediate 429 pool_rate_limited after 2 MODEL_CAPACITY_EXHAUSTED nodes");
+        panic!("expected Immediate 429 pool_overloaded after 2 MODEL_CAPACITY_EXHAUSTED nodes");
     };
     assert_eq!(resp2.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(resp2.headers.contains_key(http::header::RETRY_AFTER));
     assert!(
-        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_RATE_LIMITED_MESSAGE),
+        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_BUSY_MESSAGE),
         "unexpected Gemini pool 429 body: {}",
         String::from_utf8_lossy(&resp2.body)
     );
@@ -5912,7 +5912,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
             None,
         );
     };
-    let check = || {
+    let check_not_banned = || {
         let view = engine
             .live_snapshot()
             .nodes
@@ -5926,17 +5926,28 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
                 .unavailable_reasons
                 .contains(&UnavailableReason::BanSuspected)
         );
-        assert!(view.schedulable);
-        assert_eq!(view.unschedulable_reason, None);
-        assert!(engine.gemini_recheck_model(&terms_key).is_some());
+        view
     };
     reject(first, &sse);
-    check();
-    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
+    // At the exact same ms as the authoritative `model_test` 200, inference cannot supersede
+    // `ModelTest` on equal timestamp, so it queues a recheck without marking a ban.
+    let first_view = check_not_banned();
+    assert!(first_view.schedulable, "{first_view:?}");
+    assert_eq!(first_view.unschedulable_reason, None);
+    assert!(engine.gemini_recheck_model(&terms_key).is_some());
+    // Once the clock advances past the prior `model_test` timestamp, deterministic
+    // `ClientUnsupported` on GeminiHost inference immediately quarantines the account as
+    // `client_unsupported` without a permanent ban or `ban_suspected`.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
-    check();
-    assert!(engine.is_node_effectively_schedulable(&terms_key));
+    let second_view = check_not_banned();
+    assert!(!second_view.schedulable, "{second_view:?}");
+    assert_eq!(
+        second_view.unschedulable_reason.as_deref(),
+        Some("client_unsupported")
+    );
+    assert!(engine.gemini_recheck_model(&terms_key).is_none());
+    assert!(!engine.is_node_effectively_schedulable(&terms_key));
 }
 
 #[test]

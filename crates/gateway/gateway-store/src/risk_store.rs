@@ -379,18 +379,14 @@ impl RiskSnapshotStore {
 
         // 2. Direct permanent session block (`refusal_session_blocks`) and tenant-scoped
         //    / platform-scoped session block in `refusal_device_blocks` (`subject_kind='session'`).
+        //    Never match a raw unscoped `sess` key across tenants: tenant requests only match
+        //    their own hashed principal key or an explicit `"platform"` global key.
         if let Some(sess) = principal
             .session_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(entry) = self.session_bans.get(sess) {
-                let rec = entry.value();
-                if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                    return Some(rec.clone());
-                }
-            }
             for candidate in [
                 Some(canonical_p.as_str()),
                 (legacy_p != canonical_p.as_str()).then_some(legacy_p),
@@ -400,6 +396,12 @@ impl RiskSnapshotStore {
             .flatten()
             {
                 if let Some(skey) = risk_subject_key(candidate, "session", sess) {
+                    if let Some(entry) = self.session_bans.get(&skey) {
+                        let rec = entry.value();
+                        if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                            return Some(rec.clone());
+                        }
+                    }
                     if let Some(entry) = self.device_bans.get(&skey) {
                         let rec = entry.value();
                         if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
@@ -408,10 +410,12 @@ impl RiskSnapshotStore {
                     }
                 }
             }
-            if let Some(entry) = self.device_bans.get(sess) {
-                let rec = entry.value();
-                if rec.scope == "session" && rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                    return Some(rec.clone());
+            if canonical_p.as_str() == "platform" {
+                if let Some(entry) = self.session_bans.get(sess) {
+                    let rec = entry.value();
+                    if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                        return Some(rec.clone());
+                    }
                 }
             }
         }
@@ -421,8 +425,11 @@ impl RiskSnapshotStore {
     async fn record_ban_hit(&self, ban: &BanRecord, now_ms: u64) {
         let now_iso_str = ms_to_iso(now_ms);
         let key = ban.key.as_str();
-        let is_session_table =
-            self.session_bans.contains_key(key) && !self.device_bans.contains_key(key);
+        let is_session_table = !self.device_bans.contains_key(key)
+            && (self.session_bans.contains_key(key)
+                || (!key.contains(':')
+                    && risk_subject_key("platform", "session", key)
+                        .is_some_and(|pk| self.session_bans.contains_key(&pk))));
         match &self.db {
             StoreDatabase::Postgres(pool) => {
                 if let Ok(client) = pool.get().await {
@@ -1254,6 +1261,70 @@ impl RiskDataStore for RiskSnapshotStore {
         Ok(n > 0)
     }
 
+    async fn remove_refusal_session_block(&self, session_id: &str) -> Result<bool, StoreError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let n = client
+            .execute(
+                "DELETE FROM refusal_session_blocks WHERE session_id = $1",
+                &[&sid],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if n > 0 {
+            let prefixes = vec!["risk:bans:session:".to_string()];
+            let _ = self
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("legitimate_unban"))
+                .await;
+            self.cache
+                .publish_invalidation(&prefixes, Some(&self.db))
+                .await;
+            self.notify_guards_changed().await;
+        }
+        Ok(n > 0)
+    }
+
+    async fn remove_policy_device_cooldown(&self, device_id: &str) -> Result<bool, StoreError> {
+        let did = device_id.trim();
+        if did.is_empty() {
+            return Ok(false);
+        }
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let n = client
+            .execute(
+                "DELETE FROM policy_device_cooldowns WHERE device_id = $1",
+                &[&did],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client);
+        if n > 0 {
+            let prefixes = vec!["risk:bans:device:".to_string()];
+            let _ = self
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("legitimate_unban"))
+                .await;
+            self.cache
+                .publish_invalidation(&prefixes, Some(&self.db))
+                .await;
+            self.notify_guards_changed().await;
+        }
+        Ok(n > 0)
+    }
+
     async fn trip_chunk_guard(&self, turn_sha256: &str) -> Result<(), StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
         let client = pool
@@ -1461,6 +1532,32 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
+/// Normalize a row loaded from `refusal_session_blocks` into the in-memory `session_bans`
+/// lookup key and `BanRecord`.
+///
+/// Historical `refusal_session_blocks` rows created by manual platform-wide admin bans store a
+/// bare `session_id` without any `:` tenant/subject prefix (neither `risk:<sha256>` nor
+/// `user:<id>:...`). Map those legacy bare rows into the explicit `"platform"` subject scope so
+/// existing admin bans remain effective across all tenants while preserving `BanRecord.key` as
+/// the original DB primary key for `hit_count` updates. Scoped entries (containing `:`) keep
+/// their exact key so tenant-scoped bans never cross-contaminate.
+fn normalize_loaded_session_ban(sid: String, reason: Option<String>) -> (String, BanRecord) {
+    let trimmed = sid.trim();
+    let map_key = if !trimmed.is_empty() && !trimmed.contains(':') {
+        risk_subject_key("platform", "session", trimmed).unwrap_or_else(|| sid.clone())
+    } else {
+        sid.clone()
+    };
+    let rec = BanRecord {
+        scope: CompactString::const_new("session"),
+        key: CompactString::from(sid),
+        reason: reason.unwrap_or_else(|| "refusal".to_string()),
+        http_status: 400,
+        expires_at_ms: None,
+    };
+    (map_key, rec)
+}
+
 async fn load_risk_state_pg(
     pool: &deadpool_postgres::Pool,
     now_iso_str: &str,
@@ -1633,16 +1730,7 @@ async fn load_risk_state_pg(
         for r in rows {
             let sid: String = r.get(0);
             let reason: Option<String> = r.get(1);
-            session_bans.push((
-                sid.clone(),
-                BanRecord {
-                    scope: CompactString::const_new("session"),
-                    key: CompactString::from(sid),
-                    reason: reason.unwrap_or_else(|| "refusal".to_string()),
-                    http_status: 400,
-                    expires_at_ms: None,
-                },
-            ));
+            session_bans.push(normalize_loaded_session_ban(sid, reason));
         }
     }
 
@@ -2453,5 +2541,170 @@ mod tests {
 
         store.close();
         pg.cleanup().await;
+    }
+
+    #[test]
+    fn multi_tenant_same_session_id_does_not_cross_contaminate() {
+        let pool = build_pg_pool("postgres://127.0.0.1:5432/unused", 1).expect("lazy pg pool");
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pool),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        let now_ms = current_time_ms();
+        let sess = "shared-session-123";
+
+        // 1. Raw unscoped session entries in either `session_bans` or `device_bans`
+        //    must NEVER match tenant-scoped principals.
+        store.session_bans.insert(
+            sess.to_string(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(sess),
+                reason: "legacy_unscoped_session".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        store.device_bans.insert(
+            sess.to_string(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(sess),
+                reason: "legacy_raw_device_map_session".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+
+        let tenant_a = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(sess)),
+            ..Default::default()
+        };
+        let tenant_b = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(sess)),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&tenant_a, now_ms).is_none(),
+            "raw unscoped session key must not match tenant A"
+        );
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b, now_ms).is_none(),
+            "raw unscoped session key must not match tenant B"
+        );
+
+        // 2. Tenant-A scoped ban in `session_bans` matches only tenant A, never tenant B.
+        let key_a = risk_subject_key("user:tenant-a", "session", sess).unwrap();
+        store.session_bans.insert(
+            key_a.clone(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(key_a),
+                reason: "tenant_a_only".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        let hit_a = store
+            .lookup_ban_in_memory(&tenant_a, now_ms)
+            .expect("tenant A must match its own scoped session ban");
+        assert_eq!(hit_a.reason, "tenant_a_only");
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b, now_ms).is_none(),
+            "tenant A session ban must not bleed into tenant B with same session_id"
+        );
+
+        // 3. Explicit platform-global scoped ban matches all tenants.
+        let key_platform = risk_subject_key("platform", "session", sess).unwrap();
+        store.session_bans.insert(
+            key_platform.clone(),
+            BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(key_platform),
+                reason: "platform_global_ban".to_string(),
+                http_status: 400,
+                expires_at_ms: None,
+            },
+        );
+        let hit_b = store
+            .lookup_ban_in_memory(&tenant_b, now_ms)
+            .expect("explicit platform-global session ban must match tenant B");
+        assert_eq!(hit_b.reason, "platform_global_ban");
+
+        // 4. Legacy bare `session_id` loaded from `refusal_session_blocks` (without `:` prefix)
+        //    is promoted to `"platform"` scope so historical admin bans remain active across
+        //    tenants while preserving the raw DB primary key in `BanRecord.key`.
+        let legacy_sess = "legacy-admin-session-999";
+        let (legacy_map_key, legacy_rec) = normalize_loaded_session_ban(
+            legacy_sess.to_string(),
+            Some("manual_admin_ban".to_string()),
+        );
+        assert_eq!(
+            legacy_map_key,
+            risk_subject_key("platform", "session", legacy_sess).unwrap()
+        );
+        assert_eq!(legacy_rec.key.as_str(), legacy_sess);
+        store.session_bans.insert(legacy_map_key, legacy_rec);
+
+        let tenant_a_legacy = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(legacy_sess)),
+            ..Default::default()
+        };
+        let tenant_b_legacy = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(legacy_sess)),
+            ..Default::default()
+        };
+        let hit_legacy_a = store
+            .lookup_ban_in_memory(&tenant_a_legacy, now_ms)
+            .expect("legacy bare refusal_session_blocks entry must match tenant A");
+        assert_eq!(hit_legacy_a.reason, "manual_admin_ban");
+        assert_eq!(hit_legacy_a.key.as_str(), legacy_sess);
+        let hit_legacy_b = store
+            .lookup_ban_in_memory(&tenant_b_legacy, now_ms)
+            .expect("legacy bare refusal_session_blocks entry must match tenant B");
+        assert_eq!(hit_legacy_b.reason, "manual_admin_ban");
+        assert_eq!(hit_legacy_b.key.as_str(), legacy_sess);
+
+        // 5. Scoped `risk:...` entry loaded from `refusal_session_blocks` keeps its exact key
+        //    and does NOT get promoted to platform scope.
+        let scoped_sess = "scoped-only-session-456";
+        let scoped_a_key = risk_subject_key("user:tenant-a", "session", scoped_sess).unwrap();
+        let (loaded_scoped_key, loaded_scoped_rec) = normalize_loaded_session_ban(
+            scoped_a_key.clone(),
+            Some("tenant_a_scoped_load".to_string()),
+        );
+        assert_eq!(loaded_scoped_key, scoped_a_key);
+        store.session_bans.insert(loaded_scoped_key, loaded_scoped_rec);
+        let tenant_a_scoped = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            session_id: Some(CompactString::from(scoped_sess)),
+            ..Default::default()
+        };
+        let tenant_b_scoped = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::from(scoped_sess)),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .lookup_ban_in_memory(&tenant_a_scoped, now_ms)
+                .expect("tenant A must match its loaded scoped ban")
+                .reason,
+            "tenant_a_scoped_load"
+        );
+        assert!(
+            store.lookup_ban_in_memory(&tenant_b_scoped, now_ms).is_none(),
+            "loaded scoped ban for tenant A must never match tenant B"
+        );
+        store.close();
     }
 }

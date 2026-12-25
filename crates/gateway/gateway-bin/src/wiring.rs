@@ -893,6 +893,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1911,12 +1912,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -3323,6 +3333,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3331,6 +3343,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3347,7 +3360,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3448,8 +3470,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3458,8 +3485,30 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 
@@ -3538,6 +3587,16 @@ impl CodexPerSlotRefresher {
             };
         }
 
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
         // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
@@ -3612,6 +3671,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3623,6 +3688,12 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
@@ -3630,6 +3701,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3651,6 +3723,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };

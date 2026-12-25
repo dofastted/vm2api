@@ -210,6 +210,9 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
+    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
+    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
+    pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
     pub error_message: &'a str,
@@ -909,7 +912,7 @@ fn build_user_only_jev_document(
             cfg.jev.strip_reminders,
             cfg.jev.expand_base64,
         );
-        let (head, _) = crate::text_prepare::truncate_first_tokens_utf8(
+        let (head, _) = crate::text_prepare::truncate_head_tail_tokens_utf8(
             &extracted,
             crate::text_prepare::JEV_MAX_READING_TOKENS,
         );
@@ -2019,9 +2022,11 @@ mod tests {
             None,
         );
 
-        let prefix = "tokenword ".repeat(1800);
-        let tail = "tailword ".repeat(7500);
-        let user_msg = format!("{prefix} TOKEN_2000_KEEP {tail} TOKEN_9500_DROP");
+        let head_pad = "headword ".repeat(300); // ~675 tokens (< 2,000 head window)
+        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens (pushes middle sentinel past head window)
+        let tail_pad = "tailword ".repeat(3500); // ~7,875 tokens (> 6,000 tail window)
+        let user_msg =
+            format!("{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_DROP {tail_pad} TOKEN_TAIL_KEEP");
 
         // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
@@ -2057,8 +2062,9 @@ mod tests {
         ));
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
         assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
-        assert!(anth_doc.contains("TOKEN_2000_KEEP"));
-        assert!(!anth_doc.contains("TOKEN_9500_DROP"));
+        assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_MID_DROP"));
+        assert!(anth_doc.contains("TOKEN_TAIL_KEEP"));
 
         // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({

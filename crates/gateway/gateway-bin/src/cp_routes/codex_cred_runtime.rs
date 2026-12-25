@@ -980,6 +980,185 @@ struct CodexRefreshFailure {
     message: String,
     description: Option<String>,
     revoked: bool,
+    retry_after_ms: Option<i64>,
+}
+
+pub(crate) const CODEX_REFRESH_BACKOFF_BASE_429_MS: i64 = 5_000;
+pub(crate) const CODEX_REFRESH_BACKOFF_BASE_403_408_MS: i64 = 5_000;
+pub(crate) const CODEX_REFRESH_BACKOFF_BASE_5XX_MS: i64 = 2_000;
+pub(crate) const CODEX_REFRESH_BACKOFF_MAX_MS: i64 = 60_000;
+const CODEX_REFRESH_BACKOFF_MIN_MS: i64 = 1_000;
+const CODEX_REFRESH_BACKOFF_MAX_ENTRIES: usize = 2_048;
+
+#[derive(Clone, Debug)]
+struct SlotBackoffState {
+    consecutive_failures: u32,
+    backoff_until_ms: i64,
+    last_status: u16,
+}
+
+/// Per-slot negative-cache / exponential backoff guarding Codex OAuth token refresh
+/// against request storms on transient 429 / 5xx / transport failures.
+#[derive(Default)]
+pub(crate) struct CodexRefreshBackoff {
+    slots: Mutex<HashMap<String, SlotBackoffState>>,
+}
+
+impl CodexRefreshBackoff {
+    /// Returns remaining backoff milliseconds if `vm_id` is still cooling down at `now_ms`.
+    pub(crate) fn remaining_ms(&self, vm_id: &str, now_ms: i64) -> Option<i64> {
+        let key = vm_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let mut guard = self.slots.lock();
+        let entry = guard.get(key)?;
+        let rem = entry.backoff_until_ms.saturating_sub(now_ms);
+        if rem > 0 {
+            Some(rem)
+        } else {
+            // Expired cooldown: keep streak cleared lazily once a fresh call succeeds, or evict if stale.
+            if now_ms.saturating_sub(entry.backoff_until_ms) > CODEX_REFRESH_BACKOFF_MAX_MS {
+                guard.remove(key);
+            }
+            None
+        }
+    }
+
+    /// Record a transient refresh failure (`status == 403 || status == 408 || status == 429 ||
+    /// status >= 500 || status == 0`) and return the applied backoff duration in milliseconds.
+    /// Non-transient statuses (e.g. 400 / 401) return 0. Callers must exclude permanent grant-dead
+    /// revocations before invoking this method.
+    pub(crate) fn record_transient_failure(
+        &self,
+        vm_id: &str,
+        status: u16,
+        retry_after_ms: Option<i64>,
+        now_ms: i64,
+    ) -> i64 {
+        let key = vm_id.trim();
+        if key.is_empty() || !(matches!(status, 0 | 403 | 408 | 429) || status >= 500) {
+            return 0;
+        }
+        let mut guard = self.slots.lock();
+        if !guard.contains_key(key) && guard.len() >= CODEX_REFRESH_BACKOFF_MAX_ENTRIES {
+            guard.retain(|_, v| v.backoff_until_ms > now_ms);
+            if guard.len() >= CODEX_REFRESH_BACKOFF_MAX_ENTRIES {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.backoff_until_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        let entry = guard.entry(key.to_owned()).or_insert(SlotBackoffState {
+            consecutive_failures: 0,
+            backoff_until_ms: 0,
+            last_status: status,
+        });
+        // Reset streak if previous backoff expired long ago.
+        if entry.backoff_until_ms > 0
+            && now_ms.saturating_sub(entry.backoff_until_ms) > CODEX_REFRESH_BACKOFF_MAX_MS
+        {
+            entry.consecutive_failures = 0;
+        }
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_status = status;
+        let base = match status {
+            429 => CODEX_REFRESH_BACKOFF_BASE_429_MS,
+            403 | 408 => CODEX_REFRESH_BACKOFF_BASE_403_408_MS,
+            _ => CODEX_REFRESH_BACKOFF_BASE_5XX_MS,
+        };
+        let shift = entry.consecutive_failures.saturating_sub(1).min(5);
+        let exp_delay = base.saturating_mul(1_i64 << shift);
+        let delay = retry_after_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| exp_delay.max(ms))
+            .unwrap_or(exp_delay)
+            .clamp(CODEX_REFRESH_BACKOFF_MIN_MS, CODEX_REFRESH_BACKOFF_MAX_MS);
+        entry.backoff_until_ms = now_ms.saturating_add(delay);
+        delay
+    }
+
+    pub(crate) fn clear(&self, vm_id: &str) {
+        let key = vm_id.trim();
+        if !key.is_empty() {
+            self.slots.lock().remove(key);
+        }
+    }
+}
+
+/// Parse an HTTP `Retry-After` header (delta-seconds or IMF-fixdate HTTP-date) into bounded ms.
+pub(crate) fn parse_retry_after_ms(header_val: Option<&str>, now_ms: i64) -> Option<i64> {
+    let raw = header_val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<i64>() {
+        if secs <= 0 {
+            return None;
+        }
+        return Some(
+            secs.saturating_mul(1_000)
+                .clamp(CODEX_REFRESH_BACKOFF_MIN_MS, CODEX_REFRESH_BACKOFF_MAX_MS),
+        );
+    }
+    if let Some(target_ms) = parse_http_date_ms(raw) {
+        let delta = target_ms.saturating_sub(now_ms);
+        if delta > 0 {
+            return Some(delta.clamp(CODEX_REFRESH_BACKOFF_MIN_MS, CODEX_REFRESH_BACKOFF_MAX_MS));
+        }
+    }
+    None
+}
+
+/// Minimal RFC 7231 IMF-fixdate parser (`Day, DD Mon YYYY HH:MM:SS GMT`) -> epoch ms.
+fn parse_http_date_ms(raw: &str) -> Option<i64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("gmt") {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + hour) * 60 + min) * 60_000 + sec * 1_000)
 }
 
 fn extract_oauth_error_details(payload: &Value, raw_text: &str) -> (String, Option<String>) {
@@ -1081,6 +1260,7 @@ pub struct GatewaySlotCredRuntime {
     pub resync_wake: Option<Arc<Notify>>,
     pub supplier_tags: Arc<SupplierTagStore>,
     codex_per_slot_refresher: Option<Arc<crate::wiring::CodexPerSlotRefresher>>,
+    refresh_backoff: Arc<CodexRefreshBackoff>,
     // Only file-only fixtures run without a grant repository.
     grant_store: Option<Vm2Store>,
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
@@ -1126,6 +1306,7 @@ impl GatewaySlotCredRuntime {
             resync_wake,
             supplier_tags,
             codex_per_slot_refresher: None,
+            refresh_backoff: Arc::new(CodexRefreshBackoff::default()),
             pkce_sessions: Mutex::new(HashMap::new()),
             #[cfg(test)]
             token_url_override: Mutex::new(None),
@@ -1136,6 +1317,7 @@ impl GatewaySlotCredRuntime {
         mut self,
         refresher: Arc<crate::wiring::CodexPerSlotRefresher>,
     ) -> Self {
+        self.refresh_backoff = refresher.refresh_backoff();
         self.codex_per_slot_refresher = Some(refresher);
         self
     }
@@ -1215,6 +1397,7 @@ impl GatewaySlotCredRuntime {
                 message: "GPT 槽没有 refresh_token，请重新导入 OAuth".to_owned(),
                 description: None,
                 revoked: false,
+                retry_after_ms: None,
             });
         }
         let routing_cur = self.routing.current();
@@ -1227,6 +1410,7 @@ impl GatewaySlotCredRuntime {
                 message: e,
                 description: None,
                 revoked: false,
+                retry_after_ms: None,
             })?;
         let token_url = self.resolved_token_url();
         let form = [
@@ -1263,9 +1447,16 @@ impl GatewaySlotCredRuntime {
                     message,
                     description: None,
                     revoked: false,
+                    retry_after_ms: None,
                 }
             })?;
         let status = resp.status().as_u16();
+        let retry_after_ms = parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            CpRoutesState::now_ms(),
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
         if status >= 400 {
@@ -1277,6 +1468,7 @@ impl GatewaySlotCredRuntime {
                     message: "GPT OAuth 凭证已被吊销，需重新授权导入".to_owned(),
                     description: description.or_else(|| Some("oauth_revoked".to_owned())),
                     revoked: true,
+                    retry_after_ms: None,
                 });
             }
             if status == 401 || status == 403 {
@@ -1286,6 +1478,7 @@ impl GatewaySlotCredRuntime {
                     message: "GPT OAuth 刷新失败，请重新导入".to_owned(),
                     description,
                     revoked: false,
+                    retry_after_ms: if status == 403 { retry_after_ms } else { None },
                 });
             }
             return Err(CodexRefreshFailure {
@@ -1294,6 +1487,7 @@ impl GatewaySlotCredRuntime {
                 message: "GPT OAuth 刷新失败，请重新导入".to_owned(),
                 description,
                 revoked: false,
+                retry_after_ms,
             });
         }
         let access = payload
@@ -1308,6 +1502,7 @@ impl GatewaySlotCredRuntime {
                 message: "GPT OAuth 刷新返回空 token".to_owned(),
                 description: None,
                 revoked: false,
+                retry_after_ms: None,
             });
         }
         let next_refresh = payload
@@ -1503,6 +1698,19 @@ impl GatewaySlotCredRuntime {
     ) -> Result<Value, CodexCredError> {
         let _guard = self.lock_grant(vm_id).await;
         self.check_grant(vm_id, &refresh_grant(vm))?;
+        if let Some(rem_ms) = self
+            .refresh_backoff
+            .remaining_ms(vm_id, CpRoutesState::now_ms())
+        {
+            return Err(CodexCredError::new(
+                429,
+                "refresh_backoff",
+                format!(
+                    "GPT OAuth 刷新处于短期退避中，请 {} 秒后重试",
+                    (rem_ms + 999) / 1000
+                ),
+            ));
+        }
         let first = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
             .next()
@@ -1533,11 +1741,20 @@ impl GatewaySlotCredRuntime {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                if !is_shared_kernel_revocation(&e.code, e.status, &e.message) {
+                    self.refresh_backoff.record_transient_failure(
+                        vm_id,
+                        e.status,
+                        None,
+                        CpRoutesState::now_ms(),
+                    );
+                }
                 return Err(self
                     .handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message)
                     .await);
             }
         };
+        self.refresh_backoff.clear(vm_id);
         self.check_grant(vm_id, &account)?;
         let latest = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
@@ -2835,6 +3052,19 @@ impl GatewaySlotCredRuntime {
     async fn refresh_per_slot(&self, vm_id: &str, vm: &Value) -> Result<Value, CodexCredError> {
         let _guard = self.lock_grant(vm_id).await;
         self.check_grant(vm_id, &refresh_grant(vm))?;
+        if let Some(rem_ms) = self
+            .refresh_backoff
+            .remaining_ms(vm_id, CpRoutesState::now_ms())
+        {
+            return Err(CodexCredError::new(
+                429,
+                "refresh_backoff",
+                format!(
+                    "GPT OAuth 刷新处于短期退避中，请 {} 秒后重试",
+                    (rem_ms + 999) / 1000
+                ),
+            ));
+        }
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let refresh_tok = accounts
             .first()
@@ -2865,9 +3095,13 @@ impl GatewaySlotCredRuntime {
             .exchange_codex_refresh_token(vm, &refresh_tok, Some(&proxy_url))
             .await
         {
-            Ok(t) => t,
+            Ok(t) => {
+                self.refresh_backoff.clear(vm_id);
+                t
+            }
             Err(fail) => {
                 if fail.revoked {
+                    self.refresh_backoff.clear(vm_id);
                     self.mark_codex_grant_dead(
                         vm_id,
                         account,
@@ -2875,6 +3109,13 @@ impl GatewaySlotCredRuntime {
                         Some(fail.status),
                     )
                     .await;
+                } else if fail.code != "node_egress_unavailable" {
+                    self.refresh_backoff.record_transient_failure(
+                        vm_id,
+                        fail.status,
+                        fail.retry_after_ms,
+                        CpRoutesState::now_ms(),
+                    );
                 }
                 return Err(CodexCredError::new(502, fail.code, fail.message));
             }
@@ -4278,6 +4519,188 @@ pub(crate) mod tests {
             json!("rt-v1"),
             "refresh token must have rotated cleanly"
         );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_refresh_backoff_scales_respects_retry_after_and_isolates_slots() {
+        let backoff = CodexRefreshBackoff::default();
+        let t0 = 1_766_577_600_000_i64; // 2025-12-24T12:00:00Z
+
+        // Non-transient 400/401 does not trigger backoff.
+        assert_eq!(backoff.record_transient_failure("vm-a", 400, None, t0), 0);
+        assert_eq!(backoff.record_transient_failure("vm-a", 401, None, t0), 0);
+        assert!(backoff.remaining_ms("vm-a", t0).is_none());
+
+        // Non-revoked transient 403 (e.g. WAF block) and 408 timeout trigger 5s backoff and scale.
+        assert_eq!(
+            backoff.record_transient_failure("vm-waf", 403, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS
+        );
+        assert_eq!(backoff.remaining_ms("vm-waf", t0 + 1_000), Some(4_000));
+        assert_eq!(
+            backoff.record_transient_failure("vm-waf", 403, None, t0 + 5_000),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS * 2
+        );
+        assert_eq!(
+            backoff.record_transient_failure("vm-timeout", 408, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_403_408_MS
+        );
+
+        // First 429 triggers 5s base backoff.
+        assert_eq!(
+            backoff.record_transient_failure("vm-a", 429, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_429_MS
+        );
+        assert_eq!(backoff.remaining_ms("vm-a", t0 + 1_000), Some(4_000));
+        // Unrelated slot is unaffected.
+        assert!(backoff.remaining_ms("vm-b", t0 + 1_000).is_none());
+
+        // Second 429 doubles to 10s, unless Retry-After requests more (e.g. 15s).
+        let retry_after = parse_retry_after_ms(Some("15"), t0 + 5_000);
+        assert_eq!(retry_after, Some(15_000));
+        assert_eq!(
+            backoff.record_transient_failure("vm-a", 429, retry_after, t0 + 5_000),
+            15_000
+        );
+        assert_eq!(backoff.remaining_ms("vm-a", t0 + 10_000), Some(10_000));
+
+        // Excessively large Retry-After is clamped to CODEX_REFRESH_BACKOFF_MAX_MS (60s).
+        assert_eq!(
+            parse_retry_after_ms(Some("3600"), t0),
+            Some(CODEX_REFRESH_BACKOFF_MAX_MS)
+        );
+        // HTTP-date Retry-After is parsed accurately (12s ahead of 2026-12-24 12:00:00 GMT).
+        let base_2026 = parse_http_date_ms("Thu, 24 Dec 2026 12:00:00 GMT").unwrap();
+        assert_eq!(
+            parse_retry_after_ms(Some("Thu, 24 Dec 2026 12:00:12 GMT"), base_2026),
+            Some(12_000)
+        );
+
+        // 5xx backoff starts at 2s and clears on success.
+        assert_eq!(
+            backoff.record_transient_failure("vm-b", 503, None, t0),
+            CODEX_REFRESH_BACKOFF_BASE_5XX_MS
+        );
+        backoff.clear("vm-b");
+        assert!(backoff.remaining_ms("vm-b", t0 + 100).is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_429_arms_per_slot_backoff_and_blocks_immediate_storm() {
+        use gateway_store::{FleetSnapshotStore, StoreError};
+
+        struct EmptyFleet;
+        impl FleetSnapshotStore for EmptyFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        let (dir, base_rt, _wake) = build_test_runtime(json!({})).await;
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "10")],
+                        axum::Json(json!({ "error": "rate_limit_exceeded", "error_description": "slow down" })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_url = format!("http://{addr}/oauth/token");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let refresher = Arc::new(
+            crate::wiring::CodexPerSlotRefresher::new(dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(token_url.clone()),
+        );
+        let rt = Arc::new(
+            GatewaySlotCredRuntime::new(
+                base_rt.project_root.clone(),
+                Arc::clone(&base_rt.vm_store),
+                Arc::clone(&base_rt.routing),
+                Arc::clone(&base_rt.engine),
+                Arc::clone(&base_rt.codex_supervisor),
+                Arc::clone(&base_rt.gateway_store),
+                base_rt.resync_wake.clone(),
+                Arc::clone(&base_rt.supplier_tags),
+            )
+            .with_codex_per_slot_refresher(Arc::clone(&refresher)),
+        );
+        rt.set_token_url_override(token_url);
+
+        let vm = json!({
+            "id": "vm-backoff-429",
+            "platform": "openai",
+            "status": "running",
+            "schedulable": true,
+            "proxy": { "id": "local" },
+            "codex": { "chatgpt_account_id": "acct-backoff-429" },
+        });
+        seed_codex_vm(&rt, "vm-backoff-429", vm.clone());
+        write_codex_accounts(
+            &dir,
+            "vm-backoff-429",
+            &[json!({
+                "access_token": "at-v1",
+                "refresh_token": "rt-v1",
+                "chatgpt_account_id": "acct-backoff-429",
+            })],
+        )
+        .unwrap();
+
+        // 1st manual refresh hits upstream 429 and arms shared per-slot backoff.
+        let first = rt.refresh_per_slot("vm-backoff-429", &vm).await;
+        assert!(first.is_err(), "429 must fail first refresh");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2nd immediate manual refresh is short-circuited by backoff (zero extra upstream calls).
+        let second = rt
+            .refresh_per_slot("vm-backoff-429", &vm)
+            .await
+            .expect_err("second refresh within backoff must be blocked");
+        assert_eq!(second.status, 429);
+        assert_eq!(second.code, "refresh_backoff");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Data-plane refresher shares the same backoff state and skips without hitting upstream.
+        let dp = refresher.refresh_per_slot("vm-backoff-429").await;
+        assert_eq!(
+            dp,
+            gateway_upstream::CodexAccessRefreshOutcome::Skipped {
+                reason: compact_str::CompactString::const_new("refresh_backoff"),
+            }
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

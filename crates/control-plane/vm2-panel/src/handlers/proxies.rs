@@ -303,6 +303,11 @@ impl ProxyService {
         }
     }
 
+    /// Non-blocking snapshot of the latest published pool rows + config for synchronous hooks.
+    pub fn cached_copy(&self) -> Arc<PoolRowsCopy> {
+        self.last_copy.lock().clone()
+    }
+
     /// The pool rows + config for a read-only view. `ctl` is a FIFO lock that the prober and the
     /// exit writes hold across their PostgreSQL save, so a reader waits at most `wait` and then
     /// answers from the last copy instead of queueing behind the save (2.0.233 cutover: the
@@ -903,18 +908,43 @@ async fn import(
         Ok(v) => v,
         Err(e) => return pool_error_response(&e),
     };
+    let mut risk_warnings: Vec<Value> = Vec::new();
     if let Some(target_vm) = bind_target {
         if let Some(first_row) = result.added.first().cloned() {
             let pid = first_row
                 .get("id")
                 .map(JsValue::to_js_string)
                 .unwrap_or_default();
-            let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, target_vm);
+            let target_vm_row = ctl.slots.get(target_vm);
             if let Err(resp) =
-                check_proxy_row_against_risk(&pid, &first_row, target_vm, &peer_entries, forbid_dc)
+                check_proxy_owner_match(&pid, &first_row, target_vm, target_vm_row.as_ref())
             {
-                let _ = c.svc.save(&ctl).await;
+                for added_row in &result.added {
+                    if let Some(added_id) = added_row.get("id").map(JsValue::to_js_string) {
+                        let _ = ctl.pool.remove(&added_id);
+                    }
+                }
                 return *resp;
+            }
+            let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, target_vm);
+            match enforce_or_warn_proxy_risk(
+                &pid,
+                &first_row,
+                target_vm,
+                &peer_entries,
+                forbid_dc,
+                proxy_risk_enforce_enabled(),
+            ) {
+                Ok(warnings) => risk_warnings.extend(warnings),
+                Err(resp) => {
+                    // Roll back all newly imported rows so no dirty proxy is kept or persisted.
+                    for added_row in &result.added {
+                        if let Some(added_id) = added_row.get("id").map(JsValue::to_js_string) {
+                            let _ = ctl.pool.remove(&added_id);
+                        }
+                    }
+                    return *resp;
+                }
             }
             if let Ok(out) = ctl.explicit_bind(&pid, target_vm, &actor) {
                 bound = Some(out);
@@ -939,6 +969,7 @@ async fn import(
         "bound": Value::Null,
         "worker": Value::Null,
         "timezone": Value::Null,
+        "risk_warnings": risk_warnings,
     });
     let mut reload_vm: Option<Option<String>> = None;
     if let Some(out) = bound.as_ref() {
@@ -1147,9 +1178,39 @@ async fn update(
         }
     }
     let vms = facts_vms(&c.deps).await;
+    let touches_endpoint = patch.contains_key("host") || patch.contains_key("port");
+    let pools = if touches_endpoint {
+        c.deps
+            .store
+            .scheduler_pools()
+            .list()
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
+    let mut risk_warnings: Vec<Value> = Vec::new();
+    if let Some(existing) = row_by_id(&ctl, &id).cloned() {
+        if let Err(resp) = check_proxy_update_owner(&auth, &id, &existing, &ctl) {
+            return *resp;
+        }
+        if touches_endpoint {
+            match check_proxy_update_against_risk(
+                &pools,
+                &ctl,
+                &id,
+                &existing,
+                &patch,
+                proxy_risk_enforce_enabled(),
+            ) {
+                Ok(warnings) => risk_warnings = warnings,
+                Err(resp) => return *resp,
+            }
+        }
+    }
     let out = match ctl.explicit_update_proxy(&id, &patch, &actor) {
         Ok(o) => o,
         Err(e) => {
@@ -1211,7 +1272,7 @@ async fn update(
     state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
-        &ok(json!({ "proxy": proxy, "workers": workers, "egress": egress })),
+        &ok(json!({ "proxy": proxy, "workers": workers, "egress": egress, "risk_warnings": risk_warnings })),
     )
 }
 
@@ -1440,60 +1501,306 @@ fn proxy_risk_context_for_vm(
     (forbidden, peer_entries, forbid_dc)
 }
 
-fn check_proxy_row_against_risk(
+fn parse_proxy_risk_enforce(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Whether same-`/24` subnet collision and datacenter ISP proxy risk checks reject requests
+/// with HTTP 409 (`KIN_PROXY_RISK_ENFORCE=true|1|yes|on`). Defaults to `false` (warn-only:
+/// allow the operation and return structured `risk_warnings` for downstream UI highlighting).
+pub(crate) fn proxy_risk_enforce_enabled() -> bool {
+    parse_proxy_risk_enforce(std::env::var("KIN_PROXY_RISK_ENFORCE").ok().as_deref())
+}
+
+/// Assess `/24` same-pool collision and high-risk datacenter ISP risks for binding/updating
+/// `row` on `vm_id`. Returns structured danger warnings (`code`, `severity`, `message`, `details`).
+fn assess_proxy_row_risk(
     proxy_id: &str,
     row: &JsObject,
     vm_id: &str,
     peer_entries: &[(String, String, String, Option<String>, String)],
     forbid_dc: bool,
-) -> Result<(), Box<Response>> {
+) -> Vec<Value> {
+    let mut warnings = Vec::new();
     let rv = Value::Object(obj_to_serde(row));
     if forbid_dc {
         let (tier, matched) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
         if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
             let isp = matched.unwrap_or("datacenter");
-            return Err(Box::new(json(
-                StatusCode::CONFLICT,
-                &json!({
-                    "ok": false,
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "proxy_datacenter_isp_forbidden",
-                        "message": format!("零注入池/zero 人设账号禁止绑定高危机房代理（识别为 {isp}），请优先选择原生家宽 ISP 代理。"),
-                        "details": { "proxy_id": proxy_id, "vm_id": vm_id, "matched_isp": isp }
-                    }
-                }),
-            )));
+            warnings.push(json!({
+                "code": "proxy_datacenter_isp_risk",
+                "severity": "danger",
+                "message": format!("零注入池/zero 人设账号绑定高危机房代理（识别为 {isp}），建议更换原生家宽 ISP 代理。"),
+                "details": {
+                    "proxy_id": proxy_id,
+                    "vm_id": vm_id,
+                    "matched_isp": isp,
+                }
+            }));
         }
     }
     if let Some(target_subnet) = vm2_slot::proxy_risk::proxy_slash24(&rv) {
-        if let Some((pool_id, pool_name, peer_vm_id, peer_proxy_id, _)) = peer_entries
+        for (pool_id, pool_name, peer_vm_id, peer_proxy_id, _) in peer_entries
             .iter()
-            .find(|(_, _, _, _, sub)| sub == &target_subnet)
+            .filter(|(_, _, _, _, sub)| sub == &target_subnet)
         {
+            warnings.push(json!({
+                "code": "proxy_subnet_conflict",
+                "severity": "danger",
+                "message": format!("同池 /24 子网风控告警：号池「{pool_name}」内已有活跃账号 {peer_vm_id} 占用 {target_subnet}，存在连坐封号风险。"),
+                "details": {
+                    "pool_id": pool_id,
+                    "pool_name": pool_name,
+                    "subnet": target_subnet,
+                    "vm_id": vm_id,
+                    "peer_vm_id": peer_vm_id,
+                    "proxy_id": proxy_id,
+                    "peer_proxy_id": peer_proxy_id,
+                }
+            }));
+        }
+    }
+    warnings
+}
+
+/// Evaluate proxy `/24` and datacenter ISP risk:
+/// - When `enforce == false` (default): logs `[proxy-risk-warn]` structured warnings and returns `Ok(warnings)`.
+/// - When `enforce == true`: rejects with HTTP 409 CONFLICT for the first detected risk.
+fn enforce_or_warn_proxy_risk(
+    proxy_id: &str,
+    row: &JsObject,
+    vm_id: &str,
+    peer_entries: &[(String, String, String, Option<String>, String)],
+    forbid_dc: bool,
+    enforce: bool,
+) -> Result<Vec<Value>, Box<Response>> {
+    let warnings = assess_proxy_row_risk(proxy_id, row, vm_id, peer_entries, forbid_dc);
+    if warnings.is_empty() {
+        return Ok(warnings);
+    }
+    if !enforce {
+        for w in &warnings {
+            let code = w.get("code").and_then(Value::as_str).unwrap_or("unknown");
+            let severity = w.get("severity").and_then(Value::as_str).unwrap_or("danger");
+            let message = w.get("message").and_then(Value::as_str).unwrap_or("");
+            let details = w.get("details").cloned().unwrap_or(Value::Null);
+            tracing::warn!(
+                target: "proxy_risk_warn",
+                code,
+                severity,
+                proxy_id,
+                vm_id,
+                message,
+                details = %details,
+                "[proxy-risk-warn] allowing proxy operation with structured risk warning"
+            );
+        }
+        return Ok(warnings);
+    }
+    let first = &warnings[0];
+    let code = first.get("code").and_then(Value::as_str).unwrap_or("");
+    if code == "proxy_datacenter_isp_risk" {
+        let isp = first
+            .pointer("/details/matched_isp")
+            .and_then(Value::as_str)
+            .unwrap_or("datacenter");
+        return Err(Box::new(json(
+            StatusCode::CONFLICT,
+            &json!({
+                "ok": false,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "proxy_datacenter_isp_forbidden",
+                    "message": format!("零注入池/zero 人设账号禁止绑定高危机房代理（识别为 {isp}），请优先选择原生家宽 ISP 代理。"),
+                    "details": first.get("details").cloned().unwrap_or(Value::Null)
+                }
+            }),
+        )));
+    }
+    let pool_name = first
+        .pointer("/details/pool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_vm_id = first
+        .pointer("/details/peer_vm_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let subnet = first
+        .pointer("/details/subnet")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Err(Box::new(json(
+        StatusCode::CONFLICT,
+        &json!({
+            "ok": false,
+            "error": {
+                "type": "invalid_request_error",
+                "code": "proxy_subnet_conflict",
+                "message": format!("同池 /24 子网互斥：号池「{pool_name}」内已有活跃账号 {peer_vm_id} 占用 {subnet}，禁止重复绑定以免连坐封号。"),
+                "details": first.get("details").cloned().unwrap_or(Value::Null)
+            }
+        }),
+    )))
+}
+
+fn non_empty_owner(obj: &JsObject) -> Option<String> {
+    let s = vm2_slot::kind::trimmed(obj.get("owner_user_id"));
+    (!s.is_empty()).then_some(s)
+}
+
+/// Reject cross-tenant proxy binding when both proxy and VM carry non-empty, differing `owner_user_id`.
+fn check_proxy_owner_match(
+    proxy_id: &str,
+    row: &JsObject,
+    vm_id: &str,
+    vm: Option<&JsObject>,
+) -> Result<(), Box<Response>> {
+    let Some(proxy_owner) = non_empty_owner(row) else {
+        return Ok(());
+    };
+    let Some(vm_owner) = vm.and_then(non_empty_owner) else {
+        return Ok(());
+    };
+    if proxy_owner != vm_owner {
+        return Err(Box::new(json(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "ok": false,
+                "error": {
+                    "type": "permission_error",
+                    "code": "proxy_owner_mismatch",
+                    "message": "代理所属租户与目标槽位所属租户不一致，禁止跨租户混绑。",
+                    "details": {
+                        "proxy_id": proxy_id,
+                        "vm_id": vm_id,
+                        "proxy_owner_user_id": proxy_owner,
+                        "vm_owner_user_id": vm_owner,
+                    }
+                }
+            }),
+        )));
+    }
+    Ok(())
+}
+
+/// Enforce tenant isolation on `PUT /proxies/:id`:
+/// 1. A non-admin tenant user may only update proxies owned by themselves.
+/// 2. Every VM currently bound to the proxy must match the proxy's tenant owner.
+fn check_proxy_update_owner(
+    auth: &AuthContext,
+    proxy_id: &str,
+    existing: &JsObject,
+    ctl: &ExitController<SharedSlots>,
+) -> Result<(), Box<Response>> {
+    if auth.identity().role.as_str() == "user" {
+        let caller = auth
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let proxy_owner = non_empty_owner(existing);
+        if caller.is_none() || proxy_owner.as_deref() != caller {
             return Err(Box::new(json(
-                StatusCode::CONFLICT,
+                StatusCode::FORBIDDEN,
                 &json!({
                     "ok": false,
                     "error": {
-                        "type": "invalid_request_error",
-                        "code": "proxy_subnet_conflict",
-                        "message": format!("同池 /24 子网互斥：号池「{pool_name}」内已有活跃账号 {peer_vm_id} 占用 {target_subnet}，禁止重复绑定以免连坐封号。"),
+                        "type": "permission_error",
+                        "code": "proxy_owner_mismatch",
+                        "message": "无权修改不属于当前租户的代理。",
                         "details": {
-                            "pool_id": pool_id,
-                            "pool_name": pool_name,
-                            "subnet": target_subnet,
-                            "vm_id": vm_id,
-                            "peer_vm_id": peer_vm_id,
                             "proxy_id": proxy_id,
-                            "peer_proxy_id": peer_proxy_id,
+                            "proxy_owner_user_id": proxy_owner,
                         }
                     }
                 }),
             )));
         }
     }
+    let mut bound_vms = vm2_slot::exit::bound_vm_ids_of(existing);
+    for vm_id in ctl.slots.ids() {
+        if let Some(vm) = ctl.slots.get(&vm_id) {
+            if vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm)).as_deref() == Some(proxy_id)
+                && !bound_vms.contains(&vm_id)
+            {
+                bound_vms.push(vm_id);
+            }
+        }
+    }
+    for vm_id in &bound_vms {
+        let vm_row = ctl.slots.get(vm_id);
+        check_proxy_owner_match(proxy_id, existing, vm_id, vm_row.as_ref())?;
+    }
     Ok(())
+}
+
+/// Build the prospective proxy row after applying a `PUT /proxies/:id` patch and evaluate
+/// `/24` collision + datacenter ISP risk for every currently bound VM.
+fn check_proxy_update_against_risk(
+    pools: &[vm2_store::repos::scheduler_pools::SchedulerPool],
+    ctl: &ExitController<SharedSlots>,
+    proxy_id: &str,
+    existing: &JsObject,
+    patch: &JsObject,
+    enforce: bool,
+) -> Result<Vec<Value>, Box<Response>> {
+    let mut bound_vms = vm2_slot::exit::bound_vm_ids_of(existing);
+    for vm_id in ctl.slots.ids() {
+        if let Some(vm) = ctl.slots.get(&vm_id) {
+            if vm2_slot::exit::bound_proxy_id(&JsValue::Object(vm)).as_deref() == Some(proxy_id)
+                && !bound_vms.contains(&vm_id)
+            {
+                bound_vms.push(vm_id);
+            }
+        }
+    }
+    if bound_vms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidate = existing.clone();
+    let old_host = vm2_slot::socks::normalize_socks_host(&vm2_slot::kind::str_or_empty(
+        existing.get("host"),
+    ));
+    let new_host_raw = patch
+        .get("host")
+        .map(|v| vm2_slot::socks::normalize_socks_host(&vm2_slot::kind::str_or_empty(Some(v))));
+    let host_changed = new_host_raw
+        .as_deref()
+        .is_some_and(|h| !h.is_empty() && h != old_host);
+    if let Some(h) = new_host_raw.filter(|h| !h.is_empty()) {
+        candidate.set("host", h);
+    }
+    if let Some(p) = patch.get("port") {
+        candidate.set("port", p.clone());
+    }
+    if let Some(l) = patch.get("label") {
+        candidate.set("label", l.clone());
+    }
+    if host_changed {
+        // Old geo metadata belongs to the previous exit host; evaluate the new host cleanly.
+        candidate.set("geo_ip", JsValue::Null);
+        candidate.set("geo_isp", JsValue::Null);
+        candidate.set("geo_asn", JsValue::Null);
+        candidate.set("asn", JsValue::Null);
+    }
+    let mut warnings = Vec::new();
+    for vm_id in &bound_vms {
+        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(pools, ctl, vm_id);
+        warnings.extend(enforce_or_warn_proxy_risk(
+            proxy_id,
+            &candidate,
+            vm_id,
+            &peer_entries,
+            forbid_dc,
+            enforce,
+        )?);
+    }
+    Ok(warnings)
 }
 
 /// `POST /api/panel/proxies/:id/bind { vm_id }` — explicit operator rebind (audited).
@@ -1534,18 +1841,45 @@ async fn bind(
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
     let mut ctl = c.svc.write_pool().await;
+    let target_vm_row = ctl.slots.get(&vm_id);
+    let mut risk_warnings: Vec<Value> = Vec::new();
     if let Some(target_row) = row_by_id(&ctl, &id).cloned() {
-        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
         if let Err(resp) =
-            check_proxy_row_against_risk(&id, &target_row, &vm_id, &peer_entries, forbid_dc)
+            check_proxy_owner_match(&id, &target_row, &vm_id, target_vm_row.as_ref())
         {
             return *resp;
         }
+        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, &vm_id);
+        match enforce_or_warn_proxy_risk(
+            &id,
+            &target_row,
+            &vm_id,
+            &peer_entries,
+            forbid_dc,
+            proxy_risk_enforce_enabled(),
+        ) {
+            Ok(warnings) => risk_warnings = warnings,
+            Err(resp) => return *resp,
+        }
     }
-    let limit = super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0);
+    let platform = target_vm_row
+        .as_ref()
+        .map(vm2_slot::exit_control::slot_bind_platform);
+    let (limit, kind_label) = match platform {
+        Some(vm2_slot::exit::BindPlatform::Codex) => {
+            (ctl.pool.pool.bind_limit_codex(), "codex")
+        }
+        Some(vm2_slot::exit::BindPlatform::Gemini) => {
+            (ctl.pool.pool.bind_limit_gemini(), "gemini")
+        }
+        _ => (
+            super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0),
+            "claude",
+        ),
+    };
     let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
         Ok(o) => o,
-        Err(e) => return bind_error(&ctl, &id, &vm_id, e, limit),
+        Err(e) => return bind_error(&ctl, &id, &vm_id, e, limit, kind_label),
     };
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
@@ -1565,7 +1899,7 @@ async fn bind(
     state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
-        &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress })),
+        &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress, "risk_warnings": risk_warnings })),
     )
 }
 
@@ -1576,6 +1910,7 @@ fn bind_error(
     vm_id: &str,
     e: ControlError,
     limit: f64,
+    kind_label: &str,
 ) -> Response {
     use vm2_slot::exit::BindError;
     let mut details = Map::new();
@@ -1606,7 +1941,7 @@ fn bind_error(
                 .map(vm2_slot::exit::bound_vm_ids_of)
                 .unwrap_or_default();
             details.insert("max".into(), json!(limit as u32));
-            details.insert("kind".into(), json!("claude"));
+            details.insert("kind".into(), json!(kind_label));
             details.insert("bound_vm_ids".into(), json!(bound));
         }
         "local_proxy_node_mismatch" => {
@@ -1906,5 +2241,240 @@ impl ProxyPersistence for PgProxyPersistence {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proxy_risk_guard_tests {
+    use super::*;
+    use vm2_slot::exit_control::MemSlots;
+    use vm2_store::repos::scheduler_pools::{PoolMember, SchedulerPool};
+
+    fn js_obj(v: Value) -> JsObject {
+        obj_from_serde(v.as_object().unwrap())
+    }
+
+    fn make_pool(id: &str, name: &str, prompt_mode: &str, vms: &[&str]) -> SchedulerPool {
+        SchedulerPool {
+            id: id.into(),
+            slug: id.into(),
+            name: name.into(),
+            description: String::new(),
+            enabled: true,
+            exclusive_members: false,
+            provider_scope: "anthropic".into(),
+            plan_tags: Vec::new(),
+            plan_tags_json: "[]".into(),
+            pool_role: "standard".into(),
+            sort_order: 0,
+            fallback_pool_id: None,
+            allow_cross_prompt_fallback: false,
+            intra_tier_strategy: "inherit".into(),
+            session_queue_max: 0,
+            session_queue_timeout_ms: 0,
+            queue_wait_ms: 0,
+            queue_max: 0,
+            machine_sticky_enabled: true,
+            machine_ttl_seconds: 0,
+            session_sticky_enabled: true,
+            session_ttl_seconds: 0,
+            session_busy_wait_ms: 5_000,
+            session_overflow_policy: "wait_then_spill".into(),
+            unbound_idle_first_window_seconds: None,
+            system_prompt_mode: prompt_mode.into(),
+            system_prompt_preset: "official_full".into(),
+            system_prompt_text: String::new(),
+            client_system_policy: "prepend_pool".into(),
+            jev_profile: "inherit_global".into(),
+            required_runtime_capabilities: Vec::new(),
+            required_runtime_capabilities_json: "[]".into(),
+            allowed_models: Vec::new(),
+            allowed_models_json: "[]".into(),
+            prompt_mask_mode: "inherit".into(),
+            claude_client_policy: None,
+            reject_foreign_session: None,
+            config_version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            members: vms
+                .iter()
+                .enumerate()
+                .map(|(i, vm)| PoolMember {
+                    pool_id: id.into(),
+                    node_type: "claude_vm".into(),
+                    node_id: (*vm).into(),
+                    enabled: true,
+                    member_role: "primary".into(),
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: i as i64,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn proxy_risk_enforce_flag_defaults_to_false_and_accepts_truthy_values() {
+        assert!(!parse_proxy_risk_enforce(None));
+        assert!(!parse_proxy_risk_enforce(Some("")));
+        assert!(!parse_proxy_risk_enforce(Some("false")));
+        assert!(!parse_proxy_risk_enforce(Some("0")));
+        assert!(!parse_proxy_risk_enforce(Some("off")));
+        assert!(parse_proxy_risk_enforce(Some("1")));
+        assert!(parse_proxy_risk_enforce(Some("true")));
+        assert!(parse_proxy_risk_enforce(Some("TRUE")));
+        assert!(parse_proxy_risk_enforce(Some("yes")));
+        assert!(parse_proxy_risk_enforce(Some("on")));
+    }
+
+    #[test]
+    fn cross_tenant_bind_is_rejected_while_matching_or_platform_owner_passes() {
+        let px_u1 = js_obj(json!({ "id": "px-1", "owner_user_id": "user-a" }));
+        let vm_u2 = js_obj(json!({ "id": "vm-1", "owner_user_id": "user-b" }));
+        let vm_u1 = js_obj(json!({ "id": "vm-2", "owner_user_id": "user-a" }));
+        let vm_plat = js_obj(json!({ "id": "vm-3", "owner_user_id": null }));
+        let px_plat = js_obj(json!({ "id": "px-2" }));
+
+        let err = check_proxy_owner_match("px-1", &px_u1, "vm-1", Some(&vm_u2))
+            .expect_err("cross-tenant bind must be refused");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        assert!(check_proxy_owner_match("px-1", &px_u1, "vm-2", Some(&vm_u1)).is_ok());
+        assert!(check_proxy_owner_match("px-1", &px_u1, "vm-3", Some(&vm_plat)).is_ok());
+        assert!(check_proxy_owner_match("px-2", &px_plat, "vm-1", Some(&vm_u2)).is_ok());
+    }
+
+    #[test]
+    fn update_proxy_endpoint_blocks_slash24_collision_and_datacenter_for_zero_inject() {
+        let rows = vec![
+            js_obj(json!({
+                "id": "px-1",
+                "host": "198.18.0.10",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "198.18.0.10",
+                "geo_isp": "AT&T Enterprises, LLC",
+                "bound_vm_ids": ["vm-1"]
+            })),
+            js_obj(json!({
+                "id": "px-2",
+                "host": "203.0.113.20",
+                "port": 1080,
+                "enabled": true,
+                "status": "ok",
+                "geo_ip": "203.0.113.20",
+                "geo_isp": "Comcast Cable",
+                "bound_vm_ids": ["vm-2"]
+            })),
+        ];
+        let mut slots = MemSlots::default();
+        slots.0.insert(
+            "vm-1".into(),
+            js_obj(json!({ "id": "vm-1", "proxy": { "id": "px-1" } })),
+        );
+        slots.0.insert(
+            "vm-2".into(),
+            js_obj(json!({ "id": "vm-2", "proxy": { "id": "px-2" } })),
+        );
+        let ctl = ExitController::new(
+            Pool::load(&rows, None, 0),
+            SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+        );
+        let pools = vec![make_pool("p-zero", "零注入池", "zero_inject", &["vm-1", "vm-2"])];
+        let existing = ctl.pool.pool.row("px-1").unwrap().clone();
+
+        // Default mode (enforce=false): /24 collision & datacenter ISP warn instead of blocking.
+        let patch_conflict = js_obj(json!({ "host": "203.0.113.99" }));
+        let warn_conflict =
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_conflict, false)
+                .expect("default warn-only mode must allow /24 conflict with structured warning");
+        assert_eq!(warn_conflict.len(), 1);
+        assert_eq!(warn_conflict[0]["code"], json!("proxy_subnet_conflict"));
+        assert_eq!(warn_conflict[0]["severity"], json!("danger"));
+
+        let patch_dc = js_obj(json!({ "host": "dc.oxylabs.io", "port": 8000 }));
+        let warn_dc =
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_dc, false)
+                .expect("default warn-only mode must allow DC host with structured warning");
+        assert_eq!(warn_dc.len(), 1);
+        assert_eq!(warn_dc[0]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(warn_dc[0]["severity"], json!("danger"));
+
+        // Explicit enforce=true blocks with 409 CONFLICT.
+        let err =
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_conflict, true)
+                .expect_err("enforce=true must block same-pool /24 conflict on update");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+
+        let err_dc =
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_dc, true)
+                .expect_err("enforce=true must block datacenter host for zero_inject slot");
+        assert_eq!(err_dc.status(), StatusCode::CONFLICT);
+
+        // Bind/import row risk assessment also returns warnings by default and 409 only on enforce.
+        let dc_row = js_obj(json!({
+            "id": "px-dc",
+            "host": "203.0.113.55",
+            "port": 1080,
+            "geo_ip": "203.0.113.55",
+            "geo_isp": "Cogent Communications"
+        }));
+        let (_, peer_entries, forbid_dc) = proxy_risk_context_for_vm(&pools, &ctl, "vm-1");
+        let combined_warnings =
+            enforce_or_warn_proxy_risk("px-dc", &dc_row, "vm-1", &peer_entries, forbid_dc, false)
+                .expect("default warn-only mode allows bind/import and emits both warnings");
+        assert_eq!(combined_warnings.len(), 2);
+        assert_eq!(combined_warnings[0]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(combined_warnings[1]["code"], json!("proxy_subnet_conflict"));
+        let enforced_err =
+            enforce_or_warn_proxy_risk("px-dc", &dc_row, "vm-1", &peer_entries, forbid_dc, true)
+                .expect_err("enforce=true rejects risky bind/import with 409");
+        assert_eq!(enforced_err.status(), StatusCode::CONFLICT);
+
+        // Changing px-1 host to an unrelated clean IPv4 produces zero warnings in either mode.
+        let patch_ok = js_obj(json!({ "host": "198.51.100.42" }));
+        assert!(
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_ok, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_ok, true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn codex_bind_limit_enforced_through_exit_controller() {
+        let rows = vec![js_obj(json!({
+            "id": "px-1",
+            "host": "198.18.0.10",
+            "port": 1080,
+            "enabled": true,
+            "status": "ok"
+        }))];
+        let mut slots = MemSlots::default();
+        slots.0.insert(
+            "codex-1".into(),
+            js_obj(json!({ "id": "codex-1", "platform": "openai", "family": "codex" })),
+        );
+        slots.0.insert(
+            "codex-2".into(),
+            js_obj(json!({ "id": "codex-2", "platform": "openai", "family": "codex" })),
+        );
+        let mut ctl = ExitController::new(
+            Pool::load(&rows, None, 0),
+            SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+        );
+        assert!(ctl.explicit_bind("px-1", "codex-1", "admin").is_ok());
+        let err = ctl
+            .explicit_bind("px-1", "codex-2", "admin")
+            .expect_err("second codex slot must hit bind_limit_codex=1");
+        assert_eq!(err.to_string(), "proxy_bind_limit");
     }
 }

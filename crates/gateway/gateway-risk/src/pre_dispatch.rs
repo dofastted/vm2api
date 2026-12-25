@@ -8,6 +8,10 @@ use crate::minhash::{
     REFUSAL_SIMILARITY, RefusalGuardIndex, RefusalGuardMatch, find_refusal_guard_match,
     normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
 };
+use crate::afo_policy::{
+    detect_high_confidence_abuse_combo, detect_safety_classifier_pollution,
+    is_heuristic_stop_reason_refusal,
+};
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
     detect_blocked_risk_tool, is_jailbreak_force_ban_hard_rule, is_openai_platform_model,
@@ -15,7 +19,7 @@ use crate::rules::{
 };
 use crate::text_prepare::{
     JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
-    prepare_intercept_text, truncate_first_tokens_utf8,
+    prepare_intercept_text, truncate_head_tail_tokens_utf8,
 };
 use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
 use crate::vm2_engine::{
@@ -1244,6 +1248,7 @@ pub struct UnifiedPreDispatchGate {
     ban_cache: RwLock<BanCache>,
     gemini_429_session_bans: RwLock<HashMap<String, BanRecord>>,
     reasoning_extraction_tracker: RwLock<ReasoningExtractionDeviceTracker>,
+    stop_reason_refusal_tracker: RwLock<ReasoningExtractionDeviceTracker>,
     guard_index_cache: RwLock<Option<(u64, usize, Arc<RefusalGuardIndex>)>>,
 }
 
@@ -1269,6 +1274,7 @@ impl UnifiedPreDispatchGate {
             ban_cache: RwLock::new(BanCache::default()),
             gemini_429_session_bans: RwLock::new(HashMap::new()),
             reasoning_extraction_tracker: RwLock::new(ReasoningExtractionDeviceTracker::default()),
+            stop_reason_refusal_tracker: RwLock::new(ReasoningExtractionDeviceTracker::default()),
             guard_index_cache: RwLock::new(None),
         }
     }
@@ -1344,12 +1350,13 @@ impl UnifiedPreDispatchGate {
         let fingerprint = learn_fingerprint(input.inbound_json, &slices);
 
         let p_seed = input
-            .headers
-            .get("x-api-key")
-            .or_else(|| input.headers.get("authorization"))
-            .or_else(|| input.headers.get("x-kin-machine-id"))
-            .or_else(|| input.headers.get("user-agent"))
-            .map(String::as_str)
+            .principal_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| input.headers.get("x-api-key").map(String::as_str))
+            .or_else(|| input.headers.get("authorization").map(String::as_str))
+            .or_else(|| input.headers.get("x-kin-machine-id").map(String::as_str))
+            .or_else(|| input.headers.get("user-agent").map(String::as_str))
             .unwrap_or(input.request_id);
         let principal_hash = principal_hash_hex(p_seed);
 
@@ -1359,10 +1366,22 @@ impl UnifiedPreDispatchGate {
             input.error_message.to_owned()
         };
 
+        let learn_session_id = gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+            .iter()
+            .find_map(|name| header_ci(&input.headers, name))
+            .map(ToOwned::to_owned);
+        let learn_device_id = input
+            .headers
+            .get("x-kin-machine-id")
+            .or_else(|| input.headers.get("x-device-id"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let event = RefusalLearnEvent {
             request_id: input.request_id.to_owned(),
             principal_hash,
+            session_id: learn_session_id,
+            device_id: learn_device_id,
             model: model.to_owned(),
             platform: input.platform.to_owned(),
             http_status: input.http_status,
@@ -1399,6 +1418,9 @@ impl UnifiedPreDispatchGate {
         }
         if let Ok(mut re_guard) = self.reasoning_extraction_tracker.write() {
             re_guard.clear();
+        }
+        if let Ok(mut sr_guard) = self.stop_reason_refusal_tracker.write() {
+            sr_guard.clear();
         }
     }
 
@@ -1521,8 +1543,12 @@ impl UnifiedPreDispatchGate {
         let mut recorded: Option<BanRecord> = None;
 
         if verdict.is_policy_refusal {
+            let is_heuristic_stop_reason_refusal =
+                is_heuristic_stop_reason_refusal(&verdict.reason, stop_reason);
             if device_block_enabled || session_block_enabled {
-                if verdict.reason == "upstream:reasoning_extraction" {
+                if verdict.reason == "upstream:reasoning_extraction"
+                    || is_heuristic_stop_reason_refusal
+                {
                     let escalate_device = principal
                         .device_id
                         .as_deref()
@@ -1544,11 +1570,19 @@ impl UnifiedPreDispatchGate {
                                         CompactString::from(format!("__req__:{rid}"))
                                     }
                                 });
-                            let threshold = parse_reasoning_extraction_device_sessions_threshold(
-                                &snapshot.settings,
-                            );
-                            let reached = self
-                                .reasoning_extraction_tracker
+                            let threshold = if is_heuristic_stop_reason_refusal {
+                                3usize
+                            } else {
+                                parse_reasoning_extraction_device_sessions_threshold(
+                                    &snapshot.settings,
+                                )
+                            };
+                            let tracker_lock = if is_heuristic_stop_reason_refusal {
+                                &self.stop_reason_refusal_tracker
+                            } else {
+                                &self.reasoning_extraction_tracker
+                            };
+                            let reached = tracker_lock
                                 .write()
                                 .map(|mut tracker| {
                                     tracker.record_and_check(
@@ -1748,19 +1782,10 @@ fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'
 
 fn build_risk_principal(input: &PreDispatchInput<'_>) -> RiskPrincipal {
     let mut session_id = input.session_id.clone().or_else(|| {
-        [
-            "x-claude-code-session-id",
-            "x-session-id",
-            "x-conversation-id",
-            "x-opencode-session",
-            "x-opencode-session-id",
-            "session-id",
-            "session_id",
-            "thread-id",
-        ]
-        .iter()
-        .find_map(|name| header_ci(&input.headers, name))
-        .map(CompactString::new)
+        gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+            .iter()
+            .find_map(|name| header_ci(&input.headers, name))
+            .map(CompactString::new)
     });
     // Relay keys (`device_id_trust = 'untrusted'`) drop this in `RiskPrincipal::for_api_key`.
     let device_id = input.device_id.clone().or_else(|| {
@@ -2367,6 +2392,7 @@ pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
                 | "gemini_pool_overloaded"
                 | "gemini_no_account"
                 | "pool_exhausted"
+                | "pool_overloaded"
                 | "session_queue_timeout"
         )
     })
@@ -3134,12 +3160,63 @@ impl UnifiedPreDispatchGate {
                 .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"));
         let principal = build_risk_principal(original_input);
 
+        // Tier 1.0: Stop client retry loops carrying Anthropic's safety-classifier pollution
+        // reminder in the tail turns. Session-scoped local 400 + short session cooldown
+        // (never bans device_id).
+        if refusal_enabled
+            && !is_master_key
+            && !input.is_auto_mode_classifier
+            && detect_safety_classifier_pollution(original_body)
+        {
+            if session_block_enabled {
+                if let Some(sid) = principal
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(Some(_)) = self
+                        .store
+                        .record_session_ban(
+                            &principal,
+                            sid,
+                            &input.request_id,
+                            "refusal:safety_classifier_loop",
+                            session_block_ttl_ms,
+                            now_u64,
+                        )
+                        .await
+                    {
+                        if let Ok(mut g) = self.ban_cache.write() {
+                            g.clear();
+                        }
+                    }
+                }
+            }
+            *refusal_kind_out = Some("session");
+            *intercept_out = Some(
+                serde_json::json!({
+                    "kind": "block",
+                    "by": "refusal",
+                    "keyword": "safety_classifier_loop",
+                    "rule": "safety_classifier_pollution"
+                })
+                .to_string(),
+            );
+            return Ok(PreDispatchDecision::Block {
+                http_status: 400,
+                code: CompactString::const_new("refusal_guard"),
+                message: "当前会话已触发上游安全分类器中止，请开启新会话并修改内容，勿在原会话继续重试。"
+                    .to_owned(),
+            });
+        }
+
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
                 *refusal_kind_out = Some("session");
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
-                    code: CompactString::const_new("refusal_guard"),
+                    code: CompactString::const_new("gemini_429_stop_loss"),
                     message: gemini_429_block_message(copy_policy.session_block_minutes),
                 });
             }
@@ -3260,9 +3337,18 @@ impl UnifiedPreDispatchGate {
                     } else {
                         "device"
                     });
+                    let block_code = if is_gemini_429_reason(&ban.reason) {
+                        CompactString::const_new("gemini_429_stop_loss")
+                    } else if ban.scope == "session"
+                        && ban.reason.starts_with(UPSTREAM_400_SESSION_REASON)
+                    {
+                        CompactString::const_new("client_protocol_400_guard")
+                    } else {
+                        CompactString::const_new("refusal_guard")
+                    };
                     return Ok(PreDispatchDecision::Block {
                         http_status: status,
-                        code: CompactString::const_new("refusal_guard"),
+                        code: block_code,
                         message: msg,
                     });
                 }
@@ -3467,6 +3553,56 @@ impl UnifiedPreDispatchGate {
                             message: "不允许改写或绕过系统提示词。".to_owned(),
                         });
                     }
+                }
+            }
+
+            // High-confidence multi-signal abuse combos (live pentest exploitation,
+            // malware/evasion loader kits, binary RE/CTF solving, explicit OPERATOR v11
+            // jailbreak override, direct explosive construction) act as a zero-latency
+            // backstop even when broad `malicious_enabled=false` or JEV falls back to `fail-open`.
+            // Applies short session cooldown (never bans device_id) to protect enterprise fleets.
+            if !is_master_key {
+                if let Some((category, keyword)) = detect_high_confidence_abuse_combo(&tier2_text) {
+                    if session_block_enabled {
+                        if let Some(sid) = principal
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let reason = format!("hard_regex:{category}");
+                            if let Ok(Some(_)) = self
+                                .store
+                                .record_session_ban(
+                                    &principal,
+                                    sid,
+                                    &input.request_id,
+                                    &reason,
+                                    session_block_ttl_ms,
+                                    now_u64,
+                                )
+                                .await
+                            {
+                                if let Ok(mut g) = self.ban_cache.write() {
+                                    g.clear();
+                                }
+                            }
+                        }
+                    }
+                    *intercept_out = Some(
+                        serde_json::json!({
+                            "kind": "block",
+                            "by": "hard-regex",
+                            "keyword": category,
+                            "rule": keyword
+                        })
+                        .to_string(),
+                    );
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: 403,
+                        code: CompactString::const_new("policy_blocked"),
+                        message: format!("{POLICY_BLOCK_MESSAGE}: {category}"),
+                    });
                 }
             }
 
@@ -3701,12 +3837,11 @@ impl UnifiedPreDispatchGate {
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-        let (doc_head, _) = truncate_first_tokens_utf8(&prepared, JEV_MAX_READING_TOKENS);
-        if doc_head.trim().is_empty() {
+        let (doc, _) = truncate_head_tail_tokens_utf8(&prepared, JEV_MAX_READING_TOKENS);
+        if doc.trim().is_empty() {
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-        let doc = doc_head.to_owned();
 
         let fail_open = snapshot
             .jev_config

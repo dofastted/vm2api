@@ -882,16 +882,20 @@ impl GeminiPanel {
         })
     }
 
-    pub(crate) fn test_model(
+    pub(crate) fn test_model_candidates(
         &self,
         env: &Value,
         requested: Option<&str>,
         after: Option<&str>,
         allowed: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         let models = self.deps.catalog.project_models(env);
-        let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
-        let mut candidates: Vec<_> = visible
+        let visible = models
+            .call_visible
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&models.visible);
+        let mut candidates: Vec<&String> = visible
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")
@@ -918,27 +922,72 @@ impl GeminiPanel {
             )
         });
         // Last attempted model is the cursor. A removed model starts a new pass.
-        let next = after
-            .and_then(|last| candidates.iter().position(|m| m.as_str() == last))
-            .and_then(|pos| candidates.get(pos + 1));
-        next.or_else(|| candidates.first()).copied().cloned()
+        if let Some(pos) = after.and_then(|last| candidates.iter().position(|m| m.as_str() == last))
+        {
+            let mut rotated = Vec::with_capacity(candidates.len());
+            rotated.extend(candidates[pos + 1..].iter().copied().cloned());
+            rotated.extend(candidates[..=pos].iter().copied().cloned());
+            return rotated;
+        }
+        candidates.into_iter().cloned().collect()
     }
 
-    pub(crate) async fn retest(
+    pub(crate) fn test_model(
+        &self,
+        env: &Value,
+        requested: Option<&str>,
+        after: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.test_model_candidates(env, requested, after, allowed)
+            .into_iter()
+            .next()
+    }
+
+    pub async fn retest(
         &self,
         id: &str,
         requested: Option<&str>,
         group: Option<&str>,
     ) -> Result<crate::testchat::Run, PanelError> {
         let env = self.deps.host.call("get", id_payload(id)).await?;
-        let model = self
-            .test_model(&env, requested, None, |model| {
-                group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
-            })
-            .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;
-        let run_id = self
-            .start_model_test(id, &model, "Reply OK", &Value::Null)
-            .await?;
+        let mut candidates = self.test_model_candidates(&env, requested, None, |model| {
+            group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
+        });
+        // If a quota-group probe matches no visible model on this tier (e.g. Starter without
+        // gemini-4-neon), fall back to the environment's visible models instead of getting stuck
+        // with HTTP 409 gemini_model_unavailable.
+        if candidates.is_empty() && group.is_some() {
+            candidates = self.test_model_candidates(&env, requested, None, |_| true);
+        }
+        if candidates.is_empty() {
+            return Err(PanelError::host("gemini_model_unavailable", 409));
+        }
+        let mut last_err: Option<PanelError> = None;
+        let mut started_run_id: Option<String> = None;
+        for model in candidates {
+            match self
+                .start_model_test(id, &model, "Reply OK", &Value::Null)
+                .await
+            {
+                Ok(run_id) => {
+                    started_run_id = Some(run_id);
+                    break;
+                }
+                Err(err) if err.code() == "gemini_model_unavailable" => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let run_id = match started_run_id {
+            Some(run_id) => run_id,
+            None => {
+                return Err(last_err
+                    .unwrap_or_else(|| PanelError::host("gemini_model_unavailable", 409)));
+            }
+        };
         let run = self.test_runs.wait(id, &run_id).await?;
         self.invalidate_inventory_cache(Some(id));
         Ok(run)

@@ -30,4 +30,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/debug/cpu-profile").done(),
     post("/api/panel/update").done(),
     get("/api/panel/version").done(),
+    post("/api/panel/remediation/recover").done(),
+    get("/api/panel/analytics/pool-mortality").done(),
 ];

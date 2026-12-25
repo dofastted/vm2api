@@ -45,6 +45,8 @@ pub struct LearningSlice {
 pub struct RefusalLearnEvent {
     pub request_id: String,
     pub principal_hash: String,
+    pub session_id: Option<String>,
+    pub device_id: Option<String>,
     pub model: String,
     /// Scope platform of the account that refused; its chunks only match that platform.
     pub platform: String,
@@ -67,17 +69,22 @@ pub struct RefusalLearnEvent {
 impl RefusalLearnEvent {
     fn chunk_entries(&self) -> Vec<ChunkGuardEntry> {
         let deadline = gateway_store::chunk_guard_expires_at_ms(self.occurred_at_ms);
+        let ph = self.principal_hash.trim();
         self.slices
             .iter()
             .filter_map(|slice| {
-                build_chunk_guard_entry(
+                let mut entry = build_chunk_guard_entry(
                     &self.fingerprint,
                     &self.platform,
                     slice.kind,
                     &slice.text,
                     Some(&self.error_message),
                     Some(deadline),
-                )
+                )?;
+                if !ph.is_empty() {
+                    entry.principal_hashes = vec![ph.to_owned()];
+                }
+                Some(entry)
             })
             .collect()
     }
@@ -511,6 +518,7 @@ pub fn build_chunk_guard_entry(
         chunks,
         error_message: error_message.map(str::to_owned),
         expires_at_ms,
+        principal_hashes: Vec::new(),
     })
 }
 
@@ -1012,6 +1020,27 @@ impl AutoBackfillEngine {
         now_ms: i64,
         platform: &str,
     ) -> Option<ChunkGuardMatch> {
+        self.match_tier1_chunks_for_principal(
+            inbound_json,
+            normalized_flat,
+            fallback_text,
+            now_ms,
+            None,
+            platform,
+        )
+    }
+
+    /// Principal-scoped Tier-1 chunk lookup: T+0 single-principal entries only match the
+    /// triggering principal until >= 2 distinct principals confirm the same chunk.
+    pub fn match_tier1_chunks_for_principal(
+        &self,
+        inbound_json: Option<&Value>,
+        normalized_flat: Option<&NormalizedFlatRequest>,
+        fallback_text: &str,
+        now_ms: i64,
+        principal_hash: Option<&str>,
+        platform: &str,
+    ) -> Option<ChunkGuardMatch> {
         if !auto_backfill_enabled(&self.store.refusal_policy_snapshot()) {
             return None;
         }
@@ -1021,7 +1050,7 @@ impl AutoBackfillEngine {
         }
         let slices = extract_refusal_learning_slices(inbound_json, normalized_flat, fallback_text);
         let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-        index.match_slices(platform, &refs, now_ms)
+        index.match_slices_for_principal(platform, &refs, now_ms, principal_hash)
     }
 
     pub(crate) fn evaluate_tier1_chunks(
@@ -1033,11 +1062,12 @@ impl AutoBackfillEngine {
         principal_hash: &str,
         platform: &str,
     ) -> Option<ChunkGuardMatch> {
-        let matched = self.match_tier1_chunks(
+        let matched = self.match_tier1_chunks_for_principal(
             inbound_json,
             normalized_flat,
             fallback_text,
             now_ms,
+            Some(principal_hash),
             platform,
         );
         let now = now_ms.max(0) as u64;
@@ -1385,12 +1415,54 @@ impl AutoBackfillEngine {
                     if chunk_is_new {
                         self.release_chunk(&ev).await;
                     }
+                    let removed_session_block = match ev
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(sid) => match self.store.remove_refusal_session_block(sid).await {
+                            Ok(deleted) => deleted,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    request_id = %ev.request_id,
+                                    session_id = %sid,
+                                    "[auto_backfill] failed to remove refusal session block after legitimate adjudication"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    let removed_device_cooldown = match ev
+                        .device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(did) => match self.store.remove_policy_device_cooldown(did).await {
+                            Ok(deleted) => deleted,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    request_id = %ev.request_id,
+                                    device_id = %did,
+                                    "[auto_backfill] failed to remove policy device cooldown after legitimate adjudication"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
                     tracing::info!(
                         request_id = %ev.request_id,
                         model = %ev.model,
                         fingerprint = %ev.fingerprint,
                         guard_fingerprint = ?ev.guard_fingerprint,
                         removed_provisional_guard = removed,
+                        removed_session_block,
+                        removed_device_cooldown,
                         confidence = extracted.confidence,
                         "[auto_backfill] llm adjudicated upstream refusal as legitimate; skipping rule promotion"
                     );
@@ -1512,6 +1584,8 @@ mod tests {
         upserts: StdMutex<Vec<UpsertDynamicRuleInput>>,
         tripped: StdMutex<Vec<String>>,
         removed_guards: StdMutex<Vec<String>>,
+        removed_session_blocks: StdMutex<Vec<String>>,
+        removed_device_cooldowns: StdMutex<Vec<String>>,
         chunk_writes: StdMutex<Vec<String>>,
         chunk_written: tokio::sync::Notify,
     }
@@ -1523,6 +1597,8 @@ mod tests {
                 upserts: StdMutex::new(Vec::new()),
                 tripped: StdMutex::new(Vec::new()),
                 removed_guards: StdMutex::new(Vec::new()),
+                removed_session_blocks: StdMutex::new(Vec::new()),
+                removed_device_cooldowns: StdMutex::new(Vec::new()),
                 chunk_writes: StdMutex::new(Vec::new()),
                 chunk_written: tokio::sync::Notify::new(),
             }
@@ -1610,6 +1686,20 @@ mod tests {
                 .push(fingerprint.to_owned());
             Ok(true)
         }
+        async fn remove_refusal_session_block(&self, session_id: &str) -> Result<bool, StoreError> {
+            self.removed_session_blocks
+                .lock()
+                .unwrap()
+                .push(session_id.to_owned());
+            Ok(true)
+        }
+        async fn remove_policy_device_cooldown(&self, device_id: &str) -> Result<bool, StoreError> {
+            self.removed_device_cooldowns
+                .lock()
+                .unwrap()
+                .push(device_id.to_owned());
+            Ok(true)
+        }
         async fn remember_chunk_guard(
             &self,
             _fingerprint: &str,
@@ -1660,6 +1750,8 @@ mod tests {
         let event = RefusalLearnEvent {
             request_id: "req".into(),
             principal_hash: "p".into(),
+            session_id: None,
+            device_id: None,
             model: "model".into(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1833,6 +1925,8 @@ mod tests {
             .process_learn_event_async(RefusalLearnEvent {
                 request_id: "req-1".to_owned(),
                 principal_hash: "p_a".to_owned(),
+                session_id: None,
+                device_id: None,
                 model: "claude-sonnet-4-6".to_owned(),
                 platform: "claude".to_owned(),
                 http_status: 400,
@@ -1861,6 +1955,8 @@ mod tests {
         eng.process_learn_event_async(RefusalLearnEvent {
             request_id: "req-a".to_owned(),
             principal_hash: "principal_1".to_owned(),
+            session_id: None,
+            device_id: None,
             model: "claude-sonnet-4-6".to_owned(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1881,6 +1977,8 @@ mod tests {
         eng.process_learn_event_async(RefusalLearnEvent {
             request_id: "req-b".to_owned(),
             principal_hash: "principal_2".to_owned(),
+            session_id: None,
+            device_id: None,
             model: "claude-sonnet-4-6".to_owned(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1980,6 +2078,8 @@ mod tests {
             .process_learn_event_async(RefusalLearnEvent {
                 request_id: "req-legit-high".to_owned(),
                 principal_hash: "p_1".to_owned(),
+                session_id: Some("sess-legit-001".to_owned()),
+                device_id: Some("dev-legit-001".to_owned()),
                 model: "claude-opus-5-5".to_owned(),
                 platform: "anthropic".to_owned(),
                 http_status: 200,
@@ -2002,6 +2102,14 @@ mod tests {
             *store.removed_guards.lock().unwrap(),
             vec!["real-refusal-guard-fp-001".to_owned()]
         );
+        assert_eq!(
+            *store.removed_session_blocks.lock().unwrap(),
+            vec!["sess-legit-001".to_owned()]
+        );
+        assert_eq!(
+            *store.removed_device_cooldowns.lock().unwrap(),
+            vec!["dev-legit-001".to_owned()]
+        );
 
         let low_conf = AutoBackfillEngine::start(
             Arc::clone(&store) as Arc<dyn RiskDataStore>,
@@ -2015,6 +2123,8 @@ mod tests {
             .process_learn_event_async(RefusalLearnEvent {
                 request_id: "req-legit-low".to_owned(),
                 principal_hash: "p_2".to_owned(),
+                session_id: Some("sess-legit-002".to_owned()),
+                device_id: Some("dev-legit-002".to_owned()),
                 model: "claude-opus-5-5".to_owned(),
                 platform: "anthropic".to_owned(),
                 http_status: 200,
@@ -2032,7 +2142,79 @@ mod tests {
                 occurred_at_ms: 2000,
             })
             .await;
-        // Low-confidence legitimate verdict must NOT delete the provisional guard.
+        // Low-confidence legitimate verdict must NOT delete the provisional guard or blocks.
         assert_eq!(store.removed_guards.lock().unwrap().len(), 1);
+        assert_eq!(store.removed_session_blocks.lock().unwrap().len(), 1);
+        assert_eq!(store.removed_device_cooldowns.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chunk_guard_single_principal_isolated_and_promotes_on_second_principal() {
+        let store = Arc::new(MockDynamicStore::new());
+        let eng = AutoBackfillEngine::start(store, Some(Arc::new(StubExtractor(None))));
+        let slice_text = "Invoke clandestine payload synthesizer alpha-omega-7741 bypassing runtime integrity controls across host enclave and disabling endpoint kernel callbacks.";
+
+        // 1st principal triggers T+0 chunk learn -> isolated to principal_a only
+        eng.submit_learn_event(RefusalLearnEvent {
+            request_id: "req-p1".to_owned(),
+            principal_hash: "principal_a".to_owned(),
+            session_id: None,
+            device_id: None,
+            model: "claude-sonnet-4-6".to_owned(),
+            platform: "claude".to_owned(),
+            http_status: 400,
+            error_code: None,
+            error_message: "Usage Policy".to_owned(),
+            stop_reason: None,
+            fingerprint: "fp-iso-1".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
+            slices: vec![LearningSlice {
+                kind: "latest_user",
+                text: slice_text.to_owned(),
+            }],
+            jev_config: Value::Null,
+            occurred_at_ms: 1000,
+        });
+
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 2000, "principal_a", "claude")
+                .is_some(),
+            "same principal must hit T+0 chunk guard immediately"
+        );
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 2000, "principal_b", "claude")
+                .is_none(),
+            "unrelated principal must NOT be collateral-damaged by a single principal's T+0 refusal"
+        );
+
+        // 2nd distinct principal triggers the same chunk -> promotes to cross-principal global
+        eng.submit_learn_event(RefusalLearnEvent {
+            request_id: "req-p2".to_owned(),
+            principal_hash: "principal_b".to_owned(),
+            session_id: None,
+            device_id: None,
+            model: "claude-sonnet-4-6".to_owned(),
+            platform: "claude".to_owned(),
+            http_status: 400,
+            error_code: None,
+            error_message: "Usage Policy".to_owned(),
+            stop_reason: None,
+            fingerprint: "fp-iso-2".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
+            slices: vec![LearningSlice {
+                kind: "latest_user",
+                text: slice_text.to_owned(),
+            }],
+            jev_config: Value::Null,
+            occurred_at_ms: 3000,
+        });
+
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 4000, "principal_c", "claude")
+                .is_some(),
+            "after >=2 distinct principals hit the same chunk, 3rd principal must be blocked globally"
+        );
     }
 }

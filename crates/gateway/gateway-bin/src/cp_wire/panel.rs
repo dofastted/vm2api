@@ -1194,6 +1194,8 @@ pub struct PanelInputs<'a> {
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
     pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1636,6 +1638,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     let state = match i.extension {
         Some(ext) => state.extension(ext),
+        None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
         None => state,
     }
     .build();

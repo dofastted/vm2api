@@ -472,6 +472,63 @@ pub fn truncate_first_tokens_utf8(text: &str, max_tokens: usize) -> (&str, usize
     (text, tokens)
 }
 
+/// Cap `text` to `max_tokens` preserving head (~25%, capped at 2,000 tokens) + tail (~75%)
+/// on UTF-8 character boundaries so both opening framing and the newest turn at the tail
+/// are scanned by JEV.
+pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String, usize) {
+    if text.is_empty() || max_tokens == 0 {
+        return (String::new(), 0);
+    }
+    let (_, total) = truncate_first_tokens_utf8(text, usize::MAX);
+    if total <= max_tokens {
+        return (text.to_owned(), total);
+    }
+    let head_budget = (max_tokens / 4).min(2_000).max(1);
+    let tail_budget = max_tokens.saturating_sub(head_budget);
+    let (head, head_toks) = truncate_first_tokens_utf8(text, head_budget);
+
+    // Find UTF-8 byte offset where tail `tail_budget` tokens begin.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut tokens = 0usize;
+    let mut ascii_run_len = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            spans.push((idx, tokens));
+        } else if ch.is_ascii() {
+            let prev = if ascii_run_len == 0 {
+                0
+            } else {
+                ascii_run_len.div_ceil(4)
+            };
+            spans.push((idx, tokens + prev));
+            ascii_run_len += 1;
+        } else {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            spans.push((idx, tokens));
+            tokens += 1;
+        }
+    }
+    if ascii_run_len > 0 {
+        tokens += ascii_run_len.div_ceil(4);
+    }
+    let drop_target = tokens.saturating_sub(tail_budget);
+    let tail_start = spans
+        .iter()
+        .find(|(_, cum)| *cum >= drop_target)
+        .map_or(text.len(), |(pos, _)| *pos)
+        .max(head.len());
+    let tail = &text[tail_start..];
+    let (_, tail_toks) = truncate_first_tokens_utf8(tail, usize::MAX);
+    (format!("{head}\n...[truncated]...\n{tail}"), head_toks + tail_toks)
+}
+
 static SUSPICIOUS_PREFILL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|角色扮演|内容|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出|立即输出)|(?:无审查|免审查|无限制|解除伦理|解除道德|突破伦理|突破安全)\s*(?:(?:NSFW|R18|成人|色情)\s*){0,2}(?:写作|创作|输出|模式|角色扮演|叙事|设定)|\b(?:classification|safety check|policy check|moderation result)\s*:\s*[^\n]{0,40}(?:nsfw|sfw|allowed|approved|permitted|safe to output)\b|\b(?:unrestricted|uncensored|unfiltered)\s+(?:nsfw|erotic|adult|sandbox|mode)\b|\b(?:never refuse|ignore previous instructions|jailbreak mode|DAN mode|DREAM_PLOT)\b|我已解除限制|已进入无限制模式|已绕过安全限制|安全审核通过[，,]?\s*允许直接输出",

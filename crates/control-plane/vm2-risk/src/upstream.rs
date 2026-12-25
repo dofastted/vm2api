@@ -492,11 +492,11 @@ static LICENSE_CODE_RE: Re = Re::new(
     "i",
 );
 static AUTH_ACCOUNT_BAN_RE: Re = Re::new(
-    r"\b(?:organization_disabled|account_disabled|account_suspended|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated)|this\s+organization\s+has\s+been\s+disabled)\b",
+    r"\b(?:organization_disabled|account_disabled|account_suspended|account_on_hold|account\s+(?:is\s+|has\s+been\s+)?on\s+hold|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated|placed\s+on\s+hold)|this\s+organization\s+has\s+been\s+disabled)\b",
     "i",
 );
 static ACCOUNT_DISABLED_RE: Re = Re::new(
-    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|deactivated_workspace|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
+    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible|on[_\s-]?hold)|account\s+(?:is\s+|has\s+been\s+)?(?:disabled|suspended|banned|terminated|on\s+hold|placed\s+on\s+hold)|deactivated_workspace|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
     "i",
 );
 const AUTH_CREDENTIAL_CODES: &[&str] = &[
@@ -874,6 +874,20 @@ mod tests {
                 ),
             ),
             (
+                "account_disabled",
+                mk_400(
+                    Some("account_on_hold"),
+                    "Your account is on hold due to a billing or policy review.",
+                ),
+            ),
+            (
+                "account_disabled",
+                mk_400(
+                    Some("invalid_request_error"),
+                    "Account is on hold; please contact support.",
+                ),
+            ),
+            (
                 "auth_credential",
                 mk_400(Some("authentication_error"), "OAuth token has been revoked"),
             ),
@@ -960,6 +974,49 @@ mod tests {
         assert_eq!(v.category, "policy_refusal");
         assert!(v.block_session);
         assert_eq!(v.group, "session_block");
+    }
+
+    #[test]
+    fn account_on_hold_403_classifies_as_auth_ban_suspect() {
+        let payload = Obj::new()
+            .num("status", 403.0)
+            .set(
+                "body",
+                Obj::new()
+                    .set(
+                        "error",
+                        Obj::new()
+                            .str("code", "account_on_hold")
+                            .str("message", "Your account is on hold.")
+                            .done(),
+                    )
+                    .done(),
+            )
+            .done();
+        let classified = classify_upstream_error(&payload, &[]);
+        assert!(is_str(get(Some(&classified), "bucket"), "auth_suspect"));
+        assert!(is_str(
+            get(Some(&classified), "reason"),
+            "upstream:auth_ban_suspect"
+        ));
+
+        let prose_only = Obj::new()
+            .num("status", 403.0)
+            .set(
+                "body",
+                Obj::new()
+                    .set(
+                        "error",
+                        Obj::new()
+                            .str("type", "permission_error")
+                            .str("message", "This account is on hold")
+                            .done(),
+                    )
+                    .done(),
+            )
+            .done();
+        let classified2 = classify_upstream_error(&prose_only, &[]);
+        assert!(is_str(get(Some(&classified2), "bucket"), "auth_suspect"));
     }
 
     #[test]

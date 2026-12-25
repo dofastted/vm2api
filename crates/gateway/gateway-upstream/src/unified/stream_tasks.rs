@@ -484,14 +484,19 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
-                || mid_stream_verdict
-                    .as_ref()
-                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
-            let allow_device_ban = !is_reasoning_extraction
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                refusal_stop_reason,
+                mid_stream_verdict.as_ref().map(|v| v.reason.as_str()),
+                recorded_ban.as_ref().map(|b| b.scope.as_str()),
+            );
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
+            let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                &ctx_clone.api_key,
+                None,
+                None,
+                None,
+            ));
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
                     inbound_json: refusal_body,
@@ -505,6 +510,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                         && allow_device_ban,
                     is_auto_mode_classifier: false,
                     platform: risk_platform,
+                    principal_id: Some(principal_id.as_str()),
                 })
                 .await;
         }
@@ -1938,14 +1944,19 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .ok()
             .flatten();
         {
-            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
-                || mid_stream_verdict
-                    .as_ref()
-                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
-            let allow_device_ban = !is_reasoning_extraction
-                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                refusal_stop_reason,
+                mid_stream_verdict.as_ref().map(|v| v.reason.as_str()),
+                recorded_ban.as_ref().map(|b| b.scope.as_str()),
+            );
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
+            let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                &ctx_clone.api_key,
+                None,
+                None,
+                None,
+            ));
             let _ = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
                     inbound_json: refusal_body,
@@ -1959,6 +1970,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         && allow_device_ban,
                     is_auto_mode_classifier: false,
                     platform: risk_platform,
+                    principal_id: Some(principal_id.as_str()),
                 })
                 .await;
         }
@@ -1984,14 +1996,17 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 exit_id,
             )
         } else {
-            let mut report = decoded_stream_failure(
-                is_codex_responses_stream(
-                    target_channel,
-                    &ctx_clone.endpoint_kind,
-                    &ctx_clone.headers,
-                ),
+            let is_codex = is_codex_responses_stream(
+                target_channel,
+                &ctx_clone.endpoint_kind,
+                &ctx_clone.headers,
+            );
+            let mut report = decoded_stream_failure_with_node_window(
+                is_codex,
+                lease_guard.node_key().map(|k| k.as_str()),
                 transport_error,
                 stream_error_code.as_deref(),
+                log_engine.now_ms(),
             );
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
@@ -2004,6 +2019,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         };
         let _ = lease_guard.release_failure(outcome, failure, None);
     } else {
+        if let Some(nk) = lease_guard.node_key() {
+            clear_codex_stream_drop_window(nk.as_str());
+        }
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
             decoder.last_message_id(),
@@ -2238,6 +2256,87 @@ fn classify_committed_gemini_stream_failure(
     }
 }
 
+const CODEX_STREAM_DROP_WINDOW_MS: u64 = 5 * 60_000;
+const CODEX_STREAM_DROP_THRESHOLD: usize = 3;
+const CODEX_STREAM_DROP_COOLDOWN_SEC: u64 = 15;
+const CODEX_STREAM_DROP_MAX_NODES: usize = 4_096;
+
+#[derive(Default)]
+struct CodexStreamDropTracker {
+    hits: std::collections::HashMap<CompactString, std::collections::VecDeque<u64>>,
+}
+
+impl CodexStreamDropTracker {
+    fn record_drop(&mut self, node_key: &str, now_ms: u64) -> usize {
+        let key = node_key.trim();
+        if key.is_empty() {
+            return 1;
+        }
+        let cutoff = now_ms.saturating_sub(CODEX_STREAM_DROP_WINDOW_MS);
+        if !self.hits.contains_key(key) && self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
+            self.hits.retain(|_, q| {
+                while q.front().is_some_and(|&ts| ts <= cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
+                if let Some(oldest) = self
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.hits.remove(&oldest);
+                }
+            }
+        }
+        let q = self.hits.entry(CompactString::from(key)).or_default();
+        while q.front().is_some_and(|&ts| ts <= cutoff) {
+            q.pop_front();
+        }
+        q.push_back(now_ms);
+        q.len()
+    }
+
+    fn clear(&mut self, node_key: &str) {
+        self.hits.remove(node_key.trim());
+    }
+}
+
+static CODEX_STREAM_DROP_TRACKER: std::sync::LazyLock<parking_lot::Mutex<CodexStreamDropTracker>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(CodexStreamDropTracker::default()));
+
+fn clear_codex_stream_drop_window(node_key: &str) {
+    CODEX_STREAM_DROP_TRACKER.lock().clear(node_key);
+}
+
+fn decoded_stream_failure_with_node_window(
+    codex: bool,
+    node_key: Option<&str>,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+    now_ms: u64,
+) -> FailureReport {
+    let mut report = decoded_stream_failure(codex, transport, event_code);
+    if codex
+        && report.http_status == 200
+        && matches!(
+            report.error_class,
+            ErrorClass::RequestProtocol | ErrorClass::Transport
+        )
+        && let Some(nk) = node_key.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let drop_count = CODEX_STREAM_DROP_TRACKER.lock().record_drop(nk, now_ms);
+        if drop_count >= CODEX_STREAM_DROP_THRESHOLD {
+            report.error_class = ErrorClass::Transport;
+            report.retry_after_sec = Some(CODEX_STREAM_DROP_COOLDOWN_SEC);
+            report.error_signature = Some("codex_repeated_midstream_drop".to_owned());
+        }
+    }
+    report
+}
+
 // A committed Codex stream can end without a terminal frame. A lost stream
 // alone is not evidence that the entire account returned HTTP 502.
 fn decoded_stream_failure(
@@ -2367,6 +2466,38 @@ mod decoded_failure_tests {
             assert_eq!(report.retry_after_sec, None);
         }
         assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
+
+    #[test]
+    fn codex_repeated_midstream_eof_escalates_to_short_cooldown_and_clears_on_ok() {
+        let nk = "codex_vm:midstream_drop_test_1";
+        clear_codex_stream_drop_window(nk);
+
+        for i in 0..2u64 {
+            let r = decoded_stream_failure_with_node_window(
+                true,
+                Some(nk),
+                None,
+                None,
+                100_000 + i * 1_000,
+            );
+            assert_eq!(r.error_class, ErrorClass::RequestProtocol);
+            assert_eq!(r.retry_after_sec, Some(0));
+        }
+
+        let r3 = decoded_stream_failure_with_node_window(true, Some(nk), None, None, 102_000);
+        assert_eq!(r3.error_class, ErrorClass::Transport);
+        assert_eq!(r3.retry_after_sec, Some(CODEX_STREAM_DROP_COOLDOWN_SEC));
+        assert_eq!(
+            r3.error_signature.as_deref(),
+            Some("codex_repeated_midstream_drop")
+        );
+
+        clear_codex_stream_drop_window(nk);
+        let r_after = decoded_stream_failure_with_node_window(true, Some(nk), None, None, 103_000);
+        assert_eq!(r_after.error_class, ErrorClass::RequestProtocol);
+        assert_eq!(r_after.retry_after_sec, Some(0));
+        clear_codex_stream_drop_window(nk);
     }
 
     #[test]

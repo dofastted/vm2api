@@ -379,6 +379,15 @@ impl ImageRequest {
                 action_failure_report(status.as_u16(), None, None, None, exit_id, None),
                 None,
             );
+            if status == axum::http::StatusCode::UNAUTHORIZED {
+                tracing::warn!(
+                    request_id = %id,
+                    vm_id = %target.vm_id,
+                    upstream_status = 401,
+                    "desensitizing upstream 401 to 503 pool_unavailable on image-only route"
+                );
+                return Err(error(503, "pool_unavailable"));
+            }
             return Err(error(
                 if status.is_redirection() {
                     502

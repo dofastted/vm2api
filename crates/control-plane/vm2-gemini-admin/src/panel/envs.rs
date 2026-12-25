@@ -5,7 +5,10 @@
 use super::{GeminiPanel, PANEL_PATH};
 use crate::answer::{PRIVATE_NO_CACHE, PanelAnswer};
 use crate::collab::{ProxyPoolView, SlotReadBatch};
-use crate::envview::{EnvViewInput, environment_view, inventory_proxy_url, sha256_hex};
+use crate::envview::{
+    EnvViewInput, environment_view, inventory_proxy_url, proxy_record_for, proxy_risk_flags_for,
+    sha256_hex, shared_slash24_env_ids,
+};
 use crate::error::PanelError;
 use crate::etag::{compute_etag, derive_etag, matches_etag};
 use crate::inventory::{inventory_key_of, normalize_owner_id};
@@ -174,6 +177,8 @@ pub(crate) struct InvCtx {
     /// One copy of the proxy pool per load, shared by the overlay digest, every row's view and the
     /// cache hits of that load (never one pool lock per environment).
     proxies: Option<Arc<ProxySnapshot>>,
+    /// Active environment IDs whose bound proxy shares an IPv4 `/24` subnet with another active env.
+    shared_slash24_envs: std::collections::HashSet<String>,
     slots: Option<Arc<SlotReadBatch>>,
 }
 
@@ -219,6 +224,7 @@ pub struct ToEnvOpts<'a> {
     pub credential_lifecycle: Option<Value>,
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
+    pub shared_slash24: bool,
     /// The inventory request's snapshot (`None` = read each collaborator for this view).
     pub ctx: Option<&'a InvCtx>,
 }
@@ -434,10 +440,17 @@ impl GeminiPanel {
     /// One snapshot of every per-environment collaborator for an inventory request.
     pub(crate) fn inventory_ctx(
         &self,
+        raw_envs: &Value,
         env_ids: &[String],
         slots: Option<Arc<SlotReadBatch>>,
         proxies: Option<Arc<ProxySnapshot>>,
     ) -> InvCtx {
+        let shared_slash24_envs = match (raw_envs.as_array(), proxies.as_deref()) {
+            (Some(rows), Some(pool)) => {
+                shared_slash24_env_ids(rows, pool, |id| self.env_owner_of(id))
+            }
+            _ => std::collections::HashSet::new(),
+        };
         InvCtx {
             now: self.now(),
             prefs: self.deps.prefs.snapshot(),
@@ -449,6 +462,7 @@ impl GeminiPanel {
                 .filter_map(|id| self.deps.scheduler.inflight_of(id).map(|v| (id.clone(), v)))
                 .collect(),
             proxies,
+            shared_slash24_envs,
             slots,
         }
     }
@@ -556,6 +570,8 @@ impl GeminiPanel {
             credential_aggregate: opts.credential_aggregate,
             credential_history: opts.credential_history,
             lifetime_accounts: opts.lifetime,
+            shared_slash24: opts.shared_slash24
+                || ctx.is_some_and(|c| c.shared_slash24_envs.contains(id)),
             catalog: self.deps.catalog.as_ref(),
             profiles: self.deps.profiles.as_ref(),
         };
@@ -602,18 +618,23 @@ impl GeminiPanel {
                     .cloned()
                     .unwrap_or(Value::Null)
             };
+            let proxy_id = raw.get("proxy_id").and_then(Value::as_str).unwrap_or("");
             let proxy_digest = pool.and_then(|pool| {
-                inventory_proxy_url(
-                    Some(pool),
-                    raw.get("proxy_id").and_then(Value::as_str).unwrap_or(""),
-                    owner.as_deref(),
-                )
+                inventory_proxy_url(Some(pool), proxy_id, owner.as_deref())
             });
+            let proxy_row = pool.and_then(|pool| {
+                proxy_record_for(pool, proxy_id, owner.as_deref()).or_else(|| pool.with_auth(proxy_id))
+            });
+            let risk_flags = proxy_risk_flags_for(
+                proxy_row.as_ref(),
+                ctx.shared_slash24_envs.contains(&id),
+            );
             let row = Value::Array(vec![
                 Value::from(id.clone()),
                 owner.map_or(Value::Null, Value::from),
                 supplier,
                 proxy_digest.map_or(Value::Null, |u| Value::from(sha256_hex(&u))),
+                Value::Array(risk_flags.into_iter().map(Value::from).collect()),
                 ctx.inflight.get(&id).cloned().unwrap_or(Value::Null),
                 ctx.prefs.resolved(&id),
                 ctx.prefs.get(&id)["subscription_expires_account"].clone(),
@@ -905,7 +926,12 @@ impl GeminiPanel {
         let (entry, overlay_ms, project_ms) = self
             .inventory_work(move |panel| {
                 let overlay_started = Instant::now();
-                let ctx = panel.inventory_ctx(&live_ids, slots.map(Arc::new), proxies);
+                let ctx = panel.inventory_ctx(
+                    &view["environments"],
+                    &live_ids,
+                    slots.map(Arc::new),
+                    proxies,
+                );
                 let overlay = panel.compute_overlay(&view["environments"], &ctx);
                 let overlay_ms = overlay_started.elapsed().as_millis();
                 let previous = if force_refresh {
@@ -1029,7 +1055,12 @@ impl GeminiPanel {
     fn refresh_overlay(&self, base: Arc<InvEntry>) -> Result<Arc<InvEntry>, PanelError> {
         let ids = env_ids_of(&base.raw_view["environments"]);
         // The load's own pool copy: a cache hit costs no pool lock at all.
-        let ctx = self.inventory_ctx(&ids, base.slots.clone(), base.proxies.clone());
+        let ctx = self.inventory_ctx(
+            &base.raw_view["environments"],
+            &ids,
+            base.slots.clone(),
+            base.proxies.clone(),
+        );
         let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
         let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
             base.views_by_id
