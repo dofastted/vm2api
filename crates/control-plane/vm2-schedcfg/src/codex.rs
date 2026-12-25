@@ -2460,21 +2460,49 @@ mod codex_credits_tests {
 
     #[test]
     fn codex_seat_limits_survive_list_vms_and_snapshot() {
-        let routing = json!({"pool":{"max_primary_sessions":3,"max_subagents_per_session":2}});
-        let vm = json!({"id":"cx-seat", "platform":"openai", "codex_kernel":true,
-        "status":"running", "policy":{
-            "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
-            "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
-        }});
+        let mut routing = json!({"capacity_defaults":*vm2_core::routing::capacity::STANDARD});
+        routing["capacity_defaults"]["openai_plus"]["sticky_overflow"] = json!(100);
+        vm2_core::routing::vendors::migrate(&mut routing).unwrap();
+        let patch = json!({"openai":{"scheduler":{"max_primary_sessions":100,"max_subagents_per_session":101}}});
+        routing["vendors"] =
+            vm2_core::routing::vendors::merge(&routing["vendors"], &patch).unwrap();
+        let vm = |id: &str, policy: Value| json!({"id":id, "platform":"openai", "codex_kernel":true, "status":"running", "policy":policy});
+        let vms = [
+            vm("cx-inherit", json!({})),
+            vm(
+                "cx-seat",
+                json!({
+                    "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
+                    "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
+                }),
+            ),
+            vm(
+                "cx-high",
+                json!({
+                    "maxPrimarySessionsOverride":true, "maxPrimarySessions":200,
+                    "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":256
+                }),
+            ),
+        ];
         let input = crate::TopologyInput {
-            vms: crate::list_vms(&[vm], &routing, 1_800_000_000_000.0),
+            vms: crate::list_vms(&vms, &routing, 1_800_000_000_000.0),
             routing,
             ..Default::default()
         };
         let snapshot = crate::build_config_snapshot(&input).snapshot;
-        let capacity = &snapshot["nodes"][0]["capacity"];
-        assert_eq!(capacity["max_primary_sessions"], 1);
-        assert_eq!(capacity["max_subagents_per_session"], 0);
+        for (id, primary, subagents) in [
+            ("cx-inherit", 100, 101),
+            ("cx-seat", 1, 0),
+            ("cx-high", 200, 256),
+        ] {
+            let nodes = snapshot["nodes"].as_array().unwrap();
+            let node = nodes.iter().find(|n| n["node_id"] == id).unwrap();
+            let capacity: scheduler_proto::NodeCapacityConfig =
+                serde_json::from_value(node["capacity"].clone()).unwrap();
+            assert_eq!(capacity.max_primary_sessions, Some(primary), "{id}");
+            assert_eq!(capacity.max_subagents_per_session, Some(subagents), "{id}");
+            assert_eq!(capacity.sticky_overflow, 100, "{id}");
+        }
     }
 
     #[test]
