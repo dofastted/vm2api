@@ -2231,9 +2231,6 @@ pub fn inference(body: &Value) -> Vec<String> {
                 "rust",
                 "kernel",
                 "kin-kernel",
-                "go",
-                "worker",
-                "go-worker",
             ]
             .contains(&raw.as_str());
             if !ok {
@@ -2245,7 +2242,7 @@ pub fn inference(body: &Value) -> Vec<String> {
             e.push("inference.engine 必须是 rust".into());
         }
     }
-    for k in ["fallback_to_go", "strict", "eager_start", "tcp_nodelay"] {
+    for k in ["strict", "eager_start", "tcp_nodelay"] {
         if i.contains_key(k) && !is_bool(i.get(k)) {
             e.push(format!("inference.{k} 必须是布尔值"));
         }
@@ -2301,7 +2298,7 @@ pub fn inference(body: &Value) -> Vec<String> {
     if i.contains_key("crag_kernel_version") {
         let raw = str_of(i.get("crag_kernel_version")).replace('_', "-");
         let blank = ["", "inherit", "global", "default", "auto"].contains(&raw.as_str());
-        let known = ["legacy", "crag-legacy", "elf", "v2", "crag-v2"].contains(&raw.as_str());
+        let known = ["v2", "crag-v2"].contains(&raw.as_str());
         if blank {
             e.push("inference.crag_kernel_version 必须是 v2".into());
         } else if !known {

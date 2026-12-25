@@ -796,14 +796,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 

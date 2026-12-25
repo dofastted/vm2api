@@ -217,6 +217,20 @@ pub fn max_request_bytes(routing: Option<&JsValue>) -> f64 {
     128f64.min(8f64.max(js_round(mib))) * 1024.0 * 1024.0
 }
 
+/// `inboundBodyLimit(routing, KIN_MAX_BODY)`: caps `failover.max_request_mib` by `KIN_MAX_BODY`
+/// (defaulting to 128 MiB when unset/invalid), matching `gateway-bin`.
+pub fn max_request_bytes_with_env(routing: Option<&JsValue>, env: &SlotEnv) -> f64 {
+    const DEFAULT_CEILING: f64 = 128.0 * 1024.0 * 1024.0;
+    let ceiling = env
+        .get("KIN_MAX_BODY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_CEILING);
+    ceiling.min(max_request_bytes(routing))
+}
+
 /// `normalizeSessionIdleTtlSeconds(value)` (fallback 600).
 pub fn normalize_session_idle_ttl_seconds(value: Option<&JsValue>) -> f64 {
     match value {
@@ -1311,7 +1325,7 @@ pub fn plan_kernel_config(
     let request_bytes = if routing.is_none() && prev_max > 0.0 {
         prev_max
     } else {
-        max_request_bytes(routing)
+        max_request_bytes_with_env(routing, env)
     };
     let cch = match routing {
         None => !is_false(previous.get("cch_enabled")),

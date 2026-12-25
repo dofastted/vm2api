@@ -1,6 +1,5 @@
 //! Version / changelog / self-update: `GET /api/panel/version`, `GET /api/panel/changelog`,
-//! `POST /api/panel/update` (panel-routes.mjs:3408-3416, :3432-3453) and the two retired
-//! `/admin/vm/claude-code/*` endpoints (fixed 410, :12193-12204).
+//! `POST /api/panel/update` (panel-routes.mjs:3408-3416, :3432-3453).
 //!
 //! Ports release.mjs `readLocalVersion` / `parseReleaseTag` / `normalizeVersion` / `normalizeTag` /
 //! `isReleaseTag` / `compareSemver` / `parseChangelog` / `loadChangelog` / `changelogSince` /
@@ -30,16 +29,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Get, "/api/panel/version", get(version)),
         (Method::Get, "/api/panel/changelog", get(changelog)),
         (Method::Post, "/api/panel/update", post(update)),
-        (
-            Method::Get,
-            "/admin/vm/claude-code/version",
-            get(cli_removed_version),
-        ),
-        (
-            Method::Post,
-            "/admin/vm/claude-code/update",
-            post(cli_removed_update),
-        ),
     ]
 }
 
@@ -606,18 +595,4 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
             }),
         ),
     }
-}
-
-async fn cli_removed_version() -> Response {
-    json(
-        StatusCode::GONE,
-        &json!({ "error": { "code": "claude_cli_removed", "message": "Claude CLI runtime was replaced by the Go slot worker" } }),
-    )
-}
-
-async fn cli_removed_update() -> Response {
-    json(
-        StatusCode::GONE,
-        &json!({ "error": { "code": "claude_cli_removed", "message": "Build and roll out the Go slot worker instead" } }),
-    )
 }

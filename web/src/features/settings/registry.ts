@@ -449,10 +449,14 @@ function scheduler(v: VendorId): SettingPage {
           cappedBy: p('max_accounts_per_request'),
         }),
       ]),
-      G('排队', [
-        N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
-        SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
-      ]),
+      G(
+        '排队',
+        [
+          N('排队上限', p('queue_max'), '个', g ? 0 : 1, g ? 64 : 999),
+          SEC('最长等待', p('queue_timeout_ms'), g ? 100 : 0, 600000),
+        ],
+        a ? '自定义分组池优先使用池自身设置。' : undefined
+      ),
       G(
         '套餐容量',
         [CAPACITY_TABLE],
@@ -740,31 +744,44 @@ function session(v: VendorId): SettingPage {
       ]),
       !g &&
         G('身份', [
-          C('发给上游的会话标识', p('outbound_session'), [
-            ['rebuild', '重新生成'],
-            ['passthrough', '用客户端的'],
-          ]),
+          C(
+            '发给上游的会话标识',
+            p('outbound_session'),
+            [
+              ['rebuild', '重新生成'],
+              ['passthrough', '用客户端的'],
+            ],
+            a
+              ? {
+                  hint: '托管 CRAG/SHM 槽位始终重新生成；仅直连/非托管路径按客户端透传。',
+                }
+              : undefined
+          ),
         ]),
       a &&
-        G('外来会话', [
-          C(
-            '不是本平台开始的会话',
-            p('reject_foreign_session'),
-            [
-              ['off', '放行'],
-              ['observe', '只记录'],
-              ['enforce', '拒绝'],
-            ],
-            { hint: '拒绝后，用户需要新建会话。' }
-          ),
-          C('会话记录保留', p('foreign_session_retention_days'), [
-            [7, '7 天'],
-            [30, '30 天'],
-            [90, '90 天'],
-            [180, '180 天'],
-            [0, '永久'],
-          ]),
-        ]),
+        G(
+          '外来会话',
+          [
+            C(
+              '不是本平台开始的会话',
+              p('reject_foreign_session'),
+              [
+                ['off', '放行'],
+                ['observe', '只记录'],
+                ['enforce', '拒绝'],
+              ],
+              { hint: '拒绝后，用户需要新建会话。' }
+            ),
+            C('会话记录保留', p('foreign_session_retention_days'), [
+              [7, '7 天'],
+              [30, '30 天'],
+              [90, '90 天'],
+              [180, '180 天'],
+              [0, '永久'],
+            ]),
+          ],
+          '自定义分组池优先使用池自身设置。'
+        ),
       a &&
         G('实例', [
           N(
@@ -910,9 +927,18 @@ const ACCESS_ANTHROPIC: SettingPage = {
   icon: Link2,
   basic: [
     G('谁能用', [
-      S('只允许 Claude Code', c('claude_code_only'), {
-        hint: '其他客户端会收到 403。',
-      }),
+      C(
+        '客户端准入',
+        c('claude_client_policy'),
+        [
+          ['off', '全部允许'],
+          ['claude_code', '只允许 Claude Code'],
+          ['claude_code_or_omp', 'Claude Code 或 OMP'],
+        ],
+        {
+          hint: '限制后，不符合要求的客户端会收到 403。',
+        }
+      ),
       S('识别中转来的 Claude Code', c('detect_proxied_official_cc')),
     ]),
     G('回复', [
@@ -1292,6 +1318,7 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
       G('上传', [
         N('上传间隔', 'telemetry.upload_interval_seconds', '分钟', 1, 1440, {
           scale: 60,
+          hint: '仅对非 CRAG 实例生效；CRAG 原生 TUI 遥测遵循客户端自身节奏。',
         }),
         C('上传记录保留', 'telemetry.audit_retention_days', [
           [1, '1 天'],
@@ -1358,8 +1385,11 @@ const INIT: SettingPage = {
       C('内存', cc('memory'), [
         ['250m', '250 MB'],
         ['500m', '500 MB'],
+        ['512m', '512 MB'],
         ['1g', '1 GB'],
         ['2g', '2 GB'],
+        ['4g', '4 GB'],
+        ['8g', '8 GB'],
       ]),
     ]),
   ],
