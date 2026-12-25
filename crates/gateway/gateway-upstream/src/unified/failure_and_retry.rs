@@ -607,21 +607,6 @@ pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
     }
-    if pending.canonical.status == 403
-        && pending.error_class == ErrorClass::AuthError
-        && pending.auth_dead_reason.as_deref() == Some("auth_dead")
-        && (node_key.starts_with("claude_vm:") || node_key.starts_with("gemini_env:"))
-        && engine.credential_health_mode_for(node_key)
-            == scheduler_proto::CredentialHealthMode::Enforce
-        && scheduler_core::health::is_permission_code(
-            pending
-                .scheduler_signature
-                .as_deref()
-                .unwrap_or(&pending.canonical.code),
-        )
-    {
-        return;
-    }
     let reason = pending
         .auth_dead_reason
         .clone()

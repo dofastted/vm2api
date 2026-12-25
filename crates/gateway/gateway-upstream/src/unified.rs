@@ -197,8 +197,9 @@ use gateway_platform::google_interactions::{
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
 use gateway_proto::health_probe::{
-    HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
-    render_health_probe_http_response, render_health_probe_ws_frames,
+    HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, PROBE_BLOCK_VIA,
+    decide_health_probe_intercept, decide_probe_block_with_cfg, render_health_probe_http_response,
+    render_health_probe_ws_frames,
 };
 use gateway_proto::sse::{SseEventData, Utf8SseFrameDecoder, parse_sse_frame_event};
 use gateway_proto::wire::anthropic::{
@@ -273,9 +274,6 @@ use billing_and_logging::{
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
     target_channel_via,
 };
-#[cfg(test)]
-pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
-pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
     Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
@@ -286,15 +284,20 @@ use failure_and_retry::{
     is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
     is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry, quota_guard_rejection, release_active_lease_with_failure,
+    push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
+    release_active_lease_with_failure,
     render_pending_terminal_response, render_wire_error_response,
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
+pub use failure_and_retry::{
+    CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
+    summarize_schedule_error,
+};
 #[cfg(test)]
 use failure_and_retry::{
-    CLIENT_POOL_UNAVAILABLE_MESSAGE, emit_unified_pre_commit_attempt,
-    is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
+    emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
+    push_pre_commit_auth_dead_telemetry, resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
@@ -347,8 +350,8 @@ pub(crate) use session_stores::compute_gemini_items_lineage_digest;
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
-    GeminiToolContinuationEntry, GeminiToolContinuationStore, PreviousResponseStore,
-    ResponseMetadata,
+    GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
+    PreviousResponseStore, ResponseMetadata,
 };
 pub(crate) use session_stores::{
     DraftToolHistoryValidation, GeminiLineageInflightGuard,
@@ -392,6 +395,43 @@ use gateway_proto::convert::{
 };
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
+
+/// Honors the documented `x-kin-queue: off` header (PROTOCOL.md) by skipping the
+/// pool-wide wait queue and home busy-wait. Same-session FIFO serialization is
+/// enforced independently in `SchedulerEngine::acquire` and is unaffected.
+pub(super) fn header_disables_pool_queue(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-kin-queue")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("off")
+                || raw == "0"
+                || raw.eq_ignore_ascii_case("false")
+                || raw.eq_ignore_ascii_case("none")
+        })
+}
+
+#[cfg(test)]
+mod kin_queue_header_tests {
+    use super::header_disables_pool_queue;
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn recognizes_x_kin_queue_disable_values() {
+        for raw in ["off", "OFF", " Off ", "0", "false", "FALSE", "none"] {
+            let mut h = HeaderMap::new();
+            h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
+            assert!(header_disables_pool_queue(&h), "expected disabled for {raw:?}");
+        }
+        for raw in ["on", "1", "true", ""] {
+            let mut h = HeaderMap::new();
+            h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
+            assert!(!header_disables_pool_queue(&h), "expected enabled for {raw:?}");
+        }
+        assert!(!header_disables_pool_queue(&HeaderMap::new()));
+    }
+}
 
 fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
     UnifiedExecutionOutcome::Immediate(write_error_as(
@@ -588,6 +628,7 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             gemini_ban_model,
             gemini_ban_session_id,
+            gemini_system_prefix_key,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -839,27 +880,6 @@ impl FailoverRunner {
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_truncated_nodes_hit: HashSet<NodeKey> = HashSet::new();
-        // The streaming collector distinguishes socket loss from EOF without a terminal frame.
-        // The buffered collector reports both as upstream_truncated.
-        let mut stop_on_gemini_truncation =
-            |channel, code: &str, key: &NodeKey, diagnostics: &mut AttemptDiagnostics| {
-                if channel != TargetChannel::GeminiCrag
-                    || !matches!(
-                        code,
-                        "upstream_truncated"
-                            | "upstream_truncated_empty"
-                            | "upstream_precommit_disconnect"
-                    )
-                {
-                    return false;
-                }
-                gemini_truncated_nodes_hit.insert(key.clone());
-                diagnostics.error_details.insert(
-                    "truncated_nodes_hit".to_owned(),
-                    Value::from(gemini_truncated_nodes_hit.len()),
-                );
-                gemini_truncated_nodes_hit.len() >= 2
-            };
         // Retry only needs the prior destination. Do not duplicate the entire
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
@@ -935,6 +955,7 @@ impl FailoverRunner {
             has_trailing_tool_results,
             deadline,
         };
+        let no_pool_queue_header = header_disables_pool_queue(&ctx.headers);
         let build_acq_req = |acq_req_ctx: &attempt_prep::AcquireRequestBuildCtx<'_>,
                              attempt_no: u32,
                              excluded: Vec<NodeKey>,
@@ -1038,7 +1059,7 @@ impl FailoverRunner {
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
-                    queue_recovered,
+                    queue_recovered || no_pool_queue_header,
                 );
                 let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
                 match prev_guard
@@ -1103,7 +1124,7 @@ impl FailoverRunner {
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
-                    false,
+                    no_pool_queue_header,
                 );
                 let allowed_keys = acq_req.api_key_scope.allowed_node_keys.clone();
                 let keep_home_eligible = eff_cfg.keep_session_home
@@ -1828,24 +1849,6 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
-                let retry_budget_exhausted = || {
-                    target_channel == TargetChannel::GeminiCrag
-                        && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
-                            started_at.elapsed().as_millis() as u64,
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_millis() as u64,
-                        )
-                };
-                // Resolve the real failure as terminal before logging a switch or taking
-                // another lease. This deadline only governs retries, never the first dispatch.
-                let retry_deadline = || {
-                    if retry_budget_exhausted() {
-                        Instant::now()
-                    } else {
-                        deadline
-                    }
-                };
                 let mut diagnostics = selection.clone();
                 let mut make_attempt_log = |diagnostics: &AttemptDiagnostics,
                                             upstream_status: Option<i32>,
@@ -1963,7 +1966,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -2100,69 +2103,66 @@ impl FailoverRunner {
                     }
                     break 'attempts;
                 }
-                // A switch or prompt preparation can consume the remaining budget. Abort
-                // the unused lease without reporting a transport failure against this node.
-                if total_hops > 1 && retry_budget_exhausted() {
-                    if let Some((guard, _)) = active_lease.take() {
-                        let _ = guard.release_aborted(Some("gemini_retry_budget_exhausted".into()));
-                    }
-                    if hop_in_slot == 1 && last_attempt_failure.is_some() {
-                        break 'attempts;
-                    }
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &CanonicalStreamError {
-                            code: CompactString::const_new("gateway_timeout"),
-                            message: format!(
-                                "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
-                            ),
-                            status: 504,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        },
-                    )));
-                }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
                 tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
                     ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
                     node = %node.node_key, lease = %acquired.lease_id);
-                let dispatched = match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    self.dispatch_built_attempt_with_sub_key(
-                        &mut diagnostics.hop_request_id,
-                        &ctx,
-                        &parsed_inbound,
-                        &draft,
-                        &slot_ctx,
-                        vm_rec.as_deref(),
-                        codex_response_owner,
-                        ep_rec.as_deref(),
-                        chosen_sub_key.as_ref(),
-                        &eff_cfg,
-                        &routing_snap.raw,
-                        effective_pre_session_id.as_deref(),
-                        acquired.stood_in,
-                        stable_epoch_generation,
-                        log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
-                        resolved_cache_ttl,
-                        &acquired.prompt_policy,
-                        turn_binding,
-                        turn_session.as_deref(),
-                        Some(deadline),
-                        Some(&mut inflight_guard),
-                    ),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(UpstreamStreamError::new(
+                let retry_budget_exhausted = target_channel == TargetChannel::GeminiCrag
+                    && total_hops > 1
+                    && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
+                        started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64,
+                    );
+                let dispatched = if retry_budget_exhausted {
+                    Err(UpstreamStreamError::new(
                         crate::error::UpstreamTransportKind::Timeout,
                         format!(
-                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
+                            "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
                         ),
                     )
-                    .into()),
+                    .into())
+                } else {
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        self.dispatch_built_attempt_with_sub_key(
+                            &mut diagnostics.hop_request_id,
+                            &ctx,
+                            &parsed_inbound,
+                            &draft,
+                            &slot_ctx,
+                            vm_rec.as_deref(),
+                            codex_response_owner,
+                            ep_rec.as_deref(),
+                            chosen_sub_key.as_ref(),
+                            &eff_cfg,
+                            &routing_snap.raw,
+                            effective_pre_session_id.as_deref(),
+                            acquired.stood_in,
+                            stable_epoch_generation,
+                            log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
+                            resolved_cache_ttl,
+                            &acquired.prompt_policy,
+                            turn_binding,
+                            turn_session.as_deref(),
+                            Some(deadline),
+                            Some(&mut inflight_guard),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Timeout,
+                            format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
+                            ),
+                        )
+                        .into()),
+                    }
                 };
 
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
@@ -2281,7 +2281,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    retry_deadline(),
+                                    deadline,
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -2513,25 +2513,30 @@ impl FailoverRunner {
                             }
                             let err_msg = e.to_string();
                             let err_lower = err_msg.to_ascii_lowercase();
-                            let (code, error_class) = if err_lower.contains("runtime_queue_full")
+                            let (code, error_class, status) = if err_lower
+                                .contains("runtime_queue_full")
                                 || err_lower.contains("slot_busy")
                                 || err_lower.contains("runtime_queue_timeout")
                             {
                                 (
                                     CompactString::const_new("runtime_queue_full"),
                                     ErrorClass::KernelBusy,
+                                    503,
                                 )
-                            } else if err_lower.contains("timed out")
+                            } else if e.is_timeout()
+                                || err_lower.contains("timed out")
                                 || err_lower.contains("timeout")
                             {
                                 (
                                     CompactString::const_new("upstream_timeout"),
                                     ErrorClass::Timeout,
+                                    504,
                                 )
                             } else {
                                 (
                                     CompactString::const_new("upstream_transport_error"),
                                     ErrorClass::Transport,
+                                    502,
                                 )
                             };
                             let pending = PendingAttemptFailure {
@@ -2539,7 +2544,7 @@ impl FailoverRunner {
                                 canonical: CanonicalStreamError {
                                     code,
                                     message: err_msg,
-                                    status: 502,
+                                    status,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 },
@@ -2573,7 +2578,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -3684,9 +3689,11 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                let allow_device_ban = verdict.reason
-                                    != "upstream:reasoning_extraction"
-                                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
+                                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                                    None,
+                                    Some(verdict.reason.as_str()),
+                                    recorded_ban.ban().map(|b| b.scope.as_str()),
+                                );
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -3697,6 +3704,10 @@ impl FailoverRunner {
                                     None,
                                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
                                     risk_platform,
+                                    gateway_store::canonical_principal_id(
+                                        &RiskPrincipal::for_api_key(&ctx.api_key, None, None, None),
+                                    )
+                                    .to_string(),
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -3734,7 +3745,13 @@ impl FailoverRunner {
                                             session_blocked,
                                             device_blocked,
                                         );
-                                    canonical.code = CompactString::const_new("refusal_guard");
+                                    canonical.code = CompactString::const_new(
+                                        if verdict.is_policy_refusal {
+                                            "refusal_guard"
+                                        } else {
+                                            "client_protocol_400_guard"
+                                        },
+                                    );
                                     canonical.message = gateway_risk::refusal_copy_for_protocol(
                                         client_msg,
                                         inbound_proto.as_str(),
@@ -3773,23 +3790,6 @@ impl FailoverRunner {
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
-                        } else if up_status == StatusCode::FORBIDDEN
-                            && matches!(
-                                target_channel,
-                                TargetChannel::CcNativeCrag
-                                    | TargetChannel::CcNativeShm
-                                    | TargetChannel::GoogleAiPlan
-                            )
-                            && class.error_class == ErrorClass::AuthError
-                            && matches!(
-                                class.reason.as_str(),
-                                "auth_dead" | "google_ai_plan_ineligible"
-                            )
-                            && !crate::quota_headers::is_proxy_edge_403(
-                                &err_text.to_ascii_lowercase(),
-                            )
-                        {
-                            crate::quota_headers::permission_403_code(&err_text)
                         } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
                         } else {
@@ -3851,7 +3851,7 @@ impl FailoverRunner {
                         has_backup_candidate,
                         &mut account_model_unsupported_nodes,
                         started_at,
-                        retry_deadline(),
+                        deadline,
                         &eff_cfg,
                         &mut home_same_account_retries,
                         &mut active_lease,
@@ -4155,11 +4155,12 @@ impl FailoverRunner {
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                 );
-                                push_pre_commit_auth_dead_telemetry(
+                                push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
                                     Some(hop_started_ms),
+                                    self.claude_auth_dead_hook.get(),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4183,7 +4184,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    retry_deadline(),
+                                    deadline,
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -4292,6 +4293,14 @@ impl FailoverRunner {
                                     ticket.commit(collected.usage);
                                 }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
+                            }
+                            if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                                self.gemini_system_prefix_affinity().record(
+                                    ctx.api_key.id.as_str(),
+                                    canon_model.as_str(),
+                                    sys_fp.as_str(),
+                                    session_id.as_str(),
+                                );
                             }
                             let rendered = self
                                 .finalize_collected_non_stream_response(
@@ -4469,12 +4478,23 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = stop_on_gemini_truncation(
-                                target_channel,
-                                err.code.as_str(),
-                                &node.node_key,
-                                &mut diagnostics,
-                            );
+                            let mut force_non_retryable = false;
+                            if target_channel == TargetChannel::GeminiCrag
+                                && err.code.as_str() == "upstream_truncated"
+                            {
+                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
+                                diagnostics.error_details.insert(
+                                    "truncated_message".to_owned(),
+                                    Value::String(truncate_utf8(&err.message, 512)),
+                                );
+                                diagnostics.error_details.insert(
+                                    "truncated_nodes_hit".to_owned(),
+                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
+                                );
+                                if gemini_truncated_nodes_hit.len() >= 2 {
+                                    force_non_retryable = true;
+                                }
+                            }
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -4548,11 +4568,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4578,7 +4599,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4846,6 +4867,8 @@ impl FailoverRunner {
                                                 ErrorClass::RateLimit429
                                                 | ErrorClass::QuotaExhausted => 429,
                                                 ErrorClass::Overloaded529 => 529,
+                                                ErrorClass::Timeout => 504,
+                                                ErrorClass::KernelBusy => 503,
                                                 _ => 502,
                                             },
                                         });
@@ -4923,11 +4946,12 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4951,7 +4975,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4995,17 +5019,23 @@ impl FailoverRunner {
 
                         if let Some(stream_err) = pre_commit_err {
                             cancel_state.reset_attempt_observed_billing();
+                            let error_class = stream_err.kind.as_error_class();
+                            let status = match error_class {
+                                ErrorClass::Timeout => 504,
+                                ErrorClass::KernelBusy => 503,
+                                _ => 502,
+                            };
                             let canonical = CanonicalStreamError {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
-                                status: 502,
+                                status,
                                 retryable: true,
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
                                 canonical,
-                                error_class: stream_err.kind.as_error_class(),
+                                error_class,
                                 retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
@@ -5040,7 +5070,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -5106,6 +5136,14 @@ impl FailoverRunner {
                             ticket.commit(self.auth_store().as_ref()).await;
                         }
                         let _ = lease_guard.commit();
+                        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                            self.gemini_system_prefix_affinity().record(
+                                ctx.api_key.id.as_str(),
+                                canon_model.as_str(),
+                                sys_fp.as_str(),
+                                session_id.as_str(),
+                            );
+                        }
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
                         let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
@@ -5403,12 +5441,23 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = stop_on_gemini_truncation(
-                                target_channel,
-                                err.code.as_str(),
-                                &node.node_key,
-                                &mut diagnostics,
-                            );
+                            let mut force_non_retryable = false;
+                            if target_channel == TargetChannel::GeminiCrag
+                                && err.code.as_str() == "upstream_truncated"
+                            {
+                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
+                                diagnostics.error_details.insert(
+                                    "truncated_message".to_owned(),
+                                    Value::String(truncate_utf8(&err.message, 512)),
+                                );
+                                diagnostics.error_details.insert(
+                                    "truncated_nodes_hit".to_owned(),
+                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
+                                );
+                                if gemini_truncated_nodes_hit.len() >= 2 {
+                                    force_non_retryable = true;
+                                }
+                            }
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -5505,11 +5554,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5535,7 +5585,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -5597,6 +5647,14 @@ impl FailoverRunner {
                         ticket.commit(self.auth_store().as_ref()).await;
                     }
                     let _ = lease_guard.commit();
+                    if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                        self.gemini_system_prefix_affinity().record(
+                            ctx.api_key.id.as_str(),
+                            canon_model.as_str(),
+                            sys_fp.as_str(),
+                            session_id.as_str(),
+                        );
+                    }
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");

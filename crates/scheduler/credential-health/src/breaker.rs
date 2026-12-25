@@ -93,36 +93,6 @@ impl FleetBreaker {
         self.platforms.get(&platform).is_some_and(|s| s.tripped)
     }
 
-    /// After recording a 403 escalation, protect the last member of a multi-account
-    /// pool even if the platform-wide minimum incident count has not been reached.
-    pub fn protect_pool<'a>(
-        &mut self,
-        platform: Platform,
-        node_key: &str,
-        members: impl Iterator<Item = &'a str>,
-        now_ms: u64,
-    ) -> bool {
-        let Some(state) = self.platforms.get_mut(&platform) else {
-            return false;
-        };
-        let mut includes_node = false;
-        let mut has_peer = false;
-        for key in members {
-            if key == node_key {
-                includes_node = true;
-            } else if state.incidents.contains_key(key) {
-                has_peer = true;
-            } else {
-                return false;
-            }
-        }
-        if includes_node && has_peer {
-            state.tripped = true;
-            state.tripped_at_ms = Some(now_ms);
-        }
-        state.tripped
-    }
-
     pub fn reset(&mut self, platform: Platform, _now_ms: u64) {
         if let Some(state) = self.platforms.get_mut(&platform) {
             state.tripped = false;
