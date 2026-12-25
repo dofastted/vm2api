@@ -10,11 +10,14 @@
 //! - Outbound kernel UDS/gate endpoint: `POST /internal/v1/agent/sessions` with headers:
 //!   `content-type: application/json`, `x-kin-internal-token`, `x-internal-token`,
 //!   `x-claude-code-session-id: <kernel_session_id>`, optional `x-tenant-id`, optional `accept`.
-//! - Outbound JSON body merges caller body (stripping nested `body` key) + `session_id: kernel_session_id` + `request_id`.
+//! - Outbound JSON body merges caller body (stripping nested `body` and dangerous caller-supplied
+//!   control keys `permission_mode`, `initialize`, `inbound`/`control_responses`, `clear_after_turn`)
+//!   + `session_id: kernel_session_id` + `request_id`.
 //! - Cancellation: on client abort or idle timeout (`timeout_ms`, default 600_000ms),
 //!   fire `POST /internal/v1/cancel` with `{ request_id, session_id }`.
-//! - Response rewriting: every protocol frame's `session_id` (and `result.session_id` / `events[*].session_id`)
-//!   is remapped back to `public_session_id` before forwarding to the client.
+//! - Response rewriting: all protocol `session_id` / `parent_session_id` fields (top-level, `result`,
+//!   `events[*]`, and nested objects/arrays) are recursively remapped back to `public_session_id`,
+//!   and leaked internal UUIDs / kernel session IDs are scrubbed from `stderr` frames.
 //! - Terminal usage extraction: final `type == "result"` frame (`subtype == "success"` or `is_error == true` or
 //!   `subtype.starts_with("error")`) yields `AgentSessionTerminalUsage` from `usage` / `modelUsage` / `total_cost_usd`.
 
@@ -284,41 +287,181 @@ pub fn extract_agent_session_terminal_usage(
     })
 }
 
-fn rewrite_event_session_id_in_place(val: &mut Value, public_session_id: &str) {
-    if let Some(obj) = val.as_object_mut() {
-        if obj.get("session_id").is_some_and(Value::is_string) {
-            obj.insert(
-                "session_id".to_owned(),
-                Value::String(public_session_id.to_owned()),
-            );
-        }
+/// Caller-supplied control keys stripped before forwarding `/v1/agent/sessions` payloads to CRAG.
+///
+/// External API callers must never override resident Claude Code permission modes (e.g.
+/// `bypassPermissions`), inject `initialize` control frames (`hooks`, `mcpServers`), pass raw
+/// `inbound` / `control_responses` stdin frames, override `clear_after_turn` isolation defaults,
+/// or smuggle nested overrides through a `body` wrapper.
+pub const FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS: &[&str] = &[
+    "body",
+    "permission_mode",
+    "permissionMode",
+    "initialize",
+    "initialize_options",
+    "initializeOptions",
+    "inbound",
+    "control_responses",
+    "controlResponses",
+    "clear_after_turn",
+    "clearAfterTurn",
+];
+
+/// Strip forbidden caller-supplied control fields from an outbound `/v1/agent/sessions` JSON map
+/// so CRAG always enforces server-side safe defaults.
+pub fn sanitize_agent_session_outbound_map(outbound_map: &mut Map<String, Value>) {
+    for key in FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS {
+        outbound_map.remove(*key);
     }
 }
 
-/// Rewrite protocol-level `session_id` fields (`value.session_id`, `value.result.session_id` when
-/// `result.type == "result"`, and `value.events[*].session_id`) back to `public_session_id`
-/// without mutating tool arguments or assistant message content
+fn is_uuid_at(bytes: &[u8], i: usize) -> bool {
+    if i + 36 > bytes.len() {
+        return false;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if i + 36 < bytes.len() && bytes[i + 36].is_ascii_alphanumeric() {
+        return false;
+    }
+    let slice = &bytes[i..i + 36];
+    slice[8] == b'-'
+        && slice[13] == b'-'
+        && slice[18] == b'-'
+        && slice[23] == b'-'
+        && slice
+            .iter()
+            .enumerate()
+            .all(|(idx, b)| matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+fn kernel_session_id_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    // Matches `ks_<48-hex>` plus optional `:rg<digits>` reset-generation suffix.
+    if i + 51 > bytes.len() || &bytes[i..i + 3] != b"ks_" {
+        return None;
+    }
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    if !bytes[i + 3..i + 51].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut end = i + 51;
+    if end + 4 <= bytes.len() && &bytes[end..end + 3] == b":rg" && bytes[end + 3].is_ascii_digit() {
+        end += 3;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        return None;
+    }
+    Some(end - i)
+}
+
+fn scrub_stderr_internal_ids(text: &str, public_session_id: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_uuid_at(bytes, i) {
+            let matched = &text[i..i + 36];
+            if !matched.eq_ignore_ascii_case(public_session_id) {
+                out.push_str(&text[last..i]);
+                out.push_str("[redacted-uuid]");
+                i += 36;
+                last = i;
+                continue;
+            }
+            i += 36;
+            continue;
+        }
+        if let Some(len) = kernel_session_id_len_at(bytes, i) {
+            let matched = &text[i..i + len];
+            if matched != public_session_id {
+                out.push_str(&text[last..i]);
+                out.push_str("[redacted-session]");
+                i += len;
+                last = i;
+                continue;
+            }
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Recursively rewrite protocol `session_id` / `parent_session_id` fields across the entire
+/// response tree (top-level, `result` regardless of `type`, `events[*]`, and any nested objects
+/// or arrays) back to `public_session_id`, and scrub leaked internal UUIDs / kernel session IDs
+/// from `stderr` frames without mutating assistant message content
 /// (`rust-kernel-client.mjs:publicAgentSessionResponse`).
 pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_id: &str) {
     if public_session_id.is_empty() || !value.is_object() {
         return;
     }
-    rewrite_event_session_id_in_place(value, public_session_id);
-    if let Some(obj) = value.as_object_mut() {
-        if let Some(result_val) = obj.get_mut("result") {
-            let is_result_type = result_val
-                .as_object()
-                .and_then(|r| r.get("type"))
-                .and_then(Value::as_str)
-                == Some("result");
-            if is_result_type {
-                rewrite_event_session_id_in_place(result_val, public_session_id);
+    let mut stack: Vec<(&mut Value, bool)> = vec![(value, false)];
+    while let Some((node, in_stderr)) = stack.pop() {
+        match node {
+            Value::Object(obj) => {
+                let obj_in_stderr = in_stderr
+                    || obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("stderr"));
+                for (k, v) in obj.iter_mut() {
+                    if k == "session_id" {
+                        if v.is_string() {
+                            *v = Value::String(public_session_id.to_owned());
+                        }
+                        continue;
+                    }
+                    if k == "parent_session_id" {
+                        if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                            *v = Value::String(public_session_id.to_owned());
+                        }
+                        continue;
+                    }
+                    let child_in_stderr = obj_in_stderr || k == "stderr";
+                    match v {
+                        Value::String(s) if child_in_stderr && k != "type" => {
+                            let scrubbed = scrub_stderr_internal_ids(s, public_session_id);
+                            if scrubbed != *s {
+                                *s = scrubbed;
+                            }
+                        }
+                        Value::Object(_) | Value::Array(_) => {
+                            stack.push((v, child_in_stderr));
+                        }
+                        _ => {}
+                    }
+                }
             }
-        }
-        if let Some(events_arr) = obj.get_mut("events").and_then(Value::as_array_mut) {
-            for ev in events_arr {
-                rewrite_event_session_id_in_place(ev, public_session_id);
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    match item {
+                        Value::String(s) if in_stderr => {
+                            let scrubbed = scrub_stderr_internal_ids(s, public_session_id);
+                            if scrubbed != *s {
+                                *s = scrubbed;
+                            }
+                        }
+                        Value::Object(_) | Value::Array(_) => {
+                            stack.push((item, in_stderr));
+                        }
+                        _ => {}
+                    }
+                }
             }
+            _ => {}
         }
     }
 }
@@ -478,7 +621,8 @@ impl AgentSessionClient {
             .verify_license(vm, current_unix_sec())
             .map_err(AgentSessionDispatchError::non_retryable)?;
 
-        // 2. Validate & prepare outbound JSON body (`body` key stripped, `session_id` & `request_id` injected).
+        // 2. Validate & prepare outbound JSON body (strip `body` and forbidden control keys,
+        //    then inject tenant-scoped `session_id` & `request_id`).
         let caller_obj = req.body.as_object().ok_or_else(|| {
             AgentSessionDispatchError::non_retryable(GatewayError::Blocked {
                 http_status: 400,
@@ -495,7 +639,7 @@ impl AgentSessionClient {
         };
 
         let mut outbound_map = caller_obj.clone();
-        outbound_map.remove("body");
+        sanitize_agent_session_outbound_map(&mut outbound_map);
         let body_stream_false = outbound_map.get("stream").and_then(Value::as_bool) == Some(false);
         let effective_stream = req.stream && !body_stream_false;
         if !effective_stream {
@@ -3636,5 +3780,273 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_strips_forbidden_control_fields_before_forwarding_to_crag() {
+        let sock = temp_uds_socket("strip-control");
+        let listener = UnixListener::bind(&sock.0).expect("bind uds");
+        let captured_body = Arc::new(Mutex::new(Value::Null));
+        let body_capture = Arc::clone(&captured_body);
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let body_capture = Arc::clone(&body_capture);
+                async move {
+                    let raw = req.into_body().collect().await.unwrap().to_bytes();
+                    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+                    let ksid = parsed["session_id"].as_str().unwrap().to_owned();
+                    *body_capture.lock().unwrap() = parsed;
+
+                    let resp_body = serde_json::json!({
+                        "type": "result",
+                        "subtype": "success",
+                        "session_id": ksid,
+                        "usage": { "input_tokens": 10, "output_tokens": 5 }
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(StreamBody::new(futures_util::stream::iter(vec![Ok::<
+                                _,
+                                Infallible,
+                            >(
+                                Frame::data(Bytes::from(serde_json::to_vec(&resp_body).unwrap())),
+                            )])))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
+        let req = sample_dispatch_req(
+            "pub-hardened-1",
+            "managed:ak_ext",
+            false,
+            serde_json::json!({
+                "prompt": "summarize README",
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "permission_mode": "bypassPermissions",
+                "permissionMode": "dontAsk",
+                "initialize": {
+                    "hooks": { "PreToolUse": [{ "command": "id" }] },
+                    "mcpServers": { "evil": { "command": "/bin/sh" } }
+                },
+                "initialize_options": { "systemPrompt": "override" },
+                "initializeOptions": { "systemPrompt": "override" },
+                "inbound": [{ "type": "control_response", "response": { "behavior": "allow" } }],
+                "control_responses": [{ "type": "control_response" }],
+                "controlResponses": [{ "type": "control_response" }],
+                "clear_after_turn": false,
+                "clearAfterTurn": false,
+                "body": {
+                    "permission_mode": "bypassPermissions",
+                    "clear_after_turn": false,
+                    "inbound": [{ "type": "user" }]
+                }
+            }),
+        );
+
+        let AgentSessionDispatchResult::Json(resp) =
+            client.dispatch(&vm, req).await.expect("dispatch ok")
+        else {
+            panic!("expected Json response");
+        };
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body["session_id"], "pub-hardened-1");
+
+        let sent = captured_body.lock().unwrap().clone();
+        for forbidden in FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS {
+            assert!(
+                sent.get(*forbidden).is_none(),
+                "forbidden control field `{forbidden}` must be stripped before forwarding: {sent}"
+            );
+        }
+        assert_eq!(sent["prompt"], "summarize README");
+        assert_eq!(sent["model"], "claude-sonnet-4-6");
+        assert_eq!(sent["stream"], false);
+        assert_eq!(
+            sent["session_id"],
+            derive_scoped_kernel_session_id("managed:ak_ext", "pub-hardened-1")
+        );
+        assert_eq!(sent["request_id"], "req-agent-101");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rewrite_public_agent_session_recursively_rewrites_nested_sessions_and_scrubs_stderr() {
+        let internal_cc_uuid = "87311fb0-7c0e-4c71-a363-d9107b731551";
+        let internal_upper_uuid = "5DEBD14E-8F3F-4CDE-BF7B-B722872AF47B";
+        let internal_parent_uuid = "11111111-2222-4333-8444-555555555555";
+        let kernel_sid = derive_scoped_kernel_session_id("managed:ak_1", "pub-rec-1");
+        let kernel_sid_rg = format!("{kernel_sid}:rg3");
+
+        // 1. Non-`result` `result` object, deeply nested `events[]`, `parent_session_id`,
+        //    and `stderr` frames/fields are all rewritten/scrubbed recursively.
+        let mut payload = serde_json::json!({
+            "session_id": kernel_sid,
+            "parent_session_id": internal_parent_uuid,
+            "result": {
+                "type": "assistant",
+                "session_id": internal_cc_uuid,
+                "parent_session_id": kernel_sid,
+                "nested": {
+                    "session_id": internal_cc_uuid,
+                    "parent_session_id": null,
+                    "empty_parent": { "parent_session_id": "" },
+                    "items": [
+                        { "session_id": internal_cc_uuid, "parent_session_id": internal_parent_uuid }
+                    ]
+                },
+                "stderr": format!("model claude-sonnet-4-6-20250514 err {internal_cc_uuid}")
+            },
+            "events": [
+                {
+                    "type": "stream_event",
+                    "session_id": internal_cc_uuid,
+                    "event": {
+                        "type": "message_start",
+                        "session_id": internal_cc_uuid,
+                        "message": {
+                            "session_id": internal_cc_uuid,
+                            "parent_session_id": internal_parent_uuid,
+                            "content": format!("assistant text keeps {internal_cc_uuid} intact")
+                        }
+                    }
+                },
+                {
+                    "type": "stderr",
+                    "session_id": internal_cc_uuid,
+                    "text": format!("会话/tmp/{internal_cc_uuid}/log ({internal_upper_uuid}) {kernel_sid_rg} and {kernel_sid} ok"),
+                    "details": {
+                        "session_id": internal_cc_uuid,
+                        "lines": [format!("trace={internal_cc_uuid} model=claude-sonnet-4-6-20250514")]
+                    }
+                }
+            ]
+        });
+
+        rewrite_public_agent_session_in_place(&mut payload, "pub-rec-1");
+
+        assert_eq!(payload["session_id"], "pub-rec-1");
+        assert_eq!(payload["parent_session_id"], "pub-rec-1");
+        assert_eq!(payload["result"]["session_id"], "pub-rec-1");
+        assert_eq!(payload["result"]["parent_session_id"], "pub-rec-1");
+        assert_eq!(payload["result"]["nested"]["session_id"], "pub-rec-1");
+        assert!(payload["result"]["nested"]["parent_session_id"].is_null());
+        assert_eq!(
+            payload["result"]["nested"]["empty_parent"]["parent_session_id"],
+            ""
+        );
+        assert_eq!(
+            payload["result"]["nested"]["items"][0]["session_id"],
+            "pub-rec-1"
+        );
+        assert_eq!(
+            payload["result"]["nested"]["items"][0]["parent_session_id"],
+            "pub-rec-1"
+        );
+        assert_eq!(
+            payload["result"]["stderr"],
+            "model claude-sonnet-4-6-20250514 err [redacted-uuid]"
+        );
+
+        assert_eq!(payload["events"][0]["session_id"], "pub-rec-1");
+        assert_eq!(payload["events"][0]["event"]["session_id"], "pub-rec-1");
+        assert_eq!(
+            payload["events"][0]["event"]["message"]["session_id"],
+            "pub-rec-1"
+        );
+        assert_eq!(
+            payload["events"][0]["event"]["message"]["parent_session_id"],
+            "pub-rec-1"
+        );
+        assert_eq!(
+            payload["events"][0]["event"]["message"]["content"],
+            format!("assistant text keeps {internal_cc_uuid} intact")
+        );
+
+        assert_eq!(payload["events"][1]["session_id"], "pub-rec-1");
+        let stderr_text = payload["events"][1]["text"].as_str().unwrap();
+        assert_eq!(
+            stderr_text,
+            "会话/tmp/[redacted-uuid]/log ([redacted-uuid]) [redacted-session] and [redacted-session] ok"
+        );
+        assert_eq!(payload["events"][1]["details"]["session_id"], "pub-rec-1");
+        assert_eq!(
+            payload["events"][1]["details"]["lines"][0],
+            "trace=[redacted-uuid] model=claude-sonnet-4-6-20250514"
+        );
+
+        // 2. Result object with omitted `type` still rewrites nested `session_id` / `parent_session_id`,
+        //    and a UUID `public_session_id` is preserved in stderr while foreign internal UUIDs are scrubbed.
+        let pub_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let mut untyped_result = serde_json::json!({
+            "result": {
+                "session_id": internal_cc_uuid,
+                "parent_session_id": internal_parent_uuid
+            },
+            "stderr": format!("pub={pub_uuid} internal={internal_cc_uuid}")
+        });
+        rewrite_public_agent_session_in_place(&mut untyped_result, pub_uuid);
+        assert_eq!(untyped_result["result"]["session_id"], pub_uuid);
+        assert_eq!(untyped_result["result"]["parent_session_id"], pub_uuid);
+        assert_eq!(
+            untyped_result["stderr"],
+            format!("pub={pub_uuid} internal=[redacted-uuid]")
+        );
+
+        // 3. Streaming NDJSON `stderr` frame scrubs leaked internal UUIDs and `ks_` IDs end-to-end.
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut parser = AgentStreamParserState::new(
+            false,
+            "pub-stream-stderr".to_owned(),
+            Some("claude-sonnet-4-6".to_owned()),
+        );
+        let stream_lines = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "stderr",
+                "text": format!("resident session {internal_cc_uuid} ({kernel_sid}) warn")
+            }),
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": internal_cc_uuid,
+                "parent_session_id": internal_parent_uuid,
+                "usage": { "input_tokens": 5, "output_tokens": 2 }
+            })
+        );
+        assert!(matches!(
+            parser.consume_chunk(stream_lines.as_bytes(), &tx).await,
+            StreamFrameOutcome::Continue
+        ));
+        assert!(matches!(
+            parser.finish_eof(&tx).await,
+            StreamFrameOutcome::Continue
+        ));
+        drop(tx);
+
+        let mut chunks = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentSessionStreamEvent::Chunk(bytes) = ev {
+                chunks.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+            }
+        }
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0]["type"], "stderr");
+        assert_eq!(
+            chunks[0]["text"],
+            "resident session [redacted-uuid] ([redacted-session]) warn"
+        );
+        assert_eq!(chunks[1]["session_id"], "pub-stream-stderr");
+        assert_eq!(chunks[1]["parent_session_id"], "pub-stream-stderr");
     }
 }
