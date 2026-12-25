@@ -201,12 +201,6 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.skip_session_gate 必须是布尔",
         ));
     }
-    if codex.contains_key("official_passthrough") && !is_bool(codex.get("official_passthrough")) {
-        return Err(bad(
-            "invalid_codex_passthrough",
-            "codex.official_passthrough 必须是布尔",
-        ));
-    }
     if codex.contains_key("websocket") {
         validate_enabled_toggle(
             codex.get("websocket"),
@@ -233,7 +227,7 @@ pub fn websocket(body: &Value) -> VResult {
         if t.is_empty() || (!t.eq_ignore_ascii_case("auto") && !is_codex_semver3(t)) {
             return Err(bad(
                 "invalid_catalog_client_version",
-                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.170.0 / v0.170.0）",
+                "codex.catalog_client_version 必须是 auto 或语义版本号（例如 0.180.0 / v0.180.0）",
             ));
         }
     }
@@ -322,24 +316,6 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
-                "max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=256.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.max_concurrency must be between 1 and 256",
-                        ));
-                    }
-                }
-                "account_max_concurrency" => {
-                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=1024.0).contains(&n));
-                    if !ok {
-                        return Err(bad(
-                            "invalid_codex_quota",
-                            "codex.quota.account_max_concurrency must be between 1 and 1024",
-                        ));
-                    }
-                }
                 "max_rpm" => {
                     let ok = matches!(int_of(Some(v)), Some(n) if (0.0..=1_000_000.0).contains(&n));
                     if !ok {
@@ -375,6 +351,43 @@ pub fn websocket(body: &Value) -> VResult {
             ));
         }
     }
+    let validate_limits = |field: &str, code: &str, allowed: &[&str]| -> VResult {
+        let Some(raw) = codex.get(field) else {
+            return Ok(());
+        };
+        let Some(obj) = plain_object(Some(raw)) else {
+            return Err(bad(code, format!("codex.{field} 必须是对象")));
+        };
+        for (k, v) in obj {
+            if !allowed.contains(&k.as_str()) {
+                return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
+            }
+            if !v.is_u64() {
+                return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
+            }
+        }
+        Ok(())
+    };
+    validate_limits(
+        "ws_limits",
+        "invalid_codex_ws_limits",
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    )?;
+    validate_limits(
+        "ingress_limits",
+        "invalid_codex_ingress_limits",
+        &["requests", "body_mib", "images"],
+    )?;
     Ok(())
 }
 

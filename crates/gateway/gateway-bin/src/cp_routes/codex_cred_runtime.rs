@@ -1910,10 +1910,10 @@ impl GatewaySlotCredRuntime {
         let has_refresh = !refresh_token.is_empty();
         let global_quota =
             normalize_openai_quota_policy(routing_cur.get("codex").and_then(|c| c.get("quota")));
-        let global_max_concurrency = global_quota
-            .get("max_concurrency")
-            .and_then(Value::as_f64)
-            .unwrap_or(2.0);
+        let global_max_concurrency = vm2_core::routing::capacity::row(&routing_cur, "openai_plus")
+            ["max_concurrency"]
+            .as_f64()
+            .unwrap_or(3.0);
         let global_max_rpm = global_quota
             .get("max_rpm")
             .and_then(Value::as_f64)

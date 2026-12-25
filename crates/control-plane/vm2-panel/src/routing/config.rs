@@ -479,27 +479,69 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    json!({
-        "enabled": g("enabled") != Some(&Value::Bool(false)),
-        "skip_session_gate": g("skip_session_gate") == Some(&Value::Bool(true)),
-        "official_passthrough": g("official_passthrough") != Some(&Value::Bool(false)),
-        "catalog_client_version": catalog_ver,
-        "user_agent": ua,
-        "upstream_transport": transport,
-        "websocket": norm_toggle(g("websocket"), true),
-        "client_features": norm_toggle(g("client_features"), false),
-        "analytics": norm_toggle(g("analytics"), false),
-        "protocols": Value::Object(protocols),
-        "convert": {
+    let norm_limits = |raw: Js<'_>, allowed: &[&str]| -> Option<Obj> {
+        let map = plain_object(raw)?;
+        let mut out = Obj::new();
+        for &key in allowed {
+            if let Some(val) = map.get(key).and_then(Value::as_u64) {
+                out.insert(key.into(), json!(val));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let ws_limits = norm_limits(
+        g("ws_limits"),
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    );
+    let ingress_limits = norm_limits(g("ingress_limits"), &["requests", "body_mib", "images"]);
+
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "enabled".into(),
+        Value::Bool(g("enabled") != Some(&Value::Bool(false))),
+    );
+    out.insert(
+        "skip_session_gate".into(),
+        Value::Bool(g("skip_session_gate") == Some(&Value::Bool(true))),
+    );
+    out.insert("catalog_client_version".into(), json!(catalog_ver));
+    out.insert("user_agent".into(), json!(ua));
+    out.insert("upstream_transport".into(), json!(transport));
+    out.insert("websocket".into(), norm_toggle(g("websocket"), true));
+    out.insert(
+        "client_features".into(),
+        norm_toggle(g("client_features"), false),
+    );
+    out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert("protocols".into(), Value::Object(protocols));
+    out.insert(
+        "convert".into(),
+        json!({
             "chat_to_codex": prop(conv, "chat_to_codex") != Some(&Value::Bool(false)),
             "completions_to_codex": prop(conv, "completions_to_codex") != Some(&Value::Bool(false)),
-            "anthropic_to_codex": prop(conv, "anthropic_to_codex") == Some(&Value::Bool(true)),
-        },
-        "clients": Value::Object(clients),
-        "pool": { "strategy": strategy },
-        "quota": quota,
-        "model_mappings": model_mappings,
-    })
+        }),
+    );
+    out.insert("clients".into(), Value::Object(clients));
+    out.insert("pool".into(), json!({ "strategy": strategy }));
+    out.insert("quota".into(), quota);
+    out.insert("model_mappings".into(), model_mappings);
+    if let Some(ws) = ws_limits {
+        out.insert("ws_limits".into(), Value::Object(ws));
+    }
+    if let Some(ing) = ingress_limits {
+        out.insert("ingress_limits".into(), Value::Object(ing));
+    }
+    Value::Object(out)
 }
 
 /// Merge a validated `codex` routing patch into the existing `codex` section.
@@ -520,6 +562,8 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
                 | "clients"
                 | "pool"
                 | "quota"
+                | "ws_limits"
+                | "ingress_limits"
         ) && plain_object(Some(v)).is_some()
         {
             let merged = merge2(base.get(k), Some(v));

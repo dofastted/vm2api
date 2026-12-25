@@ -641,7 +641,10 @@ impl FailoverRunner {
 
         // A disabled legacy converter must reject even a probe-shaped prompt.
         let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
-            && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
+            && !crate::routing_gates::codex_conversion_enabled(
+                &routing_snap.raw,
+                "openai.completions",
+            );
         // Step 1c1d: When the target vendor enables cached probes, short-circuit them
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
