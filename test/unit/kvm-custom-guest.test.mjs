@@ -468,16 +468,13 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
     buildScript,
     /ln -sfn \/opt\/kin\/store\/bin\/kin-oauth-auth "\$\{ROOTFS_DIR\}\/usr\/local\/bin\/kin-oauth-auth"/,
   )
-  assert.match(
-    buildScript,
-    /ln -sfn \/opt\/kin\/store\/bin\/kin-worker "\$\{ROOTFS_DIR\}\/usr\/local\/bin\/kin-worker"/,
-  )
+  assert.doesNotMatch(buildScript, /kin-worker/)
   assert.match(buildScript, /home\/kincli\/\.claude/)
   assert.match(buildScript, /etc\/resolv\.conf/)
   assert.match(buildScript, /etc\/hosts/)
 
   // Stage a synthetic EROFS rootfs containing kin-guest-init + kin-slot-agent + kin-kernel-relay + sshd_config.kin
-  // + /usr/local/bin/{claude,kin-oauth-auth,kin-worker} symlinks + managed-settings.json + /etc/hosts placeholder
+  // + /usr/local/bin/{claude,kin-oauth-auth} symlinks + managed-settings.json + /etc/hosts placeholder
   // and verify tools/os-image/verify-os-image-secrets.mjs passes with 0 violations.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-erofs-secret-gate-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
@@ -497,7 +494,6 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   fs.copyFileSync(SSHD_CONFIG, path.join(rootfs, 'etc', 'ssh', 'sshd_config.kin'))
   fs.symlinkSync('/opt/kin/store/claude/current', path.join(rootfs, 'usr', 'local', 'bin', 'claude'))
   fs.symlinkSync('/opt/kin/store/bin/kin-oauth-auth', path.join(rootfs, 'usr', 'local', 'bin', 'kin-oauth-auth'))
-  fs.symlinkSync('/opt/kin/store/bin/kin-worker', path.join(rootfs, 'usr', 'local', 'bin', 'kin-worker'))
   fs.copyFileSync(
     path.join(REPO_ROOT, 'docker', 'kin-os', 'debian-13', 'managed-settings.json'),
     path.join(rootfs, 'etc', 'claude-code', 'managed-settings.json'),

@@ -18,7 +18,6 @@ services:
       dockerfile: deploy/Dockerfile.arm64-control
     environment:
       HOST: ${VM2API_BIND_HOST:-127.0.0.1}
-      KIN_CLUSTER_WORKER_BIN: /opt/vm2api/cluster-bin-amd64/kin-worker
     volumes:
       # Keep native runtime helpers out of the repository's amd64 bin/ assets.
       - ./.local/arm64/vms:/opt/vm2api/vms

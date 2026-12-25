@@ -75,7 +75,7 @@
 
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
-- **二进制与数据面**：预编译组件的版本与校验值以 [`deploy/payload.json`](deploy/payload.json) 为准。控制面是单个 Rust 进程 `kin-gateway`（源码在 [`crates/`](crates/)），调度器内嵌在进程里。出口代理是 Rust `kin-proxy`，虚拟机、Google 宿主和集群节点都用它（安装包里沿用文件名 `kin-egress`）。只做面板升级时 Google 宿主不会更新，要在宿主机执行 `install.sh prepare-gemini`。Go `worker/`（`kin-worker`、`kin-slot-gate`）仍在使用。Node 控制面已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
+- **二进制与数据面**：预编译组件的版本与校验值以 [`deploy/payload.json`](deploy/payload.json) 为准。控制面是单个 Rust 进程 `kin-gateway`（源码在 [`crates/`](crates/)），调度器内嵌在进程里。出口代理是 Rust `kin-proxy`，虚拟机、Google 宿主和集群节点都用它（安装包里沿用文件名 `kin-egress`）。只做面板升级时 Google 宿主不会更新，要在宿主机执行 `install.sh prepare-gemini`。仓库已无 Go 模块：自己维护的程序只有 Rust `kin-gateway` 和 `kin-proxy`。Node 控制面已从主线删除，只保留在 `legacy-node` 分支，见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
 - **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + 官方原版 Antigravity CLI `1.6.0` 新安装基线，按载荷 `manifest.json` 自动对齐/升级 `agy`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/{generations,edits}` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
 - **PostgreSQL + Redis 多级缓存**：`deploy/install-pg.sh` 一键安装 PostgreSQL 18 + Redis 8 L2 缓存。**新版不能直接从 SQLite 迁移**：还在用 SQLite 的部署要先升到 v2.0.251 完成迁移，再升到最新版，步骤见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 → 对应厂牌 → 脱敏（例如 `/console/#/settings/anthropic-redaction`）可配置凭据、个人信息与自定义规则；默认关闭。脱敏由网关自身完成，不需要额外的本机组件。
@@ -296,7 +296,7 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
-- **Binaries and data plane**: prebuilt component versions and checksums are pinned in [`deploy/payload.json`](deploy/payload.json). The control plane is a single Rust process, `kin-gateway` (sources in [`crates/`](crates/)), with the scheduler embedded. Egress is the Rust `kin-proxy` for slots, the Gemini host and cluster nodes (the payload keeps the file name `kin-egress`). A panel upgrade does not update the Gemini host: run `install.sh prepare-gemini` on it. The Go `worker/` module (`kin-worker`, `kin-slot-gate`) remains in use. The Node control plane has been removed from the main line and lives only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
+- **Binaries and data plane**: prebuilt component versions and checksums are pinned in [`deploy/payload.json`](deploy/payload.json). The control plane is a single Rust process, `kin-gateway` (sources in [`crates/`](crates/)), with the scheduler embedded. Egress is the Rust `kin-proxy` for slots, the Gemini host and cluster nodes (the payload keeps the file name `kin-egress`). A panel upgrade does not update the Gemini host: run `install.sh prepare-gemini` on it. The repository no longer has any Go module: the programs maintained here are the Rust `kin-gateway` and `kin-proxy`. The Node control plane has been removed from the main line and lives only on the `legacy-node` branch—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
 - **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + stock unmodified Antigravity CLI `1.6.0` default with payload-manifest-driven automatic `agy` upgrades; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/{generations,edits}`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
 - **PostgreSQL + Redis multi-tier cache**: one-line install of PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`. **Current releases cannot migrate from SQLite directly**: upgrade a SQLite install to v2.0.251 first, finish the migration there, then upgrade to the latest release—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → vendor → 脱敏 (Redaction), e.g. `/console/#/settings/anthropic-redaction`. Off by default; redaction runs inside the gateway and needs no extra local helper.
@@ -419,7 +419,7 @@ VM 页「总计」按当前账号累计本平台已记录的官方价费用和 t
 
 **提 PR 前先确认目标分支（base）是 `dev`。** 功能与修复 PR 一律指向 `dev`，分支从 `origin/dev` 切出；`main` 只接受 `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。base 选错不用重开 PR，在 PR 页面标题下方的 base 下拉框改成 `dev` 即可。分支、工作树与发版流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10、Go 1.26 和 Rust 1.98.0。主线已全部切换至 Rust（`crates/`），日常验证按改动模块局部运行，完整回归按需触发。
+CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10 和 Rust 1.98.0。主线已全部切换至 Rust（`crates/`），日常验证按改动模块局部运行，完整回归按需触发。
 
 先按需安装依赖：后端 `npm ci`，前端 `pnpm -C web install --frozen-lockfile`。以下命令均在仓库根目录执行：
 
@@ -437,11 +437,11 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
 
 - 后端改动运行脚本语法检查、契约门禁和 `test/unit/` 整个目录；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。
-- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）改动运行 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 `test/deploy` 单测。
+- `crates/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；打包相关改动才下载和校验完整 pinned payload、执行 `test/deploy` 单测。
 - 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
 - 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
 
-需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、`worker` Go 测试、Rust workspace 检查（fmt、clippy、测试、构建）、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
+需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、Rust workspace 检查（fmt、clippy、测试、构建）、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
 
 
 `test:repo` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
@@ -458,7 +458,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/s
 
 `test:repo` 本地默认并行：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。
 
-`npm test` 执行 Rust 主线测试（`npm run test:rust`）与 `npm run test:repo`；`npm run test:all` 执行 `test:repo` 和 `npm run test:go`（`worker`）。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
+`npm test` 执行 Rust 主线测试（`npm run test:rust`）与 `npm run test:repo`；`npm run test:all` 执行 `test:repo`。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
 
 Open pull requests against `dev`, branched from `origin/dev`; `main` only takes release PRs from `dev` or `hotfix/<slug>`. If you opened one against `main`, switch the base with the dropdown — no need to reopen. Daily CI runs core tests plus added or modified test files for affected components. Full regression and formatting checks are available with `full=true`; native ARM packaging is enabled separately with `arm64=true`.
 
