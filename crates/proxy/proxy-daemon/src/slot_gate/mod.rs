@@ -134,7 +134,8 @@ impl SlotGate {
         .await;
         if let Err(e) = spliced {
             warn!(error = %e, "slotgate splice");
-            // Both sides close on an error; the client still gets `close_notify`.
+            // Both sides close on an error: the slot first, then `close_notify`.
+            drop(target);
             let _ = tokio::time::timeout(PREFACE_TIMEOUT, client.shutdown()).await;
         }
     }
