@@ -515,12 +515,79 @@ fn google_ai_plan_mask_follows_final_system_rewrite() {
                     .unwrap_or_default(),
                 replacement
             );
-            assert_eq!((hide, mask), (None, None));
-        } else {
-            assert_eq!(hide.unwrap().cache_hide, 5);
-            assert_eq!(mask.unwrap().targets, [original]);
         }
+        let mut expected = Vec::new();
+        if mode != Override {
+            expected.push(original);
+        }
+        if mode != Passthrough && !replacement.is_empty() {
+            expected.push(replacement);
+        }
+        let chars = expected
+            .iter()
+            .map(|s| s.encode_utf16().count())
+            .sum::<usize>();
+        assert_eq!(
+            hide.map_or(0, |h| h.cache_hide),
+            (chars as f64 / 4.2) as u64
+        );
+        assert_eq!(mask.map(|m| m.targets).unwrap_or_default(), expected);
     }
+}
+
+#[test]
+fn gemini_kernel_report_replaces_the_attempt_audit_and_requires_negotiation() {
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    let mut draft = prompt_draft("SYN_CALLER");
+    GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(
+        &json!({"compatibility":{
+            "craggemini_system_prompt":"gateway injected rule",
+            "craggemini_system_placement":"system_prompt_append"
+        }}),
+    ))
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let decoder =
+        || GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(draft.id_map.clone());
+    let mut events = Vec::new();
+    let report = json!({"v":1,"steps":1,"caller":"SYN_CALLER", "segments":["SYN_ID", "<user_rules>\nSYN_RULE\n</user_rules>"]});
+    let mut untrusted = decoder();
+    untrusted
+        .decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+        .unwrap();
+    assert!(events.is_empty() && untrusted.kernel_prompt_audit().is_none());
+    let mut dec = decoder();
+    dec.expect_kernel_prompt_mask(&draft, &outbound.payload, true);
+    for (step, expected_tokens) in [(1, 9), (2, 19)] {
+        let mut current = report.clone();
+        current["steps"] = step.into();
+        dec.decode_chunk(Some("kin_prompt_mask"), &current.to_string(), &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+        let (hide, mask) = dec.kernel_prompt_audit().unwrap();
+        assert_eq!(hide.unwrap().cache_hide, expected_tokens);
+        let visible = mask_persona_response_text(
+            "SYN_ID SYN_RULE SYN_CALLER gateway injected rule",
+            mask.unwrap(),
+        )
+        .0;
+        assert!(!visible.contains("SYN_ID") && !visible.contains("SYN_RULE"));
+        assert!(visible.contains("SYN_CALLER gateway injected rule"));
+    }
+    assert!(
+        dec.decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+            .is_err()
+    );
+    let mut fresh = decoder();
+    fresh.expect_kernel_prompt_mask(&draft, &outbound.payload, false);
+    let body = json!({"kin_prompt_mask":{"v":1,"steps":1,"caller":"gateway injected rule\nSYN_CALLER","segments":["SYN_ID"]},"usageMetadata":{"promptTokenCount":50}});
+    fresh
+        .decode_chunk(None, &body.to_string(), &mut events)
+        .unwrap();
+    let (hide, mask) = fresh.kernel_prompt_audit().unwrap();
+    assert_eq!(hide.unwrap().cache_hide, 6);
+    assert_eq!(mask.unwrap().targets, ["gateway injected rule", "SYN_ID"]);
 }
 
 #[test]
@@ -646,12 +713,9 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
         );
         assert_eq!(slot.persona_preset.as_deref(), Some("zero"));
         assert_eq!(slot.official_passthrough, pass);
-        assert_eq!(
-            request_prep::resolve_effective_gemini_prompt_mask_enabled(
-                &slot, official, &policy, None, &routing
-            ),
-            !pass
-        );
+        assert!(request_prep::resolve_effective_gemini_prompt_mask_enabled(
+            &slot, &policy, None, &routing
+        ));
         let mut req = (*prompt_draft("").shared_base()).as_ref().clone();
         if official {
             req.facts.client_origin = ClientOrigin::AgyCli { version: None };
@@ -661,6 +725,7 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
             .sanitize(&mut draft, &slot)
             .unwrap();
         assert_eq!(draft.directives()[0].text.contains("Cursor"), pass);
+        assert_eq!(draft.gateway_injected_system_indices, [0]);
     }
 }
 
@@ -2343,7 +2408,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2358,7 +2422,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 
     // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
     // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_rate_limited` + Retry-After, dev `client_canonical` wording).
+    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -2465,17 +2529,16 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-        panic!("expected Immediate 429 pool_rate_limited after 2 MODEL_CAPACITY_EXHAUSTED nodes");
+        panic!("expected Immediate 429 pool_overloaded after 2 MODEL_CAPACITY_EXHAUSTED nodes");
     };
     assert_eq!(resp2.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(resp2.headers.contains_key(http::header::RETRY_AFTER));
     assert!(
-        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_RATE_LIMITED_MESSAGE),
+        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_BUSY_MESSAGE),
         "unexpected Gemini pool 429 body: {}",
         String::from_utf8_lossy(&resp2.body)
     );
@@ -2581,7 +2644,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
             "verification_required",
         ),
     ] {
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &eng,
             "gemini_env:g_sse".into(),
             StatusCode::FORBIDDEN,
@@ -2616,7 +2679,7 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
     );
     assert_eq!(pending.error_class, ErrorClass::AuthError);
 
-    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending, None);
 
     // Neither business errors nor metadata own Gemini health.
     eng.update_telemetry_from(
@@ -2674,18 +2737,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone)]
     struct GeminiTwoSlotFleet {
         vms: Vec<gateway_store::VmRuntimeRecord>,
-        prompt_echo: bool,
+        compatibility: Value,
     }
     impl FleetSnapshotStore for GeminiTwoSlotFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "claude_code_only": false,
-                    "compatibility": if self.prompt_echo { json!({
-                        "craggemini_persona_preset": "official_full",
-                        "craggemini_system_prompt": "gateway injected rule",
-                        "craggemini_usage_passthrough_presets": {"official_full":true}
-                    }) } else { json!({}) },
+                    "compatibility": self.compatibility,
                     "gemini": { "waf_sanitizer": { "enabled": true } }
                 }),
                 ..Default::default()
@@ -2763,12 +2822,19 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
-        PromptEcho,
+        PromptEcho {
+            preset: &'static str,
+            enabled: bool,
+            inject: bool,
+            cached: u64,
+            kernel: bool,
+        },
         GatewayTimeout504,
         FirstByteTimeout504,
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        Draining,
         EnvironmentConflict,
         PermissionDenied {
             wire: DenialWire,
@@ -2809,6 +2875,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                     let bodies_ref = Arc::clone(&bodies_ref);
                     async move {
                         let path = req.uri().path().to_owned();
+                        if let SlotAMode::PromptEcho { enabled, .. } = mode
+                            && path.ends_with("/messages")
+                        {
+                            assert_eq!(
+                                req.headers().contains_key("x-craggemini-prompt-mask"),
+                                enabled
+                            );
+                        }
                         let raw = http_body_util::BodyExt::collect(req.into_body())
                             .await
                             .map(|c| c.to_bytes())
@@ -2818,7 +2892,9 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                             let admit_a: Value = serde_json::from_slice(&raw).unwrap_or_default();
                             if matches!(
                                 mode,
-                                SlotAMode::AdmissionUnavailable | SlotAMode::EnvironmentConflict
+                                SlotAMode::AdmissionUnavailable
+                                    | SlotAMode::Draining
+                                    | SlotAMode::EnvironmentConflict
                             ) && admit_a["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("genv-a"))
@@ -2831,7 +2907,13 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         StatusCode::SERVICE_UNAVAILABLE
                                     })
                                     .header("content-type", "application/json")
-                                    .body(http_body_util::Full::new(Bytes::from_static(b"{}")))
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        if matches!(mode, SlotAMode::Draining) {
+                                            br#"{"code":"gemini_maintenance_draining"}"#
+                                        } else {
+                                            b"{}"
+                                        },
+                                    )))
                                     .unwrap());
                             }
                             return Ok(http::Response::new(http_body_util::Full::new(
@@ -2906,18 +2988,34 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         )))
                                         .unwrap());
                                 }
-                                SlotAMode::PromptEcho => {
+                                SlotAMode::PromptEcho {
+                                    cached,
+                                    kernel,
+                                    inject,
+                                    ..
+                                } => {
                                     let echo = concat!(
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\",\"thoughtSignature\":\"first-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\",\"thoughtSignature\":\"second-part-signature\"}]}}]}\n\n",
-                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":8}}\n\n"
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":CACHE,\"candidatesTokenCount\":8,\"totalTokenCount\":58}}\n\n"
                                     );
-                                    return Ok(http::Response::builder()
+                                    let mut response = http::Response::builder()
                                         .status(200)
-                                        .header("content-type", "text/event-stream")
-                                        .body(http_body_util::Full::new(Bytes::from_static(
-                                            echo.as_bytes(),
-                                        )))
+                                        .header("content-type", "text/event-stream");
+                                    let mut echo = echo.replace("CACHE", &cached.to_string());
+                                    if kernel {
+                                        let caller =
+                                            if inject { "gateway injected rule" } else { "" };
+                                        let report = json!({"v":1,"steps":1,"caller":caller,"segments":["SYN_ID"]});
+                                        response = response.header("x-craggemini-prompt-mask", "1");
+                                        echo = format!(
+                                            "event: kin_prompt_mask\ndata: {report}\n\n{}",
+                                            echo.replace("think ", "think SYN_ID ")
+                                                .replace(" done", " SYN_ID done")
+                                        );
+                                    }
+                                    return Ok(response
+                                        .body(http_body_util::Full::new(Bytes::from(echo)))
                                         .unwrap());
                                 }
                                 SlotAMode::Empty200Eof => {
@@ -2939,6 +3037,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
                                 | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::Draining
                                 | SlotAMode::EnvironmentConflict => {}
                             }
                         }
@@ -3028,6 +3127,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
     };
     let clock = Arc::new(ManualClock::new(100_000));
+    let billing = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
     let build_runner = |bindings: BTreeMap<NodeKey, scheduler_proto::GeminiTurnBinding>,
                         include_b: bool| {
         let engine = Arc::new(SchedulerEngine::with_clock(
@@ -3089,7 +3189,19 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GeminiTwoSlotFleet {
             vms,
-            prompt_echo: matches!(*slot_a_mode.lock().unwrap(), SlotAMode::PromptEcho),
+            compatibility: match *slot_a_mode.lock().unwrap() {
+                SlotAMode::PromptEcho {
+                    preset,
+                    enabled,
+                    inject,
+                    ..
+                } => json!({
+                    "craggemini_persona_preset": preset,
+                    "craggemini_system_prompt": if inject { "gateway injected rule" } else { "" },
+                    "craggemini_usage_passthrough_presets": {(preset): enabled}
+                }),
+                _ => json!({}),
+            },
         });
         let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
@@ -3103,7 +3215,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
-            Arc::new(QaTestAuthStore),
+            billing.clone(),
             Arc::clone(&fleet),
             Arc::new(CaptureSink {
                 usage: Arc::clone(&usage),
@@ -3157,39 +3269,106 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
-    for stream in [false, true] {
-        *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho;
-        let mut bindings = BTreeMap::new();
-        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        let (runner, _, _, usage, _) = build_runner(bindings, false);
-        let mut req = make_gem_req("mask-echo", "mask-session", stream);
-        req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
-        let body = match runner.execute_unified(req).await.unwrap() {
-            UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
-            UnifiedExecutionOutcome::Stream(mut resp) if stream => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.body_rx.recv().await {
-                    buf.extend_from_slice(&chunk);
-                }
-                buf
+    for (preset, agy, enabled, inject, cached, kernel) in [
+        ("official_full", false, true, true, 0, false),
+        ("zero", false, true, true, 20, false),
+        ("official_full", true, true, true, 20, false),
+        ("zero", true, true, true, 0, false),
+        ("zero", true, false, true, 0, false),
+        ("official_full", true, true, false, 0, false),
+        ("zero", true, true, false, 0, true),
+        ("official_full", true, true, true, 20, true),
+        ("official_full", true, false, true, 20, true),
+    ] {
+        for stream in [false, true] {
+            *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho {
+                preset,
+                enabled,
+                inject,
+                cached,
+                kernel,
+            };
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            let (runner, _, _, usage, _) = build_runner(bindings, false);
+            let mut req = make_gem_req("mask-echo", "mask-session", stream);
+            req.api_key.rate_multiplier = 1.0;
+            req.headers
+                .insert("x-craggemini-prompt-mask", HeaderValue::from_static("1"));
+            if agy {
+                req.headers.insert(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static("antigravity/cli/1.6.0"),
+                );
             }
-            _ => panic!("unexpected Google response for stream={stream}"),
-        };
-        let text = String::from_utf8(body).unwrap();
-        assert!(
-            text.contains("caller system") && text.contains("done"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("gateway inj") && !text.contains("ected rule"),
-            "{text}"
-        );
-        assert!(text.contains("\"promptTokenCount\":45"), "{text}");
-        assert_eq!(usage.lock().unwrap().last().unwrap().input_tokens, 45);
+            req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
+            let body = match runner.execute_unified(req).await.unwrap() {
+                UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
+                UnifiedExecutionOutcome::Stream(mut resp) if stream => {
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = resp.body_rx.recv().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    buf
+                }
+                _ => panic!("unexpected Google response for stream={stream}"),
+            };
+            let text = String::from_utf8(body).unwrap();
+            let sent: Value =
+                serde_json::from_slice(bodies.lock().unwrap().last().unwrap()).unwrap();
+            let wire = sent["body"].to_string();
+            assert_eq!(wire.contains("gateway injected rule"), inject, "{wire}");
+            assert_eq!(wire.contains("caller system"), !agy, "{wire}");
+            let masked = enabled && inject;
+            assert!(!text.contains("kin_prompt_mask"));
+            assert_eq!(text.contains("SYN_ID"), kernel && !enabled);
+            let deduction = u64::from(masked) * 5 + u64::from(kernel && enabled);
+            let prompt = 50 - deduction;
+            let read = cached.saturating_sub(deduction);
+            let input = prompt - read;
+            assert!(
+                text.contains("think ") && text.contains("caller system") && text.contains("done"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("gateway inj"),
+                !masked,
+                "{preset} agy={agy} stream={stream} {text}"
+            );
+            assert_eq!(text.contains("ected rule"), !masked, "{text}");
+            assert!(
+                text.contains(&format!("\"promptTokenCount\":{prompt}")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("\"totalTokenCount\":{}", prompt + 8)),
+                "{text}"
+            );
+            if read > 0 {
+                assert!(
+                    text.contains(&format!("\"cachedContentTokenCount\":{read}")),
+                    "{text}"
+                );
+            }
+            let row = usage.lock().unwrap().last().unwrap().clone();
+            assert_eq!(row.input_tokens, input as i64);
+            assert_eq!(row.cache_read_tokens, read as i64);
+            let cost = crate::pricing::round8(
+                (input as f64 * 1.25 + read as f64 * 0.125 + 8.0 * 10.0) / 1e6,
+            );
+            assert_eq!(
+                row.actual_cost,
+                Some(cost),
+                "{preset} agy={agy} stream={stream}"
+            );
+            let deltas = billing.take_deltas();
+            assert_eq!(deltas.len(), 1);
+            assert_eq!((deltas[0].tokens_in, deltas[0].cache_read), (input, read));
+            assert!((deltas[0].cost_usd - cost).abs() < 1e-12);
+        }
     }
 
     // 1) A different session can concurrently use an account with an active turn.
@@ -3515,54 +3694,71 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         );
     }
 
-    // 2d) A host that cannot answer the admission check is no verdict on the account: the
-    //     request moves on to genv-b (stream and non-stream) and genv-a stays healthy.
+    // A shared host outage must leave both seats free and consume no account failover.
     {
-        *slot_a_mode.lock().unwrap() = SlotAMode::AdmissionUnavailable;
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
+            *slot_a_mode.lock().unwrap() = if stream_flag {
+                SlotAMode::AdmissionUnavailable
+            } else {
+                SlotAMode::Draining
+            };
             hits.lock().unwrap().clear();
             let mut bindings = BTreeMap::new();
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
-            let out = runner
-                .execute_unified(make_gem_req(
-                    &format!("req-admit-{idx}"),
-                    &format!("sess-admit-{idx}"),
-                    stream_flag,
-                ))
+            let (runner, engine, _, _, _) = build_runner(bindings, true);
+            let request = runner.execute_unified(make_gem_req(
+                &format!("req-admit-{idx}"),
+                &format!("sess-admit-{idx}"),
+                stream_flag,
+            ));
+            tokio::pin!(request);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), &mut request)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == "/infer-admit")
+                    .count(),
+                1
+            );
+            assert!(
+                engine
+                    .live_snapshot()
+                    .nodes
+                    .iter()
+                    .all(|n| n.in_flight == 0)
+            );
+            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+            let out = tokio::time::timeout(Duration::from_secs(3), request)
                 .await
+                .unwrap()
                 .unwrap();
             let status = match out {
                 UnifiedExecutionOutcome::Immediate(resp) => resp.status,
-                UnifiedExecutionOutcome::Stream(resp) => resp.status,
+                UnifiedExecutionOutcome::Stream(mut resp) => {
+                    while resp.body_rx.recv().await.is_some() {}
+                    resp.status
+                }
                 UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected Node fallback"),
             };
             let recorded = hits.lock().unwrap().clone();
             assert_eq!(status, StatusCode::OK, "stream={stream_flag}: {recorded:?}");
             assert!(
-                recorded.iter().any(|p| p == "/infer-admit"),
-                "genv-a must have been tried first: {recorded:?}"
+                recorded
+                    .iter()
+                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
+                "{recorded:?}"
             );
             assert!(
                 !recorded
                     .iter()
-                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
-                "an unadmitted turn must not reach genv-a: {recorded:?}"
-            );
-            assert!(
-                recorded
-                    .iter()
                     .any(|p| p.starts_with("/internal/v1/accounts/genv-b")),
                 "{recorded:?}"
-            );
-            assert!(
-                attempts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.error_code.as_deref() == Some("gemini_admission_unavailable")),
-                "expected a gemini_admission_unavailable attempt row"
             );
             assert_eq!(
                 engine.node_health_snapshot("gemini_env:genv-a"),
@@ -3570,6 +3766,123 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "an unanswered admission check must not count against the account"
             );
         }
+    }
+
+    for reason in [
+        "gemini_admission_unavailable",
+        "gemini_maintenance_draining",
+        "gemini_inventory_unavailable",
+    ] {
+        *slot_a_mode.lock().unwrap() = if reason == "gemini_maintenance_draining" {
+            SlotAMode::Draining
+        } else {
+            SlotAMode::AdmissionUnavailable
+        };
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        let (runner, engine, _, _, _) = build_runner(bindings, false);
+        if reason == "gemini_inventory_unavailable" {
+            let mut snap = engine.config_snapshot().raw.clone();
+            snap.config_version = 2;
+            snap.gemini_inventory_unavailable = true;
+            snap.nodes.clear();
+            snap.pools[0].members.clear();
+            snap.gemini_turn_bindings.clear();
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot: snap
+                    })
+                    .applied
+            );
+        }
+        let started = Instant::now();
+        let out = runner
+            .execute_unified_with_deadline(
+                make_gem_req(reason, reason, false),
+                Some(started),
+                Some(started + Duration::from_millis(450)),
+                None,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected terminal host error")
+        };
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers[http::header::RETRY_AFTER], "1");
+        assert!(String::from_utf8_lossy(&resp.body).contains(reason));
+    }
+
+    // The control socket disappears before this client has seen a drain. The
+    // first live worker belongs to B, while the preferred A is still cold.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let control = tmp_dir.join("control.sock");
+        let client = CragGeminiClient::new(
+            tmp_dir.clone(),
+            Arc::clone(runner.fleet_store()),
+            Arc::new(crate::api_direct::ApiDirectClient::default()),
+        )
+        .with_host_socket(control.clone())
+        .with_maintenance_retry_window(Duration::from_millis(80))
+        .with_maintenance_retry_delays_ms(vec![20]);
+        let runner = runner.with_gemini_client(Arc::new(client));
+        let mut req = make_gem_req("cold", "sess-cold", false);
+        req.headers
+            .insert("x-kin-pin-vm", HeaderValue::from_static("gemini:genv-a"));
+        let request = runner.execute_unified(req);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .live_snapshot()
+                .nodes
+                .iter()
+                .all(|n| n.in_flight == 0)
+        );
+        assert!(attempts.lock().unwrap().is_empty());
+        let sibling = tmp_dir.join("d/b");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::hard_link(&sock_path, sibling.join("kernel.sock")).unwrap();
+        std::fs::write(
+            sibling.join("kernel.json"),
+            br#"{"accounts":[{"account_id":"genv-b@example.com"}]}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&sock_path, control).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cold account must yield to its ready sibling")
+            .unwrap();
+        assert!(
+            matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+        );
+        let first = &attempts.lock().unwrap()[0];
+        assert_eq!(first.vm_id.as_deref(), Some("genv-a"));
+        assert_eq!(
+            first.error_code.as_deref(),
+            Some("gemini_environment_warming")
+        );
+        assert_eq!(first.action.as_deref(), Some("switch"));
+        assert!(first.latency_ms.unwrap() >= 70);
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.starts_with("/internal/v1/accounts/genv-b"))
+        );
     }
 
     // 3) Empty legacy binding resources do not disable session-only turn protection.
@@ -3704,7 +4017,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let out = runner.execute_unified(compact_req).await.unwrap();
         let UnifiedExecutionOutcome::Immediate(ir) = out else {
@@ -4055,7 +4367,6 @@ pub(super) async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -4381,7 +4692,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4430,7 +4740,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4927,7 +5236,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5436,7 +5744,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
 
     let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
         // Passive telemetry runs before the release report, as on the live path.
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &engine,
             terms_key.clone(),
             StatusCode::FORBIDDEN,

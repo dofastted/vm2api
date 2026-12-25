@@ -1,6 +1,9 @@
 use super::*;
 use crate::{GatewayCacheConfig, db::test_pg::IsolatedPgSchema};
 
+#[path = "quota_topology.rs"]
+mod topology;
+
 async fn fixture() -> Option<IsolatedPgSchema> {
     let pg = IsolatedPgSchema::open("req_hold", 8).await?;
     let db = pg.pool.get().await.unwrap();
@@ -53,7 +56,7 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
     let a = store(&pg);
     let b = store(&pg);
     let db = pg.pool.get().await.unwrap();
-    let stale = a
+    let (stale, checkout) = a
         .prepare_request("k", "aborted", false)
         .await
         .unwrap()
@@ -72,7 +75,7 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
         .await
         .unwrap()
         .unwrap();
-    assert!(stale.arm_request_impl("late").await.is_err());
+    assert!(stale.arm_request_impl(checkout, "late").await.is_err());
     drop(stale);
     db.batch_execute("UPDATE request_quota_holds SET reserved_at=now()-interval '2 days'")
         .await
@@ -95,6 +98,190 @@ async fn expired_prepare_is_fenced_but_dispatch_and_legacy_are_not_refunded() {
     assert_eq!(row.get::<_, &str>(1), "scheduler");
     drop(fresh);
     released(&pg).await;
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn lost_commit_confirmation_requires_exact_live_operation_and_stage() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let (held, db) = auth
+        .prepare_request("k", "receipt", true)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(db);
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    let db = held.confirm_request_commit(None).await.unwrap();
+    held.arm_request_impl(db, "scheduler").await.unwrap();
+    assert!(held.confirm_request_commit(None).await.is_err());
+    assert!(held.confirm_request_commit(Some("other")).await.is_err());
+    let db = held
+        .confirm_request_commit(Some("scheduler"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE request_quota_holds SET owner_id='peer' WHERE api_key_id='k'",
+            &[]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(
+        held.confirm_request_commit(Some("scheduler"))
+            .await
+            .is_err()
+    );
+    let op = live_op(&pg).await.unwrap();
+    super::request_quota::release(&pg.pool, "k", &op, &held.instance_id)
+        .await
+        .unwrap();
+    assert_eq!(live_op(&pg).await, Some(op));
+    drop(db);
+    drop(held);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn dispatch_arms_with_one_checkout_and_returns_it_before_scheduling() {
+    let Some(pg) = fixture().await else { return };
+    let a = store(&pg);
+    let (store, checkout) = a.prepare_request("k", "one", false).await.unwrap().unwrap();
+    let mut busy = Vec::new();
+    for _ in 1..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    assert_eq!(pg.pool.status().available, 0);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        store.arm_request_impl(checkout, "scheduler"),
+    )
+    .await
+    .expect("arming must not queue for a second connection")
+    .unwrap();
+    assert_eq!(pg.pool.status().available, 1);
+    let row = busy[0]
+        .query_one(
+            "SELECT prepare_until IS NULL AND dispatch_intent_at IS NOT NULL, scheduler_request_id
+         FROM request_quota_holds WHERE api_key_id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, &str>(1), "scheduler");
+    drop(busy);
+    drop(store);
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn reservation_does_not_wait_for_foreign_key_readers() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM api_keys WHERE id='k' FOR KEY SHARE", &[])
+        .await
+        .unwrap();
+    let (hold, checkout) = tokio::time::timeout(
+        Duration::from_secs(1),
+        auth.prepare_request("k", "shared", true),
+    )
+    .await
+    .expect("a foreign key reader must not stall a reservation")
+    .unwrap()
+    .unwrap();
+    assert!(
+        store(&pg)
+            .prepare_request("k", "second", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+    drop((hold, checkout, db));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn pipelined_hold_observes_prior_writer_and_rejects_unlocked_keys() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    db.batch_execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS key_mode text")
+        .await
+        .unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "waiting", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the row lock"),
+                // pg_stat_activity may retain the pre-checkout backend list
+                // throughout this transaction. Inspect the live wait instead.
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                      WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached PG");
+    tx.execute(
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id)
+                VALUES ('req:prior','k','first')",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(pending.await.unwrap().is_none());
+    db.batch_execute("UPDATE api_keys SET key_mode='other' WHERE id='other'")
+        .await
+        .unwrap();
+    assert!(
+        auth.prepare_request("other", "unlocked", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.batch_execute("UPDATE api_keys SET key_mode='standard',status='disabled' WHERE id='other'")
+        .await
+        .unwrap();
+    assert!(
+        auth.prepare_request("other", "disabled", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.prepare_request("missing", "absent", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
     drop(db);
     pg.cleanup().await;
 }
@@ -279,7 +466,12 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
         )
         .await
         .unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    // An explicitly supplied older gateway-store test executable writes the same
+    // fixture for the rolling-upgrade case. The recovering process is always new.
+    let origin = std::env::var_os("VM2API_TEST_QUOTA_ORIGIN_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().unwrap());
+    let child = std::process::Command::new(origin)
         .env(CHILD, &pg.url)
         .args([
             "--ignored",
@@ -320,7 +512,21 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
 
 async fn released(pg: &IsolatedPgSchema) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while live_op(pg).await.is_some() {
+        // Refunds run independently. An intermediate sample may contain
+        // several rows from the same committed batch.
+        while pg
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM request_quota_holds WHERE api_key_id='k')",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -389,6 +595,30 @@ async fn queued_hash_reads_share_only_the_checkout_and_cancel_safely() {
         assert_eq!(record.unwrap().unwrap().id.as_str(), "k");
     }
     assert!(auth.pending_reads.lock().is_empty());
+    // The MVCC snapshot includes the local overlay. Neither the ordinary
+    // checkout group nor a later request may reuse that snapshot.
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let mut first = Box::pin(auth.authenticate_with_mvcc_reconcile("shared", "a", 1));
+    let mut second = Box::pin(auth.authenticate_with_mvcc_reconcile("shared", "b", 2));
+    let mut ordinary = Box::pin(auth.load_key_by_hash_from_db("shared"));
+    {
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pg.pool.status().waiting, 1);
+        assert!(ordinary.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pg.pool.status().waiting, 2);
+    }
+    drop(busy);
+    let (a, b, c) = tokio::join!(first, second, ordinary);
+    for record in [a, b, c] {
+        assert_eq!(record.unwrap().unwrap().id.as_str(), "k");
+    }
+    assert!(auth.pending_snapshots.lock().is_empty());
     pg.pool
         .get()
         .await
@@ -402,6 +632,202 @@ async fn queued_hash_reads_share_only_the_checkout_and_cancel_safely() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        auth.authenticate_with_mvcc_reconcile("shared", "b", 3)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    pg.cleanup().await;
+}
+
+#[test]
+fn snapshot_delta_excludes_removed_and_only_queries_added_ids() {
+    let (applied, missing) = reconcile_op_ids(
+        &["a".into(), "c".into(), "d".into()],
+        &["b".into(), "c".into(), "d".into(), "e".into()],
+        vec!["a".into(), "d".into()],
+    );
+    assert_eq!(applied, ["d"]);
+    assert_eq!(missing, ["b", "e"]);
+}
+
+#[tokio::test]
+async fn auth_binding_profile_join_never_grants_fallback_candidates() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+        ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+        ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+        CREATE TABLE api_key_pool_bindings(api_key_id text,pool_id text,is_default integer);
+        CREATE TABLE scheduler_pools(id text PRIMARY KEY,jev_profile text);
+        INSERT INTO scheduler_pools VALUES ('a','enforce'),('b','downgrade_only'),('legacy','bypass_trusted');
+        UPDATE api_keys SET vm_pool_id='legacy',key_hash='joined' WHERE id='k';
+        INSERT INTO api_key_pool_bindings VALUES ('k','a',0),('k','b',1),('k','z',0)").await.unwrap();
+    let rec = auth
+        .load_key_by_hash_from_db("joined")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.allowed_pool_ids
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "a", "z"]
+    );
+    let policy = rec.tier_policy.unwrap();
+    assert_eq!(policy["jev_profile"], "downgrade_only");
+    assert_eq!(
+        policy["pool_jev_profiles"],
+        serde_json::json!({"a":"enforce","b":"downgrade_only"})
+    );
+    db.execute(
+        "DELETE FROM api_key_pool_bindings WHERE api_key_id='k'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let legacy = auth.load_key_by_id_from_db("k").await.unwrap().unwrap();
+    assert_eq!(legacy.allowed_pool_ids.len(), 1);
+    assert_eq!(legacy.allowed_pool_ids[0].as_str(), "legacy");
+    assert_eq!(legacy.tier_policy.unwrap()["jev_profile"], "bypass_trusted");
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn mvcc_pipeline_rechecks_rotated_key_and_applied_ids() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='shared' WHERE id='k'",
+    )
+    .await
+    .unwrap();
+    ensure_billing_ops_table_pg(&db, &auth.billing_ops_table_ready)
+        .await
+        .unwrap();
+    for id in ["k", "other"] {
+        assert!(auth.stage_billing_overlay(&BillingDelta {
+            api_key_id: id.into(),
+            requests: 1,
+            ..Default::default()
+        }));
+        let op = auth
+            .pending_overlay
+            .get(id)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        db.execute(
+            "INSERT INTO billing_applied_ops VALUES ($1,$2,'now')",
+            &[&op, &id],
+        )
+        .await
+        .unwrap();
+    }
+    auth.handed_off_keys
+        .insert("k".into(), Some("shared".into()));
+    for expected in ["k", "other"] {
+        if expected == "other" {
+            db.batch_execute(
+                "UPDATE api_keys SET key_hash=NULL WHERE id='k';
+                              UPDATE api_keys SET key_hash='shared' WHERE id='other'",
+            )
+            .await
+            .unwrap();
+        }
+        let mut reader = pg.pool.get().await.unwrap();
+        let tx = reader
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .unwrap();
+        let (record, applied) = auth
+            .load_key_by_hash_with_applied_ops(tx, "shared")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.id.as_str(), expected);
+        assert_eq!(
+            applied,
+            auth.pending_overlay
+                .get(expected)
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn same_hash_after_select_queues_one_new_snapshot_even_on_leader_cancel() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let Checkout::Query(Some(first)) =
+        join_checkout(&auth.pending_reads, "late", auth.auth_wait_budget())
+            .await
+            .unwrap()
+    else {
+        panic!("first reader must own checkout")
+    };
+    let (client, turn, _) = auth.checkout_auth(Some(&first), None).await.unwrap();
+    let sender = first.seal();
+    let mut batch = Vec::new();
+    for _ in 0..12 {
+        batch.push(Box::pin(auth.load_key_by_hash_from_db("late")));
+    }
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for call in &mut batch {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(pg.pool.status().available, 0);
+        assert_eq!(pg.pool.status().size, 1);
+        assert_eq!(sender.receiver_count(), 0);
+        for _ in 0..2 {
+            drop(batch.remove(0));
+            for call in &mut batch {
+                assert!(call.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert_eq!(auth.pending_reads.lock()["late"].owners, 2);
+        assert_eq!(pg.pool.status().size, 1);
+    }
+    client
+        .batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='late' WHERE id='k'",
+        )
+        .await
+        .unwrap();
+    drop(client);
+    drop(turn);
+    drop(first);
+    for call in batch {
+        let key = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.id.as_str(), "k");
+    }
+    assert!(auth.pending_reads.lock().is_empty());
     pg.cleanup().await;
 }
 
@@ -550,6 +976,1311 @@ async fn parallel_last_unit_refund_late_replay_and_exactly_one_charge() {
     assert_eq!(row.get::<_, f64>(4), 0.25);
     assert_eq!(row.get::<_, &str>(5), "quota_exhausted");
     assert_eq!(row.get::<_, i64>(6), 1);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn receipt_wakes_exact_peer_while_cache_refresh_is_blocked() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let leader = auth
+        .reserve_request_quota("k", "same")
+        .await
+        .unwrap()
+        .unwrap();
+    let peer = auth
+        .reserve_request_quota("k", "same")
+        .await
+        .unwrap()
+        .unwrap();
+    let delta = || BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        ..Default::default()
+    };
+    assert!(leader.stage_billing_overlay(&delta()));
+    assert!(peer.stage_billing_overlay(&delta()));
+    let cache = auth.post_commit_cache_lock.lock().await;
+    let task =
+        tokio::spawn(async move { leader.record_billing_delta_with_stage(delta(), true).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while auth.pending_local_dirty_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+        peer.record_billing_delta_with_stage(delta(), true)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("exact PG receipt must not wait for a cache refresh");
+    assert!(!task.is_finished());
+    assert_eq!(
+        db.query_one("SELECT requests FROM api_keys WHERE id='k'", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        2
+    );
+    drop(cache);
+    task.await.unwrap().unwrap();
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn partial_group_commits_in_one_turn_without_increasing_quota() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=11 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..13).map(|i| format!("schedule-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| Box::pin(auth.reserve_for_dispatch("k", "same", id, true)))
+        .collect();
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for f in &mut calls {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    drop(busy.pop());
+    let mut held = Vec::new();
+    for (index, call) in calls.into_iter().enumerate() {
+        let item = call.await.unwrap();
+        assert_eq!(item.is_some(), index < 11);
+        held.push(item);
+    }
+    let row=busy[0].query_one("SELECT count(*), count(DISTINCT xmin::text),count(DISTINCT scheduler_request_id) FROM request_quota_holds",&[]).await.unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (11, 1, 11)
+    );
+    drop((busy, held));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn dispatch_batch_recovers_exact_intents_without_replaying_writes() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.execute("UPDATE api_keys SET quota_requests=3 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    // The isolated fault proxy also runs this test, cutting the connection
+    // after PG acknowledges the transaction containing UPDATE 3.
+    let (a, b, c, d) = tokio::join!(biased;
+        auth.reserve_for_dispatch("k","same","sa",true),
+        auth.reserve_for_dispatch("k","same","sb",true),
+        auth.reserve_for_dispatch("k","same","sc",true),
+        auth.reserve_for_dispatch("k","same","sd",true));
+    let held = [
+        a.unwrap().unwrap(),
+        b.unwrap().unwrap(),
+        c.unwrap().unwrap(),
+    ];
+    assert!(d.unwrap().is_none());
+    let row = db
+        .query_one(
+            "SELECT array_agg(scheduler_request_id ORDER BY scheduler_request_id),
+        count(DISTINCT xmin::text),count(DISTINCT op_id),count(dispatch_intent_at)
+        FROM request_quota_holds",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), ["sa", "sb", "sc"]);
+    assert_eq!(
+        (
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, i64>(3)
+        ),
+        (1, 3, 3)
+    );
+    drop((held, db));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn hot_writer_drains_one_more_batch_without_polling_or_overdraft() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=63 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..65).map(|i| format!("continued-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| Box::pin(auth.reserve_for_dispatch("k", "same", id, true)))
+        .collect();
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for f in &mut calls {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    // Cancel one registered follower. The remaining 64 still form two full
+    // batches. Only the first leader will be polled until both have committed.
+    drop(calls.remove(40));
+    drop(busy.pop());
+    let leader = calls.remove(0).await.unwrap().unwrap();
+    let last = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = busy[0].query_one("SELECT count(*),count(DISTINCT xmin::text),count(DISTINCT scheduler_request_id),
+              count(*) FILTER(WHERE scheduler_request_id='continued-40')
+              FROM request_quota_holds WHERE scheduler_request_id IS NOT NULL", &[]).await.unwrap();
+            if row.get::<_,i64>(0) >= 63 {break row;}
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(
+        (
+            last.get::<_, i64>(0),
+            last.get::<_, i64>(1),
+            last.get::<_, i64>(2),
+            last.get::<_, i64>(3)
+        ),
+        (63, 2, 63, 0)
+    );
+    let mut held = vec![leader];
+    for call in calls {
+        if let Some(hold) = call.await.unwrap() {
+            held.push(hold);
+        }
+    }
+    assert_eq!(held.len(), 63);
+    drop((held, busy));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn drain_yields_a_contended_client_then_finishes_without_polling_callers() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    // Another key owns the resident seat, so this writer has to yield.
+    let seat = auth.reservation_lanes.resident_seat();
+    let _resident = seat.try_lock().unwrap();
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=65 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..65).map(|i| format!("drained-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| Box::pin(auth.reserve_for_dispatch("k", "same", id, true)))
+        .collect();
+    let mut other = Box::pin(pg.pool.get());
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for f in &mut calls {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+    }
+    let armed = "SELECT count(*),count(DISTINCT xmin::text) FROM request_quota_holds
+                 WHERE scheduler_request_id IS NOT NULL";
+    drop(busy.pop());
+    let leader = calls.remove(0).await.unwrap().unwrap();
+    // Two full batches, then the unrelated waiter owns the only free client.
+    let client = tokio::time::timeout(Duration::from_secs(3), other)
+        .await
+        .unwrap()
+        .unwrap();
+    let row = busy[0].query_one(armed, &[]).await.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (64, 2));
+    drop(client);
+    // The final caller hasn't been polled since it queued. Its batch of one
+    // must still reserve and arm in two separate transactions.
+    let row = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = busy[0].query_one(armed, &[]).await.unwrap();
+            if row.get::<_, i64>(0) == 65 {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.get::<_, i64>(1), 3);
+    let mut held = vec![leader];
+    for call in calls {
+        held.push(call.await.unwrap().unwrap());
+    }
+    assert_eq!(held.len(), 65);
+    drop((held, busy));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn resident_writer_finishes_its_backlog_on_one_contended_client() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=64 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..65).map(|i| format!("resident-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| Box::pin(auth.reserve_for_dispatch("k", "same", id, true)))
+        .collect();
+    let mut other = Box::pin(pg.pool.get());
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for f in &mut calls {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+    }
+    drop(busy.pop());
+    let leader = calls.remove(0).await.unwrap().unwrap();
+    // The unrelated waiter still gets the client, after a bounded run.
+    let client = tokio::time::timeout(Duration::from_secs(3), other)
+        .await
+        .unwrap()
+        .unwrap();
+    // The last caller is answered while no client is free. Its batch already
+    // ran on the resident client, and the hard quota refused it.
+    let last = tokio::time::timeout(Duration::from_secs(1), calls.pop().unwrap())
+        .await
+        .expect("the third batch queued for the pool again")
+        .unwrap();
+    assert!(last.is_none());
+    let row = client
+        .query_one(
+            "SELECT count(*),count(DISTINCT xmin::text),count(DISTINCT scheduler_request_id)
+             FROM request_quota_holds WHERE dispatch_intent_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (64, 2, 64)
+    );
+    // The seat is free again for whichever key needs it next.
+    assert!(auth.reservation_lanes.resident_seat().try_lock().is_ok());
+    let mut held = vec![leader];
+    for call in calls {
+        held.push(call.await.unwrap().unwrap());
+    }
+    assert_eq!(held.len(), 64);
+    drop((held, client, busy));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+// Columns the key loader requires on top of the initial schema.
+const LOADER_COLUMNS: &str =
+    "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+     ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+     ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+     UPDATE api_keys SET key_hash='settled' WHERE id='k'";
+
+async fn wait_for_pool_waiters(pg: &IsolatedPgSchema, count: usize) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pg.pool.status().waiting < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn settlement_refreshes_its_key_without_a_second_pool_queue() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(LOADER_COLUMNS)
+        .await
+        .unwrap();
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let delta = BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        tokens_in: 42,
+        ..Default::default()
+    };
+    assert!(held.stage_billing_overlay(&delta));
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let settling =
+        tokio::spawn(async move { held.record_billing_delta_with_stage(delta, true).await });
+    wait_for_pool_waiters(&pg, 1).await;
+    let mut other = Box::pin(pg.pool.get());
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+    }
+    drop(busy.pop());
+    let client = tokio::time::timeout(Duration::from_secs(3), other)
+        .await
+        .unwrap()
+        .unwrap();
+    // The unrelated waiter keeps the only free client. The refreshed row is
+    // the only source of this hash, so the read cannot have queued again.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while auth
+            .handed_off_keys
+            .get("k")
+            .is_none_or(|hash| hash.value().as_deref() != Some("settled"))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("post-commit refresh queued for the pool again");
+    // Without Redis the invalidation itself still needs one client for NOTIFY.
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), settling)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let client = pg.pool.get().await.unwrap();
+    assert!(auth.pending_overlay.get("k").is_none_or(|m| m.is_empty()));
+    let snapshot = auth.key_snapshots.get("k").map(|r| r.key_hash.to_string());
+    assert_eq!(snapshot.as_deref(), Some("settled"));
+    let row = client
+        .query_one(
+            "SELECT requests,quota_requests_used,tokens_in,
+             (SELECT count(*) FROM billing_applied_ops),
+             (SELECT count(*) FROM request_quota_holds) FROM api_keys WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (0..5).map(|i| row.get::<_, i64>(i)).collect::<Vec<_>>(),
+        [1, 1, 42, 1, 0]
+    );
+    drop((client, busy));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settlement_never_holds_a_client_while_waiting_for_the_cache_lock() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(LOADER_COLUMNS)
+        .await
+        .unwrap();
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let delta = BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        tokens_in: 42,
+        ..Default::default()
+    };
+    assert!(held.stage_billing_overlay(&delta));
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let cache_owner = auth.post_commit_cache_lock.lock().await;
+    let settling =
+        tokio::spawn(async move { held.record_billing_delta_with_stage(delta, true).await });
+    wait_for_pool_waiters(&pg, 1).await;
+    drop(busy.pop());
+    // The bill commits, then the client comes back although the lock is held.
+    let client = tokio::time::timeout(Duration::from_secs(3), pg.pool.get())
+        .await
+        .expect("settlement kept its client behind the cache lock")
+        .unwrap();
+    let billed: i64 = client
+        .query_one("SELECT count(*) FROM billing_applied_ops", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(billed, 1);
+    assert!(!settling.is_finished());
+    drop((client, cache_owner));
+    tokio::time::timeout(Duration::from_secs(3), settling)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(auth.pending_overlay.get("k").is_none_or(|m| m.is_empty()));
+    drop(busy);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn committed_settlement_serves_a_snapshot_reader_only_without_a_writer() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let lane = auth.reservation_lanes.lane("k").unwrap();
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let timeouts = pg.pool.timeouts();
+    let mut earlier = Box::pin(pg.pool.get());
+    let mut reader = Box::pin(lane.checkout_snapshot(&pg.pool, &timeouts));
+    let mut writer = Box::pin(auth.prepare_request("k", "writer", true));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(earlier.as_mut().poll(&mut cx).is_pending());
+    assert!(reader.as_mut().poll(&mut cx).is_pending());
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    lane.offer_committed(busy.pop().unwrap());
+    assert!(reader.as_mut().poll(&mut cx).is_pending());
+    let (held, checkout) = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // No writer is waiting now. The reader is next, ahead of the pool queue.
+    lane.offer_committed(busy.pop().unwrap());
+    let (client, donated) = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(donated);
+    assert!(earlier.as_mut().poll(&mut cx).is_pending());
+    drop(client);
+    let normal = tokio::time::timeout(Duration::from_secs(2), earlier)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((normal, checkout, held, busy));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn committed_batch_arms_live_siblings_before_receipt_polling() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let mut probe = busy.pop().unwrap();
+    probe
+        .batch_execute(
+            "UPDATE api_keys SET quota_requests=3 WHERE id='k';
+        CREATE TABLE intent_audit(id text, prepare_xid text, intent_xid text);
+        CREATE FUNCTION audit_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          INSERT INTO intent_audit VALUES (NEW.scheduler_request_id,OLD.xmin::text,NEW.xmin::text);
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER log_dispatch AFTER UPDATE OF scheduler_request_id ON request_quota_holds
+        FOR EACH ROW EXECUTE FUNCTION audit_dispatch()",
+        )
+        .await
+        .unwrap();
+    let tx = probe.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let mut leader = Box::pin(auth.reserve_for_dispatch("k", "same", "leader", true));
+    let mut cancelled = Box::pin(auth.reserve_for_dispatch("k", "same", "cancelled", true));
+    let mut late = Box::pin(auth.reserve_for_dispatch("k", "same", "late", true));
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for f in [&mut leader, &mut cancelled, &mut late] {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    drop(busy.pop());
+    let locked = async {
+        while !tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE NOT granted
+            AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid)))",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut leader => panic!("writer escaped the key lock"),
+        result = tokio::time::timeout(Duration::from_secs(2),locked) => result.unwrap(),
+    }
+    drop(cancelled);
+    tx.commit().await.unwrap();
+    let first = leader.await.unwrap().unwrap();
+    // The late sibling hasn't been polled since queuing. Verify both durable
+    // transitions and retain any accidental intent even after a refund.
+    let row = probe
+        .query_one(
+            "SELECT array_agg(id ORDER BY id), count(DISTINCT prepare_xid),
+        count(DISTINCT intent_xid), bool_and(prepare_xid<>intent_xid) FROM intent_audit",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), ["late", "leader"]);
+    assert_eq!(
+        (
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, bool>(3)
+        ),
+        (1, 1, true)
+    );
+    let second = late.await.unwrap().unwrap();
+    drop((busy, first, second, probe));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn snapshot_handoff_survives_cancel_and_does_not_relay_a_donation() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let lane = auth.reservation_lanes.lane("k").unwrap();
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .batch_execute(
+            "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+        ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+        ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+        UPDATE api_keys SET key_hash='rotated' WHERE id='other'",
+        )
+        .await
+        .unwrap();
+    auth.handed_off_keys
+        .insert("k".into(), Some("rotated".into()));
+    let mut earlier = Box::pin(pg.pool.get());
+    let read =
+        || Box::pin(auth.authenticate_with_mvcc_reconcile("rotated", "rotated", current_time_ms()));
+    let mut cancelled = read();
+    let mut live = read();
+    let mut writer = Box::pin(auth.prepare_request("k", "waiting", true));
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(earlier.as_mut().poll(&mut cx).is_pending());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+    }
+    lane.offer_intent(busy.pop().unwrap());
+    let rec = tokio::time::timeout(Duration::from_secs(2), live)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.id.as_str(), "other");
+    let normal = tokio::time::timeout(Duration::from_secs(2), earlier)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((writer, normal, busy));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn live_intents_share_prepared_connection_and_fence_stale_peer() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=4 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let release = async {
+        tokio::task::yield_now().await;
+        // One writer must serve all four even with just one free connection.
+        drop(busy.pop());
+    };
+    let (a, b, c, d, _) = tokio::join!(biased;
+        auth.prepare_request("k","a",true),
+        auth.prepare_request("k","b",true),
+        auth.prepare_request("k","c",true),
+        auth.prepare_request("k","d",true),release);
+    let (a, ac) = a.unwrap().unwrap();
+    let (b, bc) = b.unwrap().unwrap();
+    let (c, cc) = c.unwrap().unwrap();
+    let (d, dc) = d.unwrap().unwrap();
+    assert_eq!(pg.pool.status().available, 0);
+    busy[0]
+        .execute(
+            "UPDATE request_quota_holds SET owner_id='foreign' WHERE request_id='d'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (ra, rb, rc, rd) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            a.arm_request_impl(ac, "s1"),
+            b.arm_request_impl(bc, "s2"),
+            c.arm_request_impl(cc, "s3"),
+            d.arm_request_impl(dc, "s4")
+        )
+    })
+    .await
+    .unwrap();
+    ra.unwrap();
+    rb.unwrap();
+    rc.unwrap();
+    assert!(rd.is_err());
+    let row=busy[0].query_one("SELECT count(dispatch_intent_at),
+        count(DISTINCT xmin::text) FILTER (WHERE dispatch_intent_at IS NOT NULL),
+        count(*) FILTER (WHERE (request_id,scheduler_request_id) IN (('a','s1'),('b','s2'),('c','s3')))
+        FROM request_quota_holds",&[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 3);
+    assert_eq!(row.get::<_, i64>(1), 1);
+    assert_eq!(row.get::<_, i64>(2), 3);
+    drop((a, b, c, d, busy));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settled_peer_does_not_claim_a_later_batch_or_skip_failed_commit() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "UPDATE api_keys SET quota_requests=3 WHERE id='k';
+        ALTER TABLE api_keys ADD CONSTRAINT fail_batch CHECK(requests=0)",
+    )
+    .await
+    .unwrap();
+    let delta = || BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        tokens_in: 42,
+        ..Default::default()
+    };
+    let mut held = Vec::new();
+    for id in ["first", "peer", "later"] {
+        held.push(auth.reserve_request_quota("k", id).await.unwrap().unwrap());
+    }
+    let counts = || async {
+        let r = db
+            .query_one(
+                "SELECT requests,quota_requests_used,tokens_in,
+            (SELECT count(*) FROM request_quota_holds), (SELECT count(*) FROM billing_applied_ops)
+            FROM api_keys WHERE id='k'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (0..5).map(|i| r.get::<_, i64>(i)).collect::<Vec<_>>()
+    };
+    assert!(held[0].stage_billing_overlay(&delta()));
+    assert!(held[1].stage_billing_overlay(&delta()));
+    assert!(
+        held[0]
+            .record_billing_delta_with_stage(delta(), true)
+            .await
+            .is_err()
+    );
+    db.batch_execute("ALTER TABLE api_keys DROP CONSTRAINT fail_batch")
+        .await
+        .unwrap();
+    held[1]
+        .record_billing_delta_with_stage(delta(), true)
+        .await
+        .unwrap();
+    assert_eq!(counts().await, [2, 2, 84, 1, 2]);
+
+    // The original caller was delayed after staging. Its exact op was
+    // committed by its peer. It must not flush the next caller's work.
+    assert!(held[2].stage_billing_overlay(&delta()));
+    held[0]
+        .record_billing_delta_with_stage(delta(), true)
+        .await
+        .unwrap();
+    assert_eq!(counts().await, [2, 2, 84, 1, 2]);
+    held[2]
+        .record_billing_delta_with_stage(delta(), true)
+        .await
+        .unwrap();
+    assert_eq!(counts().await, [3, 3, 126, 0, 3]);
+    drop(held);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn saturated_key_shares_commit_without_overspending_or_arming_cancelled_requests() {
+    let Some(pg) = fixture().await else { return };
+    let a = store(&pg);
+    let mut pool = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        pool.push(pg.pool.get().await.unwrap());
+    }
+    pool[0]
+        .batch_execute("UPDATE api_keys SET quota_requests=4 WHERE id='k'")
+        .await
+        .unwrap();
+    // Poll each call up to the pool or lane wait. All use the same external
+    // correlation label, which must never be used as the ownership token.
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let mut future = Box::pin(a.prepare_request("k", "repeated", true));
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tasks.push(future);
+    }
+    drop(tasks.pop());
+    let probe = pool.pop().unwrap();
+    drop(pool);
+    let mut held = Vec::new();
+    // Poll concurrently. A writer may take another caller's ticket.
+    // The tasks borrow the store, so drive them with a single polling scope.
+    let mut active: Vec<_> = tasks.into_iter().map(Some).collect();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            for task in &mut active {
+                if let Some(future) = task
+                    && let std::task::Poll::Ready(result) = future.as_mut().poll(cx)
+                {
+                    if let Some((store, checkout)) = result.unwrap() {
+                        drop(checkout);
+                        held.push(store);
+                    }
+                    *task = None;
+                }
+            }
+            if active.iter().any(Option::is_some) {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(held.len(), 4);
+    let result = probe
+        .query_one(
+            "SELECT count(DISTINCT op_id),count(DISTINCT xmin::text),count(dispatch_intent_at)
+           FROM request_quota_holds WHERE api_key_id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.get::<_, i64>(0), 4);
+    assert!(result.get::<_, i64>(1) < 4);
+    assert_eq!(result.get::<_, i64>(2), 0);
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while probe
+            .query_one("SELECT count(*) FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            > 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(probe);
+    drop(active);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn backlog_shares_one_sync_commit_and_only_grants_remaining_units() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=19 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let mut calls: Vec<_> = (0..33)
+        .map(|_| Box::pin(auth.prepare_request("k", "external", true)))
+        .collect();
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for call in &mut calls {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    drop(calls.remove(8));
+    assert_eq!(pg.pool.status().waiting, 1);
+    drop(busy.pop());
+    let mut admitted = Vec::new();
+    for (i, call) in calls.into_iter().enumerate() {
+        let receipt = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.is_some(), i < 19);
+        if let Some((store, checkout)) = receipt {
+            drop(checkout);
+            admitted.push(store);
+        }
+    }
+    let row = busy[0]
+        .query_one(
+            "SELECT count(DISTINCT op_id),count(DISTINCT xmin::text),count(dispatch_intent_at)
+         FROM request_quota_holds WHERE api_key_id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (19, 1, 0)
+    );
+    drop((busy, admitted));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn intent_hands_connection_to_live_settlement_once_even_after_cancellation() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let lane = auth.reservation_lanes.lane("k").unwrap();
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let (a, b, _) = tokio::join!(biased;
+        auth.prepare_request("k","a",true),
+        auth.prepare_request("k","b",true),
+        async { drop(busy.pop()); });
+    let (a, ac) = a.unwrap().unwrap();
+    let (b, bc) = b.unwrap().unwrap();
+    let guard = lane.settlement.lock().await;
+    let mut cancelled = Box::pin(lane.checkout_settlement(&pg.pool));
+    let mut other = Box::pin(pg.pool.get());
+    let mut waiting = Box::pin(lane.checkout_settlement(&pg.pool));
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    }
+    let (a_result, b_result) =
+        tokio::join!(a.arm_request_impl(ac, "sa"), b.arm_request_impl(bc, "sb"));
+    a_result.unwrap();
+    b_result.unwrap();
+    let (client, donated) = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(donated);
+    let row = client
+        .query_one(
+            "SELECT count(dispatch_intent_at) FROM request_quota_holds",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    drop((client, guard));
+    let returned = tokio::time::timeout(Duration::from_secs(2), other)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((returned, busy, a, b));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn overflow_rejoins_shared_reservation_after_candidate_cancellation() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=8 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let mut pending = Vec::new();
+    for _ in 0..72 {
+        pending.push(Box::pin(auth.prepare_request("k", "same", true)));
+    }
+    // Only the original writer and the seven overflow callers survive.
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for call in &mut pending {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        pending.drain(1..65);
+        for call in pending.iter_mut().skip(1) {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert_eq!(pg.pool.status().waiting, 1);
+    drop(busy.pop());
+    let mut held = Vec::new();
+    for call in pending {
+        let (store, db) = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(db);
+        held.push(store);
+    }
+    let row = busy[0].query_one("SELECT count(*),count(DISTINCT xmin::text),count(dispatch_intent_at) FROM request_quota_holds", &[]).await.unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (8, 1, 0)
+    );
+    drop((held, busy));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn late_intent_reuses_the_inflight_siblings_connection() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let (first, late, _) = tokio::join!(biased;
+        auth.prepare_request("k","first",true),
+        auth.prepare_request("k","late",true),
+        async { drop(busy.pop()); });
+    let (a, ac) = first.unwrap().unwrap();
+    let (b, bc) = late.unwrap().unwrap();
+    let mut blocker = busy.pop().unwrap();
+    let tx = blocker.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT op_id FROM request_quota_holds WHERE request_id='first' FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(async move {
+        a.arm_request_impl(ac, "one").await.unwrap();
+        a
+    });
+    tokio::time::timeout(Duration::from_secs(2),async {
+        loop {
+            let blocked:bool=tx.query_one("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",&[]).await.unwrap().get(0);
+            if blocked {break;}
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let mut late = Box::pin(b.arm_request_impl(bc, "two"));
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(late.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pg.pool.status().waiting, 0);
+    }
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), late)
+        .await
+        .unwrap()
+        .unwrap();
+    let a = task.await.unwrap();
+    let count:i64=blocker.query_one("SELECT count(*) FROM request_quota_holds WHERE (request_id,scheduler_request_id) IN (('first','one'),('late','two'))",&[]).await.unwrap().get(0);
+    assert_eq!(count, 2);
+    drop((busy, blocker, a, b));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn committed_writer_handoff_skips_a_second_pool_queue_and_cancels_cleanly() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let lane = auth.reservation_lanes.lane("k").unwrap();
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    let mut cancelled = Box::pin(auth.prepare_request("k", "cancel", true));
+    let mut pending = Box::pin(auth.prepare_request("k", "live", true));
+    let mut other = Box::pin(pg.pool.get());
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(pg.pool.status().waiting, 2);
+    lane.offer_committed(busy.pop().unwrap());
+    let (held, client) = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let id: String = busy[0]
+        .query_one("SELECT request_id FROM request_quota_holds", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(id, "live");
+    drop(client);
+    let returned = tokio::time::timeout(Duration::from_secs(2), other)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((returned, busy, held));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn reserved_completions_during_checkout_share_one_accounting_transaction() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .execute("UPDATE api_keys SET quota_requests=2 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let first = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let peer = auth.reserve_request_quota("k", "b").await.unwrap().unwrap();
+    let delta = || BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        tokens_in: 42,
+        ..Default::default()
+    };
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    assert!(first.stage_billing_overlay(&delta()));
+    let started =
+        tokio::spawn(async move { first.record_billing_delta_with_stage(delta(), true).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pg.pool.status().waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(peer.stage_billing_overlay(&delta()));
+    drop(busy.pop());
+    started.await.unwrap().unwrap();
+    peer.record_billing_delta_with_stage(delta(), true)
+        .await
+        .unwrap();
+    let row = busy[0]
+        .query_one(
+            "SELECT requests,quota_requests_used,tokens_in,
+        (SELECT count(DISTINCT xmin::text) FROM billing_applied_ops),
+        (SELECT count(*) FROM request_quota_holds) FROM api_keys WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (0..5).map(|i| row.get::<_, i64>(i)).collect::<Vec<_>>(),
+        [2, 2, 84, 1, 0]
+    );
+    drop((busy, peer));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_key_does_not_fan_out_after_two_seconds_of_pool_pressure() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut busy = Vec::new();
+    for _ in 0..pg.pool.status().max_size {
+        busy.push(pg.pool.get().await.unwrap());
+    }
+    busy[0]
+        .execute("UPDATE api_keys SET quota_requests=8 WHERE id='k'", &[])
+        .await
+        .unwrap();
+    let mut calls = Vec::new();
+    // Exercise both the bounded peer list and callers beyond its capacity.
+    for _ in 0..72 {
+        calls.push(Box::pin(auth.prepare_request("k", "same", true)));
+    }
+    for pass in 0..2 {
+        if pass == 1 {
+            tokio::time::sleep(Duration::from_millis(2050)).await;
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for call in &mut calls {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(pg.pool.status().waiting, 1, "one same-key PG checkout");
+    }
+    // Cancel overflow and the original writer. The next live caller must
+    // collect only the remaining peers, including identical correlation IDs.
+    calls.truncate(9);
+    drop(calls.remove(0));
+    let probe = busy.pop().unwrap();
+    drop(busy.pop());
+    let mut holds = Vec::new();
+    for call in calls {
+        let (store, db) = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(db);
+        holds.push(store);
+    }
+    let row = probe
+        .query_one(
+            "SELECT count(*), count(DISTINCT xmin::text), count(dispatch_intent_at)
+         FROM request_quota_holds",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (8, 1, 0)
+    );
+    drop((busy, holds));
+    released(&pg).await;
+    let usage = probe
+        .query_one(
+            "SELECT COALESCE(quota_requests_used,0) FROM api_keys WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage.get::<_, i64>(0), 0);
+    drop(probe);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn hot_key_waiters_leave_pool_room_and_cancel_without_charging() {
+    let Some(pg) = fixture().await else { return };
+    let a = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let mut hot = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let a = a.clone();
+        hot.spawn(async move { a.reserve_request_quota("k", "hot").await });
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE NOT granted
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid)))",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let other = tokio::time::timeout(
+        Duration::from_secs(1),
+        a.reserve_request_quota("other", "cold"),
+    )
+    .await
+    .expect("unrelated key must not wait behind the hot row")
+    .unwrap()
+    .unwrap();
+    // Blocker, one hot writer and the unrelated key.
+    assert!(pg.pool.status().size <= 3);
+    hot.shutdown().await;
+    drop(other);
+    tx.commit().await.unwrap();
+    db.query_one("SELECT id FROM api_keys WHERE id='k' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    released(&pg).await;
     drop(db);
     pg.cleanup().await;
 }

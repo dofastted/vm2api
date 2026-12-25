@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   type ClaudeTranslationConfig,
   type ClaudeTranslationMode,
   type ClaudeTranslationPlugin,
+  type ClaudeTranslationRules,
 } from '@/types/panel-plugins'
 import { Languages, RefreshCw, RotateCcw, Save } from 'lucide-react'
 import { toast } from 'sonner'
@@ -19,6 +20,10 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import { maskApiKeyItem } from '@/features/keys/key-format'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
+import { translationModeLabels } from './claude-translation-modes'
 import {
   type ClaudeTranslationPatch,
   type ClaudeTranslationPreview,
@@ -29,17 +34,36 @@ import {
 
 /** A direction, its name and the sample the test box starts from. */
 const directions = {
-  'zh-en': ['中文 → 英文', '继续优化登录接口，不要修改数据库。'],
+  'zh-en': [
+    translationModeLabels['zh-en'],
+    '继续优化登录接口，不要修改数据库。',
+  ],
   'en-zh': [
-    '英文 → 简体中文',
+    translationModeLabels['en-zh'],
     'Improve the login API without changing the database.',
   ],
-  s2t: ['简体中文 → 繁體中文（臺灣）', '检查软件的运行时错误和内存使用情况。'],
-  t2s: ['繁體中文（臺灣） → 简体中文', '檢查軟體的執行階段錯誤與記憶體用量。'],
+  s2t: [translationModeLabels.s2t, '检查软件的运行时错误和内存使用情况。'],
+  t2s: [translationModeLabels.t2s, '檢查軟體的執行階段錯誤與記憶體用量。'],
 } as const satisfies Record<ClaudeTranslationMode, readonly [string, string]>
 
 const isLocal = (mode: ClaudeTranslationMode) =>
   mode === 's2t' || mode === 't2s'
+
+type RuleSettings = Pick<
+  ClaudeTranslationConfig,
+  'mode' | 'rule_scope' | 'rule_fallback' | 'api_key_rules' | 'account_rules'
+>
+
+/** Every direction a request can take under these settings. */
+function modesInUse(c: RuleSettings): ClaudeTranslationMode[] {
+  if (c.rule_scope === 'global') return [c.mode]
+  const rules = c.rule_scope === 'account' ? c.account_rules : c.api_key_rules
+  const modes = Object.values(rules).filter((rule) => rule !== 'off')
+  return c.rule_fallback === 'global' ? [c.mode, ...modes] : modes
+}
+
+const needsProvider = (c: RuleSettings) =>
+  modesInUse(c).some((mode) => !isLocal(mode))
 
 /** `[field, label, min, max]`; a price takes any value, the others whole numbers. */
 const numberFields = [
@@ -60,6 +84,12 @@ type Draft = {
   mode: ClaudeTranslationMode
   on_failure: ClaudeTranslationConfig['on_failure']
   model: string
+  api_base: string
+  protocol: ClaudeTranslationConfig['protocol']
+  rule_scope: ClaudeTranslationConfig['rule_scope']
+  rule_fallback: ClaudeTranslationConfig['rule_fallback']
+  api_key_rules: ClaudeTranslationRules
+  account_rules: ClaudeTranslationRules
   adaptive_prompt: boolean
   split_prompt: boolean
 } & Record<NumberField | BudgetField, string>
@@ -69,6 +99,12 @@ function toDraft(config: ClaudeTranslationConfig): Draft {
     mode: config.mode,
     on_failure: config.on_failure,
     model: config.model,
+    api_base: config.api_base,
+    protocol: config.protocol,
+    rule_scope: config.rule_scope,
+    rule_fallback: config.rule_fallback,
+    api_key_rules: config.api_key_rules,
+    account_rules: config.account_rules,
     adaptive_prompt: config.adaptive_prompt,
     split_prompt: config.split_prompt,
     timeout_ms: String(config.timeout_ms),
@@ -86,6 +122,12 @@ function toPatch(draft: Draft): ClaudeTranslationPatch {
     mode: draft.mode,
     on_failure: draft.on_failure,
     model: draft.model.trim(),
+    api_base: draft.api_base.trim(),
+    protocol: draft.protocol,
+    rule_scope: draft.rule_scope,
+    rule_fallback: draft.rule_fallback,
+    api_key_rules: draft.api_key_rules,
+    account_rules: draft.account_rules,
     adaptive_prompt: draft.adaptive_prompt,
     split_prompt: draft.split_prompt,
     timeout_ms: Number(draft.timeout_ms),
@@ -165,6 +207,89 @@ function NumberFieldInput({
   )
 }
 
+const selectClass = 'h-9 w-full rounded-md border bg-background px-3 text-sm'
+
+/** One row per key or account; a row without a rule follows the fallback. */
+function RuleList({
+  scope,
+  rules,
+  onChange,
+}: {
+  scope: 'api_key' | 'account'
+  rules: ClaudeTranslationRules
+  onChange: (rules: ClaudeTranslationRules) => void
+}) {
+  const account = scope === 'account'
+  const keys = useQuery({ ...apiKeysQueryOptions(), enabled: !account })
+  const vms = useQuery({ ...vmsListQueryOptions(), enabled: account })
+  const source = account ? vms : keys
+  const known = account
+    ? (vms.data?.items ?? [])
+        .filter(
+          (vm) => !vm.gemini && (vm.platform || 'anthropic') === 'anthropic'
+        )
+        .map((vm) => ({
+          id: vm.id,
+          name: vm.name || vm.slot_code || vm.id,
+          detail: vm.email || vm.id,
+        }))
+    : (keys.data?.keys ?? []).map((item) => ({
+        id: item.id,
+        name: item.name || '未命名 Key',
+        detail: maskApiKeyItem({ ...item, key: undefined }),
+      }))
+  // A rule whose key or account is gone stays visible, so that it can be removed.
+  const gone = source.data
+    ? Object.keys(rules)
+        .filter((id) => !known.some((row) => row.id === id))
+        .map((id) => ({ id, name: id, detail: '已删除或不可见' }))
+    : []
+  const rows = [...known, ...gone]
+  if (source.isError) {
+    return <p className='text-destructive'>列表加载失败，刷新后重试。</p>
+  }
+  if (!source.data) return <p className='text-muted-foreground'>正在加载…</p>
+  if (rows.length === 0) {
+    return <p className='text-muted-foreground'>没有可设置的项目。</p>
+  }
+  return (
+    <div className='max-h-72 space-y-2 overflow-y-auto'>
+      {rows.map((row) => (
+        <div key={row.id} className='grid items-center gap-2 sm:grid-cols-2'>
+          <div className='min-w-0 truncate'>
+            {row.name}
+            <span className='ml-2 text-xs text-muted-foreground'>
+              {row.detail}
+            </span>
+          </div>
+          <select
+            aria-label={`${row.name} 的翻译方向`}
+            className={selectClass}
+            value={rules[row.id] ?? ''}
+            onChange={(e) => {
+              const next = { ...rules }
+              if (e.target.value) {
+                next[row.id] = e.target.value as ClaudeTranslationMode | 'off'
+              } else {
+                delete next[row.id]
+              }
+              onChange(next)
+            }}
+          >
+            <option value=''>未单独设置</option>
+            <option value='off'>不翻译</option>
+            {Object.entries(directions).map(([mode, [label]]) => (
+              <option key={mode} value={mode}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 /** `claude-translation` on the plugins page. */
 export function ClaudeTranslationPanel({
   plugin,
@@ -238,7 +363,9 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
       const connect = body.action === 'connect'
       setResult(
         connect
-          ? 'DeepSeek 连接成功'
+          ? body.api_base
+            ? `自定义端点连接成功`
+            : 'DeepSeek 连接成功'
           : reply.skipped
             ? `无需翻译 · ${reply.text}`
             : reply.text
@@ -267,11 +394,13 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
   const stats = plugin.stats
   const canStore = config.can_store ?? false
   const local = isLocal(draft.mode)
+  const cloud = needsProvider(draft)
+  const zhEn = modesInUse(draft).includes('zh-en')
   const adaptive = draft.adaptive_prompt
   const example = text ?? directions[draft.mode][1]
   const form: ClaudeTranslationPatch = {
     ...toPatch(draft),
-    ...(key && !local ? { api_key: key } : {}),
+    ...(key && (cloud || !local) ? { api_key: key } : {}),
   }
   const savePatch: ClaudeTranslationPatch = clearKey
     ? { ...form, clear_key: true }
@@ -298,7 +427,11 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </Badge>
               {plugin.enabled ? (
                 <Badge className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'>
-                  {directions[config.mode][0]}
+                  {config.rule_scope === 'global'
+                    ? directions[config.mode][0]
+                    : config.rule_scope === 'account'
+                      ? '按 Claude 账号'
+                      : '按 Key'}
                 </Badge>
               ) : null}
             </div>
@@ -358,8 +491,9 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
           </div>
           <p className='text-xs leading-relaxed text-muted-foreground'>
             网关进程启动以来 · 英文跳过 {stats.english} · 工具续接{' '}
-            {stats.tool_result} · 无需翻译 {stats.unchanged} · 无新增文本{' '}
-            {stats.no_input} · 重试 {stats.retries}
+            {stats.tool_result} · 沿用已发译文 {stats.recalled} · 无需翻译{' '}
+            {stats.unchanged} · 无新增文本 {stats.no_input} · 重试{' '}
+            {stats.retries}
             {Object.entries(stats.errors).map(
               ([code, count]) => ` · ${code} × ${count}`
             )}
@@ -416,23 +550,92 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               </div>
             </div>
 
+            <section className='space-y-3 rounded-lg border p-3'>
+              <div className='grid gap-4 sm:grid-cols-2'>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='claude-translation-rule-scope'>
+                    翻译方向按什么区分
+                  </Label>
+                  <select
+                    id='claude-translation-rule-scope'
+                    className={selectClass}
+                    value={draft.rule_scope}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        rule_scope: e.target.value as Draft['rule_scope'],
+                      }))
+                    }
+                  >
+                    <option value='global'>不区分，全部用上面的方向</option>
+                    <option value='account'>按 Claude 账号</option>
+                    <option value='api_key'>按 Key</option>
+                  </select>
+                </div>
+                {draft.rule_scope !== 'global' ? (
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-rule-fallback'>
+                      未单独设置的
+                    </Label>
+                    <select
+                      id='claude-translation-rule-fallback'
+                      className={selectClass}
+                      value={draft.rule_fallback}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          rule_fallback: e.target
+                            .value as Draft['rule_fallback'],
+                        }))
+                      }
+                    >
+                      <option value='global'>用上面的方向</option>
+                      <option value='off'>不翻译</option>
+                    </select>
+                  </div>
+                ) : null}
+              </div>
+              {draft.rule_scope === 'account' ? (
+                <RuleList
+                  scope='account'
+                  rules={draft.account_rules}
+                  onChange={(account_rules) =>
+                    setDraft((d) => ({ ...d, account_rules }))
+                  }
+                />
+              ) : null}
+              {draft.rule_scope === 'api_key' ? (
+                <RuleList
+                  scope='api_key'
+                  rules={draft.api_key_rules}
+                  onChange={(api_key_rules) =>
+                    setDraft((d) => ({ ...d, api_key_rules }))
+                  }
+                />
+              ) : null}
+            </section>
+
             {config.key_locked ? (
               <p className='text-destructive'>
                 已保存的密钥无法解密：数据库密钥 VM2API_DB_SECRET 已变更或丢失。
-                {plugin.enabled && !isLocal(config.mode)
+                {plugin.enabled && needsProvider(config)
                   ? '修复前，需要翻译的请求会被拒绝。'
                   : ''}
                 {canStore ? '重新填写 API Key 并保存即可恢复。' : ''}
               </p>
             ) : null}
 
-            {local ? (
+            {!cloud ? (
               <p className='text-muted-foreground'>
                 简繁转换在网关本地完成，不调用 DeepSeek，无需密钥。
               </p>
             ) : (
               <>
-                <p>本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。</p>
+                <p>
+                  {draft.api_base
+                    ? `本轮待译文本会发送至自定义端点（${draft.api_base}），可能产生费用。`
+                    : '本轮待译文本会发送至 DeepSeek 官方 API，可能产生费用。'}
+                </p>
                 <div className='grid gap-4 sm:grid-cols-2'>
                   <div className='space-y-1.5'>
                     <Label htmlFor='claude-translation-model'>
@@ -465,7 +668,54 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                   </div>
                 </div>
 
-                {draft.mode === 'zh-en' ? (
+                <div className='grid gap-4 sm:grid-cols-2'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-protocol'>
+                      自定义端点 · 协议
+                    </Label>
+                    <select
+                      id='claude-translation-protocol'
+                      className='h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm'
+                      value={draft.protocol}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          protocol: e.target
+                            .value as ClaudeTranslationConfig['protocol'],
+                        }))
+                      }
+                    >
+                      <option value='openai'>
+                        openai（/v1/chat/completions）
+                      </option>
+                      <option value='anthropic'>
+                        anthropic（/v1/messages）
+                      </option>
+                    </select>
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='claude-translation-api-base'>
+                      端点地址（留空 = DeepSeek 官方）
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      换端点时密钥留空，现有密钥（含环境变量
+                      DEEPSEEK_API_KEY）会原样发给新端点。
+                    </p>
+                    <Input
+                      id='claude-translation-api-base'
+                      placeholder='https://your-relay.example.com'
+                      value={draft.api_base}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          api_base: e.target.value.trim(),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                {zhEn ? (
                   <div className='space-y-2'>
                     <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
                       <div className='space-y-0.5'>
@@ -521,7 +771,7 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                       onChange={setNumber}
                     />
                   ))}
-                  {draft.mode === 'zh-en'
+                  {zhEn
                     ? budgetFields.map(([field, label, min, max]) => (
                         <NumberFieldInput
                           key={field}
@@ -581,13 +831,16 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
               <p className='text-xs text-muted-foreground'>
                 {local
                   ? '测试只在本地运行。'
-                  : '测试会调用 DeepSeek，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。'}
+                  : (draft.api_base
+                      ? `测试会调用自定义端点（${draft.api_base}）`
+                      : '测试会调用 DeepSeek') +
+                    '，可能产生费用：用上面填写的密钥，留空则用当前生效的密钥。换端点后密钥留空，会把现有密钥（含环境变量 DEEPSEEK_API_KEY）发给新端点。'}
                 测试不保存设置。
               </p>
             </div>
 
             <div className='flex flex-wrap gap-2'>
-              {!local ? (
+              {cloud ? (
                 <Button
                   type='button'
                   variant='outline'

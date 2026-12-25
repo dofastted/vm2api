@@ -1121,7 +1121,9 @@ async fn handle_alpha_search_inner(
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);

@@ -195,7 +195,7 @@ const VM_COLLECTION: &[&str] = &[
     "fleet-update",
     "reconcile-fingerprints",
 ];
-const PROXY_COLLECTION: &[&str] = &["import", "config", "probe"];
+const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "refresh-helpers"];
 const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
 
 /// `isValidVmId(id)` (vm-file.mjs:26-34).
@@ -645,6 +645,16 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         );
         res = Response::from_parts(parts, Body::from(value.to_string()));
     }
+    if method == "GET" && tracing::enabled!(target: "panel_read", tracing::Level::DEBUG) {
+        let operation = match path.as_str() {
+            "/api/panel/api-keys" => Some("panel_keys"),
+            "/api/panel/risk/aggregated-logs" => Some("risk_usage_logs"),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            res.extensions_mut().insert(CompressionTiming(operation));
+        }
+    }
     let res = post_json(&state, &headers, &method, res).await;
     finish(res, false)
 }
@@ -762,6 +772,9 @@ fn append_vary(h: &mut HeaderMap, token: &str) {
 
 const JSON_COMPRESS_MIN_BYTES: usize = 1024;
 
+#[derive(Clone)]
+struct CompressionTiming(&'static str);
+
 /// `x-kin-rewrite` on JSON/SSE responses and `json()`'s br/gzip compression for JSON bodies.
 async fn post_json(
     state: &PanelState,
@@ -816,6 +829,10 @@ async fn post_json(
     let Some(encoding) = negotiate_encoding(req_headers.get("accept-encoding")) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
+    let timing = parts
+        .extensions
+        .remove::<CompressionTiming>()
+        .map(|label| (label.0, std::time::Instant::now()));
     let compressed = match encoding {
         "br" => {
             let mut out = Vec::with_capacity(bytes.len() / 4);
@@ -834,6 +851,17 @@ async fn post_json(
             enc.finish().unwrap_or_default()
         }
     };
+    if let Some((operation, start)) = timing {
+        tracing::debug!(
+            target: "panel_read",
+            operation,
+            encoding,
+            compression_us = start.elapsed().as_micros() as u64,
+            input_bytes = bytes.len(),
+            compressed_bytes = compressed.len(),
+            "panel compression"
+        );
+    }
     if compressed.is_empty() || compressed.len() >= bytes.len() {
         return Response::from_parts(parts, Body::from(bytes));
     }

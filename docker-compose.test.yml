@@ -6,7 +6,7 @@
 #   npm run test:pg:up
 #   VM2API_TEST_PG_URL=postgresql://vm2api:testpass@127.0.0.1:15432/vm2api \
 #   VM2API_TEST_REDIS_URL=redis://127.0.0.1:16379/0 \
-#   npm run test:db
+#   npm run test:rust
 #   npm run test:pg:down
 
 services:
@@ -27,6 +27,9 @@ services:
       - full_page_writes=off
       - -c
       - max_connections=200
+      # Every test builds its own migrated schema; the default 64 runs out of shared memory.
+      - -c
+      - max_locks_per_transaction=512
     ports:
       - "127.0.0.1:${VM2API_TEST_PG_PORT:-15432}:5432"
     tmpfs:

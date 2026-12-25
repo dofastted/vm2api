@@ -22,8 +22,8 @@ use gateway_upstream::prompt_translation::{
 use serde_json::{Value, json};
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_monitors::openai_degraded::{
-    OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID, PluginRunError,
-    ProxyCandidate,
+    CUSTOM_AUDIO_ID, OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID,
+    PluginRunError, ProxyCandidate,
 };
 use vm2_panel::handlers::plugins::{PluginApiError, PluginRuntime, plugins_list_payload};
 use vm2_panel::handlers::slots::cache::ListCache;
@@ -37,12 +37,14 @@ use crate::cp_routes::CpRoutesState;
 use crate::cp_wire::monitors::Shared as MonitorShared;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 
+pub(crate) type DegradedUpdate = Arc<dyn Fn(scheduler_proto::NodeKey, bool) + Send + Sync>;
+
 /// Production [`OpenAiDegradedWorld`] over `SlotPlane`, `MonitorShared`, `SlotPatchRuntime`,
 /// `CpRoutesState`, and `vm2_store::Store`.
 #[derive(Clone)]
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
-    pub engine: Arc<scheduler_core::SchedulerEngine>,
+    pub(crate) update_degraded: DegradedUpdate,
     pub monitors_shared: MonitorShared,
     pub patch_runtime: Option<Arc<dyn SlotPatchRuntime>>,
     pub cp_routes: Arc<CpRoutesState>,
@@ -279,12 +281,23 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         model: &'a str,
         session_id: &'a str,
         timeout_ms: u64,
-        question: Option<&'a str>,
+        prompt: &'a str,
+        audio: Option<&'a Value>,
     ) -> BoxFut<'a, Value> {
         Box::pin(async move {
             self.monitors_shared
-                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, question)
+                .probe_codex_degradation(vm_id, model, session_id, timeout_ms, prompt, audio)
                 .await
+        })
+    }
+
+    fn load_custom_audio(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+        Box::pin(async move {
+            self.store
+                .plugins()
+                .get_plugin(CUSTOM_AUDIO_ID)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -530,17 +543,10 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         _reason: Option<&'a str>,
     ) -> BoxFut<'a, Result<(), String>> {
         let node_key = compact_str::CompactString::from(format!("codex_vm:{vm_id}"));
-        let engine = Arc::clone(&self.engine);
+        let update_degraded = Arc::clone(&self.update_degraded);
         let on_resync = Arc::clone(&self.on_resync);
         Box::pin(async move {
-            engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
-                source: scheduler_proto::TelemetrySource::Full,
-                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
-                    node_key,
-                    openai_degraded_restricted: Some(restricted),
-                    ..Default::default()
-                }],
-            });
+            update_degraded(node_key, restricted);
             on_resync("plugin_openai_degraded_restrict");
             Ok(())
         })
@@ -672,6 +678,20 @@ pub fn new_translation_engine() -> Arc<Engine> {
     Arc::new(Engine::new(transport, validator))
 }
 
+/// What the plugin sent, in the gateway's cache Redis.
+pub struct GatewaySentStore(pub Arc<gateway_store::GatewayCache>);
+
+#[async_trait::async_trait]
+impl gateway_translation::memory::SentStore for GatewaySentStore {
+    async fn get(&self, keys: &[String]) -> Vec<Option<String>> {
+        self.0.sent_translations(keys).await
+    }
+
+    async fn put(&self, entries: &[(String, String)]) {
+        self.0.put_sent_translations(entries).await;
+    }
+}
+
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
@@ -681,10 +701,20 @@ impl PromptTranslator for GatewayPromptTranslator {
         self.0.enabled()
     }
 
+    fn direction(&self, scope: PromptTranslationScope<'_>) -> Option<&'static str> {
+        let settings = self.0.settings();
+        let config = &settings.config;
+        config
+            .enabled
+            .then(|| config.mode_for(scope.api_key_id, scope.account_id))
+            .flatten()
+            .map(|mode| mode.as_str())
+    }
+
     async fn translate(
         &self,
         items: &mut [gateway_ir::FlatItem],
-        scope: PromptTranslationScope,
+        scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
     ) -> PromptTranslation {
@@ -710,6 +740,8 @@ impl PromptTranslator for GatewayPromptTranslator {
                     deadline_ms: Some(now + left_ms),
                     received_at_ms: Some(now + left_ms - budget.total_ms as f64),
                     answers: scope.anthropic_inbound,
+                    api_key_id: scope.api_key_id,
+                    account_id: scope.account_id,
                     outbound_filter,
                 },
             )
@@ -789,7 +821,8 @@ impl GatewayPlugins {
     fn translation_redaction(&self) -> impl Fn(&str) -> bool + '_ {
         move |text: &str| {
             let routing = (self.routing)();
-            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&routing);
+            let policy = routing.pointer("/vendors/anthropic").unwrap_or(&routing);
+            let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(policy);
             enabled && redactor.would_redact(text)
         }
     }
@@ -955,6 +988,33 @@ impl PluginRuntime for GatewayPlugins {
             .await
             .map_err(map_err)
     }
+
+    async fn get_plugin_audio(&self, id: &str, kind: &str) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded.audio_clip(kind).await.map_err(map_err)
+    }
+
+    async fn put_plugin_audio(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded
+            .put_custom_audio(body)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn delete_plugin_audio(&self, id: &str) -> Result<Value, PluginApiError> {
+        if id != PLUGIN_ID {
+            return Err(unknown_plugin(id));
+        }
+        self.openai_degraded
+            .delete_custom_audio()
+            .await
+            .map_err(map_err)
+    }
 }
 
 /// Late-bound plugin runtime holder attached to `PanelState` before monitors are constructed.
@@ -1015,6 +1075,27 @@ impl PluginRuntime for LatePlugins {
         self.get()
             .ok_or_else(plugins_not_ready)?
             .recover_plugin_slot(id, body)
+            .await
+    }
+
+    async fn get_plugin_audio(&self, id: &str, kind: &str) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .get_plugin_audio(id, kind)
+            .await
+    }
+
+    async fn put_plugin_audio(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .put_plugin_audio(id, body)
+            .await
+    }
+
+    async fn delete_plugin_audio(&self, id: &str) -> Result<Value, PluginApiError> {
+        self.get()
+            .ok_or_else(plugins_not_ready)?
+            .delete_plugin_audio(id)
             .await
     }
 }
@@ -1089,7 +1170,7 @@ mod translation_tests {
     use gateway_translation::{
         config::{OnFailure, TranslationConfig},
         engine::Secret,
-        provider::{Answer, Body, Failure, Transport},
+        provider::{Answer, Body, Endpoint, Failure, Transport},
     };
 
     /// A provider that never answers.
@@ -1097,7 +1178,12 @@ mod translation_tests {
 
     #[async_trait::async_trait]
     impl Transport for Stalled {
-        async fn post(&self, _key: &str, _body: &Body) -> Result<Answer, Failure> {
+        async fn post(
+            &self,
+            _endpoint: &Endpoint,
+            _key: &str,
+            _body: &Body,
+        ) -> Result<Answer, Failure> {
             std::future::pending().await
         }
     }
@@ -1145,6 +1231,8 @@ mod translation_tests {
         let scope = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let budget = PromptTranslationBudget {
             deadline: Instant::now() + Duration::from_millis(300),
@@ -1191,6 +1279,8 @@ mod translation_tests {
         let scope = PromptTranslationScope {
             claude_slot: true,
             anthropic_inbound: false,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
         };
         let budget = PromptTranslationBudget {
             deadline: Instant::now() + Duration::from_secs(5),
@@ -1257,12 +1347,12 @@ mod translation_tests {
 #[cfg(test)]
 mod translation_store_tests {
     //! The plugin row against a real PostgreSQL: the repository, the column cipher and a reload.
-    //! Like the other database-backed tests this needs `TEST_PG_URL` / `VM2API_TEST_PG_URL`, and
+    //! Like the other database-backed tests this needs `VM2API_TEST_PG_URL`, and
     //! returns at once without one.
 
     use super::*;
     use gateway_translation::prompt::Validator;
-    use gateway_translation::provider::{Answer, Body, Failure, Transport};
+    use gateway_translation::provider::{Answer, Body, Endpoint, Failure, Transport};
     use parking_lot::Mutex;
     use std::collections::VecDeque;
     use vm2_jscompat::json;
@@ -1310,7 +1400,12 @@ mod translation_store_tests {
 
     #[async_trait::async_trait]
     impl Transport for Answering {
-        async fn post(&self, key: &str, _body: &Body) -> Result<Answer, Failure> {
+        async fn post(
+            &self,
+            _endpoint: &Endpoint,
+            key: &str,
+            _body: &Body,
+        ) -> Result<Answer, Failure> {
             self.keys.lock().push(key.to_owned());
             self.answers
                 .lock()
@@ -1324,11 +1419,7 @@ mod translation_store_tests {
 
     /// A throwaway schema holding the plugin tables.
     async fn pg_pool() -> Option<(String, deadpool_postgres::Pool)> {
-        let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())?;
+        let base_url = gateway_store::test_pg_url()?;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() % 1_000_000)

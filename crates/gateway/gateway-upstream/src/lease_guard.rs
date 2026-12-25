@@ -123,10 +123,6 @@ impl LeaseGuard {
         self.committed.load(Ordering::Acquire)
     }
 
-    pub fn is_released(&self) -> bool {
-        self.released
-    }
-
     /// Idempotently commit the lease on first emitted downstream byte.
     pub fn commit(&self) -> CommitResponse {
         let resp = self.engine.commit(CommitRequest {

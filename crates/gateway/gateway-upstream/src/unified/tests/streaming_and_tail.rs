@@ -22,7 +22,6 @@ fn ingress_keepalive_reuses_the_same_parsed_request() {
             api_key: ApiKeyAuthRecord::default(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let mut ingress = UnifiedIngress::from(ctx);
         let routing = serde_json::json!({});
@@ -49,7 +48,6 @@ fn ingress_deadline_uses_full_body_and_keeps_wire_errors() {
         api_key: ApiKeyAuthRecord::default(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let large = Bytes::from(
         serde_json::to_vec(&json!({
@@ -99,7 +97,6 @@ fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let parsed = ParsedInbound::from_raw(
         ctx.endpoint_kind.clone(),
@@ -1173,7 +1170,6 @@ pub(super) async fn anthropic_raw_sse_pre_commit_ping_then_error_silently_fails_
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1413,7 +1409,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1474,7 +1469,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1519,7 +1513,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1550,7 +1543,6 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1633,10 +1625,9 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         "craggemini_usage_passthrough_presets": {"zero":true, "official_full":false}
     }});
     let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "google-mask");
-    let enabled = |slot: &SlotContext, mode, vm, agy, routing: &Value| {
+    let enabled = |slot: &SlotContext, mode, vm, routing: &Value| {
         request_prep::resolve_effective_gemini_prompt_mask_enabled(
             slot,
-            agy,
             &ResolvedPromptPolicy {
                 prompt_mask_mode: mode,
                 ..policy.clone()
@@ -1650,20 +1641,20 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         slot.channel = channel;
         slot.official_passthrough = false;
         slot.persona_preset = Some("official_full".into());
-        assert!(!enabled(&slot, Inherit, None, false, &google));
-        assert!(enabled(&slot, Inherit, Some(&vm_on), false, &google));
-        assert!(!enabled(&slot, Off, Some(&vm_on), false, &google));
+        assert!(!enabled(&slot, Inherit, None, &google));
+        assert!(enabled(&slot, Inherit, Some(&vm_on), &google));
+        assert!(!enabled(&slot, Off, Some(&vm_on), &google));
         slot.persona_preset = Some("zero_inject".into());
-        assert!(!enabled(&slot, Inherit, None, false, &json!({})));
-        assert!(enabled(&slot, Inherit, None, false, &google));
-        assert!(!enabled(&slot, Inherit, Some(&vm_off), false, &google));
-        assert!(enabled(&slot, On, Some(&vm_off), false, &google));
+        assert!(!enabled(&slot, Inherit, None, &json!({})));
+        assert!(enabled(&slot, Inherit, None, &google));
+        assert!(!enabled(&slot, Inherit, Some(&vm_off), &google));
+        assert!(enabled(&slot, On, Some(&vm_off), &google));
         slot.official_passthrough = true;
-        assert!(!enabled(&slot, On, Some(&vm_on), true, &google));
-        assert!(enabled(&slot, Inherit, None, false, &google));
+        assert!(enabled(&slot, On, Some(&vm_on), &google));
+        assert!(enabled(&slot, Inherit, None, &google));
     }
     slot.channel = TargetChannel::ApiDirect(WireProtocol::Gemini);
-    assert!(!enabled(&slot, On, Some(&vm_on), false, &google));
+    assert!(!enabled(&slot, On, Some(&vm_on), &google));
 
     // Official CC / aux / effective passthrough are always exempt even when pool says On.
     assert!(!resolve_effective_prompt_mask_enabled(

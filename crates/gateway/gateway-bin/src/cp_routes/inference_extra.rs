@@ -405,13 +405,8 @@ pub async fn handle_openai_completions_http(
     let chat_body = completions_body_to_chat_body(obj);
     let chat_bytes = serde_json::to_vec(&chat_body).unwrap_or_default();
 
-    let new_uri = match parts.uri.query() {
-        Some(q) if !q.is_empty() => format!("/v1/chat/completions?{q}"),
-        _ => "/v1/chat/completions".to_owned(),
-    };
-    if let Ok(parsed_uri) = new_uri.parse::<Uri>() {
-        parts.uri = parsed_uri;
-    }
+    // Keep the authenticated request path so protocol policy can distinguish
+    // legacy Completions while the wire parser consumes the converted Chat body.
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
@@ -1320,13 +1315,6 @@ async fn handle_audio_transcriptions_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.gemini && !state.dataplane_platforms.api {
-        return transcription_error(
-            503,
-            "transcription_backend_disabled",
-            "Audio transcription needs the Gemini or API dataplane platform enabled",
-        );
-    }
 
     // Reject unauthenticated callers before buffering and base64-encoding the upload.
     let api_key = match authenticate_and_peek_quota(
@@ -1342,7 +1330,9 @@ async fn handle_audio_transcriptions_inner(
         Err(resp) => return resp,
     };
 
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false)
@@ -1896,15 +1886,9 @@ async fn handle_codex_files_upload_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_files_disabled",
-            "Codex files upload requires the Codex dataplane platform enabled",
-        );
-    }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing
         .raw
         .get("codex")
@@ -2324,15 +2308,9 @@ async fn handle_codex_realtime_create_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     if routing
         .raw
         .get("codex")
@@ -2763,14 +2741,6 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
 
     let query = req.uri().query().map(str::to_owned);
     let (call_id, default_style) = match path_kind {
@@ -2995,14 +2965,6 @@ async fn handle_codex_realtime_hangup_inner(
             "Rust unified dataplane is not initialized",
         );
     };
-    if !state.dataplane_platforms.codex {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "codex_realtime_disabled",
-            "Codex realtime requires the Codex dataplane platform enabled",
-        );
-    }
     if !is_valid_realtime_call_id(&call_id) {
         return localized_error_response(
             WireProtocol::OpenAiResponses,

@@ -27,9 +27,34 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.25-crag-6.0.46",
+        label: Some(
+            "6.0.46（推荐）续接对话少写盘，损坏的续接记录自动隔离（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+        ),
+        size: 175210283,
+        manifest_sha256: "7df2f8514fe2d001ad6fd2c571c98bd2251513392bc16ae32738638d44c96cad",
+        sha256: "7134fdc625ed5c05f9c5d7b013b0015c603ebe27825db32e901fec97a67a1de4",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.24-crag-6.0.45",
+        label: Some("6.0.45 请求体上限跟随网页设置，最高 128M（需配套升级网关，绑定 CC 2.1.354）"),
+        size: 175210361,
+        manifest_sha256: "49a34263b3169a135dedd9e4a36286575b702d48c680c7559a37238712873719",
+        sha256: "7cfff92b8ba30c40774d8b34c38da5d7f42afbd85d3e0f0d43ef1f5fe7b75a1c",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.24-crag-6.0.44",
+        label: Some(
+            "6.0.44 修复 Opus 5.6 和 Sonnet 5.6 的系统提示与工具定义（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+        ),
+        size: 175210140,
+        manifest_sha256: "7fa1d3d209255f4d694fe9a4aa0c2d61530fdf63c0e5f8436765c2ac21c6cc2c",
+        sha256: "b24216d137814bb763aa7cdd7d5cfd5bcd405198ee37b131464883f8328be3be",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.22-crag-6.0.43",
         label: Some(
-            "6.0.43（推荐）模拟 macOS 时保留客户端工作目录和 memory 目录（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+            "6.0.43 模拟 macOS 时保留客户端工作目录和 memory 目录（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
         ),
         size: 174866490,
         manifest_sha256: "c4f58f7d31d3a4b41675022f402e8faea1b2dbe240176502cc7817b5a2fd3a0d",
@@ -1213,4 +1238,34 @@ pub fn public_product(id: &str, ready: bool, meta: &Value, code: Option<&str>) -
         o.insert("error".into(), json!(error));
     }
     Value::Object(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mistyped pin only surfaces when an operator pulls the kernel in production.
+    #[test]
+    fn payload_crag_pin_matches_the_catalogue() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deploy/payload.json");
+        let payload: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let tag = payload["crag_release"].as_str().unwrap();
+        let pin = CRAG_PINNED_RELEASES
+            .iter()
+            .find(|entry| entry.tag == tag)
+            .unwrap_or_else(|| panic!("catalogue has no entry for {tag}"));
+        let file = |key: &str, value: &str| {
+            payload["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|file| file[key] == value)
+                .unwrap_or_else(|| panic!("payload.json has no file with {key} {value}"))
+        };
+        let tarball = file("asset", "crag-v2-licensed-amd64.tar.gz");
+        assert_eq!(tarball["size"].as_u64(), Some(pin.size));
+        assert_eq!(tarball["sha256"].as_str(), Some(pin.sha256));
+        let manifest = file("path", "share/crag/kernels/v2/amd64/manifest.json");
+        assert_eq!(manifest["sha256"].as_str(), Some(pin.manifest_sha256));
+    }
 }

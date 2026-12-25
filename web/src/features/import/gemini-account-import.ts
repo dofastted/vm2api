@@ -3,7 +3,6 @@ export const ACCOUNT_FILE_LIMIT = 2 * 1024 * 1024
 const OAUTH_ACCESS_TOKEN_RE = /^[A-Za-z0-9._~+/-]{1,4096}={0,2}$/
 const OAUTH_REFRESH_TOKEN_RE = /^1\/\/[0-9A-Za-z._~+/-]{6,2048}$/
 const BARE_REFRESH_TOKEN_RE = /1\/\/[0-9A-Za-z._~+/-]{6,2048}/g
-const GEMINI_API_KEY_RE = /^[A-Za-z0-9_-]{20,256}$/
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/
 const MAX_EXPIRY_SECONDS = 253402300800
 const MILLISECOND_THRESHOLD = 1_000_000_000_000
@@ -106,36 +105,26 @@ export type GeminiOAuthImportPayload =
       project_id?: string
     }
 
-export type ParsedGeminiAccount =
-  | {
-      kind: 'oauth'
-      format: GeminiImportFormat
-      oauth_account: GeminiOAuthImportPayload
-      hasRefreshToken: boolean
-      platform?: string
-      email?: string
-      project_id?: string
-      oauth_client_key?: string
-      is_gcp_tos?: boolean
-      suggestedName?: string
-      label: string
-    }
-  | {
-      kind: 'api_key'
-      format: GeminiImportFormat
-      api_key: string
-      platform?: string
-      email?: string
-      project_id?: string
-      suggestedName?: string
-      label: string
-    }
+export type ParsedGeminiAccount = {
+  kind: 'oauth'
+  format: GeminiImportFormat
+  oauth_account: GeminiOAuthImportPayload
+  hasRefreshToken: boolean
+  platform?: string
+  email?: string
+  project_id?: string
+  oauth_client_key?: string
+  is_gcp_tos?: boolean
+  suggestedName?: string
+  label: string
+}
 
 export type ParsedGeminiImportResult = {
   format: GeminiImportFormat
   accounts: ParsedGeminiAccount[]
   skippedNonGemini: number
   skippedInvalid: number
+  skippedApiKey: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -505,17 +494,6 @@ function mergeInheritedContext(
   }
 }
 
-function extractApiKey(source: Record<string, unknown>): string | null {
-  for (const key of ['api_key', 'apiKey']) {
-    if (typeof source[key] === 'string') {
-      const keyValue = source[key].trim()
-      if (!keyValue) continue
-      return GEMINI_API_KEY_RE.test(keyValue) ? keyValue : null
-    }
-  }
-  return null
-}
-
 function buildOAuthPayload({
   refreshToken,
   accessToken,
@@ -556,7 +534,6 @@ function buildAccountLabel({
   projectId,
   refreshToken,
   platform,
-  kind,
   hasRefreshToken,
   index,
 }: {
@@ -565,7 +542,6 @@ function buildAccountLabel({
   projectId?: string
   refreshToken?: string
   platform?: string
-  kind: 'oauth' | 'api_key'
   hasRefreshToken?: boolean
   index?: number
 }): string {
@@ -578,9 +554,7 @@ function buildAccountLabel({
   const details: string[] = []
   if (email && email !== primary) details.push(email)
   if (platform) details.push(platform)
-  details.push(
-    kind === 'api_key' ? 'API Key' : hasRefreshToken ? 'Refresh Token' : 'OAuth'
-  )
+  details.push(hasRefreshToken ? 'Refresh Token' : 'OAuth')
   return `${primary}（${details.join(' · ')}）`
 }
 
@@ -615,32 +589,6 @@ function parseSub2apiAccount(
     inherited?.project_id
   const suggestedName = cleanText(name || email || projectId, 80)
 
-  const wantsApiKey = accountType === 'apikey' || accountType === 'api_key'
-  const apiKey = extractApiKey(creds)
-  if (
-    wantsApiKey ||
-    (!accountType && !rt && !extractAccessToken(creds) && apiKey)
-  ) {
-    if (!apiKey) return null
-    return {
-      kind: 'api_key',
-      format: 'sub2api',
-      api_key: apiKey,
-      platform,
-      email,
-      project_id: projectId,
-      suggestedName,
-      label: buildAccountLabel({
-        name,
-        email,
-        projectId,
-        platform,
-        kind: 'api_key',
-        index,
-      }),
-    }
-  }
-
   if (accountType && NON_GEMINI_PROVIDERS.has(accountType)) return null
   const accessToken = extractAccessToken(creds)
   const expiryTimestamp = extractExpirySeconds(creds)
@@ -673,7 +621,6 @@ function parseSub2apiAccount(
       projectId,
       refreshToken: rt?.token,
       platform,
-      kind: 'oauth',
       hasRefreshToken: Boolean(rt?.token),
       index,
     }),
@@ -779,7 +726,6 @@ function tryParseSingleObject(
         projectId: resolvedProject,
         refreshToken: rt?.token,
         platform,
-        kind: 'oauth',
         hasRefreshToken: Boolean(rt?.token),
         index,
       }),
@@ -840,7 +786,6 @@ function tryParseSingleObject(
       projectId: resolvedProject,
       refreshToken: rt?.token,
       platform,
-      kind: 'oauth',
       hasRefreshToken: Boolean(rt?.token),
       index,
     }),
@@ -848,9 +793,6 @@ function tryParseSingleObject(
 }
 
 function accountDedupeKey(account: ParsedGeminiAccount): string {
-  if (account.kind === 'api_key') {
-    return `api_key:${account.api_key}`
-  }
   if (
     'refresh_token' in account.oauth_account &&
     account.oauth_account.refresh_token
@@ -873,6 +815,25 @@ function looksLikeAccountNode(doc: Record<string, unknown>): boolean {
   )
 }
 
+const API_KEY_RETIRED_MESSAGE =
+  'Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）。'
+
+/** An account that only has a Gemini API key; those can no longer be imported. */
+function isApiKeyAccount(node: Record<string, unknown>): boolean {
+  const creds = isRecord(node.credentials) ? node.credentials : node
+  const hasKey = ['api_key', 'apiKey'].some((key) => cleanText(creds[key], 512))
+  if (!hasKey) return false
+  // A container that also holds account lists is still walked.
+  if (
+    creds === node &&
+    Object.values(node).some((v) => v && typeof v === 'object')
+  )
+    return false
+  const type = normalizedTag(node.type)
+  if (type === 'apikey' || type === 'api_key') return true
+  return !extractRefreshToken(creds, node) && !extractAccessToken(creds, node)
+}
+
 function makeBareRefreshAccount(
   token: string,
   index: number
@@ -886,7 +847,6 @@ function makeBareRefreshAccount(
     label: buildAccountLabel({
       refreshToken: token,
       platform: 'antigravity',
-      kind: 'oauth',
       hasRefreshToken: true,
       index,
     }),
@@ -898,6 +858,7 @@ type CollectState = {
   seen: Set<string>
   skippedNonGemini: number
   skippedInvalid: number
+  skippedApiKey: number
 }
 
 function appendUniqueAccount(
@@ -982,6 +943,11 @@ function collectFromNode(
     return
   }
 
+  if (isApiKeyAccount(node)) {
+    state.skippedApiKey += 1
+    return
+  }
+
   const parsed = tryParseSingleObject(node, state.accounts.length, inherited)
   if (parsed) {
     appendUniqueAccount(state, parsed)
@@ -1033,6 +999,7 @@ export function parseGeminiAccountImportData(
       accounts: tokens.map((token, idx) => makeBareRefreshAccount(token, idx)),
       skippedNonGemini: 0,
       skippedInvalid: 0,
+      skippedApiKey: 0,
     }
   }
 
@@ -1080,20 +1047,22 @@ export function parseGeminiAccountImportData(
     seen: new Set(),
     skippedNonGemini: 0,
     skippedInvalid: 0,
+    skippedApiKey: 0,
   }
   collectFromNode(data, state, 0)
 
   if (!state.accounts.length) {
+    if (state.skippedApiKey > 0) throw new Error(API_KEY_RETIRED_MESSAGE)
     if (state.skippedNonGemini > 0 && state.skippedInvalid === 0) {
       throw new Error('该导出文件中未包含 Gemini 或 Antigravity 账号。')
     }
     if (isRecord(data) && isRecord(data.credentials)) {
       throw new Error(
-        'sub2api 账号 JSON 缺少有效的 Gemini / Antigravity 凭据（Refresh Token、访问令牌与过期时间，或 API Key）。'
+        'sub2api 账号 JSON 缺少有效的 Gemini / Antigravity 凭据（Refresh Token、访问令牌与过期时间）。'
       )
     }
     throw new Error(
-      '未找到有效的 Gemini / Antigravity 账号凭据（需包含 Refresh Token 1//...、访问令牌与过期时间，或 API Key）。'
+      '未找到有效的 Gemini / Antigravity 账号凭据（需包含 Refresh Token 1//...、访问令牌与过期时间）。'
     )
   }
 
@@ -1102,6 +1071,7 @@ export function parseGeminiAccountImportData(
     accounts: state.accounts,
     skippedNonGemini: state.skippedNonGemini,
     skippedInvalid: state.skippedInvalid,
+    skippedApiKey: state.skippedApiKey,
   }
 }
 
@@ -1133,6 +1103,7 @@ export function parseGeminiAccountImportText(
       accounts: tokens.map((token, idx) => makeBareRefreshAccount(token, idx)),
       skippedNonGemini: 0,
       skippedInvalid: 0,
+      skippedApiKey: 0,
     }
   }
   throw new Error(

@@ -107,6 +107,13 @@ impl FailoverRunner {
         }
 
         let routing_snap = self.fleet_store().routing();
+        let vendor = super::request_vendor(
+            &ctx.endpoint_kind,
+            &facts.requested_model,
+            &ctx.api_key,
+            self.fleet_store().as_ref(),
+        );
+        let routing_snap = self.fleet_store().routing_for_vendor(routing_snap, vendor);
         let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
         let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
         cancel_state.log_cfg = log_cfg;
@@ -207,6 +214,23 @@ impl FailoverRunner {
             }
         };
 
+        let model_family =
+            super::request_prep::bound_api_family(&ctx.api_key, self.fleet_store().as_ref())
+                .unwrap_or(model_family);
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs
+            && routing_snap.raw.pointer("/websocket/enabled") == Some(&Value::Bool(false))
+        {
+            let err = CanonicalStreamError {
+                code: "websocket_disabled".into(),
+                message: "Responses WebSocket is disabled for this provider".into(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        }
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
                 || (key_cat == "all"
@@ -402,20 +426,6 @@ impl FailoverRunner {
                 ));
             };
             origin_pool_id = first.pool_id.clone();
-        }
-
-        // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
-        // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
-        // policy gates so disabled platforms transparently delegate to Node).
-        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
-        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
-            && !ctx
-                .enabled_platforms
-                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
-        {
-            return Ok(PreDispatchIngressOutcome::ShortCircuit(
-                UnifiedExecutionOutcome::FallbackToNode,
-            ));
         }
 
         // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
@@ -629,10 +639,14 @@ impl FailoverRunner {
             ));
         }
 
-        // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
+        // A disabled legacy converter must reject even a probe-shaped prompt.
+        let conversion_disabled = crate::routing_gates::is_codex_completion(ctx, model_family)
+            && routing_snap.raw["codex"]["convert"]["completions_to_codex"] == false;
+        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
         // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
         // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
         if !panel_diagnostics
+            && !conversion_disabled
             && previous_metadata.is_none()
             && hp_cfg.cache_default.enabled
             && hp_cfg.intercept_unofficial
@@ -687,13 +701,11 @@ impl FailoverRunner {
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
         // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
         if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
-            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+            if let Err(err) = crate::routing_gates::request_gate(
+                ctx,
                 model_family,
-                &ctx.endpoint_kind,
                 origin_pool_id.as_str(),
                 panel_diagnostics,
-                &ctx.headers,
-                &ctx.raw_body,
                 &routing_snap.raw,
             ) {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
@@ -1662,11 +1674,13 @@ impl FailoverRunner {
             panel_diagnostics,
             deadline,
         } = input;
-        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
-            && matches!(
-                inbound_proto,
-                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-            ) {
+        let openai_flat_ir = if matches!(
+            inbound_proto,
+            WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+        ) && self
+            .pre_dispatch()
+            .needs_openai_flat(inbound_body_json, ctx.raw_body.len())
+        {
             parsed_inbound.normalized(&ctx.headers).ok()
         } else {
             None

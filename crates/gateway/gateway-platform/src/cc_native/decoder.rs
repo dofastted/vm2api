@@ -60,9 +60,6 @@ pub struct ClaudeUpstreamEventDecoder {
     saw_error: bool,
 }
 
-/// Backward-compatible alias preserving the Phase 0 stub identifier.
-pub type CcUpstreamEventDecoder = ClaudeUpstreamEventDecoder;
-
 impl ClaudeUpstreamEventDecoder {
     pub fn set_cc_identity(
         &mut self,
@@ -97,6 +94,11 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn last_message_id(&self) -> Option<&str> {
         self.last_message_id.as_deref()
+    }
+
+    /// `stop_reason: refusal` was received but its `message_stop` has not arrived yet.
+    pub fn has_pending_refusal(&self) -> bool {
+        matches!(self.pending_stop, Some((FlatStopReason::Refusal, _)))
     }
 
     pub fn stop_details_category(&self) -> Option<&str> {

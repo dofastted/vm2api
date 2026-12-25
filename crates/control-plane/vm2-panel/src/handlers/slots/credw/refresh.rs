@@ -639,6 +639,9 @@ pub(crate) mod admin_refresh_tests {
         ) -> Result<Option<ExitAudit>, ControlError> {
             Ok(None)
         }
+        fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
         fn create_exit(
             &self,
             _vm_id: &str,

@@ -314,21 +314,22 @@ export function geminiHostBlocker(
   return null
 }
 
+const API_KEY_RETIRED_LABEL = '已停用，请改用 API 渠道'
+
 export function geminiAuthorizationLabel(environment: Authorization): string {
-  const apiKey = environment.auth_method === 'api_key'
+  if (environment.auth_method === 'api_key') return API_KEY_RETIRED_LABEL
   switch (environment.auth_state) {
     case 'disabled':
       return '已停用'
     case 'reauth_required':
-      return apiKey ? '需要重新配置 API Key' : '需要重新授权'
+      return '需要重新授权'
     case 'authorizing':
-      return apiKey ? '等待配置 API Key' : '等待 Google 授权'
+      return '等待 Google 授权'
     case 'authorized':
-      if (apiKey) return '已配置 API Key'
       if (environment.oauth_imported) return '已导入 OAuth 凭证'
       return '已完成官方 Google 授权'
     default:
-      return apiKey ? '未配置 API Key' : '未授权'
+      return '未授权'
   }
 }
 
@@ -417,6 +418,21 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
   license_unconfigured: 'CRAGGemini 订阅未配置',
   gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
+  // Rust 健康状态管理原样写进 account_health.reason / runtime_fault 的代码：
+  // reauth_required、model_test_pending、transport_error 由 credential-health 写入；
+  // 大写代码是模型测试失败时的 upstream_reason（gateway quota_headers 提取）。
+  QUOTA_EXHAUSTED: '模型额度已用完',
+  RESOURCE_EXHAUSTED: '模型额度已用完',
+  MODEL_CAPACITY_EXHAUSTED: 'Google 模型容量不足（503）',
+  VALIDATION_REQUIRED: 'Google 账号需完成身份验证',
+  TOS_VIOLATION: 'Google 因违反服务条款已停用该账号',
+  ACCOUNT_SUSPENDED: 'Google 已停用或封禁该账号（403）',
+  UNSUPPORTED_REGION: 'Google 403：地区不受支持或账号受限',
+  UNSUPPORTED_CLIENT: 'Google 拒绝当前客户端版本（UNSUPPORTED_CLIENT）',
+  GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT: 'Google 拒绝当前客户端版本（服务条款）',
+  reauth_required: 'Google 登录状态无效，需要重新授权',
+  model_test_pending: '等待模型测试',
+  transport_error: '网络传输错误',
 }
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
@@ -991,7 +1007,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_location_unsupported:
     '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持（UNSUPPORTED_REGION），也可能因账号已停用；资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制，请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
   gemini_client_unsupported:
-    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
+    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 › Google › 宿主」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
   gemini_account_ineligible:
     '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）；资格查询不一定及时反映停用状态，请以实际对话测试确认。若上游提示 TOS_VIOLATION，请在 Google 侧提交申诉或更换账号。',
   gemini_account_suspended:
@@ -1031,9 +1047,9 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：连通性测试通道仅支持文本对话验证，请改用纯文本提示词重试。',
   gemini_inference_failed: '请查看测试模型返回的错误原因。',
   gemini_native_worker_unavailable:
-    '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
+    '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 › Google › 宿主」检查载荷与宿主服务。',
   gemini_native_config_invalid:
-    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试。',
+    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 › Google › 宿主」对齐宿主脚本与签名载荷版本后重试。',
   gemini_native_tty_unavailable:
     '处理方式：宿主机可用虚拟终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
   gemini_native_bridge_timeout:
@@ -1041,9 +1057,9 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
   gemini_sandbox_apparmor_restricted:
-    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 → Gemini 维护」执行「修复安装」或在宿主机运行 prepare-gemini。',
+    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
-    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 → Gemini 维护」诊断宿主并检查 bubblewrap 与服务日志。',
+    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 › Google › 宿主」诊断宿主并检查 bubblewrap 与服务日志。',
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
@@ -1053,7 +1069,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   license_not_yet_valid:
     '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
   license_invalid:
-    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
+    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 › Google › 宿主」检查载荷与宿主订阅目录。',
   license_binding_mismatch:
     '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 授权名额」。',
   license_payload_key_mismatch:
@@ -1102,7 +1118,7 @@ export function geminiInferenceErrorAction(
   )
     return INFERENCE_ERROR_ACTIONS[code]
   return isGeminiHostIssue(code)
-    ? '处理方式：请前往「设置 → Gemini 维护」检查宿主机服务、签名载荷与日志。'
+    ? '处理方式：请前往「设置 › Google › 宿主」检查宿主机服务、签名载荷与日志。'
     : null
 }
 
@@ -1415,7 +1431,7 @@ export function geminiEligibilityNotice(
     action: validationUrl
       ? '请使用对应 Google 账号打开验证链接，完成后立即复测。'
       : reason === 'UNSUPPORTED_CLIENT'
-        ? '请在设置 → Gemini 维护中更新内核并复测。'
+        ? '请在设置 › Google › 宿主中更新内核并复测。'
         : '可立即复测。',
     detail: retry,
     validationUrl,
@@ -1531,21 +1547,27 @@ export function geminiAccountStatus(
   const availability: PoolAvailabilityState =
     environment.availability_state ?? 'unavailable'
   const restricted = environment.restricted === true
-  const restrictReason = environment.restriction?.text ?? health?.reason ?? null
-  const fault = health?.runtime_fault
-  const runtimeFault =
-    fault && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, fault)
-      ? INFERENCE_ERROR_LABELS[fault]
-      : (fault ?? null)
+  // 只翻译显示用的原因，判断仍读原始代码；查不到中文就显示原始代码。
+  const reasonLabel = (code?: string | null) =>
+    code && Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
+      ? INFERENCE_ERROR_LABELS[code]
+      : (code ?? null)
+  const restrictReason =
+    environment.restriction?.text ?? reasonLabel(health?.reason)
+  const runtimeFault = reasonLabel(health?.runtime_fault)
+  const retired = environment.auth_method === 'api_key'
   const blocker =
+    (retired ? API_KEY_RETIRED_LABEL : null) ??
     runtimeFault ??
-    environment.unschedulable_reason ??
-    health?.reason ??
+    reasonLabel(environment.unschedulable_reason) ??
+    reasonLabel(health?.reason) ??
     hostBlocker ??
     null
   const inference = inferenceTone(environment)
   let tone: StatusTone = authorization
-  if (environment.operator_disabled) {
+  if (retired) {
+    tone = { key: 'off', cls: 'off', text: API_KEY_RETIRED_LABEL }
+  } else if (environment.operator_disabled) {
     tone = { key: 'off', cls: 'off', text: '调度关' }
   } else if (health?.status === 'reauth_required') {
     tone = { key: 'reauth_required', cls: 'bad', text: '需重新登录' }

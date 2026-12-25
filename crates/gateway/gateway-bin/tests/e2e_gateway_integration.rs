@@ -2,14 +2,15 @@ mod e2e_gateway;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate() {
-    e2e_gateway::dataplane_and_waves::wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate().await;
+async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs() {
+    e2e_gateway::dataplane_and_waves::wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
+        .await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
-    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals().await;
+async fn real_kin_gateway_binary_bluegreen_signals() {
+    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_bluegreen_signals().await;
 }
 
 #[cfg(unix)]

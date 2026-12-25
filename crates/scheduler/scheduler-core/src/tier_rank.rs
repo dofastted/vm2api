@@ -91,18 +91,6 @@ fn soonest_reset_tiebreak(sa: &NodeMetricsSnapshot, sb: &NodeMetricsSnapshot) ->
     }
 }
 
-/// Pure, read-only ranking of eligible candidates (safe for `/explain` and `/live`).
-/// Never mutates `swrr_states` or node states.
-pub fn rank_candidates<'a, 'b>(
-    pool: &PoolConfig,
-    eligible: &[&'a AdmittedCandidate<'b>],
-    swrr_states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
-    explain: &mut DecisionExplain,
-) -> Vec<&'a AdmittedCandidate<'b>> {
-    let empty_occ = Occupancy::none();
-    rank_candidates_with_context(pool, eligible, swrr_states, None, &empty_occ, Some(explain))
-}
-
 /// Pure, read-only ranking with optional `CacheFirst` intra-tier `machine_home` & `occupancy`
 /// and optional `DecisionExplain` population (lazy skip when `None` on hot path).
 pub fn rank_candidates_with_context<'a, 'b>(
@@ -304,7 +292,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     max_conc: m.max_concurrency,
                     account_in_flight: m.account_in_flight,
                     account_max_conc: m.account_max_concurrency,
-                    active_sessions: m.occupied_seats.max(m.active_sessions),
+                    active_sessions: m.active_sessions,
                     max_sessions: m.max_sessions,
                     sunk: m.sink_seq > 0,
                 }

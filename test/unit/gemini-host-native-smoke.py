@@ -619,8 +619,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         else:
             raise AssertionError("expected proxy calibration mismatch failure")
 
-        # Admit 10 concurrent infers simultaneously on acc1
-        for idx in range(10):
+        # Admit 10 concurrent infers plus the one extra seat of a returning session on acc1
+        for idx in range(11):
             ctx = mp_host._begin_infer(
                 {
                     "id": mp_env_id,
@@ -633,9 +633,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
                 }
             )
             assert ctx["request_id"] == f"req-slot-{idx}"
-        assert mp_host.view(mp_host.environments[mp_env_id])["active_slots"] == 10
+        assert mp_host.view(mp_host.environments[mp_env_id])["active_slots"] == 11
 
-        # 11th concurrent infer on acc1 MUST fail with 409 gemini_operation_busy
+        # 12th concurrent infer on acc1 MUST fail with 409 gemini_operation_busy
         try:
             mp_host._begin_infer(
                 {
@@ -651,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         except host_mod.Failure as err:
             assert (err.status, err.code) == (409, "gemini_operation_busy"), (err.status, err.code)
         else:
-            raise AssertionError("expected 11th concurrent infer to fail with gemini_operation_busy")
+            raise AssertionError("expected 12th concurrent infer to fail with gemini_operation_busy")
 
         # Selective cancel cancels ONLY req-slot-3 without cancelling sibling slots
         assert mp_host.cancel_infer(mp_env_id, "req-slot-3") is True

@@ -317,16 +317,6 @@ impl GoogleAiPlanStore {
         self.host_proxy_cache.clear();
     }
 
-    /// Clears cached `gemini-host` `proxy_id` entries for one account or all accounts.
-    pub fn invalidate_host_proxy_cache(&self, env_id: Option<&str>) {
-        match env_id {
-            Some(id) => {
-                self.host_proxy_cache.remove(id);
-            }
-            None => self.host_proxy_cache.clear(),
-        }
-    }
-
     fn fleet_store(&self) -> Option<Arc<dyn FleetSnapshotStore>> {
         self.fleet_store.read().clone()
     }
@@ -2139,11 +2129,7 @@ mod tests {
 
     #[tokio::test]
     async fn pg18_encrypted_store_slot_prefs_and_proxy_resolution() {
-        let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
+        let base_url = gateway_store::test_pg_url();
         let Some(base_url) = base_url else {
             return;
         };

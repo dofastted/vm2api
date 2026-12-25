@@ -8,8 +8,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta,
+    HandoverCoordinator, build_gateway_router,
 };
 use gateway_risk::NoopPreDispatchGate;
 use gateway_store::{ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, StoreError};
@@ -38,7 +38,7 @@ use tower::ServiceExt;
 
 pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_drip_without_cutting_committed_stream()
  {
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
@@ -95,6 +95,21 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
                                     .status(StatusCode::SERVICE_UNAVAILABLE)
                                     .header("content-type", "application/json")
                                     .body(BodyExt::boxed(StreamBody::new(drip_err)))
+                                    .unwrap(),
+                            );
+                        }
+                        if body_s.contains("silent-stream-test") {
+                            let silent = stream::once(async {
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                    b"data: {\"event_type\":\"interaction.start\"}\n\n",
+                                )))
+                            })
+                            .chain(stream::pending());
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(BodyExt::boxed(StreamBody::new(silent)))
                                     .unwrap(),
                             );
                         }
@@ -187,7 +202,7 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     let auth_store = TestAuthStore::new();
     let log_sink = Arc::new(TestLogSink::default());
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gap-dl"),
         role: Role::Leader,
@@ -304,11 +319,8 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     let app = build_gateway_router(
         GatewayHttpState::new(
             Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
             Some(dp),
         )
-        .with_dataplane_platforms(DataplanePlatforms::all())
         .with_runtime_meta(GatewayRuntimeMeta {
             project_root: Some(dir.clone()),
             data_dir: Some(data_dir),
@@ -397,6 +409,7 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
         credential_replaced: false,
     });
     let st_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -421,6 +434,35 @@ pub(crate) async fn native_gap_interactions_enforces_precommit_deadline_on_non_s
     assert!(st_text.contains("interaction.completed"), "got: {st_text}");
     assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(engine.health().active_leases, 0);
+
+    // 4) A client that leaves while the upstream is silent frees the lease at once,
+    //    long before the 2 s idle timeout.
+    let gone = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": true,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "silent-stream-test" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::OK);
+    let mut body = gone.into_body();
+    body.frame().await.unwrap().unwrap();
+    assert_eq!(engine.health().active_leases, 1);
+    drop(body);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(engine.health().active_leases, 0);
 
     mock_srv.abort();
@@ -592,6 +634,7 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                         hits.fetch_add(1, Ordering::SeqCst);
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         let body_s = String::from_utf8_lossy(&bytes);
+                        assert!(body_s.contains("SYN_PLAN_INJECTED_123"));
                         let sse = if body_s.contains("fast-failed-with-usage") {
                             concat!(
                                 "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-fail\",\"status\":\"failed\",\"usage\":{\"total_input_tokens\":18,\"total_output_tokens\":4}}}\n\n",
@@ -599,7 +642,11 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                             )
                         } else {
                             concat!(
-                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"think SYN_PLAN_\"}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"INJECTED_123\"}}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"SYN_PLAN_\"}}\n\n",
+                                "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"INJECTED_123 ok\"}}\n\n",
+                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"SYN_PLAN_INJECTED_123 ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_cached_tokens\":12,\"total_output_tokens\":10,\"total_tokens\":50}}}\n\n",
                                 "data: [DONE]\n\n"
                             )
                         };
@@ -629,8 +676,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
                 "max_account_switches": 0,
                 "total_retry_deadline_ms": 350
             },
+            "compatibility": {
+                "craggemini_persona_preset":"official_full",
+                "craggemini_usage_passthrough_presets":{"official_full":true}
+            },
             "gemini": {
                 "official_forward": {
+                    "system_prompt_mode":"append",
+                    "system_prompt_text":"SYN_PLAN_INJECTED_123",
                     "enabled": true,
                     "base_url": format!("http://127.0.0.1:{port}/v1beta"),
                     "header_timeout_ms": 5000,
@@ -747,19 +800,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all())
-        .with_runtime_meta(GatewayRuntimeMeta {
-            project_root: Some(dir.clone()),
-            data_dir: Some(data_dir),
-            base_url: Some("https://gw.example.test".to_owned()),
-            rewrite_enabled: false,
-        }),
+        GatewayHttpState::new(Arc::clone(&handover), Some(dp)).with_runtime_meta(
+            GatewayRuntimeMeta {
+                project_root: Some(dir.clone()),
+                data_dir: Some(data_dir),
+                base_url: Some("https://gw.example.test".to_owned()),
+                rewrite_enabled: false,
+            },
+        ),
     );
 
     // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
@@ -856,6 +904,12 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(log_sink.usage.lock().unwrap().len(), 2);
+    let body = resp1.into_body().collect().await.unwrap().to_bytes();
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["usage"]["total_input_tokens"], 35);
+    assert_eq!(answer["usage"]["total_cached_tokens"], 7);
+    assert_eq!(answer["usage"]["total_tokens"], 45);
+    assert!(!answer.to_string().contains("SYN_PLAN_"));
 
     // Both detached billing tasks are still blocked and tracked by HandoverCoordinator::wait_inflight_drain!
     assert_eq!(handover.in_flight_count(), 2);
@@ -976,7 +1030,13 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
         "slow billing delayed streaming SSE EOF: {:?}",
         t_stream.elapsed()
     );
-    assert!(String::from_utf8_lossy(&stream_bytes).contains("interaction.completed"));
+    let visible = String::from_utf8_lossy(&stream_bytes);
+    assert!(visible.contains("interaction.completed") && visible.contains("think"));
+    assert!(
+        visible.contains("\"total_input_tokens\":35")
+            && visible.contains("\"total_cached_tokens\":7")
+    );
+    assert!(!visible.contains("SYN_PLAN_") && !visible.contains("INJECTED_123"));
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
@@ -1039,14 +1099,14 @@ pub(crate) async fn native_gap_non_streaming_slow_billing_respects_deadline_rele
     assert_eq!(
         recorded
             .iter()
-            .filter(|d| d.tokens_in == 40 && d.tokens_out == 10)
+            .filter(|d| d.tokens_in == 28 && d.cache_read == 7 && d.tokens_out == 10)
             .count(),
         4
     );
     assert!(
         recorded
             .iter()
-            .any(|d| d.tokens_in == 18 && d.tokens_out == 4)
+            .any(|d| d.tokens_in == 13 && d.tokens_out == 4)
     );
     assert_eq!(
         recorded
@@ -1242,16 +1302,14 @@ pub(crate) async fn native_gap_pre_commit_deadline_bounds_slow_auth_and_slow_con
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(handover, DataplaneMode::Anthropic, "127.0.0.1:1", Some(dp))
-            .with_dataplane_platforms(DataplanePlatforms::all())
-            .with_runtime_meta(GatewayRuntimeMeta {
-                project_root: Some(dir.clone()),
-                data_dir: Some(data_dir),
-                base_url: Some("https://gw.example.test".to_owned()),
-                rewrite_enabled: false,
-            }),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(handover, Some(dp)).with_runtime_meta(
+        GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        },
+    ));
 
     let send_req = || {
         Request::builder()

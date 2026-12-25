@@ -127,7 +127,7 @@
 
 ## AFO 后端模式与供应商归属（可选）
 
-当 `vm2api` 作为外部控制面（如 AFO）的执行后端运行时，可通过环境变量或运行时接口启用 `afo` 模式（默认 `standalone`，零数据库迁移，配置与标签通过 `SettingsRepo` 持久化，SQLite 与 PostgreSQL 行为一致）。
+当 `vm2api` 作为外部控制面（如 AFO）的执行后端运行时，可通过环境变量或运行时接口启用 `afo` 模式（默认 `standalone`，零数据库迁移，配置与标签持久化在 PostgreSQL）。
 
 ### 模式配置与端点
 
@@ -149,7 +149,7 @@
 - 在 `afo` 模式下调用 `POST /api/integration/v1/vms` 或 `POST /api/integration/v1/vms/import` 且未显式指定 `kernel` / `runtime_type` 时：
   - 默认选用 `crag-debian13` 与 `dataplane=crag`，并在 `auto_bind_crag_subscription=true` 时自动绑定可用 CRAG 席位。
   - `default_anthropic_runtime=auto` 仅在目标为本机（无 `node_id`）、本地存在 `share/os/crag-debian13` EROFS/内核/initrd 资产且宿主机 `/dev/kvm` 探活成功时自动选择 `kvm`（不要求控制面容器内安装 `qemu-system-x86_64`，QEMU 运行于同级 `kin-kvm` 容器中）；否则自动回落 `docker`。
-- 启用 `vhost-vsock` 的本地 `kin-kvm` 容器会自动附加最小权限 seccomp 策略（`src/lib/vm/kvm-vsock-seccomp.json`，基于 Docker 默认策略仅增量放行 `socket(AF_VSOCK=40)`），并在宿主机启用 AppArmor 时附加 `apparmor=unconfined`、存在 `/dev/vsock` 时按需透传设备；缺少该安全策略的既有 vsock KVM 容器在下次启动或重载时自动重建。
+- 启用 `vhost-vsock` 的本地 `kin-kvm` 容器会自动附加最小权限 seccomp 策略（`crates/control-plane/vm2-slot/data/slotdrv/kvm-vsock-seccomp.json`，基于 Docker 默认策略仅增量放行 `socket(AF_VSOCK=40)`），并在宿主机启用 AppArmor 时附加 `apparmor=unconfined`、存在 `/dev/vsock` 时按需透传设备；缺少该安全策略的既有 vsock KVM 容器在下次启动或重载时自动重建。
 
 ### 供应商归属标记（Supplier Tags）
 

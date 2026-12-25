@@ -14,6 +14,25 @@ fn raw_sse_runner(
     Arc<MockAuthStore>,
     Arc<MockLogSink>,
 ) {
+    raw_sse_runner_with_gate(
+        url,
+        delivery_mode,
+        native_handoff,
+        Arc::new(NoopPreDispatchGate),
+    )
+}
+
+fn raw_sse_runner_with_gate(
+    url: String,
+    delivery_mode: SseMode,
+    native_handoff: bool,
+    gate: Arc<dyn PreDispatchGate>,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
     engine.bootstrap(BootstrapRequest {
@@ -102,7 +121,7 @@ fn raw_sse_runner(
         auth.clone(),
         Arc::clone(&fleet),
         logs.clone(),
-        Arc::new(NoopPreDispatchGate),
+        gate,
         Arc::new(CragUdsClient::new(
             PathBuf::from("/virtual"),
             Arc::clone(&fleet),
@@ -168,7 +187,6 @@ fn raw_request(request_id: &str) -> UnifiedRequestContext {
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -438,6 +456,79 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
     assert_eq!(deltas[0].tokens_in, 100);
     assert_eq!(deltas[0].tokens_out, 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_threshold() {
+    // Below the distinct-session threshold: the risk store only bans the session.
+    #[derive(Default)]
+    struct SessionBanGate {
+        device_trusted: Mutex<Vec<bool>>,
+    }
+    #[async_trait]
+    impl PreDispatchGate for SessionBanGate {
+        async fn evaluate(
+            &self,
+            _input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _principal: &gateway_store::RiskPrincipal,
+            _request_id: &str,
+            _http_status: u16,
+            _error_code: Option<&str>,
+            _error_message: &str,
+            _stop_reason: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
+            Ok(Some(gateway_store::BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::const_new("sess-re"),
+                reason: "upstream:reasoning_extraction".to_owned(),
+                http_status: 400,
+                expires_at_ms: None,
+            }))
+        }
+        async fn remember_upstream_refusal_body(
+            &self,
+            input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
+        ) -> Result<Option<String>, RiskError> {
+            self.device_trusted
+                .lock()
+                .unwrap()
+                .push(input.device_trusted);
+            Ok(None)
+        }
+    }
+
+    // `convert` drives the decoded stream task, otherwise the raw SSE one.
+    for convert in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let gate = Arc::new(SessionBanGate::default());
+        let (runner, ..) = raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
+        let response = runner
+            .execute_unified(keepalive_request(convert, true))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(response) = response else {
+            panic!("expected SSE: {response:?}");
+        };
+        chunks
+            .send(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"reverse engineering or duplicating model outputs is prohibited\"}}\n\n"))
+            .await
+            .unwrap();
+        drop(chunks);
+        tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        assert_eq!(
+            *gate.device_trusted.lock().unwrap(),
+            [false],
+            "convert={convert}: a session-scoped ban must not start a device cooldown"
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]

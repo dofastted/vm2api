@@ -254,18 +254,17 @@ pub(crate) fn exit_ctl(
     if let Ok(g) = svc.ctl.try_lock() {
         return Some(g);
     }
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    tokio::time::timeout(PROXY_VIEW_WAIT, svc.ctl.lock())
-                        .await
-                        .ok()
-                })
-            })
-        }
-        _ => None,
+    wait_for_controller(svc.ctl.lock())
+}
+
+fn wait_for_controller<T>(lock: impl std::future::Future<Output = T>) -> Option<T> {
+    let h = tokio::runtime::Handle::try_current().ok()?;
+    if h.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return None;
     }
+    tokio::task::block_in_place(|| {
+        h.block_on(async { tokio::time::timeout(PROXY_VIEW_WAIT, lock).await.ok() })
+    })
 }
 
 impl ServiceProxyView {
@@ -273,12 +272,14 @@ impl ServiceProxyView {
         exit_ctl(&self.svc)
     }
 
-    fn persist_if_changed(
-        &self,
-        ctl: &ExitCtlGuard<'_>,
-        before: &[vm2_slot::jscompat_local::json::JsObject],
-    ) {
-        if ctl.pool.rows() != before {
+    fn write(&self) -> Option<vm2_panel::handlers::proxies::PoolWrite<'_>> {
+        self.svc
+            .try_write_pool()
+            .or_else(|| wait_for_controller(self.svc.write_pool()))
+    }
+
+    fn persist_if_changed(&self, ctl: &vm2_panel::handlers::proxies::PoolWrite<'_>) {
+        if ctl.rows_changed() {
             let rows = ctl.pool.rows();
             let config = &ctl.pool.config;
             if let Some(Err(e)) = run_cp(self.svc.persistence.save(rows, config)) {
@@ -383,12 +384,11 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(spec_obj) = proxy_spec_obj(spec) else {
             return Some(json!({ "ok": false, "error": "invalid_proxy" }));
         };
-        let mut ctl = self.ctl()?;
-        let before = ctl.pool.rows().to_vec();
+        let mut ctl = self.write()?;
         let owner_v = owner.map(vm2_slot::jscompat_local::json::JsValue::from);
         let out = match ctl.pool.ensure_socks(&spec_obj, owner_v.as_ref(), label) {
             Ok((created, row)) => {
-                self.persist_if_changed(&ctl, &before);
+                self.persist_if_changed(&ctl);
                 let mut proxy = vm2_slot::exit_control::with_auth(&row);
                 if let Some(bound) = row.get("bound_vm_ids").cloned() {
                     proxy.set("bound_vm_ids", bound);
@@ -411,24 +411,22 @@ impl ProxyPoolView for ServiceProxyView {
         let Some(patch_obj) = to_js_obj(patch) else {
             return false;
         };
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return false;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.update(id, &patch_obj).is_err() {
             return false;
         }
-        self.persist_if_changed(&ctl, &before);
+        self.persist_if_changed(&ctl);
         true
     }
 
     fn remove(&self, id: &str) {
-        let Some(mut ctl) = self.ctl() else {
+        let Some(mut ctl) = self.write() else {
             return;
         };
-        let before = ctl.pool.rows().to_vec();
         if ctl.pool.remove(id).is_ok() {
-            self.persist_if_changed(&ctl, &before);
+            self.persist_if_changed(&ctl);
         }
     }
 }
@@ -549,6 +547,9 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "in_flight": n.in_flight,
         "max_concurrency": n.max_concurrency,
         "effective_max_concurrency": n.effective_max_concurrency,
+        "sticky_overflow": n.sticky_overflow,
+        "sticky_overflow_usable": n.sticky_overflow_usable,
+        "sticky_overflow_limit": n.sticky_overflow_limit,
         "active_sessions": n.active_sessions,
         "max_sessions": n.max_sessions,
         "session_queue_depth": n.session_queue_depth,
@@ -1615,6 +1616,7 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
 
@@ -2251,6 +2253,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn p1_list_overlaps_save_and_never_reuses_a_revoked_owner() {
+        let rows = ["old", "new"].map(|id| {
+            make_proxy_row(
+                id,
+                "socks5",
+                "198.51.100.7",
+                1080.0,
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some(id),
+                &[],
+            )
+        });
+        let (svc, _) = make_proxy_service(rows.to_vec());
+        let mut first = svc.write_pool().await;
+        first.pool.remove("old").unwrap();
+        assert!(first.rows_changed());
+        let read = || async {
+            tokio::time::timeout(Duration::from_secs(1), svc.list_copy())
+                .await
+                .expect("list queued behind persistence")
+        };
+        let (a, b) = tokio::join!(read(), read());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.rows.len(), 2);
+        drop(first);
+
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let svc = svc.clone();
+            async move {
+                let _guard = svc.write_pool().await;
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        started.await.unwrap();
+        let during = read().await;
+        assert_eq!(during.rows.len(), 1);
+        assert_eq!(
+            during.rows[0].get("id").and_then(JsValue::as_str),
+            Some("new")
+        );
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        svc.ctl.lock().await.pool.remove("new").unwrap();
+        assert!(read().await.rows.is_empty());
+    }
+
     /// R25 P2-2: `last_copy` only moves forward. A reader that copied the pool, then lost the
     /// CPU while a write and a newer read landed, cannot bring the older rows back when it resumes.
     #[tokio::test]
@@ -2315,7 +2370,7 @@ mod tests {
     /// pool phase and `diagnose` read the pool through `ProxyService::pool_copy`, which waits at
     /// most its bound for `ctl` (held by the prober / exit writes across their PostgreSQL save)
     /// and then answers the last copy, and the 1085 public views are built off the lock.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(start_paused = true)]
     async fn vms_pool_phase_reads_the_pool_without_queueing_behind_a_held_pool_lock() {
         let rows: Vec<JsObject> = (0..1_085)
             .map(|i| {
@@ -2344,48 +2399,37 @@ mod tests {
             host_memory: None,
         });
 
-        let t = std::time::Instant::now();
         let cold = facts.pool_snapshot_async().await.expect("pool snapshot");
-        let cold_ms = t.elapsed().as_millis();
         assert_eq!(cold["totals"]["total"], json!(1_085));
 
-        // The prober holds `ctl` across a slow PG save: 8 concurrent `/vms` pool phases and a
-        // diagnose config read each answer within the bound from the last copy.
-        let held = svc.ctl.lock().await;
-        let t = std::time::Instant::now();
-        let (phases, ipv6_cfg) = tokio::join!(
-            futures_util::future::join_all((0..8).map(|_| {
-                let f = facts.clone();
-                tokio::spawn(async move { f.pool_snapshot_async().await })
-            })),
-            svc.pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT),
-        );
-        let busy_ms = t.elapsed().as_millis();
-        drop(held);
+        // Make the in-progress write distinguishable from the last published copy.
+        let wait = vm2_panel::handlers::proxies::POOL_READ_WAIT;
+        let previous = svc.pool_copy(wait).await;
+        let mut held = svc.ctl.lock().await;
+        held.pool.remove("px-0").expect("remove px-0");
+
+        // Tokio advances the lock timers together, excluding CPU time spent rendering
+        // 8 x 1085 public views in spawn_blocking. An unbounded lock wait must fail here.
+        let phases = futures_util::future::join_all((0..8).map(|_| {
+            let f = facts.clone();
+            tokio::spawn(async move { f.pool_snapshot_async().await })
+        }));
+        let (phases, ipv6_cfg) = tokio::time::timeout(wait * 2, async {
+            tokio::join!(phases, svc.pool_copy(wait))
+        })
+        .await
+        .expect("pool reads queued behind the held lock");
         for p in phases {
             let p = p.expect("join").expect("pool snapshot");
             assert_eq!(p["totals"]["total"], json!(1_085));
         }
         assert_eq!(ipv6_cfg.rows.len(), 1_085);
-        let bound = vm2_panel::handlers::proxies::POOL_READ_WAIT.as_millis();
-        assert!(
-            busy_ms < bound * 2,
-            "queued behind the held pool lock: {busy_ms} ms (bound {bound} ms)"
-        );
+        assert!(Arc::ptr_eq(&ipv6_cfg, &previous));
 
         // A write the reader did not see while the lock was held shows up on the next free read.
-        svc.ctl
-            .lock()
-            .await
-            .pool
-            .remove("px-0")
-            .expect("remove px-0");
+        drop(held);
         let after = facts.pool_snapshot_async().await.expect("pool snapshot");
         assert_eq!(after["totals"]["total"], json!(1_084));
-        eprintln!(
-            "BENCH /vms pool phase proxies=1085: cold={cold_ms}ms; ctl held -> 8 concurrent \
-             phases + diagnose config in {busy_ms}ms (bound {bound}ms per read)"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2727,6 +2771,9 @@ mod tests {
             effective_in_flight: 2,
             max_concurrency: 20,
             effective_max_concurrency: 8,
+            sticky_overflow: 0,
+            sticky_overflow_usable: 0,
+            sticky_overflow_limit: None,
             kernel_busy: false,
             kernel_ready_slots: None,
             active_sessions: 0,
@@ -3069,12 +3116,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_sync_for_read_writes_nothing_when_slot_identities_already_match() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3330,5 +3372,77 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
+    }
+
+    // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
+    // install directory the panel already sees (`share/` is mounted) tells them apart.
+    #[tokio::test]
+    async fn unreachable_maintenance_says_whether_a_google_host_was_installed() {
+        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
+        struct Unreachable(&'static str);
+        #[async_trait]
+        impl MaintenanceApi for Unreachable {
+            async fn call(&self, _op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
+                Err(GeminiError::coded(self.0, 503))
+            }
+        }
+        async fn status(root: &Path, code: &'static str) -> Value {
+            let host = Arc::new(FakeGeminiHost {
+                env: None,
+                credential: None,
+                fail_create: false,
+                created_payloads: parking_lot::Mutex::new(Vec::new()),
+            });
+            let panel = Arc::new(GeminiPanel::new(panel_deps(
+                host,
+                Arc::new(Unreachable(code)) as Arc<dyn MaintenanceApi>,
+                root,
+            )));
+            let path = "/api/panel/gemini/maintenance";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("GET", path),
+                    Some(&admin_auth()),
+                    "GET",
+                    path,
+                    Vec::new(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-host-presence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let unavailable = "gemini_maintenance_unavailable";
+
+        // Never installed: the directory is plainly absent.
+        assert_eq!(status(&root, unavailable).await["host_installed"], false);
+
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        let installed = status(&root, unavailable).await;
+        assert_eq!(installed["host_installed"], true, "{installed}");
+        assert_eq!(installed["code"], unavailable);
+        assert_eq!(installed["bootstrap_required"], true);
+        assert!(installed.get("install_dir").is_none(), "{installed}");
+
+        // Any other read error is "cannot tell", never "not installed".
+        std::fs::remove_dir_all(root.join("share")).unwrap();
+        std::fs::write(root.join("share"), "not a directory").unwrap();
+        let unreadable = status(&root, unavailable).await;
+        assert_eq!(
+            unreadable.get("host_installed"),
+            Some(&Value::Null),
+            "{unreadable}"
+        );
+
+        // Other failures keep their old shape.
+        let timeout = status(&root, "gemini_maintenance_timeout").await;
+        assert!(timeout.get("host_installed").is_none(), "{timeout}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

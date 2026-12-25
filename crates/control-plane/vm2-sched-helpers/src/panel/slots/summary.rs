@@ -483,7 +483,7 @@ fn normalize_subscription_account_key(v: Option<&Value>) -> Option<String> {
     })
 }
 
-fn credential_mode(raw: Option<&Value>) -> &'static str {
+pub(super) fn credential_mode(raw: Option<&Value>) -> &'static str {
     let s = trim(&string_or_empty(raw)).to_lowercase().replace('_', "-");
     match s.as_str() {
         "official-setup-token" | "office-setup-token" | "claude-setup-token" | "inference" => {
@@ -836,6 +836,15 @@ fn codex_quota_util(quota: Option<&Value>, key: &str, pct_key: &str) -> Value {
     Value::Null
 }
 
+pub(super) fn verified_claude_profile(claude: &Value) -> Option<&Value> {
+    let profile = claude.get("subscription_profile")?;
+    (truthy(profile.get("account_uuid"))
+        && truthy(profile.get("org_uuid"))
+        && profile.get("account_uuid") == claude.get("account_uuid")
+        && profile.get("org_uuid") == claude.get("org_uuid"))
+    .then_some(profile)
+}
+
 /// `summarizeVm(raw)` for Claude and Codex slots (vm-registry.mjs:180-373).
 pub fn summarize_vm(vm: &Value, now: f64) -> Value {
     summarize_vm_with_routing(vm, now, None)
@@ -847,17 +856,12 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     let c = vm.get("claude");
     let cx = vm.get("codex");
     let (park_until, park_reason) = read_vm_temp_park(vm, now);
-    let profile = at(c, "subscription_profile");
-    let verified = if !is_codex
-        && truthy(at(profile, "account_uuid"))
-        && truthy(at(profile, "org_uuid"))
-        && at(profile, "account_uuid") == at(c, "account_uuid")
-        && at(profile, "org_uuid") == at(c, "org_uuid")
+    let verified = if let Some(profile) = c.filter(|_| !is_codex).and_then(verified_claude_profile)
     {
         json!({
-            "subscription_type": at(profile, "subscription_type").cloned(),
-            "rate_limit_tier": at(profile, "rate_limit_tier").cloned(),
-            "seat_tier": at(profile, "seat_tier").cloned(),
+            "subscription_type": profile.get("subscription_type"),
+            "rate_limit_tier": profile.get("rate_limit_tier"),
+            "seat_tier": profile.get("seat_tier"),
         })
     } else {
         Value::Null

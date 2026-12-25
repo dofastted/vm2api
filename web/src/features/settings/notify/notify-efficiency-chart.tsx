@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { useIsMobile } from '@/hooks/use-mobile'
 
 type Props = {
   series: NotifyEfficiencyPayload['series']
@@ -15,16 +16,17 @@ type Props = {
 
 const LEGEND_ITEMS = [
   { key: 'sent', label: '已发送', color: 'var(--status-ok)' },
-  { key: 'suppressed', label: '降噪拦截', color: 'var(--status-none)' },
-  { key: 'merged', label: '聚合合并', color: 'var(--status-caution)' },
+  { key: 'suppressed', label: '没有发', color: 'var(--status-none)' },
+  { key: 'merged', label: '合并', color: 'var(--status-caution)' },
   { key: 'failed', label: '发送失败', color: 'var(--status-bad)' },
 ] as const
 
 export default function NotifyEfficiencyChart({ series }: Props) {
+  const isMobile = useIsMobile()
   if (!series.length) {
     return (
       <div className='flex h-[220px] items-center justify-center rounded-md border border-dashed text-xs text-muted-foreground'>
-        当前时间窗口内暂无趋势数据
+        这段时间没有数据
       </div>
     )
   }
@@ -37,8 +39,8 @@ export default function NotifyEfficiencyChart({ series }: Props) {
   return (
     <figure className='space-y-3'>
       <figcaption className='sr-only'>
-        通知推送趋势图，共 {series.length} 个时段：已发送 {totalSent}，降噪拦截{' '}
-        {totalSuppressed}，聚合合并 {totalMerged}，发送失败 {totalFailed}
+        发送趋势图，共 {series.length} 个时段：已发送 {totalSent}，没有发{' '}
+        {totalSuppressed}，合并 {totalMerged}，发送失败 {totalFailed}
       </figcaption>
       <div className='flex flex-wrap items-center gap-4 text-xs text-muted-foreground'>
         {LEGEND_ITEMS.map((item) => (
@@ -66,14 +68,20 @@ export default function NotifyEfficiencyChart({ series }: Props) {
             />
             <XAxis
               dataKey='label'
-              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tick={{
+                fontSize: isMobile ? 12 : 11,
+                fill: 'var(--muted-foreground)',
+              }}
               tickLine={false}
               axisLine={false}
               minTickGap={16}
             />
             <YAxis
               allowDecimals={false}
-              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tick={{
+                fontSize: isMobile ? 12 : 11,
+                fill: 'var(--muted-foreground)',
+              }}
               tickLine={false}
               axisLine={false}
             />
@@ -96,13 +104,13 @@ export default function NotifyEfficiencyChart({ series }: Props) {
             />
             <Bar
               dataKey='suppressed'
-              name='降噪拦截'
+              name='没有发'
               stackId='notify'
               fill='var(--status-none)'
             />
             <Bar
               dataKey='merged'
-              name='聚合合并'
+              name='合并'
               stackId='notify'
               fill='var(--status-caution)'
             />
@@ -118,11 +126,11 @@ export default function NotifyEfficiencyChart({ series }: Props) {
       </div>
       <details className='text-xs text-muted-foreground'>
         <summary className='cursor-pointer select-none hover:text-foreground'>
-          查看趋势数据明细表（{series.length} 个时段）
+          查看明细（{series.length} 个时段）
         </summary>
         <div className='mt-2 overflow-x-auto rounded-md border'>
           <table className='w-full text-xs'>
-            <caption className='sr-only'>通知推送趋势各时段数据明细</caption>
+            <caption className='sr-only'>各时段发送明细</caption>
             <thead>
               <tr className='border-b bg-muted/35 text-muted-foreground'>
                 <th scope='col' className='px-2.5 py-1.5 text-left font-medium'>
@@ -138,13 +146,13 @@ export default function NotifyEfficiencyChart({ series }: Props) {
                   scope='col'
                   className='px-2.5 py-1.5 text-right font-medium'
                 >
-                  降噪拦截
+                  没有发
                 </th>
                 <th
                   scope='col'
                   className='px-2.5 py-1.5 text-right font-medium'
                 >
-                  聚合合并
+                  合并
                 </th>
                 <th
                   scope='col'

@@ -37,6 +37,7 @@ pub mod create;
 pub mod exit_adapter;
 pub mod kernel_op;
 pub mod kernel_switch;
+pub mod maintain;
 pub mod patch;
 pub mod ports;
 pub mod power;
@@ -114,6 +115,11 @@ pub enum SlotCmd {
     /// H12-KVMREBOOT (kernel watchdog only, no Node counterpart): runtime stop then an automatic
     /// power-on of a slot still recorded `running`; the record is never marked 关机.
     Reboot,
+    /// `POST /vms/:id/maintain`: inspect one slot and, with `apply`, remediate it
+    /// ([`crate::maintain`]). On the slot queue, so no start or stop runs in between.
+    Maintain {
+        options: crate::maintain::Options,
+    },
 }
 
 impl SlotCmd {
@@ -128,6 +134,7 @@ impl SlotCmd {
             SlotCmd::Patch { .. } => "patch",
             SlotCmd::Restart { .. } => "restart",
             SlotCmd::Reboot => "reboot",
+            SlotCmd::Maintain { .. } => "maintain",
         }
     }
 
@@ -303,6 +310,7 @@ impl SlotLifecycle {
                 self.restart_route(vm_id, bind_subscription).await
             }
             SlotCmd::Reboot => self.reboot_route(vm_id).await,
+            SlotCmd::Maintain { options } => self.maintain_route(vm_id, &options).await,
         }
     }
 

@@ -6,8 +6,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, build_gateway_router,
+    GatewayDataPlane, GatewayHttpState, GatewayRole, HandoverCoordinator, build_gateway_router,
 };
 use gateway_risk::NoopPreDispatchGate;
 use gateway_upstream::{
@@ -108,18 +107,10 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let make_app = |platforms: DataplanePlatforms| {
-        build_gateway_router(
-            GatewayHttpState::new(
-                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-                DataplaneMode::Anthropic,
-                "127.0.0.1:1",
-                Some(dataplane.clone()),
-            )
-            .with_dataplane_platforms(platforms),
-        )
-    };
-    let app = make_app(DataplanePlatforms::all());
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dataplane.clone()),
+    ));
 
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
@@ -275,25 +266,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
     assert_eq!(json_of(&body)["error"]["code"], "transcription_refused");
-
-    // 7. Gemini and API platforms both off -> explicit 503, never a Node fallback.
-    let (st, _, body) = post(
-        make_app(DataplanePlatforms {
-            anthropic: true,
-            codex: true,
-            gemini: false,
-            api: false,
-        }),
-        Some("sk-user-all"),
-        "/v1/audio/transcriptions",
-        multipart(&wav_fields, "a.wav", &wav),
-    )
-    .await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(
-        json_of(&body)["error"]["code"],
-        "transcription_backend_disabled"
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

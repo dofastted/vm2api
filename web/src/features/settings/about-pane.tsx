@@ -16,6 +16,7 @@ import {
   type ChangelogEntry,
   type ReleaseStatus,
 } from '@/features/settings/queries'
+import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
@@ -98,14 +99,9 @@ export function AboutPane() {
     },
     onError: (error: Error) => {
       setConfirmOpen(false)
-      if (
-        isApiError(error) &&
-        (error.code === 'host_upgrade_required' ||
-          error.code === 'pg_migration_required')
-      ) {
+      if (isApiError(error) && error.code === 'host_upgrade_required') {
         const command =
           (error.data as { command?: string } | undefined)?.command ||
-          data?.migrate_pg_command ||
           data?.upgrade_command
         toast.error(error.message)
         if (command) {
@@ -222,31 +218,10 @@ export function AboutPane() {
               </AlertDescription>
             </Alert>
           ) : null}
-          {data?.pg_migration_required ? (
-            <Alert variant='destructive'>
-              <AlertTitle>
-                升级到{' '}
-                {data.latest_tag || `v${data.pg_only_min_version || '2.0.0'}`}{' '}
-                需要先迁移至 PostgreSQL 18 + Redis 8
-              </AlertTitle>
-              <AlertDescription className='space-y-2'>
-                <p>
-                  当前控制面运行在 SQLite。请在宿主机执行下方一键命令选择迁移到
-                  PostgreSQL 18 + Redis 8，或保持锁定在最终 SQLite 兼容版（
-                  {data.sqlite_last_tag || 'v1.5.160'}）。
-                </p>
-                {data.migrate_pg_command ? (
-                  <pre className='overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground'>
-                    {data.migrate_pg_command}
-                  </pre>
-                ) : null}
-                {data.keep_sqlite_command ? (
-                  <pre className='overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground'>
-                    {data.keep_sqlite_command}
-                  </pre>
-                ) : null}
-              </AlertDescription>
-            </Alert>
+          {!updateRunning &&
+          (data?.upgrade?.state === 'succeeded' ||
+            data?.upgrade?.state === 'failed') ? (
+            <GeminiHostUpgradeNotice />
           ) : null}
           {data?.needs_wrap_cli_sync ? (
             <Alert>
@@ -305,7 +280,6 @@ export function AboutPane() {
               disabled={
                 checkFailed ||
                 !data?.update_available ||
-                Boolean(data?.pg_migration_required) ||
                 upgrade.isPending ||
                 updateRunning
               }

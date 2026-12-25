@@ -22,15 +22,29 @@ const MAX_RUN: usize = 64 * 1024;
 const MAX_DECODED: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 8;
 const MAX_PASSES: usize = 3;
-const STATE_OMIT_MARKER: &str = "\n...[omitted]...\n";
-
 /// Normalize text matching `src/lib/core/distill-detect.mjs` (`normalizeText`):
 /// lowercase, collapse whitespace runs to a single space, collapse `\<space>` to `\`, and trim.
 pub fn normalize_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let lowered = input.to_lowercase();
+    normalize_lowered(&input.to_lowercase()).into_owned()
+}
+
+// Distill also searches the uncollapsed lowercase document. Borrow it if
+// whitespace normalization would not change a byte.
+pub(crate) fn normalize_lowered(lowered: &str) -> Cow<'_, str> {
+    let lowered = lowered.trim();
+    if lowered.is_ascii()
+        && !lowered.contains("  ")
+        && !lowered.contains("\\ ")
+        && !lowered
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'\t'..=b'\r'))
+    {
+        return Cow::Borrowed(lowered);
+    }
     let mut collapsed = String::with_capacity(lowered.len());
     let mut in_ws = false;
     for ch in lowered.chars() {
@@ -44,12 +58,11 @@ pub fn normalize_text(input: &str) -> String {
             collapsed.push(ch);
         }
     }
-    let trimmed = collapsed.trim();
-    if !trimmed.contains("\\ ") {
-        return trimmed.to_owned();
+    if !collapsed.contains("\\ ") {
+        return Cow::Owned(collapsed);
     }
     // Mirror `.replace(/\\\s+/g, '\\')` after `\s+` was already collapsed to `' '`.
-    trimmed.replace("\\ ", "\\")
+    Cow::Owned(collapsed.replace("\\ ", "\\"))
 }
 
 /// Clip a string to at most `max_chars` characters, preserving head (~25%, capped at 4096) and tail.
@@ -66,28 +79,6 @@ pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     let head: String = text.chars().take(head_len).collect();
     let tail: String = text.chars().skip(total - tail_len).collect();
     format!("{head}\n{tail}")
-}
-
-/// Preserve both initial task intent (head ~30%) and latest user turn (tail ~70%)
-/// when a long document exceeds `max_chars` (>= 1024). Matches `sliceJevState`.
-pub fn slice_jev_state(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return text.to_owned();
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars < 1024 {
-        return text.chars().skip(total - max_chars).collect();
-    }
-    let marker_len = STATE_OMIT_MARKER.chars().count();
-    let budget = max_chars.saturating_sub(marker_len);
-    let head_len = ((budget as f64) * 0.3).floor() as usize;
-    let tail_len = budget.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}{STATE_OMIT_MARKER}{tail}")
 }
 
 fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
@@ -337,7 +328,7 @@ fn decode_b64_text(run: &str) -> Option<String> {
 
 fn expand_once(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
     let mut last = 0usize;
     let mut decoded = 0usize;
     let mut segments = 0usize;
@@ -402,15 +393,23 @@ impl Default for PrepareOptions {
 }
 
 pub fn prepare_intercept_text(text: &str, opts: PrepareOptions) -> String {
-    let mut out = text.to_owned();
-    if opts.strip_reminders {
-        out = strip_reminders(&out);
+    let mut out = Cow::Borrowed(text);
+    if opts.strip_reminders && out.contains('<') {
+        out = Cow::Owned(strip_reminders(&out));
     }
-    if opts.strip_environment {
-        out = strip_environment_section(&out);
+    if opts.strip_environment && out.contains("# Environment") {
+        out = Cow::Owned(strip_environment_section(&out));
     }
     if opts.expand_base64 {
-        out = expand_base64(&out);
+        for _ in 0..MAX_PASSES {
+            match expand_once(&out) {
+                Some(next) if next != out => out = Cow::Owned(next),
+                _ => break,
+            }
+        }
+    }
+    if out.trim().len() == out.len() {
+        return out.into_owned();
     }
     out.trim().to_owned()
 }

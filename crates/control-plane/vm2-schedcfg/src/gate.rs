@@ -120,14 +120,14 @@ pub fn extract_kernel_ready_slots(h: Js<'_>) -> Option<u32> {
 }
 
 /// The health gate still treats a live, full CLI as reachable. Only the scheduler's
-/// all-request busy bit needs to exclude pure process-slot exhaustion.
+/// all-request busy bit needs to exclude pure process-slot exhaustion: that reading is
+/// dropped when a request ends, while the busy bit stays until the next probe.
 pub fn kernel_admission_busy(h: Js<'_>) -> bool {
     kernel_busy(h)
         && (extract_kernel_ready_slots(h) != Some(0)
             || prop(h, "recovering") == Some(&Value::Bool(true))
             || prop(h, "ready") == Some(&Value::Bool(false))
             || num(prop(h, "closed_slots")) > 0.0
-            || vm2_sched_helpers::slotjobs::health::crag_v2_active(h)
             || prop(h, "cli_pid")
                 .and_then(Value::as_f64)
                 .is_none_or(|pid| pid <= 0.0))
@@ -853,8 +853,17 @@ pub fn read_worker_files(project_root: &str, vm_id: &str, run_root: &str) -> (Wo
 
 #[cfg(test)]
 mod kernel_ready_slots_tests {
-    use super::extract_kernel_ready_slots;
+    use super::{extract_kernel_ready_slots, kernel_admission_busy};
     use serde_json::json;
+
+    #[test]
+    fn a_full_crag_kernel_is_not_busy_for_every_request() {
+        let mut health = json!({"ok": true, "ready": true, "recovering": false, "closed_slots": 0,
+            "cli_pid": 48, "ready_slots": 0, "active": 2, "dataplane": "crag", "kernel_version": "v2"});
+        assert!(!kernel_admission_busy(Some(&health)));
+        health["recovering"] = json!(true);
+        assert!(kernel_admission_busy(Some(&health)));
+    }
 
     #[test]
     fn extracts_a_whole_number_and_rejects_everything_else() {

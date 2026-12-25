@@ -28,6 +28,7 @@ import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
 import {
   HealthBar,
@@ -51,6 +52,13 @@ const kpiSub = (text: React.ReactNode) => (
     {text}
   </small>
 )
+
+const JUMPS = [
+  { id: 'jump-ov-health', label: '健康' },
+  { id: 'jump-ov-quota', label: '额度' },
+  { id: 'jump-ov-traffic', label: '服务质量' },
+  { id: 'jump-ov-errors', label: '错误' },
+]
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
@@ -134,8 +142,9 @@ export function OverviewPage() {
         error={dash.error || (d.error ? new Error(d.error) : null)}
         skeleton={<OverviewSkeleton />}
       >
+        <JumpBar items={JUMPS} />
         <div className='space-y-3'>
-          <Card className='shadow-none'>
+          <Card id='jump-ov-health' className='shadow-none'>
             <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
               <HealthDonut score={score} label='健康' />
               <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
@@ -187,7 +196,7 @@ export function OverviewPage() {
                       key={a.t}
                       to={a.to}
                       search={a.to === '/logs' ? { kind: 'error' } : undefined}
-                      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80'
+                      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80 max-md:min-h-11 max-md:px-4'
                       style={{
                         color: `var(--status-${a.tone})`,
                         backgroundColor: `var(--status-${a.tone}-bg)`,
@@ -204,9 +213,11 @@ export function OverviewPage() {
             </CardContent>
           </Card>
 
-          <PoolQuota vms={vms} />
+          <div id='jump-ov-quota'>
+            <PoolQuota vms={vms} />
+          </div>
 
-          <div className='grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4'>
+          <div className='grid grid-cols-2 gap-3 max-[359px]:grid-cols-1 xl:grid-cols-4'>
             <KpiCard
               icon={ShieldCheck}
               label='可用账号'
@@ -255,12 +266,16 @@ export function OverviewPage() {
             />
           </div>
 
-          <TrafficOps ops={ops} showModels />
+          <div id='jump-ov-traffic'>
+            <TrafficOps ops={ops} showModels />
+          </div>
 
-          <ErrorCollectionSummary
-            collection={ops?.error_collection}
-            serverMuted={serverMuted}
-          />
+          <div id='jump-ov-errors'>
+            <ErrorCollectionSummary
+              collection={ops?.error_collection}
+              serverMuted={serverMuted}
+            />
+          </div>
         </div>
       </QueryGate>
     </PageHeader>

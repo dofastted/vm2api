@@ -238,8 +238,12 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             (Some(_), None) => true,
             (None, _) => false,
         };
+        // API key environments have no inference path any more: they are projected as disabled
+        // and without models, so they cannot be picked, pinned or narrow other environments.
+        let retired = auth_method == "api_key";
         let models: Vec<Value> = list(env.get("models"))
             .into_iter()
+            .filter(|_| !retired)
             .filter(|m| m.as_str().is_some_and(|s| MODEL.is_match(s)))
             .collect();
         let status = env
@@ -247,11 +251,13 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             .and_then(Value::as_str)
             .map(|s| js_trim(s).to_lowercase())
             .unwrap_or_default();
-        let disabled = !crate::gemini::env_enabled(env);
+        let disabled = retired || !crate::gemini::env_enabled(env);
         // Only operator and host prerequisites belong here. An empty model list
         // would otherwise be a wildcard. The engine applies credential health.
         let auth_state = env.get("auth_state");
-        let reason = if disabled {
+        let reason = if retired {
+            json!("api_key_retired")
+        } else if disabled {
             json!("disabled")
         } else if HARD_DOWN.contains(&status.as_str()) {
             json!(format!("env_{status}"))
@@ -454,6 +460,16 @@ mod gemini_env_tests {
     }
 
     #[test]
+    fn authorized_environment_without_proxy_fails_proxy_admission() {
+        let mut unbound = env("gemini-unbound", None);
+        unbound["proxy_id"] = Value::Null;
+        let projected = project(&[unbound]);
+        assert_eq!(projected[0]["enabled"], true);
+        let telemetry = crate::telemetry::gemini_update(&projected[0], None).unwrap();
+        assert_eq!(telemetry["proxy_ready"], false);
+    }
+
+    #[test]
     fn legacy_authorized_environment_without_onboarding_stays_schedulable() {
         let mut unverified = env("gemini-unverified", None);
         unverified["auth_state"] = json!("unverified");
@@ -463,6 +479,33 @@ mod gemini_env_tests {
         let telemetry = crate::telemetry::gemini_update(&out[1], None).unwrap();
         assert_eq!(telemetry["schedulable"], false);
         assert_eq!(telemetry["unschedulable_reason"], "auth_unverified");
+    }
+
+    #[test]
+    fn api_key_environment_is_disabled_and_does_not_narrow_oauth_models() {
+        let oauth = env("g-oauth", None);
+        let mut key = env("g-key", None);
+        key["auth_method"] = json!("api_key");
+        key["models"] = json!(["gemini-3-flash", "gemini-only-on-key"]);
+        let out = project(&[oauth, key]);
+        assert_eq!(out[1]["schedulable"], false);
+        assert_eq!(out[1]["unschedulable_reason"], "api_key_retired");
+        let snapshot = crate::build_config_snapshot(&crate::TopologyInput {
+            gemini_envs: out,
+            ..Default::default()
+        })
+        .snapshot;
+        let node = |key: &str| {
+            snapshot["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .find(|n| n["node_key"] == key)
+                .expect("node")
+        };
+        assert_eq!(node("gemini_env:g-key")["enabled"], false);
+        assert_eq!(node("gemini_env:g-oauth")["enabled"], true);
+        assert!(node("gemini_env:g-oauth").get("model_allowlist").is_none());
     }
 
     #[test]

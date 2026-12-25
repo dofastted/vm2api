@@ -122,14 +122,16 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     let gated = matches!(key.as_str(), "quota" | "cool" | "warn" | "caution");
     let dead = key == "none" || key == "bad";
     let off = key == "off";
+    let health = crate::health::slot_health(v);
     let usable = match nn(av.get("usable")) {
         Some(u) => truthy(Some(u)),
         None => has_token && !dead && !off,
     };
+    let usable = health.as_ref().map_or(usable, |h| h.usable());
     let accept = match nn(av.get("accept")) {
         Some(u) => truthy(Some(u)),
         None => usable,
-    };
+    } && (health.is_none() || usable);
     let reason = if truthy(av.get("reason")) {
         to_js_string(av.get("reason"))
     } else {
@@ -144,6 +146,10 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     } else {
         "无凭证".into()
     };
+    let status = health
+        .as_ref()
+        .and_then(|h| h.label.clone())
+        .unwrap_or(status);
     let r = json!(reason);
     let st = json!(status);
     let blob = [
@@ -161,6 +167,22 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
         && !usable
         && (CREDENTIAL_REFRESH_FAIL.is_match(&blob) || REVOKE_WORD.is_match(&blob));
     let invalid = has_token && !usable && !revoked && !off;
+    let mut limited = gated;
+    let mut warned = key == "caution" || key == "cool";
+    let (revoked, invalid, off, banned) = match &health {
+        None => (revoked, invalid, off, false),
+        Some(h) => {
+            use crate::health::SlotState::*;
+            limited = h.state == Limited;
+            warned = h.state == Valid && key == "caution";
+            (
+                h.revoked(),
+                h.state == Invalid,
+                h.state == Off,
+                h.state == Banned,
+            )
+        }
+    };
     let probed_at: Option<Value> = [
         av.get("probed_at"),
         prop(v.get("last_probe"), "at"),
@@ -206,14 +228,25 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     let mut with_p = v.as_object().cloned().unwrap_or_default();
     with_p.insert("platform".into(), json!(platform));
     let plan = resolve_account_plan_label(&Value::Object(with_p));
-    let issue_at = if revoked || invalid {
-        resolve_account_issue_at(v)
-    } else {
-        None
+    let (issue_at, when) = match &health {
+        // A live row without a known start stays undated: probes and refreshes keep moving, so
+        // using them would report the same dead account as new every day.
+        Some(h) => (
+            h.since.clone().filter(|_| revoked || invalid),
+            h.since.clone(),
+        ),
+        None => {
+            let issue_at = if revoked || invalid {
+                resolve_account_issue_at(v)
+            } else {
+                None
+            };
+            let when = issue_at
+                .clone()
+                .or_else(|| probed_at.as_ref().map(|p| to_js_string(Some(p))));
+            (issue_at, when)
+        }
     };
-    let when = issue_at
-        .clone()
-        .or_else(|| probed_at.as_ref().map(|p| to_js_string(Some(p))));
     let today = is_shanghai_today(when.as_deref(), now);
     let util = |k: &str| {
         let a = nn(v.get(k)).or_else(|| prop(v.get("quota"), k));
@@ -259,8 +292,10 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     put("online", json!(vm_online(v)));
     put("revoked", json!(revoked));
     put("invalid", json!(invalid));
-    put("limited", json!(gated || key == "quota" || key == "warn"));
-    put("warned", json!(key == "caution" || key == "cool"));
+    put("banned", json!(banned));
+    put("off", json!(off));
+    put("limited", json!(limited));
+    put("warned", json!(warned));
     put("quota_window", json!(quota_window));
     put("quota_mode", json!(quota_mode));
     put("quota_until", quota_until);
@@ -268,7 +303,10 @@ pub fn classify_account(v: &Value, now: f64) -> Value {
     put("utilization_7d_pct", util("utilization_7d"));
     put("today_revoked", json!(revoked && today));
     put("today_invalid", json!(invalid && today));
-    put("today_unavailable", json!(has_token && !usable && today));
+    put(
+        "today_unavailable",
+        json!(has_token && !usable && !(health.is_some() && off) && today),
+    );
     put("status", json!(status));
     put("key", json!(key));
     put(
@@ -298,7 +336,11 @@ pub fn summarize_pool_availability(
     let available = count(&accounts, "usable");
     let unavailable = accounts
         .iter()
-        .filter(|a| truthy(a.get("has_token")) && !truthy(a.get("usable")))
+        .filter(|a| truthy(a.get("has_token")) && !truthy(a.get("usable")) && !truthy(a.get("off")))
+        .count();
+    let off = accounts
+        .iter()
+        .filter(|a| truthy(a.get("has_token")) && truthy(a.get("off")))
         .count();
     let empty = json!({});
     let today = today.filter(|t| t.is_object()).unwrap_or(&empty);
@@ -330,6 +372,7 @@ pub fn summarize_pool_availability(
         "with_token": n(with_token),
         "available": n(available),
         "unavailable": n(unavailable),
+        "off": n(off),
         "online": n(count(&accounts, "online")),
         "revoked": n(count(&accounts, "revoked")),
         "invalid": n(count(&accounts, "invalid")),
@@ -512,7 +555,7 @@ pub fn detect_pool_notify_events(
     let t = |r: &Value, k: &str| truthy(r.get(k));
     if on("account_down") {
         for (_, row) in &after {
-            if !t(row, "has_token") || t(row, "usable") {
+            if !t(row, "has_token") || t(row, "usable") || t(row, "off") {
                 continue;
             }
             let old = get_acc(&before, row.get("id"));
@@ -911,14 +954,19 @@ pub fn format_notify_message(
     if let Some(s) = snap {
         lines.push(String::new());
         lines.push(format!(
-            "凭证 {} · 可用 {} · 在线 {} · 不可用 {}",
+            "凭证 {} · 可用 {} · 在线 {} · 不可用 {}{}",
             nn_s(s.get("with_token"), "0"),
             nn_s(s.get("available"), "0"),
             nn_s(s.get("online"), "0"),
-            nn_s(s.get("unavailable"), "0")
+            nn_s(s.get("unavailable"), "0"),
+            if truthy(s.get("off")) {
+                format!(" · 已关闭 {}", to_js_string(s.get("off")))
+            } else {
+                String::new()
+            }
         ));
         let mut summary = vec![format!(
-            "吊销 {} · 今日吊销 {} · 失效 {} · 今日失效 {}",
+            "封禁/吊销 {}（今日 {}） · 失效 {}（今日 {}）",
             nn_s(s.get("revoked"), "0"),
             nn_s(s.get("today_revoked"), "0"),
             nn_s(s.get("invalid"), "0"),

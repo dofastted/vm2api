@@ -448,6 +448,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         if max_tokens == 0 {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
+        // Raising a small request before resolving thinking could suppress the
+        // existing 4096-token allowance. Apply the floor to the resolved value.
+        max_tokens = max_tokens.max(draft.anthropic_output_floor.unwrap_or_default());
 
         let output_config = build_anthropic_direct_output_config(draft);
 

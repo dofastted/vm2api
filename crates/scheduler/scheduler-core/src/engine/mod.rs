@@ -88,14 +88,47 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    /// Nodes this session may return to above their ordinary limit.
+    returning: SmallVec<[NodeKey; 2]>,
+    blocked_index: std::collections::HashSet<NodeKey>,
     pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
     deferred_seats: usize,
     snapshot_changed: bool,
+    spill_waited: bool,
+    queue_on_snapshot_change: bool,
+    carried: Option<reserve::ReplanPermit>,
     has_alternative: bool,
     exhausted: bool,
 }
 
 impl SelectionProbeBudget {
+    // Preserve the ordered wake subscription, but avoid a quadratic scan when
+    // a busy tier has many more nodes than the inline list holds.
+    fn is_blocked(&self, key: &NodeKey) -> bool {
+        if self.blocked_index.is_empty() {
+            self.blocked.contains(key)
+        } else {
+            self.blocked_index.contains(key)
+        }
+    }
+
+    fn block(&mut self, key: &NodeKey) {
+        if self.is_blocked(key) {
+            return;
+        }
+        self.blocked.push(key.clone());
+        if !self.blocked_index.is_empty() {
+            self.blocked_index.insert(key.clone());
+        } else if self.blocked.spilled() {
+            self.blocked_index.extend(self.blocked.iter().cloned());
+        }
+    }
+
+    fn clear_blocked(&mut self) {
+        self.blocked.clear();
+        self.blocked_index.clear();
+    }
+
     /// `true` when `node_key` may be probed: it was already probed in this decision, or the
     /// budget still has room for one more distinct node.
     fn admit(&mut self, node_key: &NodeKey) -> bool {

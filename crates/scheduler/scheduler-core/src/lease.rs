@@ -44,6 +44,8 @@ pub struct ActiveLease {
     pub input_audio: bool,
     pub model_group: Option<CompactString>,
     pub model_family: ModelFamily,
+    /// Vendor whose session settings apply in a mixed pool.
+    pub settings_family: ModelFamily,
     pub quota_group: Option<CompactString>,
     pub provider: Provider,
     pub node_key: NodeKey,

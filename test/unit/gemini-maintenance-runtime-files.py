@@ -1,4 +1,4 @@
-"""RUNTIME_FILES / VERIFIER_FILES contract for Gemini maintenance bundles."""
+"""RUNTIME_FILES / VERIFIER contract for Gemini maintenance bundles."""
 
 import importlib.util
 import unittest
@@ -12,23 +12,20 @@ assert spec and spec.loader
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
-EXPECTED_VERIFIER_FILES = (
-    "legacy/scripts/install-gemini-payload.mjs",
-    "legacy/node/src/lib/gemini/payload.mjs",
-)
-
-
 class GeminiMaintenanceRuntimeFilesTests(unittest.TestCase):
     def test_runtime_files_includes_apparmor_helper(self):
         self.assertIn("scripts/gemini_host_apparmor.py", module.RUNTIME_FILES)
         apparmor = ROOT / "scripts/gemini_host_apparmor.py"
         self.assertTrue(apparmor.is_file(), "apparmor helper must exist in repo")
 
-    def test_verifier_files_stay_on_payload_install_pair(self):
-        self.assertEqual(module.VERIFIER_FILES, EXPECTED_VERIFIER_FILES)
-        self.assertEqual(module.RUNTIME_FILES[5:7], EXPECTED_VERIFIER_FILES)
+    def test_payload_verifier_ships_with_the_runtime_and_needs_no_node(self):
+        self.assertIn(module.VERIFIER, module.RUNTIME_FILES)
+        self.assertTrue((ROOT / module.VERIFIER).is_file())
+        self.assertEqual(
+            [name for name in module.RUNTIME_FILES if name.endswith(".mjs")], []
+        )
 
-    def test_apparmor_helper_after_kin_egress_does_not_shift_verifier_slice(self):
+    def test_apparmor_helper_follows_kin_egress(self):
         kin_idx = module.RUNTIME_FILES.index("bin/kin-egress")
         apparmor_idx = module.RUNTIME_FILES.index("scripts/gemini_host_apparmor.py")
         self.assertGreater(apparmor_idx, kin_idx)

@@ -39,6 +39,7 @@ use vm2_panel::handlers::slots::summary::summarize_vm_with_routing;
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
+use vm2_schedcfg::codex_quota_record::CLEARED_5H;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::vm_file::{Patch, is_valid_vm_id};
@@ -148,6 +149,14 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
         .trim()
         .to_ascii_lowercase();
     scheme == "local" || host == "local"
+}
+
+pub(crate) fn node_credential_proxy(vm: &Value) -> Result<Option<String>, &'static str> {
+    if !is_local_egress_proxy(vm.get("proxy")) {
+        return Ok(None);
+    }
+    let url = crate::cp_wire::refresh_record::local_egress_url(vm)?;
+    Ok((!url.is_empty()).then_some(url))
 }
 
 fn format_https_proxy(
@@ -567,21 +576,6 @@ pub struct RefreshOutcome {
     pub expires_at: i64,
 }
 
-pub async fn refresh_codex_access_token(
-    cp: &CpRoutesState,
-    refresh_token: &str,
-    proxy_url: Option<&str>,
-    user_agent: Option<&str>,
-) -> Result<RefreshOutcome, (String, u16)> {
-    refresh_codex_access_token_at(
-        cp.codex_per_slot_refresher.token_url(),
-        refresh_token,
-        proxy_url,
-        user_agent,
-    )
-    .await
-}
-
 async fn refresh_codex_access_token_at(
     token_url: &str,
     refresh_token: &str,
@@ -799,10 +793,11 @@ async fn refresh_codex_slot_tokens_per_slot(
     } else {
         refresh_token
     };
+    let node_proxy = node_credential_proxy(&current.vm).map_err(|code| (code.to_owned(), 503))?;
     let outcome = refresh_codex_access_token_at(
         refresher.token_url(),
         effective_refresh,
-        proxy_url,
+        node_proxy.as_deref().or(proxy_url),
         user_agent,
     )
     .await?;
@@ -1256,6 +1251,62 @@ pub(crate) fn build_extra_and_usage(
     (extra, usage)
 }
 
+/// Check the original WHAM roles before normalization folds malformed or missing fields
+/// into nulls. A weekly secondary alone can be a partial dual-window answer.
+fn weekly_only_probe(payload: &Value, rate: &Value, extra: &Map<String, Value>, at: i64) -> bool {
+    let primary = match (rate.get("primary_window"), rate.get("primaryWindow")) {
+        (Some(w), None) | (None, Some(w)) => w,
+        _ => return false,
+    };
+    let seconds = num_val(
+        primary
+            .get("limit_window_seconds")
+            .or_else(|| primary.get("limitWindowSeconds")),
+    );
+    let reset = vm2_schedcfg::codex::codex_sample_time_ms(extra.get("codex_primary_reset_at"));
+    if seconds != Some(604_800.0)
+        || !num_val(extra.get("codex_primary_used_percent"))
+            .is_some_and(|p| (0.0..=100.0).contains(&p))
+        || reset.is_none_or(|ms| ms <= at)
+        || !payload["error"].is_null()
+        || (payload.get("rate_limit").is_some() && payload.get("rateLimit").is_some())
+    {
+        return false;
+    }
+    match (rate.get("secondary_window"), rate.get("secondaryWindow")) {
+        (Some(Value::Null), None) | (None, Some(Value::Null)) => true,
+        // Some responses omit the optional role. Require the plan and both status flags
+        // from this answer as corroboration, never the slot's cached plan.
+        (None, None) => {
+            let plan = payload
+                .get("plan_type")
+                .or_else(|| payload.get("planType"))
+                .and_then(Value::as_str);
+            matches!(plan, Some("pro" | "prolite" | "promax"))
+                && rate["allowed"].is_boolean()
+                && rate
+                    .get("limit_reached")
+                    .or_else(|| rate.get("limitReached"))
+                    .is_some_and(Value::is_boolean)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn probe_reading(payload: &Value, status: u16, at: i64) -> (Map<String, Value>, Value) {
+    let rate = payload
+        .get("rate_limit")
+        .or_else(|| payload.get("rateLimit"))
+        .unwrap_or(&Value::Null);
+    let (mut extra, usage) = build_extra_and_usage(rate, at);
+    if status == 200 && weekly_only_probe(payload, rate, &extra, at) {
+        for (_, key) in CLEARED_5H {
+            extra.insert(key.into(), json!(at));
+        }
+    }
+    (extra, usage)
+}
+
 fn parse_reset_credits(usage_payload: &Value, detail_payload: Option<&Value>) -> Value {
     let extract_rows = |arr: &Vec<Value>| -> Vec<Value> {
         arr.iter()
@@ -1530,11 +1581,7 @@ pub(crate) fn persist_probe_answer_for_test(
     wall_now_ms: i64,
     existing_row: Option<&CodexSlotRuntimeRecord>,
 ) -> (Option<Value>, CodexSlotRuntimeRecord, Value) {
-    let rate_limit = usage_payload
-        .get("rate_limit")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let (extra, usage) = build_extra_and_usage(&rate_limit, sampled_at_ms);
+    let (extra, usage) = probe_reading(usage_payload, 200, sampled_at_ms);
     let credits = normalize_codex_credits(usage_payload.get("credits"), sampled_at_ms);
     let reset_credits = json!({ "available_count": 0, "credits": [] });
     let patched = patch_vm_quota_record(
@@ -1849,7 +1896,7 @@ async fn persist_quota_snapshot_and_runtime(
     }
     let selected = vm2_schedcfg::codex::quota_grant(&patched);
     crate::codex_cooldown_revalidation::push_grant_quota_reading(
-        &cp.engine, vm_id, usage, credits, now_ms, &selected,
+        &cp.engine, vm_id, usage, credits, now_ms, &selected, extra,
     );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
     Ok(())
@@ -2015,11 +2062,11 @@ async fn query_openai_quota_upstream(
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             };
-            Ok((usage_payload, detail_payload, sampled_at_ms))
+            Ok((usage_payload, detail_payload, sampled_at_ms, status))
         }
     };
 
-    let (usage_payload, detail_payload, sampled_at_ms) =
+    let (usage_payload, detail_payload, sampled_at_ms, status) =
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
@@ -2062,12 +2109,7 @@ async fn query_openai_quota_upstream(
         };
 
     let now_ms = sampled_at_ms;
-    let rate_limit = usage_payload
-        .get("rate_limit")
-        .or_else(|| usage_payload.get("rateLimit"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let (extra, usage) = build_extra_and_usage(&rate_limit, now_ms);
+    let (extra, usage) = probe_reading(&usage_payload, status, now_ms);
     let reset_credits = parse_reset_credits(&usage_payload, detail_payload.as_ref());
     let credits = normalize_codex_credits(usage_payload.get("credits"), now_ms);
     let plan_type = usage_payload
@@ -3687,6 +3729,44 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(row.used_5h_pct, Some(100.));
+    }
+
+    #[test]
+    fn only_complete_weekly_primary_can_retire_5h() {
+        let retires = |payload: &Value, status| {
+            let (extra, _) = probe_reading(payload, status, 1_800_000_000_000);
+            CLEARED_5H.iter().all(|(_, key)| extra.contains_key(*key))
+        };
+        let mut answer = json!({"rateLimit":{
+            "primaryWindow":{"usedPercent":0, "limitWindowSeconds":604800, "resetAfterSeconds":60},
+            "secondaryWindow":null
+        }});
+        assert!(retires(&answer, 200));
+        for status in [206, 302, 429, 500] {
+            assert!(!retires(&answer, status));
+        }
+        for (field, value) in [
+            ("limitWindowSeconds", json!(604799)),
+            ("usedPercent", json!("bad")),
+            ("resetAfterSeconds", json!(-1)),
+        ] {
+            let mut incomplete = answer.clone();
+            incomplete["rateLimit"]["primaryWindow"][field] = value;
+            assert!(!retires(&incomplete, 200));
+        }
+        answer["rateLimit"]["secondaryWindow"] = json!({"limitWindowSeconds":18000});
+        assert!(!retires(&answer, 200));
+        answer["rateLimit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("secondaryWindow");
+        assert!(!retires(&answer, 200));
+        answer["rateLimit"]["allowed"] = json!(true);
+        answer["rateLimit"]["limitReached"] = json!(false);
+        for plan in ["pro", "prolite", "promax", "plus", "team"] {
+            answer["planType"] = json!(plan);
+            assert_eq!(retires(&answer, 200), plan.starts_with("pro"));
+        }
     }
 
     #[test]

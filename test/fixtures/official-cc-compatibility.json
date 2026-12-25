@@ -44,6 +44,36 @@
       {"name":"cli_regression","entrypoint":"cli","turns":[["firstReminder","secondReminder","prompt"]],"fp3":"prompt"}
     ]
   },
+  "sdkSessionTitle": {
+    "headers": {
+      "user-agent": "claude-cli/2.1.346 (external, orca, agent-sdk/0.3.330)",
+      "x-claude-code-session-id": "11111111-2222-4333-8444-555555555555",
+      "x-app": "cli",
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,structured-outputs-2025-12-15",
+      "anthropic-dangerous-direct-browser-access": "true",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "MacOS",
+      "x-stainless-arch": "arm64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v26.12.1",
+      "x-stainless-package-version": "0.128.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-timeout": "600"
+    },
+    "body": {
+      "model": "claude-haiku-5-5", "stream": true, "max_tokens": 128000,
+      "metadata": {"user_id":"{\"device_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"account_uuid\":\"\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"},
+      "system": [
+        {"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.346.7ea; cc_entrypoint=orca;"},
+        {"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+        {"type":"text","text":"You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task: a short noun phrase of two to five words.\n\nThe session content is provided inside <session> tags.\n\nReturn JSON with a single \"title\" field. Capitalize the first letter of a new title."}
+      ],
+      "messages": [{"role":"user","content":[{"type":"text","text":"<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\nFix the parser for local tests.\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."}]}],
+      "tools": [],
+      "output_config": {"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}}
+    }
+  },
   "cliNaming": {
     "userAgent": "claude-cli/2.1.346 (external, cli)",
     "body": {

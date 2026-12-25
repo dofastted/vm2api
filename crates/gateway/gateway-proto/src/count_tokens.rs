@@ -71,18 +71,6 @@ pub fn estimate_calibrated_text_tokens(text: &str) -> u64 {
     ((cjk as f64) * 1.5 + (non_cjk as f64) / 3.5).ceil() as u64
 }
 
-/// Calibrated token estimator for gateway-injected English system prompts (~4.0 chars/token on
-/// Anthropic BPE; falls back to CJK-aware estimation if any CJK characters are present).
-pub fn estimate_injected_prompt_tokens(text: &str) -> u64 {
-    if text.is_empty() {
-        return 0;
-    }
-    if text.chars().any(is_cjk_char) {
-        return estimate_calibrated_text_tokens(text);
-    }
-    ((text.chars().count() as f64) / 4.0).floor() as u64
-}
-
 /// Calibrated local token estimation for a normalized inbound request.
 pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gemini: bool) -> u64 {
     let media_tokens: u64 = if is_gemini { 258 } else { 1_600 };

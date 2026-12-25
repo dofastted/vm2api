@@ -28,6 +28,7 @@ fn codex_node(
             max_primary_sessions: None,
             max_subagents_per_session: None,
             max_rpm: None,
+            ..Default::default()
         },
         enabled: true,
         temp_unschedulable_until_ms: None,

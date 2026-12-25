@@ -27,12 +27,19 @@ if str(_SCRIPT_DIR) not in sys.path:
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
     AGY_SUPPORTED,
+    PayloadError,
     agy_version_ge,
+    b64url_decode_strict,
     classify_agy,
+    ed25519_public_bytes,
+    ed25519_verify,
     file_sha256,
+    matches_payload_member,
     patch_agy as apply_agy_eligibility_patch,
     pin_requires_patch,
     resolve_payload_agy_requirement,
+    signed_agy_member,
+    verify_gemini_payload,
 )
 
 DEFAULT_BROKER_URL = "https://dl.vm2api.org"
@@ -210,33 +217,197 @@ class PurchaseRequired(RuntimeError):
     pass
 
 
-def request_subscription_grant(manifest, subscription_dir, *, broker_url=None):
-    helper = _SCRIPT_DIR / "fetch-artifact-grant.mjs"
-    expected_broker = normalize_broker_url(broker_url)
-    argv = [
-        "node",
-        str(helper),
-        "--manifest",
-        str(manifest),
-        "--subscription-dir",
-        str(subscription_dir),
-        "--product",
-        "craggemini",
-    ]
-    if broker_url is not None:
-        argv.extend(["--broker-url", expected_broker])
-    result = subprocess.run(argv, capture_output=True, timeout=12, check=False)
-    if result.returncode == 3:
+DEFAULT_AUTHORITY_URL = "https://www.vm2api.org/gemini"
+_GRANT_DOMAIN = b"CRAGD1\x00"
+_GRANT_CLAIMS = {"arch", "channels", "exp", "host_id", "iat", "jti", "product", "v"}
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        return None
+
+
+def _authority_url():
+    value = (
+        (os.environ.get("KIN_CRAG_GEMINI_AUTHORITY_URL") or DEFAULT_AUTHORITY_URL)
+        .strip()
+        .rstrip("/")
+    )
+    if value != DEFAULT_AUTHORITY_URL and not (
+        re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?(?:/[A-Za-z0-9_-]+)*", value)
+        or re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}(?:/[A-Za-z0-9_-]+)*", value)
+    ):
+        raise RuntimeError("artifact_authority_unconfigured")
+    return value
+
+
+def _check_credential_parents(directory, owner_uid):
+    trusted = (0, owner_uid, os.geteuid())
+    for current in (directory, *directory.parents):
+        info = current.lstat()
+        sticky_root = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid not in trusted
+            or (info.st_mode & 0o022 and not sticky_root)
+        ):
+            raise RuntimeError("artifact_credential_invalid")
+
+
+def _read_credential_file(path, limit, owner_uid, *, private=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or not 0 < info.st_size <= limit
+            or info.st_uid not in (0, owner_uid, os.geteuid())
+            or (private and info.st_uid != owner_uid)
+            or info.st_mode & (0o077 if private else 0o022)
+        ):
+            raise RuntimeError("artifact_credential_invalid")
+        raw = handle.read(limit + 1)
+    if len(raw) != info.st_size:
+        raise RuntimeError("artifact_credential_invalid")
+    return raw.decode("utf-8")
+
+
+def _read_host_subscription(subscription_dir):
+    directory = Path(os.path.abspath(subscription_dir))
+    try:
+        owner = directory.lstat().st_uid
+        _check_credential_parents(directory / "public", owner)
+        _check_credential_parents(directory / "private", owner)
+        host_id = _read_credential_file(directory / "public/host_id", 128, owner).strip()
+        credential = _read_credential_file(
+            directory / "private/credential", 128, owner, private=True
+        ).strip()
+    except FileNotFoundError:
         raise PurchaseRequired(
             "gemini_purchase_required: purchase or redeem a host subscription before downloading"
-        )
-    if result.returncode != 0 or len(result.stdout) > 16384:
-        raise RuntimeError("artifact download grant acquisition failed")
-    data = json.loads(result.stdout)
-    token = parse_artifact_token_text(data.get("grant"))
-    if not token.startswith("CRAGD1.") or data.get("broker_url") != expected_broker:
+        ) from None
+    if not re.fullmatch(r"[a-f0-9]{64}", host_id) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{43}", credential
+    ):
+        raise RuntimeError("artifact_credential_invalid")
+    try:
+        b64url_decode_strict(credential, 32)
+    except PayloadError:
+        raise RuntimeError("artifact_credential_invalid") from None
+    return host_id, credential
+
+
+def _grant_issuer(manifest):
+    """The issuer key the release manifest pins for download grants."""
+    owner = os.geteuid()
+    descriptor = json.loads(_read_credential_file(Path(manifest), 256 * 1024, owner))
+    pin = descriptor.get("geminiPublicKeyPin") or {}
+    default = descriptor.get("geminiDefaultLinuxAmd64") or {}
+    auth = pin if pin.get("issuer_public_key_pem") else default
+    pem = auth.get("issuer_public_key_pem")
+    if not isinstance(pem, str):
+        raise RuntimeError("artifact_authority_unconfigured")
+    key = ed25519_public_bytes(pem)
+    pinned = (pin.get("crag-license-public.pem") or {}).get("sha256") or (
+        (default.get("assets") or {}).get("crag-license-public.pem") or {}
+    ).get("sha256")
+    if hashlib.sha256(key).hexdigest() != auth.get("issuer_public_key_id") or (
+        pinned and hashlib.sha256(pem.encode()).hexdigest() != pinned
+    ):
+        raise RuntimeError("artifact_authority_unconfigured")
+    return key
+
+
+def _checked_grant(data, *, host_id, public_key, broker_url, now):
+    invalid = RuntimeError("invalid artifact download grant")
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("grant"), str)
+        or len(data["grant"]) > 2048
+        or data.get("broker_url") != broker_url
+    ):
+        raise invalid
+    parts = data["grant"].split(".")
+    if len(parts) != 3 or parts[0] != "CRAGD1":
+        raise invalid
+    try:
+        raw = b64url_decode_strict(parts[1])
+        signature = b64url_decode_strict(parts[2])
+    except PayloadError:
+        raise invalid from None
+    if not ed25519_verify(public_key, _GRANT_DOMAIN + raw, signature):
+        raise invalid
+    claims = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(claims, dict)
+        or set(claims) != _GRANT_CLAIMS
+        or claims["v"] != 1
+        or claims["product"] != "craggemini"
+        or claims["host_id"] != host_id
+        or claims["arch"] != "linux-amd64"
+        or not isinstance(claims["jti"], str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", claims["jti"])
+        or type(claims["iat"]) is not int
+        or type(claims["exp"]) is not int
+        or not 0 <= claims["iat"] <= now + 30
+        or not max(now, claims["iat"]) < claims["exp"] <= claims["iat"] + 900
+        or claims["channels"] != ["stable"]
+        or data.get("product") != "craggemini"
+        or data.get("arch") != claims["arch"]
+        or data.get("jti") != claims["jti"]
+        or data.get("issued_at") != claims["iat"]
+        or data.get("expires_at") != claims["exp"]
+    ):
+        raise invalid
+    return data["grant"]
+
+
+def request_subscription_grant(manifest, subscription_dir, *, broker_url=None):
+    expected_broker = normalize_broker_url(broker_url)
+    if expected_broker != DEFAULT_BROKER_URL and not re.fullmatch(
+        r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", expected_broker
+    ):
+        raise RuntimeError("artifact_broker_url_invalid")
+    host_id, credential = _read_host_subscription(subscription_dir)
+    public_key = _grant_issuer(manifest)
+    request = Request(
+        f"{_authority_url()}/v1/host-subscriptions/artifact-grant",
+        data=json.dumps({"host_id": host_id, "arch": "linux-amd64"}).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {credential}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": ARTIFACT_USER_AGENT,
+        },
+    )
+    try:
+        with build_opener(_NoRedirects()).open(request, timeout=8) as response:
+            body = response.read(16 * 1024 + 1)
+    except HTTPError as error:
+        if error.code in (401, 403, 404):
+            raise PurchaseRequired(
+                "gemini_purchase_required: purchase or redeem a host subscription before downloading"
+            ) from None
+        raise RuntimeError("artifact download grant acquisition failed") from None
+    except (URLError, OSError, http.client.HTTPException):
+        raise RuntimeError("artifact download grant acquisition failed") from None
+    if len(body) > 16 * 1024:
         raise RuntimeError("invalid artifact download grant")
-    return expected_broker, token
+    try:
+        result = json.loads(body)
+    except ValueError:
+        raise RuntimeError("invalid artifact download grant") from None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RuntimeError("invalid artifact download grant")
+    token = _checked_grant(
+        result.get("data"),
+        host_id=host_id,
+        public_key=public_key,
+        broker_url=expected_broker,
+        now=int(time.time()),
+    )
+    return expected_broker, parse_artifact_token_text(token)
 
 
 class HttpsRedirects(HTTPRedirectHandler):
@@ -665,6 +836,11 @@ def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
         supported=AGY_SUPPORTED,
         default_version=AGY_DEFAULT_VERSION,
     )
+    member = signed_agy_member(payload_manifest)
+    if member is not None:
+        if explicit_version is not None and explicit_version != target_version:
+            raise ValueError(f"signed Gemini payload requires its bundled agy {target_version}")
+        return min_version, target_version, target_version, member
     if explicit_version is not None:
         if explicit_version not in AGY_SUPPORTED:
             raise ValueError(f"unsupported agy version: {explicit_version!r}")
@@ -672,8 +848,8 @@ def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
             raise ValueError(
                 f"requested agy version {explicit_version} is below payload min_agy_version {min_version}"
             )
-        return min_version, explicit_version, explicit_version
-    return min_version, None, target_version
+        return min_version, explicit_version, explicit_version, None
+    return min_version, None, target_version, None
 
 
 def ensure_agy_patched(agy_path):
@@ -696,7 +872,7 @@ def ensure_agy_patched(agy_path):
     return result
 
 
-def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None):
+def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None, signed_member=None):
     if source_path is None:
         return False
     try:
@@ -721,6 +897,10 @@ def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=
                     raise ValueError("agy exceeds size limit")
                 digest.update(chunk)
                 output.write(chunk)
+        if signed_member is not None:
+            if not matches_payload_member(signed_member, digest.hexdigest(), total):
+                raise ValueError("copied agy does not match signed manifest SHA-256 or size")
+            return True
         status = classify_agy(dest, sha256=digest.hexdigest())
         if (
             status["supported"]
@@ -780,7 +960,7 @@ def install_pinned_agy(dest, version=None, *, archive=None, opener=None, patch_a
 
 
 def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payload_manifest=None):
-    min_version, expected_version, install_version = _resolve_agy_plan(
+    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
         payload_manifest, version
     )
     if reuse_verified_agy(
@@ -788,10 +968,14 @@ def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payloa
         dest,
         expected_version=expected_version,
         min_version=min_version,
+        signed_member=signed_member,
     ):
-        reused = classify_agy(dest)
-        if reused["supported"] and pin_requires_patch(AGY_SUPPORTED[reused["version"]]):
-            patch_agy(dest)
+        if signed_member is None:
+            reused = classify_agy(dest)
+            if reused["supported"] and pin_requires_patch(AGY_SUPPORTED[reused["version"]]):
+                patch_agy(dest)
+    elif signed_member is not None:
+        raise ValueError("signed Gemini payload requires its bundled agy; check SHA-256 and size")
     else:
         install_pinned_agy(
             dest, install_version, archive=archive, opener=opener, patch_agy=patch_agy
@@ -821,7 +1005,7 @@ def _inspect_trusted_agy_candidate(path):
             fd = -1
             while chunk := stream.read(CHUNK_SIZE):
                 digest.update(chunk)
-        return classify_agy(path, sha256=digest.hexdigest())
+        return dict(classify_agy(path, sha256=digest.hexdigest()), size=info.st_size)
     except (OSError, ValueError):
         return None
     finally:
@@ -851,9 +1035,13 @@ def sync_payload_agy(
         if payload_manifest is not None
         else None
     )
-    min_version, expected_version, install_version = _resolve_agy_plan(manifest, version)
+    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(manifest, version)
     candidate = Path(reuse_agy) if reuse_agy is not None else dest
     status = _inspect_trusted_agy_candidate(candidate)
+    if signed_member is not None:
+        if not status or not matches_payload_member(signed_member, status["sha256"], status["size"]):
+            raise ValueError("agy does not match signed manifest SHA-256 or size; restore the bundled agy")
+        status.update(supported=True, version=install_version)
     present_version = status["version"] if status is not None else None
     acceptable = (
         status is not None
@@ -862,8 +1050,11 @@ def sync_payload_agy(
         and (min_version is None or agy_version_ge(status["version"], min_version) is True)
     )
     if acceptable:
-        pin = AGY_SUPPORTED[status["version"]]
-        needs_patch = pin_requires_patch(pin) and not status["patched"]
+        needs_patch = (
+            signed_member is None
+            and pin_requires_patch(AGY_SUPPORTED[status["version"]])
+            and not status["patched"]
+        )
         if check_only:
             ok = not needs_patch and status["executable"]
             return {
@@ -898,6 +1089,7 @@ def sync_payload_agy(
                     staged_agy,
                     expected_version=status["version"],
                     min_version=min_version,
+                    signed_member=signed_member,
                 ):
                     raise RuntimeError("candidate agy changed during copy")
                 os.chmod(staged_agy, 0o755)
@@ -910,6 +1102,7 @@ def sync_payload_agy(
                 "target_version": install_version,
                 "min_version": min_version,
             }
+        pin = AGY_SUPPORTED[status["version"]]
         with tempfile.TemporaryDirectory(prefix=".agy-sync-", dir=dest.parent) as staging:
             staged_agy = Path(staging) / "agy"
             if not reuse_verified_agy(
@@ -1001,29 +1194,15 @@ def check_cached(dest, assets):
 
 
 def verify_signed_payload(dest, version):
-    verifier = Path(__file__).resolve().parent.parent / "legacy/scripts/install-gemini-payload.mjs"
-    if not verifier.exists():
-        verifier = Path(__file__).resolve().with_name("install-gemini-payload.mjs")
-    result = subprocess.run(
-        [
-            "node",
-            str(verifier),
-            "--check",
-            "--source",
-            str(dest),
-            "--public-key",
-            str(dest / "crag-license-public.pem"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if (
-        result.returncode
-        or result.stdout.strip() != f"Gemini payload {version} verified"
-    ):
-        detail = result.stderr.strip() or f"expected verified Gemini payload {version}"
-        raise RuntimeError(f"signed Gemini payload verification failed: {detail}")
+    public_key = (Path(dest) / "crag-license-public.pem").read_bytes()
+    try:
+        verified = verify_gemini_payload(dest, public_key)
+    except (PayloadError, OSError, UnicodeError) as error:
+        raise RuntimeError(f"signed Gemini payload verification failed: {error}") from error
+    if verified != version:
+        raise RuntimeError(
+            f"signed Gemini payload verification failed: expected verified Gemini payload {version}"
+        )
 
 
 def _default_opener_for(broker_url):
@@ -1060,7 +1239,7 @@ def prepare(
             try:
                 check_cached(dest, assets)
                 cached_manifest = _read_payload_manifest(dest / "manifest.json", strict=False)
-                min_version, expected_version, install_version = _resolve_agy_plan(
+                min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
                     cached_manifest, agy_version
                 )
                 cached_agy = dest / "agy"
@@ -1073,7 +1252,9 @@ def prepare(
                         or agy_version_ge(cached_status["version"], min_version) is True
                     )
                 )
-                if cached_ok:
+                if signed_member is not None:
+                    sync_payload_agy(cached_agy, payload_manifest=cached_manifest, version=agy_version)
+                elif cached_ok:
                     if pin_requires_patch(AGY_SUPPORTED[cached_status["version"]]):
                         patch_agy(cached_agy)
                         os.chmod(cached_agy, 0o700)

@@ -200,22 +200,10 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         // SAFETY: getuid / getgid have no preconditions.
         running_as_root: unsafe { libc::getuid() } == 0,
         gid: unsafe { libc::getgid() },
-        seccomp_dir: {
-            // A binary upgraded in place may still run in an older image layout.
-            let profiles = project_root.join("crates/control-plane/vm2-slot/data/slotdrv");
-            let dir = if profiles.is_dir() {
-                profiles
-            } else {
-                let legacy = project_root.join("legacy/node/src/lib/vm");
-                let old = project_root.join("src/lib/vm");
-                if legacy.exists() || !old.exists() {
-                    legacy
-                } else {
-                    old
-                }
-            };
-            dir.to_string_lossy().into_owned()
-        },
+        seccomp_dir: project_root
+            .join("crates/control-plane/vm2-slot/data/slotdrv")
+            .to_string_lossy()
+            .into_owned(),
         linux: cfg!(target_os = "linux"),
         apparmor_enabled: read(concat!("/sys/module", "/apparmor/parameters/enabled")).trim()
             == "Y",
@@ -383,7 +371,7 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     }
 }
 
-async fn ensure_codex_via_supervisor(
+pub(crate) async fn ensure_codex_via_supervisor(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
     routing: &Value,
@@ -401,6 +389,12 @@ async fn ensure_codex_via_supervisor(
                 "pid": handle.pid,
                 "abi_version": handle.abi_version,
             }
+        }),
+        Err(err) if err == "node_egress_unavailable" => json!({
+            "ok": false,
+            "code": err,
+            "error": crate::codex_supervisor::NODE_EGRESS_MESSAGE,
+            "engine": "codex",
         }),
         Err(err) => json!({
             "ok": false,
@@ -1149,6 +1143,10 @@ impl SlotRuntime for EngineSlotRuntime {
                 ))
             }
         })
+    }
+
+    fn maintain(&self) -> Option<&dyn vm2_slot::lifecycle::ports::MaintainPort> {
+        self.local.get().map(|_| self as _)
     }
 
     fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {

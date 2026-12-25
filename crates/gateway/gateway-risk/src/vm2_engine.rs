@@ -164,6 +164,22 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub request_id: &'a str,
 }
 
+/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
+pub fn is_agent_progress_label_query(
+    headers: &HeaderMap,
+    body: &JsonValue,
+    verified: bool,
+) -> bool {
+    use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
+    let headers = NodeHeaders::from_header_map(headers);
+    // With client policy off, admission short-circuits and the legacy verifier
+    // may miss a beta-less label. Recheck locally; never promote client origin.
+    official_side_query(&headers, body) == "agent_progress_label"
+        && (verified
+            || classify_allowed_claude_client(&headers, body, false)
+                == Some(ClientClass::ClaudeCode))
+}
+
 /// Outcome of inbound Claude client admission (`vm2-admission`).
 #[derive(Clone, Debug)]
 pub enum ClaudeAdmissionOutcome {
@@ -209,10 +225,105 @@ pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
+/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
+/// Fast-rejects requests whose last user message cannot match before delegating to
+/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
+pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
+    let last = inbound.get("messages")?.as_array()?.last()?;
+    if last.get("role").and_then(JsonValue::as_str) != Some("user") {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut candidate = false;
+    let check_prefix = |s: &str| {
+        let trimmed = s.trim_start();
+        trimmed.len() >= 18
+            && (trimmed
+                .get(..17)
+                .is_some_and(|h| h.eq_ignore_ascii_case("[suggestion mode:"))
+                || trimmed
+                    .get(..25)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("describe your most recent"))
+                || trimmed
+                    .get(..21)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("the user stepped away")))
+    };
+    match last.get("content") {
+        Some(JsonValue::String(s)) => {
+            total = s.len();
+            candidate = check_prefix(s);
+        }
+        Some(JsonValue::Array(blocks)) => {
+            for b in blocks {
+                if b.get("type").and_then(JsonValue::as_str) == Some("text")
+                    && let Some(s) = b.get("text").and_then(JsonValue::as_str)
+                {
+                    total = total.saturating_add(s.len());
+                    if !candidate && check_prefix(s) {
+                        candidate = true;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !candidate || total == 0 || total > vm2_review::refusal::CLIENT_BACKGROUND_MAX_CHARS * 4 {
+        return None;
+    }
+    let js = to_js(inbound);
+    vm2_review::refusal::client_background_template_of(Some(&js), None)
+}
+
+// The JS guard inspects the last *distinct* ask. For plain text conversations
+// prove it is unique before skipping the full UTF-16 projection. Attachment,
+// mixed and ambiguous payloads still go through the original guard.
+fn plain_last_ask(body: &JsonValue) -> Option<&str> {
+    fn text(turn: &JsonValue) -> Option<&str> {
+        if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
+        {
+            return None;
+        }
+        let s = match turn.get("content")? {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Array(parts) if parts.len() == 1 && parts[0].get("type")? == "text" => {
+                parts[0].get("text")?.as_str()?
+            }
+            _ => return None,
+        };
+        s.is_ascii().then_some(s)
+    }
+    // Equal normalized ASCII asks must agree after removing *all* JS
+    // whitespace. A false positive here only sends us to the full guard.
+    fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != 11)
+            .map(|b| b.to_ascii_lowercase())
+    }
+    if body.get("contents").is_some() || body.get("request").is_some() {
+        return None;
+    }
+    let (last, history) = body.get("messages")?.as_array()?.split_last()?;
+    let ask = text(last)?;
+    significant(ask).next()?;
+    for turn in history {
+        if turn.get("role")?.as_str()? == "assistant" {
+            continue;
+        }
+        if significant(text(turn)?).eq(significant(ask)) {
+            return None;
+        }
+    }
+    Some(ask)
+}
+
 /// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
 pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
     match inbound {
-        Some(body) => vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None),
+        Some(body) => plain_last_ask(body)
+            .map(is_low_signal_text)
+            .unwrap_or_else(|| {
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None)
+            }),
         None => is_low_signal_text(fallback_text),
     }
 }
@@ -859,8 +970,48 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
+// Share the existing review pool. Acquire before copying any body and keep
+// the permit inside the job so cancellation can't accumulate orphan copies.
+pub(crate) struct DuplicateCpu {
+    cpu: Arc<dyn CpuRunner>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl DuplicateCpu {
+    pub(crate) fn new(cpu: Arc<dyn CpuRunner>) -> Self {
+        Self {
+            cpu,
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    pub(crate) async fn digest(&self, body: &JsonValue, fallback: &str) -> Option<String> {
+        use crate::traffic_guard::duplicate_digest;
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return duplicate_digest(Some(body), fallback);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let owned = body.clone();
+        let text = fallback.to_owned();
+        self.cpu.run(Box::new(move || {
+            let _slot = slot;
+            if !tx.is_closed() {
+                let _ = tx.send(duplicate_digest(Some(&owned), &text));
+            }
+        }));
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!("review worker dropped duplicate digest; recomputing inline");
+                duplicate_digest(Some(body), fallback)
+            }
+        }
+    }
+}
+
 /// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
+    pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
     snapshot_store: Arc<dyn RiskDataStore>,
     index: Arc<RiskIndex>,
@@ -959,11 +1110,12 @@ impl Vm2RiskEngine {
         let gate = Arc::new(Gate::new(
             judge,
             Arc::new(RiskBackend::new((*writer).clone())),
-            cpu,
+            cpu.clone(),
             jev_penalty,
         ));
 
         let engine = Arc::new(Self {
+            duplicate_cpu: DuplicateCpu::new(cpu),
             store: store.clone(),
             snapshot_store,
             index,
@@ -1378,31 +1530,6 @@ impl Vm2RiskEngine {
         outcome.disposition.and_then(|d| d.expires_at)
     }
 
-    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
-    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard_decision(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<Decision> {
-        let review = PreparedReview::new(
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            body_ctx,
-        );
-        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
-    }
-
     pub(crate) fn check_prepared_refusal(
         &self,
         request_id: &str,
@@ -1474,32 +1601,6 @@ impl Vm2RiskEngine {
         }
 
         None
-    }
-
-    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<(u16, CompactString, String)> {
-        self.check_tier1_refusal_guard_decision(
-            request_id,
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            is_auto_mode_classifier,
-            body_ctx,
-        )
-        .map(|d| Self::extract_block_parts(&d))
     }
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
@@ -1611,6 +1712,48 @@ pub(crate) fn account_in_scope(
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn plain_turn_low_signal_matches_legacy_and_falls_back_on_ambiguous_input() {
+        for last in [
+            "continue",
+            "long distinct request for analysis",
+            "  HELLO\tTHERE ",
+            "",
+            "\u{b}",
+        ] {
+            let body = json!({"messages":[
+                {"role":"user","content":[{"type":"text","text":"hello there"}]},
+                {"role":"assistant","content":"ignored"},
+                {"role":"user","content":last}
+            ]});
+            assert_eq!(
+                is_low_signal_inbound(Some(&body), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&body)), None)
+            );
+        }
+        let repeated = json!({"messages":[
+            {"role":"user","content":"cOntinue"},
+            {"role":"user","content":"long distinct request for analysis"},
+            {"role":"user","content":"   continue "}
+        ]});
+        assert_eq!(plain_last_ask(&repeated), None);
+        assert!(!is_low_signal_inbound(Some(&repeated), ""));
+        for part in [
+            json!({"type":"image"}),
+            json!({"type":"tool_result","content":"y"}),
+            json!({"type":"text","text":"世界"}),
+        ] {
+            let mixed = json!({"messages":[{"role":"user","content":[part]}, {"role":"user","content":"hi"}]});
+            assert_eq!(plain_last_ask(&mixed), None);
+            assert_eq!(
+                is_low_signal_inbound(Some(&mixed), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&mixed)), None)
+            );
+        }
+        let plain = json!({"messages":[{"role":"user","content":"question 1"},{"role":"user","content":[{"type":"text","text":"question 2"}]}]});
+        assert_eq!(plain_last_ask(&plain), Some("question 2"));
+    }
 
     #[test]
     fn projected_review_matches_js_parse_for_nested_unicode_and_numeric_keys() {

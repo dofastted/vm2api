@@ -27,6 +27,13 @@ use vm2_core::jscompat_local::time::iso_millis;
 pub const ACCOUNT_KEY: &str = "codex_quota_account";
 pub const CREDITS_FUTURE_KEY: &str = "codex_credits_future";
 
+/// A weekly-only probe retires two independently ordered fields. Keep each clock until
+/// that field is observed again, including across a restart with one stale replica.
+pub const CLEARED_5H: [(QuotaField, &str); 2] = [
+    (QuotaField::Window5h, "codex_5h_cleared_at"),
+    (QuotaField::Reset5h, "codex_5h_reset_cleared_at"),
+];
+
 /// The extra key holding a field's producer high-water mark.
 pub fn future_key(f: QuotaField) -> String {
     match f {
@@ -59,6 +66,7 @@ pub fn refresh_error_owned(
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
     Window(CodexWindowReading),
+    Cleared5h,
     Credits(Value),
 }
 
@@ -81,6 +89,17 @@ pub fn codex_reading_fields(
         ..Default::default()
     };
     if let Some(extra) = extra.filter(|e| e.is_object()) {
+        for (field, key) in CLEARED_5H {
+            if let Some(at) = extra.get(key).and_then(parse_sample_time) {
+                out.set(
+                    field,
+                    Some(Stamped {
+                        value: FieldValue::Cleared5h,
+                        at: Some(at),
+                    }),
+                );
+            }
+        }
         for (f, reset) in QuotaField::WINDOWS.into_iter().zip(QuotaField::RESETS) {
             if let Some(mut w) = codex_window_reading(extra, f.id()) {
                 let at = w.sampled_ms.and_then(|ms| u64::try_from(ms).ok());
@@ -178,7 +197,8 @@ pub fn is_window_key(k: &str) -> bool {
                 | "future"
                 | "reset_future"
         )
-    }) || k == "codex_usage_updated_at"
+    }) || CLEARED_5H.iter().any(|(_, key)| k == *key)
+        || k == "codex_usage_updated_at"
         || k == ACCOUNT_KEY
         || k == CREDITS_FUTURE_KEY
         || k == ROW_REVISION_KEY
@@ -305,6 +325,18 @@ pub(crate) fn write_windows(
 ) {
     write_future_clocks(extra, &merged.future);
     let mut newest: Option<u64> = None;
+    for (field, key) in CLEARED_5H {
+        if let Some(Stamped {
+            value: FieldValue::Cleared5h,
+            at: Some(at),
+        }) = merged.get(field)
+        {
+            extra.insert(key.into(), json!(at));
+            newest = newest.max(Some(*at));
+        } else {
+            extra.remove(key);
+        }
+    }
     let roles = if reversed {
         ["secondary", "primary"]
     } else {

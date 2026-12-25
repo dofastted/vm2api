@@ -376,6 +376,43 @@ pub fn resolve_machine_spec(
     Ok(m)
 }
 
+/// `ensureSlotSmbios(vm)`: fill a missing manufacturer / product / family with one catalog row,
+/// keeping an existing serial and uuid. `true` when the record changed.
+pub fn ensure_slot_smbios(vm: &mut JsObject, r: &dyn MachineRandom) -> bool {
+    if !vm.get("id").is_some_and(JsValue::truthy) {
+        return false;
+    }
+    let mut machine = match vm.get("machine") {
+        Some(JsValue::Object(o)) => o.clone(),
+        _ => JsObject::new(),
+    };
+    let current = match machine.get("smbios") {
+        Some(JsValue::Object(o)) => o.clone(),
+        _ => JsObject::new(),
+    };
+    let has = |k: &str| current.get(k).is_some_and(JsValue::truthy);
+    if has("manufacturer") && has("product") && has("family") {
+        return false;
+    }
+    let brand = SMBIOS_CATALOG[r.int_below(SMBIOS_CATALOG.len())];
+    let mut smbios = JsObject::new();
+    smbios.set("manufacturer", brand[0]);
+    smbios.set("product", brand[1]);
+    smbios.set("version", brand[2]);
+    smbios.set("family", brand[3]);
+    match current.get("serial").filter(|v| v.truthy()) {
+        Some(v) => smbios.set("serial", v.clone()),
+        None => smbios.set("serial", serial_of(r)),
+    }
+    match current.get("uuid").filter(|v| v.truthy()) {
+        Some(v) => smbios.set("uuid", v.clone()),
+        None => smbios.set("uuid", r.uuid()),
+    }
+    machine.set("smbios", smbios);
+    vm.set("machine", machine);
+    true
+}
+
 /// `regenerateMachineIdentity(machine)` (machine-spec.mjs:422): sizing kept, new
 /// MAC (old OUI when valid), SMBIOS row/serial/uuid and disk serial. Draw order
 /// as Node: catalog row, MAC bytes, serial, uuid, disk serial.

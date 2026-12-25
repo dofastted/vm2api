@@ -1740,7 +1740,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     let final_only = is_codex
         && i.require_codex_terminal
         && i.extra_headers.iter().any(|(k, v)| {
-            *k == "x-session-id" && v.starts_with(crate::openai_degraded::QUESTION_SESSION_PREFIX)
+            *k == "x-session-id" && v.starts_with(crate::openai_degraded::PROBE_SESSION_PREFIX)
         });
     let consumed = match transport.send(&req).await {
         Ok(reply) => {
@@ -2597,7 +2597,8 @@ mod tests {
         };
 
         let sid = "audio-probe-vm-cx1-test-uuid";
-        let audio_blocks = vec![crate::openai_degraded::audio_probe_content_block()];
+        let audio_blocks =
+            vec![json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})];
         let headers = [("x-session-id", sid), ("session-id", sid)];
         let timeout_val = json!(45_000);
 

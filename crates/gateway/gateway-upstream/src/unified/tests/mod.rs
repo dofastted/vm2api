@@ -7,6 +7,7 @@ mod gemini_policy_and_tools;
 mod session_identity_and_codex;
 mod streaming_and_tail;
 mod support;
+mod thinking_signature_repair;
 
 #[test]
 fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
@@ -176,8 +177,8 @@ async fn execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_rec
 }
 
 #[tokio::test]
-async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches() {
-    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches().await;
+async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches() {
+    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches().await;
 }
 
 #[tokio::test]

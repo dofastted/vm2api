@@ -867,7 +867,7 @@ export function VmDetailBody({
                 {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
                 {id}
               </p>
-              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
+              <p className='mt-2'>换用当前 kernel 与 cli-node 重建容器。</p>
             </>
           }
           confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}

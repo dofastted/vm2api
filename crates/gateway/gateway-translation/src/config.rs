@@ -3,6 +3,8 @@
 //! Ported from upstream PR #4058 `translate.mjs` (`defaults`, `patchConfig`, and the lenient load in
 //! `createTranslation`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vm2_jscompat::regexp::Re;
@@ -15,6 +17,14 @@ pub const PLUGIN_ID: &str = "claude-translation";
 
 static MODEL_NAME: Re = Re::new("^deepseek-[a-z0-9._-]{1,80}$", "i");
 static API_KEY_SHAPE: Re = Re::new("^[!-~]{8,512}$", "");
+/// A custom `api_base`: an http(s) URL without a path, query or fragment. Digits-and-dots hosts,
+/// loopback and private ranges included — a gateway on a LAN is a legitimate endpoint.
+static API_BASE_SHAPE: Re = Re::new(
+    r"^https?://[A-Za-z0-9._~!$&'()*+,;=%:-]{1,253}(?::\d{1,5})?$",
+    "",
+);
+/// Any model name a custom endpoint may carry: printable ASCII, no spaces, bounded.
+static CUSTOM_MODEL_NAME: Re = Re::new("^[!-~]{1,200}$", "");
 
 /// What the plugin does to the current user turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +103,94 @@ impl std::str::FromStr for OnFailure {
     }
 }
 
+/// The wire protocol of the translation endpoint. The default keeps the built-in DeepSeek
+/// request/response shape; `anthropic` speaks a Messages-API endpoint instead, so any
+/// OpenAI- or Anthropic-compatible relay can serve the translations. Which model actually
+/// translates stays the deployment's own `model` choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    /// OpenAI `chat/completions` (the built-in DeepSeek shape).
+    #[default]
+    Openai,
+    /// Anthropic `/v1/messages`.
+    Anthropic,
+}
+
+/// What selects the direction of a request. One dimension is in force at a time, so a key rule
+/// and an account rule can never disagree about the same request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleScope {
+    /// Every request takes `mode`.
+    #[default]
+    Global,
+    /// `api_key_rules`, by the internal ID of the inbound API key.
+    ApiKey,
+    /// `account_rules`, by the ID of the slot that serves the attempt.
+    Account,
+}
+
+/// The outcome of one rule: a direction, or no translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleAction {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(untagged)]
+    Translate(Mode),
+}
+
+/// What a request without a rule of its own gets while a rule scope is in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleFallback {
+    /// The global `mode`.
+    #[default]
+    Global,
+    /// No translation.
+    Off,
+}
+
+/// Rules by opaque internal ID. Credentials are never used as an ID.
+pub type Rules = BTreeMap<String, RuleAction>;
+
+const MAX_RULES: usize = 10_000;
+
+fn parse_rules(value: &Value) -> Option<Rules> {
+    let rules = Rules::deserialize(value).ok()?;
+    let id_ok =
+        |id: &String| (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic());
+    (rules.len() <= MAX_RULES && rules.keys().all(id_ok)).then_some(rules)
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 2] = [Protocol::Openai, Protocol::Anthropic];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Openai => "openai",
+            Protocol::Anthropic => "anthropic",
+        }
+    }
+}
+
+impl std::str::FromStr for Protocol {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Protocol::ALL
+            .into_iter()
+            .find(|protocol| protocol.as_str() == s)
+            .ok_or(())
+    }
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Ceiling of `timeout_ms`: below the gateway's 55 s silent-window so an attempt cannot hold a
 /// slot past the request's own lifetime.
 pub const MAX_ATTEMPT_MS: u64 = 50_000;
@@ -104,6 +202,21 @@ pub struct TranslationConfig {
     pub enabled: bool,
     pub mode: Mode,
     pub model: String,
+    /// Root of a custom translation endpoint (e.g. a relay), without path/query/fragment.
+    /// Empty keeps the built-in DeepSeek endpoint. A non-empty base lifts the DeepSeek-only
+    /// model-name restriction: any name the endpoint serves is accepted.
+    pub api_base: String,
+    /// Wire protocol of the endpoint: `openai` (default, `/chat/completions`) or
+    /// `anthropic` (`/v1/messages`). Only meaningful together with a non-empty `api_base`.
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub rule_scope: RuleScope,
+    #[serde(default)]
+    pub rule_fallback: RuleFallback,
+    #[serde(default)]
+    pub api_key_rules: Rules,
+    #[serde(default)]
+    pub account_rules: Rules,
     /// Fixed per-attempt timeout (`adaptive_prompt` off, and previews). Capped below the
     /// gateway's 55 s silent-window for non-streaming requests: a translation attempt must not
     /// outlive the slot it is stalling.
@@ -131,6 +244,12 @@ impl Default for TranslationConfig {
             enabled: false,
             mode: Mode::ZhEn,
             model: "deepseek-flash".to_owned(),
+            api_base: String::new(),
+            protocol: Protocol::Openai,
+            rule_scope: RuleScope::Global,
+            rule_fallback: RuleFallback::Global,
+            api_key_rules: Rules::new(),
+            account_rules: Rules::new(),
             timeout_ms: 8_000,
             adaptive_prompt: false,
             split_prompt: false,
@@ -145,6 +264,33 @@ impl Default for TranslationConfig {
 }
 
 impl TranslationConfig {
+    /// The direction of a request, `None` when it is not to be translated.
+    pub fn mode_for(&self, api_key_id: Option<&str>, account_id: Option<&str>) -> Option<Mode> {
+        let (rules, id) = match self.rule_scope {
+            RuleScope::Global => return Some(self.mode),
+            RuleScope::ApiKey => (&self.api_key_rules, api_key_id),
+            RuleScope::Account => (&self.account_rules, account_id),
+        };
+        match (id.and_then(|id| rules.get(id)), self.rule_fallback) {
+            (Some(RuleAction::Translate(mode)), _) => Some(*mode),
+            (Some(RuleAction::Off), _) | (None, RuleFallback::Off) => None,
+            (None, RuleFallback::Global) => Some(self.mode),
+        }
+    }
+
+    /// Whether any request can take a direction that needs the provider, and so a key.
+    pub fn needs_provider(&self) -> bool {
+        let rules = match self.rule_scope {
+            RuleScope::Global => return !self.mode.is_local(),
+            RuleScope::ApiKey => &self.api_key_rules,
+            RuleScope::Account => &self.account_rules,
+        };
+        (self.rule_fallback == RuleFallback::Global && !self.mode.is_local())
+            || rules
+                .values()
+                .any(|rule| matches!(rule, RuleAction::Translate(mode) if !mode.is_local()))
+    }
+
     /// The lenient load of `createTranslation`: a stored object never fails to load. Only a literal
     /// `enabled: true` opts in; an unknown mode disables the plugin; every other field keeps its
     /// stored value only when it has the right shape and falls back to the default otherwise.
@@ -162,8 +308,34 @@ impl TranslationConfig {
         {
             cfg.on_failure = on_failure;
         }
-        if let Some(model) = text(obj, "model").filter(|m| MODEL_NAME.is_match(&w(m))) {
-            cfg.model = model.to_owned();
+        if let Some(api_base) = text(obj, "api_base").map(|b| b.trim().trim_end_matches('/')) {
+            if api_base.is_empty() {
+                cfg.api_base = String::new();
+            } else if API_BASE_SHAPE.is_match(&w(api_base)) {
+                cfg.api_base = api_base.to_owned();
+            } else {
+                // A malformed base disables the plugin rather than sending prompts elsewhere.
+                cfg.enabled = false;
+            }
+        }
+        if let Some(model) = text(obj, "model") {
+            // A custom endpoint may serve any model name; the built-in one stays DeepSeek-only.
+            let shape = if cfg.api_base.is_empty() {
+                MODEL_NAME.is_match(&w(model))
+            } else {
+                CUSTOM_MODEL_NAME.is_match(&w(model))
+            };
+            if shape {
+                cfg.model = model.to_owned();
+            }
+        }
+        if let Some(protocol) = text(obj, "protocol").and_then(|s| s.parse::<Protocol>().ok()) {
+            cfg.protocol = protocol;
+        }
+        // Unreadable rules disable the plugin: guessing could send text to the provider that a
+        // rule was meant to keep away from it.
+        if patch_rules(&mut cfg, obj).is_err() {
+            cfg.enabled = false;
         }
         cfg.timeout_ms = integer(obj, "timeout_ms", 500, MAX_ATTEMPT_MS).unwrap_or(cfg.timeout_ms);
         cfg.prompt_window_ms =
@@ -231,6 +403,25 @@ const BOOL_FIELDS: [BoolField; 2] = [
     ("split_prompt", |c| &mut c.split_prompt),
 ];
 
+fn patch_rules(
+    cfg: &mut TranslationConfig,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), TranslationError> {
+    if let Some(v) = obj.get("rule_scope") {
+        cfg.rule_scope = RuleScope::deserialize(v).map_err(|_| bad_config())?;
+    }
+    if let Some(v) = obj.get("rule_fallback") {
+        cfg.rule_fallback = RuleFallback::deserialize(v).map_err(|_| bad_config())?;
+    }
+    if let Some(v) = obj.get("api_key_rules") {
+        cfg.api_key_rules = parse_rules(v).ok_or_else(bad_config)?;
+    }
+    if let Some(v) = obj.get("account_rules") {
+        cfg.account_rules = parse_rules(v).ok_or_else(bad_config)?;
+    }
+    Ok(())
+}
+
 /// `patchConfig(previous, patch)`: apply the fields present in `patch` to `previous` and validate
 /// the whole result. Whether the key is encrypted is the caller's decision (a preview patch is
 /// never persisted).
@@ -259,10 +450,36 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
             .and_then(|s| s.parse::<OnFailure>().ok())
             .ok_or_else(bad_config)?;
     }
+    if let Some(v) = obj.get("api_base") {
+        // A trailing slash is tolerated: it is the same root as without one.
+        cfg.api_base = v
+            .as_str()
+            .map(|b| b.trim().trim_end_matches('/'))
+            .filter(|b| b.is_empty() || API_BASE_SHAPE.is_match(&w(b)))
+            .map(str::to_owned)
+            .ok_or_else(bad_config)?;
+    }
+    if let Some(v) = obj.get("protocol") {
+        cfg.protocol = v
+            .as_str()
+            .and_then(|s| s.parse::<Protocol>().ok())
+            .ok_or_else(bad_config)?;
+    }
+    patch_rules(cfg, obj)?;
     if let Some(v) = obj.get("model") {
+        // The model name is judged against the resulting base: custom endpoints serve any name,
+        // the built-in endpoint stays DeepSeek-only.
+        let model_ok = |m: &str| {
+            if cfg.api_base.is_empty() {
+                MODEL_NAME.is_match(&w(m))
+            } else {
+                CUSTOM_MODEL_NAME.is_match(&w(m))
+            }
+        };
         cfg.model = v
             .as_str()
-            .filter(|m| MODEL_NAME.is_match(&w(m)))
+            .map(str::trim)
+            .filter(|m| model_ok(m))
             .map(str::to_owned)
             .ok_or_else(bad_config)?;
     }
@@ -325,9 +542,165 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use serde_json::json;
 
-    use super::*;
+    #[test]
+    fn one_rule_scope_at_a_time_picks_the_direction() {
+        let rules = json!({
+            "mode": "zh-en",
+            "api_key_rules": {"key-a": "en-zh", "key-b": "off"},
+            "account_rules": {"tw": "s2t", "us": "zh-en"},
+        });
+        let mut cfg = apply_patch(&StoredConfig::default(), &rules)
+            .unwrap()
+            .stored
+            .public;
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), Some(Mode::ZhEn));
+        cfg.rule_scope = RuleScope::ApiKey;
+        assert_eq!(cfg.mode_for(Some("key-a"), Some("tw")), Some(Mode::EnZh));
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), None);
+        assert_eq!(cfg.mode_for(None, Some("tw")), Some(Mode::ZhEn));
+        cfg.rule_scope = RuleScope::Account;
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("tw")), Some(Mode::S2t));
+        assert_eq!(cfg.mode_for(Some("key-b"), Some("us")), Some(Mode::ZhEn));
+        cfg.rule_fallback = RuleFallback::Off;
+        assert_eq!(cfg.mode_for(Some("key-a"), Some("other")), None);
+        assert!(cfg.needs_provider());
+        cfg.account_rules.remove("us");
+        assert!(!cfg.needs_provider());
+        let stored = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(stored["account_rules"], json!({"tw": "s2t"}));
+        assert_eq!(TranslationConfig::from_stored(Some(&stored)), cfg);
+    }
+
+    #[test]
+    fn bad_rules_are_refused_and_disable_a_stored_config() {
+        for bad in [
+            json!({"rule_scope": "both"}),
+            json!({"rule_fallback": 1}),
+            json!({"api_key_rules": ["key-a"]}),
+            json!({"account_rules": {"tw": "typo"}}),
+            json!({"account_rules": {"": "s2t"}}),
+        ] {
+            assert_eq!(
+                apply_patch(&StoredConfig::default(), &bad).unwrap_err(),
+                bad_config()
+            );
+            let mut stored = bad.clone();
+            stored["enabled"] = json!(true);
+            stored["mode"] = json!("zh-en");
+            assert!(!TranslationConfig::from_stored(Some(&stored)).enabled);
+        }
+        let legacy = TranslationConfig::from_stored(Some(&json!({
+            "enabled": true, "mode": "zh-en"
+        })));
+        assert!(legacy.enabled);
+        assert_eq!(legacy.mode_for(None, None), Some(Mode::ZhEn));
+    }
+
+    #[test]
+    fn a_custom_base_accepts_any_model_name_and_the_builtin_keeps_deepseek_only() {
+        // Official base: only deepseek-* passes.
+        let mut stored = StoredConfig::default();
+        stored.public.api_base = "https://relay.example.com".to_owned();
+        let patched = apply_patch(&stored, &serde_json::json!({"model": "gpt-4o-mini"})).unwrap();
+        assert_eq!(patched.stored.public.model, "gpt-4o-mini");
+        let builtin = apply_patch(
+            &StoredConfig::default(),
+            &serde_json::json!({"model": "gpt-4o-mini"}),
+        );
+        assert_eq!(builtin.unwrap_err().code, "translation_bad_config");
+        assert!(
+            apply_patch(
+                &StoredConfig::default(),
+                &serde_json::json!({"model": "deepseek-chat"}),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_base_with_a_path_query_or_fragment_is_rejected() {
+        for bad in [
+            "https://relay.example.com/v1",
+            "https://r.io?x=1",
+            "https://r.io#f",
+            "ftp://relay.example.com",
+            "not a url",
+        ] {
+            assert!(
+                apply_patch(
+                    &StoredConfig::default(),
+                    &serde_json::json!({"api_base": bad})
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_base_is_accepted_and_clears_the_custom_one() {
+        let mut stored = StoredConfig::default();
+        stored.public.api_base = "https://relay.example.com".to_owned();
+        let patched = apply_patch(&stored, &serde_json::json!({"api_base": ""})).unwrap();
+        assert_eq!(patched.stored.public.api_base, "");
+    }
+
+    #[test]
+    fn a_trailing_slash_is_tolerated_as_the_same_root() {
+        let patched = apply_patch(
+            &StoredConfig::default(),
+            &serde_json::json!({"api_base": "https://relay.example.com/"}),
+        )
+        .unwrap();
+        assert_eq!(patched.stored.public.api_base, "https://relay.example.com");
+        let stored = TranslationConfig::from_stored(Some(&serde_json::json!({
+            "enabled": true, "mode": "zh-en", "api_base": "https://relay.example.com//"
+        })));
+        assert_eq!(stored.api_base, "https://relay.example.com");
+        assert!(stored.enabled);
+    }
+
+    #[test]
+    fn the_protocol_is_persisted_and_an_unknown_one_is_rejected() {
+        let mut stored = StoredConfig::default();
+        stored.public.api_base = "https://relay.example.com".to_owned();
+        let patched = apply_patch(&stored, &serde_json::json!({"protocol": "anthropic"})).unwrap();
+        assert_eq!(patched.stored.public.protocol, Protocol::Anthropic);
+        assert!(apply_patch(&stored, &serde_json::json!({"protocol": "grpc"})).is_err());
+        // A stored config round-trips through JSON with the new fields.
+        let round: StoredConfig =
+            serde_json::from_value(serde_json::to_value(&patched.stored).unwrap()).unwrap();
+        assert_eq!(round.public.api_base, "https://relay.example.com");
+        assert_eq!(round.public.protocol, Protocol::Anthropic);
+    }
+
+    #[test]
+    fn a_stored_custom_base_is_loaded_and_a_malformed_one_disables_the_plugin() {
+        let mut cfg = TranslationConfig::from_stored(Some(&serde_json::json!({
+            "enabled": true,
+            "mode": "zh-en",
+            "api_base": "https://relay.example.com",
+            "protocol": "anthropic",
+            "model": "any-model"
+        })));
+        assert!(cfg.enabled);
+        assert_eq!(cfg.api_base, "https://relay.example.com");
+        assert_eq!(cfg.protocol, Protocol::Anthropic);
+        assert_eq!(cfg.model, "any-model");
+        cfg = TranslationConfig::from_stored(Some(&serde_json::json!({
+            "enabled": true,
+            "api_base": "https://relay.example.com/with/path"
+        })));
+        assert!(!cfg.enabled, "a malformed stored base disables the plugin");
+        // Empty base + DeepSeek-shaped round-trip keeps the plugin on.
+        cfg = TranslationConfig::from_stored(Some(&serde_json::json!({
+            "enabled": true, "mode": "zh-en", "model": "deepseek-chat", "api_base": ""
+        })));
+        assert!(cfg.enabled);
+        assert_eq!(cfg.model, "deepseek-chat");
+    }
 
     fn patch(v: Value) -> Result<Patched, TranslationError> {
         apply_patch(&StoredConfig::default(), &v)

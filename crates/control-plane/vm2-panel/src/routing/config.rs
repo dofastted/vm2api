@@ -950,8 +950,186 @@ fn text_or(v: Js<'_>, fb: &str, n: usize) -> String {
     if t.is_empty() { fb.to_owned() } else { t }
 }
 
+/// GET, PUT and capacity receipts share these projections. They must never be
+/// merged into the persisted patch as that would pin omitted settings.
+pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling: f64) {
+    use vm2_slot::{json_bridge::from_serde, kernel_config};
+    let anthropic = vm2_schedcfg::pools::anthropic_quota_policy(routing, None);
+    for field in [
+        "exhaustion_guard",
+        "exhaustion_guard_new_session",
+        "exhaustion_guard_stop",
+    ] {
+        data["quota"][field] = anthropic["quota"][field].clone();
+    }
+    let codex = vm2_schedcfg::pools::codex_quota(routing);
+    let defaults = scheduler_proto::CodexQuotaPolicy::default();
+    data["codex"]["quota"]["daily_session_limit"] = codex
+        .get("daily_session_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_session_limit));
+    data["codex"]["quota"]["new_session_ratio"] = codex
+        .get("new_session_ratio")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.new_session_ratio));
+    data["gemini"]["default_google_search"] =
+        json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
+    data["failover"]["max_request_mib"] =
+        num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
+    let kernel = from_serde(routing);
+    data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
+    let compat = &mut data["compatibility"];
+    compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
+    let admission = vm2_admission::AdmissionRouting::from_routing(routing);
+    compat["claude_code_only"] = json!(
+        admission.restricts_clients() || gateway_proto::claude_code_only_from_routing(routing)
+    );
+    compat["detect_proxied_official_cc"] = json!(
+        gateway_proto::detect_proxied_official_cc_from_routing(routing)
+    );
+    compat["official_cc_passthrough"] =
+        json!(gateway_proto::official_cc_passthrough_from_routing(routing));
+    for client in &vm2_admission::blocked::BLOCKABLE_CLIENTS {
+        compat["blocked_clients"][client.id] = json!(admission.blocked_clients.contains(&client));
+    }
+}
+
+pub fn min_max_tokens(raw: Option<&Value>) -> Value {
+    let raw = raw.unwrap_or(&Value::Null);
+    let mode = match raw
+        .get("mode")
+        .or_else(|| raw.get("tier"))
+        .and_then(Value::as_str)
+    {
+        Some("preserve" | "不改" | "unchanged" | "no_raise") => "preserve",
+        Some("floor" | "default" | "raise") => "floor",
+        _ if raw["no_raise"] == true || raw["raise"] == false => "preserve",
+        _ => "floor",
+    };
+    let value = raw
+        .get("value")
+        .unwrap_or(raw)
+        .as_f64()
+        .map(f64::round)
+        .filter(|n| *n >= 1.)
+        .unwrap_or(128.)
+        .min(4096.) as u64;
+    json!({"enabled":raw!=false && raw["enabled"]!=false,"value":value,"mode":mode})
+}
+
+pub fn merge_min_max_tokens(previous: Option<&Value>, patch: &Value) -> Result<Value, String> {
+    let mut result = min_max_tokens(previous);
+    for (key, value) in patch
+        .as_object()
+        .ok_or("compatibility.min_max_tokens 必须是对象")?
+    {
+        let valid = match key.as_str() {
+            "enabled" => value.is_boolean(),
+            "value" => value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0. && (1.0..=4096.0).contains(&n)),
+            "mode" => matches!(value.as_str(), Some("floor" | "preserve")),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("compatibility.min_max_tokens.{key} 无效"));
+        }
+        result[key] = value.clone();
+    }
+    Ok(result)
+}
+
+/// Shared by panel saves, migration and the Google AI Plan endpoint. Hold only
+/// across synchronous file operations, never while awaiting hot-apply hooks.
+pub static ROUTING_FILE_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Only a missing file permits bootstrapping from memory. Overwriting an unreadable
+/// document would silently discard settings owned by the other writer.
+pub fn read_routing_for_update(path: &std::path::Path) -> std::io::Result<Option<Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(doc @ Value::Object(_)) => Ok(Some(doc)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid routing.json",
+        )),
+    }
+}
+
+/// The normalized panel view also feeds responses, logs and Gemini hosts. Keep
+/// gateway-only settings out of it; restore them only for disk and receipt comparison.
+pub(super) fn with_gateway_gemini(doc: &Value, raw: &Value) -> Value {
+    let mut full = doc.clone();
+    let gemini = &raw["gemini"];
+    for key in [
+        "official_forward",
+        "acp_policy",
+        "target_protocol_capabilities",
+        "protocol_capabilities",
+        "capabilities",
+        "acp_admission_v1",
+        "acp_custom_agent_v1",
+    ] {
+        if let Some(value) = gemini.get(key) {
+            full["gemini"][key] = value.clone();
+        }
+    }
+    if let Some(value) = gemini["acp_overrides"].get("acp_admission_v1") {
+        full["gemini"]["acp_overrides"]["acp_admission_v1"] = value.clone();
+    }
+    full
+}
+
+pub(super) fn persist_panel_routing(path: &std::path::Path, doc: &Value) -> std::io::Result<()> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
+    let current = read_routing_for_update(path)?;
+    let full = with_gateway_gemini(doc, current.as_ref().unwrap_or(&Value::Null));
+    let text = vm2_core::routing::serialize_routing(&full);
+    vm2_core::routing::atomic_write(path, text.as_bytes(), 0o600)
+}
+
+/// Only the owner of routing.json writes the migration. Preserve the original
+/// sections before any panel allow-list can discard rollback-only keys.
+pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;
+    let limits = min_max_tokens(doc.pointer("/compatibility/min_max_tokens"));
+    if doc["compatibility"]["min_max_tokens"] != limits {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["min_max_tokens"] = limits;
+        changed = true;
+    }
+    let hp = normalize_health_probe(doc.get("health_probe"));
+    if !doc["health_probe"].is_object() {
+        doc["health_probe"] = json!({});
+    }
+    for name in vm2_core::routing::vendors::NAMES {
+        if doc["health_probe"][name].get("cache_default").is_none()
+            || (name == "google" && doc["health_probe"][name].get("fail_closed").is_some())
+        {
+            doc["health_probe"][name] = hp[name].clone();
+            changed = true;
+        }
+    }
+    let mut normalized = doc.clone();
+    vm2_core::routing::normalize_routing(&mut normalized)?;
+    if changed {
+        vm2_core::routing::persist_routing(path, &doc).map_err(|e| e.to_string())?;
+    }
+    vm2_core::routing::vendors::preserve_legacy(&doc, &mut normalized);
+    Ok(normalized)
+}
+
 /// health-probe.mjs:405 `normalizeHealthProbeConfig(raw)`.
-pub fn normalize_health_probe(raw: Js<'_>) -> Value {
+fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| is_objlike(Some(v)));
     let g = |k: &str| prop(src, k);
     let objp = |v: Js<'_>| v.is_some_and(|x| !x.is_null() && is_objlike(Some(x)));
@@ -1214,189 +1392,103 @@ pub fn normalize_health_probe(raw: Js<'_>) -> Value {
     })
 }
 
-/// routing-runtime.mjs:399 `applyHealthProbeRoutingBody` (the merge part).
-pub fn merge_health_probe(body_hp: &Value, previous: Js<'_>) -> Value {
-    let prev = normalize_health_probe(previous.filter(|v| is_objlike(Some(v))));
-    let next = if is_objlike(Some(body_hp)) {
-        body_hp.clone()
+use vm2_core::routing::vendors::PROBE_FIELDS;
+
+/// Resolve legacy defaults once, then keep all subsequent merges local to one platform.
+pub fn normalize_health_probe(raw: Js<'_>) -> Value {
+    let mut probes = normalize_legacy_health_probe(raw);
+    for name in vm2_core::routing::vendors::NAMES {
+        let local = raw.and_then(|v| v.get(name));
+        for &key in PROBE_FIELDS {
+            if (name == "openai" && key == "intercept_warmup")
+                || (name == "google" && key == "fail_closed")
+            {
+                continue;
+            }
+            let mut value = probes[key].clone();
+            if key == "cache_default" {
+                value["model_fallback"] = value["model_fallback"][name].clone();
+            }
+            if let Some(override_value) = local.and_then(|v| v.get(key)) {
+                merge_probe_fields(&mut value, override_value);
+            }
+            probes[name][key] = value;
+        }
+    }
+    probes
+}
+
+fn merge_probe_fields(target: &mut Value, patch: &Value) {
+    if let (Some(fields), true) = (patch.as_object(), target.is_object()) {
+        for (key, value) in fields {
+            merge_probe_fields(&mut target[key], value);
+        }
     } else {
-        json!({})
-    };
-    let n = Some(&next);
-    let objp = |v: Js<'_>| v.is_some_and(|x| !x.is_null() && is_objlike(Some(x)));
-    let has_a = objp(prop(n, "anthropic"));
-    let has_o = objp(prop(n, "openai"));
-    let has_g = objp(prop(n, "google"));
-    let has_real = objp(prop(n, "real"));
-    let has_gem = objp(prop(n, "gemini"));
-    let has_cd = objp(prop(n, "cache_default"));
-    let nm = plain_object(n);
-    let has_rt = has(nm, "realtime_probe");
-    let mut na = merge2(
-        prev.get("anthropic"),
-        if has_a { prop(n, "anthropic") } else { None },
-    );
-    let mut no = merge2(
-        prev.get("openai"),
-        if has_o { prop(n, "openai") } else { None },
-    );
-    let mut ng = merge2(
-        prev.get("google"),
-        if has_g { prop(n, "google") } else { None },
-    );
-    let real = prop(n, "real");
-    let rm = plain_object(real);
-    if !has_a {
-        if has(nm, "interval_sec") {
-            set(
-                &mut na,
-                "interval_sec",
-                get(nm, "interval_sec").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has(nm, "cache_ttl_sec") {
-            set(
-                &mut na,
-                "cache_ttl_sec",
-                get(nm, "cache_ttl_sec").cloned().unwrap_or(Value::Null),
-            );
-        } else if has(nm, "max_stale_sec") {
-            set(
-                &mut na,
-                "cache_ttl_sec",
-                get(nm, "max_stale_sec").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has(nm, "probe_all_slots") {
-            set(
-                &mut na,
-                "probe_all_slots",
-                get(nm, "probe_all_slots").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has_real {
-            if has(rm, "model") {
-                let m = get(rm, "model");
-                set(
-                    &mut na,
-                    "models",
-                    if truthy(m) {
-                        json!([m.cloned()])
-                    } else {
-                        json!([])
-                    },
-                );
+        *target = patch.clone();
+    }
+}
+
+fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), String> {
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| format!("{path} must be an object"))?;
+    for (key, value) in fields {
+        let field = format!("{path}.{key}");
+        let Some(previous) = base.get(key) else {
+            return Err(format!("unknown {field}"));
+        };
+        let valid = match previous {
+            Value::Bool(_) => value.is_boolean(),
+            Value::String(_) => value.as_str().is_some_and(|s| match key.as_str() {
+                "model_fallback" => !s.trim().is_empty() && s.chars().count() <= 120,
+                "cache_model" => s.chars().count() <= 120,
+                "text" | "pong_text" => !s.trim().is_empty() && s.chars().count() <= 200,
+                "ua_regex" => s.chars().count() <= 200 && regex::Regex::new(s).is_ok(),
+                _ => true,
+            }),
+            Value::Array(_) => value.as_array().is_some_and(|items| {
+                (key != "prompts" || !items.is_empty())
+                    && items.iter().all(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && (key != "cache_models" || s.chars().count() <= 120)
+                        })
+                    })
+            }),
+            Value::Number(_) => value.as_f64().is_some_and(|n| {
+                n.fract() == 0.0
+                    && match key.as_str() {
+                        "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
+                        "max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),
+                        _ => true,
+                    }
+            }),
+            Value::Object(_) => {
+                validate_probe_patch(previous, value, &field)?;
+                true
             }
-            for k in [
-                "prompt",
-                "max_tokens",
-                "timeout_ms",
-                "outbound_mode",
-                "vm_ids",
-            ] {
-                if has(rm, k) {
-                    set(&mut na, k, get(rm, k).cloned().unwrap_or(Value::Null));
-                }
-            }
-        }
-        if !has_o && !has_g && !has_cd && !has_rt && has(nm, "enabled") {
-            set(
-                &mut na,
-                "enabled",
-                get(nm, "enabled").cloned().unwrap_or(Value::Null),
-            );
+            Value::Null => false,
+        };
+        if !valid {
+            return Err(format!("invalid {field}"));
         }
     }
-    if !has_o && has_real {
-        if has(rm, "openai_model") {
-            let m = get(rm, "openai_model");
-            let models = if truthy(m) {
-                json!([m.cloned()])
-            } else {
-                json!([])
-            };
-            let len = models.as_array().map_or(0, Vec::len);
-            set(&mut no, "models", models);
-            if !has_a && !has_g && truthy(na.get("enabled")) {
-                set(&mut no, "enabled", Value::Bool(len > 0));
-            }
+    Ok(())
+}
+
+pub fn merge_health_probe(patch: &Value, previous: Js<'_>) -> Result<Value, String> {
+    let mut next = normalize_health_probe(previous);
+    for (name, fields) in patch.as_object().ok_or("invalid health_probe")? {
+        if !vm2_core::routing::vendors::NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "health_probe.{name} 已迁移，请使用 health_probe.<vendor>.{name}"
+            ));
         }
-        for k in ["prompt", "max_tokens", "timeout_ms", "vm_ids"] {
-            if has(rm, k) {
-                set(&mut no, k, get(rm, k).cloned().unwrap_or(Value::Null));
-            }
-        }
+        validate_probe_patch(&next[name], fields, &format!("health_probe.{name}"))?;
+        merge_probe_fields(&mut next[name], fields);
     }
-    if !has_g && has_gem {
-        let gm = plain_object(prop(n, "gemini"));
-        for k in [
-            "enabled",
-            "interval_sec",
-            "cache_ttl_sec",
-            "all_models",
-            "prompt",
-            "timeout_ms",
-        ] {
-            if has(gm, k) {
-                set(&mut ng, k, get(gm, k).cloned().unwrap_or(Value::Null));
-            }
-        }
-        if has(gm, "models") {
-            set(
-                &mut ng,
-                "models",
-                get(gm, "models").cloned().unwrap_or(Value::Null),
-            );
-        } else if has(gm, "model") {
-            let m = get(gm, "model");
-            set(
-                &mut ng,
-                "models",
-                if truthy(m) {
-                    json!([m.cloned()])
-                } else {
-                    json!([])
-                },
-            );
-        }
-    }
-    let ncd = if has_cd {
-        let pcd = prev.get("cache_default");
-        let ncd = prop(n, "cache_default");
-        let mut m = merge2(pcd.filter(|v| truthy(Some(v))), ncd);
-        let nu = prop(ncd, "usage").filter(|v| objp(Some(v)));
-        set(
-            &mut m,
-            "usage",
-            Value::Object(merge2(prop(pcd, "usage").filter(|v| truthy(Some(v))), nu)),
-        );
-        let nf = prop(ncd, "model_fallback").filter(|v| objp(Some(v)));
-        set(
-            &mut m,
-            "model_fallback",
-            Value::Object(merge2(
-                prop(pcd, "model_fallback").filter(|v| truthy(Some(v))),
-                nf,
-            )),
-        );
-        Value::Object(m)
-    } else {
-        prev.get("cache_default").cloned().unwrap_or(Value::Null)
-    };
-    let mut all = merge2(Some(&prev), n);
-    set(&mut all, "cache_default", ncd);
-    set(&mut all, "anthropic", Value::Object(na));
-    set(&mut all, "openai", Value::Object(no));
-    set(&mut all, "google", Value::Object(ng));
-    set(
-        &mut all,
-        "match",
-        Value::Object(merge2(
-            prev.get("match").filter(|v| truthy(Some(v))),
-            prop(n, "match").filter(|v| truthy(Some(v))),
-        )),
-    );
-    normalize_health_probe(Some(&Value::Object(all)))
+    Ok(normalize_health_probe(Some(&next)))
 }
 
 // ------------------------------------------------------------------------------ notify

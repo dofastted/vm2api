@@ -1,4 +1,10 @@
 import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
+import {
   InfiniteQueryObserver,
   QueryClient,
   keepPreviousData,
@@ -859,6 +865,161 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     )
     expect(pendingHtml).toContain('99+ 条新日志')
     expect(pendingHtml).toContain('data-logs-row-inner=""')
+
+    const classTokens = (el: ReactElement<Record<string, unknown>>) =>
+      String(el.props.className ?? '')
+        .split(/\s+/)
+        .filter(Boolean)
+    const findElement = (
+      node: ReactNode,
+      predicate: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>> | undefined => {
+      if (!isValidElement<Record<string, unknown>>(node)) return undefined
+      if (predicate(node)) return node
+      for (const child of Children.toArray(node.props.children as ReactNode)) {
+        const hit = findElement(child, predicate)
+        if (hit) return hit
+      }
+      return undefined
+    }
+    const captureTableTree = (
+      props: React.ComponentProps<typeof VirtualizedLogsTable>
+    ): ReactElement<Record<string, unknown>> => {
+      let tree: ReactElement<Record<string, unknown>> | null = null
+      function Probe() {
+        tree = VirtualizedLogsTable(props) as ReactElement<
+          Record<string, unknown>
+        >
+        return null
+      }
+      renderToStaticMarkup(<Probe />)
+      return tree!
+    }
+
+    const onLiveFlush = vi.fn()
+    const defaultTree = captureTableTree({
+      filters: {},
+      autoRefreshEnabled: true,
+      liveStatus: 'paused',
+      liveActive: true,
+      livePendingCount: 14,
+      liveScrolledPastHalfRow: false,
+      columnWidths: { model: 3200 },
+      onLiveFlush,
+      onOpenDetail: () => {},
+    })
+    const frameEl = findElement(
+      defaultTree,
+      (el) => el.props['data-slot'] === 'logs-table-frame'
+    )
+    expect(frameEl).toBeDefined()
+    expect(classTokens(frameEl!)).toContain('flex')
+    expect(classTokens(frameEl!)).toContain('flex-col')
+    expect(classTokens(frameEl!)).toContain('h-[calc(min(65dvh,600px)+2rem)]')
+    expect(classTokens(frameEl!)).toContain('sm:h-[632px]')
+
+    const frameChildren = Children.toArray(
+      frameEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(frameChildren).toHaveLength(2)
+    const [bannerEl, focusAnchorEl] = frameChildren
+    expect(bannerEl.props['data-slot']).toBe('live-pending-banner')
+    expect(classTokens(bannerEl)).toEqual(
+      expect.arrayContaining(['flex', 'shrink-0', 'justify-center'])
+    )
+    expect(classTokens(bannerEl)).not.toContain('absolute')
+    expect(classTokens(bannerEl)).not.toContain('sticky')
+    expect(
+      (bannerEl.props.style as Record<string, unknown> | undefined)?.minWidth
+    ).toBeUndefined()
+    const flushBtn = findElement(
+      bannerEl,
+      (el) => typeof el.props.onClick === 'function'
+    )
+    expect(flushBtn).toBeDefined()
+    ;(flushBtn!.props.onClick as () => void)()
+    expect(onLiveFlush).toHaveBeenCalledTimes(1)
+
+    expect(focusAnchorEl.props['data-logs-focus-anchor']).toBe('')
+    expect(focusAnchorEl.props.role).toBe('region')
+    expect(focusAnchorEl.props.tabIndex).toBe(0)
+    expect(classTokens(focusAnchorEl)).toEqual(
+      expect.arrayContaining([
+        'min-h-0',
+        'flex-1',
+        'overflow-x-auto',
+        'overflow-y-hidden',
+      ])
+    )
+    expect(
+      findElement(
+        focusAnchorEl,
+        (el) => el.props['data-slot'] === 'live-pending-banner'
+      )
+    ).toBeUndefined()
+
+    const tableEl = findElement(
+      focusAnchorEl,
+      (el) => el.props.role === 'table'
+    )
+    expect(tableEl).toBeDefined()
+    expect(classTokens(tableEl!)).toEqual(
+      expect.arrayContaining(['flex', 'h-full', 'flex-col'])
+    )
+    const tableChildren = Children.toArray(
+      tableEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(tableChildren).toHaveLength(2)
+    const [headerEl, scrollEl] = tableChildren
+    expect(headerEl.props['data-logs-header']).toBe('')
+    expect(classTokens(headerEl)).toContain('shrink-0')
+    expect(classTokens(scrollEl)).toEqual(
+      expect.arrayContaining(['min-h-0', 'flex-1', 'overflow-auto'])
+    )
+    expect(
+      findElement(scrollEl, (el) => el.props['data-logs-row'] === '')
+    ).toBeDefined()
+    expect(
+      findElement(
+        scrollEl,
+        (el) => el.props['data-slot'] === 'live-pending-banner'
+      )
+    ).toBeUndefined()
+
+    const fsHeight =
+      'h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
+    const fsSmHeight =
+      'sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
+    const fullscreenTree = captureTableTree({
+      filters: {},
+      autoRefreshEnabled: true,
+      liveStatus: 'paused',
+      liveActive: true,
+      livePendingCount: 14,
+      liveScrolledPastHalfRow: false,
+      bodyClassName: `${fsHeight} ${fsSmHeight}`,
+      onLiveFlush: () => {},
+      onOpenDetail: () => {},
+    })
+    const fsFrameEl = findElement(
+      fullscreenTree,
+      (el) => el.props['data-slot'] === 'logs-table-frame'
+    )
+    expect(fsFrameEl).toBeDefined()
+    expect(classTokens(fsFrameEl!)).toEqual(
+      expect.arrayContaining(['flex', 'flex-col', fsHeight, fsSmHeight])
+    )
+    const fsFrameChildren = Children.toArray(
+      fsFrameEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(fsFrameChildren[0]?.props['data-slot']).toBe('live-pending-banner')
+    expect(fsFrameChildren[1]?.props['data-logs-focus-anchor']).toBe('')
   })
 
   it('merges refreshed page 0 into multi-page cache without dropping bridged rows or retaining vanished in-flight rows', () => {

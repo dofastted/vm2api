@@ -39,6 +39,7 @@ import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import {
@@ -628,6 +629,17 @@ export function WrapSamplePage() {
         }
       >
         <div className='space-y-7 motion-reduce:[&_svg]:animate-none'>
+          <JumpBar
+            items={[
+              ...(catalog.data?.kernels.map((product) => ({
+                id: `jump-kernel-${product.id}`,
+                label: KERNEL_NAMES[product.id],
+              })) ?? []),
+              ...(canEdit ? [{ id: 'jump-kernel-codex', label: 'Codex' }] : []),
+              { id: 'jump-kernel-gemini', label: 'CRAGGemini' },
+              { id: 'jump-kernel-vms', label: 'VM 安装' },
+            ]}
+          />
           <section
             aria-label='可用内核'
             className='divide-y rounded-xl border bg-card'
@@ -635,6 +647,7 @@ export function WrapSamplePage() {
             {catalog.data?.kernels.map((product) => (
               <div
                 key={product.id}
+                id={`jump-kernel-${product.id}`}
                 className={cn(
                   'grid gap-3 p-4 sm:items-center sm:px-5',
                   product.id === 'crag'
@@ -690,14 +703,14 @@ export function WrapSamplePage() {
                       <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1'>
                         <Link
                           to='/crag-subscription'
-                          className='inline-flex text-sm text-primary underline underline-offset-4'
+                          className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
                         >
                           兑换槽位
                         </Link>
                         <Link
                           to='/crag-subscription'
                           hash='crag-cf-download'
-                          className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+                          className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
                         >
                           <Download aria-hidden='true' className='size-3.5' />
                           下载渠道（GitHub / CF R2）
@@ -871,22 +884,32 @@ export function WrapSamplePage() {
                 </div>
               </div>
             ))}
-            {canEdit && <CodexKernelRow parentBusy={busy} />}
-            <CragGeminiKernelRow
-              canEdit={canEdit}
-              parentBusy={busy}
-              geminiPin={catalog.data?.gemini_pin}
-              remoteVersions={versions.data?.craggemini}
-              versionsFetching={versions.isFetching}
-              versionsError={versions.isError}
-              onOpenVersionMenu={() => {
-                if (versions.isError) void versions.refetch()
-                setVersionMenuOpened(true)
-              }}
-            />
+            {canEdit && (
+              <div id='jump-kernel-codex'>
+                <CodexKernelRow parentBusy={busy} />
+              </div>
+            )}
+            <div id='jump-kernel-gemini'>
+              <CragGeminiKernelRow
+                canEdit={canEdit}
+                parentBusy={busy}
+                geminiPin={catalog.data?.gemini_pin}
+                remoteVersions={versions.data?.craggemini}
+                versionsFetching={versions.isFetching}
+                versionsError={versions.isError}
+                onOpenVersionMenu={() => {
+                  if (versions.isError) void versions.refetch()
+                  setVersionMenuOpened(true)
+                }}
+              />
+            </div>
           </section>
 
-          <section aria-labelledby='kernel-vms-heading' className='space-y-3'>
+          <section
+            id='jump-kernel-vms'
+            aria-labelledby='kernel-vms-heading'
+            className='space-y-3'
+          >
             <div className='flex flex-wrap items-end justify-between gap-3'>
               <div>
                 <h3 id='kernel-vms-heading' className='text-lg font-semibold'>
@@ -1034,9 +1057,9 @@ export function WrapSamplePage() {
                       <div
                         role='row'
                         key={vm.id}
-                        className='grid min-w-0 gap-3 p-4 sm:grid-cols-2 sm:gap-4 xl:grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] xl:items-center xl:px-5'
+                        className='grid min-w-0 gap-3 p-4 max-md:grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-2 sm:gap-4 xl:grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] xl:items-center xl:px-5'
                       >
-                        <div role='cell' className='min-w-0'>
+                        <div role='cell' className='min-w-0 max-md:col-span-2'>
                           <Link
                             to='/vm/$id'
                             params={{ id: vm.id }}
@@ -1113,7 +1136,14 @@ export function WrapSamplePage() {
                             </p>
                           ) : null}
                         </div>
-                        <div role='cell' className='min-w-0 space-y-1.5'>
+                        <div
+                          role='cell'
+                          className={cn(
+                            'min-w-0 space-y-1.5',
+                            (migrationRequired || repairCrag) &&
+                              'max-md:col-span-2'
+                          )}
+                        >
                           <span className='text-sm text-muted-foreground xl:hidden'>
                             安装内核
                           </span>
@@ -1151,7 +1181,7 @@ export function WrapSamplePage() {
                         </div>
                         <div
                           role='cell'
-                          className='flex min-w-0 flex-wrap items-center gap-2 sm:content-center'
+                          className='flex min-w-0 flex-wrap items-center gap-2 max-md:order-last max-md:col-span-2 sm:content-center'
                         >
                           {kernel === 'crag' ? (
                             <>
@@ -1206,7 +1236,11 @@ export function WrapSamplePage() {
                         </div>
                         <div
                           role='cell'
-                          className='flex flex-wrap items-center justify-end gap-2'
+                          className={cn(
+                            'flex flex-wrap items-center justify-end gap-2 max-md:self-end',
+                            (migrationRequired || repairCrag) &&
+                              'max-md:col-span-2'
+                          )}
                         >
                           {migrationRequired ? (
                             <Button

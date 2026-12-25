@@ -375,7 +375,7 @@ pub struct AnthropicQuotaRules {
     pub critical_band: f64,
     #[serde(default = "default_large_cold_uncached_tokens")]
     pub large_cold_uncached_tokens: u64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub fable_requires_max: bool,
     /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
     /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
@@ -401,7 +401,7 @@ impl Default for AnthropicQuotaRules {
             guard_large_cold: true,
             critical_band: default_critical_band(),
             large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
-            fable_requires_max: false,
+            fable_requires_max: true,
             fable_7d_gate: false,
             weekly_split: AnthropicWeeklySplitPolicy::default(),
             daily_session_gate: AnthropicDailySessionGatePolicy::default(),
@@ -547,6 +547,9 @@ impl AnthropicQuotaPolicy {
 /// Per-node quota override layered over `AnthropicQuotaPolicy`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeQuotaOverride {
+    /// Derived from the Claude subscription and seat, independent of the quota tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fable_plan_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_5h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +637,9 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    /// Local topology owner could not obtain a usable host inventory. Never a grant.
+    #[serde(skip)]
+    pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
     #[serde(default)]
@@ -860,6 +866,9 @@ pub struct NodeCapacityConfig {
     pub max_subagents_per_session: Option<u32>,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    /// Requests that sessions returning to this node may run above its limits.
+    #[serde(default)]
+    pub sticky_overflow: u32,
 }
 
 impl Default for NodeCapacityConfig {
@@ -870,6 +879,7 @@ impl Default for NodeCapacityConfig {
             max_primary_sessions: None,
             max_subagents_per_session: None,
             max_rpm: None,
+            sticky_overflow: 0,
         }
     }
 }

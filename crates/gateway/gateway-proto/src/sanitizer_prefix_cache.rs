@@ -26,7 +26,7 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const SANITIZER_DIGEST_ALGO: &str = "sha256_hex16_strip_cache_control";
@@ -323,43 +323,6 @@ pub fn materialize_cached_segment(record: Option<&SegmentRecord>, raw_caller: &V
             reattach_cache_control(cached, raw_caller)
         }
     }
-}
-
-/// Replay a cached segment's recorded telemetry into active sanitizer pass accumulators.
-pub fn replay_cached_segment_telemetry(
-    record: Option<&SegmentRecord>,
-    rules_applied: Option<&mut BTreeSet<String>>,
-    scopes_touched: Option<&mut BTreeSet<String>>,
-    custom_matches: Option<&mut BTreeMap<String, CustomMatchRecord>>,
-) -> usize {
-    let Some(rec) = record else {
-        return 0;
-    };
-    if let Some(rules) = rules_applied {
-        for r in &rec.rules_applied {
-            rules.insert(r.clone());
-        }
-    }
-    if let Some(scopes) = scopes_touched {
-        for s in &rec.scopes_touched {
-            scopes.insert(s.clone());
-        }
-    }
-    if let Some(tracker) = custom_matches {
-        for m in &rec.custom_matches {
-            if let Some(prev) = tracker.get_mut(&m.id) {
-                prev.match_count += m.match_count;
-                for loc in &m.locations {
-                    if !prev.locations.contains(loc) {
-                        prev.locations.push(loc.clone());
-                    }
-                }
-            } else {
-                tracker.insert(m.id.clone(), m.clone());
-            }
-        }
-    }
-    rec.cleaned_count
 }
 
 /// Optional per-call or store-wide capacity & TTL overrides.

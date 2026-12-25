@@ -1,5 +1,5 @@
 //! Claude Code `2.1.337` Native Builder (`CcNativeBuilder`) and upstream SSE event decoder
-//! (`ClaudeUpstreamEventDecoder` / `CcUpstreamEventDecoder`).
+//! (`ClaudeUpstreamEventDecoder`).
 //!
 //! Enforces all CC `2.1.337` capture-verified invariants (#15, #18 C3, #22 Rules 2 & 3):
 //! 1. **Exact 11 top-level JSON keys in wire order**:
@@ -35,15 +35,12 @@ mod protocol;
 mod session_envelope;
 mod system_prompt;
 
-pub use decoder::{CcUpstreamEventDecoder, ClaudeUpstreamEventDecoder};
+pub use decoder::ClaudeUpstreamEventDecoder;
 pub(crate) use headers::inline_tool_betas;
-pub use headers::{
-    build_cc_2_1_337_wire_headers, build_ordered_anthropic_betas,
-    build_ordered_anthropic_betas_full,
-};
+pub use headers::{build_ordered_anthropic_betas, build_ordered_anthropic_betas_full};
 pub use persona_audit::{
     CcPersonaMaskAudit, PERSONA_HIDE_TOKEN_CHAR_DIVISOR, ZERO_CLI_BILLING_INPUT_TOKENS,
-    build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
+    build_cc_persona_mask_audit,
 };
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
@@ -54,7 +51,6 @@ pub(crate) use protocol::{
 pub(crate) use system_prompt::official_cc_model_line;
 pub use system_prompt::{
     CC_2_1_337_SYSTEM_1_SDK, CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY,
-    DEFAULT_CC_ENV_OS_VERSION, build_cc_2_1_337_fixed_system_blocks,
     build_cc_2_1_337_system_3_guidance,
 };
 
@@ -101,6 +97,12 @@ use std::collections::HashSet;
 pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
+
+/// Use the native builder's output reservation for clients without a token limit.
+pub fn native_output_baseline(draft: &AttemptDraft) -> u32 {
+    let (model, _) = strip_1m_model_suffix(draft.effective_model());
+    resolve_cc_max_tokens(&model.to_ascii_lowercase(), None, &draft.params().thinking)
+}
 
 /// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
 /// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,

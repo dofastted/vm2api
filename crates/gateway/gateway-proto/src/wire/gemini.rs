@@ -1545,6 +1545,14 @@ fn parse_gemini_full(
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_gemini_dom(parser, &body, headers)
+}
+
+pub(crate) fn parse_gemini_dom(
+    parser: &GeminiWireParser,
+    body: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let outer_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
@@ -2694,10 +2702,6 @@ impl GeminiStreamEncoder {
 
     pub fn json_array() -> Self {
         Self::new(false)
-    }
-
-    pub fn is_alt_sse(&self) -> bool {
-        self.alt_sse
     }
 
     fn effective_response_id(&mut self) -> String {

@@ -680,6 +680,62 @@ def test_download_retries_transient_error_but_not_digest_mismatch():
         impl.DOWNLOAD_RETRY_DELAYS = orig_delays
 
 
+def test_signed_payload_reuses_only_host_compatible_agy_in_staging_and_current():
+    raw, patched = b"legacy-original", b"legacy-modified"
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.object(gemini_agy_patch, "AGY_UNPATCHED_SHA256", _sha256_hex(raw)),
+        patch.object(gemini_agy_patch, "AGY_PATCHED_SHA256", _sha256_hex(patched)),
+    ):
+        for directory in (".prepare-payload.test", "current"):
+            root = Path(tmp) / directory
+            root.mkdir()
+            agy = root / "agy"
+            manifest = root / "manifest.json"
+            for pinned, actual in ((raw, raw), (raw, patched), (patched, patched)):
+                member = {"name": "agy", "sha256": _sha256_hex(pinned), "size": len(pinned)}
+                manifest.write_text(json.dumps({"schema": 1, "files": [member]}))
+                agy.write_bytes(actual)
+                agy.chmod(0o755)
+                before = agy.stat()
+                for check in (True, False):
+                    result = impl.sync_payload_agy(agy, payload_manifest=manifest, check_only=check)
+                    assert result["ok"] and result["version"] == result["target_version"] == "1.5.9"
+                assert gemini_agy_patch.main([
+                    "status", "--require-verified", "--path", str(agy), "--payload-manifest", str(manifest),
+                ]) == 0
+                assert agy.stat().st_ino == before.st_ino and agy.read_bytes() == actual
+                gemini_agy_patch._check_member(root, member)
+
+
+def test_signed_payload_rejects_unknown_or_incompatible_agy_without_replacement():
+    stock, _, binary, _ = _agy_fixture("1.6.0")
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        _using_pins(stock),
+        patch.object(gemini_agy_patch, "AGY_UNPATCHED_SHA256", _sha256_hex(b"legacy-original")),
+    ):
+        agy = Path(tmp) / "agy"
+        for digest, actual in (
+            ("a" * 64, binary),
+            (gemini_agy_patch.AGY_PATCHED_SHA256, binary),
+            (gemini_agy_patch.AGY_PATCHED_SHA256, b"legacy-original"),
+        ):
+            agy.write_bytes(actual)
+            agy.chmod(0o755)
+            before = agy.stat()
+            member = {"name": "agy", "sha256": digest, "size": len(actual)}
+            manifest = {"schema": 1, "files": [member], "cli_version": "1.6.0"}
+            for check in (True, False):
+                try:
+                    impl.sync_payload_agy(agy, payload_manifest=manifest, check_only=check)
+                except ValueError as error:
+                    assert "agy" in str(error) and "SHA-256" in str(error)
+                else:
+                    raise AssertionError("accepted agy incompatible with the signed manifest")
+                assert agy.stat().st_ino == before.st_ino and agy.read_bytes() == actual
+
+
 def test_payload_driven_upgrade_1527_to_160_stock_on_min_160():
     """Host with agy 1.5.27 + payload manifest (min_agy_version=1.6.0) auto-upgrades to stock 1.6.0."""
     pin_160, archive_160, raw_160, expected_160 = _agy_fixture("1.6.0")
@@ -694,6 +750,7 @@ def test_payload_driven_upgrade_1527_to_160_stock_on_min_160():
         "libagy_bridge.so": b"bridge-0.6.49",
     }
     manifest_obj = {
+        "schema": 1,
         "family": "crag",
         "encrypted": True,
         "software_version": "0.6.49",
@@ -951,6 +1008,25 @@ def load_tests(loader, tests, pattern):
         if name.startswith("test_") and callable(case):
             suite.addTest(unittest.FunctionTestCase(case, description=name))
     return suite
+
+
+def test_malformed_grant_token_is_reported_as_a_grant_error():
+    for token in ("CRAGD1.!!!.AAAA", "CRAGD1.AAAA.!!!", "CRAGD1.AB.AAAA"):
+        data = {"grant": token, "broker_url": "https://dl.vm2api.org"}
+        try:
+            impl._checked_grant(
+                data,
+                host_id="a" * 64,
+                public_key=b"\0" * 32,
+                broker_url="https://dl.vm2api.org",
+                now=0,
+            )
+        except RuntimeError as error:
+            assert str(error) == "invalid artifact download grant", (token, error)
+        except ValueError as error:
+            raise AssertionError(f"{token} reported as {error}") from None
+        else:
+            raise AssertionError(f"{token} accepted")
 
 
 if __name__ == "__main__":

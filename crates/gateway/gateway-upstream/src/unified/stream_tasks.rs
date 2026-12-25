@@ -20,7 +20,7 @@ use super::{
     ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
     UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
     advisor_usage_from_iterations_json, append_collected_blocks_to_items,
-    apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
+    apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
     finalize_gemini_tool_continuation, flatten_headers_lowercase, flush_stream_tail,
@@ -30,6 +30,7 @@ use super::{
 };
 
 pub(super) struct RawSseStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) inflight_guard: UnifiedInflightGuard,
     pub(super) log_engine: Arc<SchedulerEngine>,
@@ -96,6 +97,7 @@ pub(super) struct RawSseStreamTaskArgs {
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
+        history,
         stream_inflight,
         inflight_guard,
         log_engine,
@@ -196,6 +198,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             )
         };
     let mut raw_finish_error_message: Option<String> = None;
+    let mut transport_timed_out = false;
     let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
         (Some(done_outcome), None)
     } else {
@@ -255,7 +258,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                             break;
                         }
                     }
-                    Ok(Some(Err(_))) => {
+                    Ok(Some(Err(err))) => {
+                        transport_timed_out = err.kind.as_error_class() == ErrorClass::Timeout;
                         truncated = true;
                         break;
                     }
@@ -379,6 +383,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         saw_refusal,
         raw_stop_details_category,
         stream_err_class,
+        stream_err_type,
+        stream_err_message,
         observed_service_tier,
     ) = if let Some(ref out) = outcome {
         (
@@ -396,6 +402,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
             out.stop_details_category.clone(),
             out.error_class,
+            out.error_type.as_deref().map(str::to_owned),
+            out.error_message.clone(),
             out.service_tier.as_deref().map(str::to_owned),
         )
     } else {
@@ -411,20 +419,36 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .as_deref()
                 .map(CompactString::from),
             None,
+            None,
+            None,
             telemetry.observed_service_tier.clone(),
         )
     };
+    let mid_stream_verdict = stream_err_message
+        .as_deref()
+        .filter(|_| {
+            gateway_proto::sse_error_type_allows_policy_refusal(
+                stream_err_type.as_deref().unwrap_or(""),
+            )
+        })
+        .and_then(|msg| classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None))
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal =
+        stream_err_class == Some(ErrorClass::Refusal) || mid_stream_verdict.is_some();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal || (truncated && saw_refusal && !transport_timed_out);
     if !truncated
         && stream_err_class.is_none()
         && let Some(read) = pending_read
     {
         read.finish(usage);
     }
+    let raw_history_usage = usage;
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
 
-    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
+    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal || mid_stream_refusal) {
         let refusal_marker = if raw_stop_details_category
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
@@ -433,20 +457,38 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         } else {
             "refusal"
         };
+        let refusal_http_status = if mid_stream_refusal && !saw_refusal {
+            400
+        } else {
+            200
+        };
+        let refusal_err_code = mid_stream_refusal
+            .then_some(stream_err_type.as_deref())
+            .flatten();
+        let refusal_err_msg = if mid_stream_refusal {
+            stream_err_message.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        let refusal_stop_reason = saw_refusal.then_some(refusal_marker);
         let recorded_ban = pre_dispatch
             .record_upstream_400_refusal_or_session_ban(
                 &risk_principal,
                 ctx_clone.request_id.as_str(),
-                200,
-                None,
-                "",
-                Some(refusal_marker),
+                refusal_http_status,
+                refusal_err_code,
+                refusal_err_msg,
+                refusal_stop_reason,
             )
             .await
             .ok()
             .flatten();
         {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
+                || mid_stream_verdict
+                    .as_ref()
+                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
+            let allow_device_ban = !is_reasoning_extraction
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -455,10 +497,10 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     inbound_json: refusal_body,
                     headers: &refusal_hdrs,
                     request_id: ctx_clone.request_id.as_str(),
-                    http_status: 200,
-                    error_code: None,
-                    error_message: "",
-                    stop_reason: Some(refusal_marker),
+                    http_status: refusal_http_status,
+                    error_code: refusal_err_code,
+                    error_message: refusal_err_msg,
+                    stop_reason: refusal_stop_reason,
                     device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
                         && allow_device_ban,
                     is_auto_mode_classifier: false,
@@ -470,12 +512,23 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
+        let release_err_class = if ended_as_refusal {
+            ErrorClass::Refusal
+        } else {
+            stream_err_class.unwrap_or(ErrorClass::Server5xx)
+        };
         let _ = lease_guard.release_failure(
-            ReleaseOutcome::Error,
+            if release_err_class == ErrorClass::Timeout {
+                ReleaseOutcome::Timeout
+            } else {
+                ReleaseOutcome::Error
+            },
             FailureReport {
-                http_status: 502,
-                error_class: stream_err_class.unwrap_or(ErrorClass::Server5xx),
-                error_message: raw_finish_error_message,
+                http_status: if ended_as_refusal { 400 } else { 502 },
+                error_class: release_err_class,
+                error_message: stream_err_message
+                    .clone()
+                    .or(raw_finish_error_message.clone()),
                 quota_headers: quota_hdrs,
                 exit_id,
                 ..FailureReport::default()
@@ -497,6 +550,11 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ticket) = history
+        {
+            ticket.commit(raw_history_usage);
+        }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
 
@@ -532,14 +590,31 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .as_ref()
         .and_then(|o| o.stop_reason.as_deref())
         .map(str::to_owned)
-        .or(telemetry.observed_stop_reason);
-    let final_state = if truncated || stream_err_class.is_some() {
+        .or(telemetry.observed_stop_reason)
+        .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+    let final_state = if ended_as_refusal {
+        "refusal"
+    } else if truncated || stream_err_class.is_some() {
         "incomplete"
     } else {
         "verified"
     };
-    let error_code = if truncated || stream_err_class.is_some() {
-        Some("upstream_stream_error".to_owned())
+    let error_code = if ended_as_refusal {
+        stream_err_type.or_else(|| Some("refusal".to_owned()))
+    } else if truncated || stream_err_class.is_some() {
+        Some(
+            if stream_err_class == Some(ErrorClass::Timeout) {
+                "stream_timeout"
+            } else {
+                "upstream_stream_error"
+            }
+            .to_owned(),
+        )
+    } else {
+        None
+    };
+    let error_message = if mid_stream_refusal || truncated || stream_err_class.is_some() {
+        stream_err_message.or(raw_finish_error_message)
     } else {
         None
     };
@@ -610,6 +685,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
             final_state,
             error_code,
+            error_message,
             upstream_service_tier: raw_upstream_service_tier,
             log_cfg,
             outbound_capture: raw_outbound_capture,
@@ -623,6 +699,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
 }
 
 pub(super) struct DecodedStreamTaskArgs {
+    pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) up_stream: UnifiedRawStream,
     pub(super) inflight_guard: UnifiedInflightGuard,
@@ -1002,6 +1079,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
 
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
+        history,
         stream_inflight,
         up_stream,
         inflight_guard,
@@ -1223,6 +1301,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             tap.push_bytes(&frozen);
         }
         if tx.send(frozen).await.is_err() {
+            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1264,7 +1344,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     &stream_continuation_call_ids,
                 );
             }
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .responses_tier()
                 .or_else(|| decoder.upstream_service_tier())
@@ -1328,6 +1407,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 DecodedReadSignal::ClientCancelled | DecodedReadSignal::DownstreamClosed => {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
+                    // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     drain_codex_on_cancel(
                         CodexCancelDrainCtx {
                             up_stream: &mut up_stream,
@@ -1367,7 +1448,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             &stream_continuation_call_ids,
                         );
                     }
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                     let cancel_up_tier = decoder
                         .responses_tier()
                         .or_else(|| decoder.upstream_service_tier())
@@ -1409,6 +1489,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             {
                                 truncated = true;
                                 break;
+                            }
+                            // A search may publish its second billable step after thinking has
+                            // started. Keep pending cross-frame matches and replace the estimate.
+                            if ev_name.as_deref() == Some("kin_prompt_mask")
+                                && let Some((hide, mask)) =
+                                    super::response_stream::kernel_prompt_audit(&decoder)
+                            {
+                                mask_state.hide_cfg = hide.cloned();
+                                mask_state.mask_cfg = mask.cloned();
                             }
                         }
                     } else if decoder.is_gemini() {
@@ -1484,6 +1573,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            // The slot is free as soon as the client is gone. Only the final usage is still awaited.
+                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1526,7 +1617,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                     &stream_continuation_call_ids,
                                 );
                             }
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
                                 cancel_usage.output_tokens = usage.output_tokens;
@@ -1716,6 +1806,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     {
         read.finish(mask_state.raw_usage);
     }
+    let raw_history_usage = mask_state.raw_usage;
     let mut billed_usage = mask_state.into_billed_usage();
     if limiter_triggered && usage.output_tokens.is_some() {
         billed_usage.output_tokens = usage.output_tokens;
@@ -1779,7 +1870,34 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal) {
+    let mid_stream_verdict = stream_error
+        .as_ref()
+        .filter(|err| {
+            // Decoders prefer `error.code` over `error.type`; an `invalid_request_error` type then
+            // only survives as status 400.
+            err.status == 400
+                || gateway_proto::sse_error_type_allows_policy_refusal(err.code.as_str())
+        })
+        .and_then(|err| {
+            classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
+        })
+        .filter(|v| v.is_policy_refusal);
+    let mid_stream_refusal = mid_stream_verdict.is_some();
+    // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
+    saw_refusal |= truncated && decoder.has_pending_refusal();
+    // A refused stream cut off without an error frame is still a refusal, not an account fault.
+    let ended_as_refusal = mid_stream_refusal
+        || (truncated
+            && saw_refusal
+            && !saw_error_event
+            && transport_error.is_none_or(|k| k.as_error_class() != ErrorClass::Timeout));
+    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
+    let stream_error_message = stream_error
+        .as_ref()
+        .map(|error| error.message.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(risk_platform) = risk_platform.filter(|_| saw_refusal || mid_stream_refusal) {
         let refusal_marker = if decoder
             .stop_details_category()
             .as_deref()
@@ -1793,20 +1911,38 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         } else {
             "refusal"
         };
+        let refusal_http_status = if mid_stream_refusal && !saw_refusal {
+            400
+        } else {
+            200
+        };
+        let refusal_err_code = mid_stream_refusal
+            .then_some(stream_error_code.as_deref())
+            .flatten();
+        let refusal_err_msg = if mid_stream_refusal {
+            stream_error_message.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        let refusal_stop_reason = saw_refusal.then_some(refusal_marker);
         let recorded_ban = pre_dispatch
             .record_upstream_400_refusal_or_session_ban(
                 &risk_principal,
                 ctx_clone.request_id.as_str(),
-                200,
-                None,
-                "",
-                Some(refusal_marker),
+                refusal_http_status,
+                refusal_err_code,
+                refusal_err_msg,
+                refusal_stop_reason,
             )
             .await
             .ok()
             .flatten();
         {
-            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+            let is_reasoning_extraction = refusal_marker == "refusal:reasoning_extraction"
+                || mid_stream_verdict
+                    .as_ref()
+                    .is_some_and(|v| v.reason == "upstream:reasoning_extraction");
+            let allow_device_ban = !is_reasoning_extraction
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_json.as_deref().unwrap_or(&Value::Null);
             let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
@@ -1815,10 +1951,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     inbound_json: refusal_body,
                     headers: &refusal_hdrs,
                     request_id: ctx_clone.request_id.as_str(),
-                    http_status: 200,
-                    error_code: None,
-                    error_message: "",
-                    stop_reason: Some(refusal_marker),
+                    http_status: refusal_http_status,
+                    error_code: refusal_err_code,
+                    error_message: refusal_err_msg,
+                    stop_reason: refusal_stop_reason,
                     device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
                         && allow_device_ban,
                     is_auto_mode_classifier: false,
@@ -1828,20 +1964,34 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
     }
 
-    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        // A late 401/403 still carries account or proxy evidence, even though
-        // downstream output has committed and the turn cannot be replayed.
-        let failure = if let Some(error) = stream_error.filter(|error| {
-            target_channel == TargetChannel::GeminiCrag && matches!(error.status, 401 | 403)
-        }) {
-            super::PendingAttemptFailure::from_gemini_canonical(
-                error,
-                quota_hdrs,
+        let failure = if ended_as_refusal {
+            FailureReport {
+                http_status: 400,
+                error_class: ErrorClass::Refusal,
+                error_message: stream_error_message.clone(),
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            }
+        } else if is_committed_gemini_stream_channel(target_channel) {
+            classify_committed_gemini_stream_failure(
+                stream_error,
                 decoder.gemini_last_error_json(),
+                transport_error,
+                quota_hdrs,
+                exit_id,
             )
-            .to_failure_report(exit_id)
+        } else if target_channel == TargetChannel::CodexOAuth
+            && let Some(error) = stream_error
+            && matches!(error.status, 400 | 413 | 415 | 422)
+        {
+            // Input validation belongs to the request regardless of the downstream UA.
+            // Use the same account-specific exceptions as the pre-commit and collected paths.
+            super::PendingAttemptFailure::from_canonical(error, quota_hdrs, false)
+                .with_codex_account_model_unsupported(target_channel)
+                .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(
@@ -1856,7 +2006,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             report.exit_id = exit_id;
             report
         };
-        let _ = lease_guard.release_failure(ReleaseOutcome::Error, failure, None);
+        let outcome = if failure.error_class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        };
+        let _ = lease_guard.release_failure(outcome, failure, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -1869,6 +2024,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &outbound_epoch_str,
                 mid,
             );
+        }
+        if !limiter_triggered && let Some(ticket) = history {
+            ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
             release_ttft_from_first_token(hop_first_token_ms),
@@ -1885,11 +2043,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .clone()
         .or(req_service_tier_conv);
     let total_ms = started_at.elapsed().as_millis() as i64;
-    let (final_state, error_code) = committed_stream_log_outcome(
-        truncated || saw_error_event,
-        transport_error,
-        stream_error_code.as_deref(),
-    );
+    let (final_state, error_code) = if ended_as_refusal {
+        (
+            "refusal",
+            stream_error_code
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| Some("refusal".to_owned())),
+        )
+    } else {
+        committed_stream_log_outcome(
+            truncated || saw_error_event,
+            transport_error,
+            stream_error_code.as_deref(),
+        )
+    };
+    let observed_stop_reason =
+        observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
             clear_gemini_continuation_ids(
@@ -1986,6 +2156,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
                     final_state,
                     error_code,
+                    error_message: stream_error_message,
                     upstream_service_tier: decoder
                         .responses_tier()
                         .map(|s| s.to_string())
@@ -2040,6 +2211,40 @@ fn is_codex_responses_stream(
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(gateway_proto::should_use_codex_responses_keepalive)
+}
+
+fn is_committed_gemini_stream_channel(channel: TargetChannel) -> bool {
+    matches!(
+        channel,
+        TargetChannel::GeminiCrag
+            | TargetChannel::GoogleAiPlan
+            | TargetChannel::ApiDirect(super::WireProtocol::Gemini)
+    )
+}
+
+fn classify_committed_gemini_stream_failure(
+    stream_error: Option<gateway_ir::CanonicalStreamError>,
+    last_error_json: Option<&str>,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    quota_headers: Option<QuotaHeaders>,
+    exit_id: Option<String>,
+) -> FailureReport {
+    match stream_error {
+        Some(error) if error.code.as_str() != "truncated_stream" => {
+            super::PendingAttemptFailure::from_gemini_canonical(
+                error,
+                quota_headers,
+                last_error_json,
+            )
+            .to_failure_report(exit_id)
+        }
+        _ => {
+            let mut report = decoded_stream_failure(true, transport, None);
+            report.quota_headers = quota_headers;
+            report.exit_id = exit_id;
+            report
+        }
+    }
 }
 
 // A committed Codex stream can end without a terminal frame. A lost stream
@@ -2171,6 +2376,146 @@ mod decoded_failure_tests {
             assert_eq!(report.retry_after_sec, None);
         }
         assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
+
+    #[test]
+    fn committed_gemini_stream_errors_and_truncations_avoid_spurious_502_bans() {
+        let late_503 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAVAILABLE"),
+                message: "The service is currently unavailable.".to_owned(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_503.error_class, ErrorClass::Overloaded529);
+        assert_eq!(late_503.http_status, 503);
+
+        let late_403 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("PERMISSION_DENIED"),
+                message: "Verify your account to continue.".to_owned(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1"}}]}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_403.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_403.error_signature.as_deref(),
+            Some("gemini_account_verification_required")
+        );
+        assert_eq!(
+            late_403.action_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?sarp=1")
+        );
+
+        let late_401 = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("UNAUTHENTICATED"),
+                message: "Request had invalid authentication credentials.".to_owned(),
+                status: 401,
+                retryable: false,
+                is_context_length_exceeded: false,
+            }),
+            Some(
+                r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Request had invalid authentication credentials."}}"#,
+            ),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_401.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            late_401.error_signature.as_deref(),
+            Some("gemini_auth_failed")
+        );
+
+        let idle_timeout =
+            classify_committed_gemini_stream_failure(None, None, Some(IdleTimeout), None, None);
+        assert_eq!(idle_timeout.error_class, ErrorClass::Timeout);
+
+        let reset =
+            classify_committed_gemini_stream_failure(None, None, Some(StreamReset), None, None);
+        assert_eq!(reset.error_class, ErrorClass::Transport);
+        assert_eq!(reset.retry_after_sec, Some(0));
+
+        let clean_eof = classify_committed_gemini_stream_failure(None, None, None, None, None);
+        assert_eq!(clean_eof.error_class, ErrorClass::RequestProtocol);
+
+        for channel in [
+            TargetChannel::GeminiCrag,
+            TargetChannel::ApiDirect(super::super::WireProtocol::Gemini),
+            TargetChannel::GoogleAiPlan,
+        ] {
+            assert!(is_committed_gemini_stream_channel(channel));
+        }
+        assert!(!is_committed_gemini_stream_channel(
+            TargetChannel::CcNativeCrag
+        ));
+
+        let truncated_stream_err = gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("truncated_stream"),
+            message: "Google stream ended before interaction.completed".to_owned(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let trunc_clean = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(trunc_clean.error_class, ErrorClass::RequestProtocol);
+
+        let trunc_idle = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err.clone()),
+            None,
+            Some(IdleTimeout),
+            None,
+            None,
+        );
+        assert_eq!(trunc_idle.error_class, ErrorClass::Timeout);
+
+        let trunc_reset = classify_committed_gemini_stream_failure(
+            Some(truncated_stream_err),
+            None,
+            Some(StreamReset),
+            None,
+            None,
+        );
+        assert_eq!(trunc_reset.error_class, ErrorClass::Transport);
+        assert_eq!(trunc_reset.retry_after_sec, Some(0));
+
+        let late_502_generic = classify_committed_gemini_stream_failure(
+            Some(gateway_ir::CanonicalStreamError {
+                code: CompactString::const_new("internal_error"),
+                message: "Unexpected backend failure".to_owned(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(late_502_generic.error_class, ErrorClass::Server5xx);
     }
 }
 

@@ -10,10 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-aes-gcm.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
-base64.workspace = true
 chrono.workspace = true
 compact_str.workspace = true
 dashmap.workspace = true
@@ -25,7 +23,6 @@ notify.workspace = true
 parking_lot.workspace = true
 redis.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 scheduler-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,5 +34,6 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+vm2-core.workspace = true
 vm2-schedcfg.workspace = true
 webpki-roots.workspace = true

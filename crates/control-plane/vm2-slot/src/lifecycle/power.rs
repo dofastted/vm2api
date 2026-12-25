@@ -102,6 +102,20 @@ pub fn exit_error(e: ControlError) -> StepError {
     }
 }
 
+fn manual_boot_error(mut error: StepError, internal: bool) -> StepError {
+    let reason = match error.code.as_str() {
+        "proxy_unavailable" => "绑定的代理不可用，请检查或重新绑定代理",
+        "proxy_required" => "缺少可用的代理，请先绑定代理",
+        _ => return error,
+    };
+    error.message = if internal {
+        format!("{reason}（{}）", error.message)
+    } else {
+        format!("{reason}，详情请联系管理员查看")
+    };
+    error
+}
+
 /// Keys of the runtime object that changed between two snapshots
 /// (`isDeepStrictEqual` per key, insertion order of `new Set([...a, ...b])`).
 fn runtime_keys(a: &JsObject, b: &JsObject) -> Vec<String> {
@@ -134,8 +148,17 @@ impl SlotLifecycle {
         bind_subscription: bool,
         pinned_image_id: Option<String>,
     ) -> Result<PoweredOn, StepError> {
-        self.power_on_checked(id, by, bind_subscription, pinned_image_id, None)
+        self.power_on_checked(id, by, bind_subscription, pinned_image_id, None, false)
             .await
+    }
+
+    /// [`Self::power_on`] with a forced container rebuild (slot maintenance).
+    pub(crate) async fn power_on_rebuilt(
+        &self,
+        id: &str,
+        by: StartBy,
+    ) -> Result<PoweredOn, StepError> {
+        self.power_on_checked(id, by, false, None, None, true).await
     }
 
     async fn power_on_checked(
@@ -145,6 +168,7 @@ impl SlotLifecycle {
         bind_subscription: bool,
         pinned_image_id: Option<String>,
         recovery: Option<&JsObject>,
+        recreate: bool,
     ) -> Result<PoweredOn, StepError> {
         let vm = self
             .read(id)
@@ -191,7 +215,7 @@ impl SlotLifecycle {
             .start_ready(
                 &vm,
                 StartOpts {
-                    recreate: false,
+                    recreate,
                     bind_subscription,
                     by: "power_on",
                     pinned_image_id,
@@ -402,6 +426,34 @@ impl SlotLifecycle {
         })
     }
 
+    fn check_boot_exit(&self, id: &str, vm: &JsObject) -> Result<(), StepError> {
+        let owner = vm
+            .get("owner_user_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        self.deps
+            .exit
+            .check_boot(id, owner.as_deref())
+            .map_err(exit_error)
+    }
+
+    pub(super) fn check_boot_before_stop(
+        &self,
+        id: &str,
+        vm: &JsObject,
+        bind_subscription: bool,
+    ) -> Result<(), StepError> {
+        let value = JsValue::Object(vm.clone());
+        if !is_kvm_runtime(&value) && !is_host_runtime(&value) {
+            self.deps.runtime.validate_machine(vm)?;
+        }
+        // Runtime admission can bind a missing CRAG license during an authorized restart.
+        if !bind_subscription && !is_codex_vm(&value) {
+            self.deps.runtime.check_crag_license(vm)?;
+        }
+        self.check_boot_exit(id, vm)
+    }
+
     /// `POST /vms/:id/restart` (afo/integration-ext.mjs:610-690): stop, record 关机
     /// (`status: stopped`, runtime stopped, `schedule_off` reason `stopped` unless already
     /// manually off), then `powerOnSlot({ by: 'restart' })` and release the kernel-install safety
@@ -414,6 +466,8 @@ impl SlotLifecycle {
         let existing = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        self.check_boot_before_stop(id, &existing, bind_subscription)
+            .map_err(|e| manual_boot_error(e, false))?;
         let halt = self.deps.runtime.stop(&existing).await;
         if !halt.ok {
             return Err(StepError::new(
@@ -475,12 +529,14 @@ impl SlotLifecycle {
     ///
     /// * re-read the record; not recorded `running` (an operator stop got in first) → 409
     ///   `revive_not_running`, nothing touched (same rule as H11-WDSTALE);
+    /// * run the same read-only boot check as maintenance. If it refuses, keep the VM running
+    ///   and return the original error so the watchdog can log it and retry later;
     /// * runtime stop (fails → 500 `runtime_stop_failed`). Unlike [`Self::restart_route`] the record
     ///   is not marked `stopped` and `schedule_off` is left alone;
     /// * `power_on(StartBy::Auto)`: the exit port's `boot(BootKind::Revive)` keeps the bound exit or
     ///   refuses the boot, never rebinds; on success the kernel-install safety hold is released
     ///   like a start;
-    /// * a failed power-on leaves the slot 不可调度 `runtime_start_failed` (detail: the boot's code)
+    /// * a failed check or power-on leaves the slot 不可调度 `runtime_start_failed` (detail: error code)
     ///   unless it already carries a reason, so no traffic goes to a dead slot; the watchdog's
     ///   healthy branch lifts that lock once the kernel answers again (`STALE_RUNTIME_LOCK_MS`).
     pub(crate) async fn reboot_route(&self, id: &str) -> Result<Done, StepError> {
@@ -496,6 +552,10 @@ impl SlotLifecycle {
                 &format!("slot is recorded {now:?}; automatic reboot skipped"),
             ));
         };
+        if let Err(e) = self.maintain_boot_check(id) {
+            self.mark_reboot_failure(id, &e.code).await;
+            return Err(e);
+        }
         let halt = self.deps.runtime.stop(&existing).await;
         if !halt.ok {
             return Err(StepError::new(
@@ -517,26 +577,30 @@ impl SlotLifecycle {
                 })
             }
             Err(e) => {
-                let now = self.now();
-                let mut detail = JsObject::new();
-                detail.set("code", e.code.as_str());
-                self.patch(id, |record| {
-                    migrate_schedule_record(record);
-                    if record.get("unschedulable").is_some_and(JsValue::truthy) {
-                        return Patch::Skip;
-                    }
-                    let _ = apply_unschedulable(
-                        record,
-                        "runtime_start_failed",
-                        Some(JsValue::Object(detail)),
-                        now,
-                    );
-                    Patch::Mutated
-                })
-                .await;
+                self.mark_reboot_failure(id, &e.code).await;
                 Err(e)
             }
         }
+    }
+
+    async fn mark_reboot_failure(&self, id: &str, code: &str) {
+        let now = self.now();
+        let mut detail = JsObject::new();
+        detail.set("code", code);
+        self.patch(id, |record| {
+            migrate_schedule_record(record);
+            if record.get("unschedulable").is_some_and(JsValue::truthy) {
+                return Patch::Skip;
+            }
+            let _ = apply_unschedulable(
+                record,
+                "runtime_start_failed",
+                Some(JsValue::Object(detail)),
+                now,
+            );
+            Patch::Mutated
+        })
+        .await;
     }
 
     /// `POST /vms/:id/reload` — the execution layer rewrites worker/kernel
@@ -630,6 +694,8 @@ impl SlotLifecycle {
                 return Err(e);
             }
         }
+        self.check_boot_exit(id, &vm)
+            .map_err(|e| manual_boot_error(e, internal))?;
         let hooks = RecoverHooks {
             keep_unschedulable,
             before_stop,
@@ -902,7 +968,7 @@ impl SlotLifecycle {
         );
         if proceed {
             let r = match self
-                .power_on_checked(id, StartBy::Auto, false, None, recovery)
+                .power_on_checked(id, StartBy::Auto, false, None, recovery, false)
                 .await
             {
                 Err(e) if e.code == "account_changed" => return Err(e),

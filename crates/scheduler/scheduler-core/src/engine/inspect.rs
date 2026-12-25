@@ -61,7 +61,9 @@ impl SchedulerEngine {
         };
         std::array::from_fn(|i| CodexPanelSample {
             // A promotion can replace a passive reading without adding a new traffic sample.
-            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            used: st.quota_reading_sampled_ms[i]
+                .filter(|_| i != 0 || !st.codex_5h_absent)
+                .map(|at| (used[i], at)),
             reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
             used_pending: pending(i),
             reset_pending: pending(i + 3),

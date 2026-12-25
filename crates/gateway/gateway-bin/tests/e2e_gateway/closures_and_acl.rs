@@ -9,8 +9,8 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
-    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
     CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink, hmac_sha256_hex,
@@ -35,7 +35,7 @@ use tower::ServiceExt;
 
 pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_raw_sse_e2e()
  {
-    use gateway_bin::{DataplanePlatforms, GatewayRateLimiter};
+    use gateway_bin::GatewayRateLimiter;
     use gateway_store::{AuthStoreConfig, GatewayAuthStore, sha256_hex};
 
     let Some(pg) = TestPg::open("mode_all_par").await else {
@@ -122,7 +122,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let raw_managed_key = "sk-managed-parity-key";
     let raw_master_key = "sk-master-parity-key";
@@ -133,9 +133,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_managed_key, &format!("http://{ant_addr}")).await;
@@ -250,14 +248,8 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     // Explicit rate cap = 2, slow refill -> caps Panel & explicit Master Key, while managed key follows panel limits.
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(dp),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all())
-    .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(dp))
+        .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
     let app = build_gateway_router(state);
 
     // 1) `/v1/messages/count_tokens` MUST return 404 when `routing.compatibility.count_tokens` is `false`!
@@ -459,7 +451,6 @@ pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
         data_dir: tmp.path.join("data"),
         routing_file: tmp.path.join("routing.json"),
         database_url: Some(pg.url.clone()),
-        manage_node: false,
         ..Default::default()
     };
     apply_migrations(
@@ -565,8 +556,6 @@ pub(crate) async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -640,7 +629,7 @@ pub(crate) async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_
 /// real HTTP `/v1/messages` + `/v1/responses` + `gemini-4-carbon` 3x OAuth billing and DB persistence.
 #[cfg(unix)]
 pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
-    use gateway_bin::{DataplanePlatforms, refresh_price_catalog_from_db};
+    use gateway_bin::refresh_price_catalog_from_db;
     use gateway_upstream::{PricingChannelContext, UnifiedPricingInput};
 
     let Some(pg) = TestPg::open("closure_1_3").await else {
@@ -692,8 +681,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -837,13 +825,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     let resp = app
@@ -987,8 +969,6 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         ..Default::default()
     };
 
@@ -1137,7 +1117,6 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
     let handover = HandoverCoordinator::new(GatewayRole::Leader, None);
     handover
         .finalize_sigterm_with_persistence(
-            None,
             Some(&wired1.dataplane.log_sink),
             Some(&wired1.store.auth),
             Some(&engine1),
@@ -1194,10 +1173,9 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
 
 /// Closure 1.5 E2E: `POST /v1/agent/sessions` routed natively in Rust `proxy.rs`, remapping
 /// `session_id` back to `public_session_id`, billing terminal `result` usage into PostgreSQL,
-/// firing `/internal/v1/cancel` on client disconnect, and falling back to Node in `DataplaneMode::Off`.
+/// and firing `/internal/v1/cancel` on client disconnect.
 #[cfg(unix)]
 pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() {
-    use gateway_bin::DataplanePlatforms;
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
     use gateway_store::VmRuntimeRecord;
     use gateway_upstream::{AgentSessionClient, CragUdsClient};
@@ -1240,11 +1218,66 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         let app = Router::new()
             .route(
                 "/internal/v1/agent/sessions",
-                post(|Json(body): Json<Value>| async move {
+                post(|wire: Bytes| async move {
+                    let body: Value = serde_json::from_slice(&wire).unwrap();
                     let kernel_sid = body["session_id"]
                         .as_str()
                         .unwrap_or("ks_unknown")
                         .to_owned();
+                    if let Some(text) = body["prompt"]
+                        .as_str()
+                        .and_then(|v| v.strip_prefix("fail:"))
+                    {
+                        let error = json!({
+                            "type":"result", "subtype":"error_during_execution",
+                            "result":text, "session_id":kernel_sid
+                        });
+                        return axum::response::Response::builder()
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(Body::from(format!("{error}\n")))
+                            .unwrap();
+                    }
+                    if let Some(text) = body["prompt"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("echo:"))
+                    {
+                        let masked = text.contains("REDACT");
+                        if !masked {
+                            let expected = json!({
+                                "model":"claude-sonnet-4-6", "session_id":kernel_sid,
+                                "prompt":"echo:native-private", "stream":body["stream"],
+                                "request_id":body["request_id"]
+                            });
+                            assert_eq!(wire, serde_json::to_vec(&expected).unwrap());
+                        }
+                        let result = json!({
+                            "type":"result", "subtype":"success", "session_id":kernel_sid,
+                            "model":"claude-sonnet-4-6", "result":text, "masked":masked,
+                            "usage":{"input_tokens":1,"output_tokens":1}
+                        });
+                        if body["stream"] == false {
+                            return axum::response::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(result.to_string()))
+                                .unwrap();
+                        }
+                        let (first, second) = text.split_at(5);
+                        let mut frames = String::new();
+                        for part in [first, second, "["] {
+                            let frame = json!({"type":"stream_event","event":{
+                                "type":"content_block_delta", "index":0,
+                                "delta":{"type":"text_delta","text":part}
+                            }});
+                            frames.push_str(&format!("{frame}\n"));
+                        }
+                        frames.push_str(&format!("{result}\n"));
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(Body::from(frames))
+                            .unwrap();
+                    }
                     let slow = body["prompt"].as_str() == Some("slow_disconnect");
                     if slow {
                         let slow_stream = stream::unfold(kernel_sid, |sid| async move {
@@ -1344,17 +1377,6 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     )
     .unwrap();
 
-    // Mock Node fallback server for `DataplaneMode::Off` check
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let app = Router::new().route(
-            "/v1/agent/sessions",
-            post(|| async move { Json(json!({ "fallback": "node_agent_sessions" })) }),
-        );
-        let _ = axum::serve(node_listener, app).await;
-    });
-
     let raw_key = "sk-e2e-agent-1-5";
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let cfg = GatewayConfig {
@@ -1364,10 +1386,8 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
         // The test hand-feeds the topology via `engine.bootstrap` below (legacy Node owner path).
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
@@ -1448,13 +1468,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     );
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        node_addr.to_string(),
-        Some(dp.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(dp.clone()));
     let app = build_gateway_router(state);
 
     // 1. Streaming happy path + session_id rewrite + billing
@@ -1508,7 +1522,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     wired
         .store
         .logs
-        .drain(Duration::from_secs(3))
+        .flush_pending(Duration::from_secs(3))
         .await
         .unwrap();
     wired
@@ -1538,6 +1552,7 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
 
     // 2. Client disconnect mid-stream triggers `/internal/v1/cancel` and releases lease!
     let slow_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1567,32 +1582,109 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
     );
     assert_eq!(engine.health().active_leases, 0);
 
-    // 3. `DataplaneMode::Off` falls back cleanly to hosted Node
-    let off_state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Off,
-        node_addr.to_string(),
-        Some(dp),
-    );
-    let off_resp = build_gateway_router(off_state)
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/agent/sessions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"prompt":"fallback"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(off_resp.status(), StatusCode::OK);
-    let off_json: Value =
-        serde_json::from_slice(&off_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(off_json["fallback"], "node_agent_sessions");
+    // The same UDS kernel echoes whatever the authenticated proxy sent. The
+    // indicator comes from the kernel, before the gateway restores the reply.
+    for vendor in ["google", "openai", "anthropic", "unconfigured"] {
+        let mut policy = json!({"logging":{"mode":"debug"}});
+        vm2_core::routing::vendors::migrate(&mut policy).unwrap();
+        if vendor == "unconfigured" {
+            policy["vendors"]["anthropic"]["redaction"] =
+                json!({"enabled":true,"unconfigured":true});
+        } else {
+            policy["vendors"][vendor]["redaction"] =
+                json!({"enabled":true,"words":["native-private"]});
+        }
+        fs::write(&cfg.routing_file, policy.to_string()).unwrap();
+        wired.store.runtime_view.reload_routing_now();
+        for (stream, failure) in [(false, false), (true, false), (true, true)] {
+            if failure && vendor != "anthropic" {
+                continue;
+            }
+            let prompt = if failure {
+                "fail:native-private"
+            } else {
+                "echo:native-private"
+            };
+            let req = json!({
+                "model":"claude-sonnet-4-6", "session_id":"pub-echo",
+                "prompt":prompt, "stream":stream
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/agent/sessions")
+                        .header("x-api-key", raw_key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let ingress = response.headers()["x-kin-ingress-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            if vendor == "unconfigured" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(text.contains("redaction_failed_closed"));
+                assert!(!text.contains("native-private"));
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{text}");
+            if vendor == "anthropic" {
+                wired
+                    .store
+                    .logs
+                    .flush_pending(Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                let client = pg.pool.get().await.unwrap();
+                let row = client
+                    .query_one(
+                        "SELECT d.record_json, row_to_json(u)::text FROM request_log_debug d
+                         JOIN usage_logs u USING(request_id) WHERE d.request_id=$1",
+                        &[&ingress],
+                    )
+                    .await
+                    .unwrap();
+                let debug: String = row.get(0);
+                let usage: String = row.get(1);
+                assert!(debug.contains("REDACT"));
+                assert!(!debug.contains("native-private"));
+                assert!(!usage.contains("native-private"));
+            }
+            if failure {
+                assert!(text.contains("error_during_execution") && text.contains("REDACT"));
+                assert!(!text.contains("native-private"));
+                continue;
+            }
+            assert!(!text.contains("REDACT"));
+            let frames: Vec<Value> = text
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let last = frames.last().unwrap();
+            assert_eq!(last["masked"], vendor == "anthropic", "{text}");
+            assert_eq!(last["result"], "native-private");
+            if stream {
+                let joined: String = frames
+                    .iter()
+                    .filter_map(|v| v.pointer("/event/delta/text").and_then(Value::as_str))
+                    .collect();
+                assert_eq!(joined, "native-private[");
+            }
+        }
+    }
+    fs::write(&cfg.routing_file, "{}").unwrap();
+    wired.store.runtime_view.reload_routing_now();
 
     wired.stop_background_jobs();
     uds_task.abort();
-    node_task.abort();
     drop(wired);
     pg.cleanup().await;
 }
@@ -1602,8 +1694,6 @@ pub(crate) async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fall
 /// atomic `api_keys` sliding window usage without clobbering.
 #[cfg(unix)]
 pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
-    use gateway_bin::DataplanePlatforms;
-
     let Some(pg) = TestPg::open("closure_1_6").await else {
         return;
     };
@@ -1671,8 +1761,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
 
@@ -1824,13 +1913,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     // 1. Success request with metadata.user_id session -> session_snapshot + lifecycle + atomic window
@@ -1962,7 +2045,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
 
 #[cfg(unix)]
 pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
-    use gateway_bin::{DataplanePlatforms, sync_runtime_vm_telemetry};
+    use gateway_bin::sync_runtime_vm_telemetry;
     use scheduler_proto::{AnthropicQuotaPolicy, AnthropicQuotaRules};
 
     let Some(pg) = TestPg::open("managed_proxy").await else {
@@ -2044,7 +2127,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
     });
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let raw_admin_key = "sk-kin-test-admin-key";
     let cfg = GatewayConfig {
@@ -2054,9 +2137,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        dataplane_platforms: DataplanePlatforms::all(),
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_admin_key, "http://127.0.0.1:1").await;
@@ -2219,13 +2300,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
     sync_runtime_vm_telemetry(wired.store.runtime_view.as_ref(), &engine);
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     // Phase A: `POST /v1/messages?beta=true` (`Go-http-client/2.0`, `claude-opus-5-5`)
@@ -2299,7 +2374,7 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
         )
         .await
         .unwrap();
-    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(err_resp.headers()["x-request-id"], "req_mp_503_obs");
     let ingress = err_resp.headers()["x-kin-ingress-id"]
         .to_str()
@@ -2309,7 +2384,8 @@ pub(crate) async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observa
     assert!(err_resp.headers().contains_key(header::RETRY_AFTER));
     let err_body_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
     let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
-    assert_eq!(err_json["error"]["code"], "pool_exhausted");
+    assert_eq!(err_json["error"]["code"], "pool_overloaded");
+    assert_eq!(err_json["error"]["message"], "号池负载过高，稍后再试");
 
     // `GatewayLogSink` (single writer for `live:recent`) must have enqueued the 503 rejection entry!
     let live_recent_after_503 = wired.store.logs.live_recent_enqueued_count();
@@ -2448,8 +2524,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_api_key, &format!("http://{api_addr}")).await;
@@ -2686,12 +2761,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired.dataplane.clone()),
-    );
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()));
     let app = build_gateway_router(state);
 
     // 1) Unbound `category = 'api'` resource key pinned to `ep1` routes to `__virtual_api__`,
@@ -2785,7 +2855,7 @@ pub(crate) async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_re
         )
         .await
         .unwrap();
-    assert_eq!(resp_gem_res_msg.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp_gem_res_msg.status(), StatusCode::TOO_MANY_REQUESTS);
 
     let resp_gem_res_agent = app
         .oneshot(
@@ -2883,8 +2953,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::All,
-        manage_node: false,
+        external_topology: true,
         ..Default::default()
     };
     let raw_key = "sk-e2e-p1-hydration";
@@ -3178,13 +3247,7 @@ pub(crate) async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persi
         ..Default::default()
     });
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::All,
-        "127.0.0.1:1",
-        Some(wired2.dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::all());
+    let state = GatewayHttpState::new(handover, Some(wired2.dataplane.clone()));
     let app = build_gateway_router(state);
 
     let resp = app

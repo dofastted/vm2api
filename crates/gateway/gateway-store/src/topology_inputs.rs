@@ -428,6 +428,7 @@ impl SchedulerPersistenceStore {
                     "base_url": raw(row, "base_url"),
                     "disable_cooling": js_bool_num(row, "disable_cooling"),
                     "priority": js_number(row, "priority").as_f64().filter(|x| x.is_finite() && *x != 0.0).map_or(json!(0), |x| json!(x)),
+                    "max_concurrency": raw(row, "max_concurrency"),
                     "kind": match row.get("kind") { Some(Value::String(s)) if !s.is_empty() => json!(s), _ => json!("custom") },
                     "protocol": match row.get("protocol") { Some(Value::String(s)) if !s.is_empty() => json!(s), _ => json!("anthropic") },
                     "owner_user_id": owner.map_or(Value::Null, Value::String),
@@ -627,7 +628,7 @@ impl SchedulerPersistenceStore {
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
     pub async fn load_topology_openai_degraded_restricted(
         &self,
-    ) -> Result<std::collections::HashSet<String>, StoreError> {
+    ) -> Result<Option<HashSet<String>>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
@@ -642,7 +643,8 @@ impl SchedulerPersistenceStore {
                 if e.as_db_error()
                     .is_some_and(|db| matches!(db.code().code(), "42P01" | "42703")) =>
             {
-                return Ok(std::collections::HashSet::new());
+                // An unavailable schema cannot confirm that a restriction was lifted.
+                return Ok(None);
             }
             Err(e) => {
                 return Err(StoreError::Database(
@@ -652,16 +654,17 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        let mut out = HashSet::with_capacity(rows.len());
         for row in rows {
-            if let Ok(vm_id) = row.try_get::<_, String>(0) {
-                let id = vm_id.trim();
-                if !id.is_empty() {
-                    out.insert(id.to_owned());
-                }
+            let vm_id = row
+                .try_get::<_, &str>(0)
+                .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
+            let id = vm_id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_owned());
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

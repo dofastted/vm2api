@@ -8,18 +8,17 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import { extensionForRole } from '@/extensions/registry'
-import type { PoolBriefRef } from '@/types/panel-pools'
-import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   CheckSquare,
   Hash,
   Import,
+  LayoutList,
+  Network,
   Plus,
   Search,
   X,
@@ -30,13 +29,6 @@ import { useBoolFlag } from '@/hooks/use-bool-flag'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -57,38 +49,15 @@ import {
   type SupplierFilterValue,
 } from '@/features/afo/types'
 import { capabilitiesFor } from '@/features/auth/capabilities'
-import { meQueryOptions } from '@/features/auth/queries'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import {
-  geminiInventoryOptions,
-  geminiPayloadIssue,
-} from '@/features/import/gemini-operations'
-import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
-import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
-import {
-  buildProxyMap,
-  geminiSlot,
-  geminiSlotExpiryEpoch,
-  hasGeminiPendingExpiry,
-} from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { vmsListQueryOptions } from '@/features/vm/queries'
-import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import {
   OnceOpened,
   VmActionsProvider,
 } from '@/features/vm/vm-actions-provider'
-import { type VmBatchAction } from '@/features/vm/vm-batch-model'
-import {
-  batchActionPermissions,
-  canUseVmBatch,
-  toggleRangeSelection,
-  type VmBatchSelection,
-} from '@/features/vm/vm-batch-selection'
+import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
 import { vmPermsFor } from '@/features/vm/vm-perms'
 import {
+  readListPlatform,
   rememberListPlatform,
   type VmPlatform,
 } from '@/features/vm/vm-platform'
@@ -99,32 +68,45 @@ import {
   type VmKindFilter,
   type VmSortKey,
 } from '@/features/vm/vm-table'
-import { useCloseGuard, VmWriteGuard } from '@/features/vm/vm-write-guard'
+import { VmWriteGuard } from '@/features/vm/vm-write-guard'
+import { GeminiListNotice } from './gemini-list-notice'
 import {
   listShortcut,
   readListViewState,
+  rememberListView,
   trackListViewScroll,
   type ListViewFilters,
   type VmListMode,
 } from './list-view-state'
+import { useVmSlots } from './use-vm-slots'
+import { useVmBatch, VmBatchToolbar } from './vm-batch'
 import { VmBriefList, type SlotExtraRender } from './vm-brief-list'
 import { groupSlots } from './vm-brief-model'
 import type { OpenSlot, SlotSection } from './vm-brief-parts'
 import { VmColumnSettings } from './vm-column-settings'
 import './vm-editorial.css'
+import { renderVmListDialogs, useVmListDialogs } from './vm-list-dialogs'
 import { VmKpiBand, VmPlatformTabs, VmPosture } from './vm-posture'
 import { VM_SORTS } from './vm-sort-options'
 import { colAllowed, colLabel, useTableColumns } from './vm-table-columns'
-
-const GeminiStartupStatus = lazy(() =>
-  import('@/features/import/gemini-environments').then((m) => ({
-    default: m.GeminiStartupStatus,
-  }))
-)
+import {
+  applyTreeMove,
+  buildTree,
+  TREE_GROUPS,
+  treeIds,
+  useTreePrefs,
+  VM_THEMES,
+  type TreeGroupBy,
+  type TreeMove,
+  type VmTheme,
+} from './vm-tree-model'
 
 // 表格、抽屉和批量条用到时才下载，默认的简明巡检不等它们。
 const VmTable = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.VmTable }))
+)
+const VmTree = lazy(() =>
+  import('./vm-tree').then((m) => ({ default: m.VmTree }))
 )
 const SlotExtra = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.SlotExtra }))
@@ -132,32 +114,6 @@ const SlotExtra = lazy(() =>
 const VmDrawer = lazy(() =>
   import('./vm-drawer').then((m) => ({ default: m.VmDrawer }))
 )
-const VmBatchBar = lazy(() =>
-  import('@/features/vm/vm-batch-bar').then((m) => ({ default: m.VmBatchBar }))
-)
-const VmBatchDialog = lazy(() =>
-  import('@/features/vm/vm-batch-dialog').then((m) => ({
-    default: m.VmBatchDialog,
-  }))
-)
-
-const VmResetDialog = lazy(() =>
-  import('@/features/vm/vm-slot-dialogs').then((m) => ({
-    default: m.VmResetDialog,
-  }))
-)
-const VmDeleteDialog = lazy(() =>
-  import('@/features/vm/vm-slot-dialogs').then((m) => ({
-    default: m.VmDeleteDialog,
-  }))
-)
-
-const LazyCreateVmBody = lazy(() =>
-  import('@/features/vm/create-vm-dialog').then((m) => ({
-    default: m.CreateVmBody,
-  }))
-)
-
 export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const PIN_ATTENTION_STORAGE_KEY = 'kin.vm.pin-attention'
 export const DETAIL_MODE_STORAGE_KEY = 'kin.vm.detail-mode'
@@ -166,6 +122,9 @@ const MODES: [VmListMode, string][] = [
   ['brief', '简明巡检'],
   ['detail', '详细运维'],
 ]
+
+/** 排序下拉里的「自定义顺序」：方格树里拖出来的。 */
+const MANUAL_SORT = 'manual'
 
 const renderExtra: SlotExtraRender = (vm, now) => (
   <Suspense fallback={null}>
@@ -252,23 +211,19 @@ export function VmListPage({
     options?: { replace?: boolean }
   ) => void
 }) {
-  const me = useQuery(meQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions(5000))
-  const isAdmin = me.data?.role === 'admin'
-  // 与布局的 PanelCapabilitiesProvider 同源（同一份 `/me`）。
-  const readOnly = me.data != null && capabilitiesFor(me.data).readOnly
+  const {
+    me,
+    vmsQ,
+    gemini,
+    geminiInventory,
+    geminiNeedsMaintenance,
+    isAdmin,
+    readOnly,
+    vms,
+    slots,
+    loaded: vmsLoaded,
+  } = useVmSlots()
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
-  const gemini = useQuery({
-    ...geminiInventoryOptions(),
-    enabled: isAdmin,
-  })
-  const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
-  const schedulerPools = useQuery({
-    ...schedulerPoolsQueryOptions(),
-    enabled: isAdmin,
-    retry: false,
-  })
-  usePoolSeatStream(true)
   // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
   const googleDenied = platform === 'gemini' && !isAdmin
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
@@ -278,7 +233,9 @@ export function VmListPage({
   const [savedView] = useState(() => readListViewState(platform ?? 'all', mode))
   // 窄屏的详细运维也用卡片，表格放不下。
   const isMobile = useIsMobile()
-  const cards = mode === 'brief' || isMobile
+  const [prefs, setPrefs] = useTreePrefs()
+  const isTree = prefs.theme === 'tree'
+  const cards = isTree || mode === 'brief' || isMobile
   const [q, setQ] = useState(savedView?.q ?? '')
   const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
   const [page, setPage] = useState(savedView?.page ?? 1)
@@ -289,7 +246,7 @@ export function VmListPage({
   const [tableSort, setTableSort] = useState(savedView?.tableSort ?? [])
   const [sort, setSort] = useState<VmSortKey>(savedView?.sort ?? 'slot')
   const [dir, setDir] = useState<'asc' | 'desc'>(savedView?.dir ?? 'asc')
-  // 卸载时整体写一次，而不是每改一项写一次；滚动位置由 trackListViewScroll 边滚边记。
+  // 滚动位置由 trackListViewScroll 边滚边记，卸载时连同这些一起写。
   const currentView: ListViewFilters = {
     mode,
     q,
@@ -304,10 +261,25 @@ export function VmListPage({
   const viewRef = useRef(currentView)
   viewRef.current = currentView
   useEffect(() => trackListViewScroll(() => viewRef.current), [])
+  // 刷新页面不会走卸载，所以选了什么当场就存。
+  useEffect(
+    () => rememberListView(viewRef.current),
+    [mode, q, filter, kind, supplierFilter, page, sort, dir, tableSort]
+  )
+  const platformRestored = useRef(false)
   useEffect(() => {
     if (googleDenied) {
       if (me.data) onPlatformChange?.(undefined, { replace: true })
       return
+    }
+    // 打开时网址没写平台，就回到上次选的那个。
+    if (!platformRestored.current) {
+      platformRestored.current = true
+      const saved = platform ? undefined : readListPlatform()
+      if (saved && onPlatformChange) {
+        onPlatformChange(saved, { replace: true })
+        return
+      }
     }
     rememberListPlatform(platform)
   }, [googleDenied, me.data, platform, onPlatformChange])
@@ -315,7 +287,6 @@ export function VmListPage({
   // 让过路由器「跳转后回到顶部」的那一次。Gemini 页签的槽来自另一份清单，要一起等。
   const [restoreY, setRestoreY] = useState(savedView?.scrollY ?? 0)
   const scrollRestored = useRef(false)
-  const vmsLoaded = vmsQ.data !== undefined && (!isAdmin || gemini.isFetched)
   useEffect(() => {
     // 详细表自己滚动，由 VmTable 恢复。
     if (!vmsLoaded || !cards || restoreY <= 0) return
@@ -356,179 +327,39 @@ export function VmListPage({
     setRestoreY(0)
     window.scrollTo(0, 0)
   }
+  const changeTheme = (next: VmTheme) => {
+    if (next === prefs.theme) return
+    setPrefs({ theme: next })
+    setPage(1)
+    setRestoreY(0)
+    window.scrollTo(0, 0)
+  }
   const searchRef = useRef<HTMLInputElement>(null)
   const toggleModeRef = useRef(() => {})
   toggleModeRef.current = () =>
     changeMode(mode === 'brief' ? 'detail' : 'brief')
+  const toggleThemeRef = useRef(() => {})
+  toggleThemeRef.current = () => changeTheme(isTree ? 'list' : 'tree')
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const action = listShortcut(e, document)
       if (!action) return
       e.preventDefault()
       if (action === 'mode') return toggleModeRef.current()
+      if (action === 'theme') return toggleThemeRef.current()
       searchRef.current?.focus()
       searchRef.current?.select()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [])
-  const [resetTarget, setResetTarget] = useState<Vm | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<Vm | null>(null)
-  const [createOpen, setCreateOpen] = useState(false)
-  const createTriggerRef = useRef<HTMLElement | null>(null)
-  const actionReturnRef = useRef<HTMLElement | null>(null)
-  const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
-    if (createOpen) return
-    const active =
-      typeof document !== 'undefined' ? document.activeElement : null
-    const target = e?.currentTarget ?? active
-    createTriggerRef.current = target instanceof HTMLElement ? target : null
-    setCreateOpen(true)
-  }
-  const [batchMode, setBatchMode] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
-  const [batchAction, setBatchAction] = useState<VmBatchAction | null>(null)
-  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
-  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
-  const vms: Vm[] = useMemo(
-    () =>
-      (vmsQ.data?.items || []).map((vm) => {
-        if (vm.today_output_tokens != null || vm.today_tokens == null) return vm
-        const derivedOut = Math.max(
-          0,
-          Number(vm.today_tokens) -
-            Number(vm.today_input_tokens || 0) -
-            Number(vm.today_cache_read_tokens || 0) -
-            Number(vm.today_cache_creation_tokens || 0)
-        )
-        return { ...vm, today_output_tokens: derivedOut }
-      }),
-    [vmsQ.data?.items]
-  )
-  const geminiInventory = isAdmin ? gemini.data : undefined
-  const geminiNeedsMaintenance =
-    gemini.isError ||
-    (geminiInventory &&
-      (!geminiInventory.available ||
-        !!geminiPayloadIssue(geminiInventory) ||
-        !!geminiInventory.oauth_runtime_issue))
-  const proxyById = useMemo(
-    () => buildProxyMap(proxies.data?.proxies),
-    [proxies.data?.proxies]
-  )
-  const poolsByNode = useMemo(
-    () => buildNodePoolsIndex(isAdmin ? schedulerPools.data : undefined),
-    [isAdmin, schedulerPools.data]
-  )
-  const geminiHostKey = geminiInventory
-    ? `${geminiInventory.available ? 1 : 0}|${geminiInventory.payload_issue ?? ''}|${geminiInventory.payload_state ?? ''}|${geminiInventory.release_activated ?? ''}|${geminiInventory.oauth_runtime_issue ?? ''}`
-    : ''
-  const geminiHasPendingExpiry = useMemo(
-    () =>
-      Boolean(
-        geminiInventory?.available &&
-        hasGeminiPendingExpiry(geminiInventory.environments)
-      ),
-    [geminiInventory]
-  )
-  const geminiClockNow = useNow(60_000, geminiHasPendingExpiry)
-  const geminiSlotCacheRef = useRef<
-    Map<
-      string,
-      {
-        env: GeminiEnvironment
-        proxy: VmProxySnap | undefined
-        hostKey: string
-        expiryEpoch: number
-        slot: Vm
-      }
-    >
-  >(new Map())
-  const rawSlots = useMemo(() => {
-    if (!geminiInventory?.available) {
-      geminiSlotCacheRef.current.clear()
-      return vms
-    }
-    const prevCache = geminiSlotCacheRef.current
-    const nextCache = new Map<
-      string,
-      {
-        env: GeminiEnvironment
-        proxy: VmProxySnap | undefined
-        hostKey: string
-        expiryEpoch: number
-        slot: Vm
-      }
-    >()
-    const geminiSlots = geminiInventory.environments.map((environment) => {
-      const proxy = proxyById.get(environment.proxy_id)
-      const expiryEpoch = geminiSlotExpiryEpoch(environment, geminiClockNow)
-      const cached = prevCache.get(environment.id)
-      if (
-        cached &&
-        cached.env === environment &&
-        cached.proxy === proxy &&
-        cached.hostKey === geminiHostKey &&
-        cached.expiryEpoch === expiryEpoch
-      ) {
-        nextCache.set(environment.id, cached)
-        return cached.slot
-      }
-      const slot = geminiSlot(
-        environment,
-        geminiInventory,
-        proxyById,
-        geminiClockNow
-      )
-      nextCache.set(environment.id, {
-        env: environment,
-        proxy,
-        hostKey: geminiHostKey,
-        expiryEpoch,
-        slot,
-      })
-      return slot
-    })
-    geminiSlotCacheRef.current = nextCache
-    return [...vms, ...geminiSlots]
-  }, [vms, geminiInventory, proxyById, geminiHostKey, geminiClockNow])
-  const slotPoolsCacheRef = useRef<
-    Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
-  >(new Map())
-  const slots = useMemo(() => {
-    if (!poolsByNode.size) {
-      slotPoolsCacheRef.current.clear()
-      return rawSlots
-    }
-    const prevCache = slotPoolsCacheRef.current
-    const nextCache = new Map<
-      string,
-      { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }
-    >()
-    const next = rawSlots.map((slot) => {
-      const pools = poolsByNode.get(slot.id)
-      const cached = prevCache.get(slot.id)
-      if (cached && cached.raw === slot && cached.pools === pools) {
-        nextCache.set(slot.id, cached)
-        return cached.out
-      }
-      const out = pools?.length ? { ...slot, pools } : slot
-      nextCache.set(slot.id, { raw: slot, pools, out })
-      return out
-    })
-    slotPoolsCacheRef.current = nextCache
-    return next
-  }, [rawSlots, poolsByNode])
+  const dialogs = useVmListDialogs()
+  const { openCreate, openReset, openDelete } = dialogs
   const poolQueue = readOnly ? undefined : vmsQ.data?.pool_queue
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
-  const batchPerms = useMemo(
-    () => batchActionPermissions(me.data?.role),
-    [me.data?.role]
-  )
   const canBatch = canUseVmBatch(me.data?.role)
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
@@ -562,77 +393,57 @@ export function VmListPage({
     () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
     [supplierScoped, q, filter, kind, sort, dir]
   )
+  // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
+  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
   )
-  const liveSelectedIds = useMemo(() => {
-    if (!selectedIds.size) return new Set<string>()
-    const next = new Set<string>()
-    for (const id of selectedIds) {
-      if (slotById.has(id)) next.add(id)
-    }
-    return next
-  }, [selectedIds, slotById])
-  const selectedVms = useMemo(() => {
-    const out: Vm[] = []
-    for (const id of liveSelectedIds) {
-      const vm = slotById.get(id)
-      if (vm) out.push(vm)
-    }
-    return out
-  }, [liveSelectedIds, slotById])
-  const visibleIdSet = useMemo(() => new Set(list.map((vm) => vm.id)), [list])
-  const hiddenSelectedCount = useMemo(() => {
-    let n = 0
-    for (const id of liveSelectedIds) {
-      if (!visibleIdSet.has(id)) n += 1
-    }
-    return n
-  }, [liveSelectedIds, visibleIdSet])
   const groups = useMemo(
-    () => (cards ? groupSlots(list, pinAttention) : []),
-    [cards, list, pinAttention]
+    () => (cards && !isTree ? groupSlots(list, pinAttention) : []),
+    [cards, isTree, list, pinAttention]
   )
+  // 看不到节点的账号只能按厂牌分。
+  const canGroupByNode =
+    me.data != null && capabilitiesFor(me.data).revealNode === true
+  const treeOptions = useMemo(
+    () => ({
+      groupBy: canGroupByNode ? prefs.groupBy : ('platform' as const),
+      manual: prefs.manual,
+      order: prefs.order,
+      branches: prefs.branches,
+    }),
+    [canGroupByNode, prefs]
+  )
+  const tree = useMemo(
+    () => (isTree ? buildTree(list, treeOptions, pinAttention) : []),
+    [isTree, list, treeOptions, pinAttention]
+  )
+  const moveInTree = (move: TreeMove) =>
+    setPrefs(
+      applyTreeMove(
+        buildTree(sortVms(slots, sort, dir), treeOptions, pinAttention),
+        prefs,
+        move
+      )
+    )
   /** 屏幕上从上到下的顺序：Shift 连选和抽屉的上一台、下一台都按它走。 */
   const orderedVisibleIds = useMemo(
     () =>
-      cards ? groups.flatMap((group) => group.vms.map((vm) => vm.id)) : pageIds,
-    [cards, groups, pageIds]
+      isTree
+        ? treeIds(tree, prefs.collapsed)
+        : cards
+          ? groups.flatMap((group) => group.vms.map((vm) => vm.id))
+          : pageIds,
+    [isTree, tree, prefs.collapsed, cards, groups, pageIds]
   )
-  const orderedVisibleIdsRef = useRef(orderedVisibleIds)
-  orderedVisibleIdsRef.current = orderedVisibleIds
-  const selectAnchorRef = useRef(selectAnchor)
-  selectAnchorRef.current = selectAnchor
-  const handleToggleSelect = useCallback((id: string, shiftKey = false) => {
-    setSelectedIds((prev) =>
-      toggleRangeSelection(
-        orderedVisibleIdsRef.current,
-        prev,
-        id,
-        selectAnchorRef.current,
-        shiftKey
-      )
-    )
-    setSelectAnchor(id)
-  }, [])
-  const handleToggleManySelect = useCallback(
-    (ids: string[], select: boolean) => {
-      setSelectedIds((prev) => {
-        const next = new Set(prev)
-        for (const id of ids) {
-          if (select) next.add(id)
-          else next.delete(id)
-        }
-        return next
-      })
-    },
-    []
-  )
-  const clearSelection = useCallback(() => {
-    setSelectedIds(new Set())
-    setSelectAnchor(null)
-  }, [])
+  const batch = useVmBatch({
+    enabled: canBatch,
+    slotById,
+    visible: list,
+    orderedIds: orderedVisibleIds,
+  })
+  const { selection: batchSelection, clear: clearSelection } = batch
   // 换平台、状态或供应商就是换了一批目标：回到第一页并清空已选，免得误伤看不见的槽位。
   const changeRange = (apply: () => void) => {
     apply()
@@ -652,45 +463,8 @@ export function VmListPage({
     setRestoreY(0)
     clearSelection()
   }, [platform, clearSelection])
-  const exitBatchMode = useCallback(() => {
-    setBatchMode(false)
-    clearSelection()
-    setBatchAction(null)
-  }, [clearSelection])
-  const batchSelection: VmBatchSelection | undefined = useMemo(
-    () =>
-      canBatch && batchMode
-        ? {
-            selectedIds: liveSelectedIds,
-            onToggle: handleToggleSelect,
-            onToggleMany: handleToggleManySelect,
-          }
-        : undefined,
-    [
-      canBatch,
-      batchMode,
-      liveSelectedIds,
-      handleToggleSelect,
-      handleToggleManySelect,
-    ]
-  )
-  const handleOpenReset = useCallback(
-    (vm: Vm, trigger?: HTMLElement | null) => {
-      actionReturnRef.current = trigger ?? null
-      setResetTarget(vm)
-    },
-    []
-  )
-  const handleOpenDelete = useCallback(
-    (vm: Vm, trigger?: HTMLElement | null) => {
-      actionReturnRef.current = trigger ?? null
-      setDeleteTarget(vm)
-    },
-    []
-  )
-
-  const closeCreate = useCloseGuard(setCreateOpen)
   const isTable = !cards
+  const manualOrder = isTree && prefs.manual
   const summary = VmSummary ? (
     <VmSummary vms={scoped} list={vmsQ.data} />
   ) : undefined
@@ -707,7 +481,7 @@ export function VmListPage({
         <div className='live'>
           {vmsQ.dataUpdatedAt ? <SyncNote at={vmsQ.dataUpdatedAt} /> : null}
           {poolQueue ? (
-            <span title='还没落到任何 VM、在等空闲会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
+            <span title='还没落到任何 VM、在等 VM 空出会话占位的 Claude 请求数 / 允许排队数量（上限按全部排队请求计，含各 VM 上的排队）'>
               全局排队{' '}
               <b
                 className={cn(
@@ -722,8 +496,30 @@ export function VmListPage({
         </div>
         <div className='mode'>
           <span aria-hidden className='hint'>
-            <kbd>V</kbd> 切换
+            <kbd>T</kbd> 主题 <kbd>V</kbd> 视图
           </span>
+          <div
+            role='group'
+            aria-label='主题'
+            aria-keyshortcuts='T'
+            className='ve-seg'
+          >
+            {VM_THEMES.map(([key, label]) => {
+              const Icon = key === 'tree' ? Network : LayoutList
+              return (
+                <button
+                  key={key}
+                  type='button'
+                  data-vm-theme-option={key}
+                  aria-pressed={prefs.theme === key}
+                  onClick={() => changeTheme(key)}
+                >
+                  <Icon aria-hidden className='size-3.5' />
+                  {label}
+                </button>
+              )
+            })}
+          </div>
           <div
             role='group'
             aria-label='视图模式'
@@ -767,8 +563,14 @@ export function VmListPage({
         ) : null}
       </header>
       <QueryGate
-        loading={vmsQ.isLoading}
-        error={vmsQ.error}
+        loading={
+          kind === 'gemini'
+            ? gemini.isLoading
+            : vmsQ.isLoading && !showGoogleFirst
+        }
+        error={kind === 'gemini' || showGoogleFirst ? null : vmsQ.error}
+        staleError={showGoogleFirst ? vmsQ.error : null}
+        isPlaceholderData={showGoogleFirst && vmsQ.isLoading}
         onRetry={() => void vmsQ.refetch()}
         skeleton={<VmListSkeleton />}
       >
@@ -778,24 +580,13 @@ export function VmListPage({
           showGoogle={isAdmin}
           onChange={changeKind}
         />
-        {isAdmin && kind === 'gemini' && gemini.isError ? (
-          <div className='mt-3 space-y-1'>
-            <p role='alert' className='text-sm text-destructive'>
-              读取 Gemini 环境失败，可前往设置诊断宿主服务。
-            </p>
-            <GeminiMaintenanceLink />
-          </div>
-        ) : kind === 'gemini' && geminiInventory ? (
-          <div className='mt-3'>
-            <Suspense fallback={null}>
-              <GeminiStartupStatus inventory={geminiInventory} />
-            </Suspense>
-          </div>
-        ) : isAdmin && geminiNeedsMaintenance ? (
-          <div className='mt-3'>
-            <GeminiMaintenanceLink />
-          </div>
-        ) : null}
+        <GeminiListNotice
+          kind={kind}
+          isAdmin={isAdmin}
+          failed={gemini.isError}
+          inventory={geminiInventory}
+          needsMaintenance={Boolean(geminiNeedsMaintenance)}
+        />
         {mode === 'brief' ? (
           <VmPosture
             vms={scoped}
@@ -857,11 +648,32 @@ export function VmListPage({
               forceShow={isAfoMode}
             />
           )}
+          {isTree && canGroupByNode ? (
+            <Select
+              value={prefs.groupBy}
+              onValueChange={(next) =>
+                setPrefs({ groupBy: next as TreeGroupBy })
+              }
+            >
+              <SelectTrigger size='sm' className='h-8 w-28' aria-label='分支'>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {TREE_GROUPS.map(([key, label]) => (
+                  <SelectItem key={key} value={key}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : null}
           {cards ? (
             <div className='flex items-center gap-1'>
               <Select
-                value={sort}
+                value={manualOrder ? MANUAL_SORT : sort}
                 onValueChange={(next) => {
+                  if (next === MANUAL_SORT) return setPrefs({ manual: true })
+                  if (prefs.manual) setPrefs({ manual: false })
                   setSort(next as VmSortKey)
                   setDir(
                     next === 'slot' ||
@@ -882,6 +694,9 @@ export function VmListPage({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
+                  {isTree && prefs.order.length ? (
+                    <SelectItem value={MANUAL_SORT}>自定义顺序</SelectItem>
+                  ) : null}
                   {VM_SORTS.map(([key, label]) => (
                     <SelectItem key={key} value={key}>
                       {label}
@@ -892,6 +707,7 @@ export function VmListPage({
               <Button
                 size='sm'
                 variant='outline'
+                disabled={manualOrder}
                 title={dir === 'asc' ? '升序' : '降序'}
                 aria-label={
                   dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
@@ -926,7 +742,7 @@ export function VmListPage({
               {tableSort
                 .map(
                   ({ key, dir: by }) =>
-                    `${key === 'name' ? '账号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
+                    `${key === 'name' ? '账号' : key === 'code' ? '编号' : colLabel(key, kind)}${by > 0 ? '升序' : '降序'}`
                 )
                 .join('、')}
             </ActiveChip>
@@ -973,11 +789,8 @@ export function VmListPage({
                 type='button'
                 size='sm'
                 variant='outline'
-                aria-pressed={batchMode}
-                onClick={() => {
-                  if (batchMode) exitBatchMode()
-                  else setBatchMode(true)
-                }}
+                aria-pressed={batch.on}
+                onClick={batch.on ? batch.exit : batch.enter}
               >
                 <CheckSquare />
                 批量操作
@@ -985,42 +798,16 @@ export function VmListPage({
             ) : null}
           </div>
         </search>
-        {canBatch && batchMode ? (
-          <Suspense fallback={null}>
-            <VmBatchBar
-              className='ve-batch'
-              visibleVms={list}
-              pageIds={isTable ? pageIds : undefined}
-              selectedVms={selectedVms}
-              hiddenSelectedCount={hiddenSelectedCount}
-              perms={batchPerms}
-              onSelectIds={(ids, how) => {
-                if (how === 'replace') {
-                  setSelectedIds(new Set(ids))
-                  setSelectAnchor(null)
-                  return
-                }
-                const allIn =
-                  ids.length > 0 && ids.every((id) => liveSelectedIds.has(id))
-                setSelectedIds((prev) => {
-                  const next = new Set(prev)
-                  for (const id of ids) {
-                    if (allIn) next.delete(id)
-                    else next.add(id)
-                  }
-                  return next
-                })
-              }}
-              onClear={clearSelection}
-              onTrigger={(nextAction) => setBatchAction(nextAction)}
-              onExit={exitBatchMode}
-            />
-          </Suspense>
-        ) : null}
+        <VmBatchToolbar
+          batch={batch}
+          visible={list}
+          pageIds={isTable ? pageIds : undefined}
+          role={me.data?.role}
+        />
         <VmActionsProvider
           slots={slots}
-          onReset={perms.admin ? handleOpenReset : undefined}
-          onDelete={perms.remove ? handleOpenDelete : undefined}
+          onReset={perms.admin ? openReset : undefined}
+          onDelete={perms.remove ? openDelete : undefined}
         >
           {!list.length ? (
             <VmListEmptyState
@@ -1036,6 +823,27 @@ export function VmListPage({
               }
               onCreate={openCreate}
             />
+          ) : isTree ? (
+            <Suspense fallback={<Skeleton className='h-96 w-full' />}>
+              <VmTree
+                tree={tree}
+                node={treeOptions.groupBy === 'node'}
+                detail={mode === 'detail'}
+                showSlotCode={showSlotCode}
+                collapsed={prefs.collapsed}
+                openId={openSlot?.id ?? null}
+                selection={batchSelection}
+                onOpen={handleOpen}
+                onCollapse={(key) =>
+                  setPrefs(({ collapsed }) => ({
+                    collapsed: collapsed.includes(key)
+                      ? collapsed.filter((item) => item !== key)
+                      : [...collapsed, key],
+                  }))
+                }
+                onMove={moveInTree}
+              />
+            </Suspense>
           ) : isTable ? (
             <Suspense fallback={<Skeleton className='h-96 w-full' />}>
               <VmTable
@@ -1076,81 +884,9 @@ export function VmListPage({
           </OnceOpened>
         </VmActionsProvider>
       </QueryGate>
-      {readOnly ? null : (
-        <>
-          <OnceOpened open={!!resetTarget}>
-            <VmResetDialog
-              target={resetTarget}
-              showSlotCode={showSlotCode}
-              returnFocusRef={actionReturnRef}
-              onClose={() => setResetTarget(null)}
-            />
-          </OnceOpened>
-          <OnceOpened open={!!deleteTarget}>
-            <VmDeleteDialog
-              target={deleteTarget}
-              vms={vms}
-              showSlotCode={showSlotCode}
-              returnFocusRef={actionReturnRef}
-              onClose={() => setDeleteTarget(null)}
-            />
-          </OnceOpened>
-          {batchAction ? (
-            <Suspense fallback={null}>
-              <VmBatchDialog
-                action={batchAction}
-                selectedVms={selectedVms}
-                allNormalVms={vms}
-                onOpenChange={(open) => {
-                  if (!open) setBatchAction(null)
-                }}
-                onFinished={(succeededIds) => {
-                  if (!succeededIds.length) return
-                  const done = new Set(succeededIds)
-                  setSelectedIds((prev) => {
-                    const next = new Set<string>()
-                    for (const id of prev) {
-                      if (!done.has(id)) next.add(id)
-                    }
-                    return next
-                  })
-                }}
-              />
-            </Suspense>
-          ) : null}
-          <Dialog open={createOpen} onOpenChange={closeCreate}>
-            <DialogContent
-              className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
-              onCloseAutoFocus={(e) => {
-                if (!createTriggerRef.current) return
-                e.preventDefault()
-                createTriggerRef.current.focus()
-              }}
-            >
-              <DialogHeader>
-                <DialogTitle>创建槽位</DialogTitle>
-                <DialogDescription>
-                  只建槽。完整导入请用「导入」页。
-                </DialogDescription>
-              </DialogHeader>
-              {createOpen ? (
-                <Suspense
-                  fallback={
-                    <p
-                      role='status'
-                      className='py-6 text-center text-sm text-muted-foreground'
-                    >
-                      加载中…
-                    </p>
-                  }
-                >
-                  <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
-                </Suspense>
-              ) : null}
-            </DialogContent>
-          </Dialog>
-        </>
-      )}
+      {readOnly
+        ? null
+        : renderVmListDialogs({ dialogs, batch, vms, showSlotCode })}
     </Main>
   )
 }

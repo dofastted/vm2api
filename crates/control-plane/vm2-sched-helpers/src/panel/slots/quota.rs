@@ -987,106 +987,38 @@ pub fn resolve_credential_schedule_level(
 
 // -------------------------------------------------------------------------- slot-model-gate.mjs
 
-/// `resolveSlotTier(vm, account)` (vm = the listVms summary).
-fn resolve_slot_tier(vm: &Value, account: Option<&Value>) -> &'static str {
-    let vm_plan = if truthy(path(Some(vm), &["claude", "account_tier"])) {
-        vm.get("claude").unwrap_or(vm)
-    } else {
-        vm
-    };
-    let is_profile = |r: &Value| {
-        r.get("account_tier_source").and_then(Value::as_str) == Some("profile")
-            && matches!(
-                r.get("account_tier").and_then(Value::as_str),
-                Some("pro" | "max")
-            )
-    };
-    if is_profile(vm_plan) {
-        return if vm_plan.get("account_tier").and_then(Value::as_str) == Some("max") {
-            "max"
-        } else {
-            "pro"
-        };
+/// API keys are metered separately. Subscription slots need a qualifying plan or seat.
+pub fn fable_plan_eligible(vm: &Value) -> bool {
+    let mode = vm
+        .pointer("/claude/mode")
+        .or_else(|| vm.get("credential_mode"));
+    if super::summary::credential_mode(mode) == "apikey" {
+        return true;
     }
-    let unified = match at(account, "unified") {
-        Some(v @ Value::Object(_)) => Some(v),
-        _ => None,
-    };
-    let fable = or(&[
-        at(unified, "fable"),
-        path(Some(vm), &["claude", "fable"]),
-        vm.get("fable"),
-    ])
-    .cloned()
-    .filter(|v| truthy(Some(v)))
-    .unwrap_or_else(|| json!({}));
-    let tier = or(&[
-        at(unified, "account_tier"),
-        path(Some(vm), &["claude", "account_tier"]),
-        vm.get("account_tier"),
-    ])
-    .cloned();
-    let tier_source = if truthy(at(unified, "account_tier")) {
-        at(unified, "account_tier_source").cloned()
-    } else if truthy(path(Some(vm), &["claude", "account_tier"])) {
-        path(Some(vm), &["claude", "account_tier_source"]).cloned()
-    } else {
-        vm.get("account_tier_source").cloned()
-    };
-    let quota = json!({
-        "fable": fable,
-        "utilization_7d_oi": coalesce(&[at(unified, "utilization_7d_oi"), path(unified, &["7d_oi", "utilization"]), vm.get("utilization_7d_oi")]).cloned(),
-        "reset_7d_oi": or(&[at(unified, "reset_7d_oi"), path(unified, &["7d_oi", "reset"]), vm.get("reset_7d_oi")]).cloned(),
-        "status_7d_oi": or(&[at(unified, "status_7d_oi"), path(unified, &["7d_oi", "status"]), vm.get("status_7d_oi")]).cloned(),
-        "7d_oi": at(unified, "7d_oi").cloned(),
-        "account_tier": tier,
-        "account_tier_source": tier_source,
-        "rate_limit_tier": super::js::or_null(&[path(Some(vm), &["claude", "rate_limit_tier"]), vm.get("rate_limit_tier"), at(unified, "rate_limit_tier")]),
-        "usage_has_fable": super::js::coalesce_null(&[at(unified, "usage_has_fable"), vm.get("usage_has_fable")]),
-    });
-    if is_profile(&quota) {
-        return if quota.get("account_tier").and_then(Value::as_str) == Some("max") {
-            "max"
-        } else {
-            "pro"
-        };
+    let claude = vm.get("claude").unwrap_or(vm);
+    let verified = vm
+        .get("verified_subscription")
+        .filter(|p| p.is_object())
+        .or_else(|| super::summary::verified_claude_profile(claude));
+    let plan = verified.unwrap_or(claude);
+    match plan.get("subscription_type").and_then(Value::as_str) {
+        Some("team") => verified
+            .and_then(|p| p.get("seat_tier"))
+            .and_then(Value::as_str)
+            .is_some_and(vm2_core::routing::capacity::premium_seat),
+        Some("max") => true,
+        Some(_) => false,
+        None => scheduler_proto::AnthropicQuotaPolicy::is_max_plan(
+            plan.get("rate_limit_tier").and_then(Value::as_str),
+        ),
     }
-    if string_or_empty(or(&[
-        path(Some(vm), &["claude", "account_tier"]),
-        vm.get("account_tier"),
-    ]))
-    .to_lowercase()
-        == "pro"
-        || string_or_empty(at(unified, "account_tier")).to_lowercase() == "pro"
-    {
-        return "pro";
-    }
-    let probe_vm = json!({
-        "has_token": true,
-        "account_tier": quota["account_tier"],
-        "rate_limit_tier": quota["rate_limit_tier"],
-        "fable": quota["fable"],
-        "utilization_7d_oi": quota["utilization_7d_oi"],
-        "reset_7d_oi": quota["reset_7d_oi"],
-        "status_7d_oi": quota["status_7d_oi"],
-        "usage_has_fable": quota["usage_has_fable"],
-    });
-    infer_claude_tier(&strip_nulls_for_undefined(probe_vm), &quota)
 }
 
-/// Fields built from `undefined` would be JSON `null` here; `inferClaudeTier` only tests them with
-/// `??` / `||` / `!= null`, which treat null and undefined alike.
-fn strip_nulls_for_undefined(v: Value) -> Value {
-    v
-}
-
-/// `slotDeniesFableForPlan({ vm, account, fableRequiresMax })`.
-pub fn slot_denies_fable_for_plan(vm: &Value, account: Option<&Value>, routing: &Value) -> bool {
-    let requires = path(Some(routing), &["pool", "fable_requires_max"]) == Some(&Value::Bool(true));
-    if !requires {
-        return false;
-    }
-    resolve_slot_tier(vm, account) != "max"
+pub fn slot_denies_fable_for_plan(vm: &Value, _account: Option<&Value>, routing: &Value) -> bool {
+    vm2_core::routing::vendors::scheduler(routing, "anthropic")
+        .and_then(|policy| policy.get("fable_requires_max"))
+        != Some(&Value::Bool(false))
+        && !fable_plan_eligible(vm)
 }
 
 // ------------------------------------------------------------------- panel-api.mjs quota view

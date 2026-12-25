@@ -15,7 +15,11 @@ import {
   vmScopePills,
 } from '@/lib/health-verdict'
 import { cn } from '@/lib/utils'
-import { accountStatus, isRestrictedSchedule } from '@/lib/vm-status'
+import {
+  accountStatus,
+  codexWeeklyRestriction,
+  isRestrictedSchedule,
+} from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
@@ -32,7 +36,10 @@ import {
   trackVmWrite,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { clearVmRestriction } from '@/features/vm/clear-restriction'
+import {
+  clearVmRestriction,
+  recoverCopy,
+} from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 
 type HealthScopePillsProps = {
@@ -207,11 +214,13 @@ export function HealthEvidenceDialog({
   }, [open])
 
   const verdict = vm.health_verdict ?? null
-  const primary = vm.gemini
-    ? { tone: accountStatus(vm) }
-    : verdict
-      ? verdictPrimaryView(verdict, now)
-      : null
+  const weekly = codexWeeklyRestriction(vm)
+  const primary =
+    vm.gemini || weekly
+      ? { tone: accountStatus(vm) }
+      : verdict
+        ? verdictPrimaryView(verdict, now)
+        : null
   const pills = vmScopePills(vm, now)
   const findings = verdict?.findings ?? []
 
@@ -234,6 +243,10 @@ export function HealthEvidenceDialog({
       isRestrictedSchedule(vm))
 
   const showRecover = canRecover && hasRecoverableIssue
+  const degradedCopy =
+    !vm.gemini && vm.openai_degradation?.restricted === true
+      ? recoverCopy(vm)
+      : null
   const showUnban = !vm.gemini && canUnban && isBanCandidate
 
   const credAxisSummary = (() => {
@@ -263,6 +276,7 @@ export function HealthEvidenceDialog({
   })()
 
   const capAxisSummary = (() => {
+    if (weekly) return weekly
     if (pills.length > 0) {
       return {
         key: 'warn',
@@ -317,7 +331,7 @@ export function HealthEvidenceDialog({
           ? '模型复测完成'
           : clearBan
             ? '已解除账号封禁标记'
-            : '已清理可恢复限制'
+            : (degradedCopy?.done ?? '已清理可恢复限制')
       )
       setConfirmStep(null)
       onOpenChange(false)
@@ -559,16 +573,22 @@ export function HealthEvidenceDialog({
             ? '立即复测模型'
             : isUnban
               ? '强制解封账号？'
-              : '一键恢复调度？'
+              : (degradedCopy?.title ?? '一键恢复调度？')
         }
         desc={
           vm.gemini
             ? `使用 ${vm.id} 测试模型，通过后恢复调度。`
             : isUnban
               ? `清除 ${vm.id} 封禁并恢复调度。`
-              : `清除 ${vm.id} 冷却与熔断并恢复调度。`
+              : (degradedCopy?.desc ?? `清除 ${vm.id} 冷却与熔断并恢复调度。`)
         }
-        confirmText={vm.gemini ? '立即复测' : isUnban ? '确认解封' : '确认恢复'}
+        confirmText={
+          vm.gemini
+            ? '立即复测'
+            : isUnban
+              ? '确认解封'
+              : (degradedCopy?.confirmText ?? '确认恢复')
+        }
         destructive
         isLoading={busy !== null}
         handleConfirm={() => void runAction(isUnban)}

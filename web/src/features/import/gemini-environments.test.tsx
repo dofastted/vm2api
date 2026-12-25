@@ -11,8 +11,10 @@ import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
-import { patchGeminiConfig } from '@/features/settings/queries'
+import {
+  GOOGLE_AI_PLAN_STATUS_KEY,
+  patchGeminiConfig,
+} from '@/features/settings/queries'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   GeminiBasicPrefs,
@@ -27,8 +29,6 @@ import {
   classifyGeoSource,
   formatGeminiGeoLocation,
   formatGeminiPlatform,
-  resolveEffectiveTelemetry,
-  resolveTelemetryOverride,
   shortFingerprintValue,
 } from './gemini-identity-section'
 import {
@@ -37,7 +37,6 @@ import {
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   GEMINI_AUTH_POLL_MS,
-  GEMINI_LARGE_POOL_POLL_MS,
   GEMINI_NORMAL_POLL_MS,
   geminiInventoryRefetchInterval,
   geminiProxyAddress,
@@ -47,10 +46,8 @@ import {
   importGeminiProxyText,
   isGeminiProxy,
   parseGeminiProxyHint,
-  patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
-  resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
@@ -376,7 +373,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'admin'
   )
   expect(asAdmin).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asAdmin).toContain('设置 → Gemini 维护：诊断与维护')
+  expect(asAdmin).toContain('设置 › Google › 宿主')
   expect(asAdmin).not.toContain('创建 Gemini 环境')
   expect(asAdmin).not.toContain('启动 Google 授权终端并开始导入')
 
@@ -388,7 +385,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'user'
   )
   expect(asUser).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asUser).toContain('请联系管理员在「设置 → Gemini 维护」诊断与维护。')
+  expect(asUser).toContain('请管理员到「设置 › Google › 宿主」处理。')
   expect(asUser).not.toContain('创建 Gemini 环境')
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
@@ -492,9 +489,13 @@ test('VM details separate official pool utilization, absent values and unavailab
   expect(html).toContain('本地逐回合用量尚不可用')
 })
 
-test('Gemini API key does not claim to expose Antigravity subscription quota', () => {
-  const html = showGemini(true, 'vm', 'api_key')
-  expect(html).toContain('Gemini API Key 不提供 Antigravity 订阅额度')
+test('retired Gemini API key environment can only be inspected, exported and deleted', () => {
+  const html = showGemini(true, 'vm', 'api_key', {}, 'admin')
+  expect(html).toContain('已停用，请改用 API 渠道')
+  expect(html).toContain('导出完整包')
+  expect(html).toContain('删除')
+  expect(html).not.toContain('刷新数据')
+  expect(html).not.toContain('下载原始 JSON')
   expect(html).not.toContain('已用 0%')
 })
 
@@ -734,7 +735,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(authLaunchHtml).toContain('未能拉起授权进程')
-  expect(authLaunchHtml).toContain('设置 → Gemini 维护：诊断与维护')
+  expect(authLaunchHtml).toContain('设置 › Google › 宿主')
 
   const apiKeyHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -750,7 +751,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(apiKeyHtml).toContain('Google AI Studio 核对 API Key 有效性')
-  expect(apiKeyHtml).not.toContain('设置 → Gemini 维护：诊断与维护')
+  expect(apiKeyHtml).not.toContain('设置 › Google › 宿主')
 })
 
 test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency, and falls back safely', () => {
@@ -1120,24 +1121,6 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
   expect(shortFingerprintValue('short-id')).toBe('short-id')
   expect(shortFingerprintValue('')).toBe('—')
 
-  expect(resolveTelemetryOverride(undefined)).toBeNull()
-  expect(resolveTelemetryOverride(null)).toBeNull()
-  expect(resolveTelemetryOverride(true)).toBe(true)
-  expect(resolveTelemetryOverride(false)).toBe(false)
-
-  expect(resolveEffectiveTelemetry({ telemetry_enabled: null }, false)).toBe(
-    false
-  )
-  expect(
-    resolveEffectiveTelemetry(
-      { telemetry_enabled: null, effective_telemetry_enabled: true },
-      false
-    )
-  ).toBe(true)
-  expect(resolveEffectiveTelemetry({ telemetry_enabled: false }, true)).toBe(
-    false
-  )
-
   const envStub = { id: 'gemini-a' } as GeminiEnvironment
   expect(unwrapGeminiEnvironment(envStub)).toBe(envStub)
   expect(unwrapGeminiEnvironment({ ok: true, environment: envStub })).toBe(
@@ -1170,7 +1153,7 @@ test('Gemini identity formatters handle platform, geo source badges, deduplicate
   expect(unwrapGeminiEnvironment({ ok: true })).toBeNull()
 })
 
-test('Gemini telemetry & fingerprint API helpers match frozen backend routes and payloads', async () => {
+test('Gemini config and usage API helpers match frozen backend routes and payloads', async () => {
   const storage = new Map<string, string>()
   vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
   vi.stubGlobal('document', { cookie: '' })
@@ -1195,23 +1178,6 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({ telemetry_enabled: false }),
-      })
-    )
-
-    await patchGeminiEnvironmentTelemetry('gemini-1', null)
-    expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/environments/gemini-1',
-      expect.objectContaining({
-        method: 'PATCH',
-        body: JSON.stringify({ telemetry_enabled: null }),
-      })
-    )
-
-    await resetGeminiEnvironmentFingerprint('gemini-1')
-    expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/panel/gemini/environments/gemini-1/fingerprint/reset',
-      expect.objectContaining({
-        method: 'POST',
       })
     )
 
@@ -2083,7 +2049,7 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
         },
       }),
     })
-  ).toBe(GEMINI_LARGE_POOL_POLL_MS)
+  ).toBe(GEMINI_NORMAL_POLL_MS)
 
   // <=50 accounts with running inference stays at normal 5s polling (not 1.5s)
   expect(

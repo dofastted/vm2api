@@ -360,6 +360,9 @@ impl AttemptTelemetry for NoTelemetry {
 /// (`mirrorWorkerCredentialsToVm` + `slotHost(vm).syncCredentials`). Implemented by the slot actor.
 #[async_trait::async_trait]
 pub trait RefreshPublisher: Send + Sync {
+    /// Optional control-plane update after a successful rotation, separate from credential sync.
+    fn publish_subscription(&self, _vm_id: &str, _profile: &Value) {}
+
     /// Only an actual exchange proves the grant live. A publication retry may replay an old file.
     async fn after_refresh(
         &self,

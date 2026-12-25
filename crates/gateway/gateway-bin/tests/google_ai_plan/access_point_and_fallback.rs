@@ -8,8 +8,8 @@ use super::mock_upstreams::spawn_mock_google_server;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta, HandoverCoordinator,
+    build_gateway_router,
 };
 use gateway_platform::google_interactions::{
     GOOGLE_AI_PLAN_SECRET_MASK, GoogleAiPlanTransportMode,
@@ -37,7 +37,9 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
 
     let initial_routing = json!({
         "compatibility": {
-            "count_tokens": true
+            "count_tokens": true,
+            "craggemini_persona_preset": "zero",
+            "craggemini_usage_passthrough_presets": {"zero":true}
         },
         "gemini": {
             "enabled": true,
@@ -141,24 +143,13 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
     };
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        handover,
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(dataplane),
-    )
-    .with_dataplane_platforms(DataplanePlatforms {
-        anthropic: true,
-        codex: true,
-        gemini: true,
-        api: true,
-    })
-    .with_runtime_meta(GatewayRuntimeMeta {
-        project_root: Some(dir.clone()),
-        data_dir: Some(data_dir.clone()),
-        base_url: Some("https://gw.example.test".to_owned()),
-        rewrite_enabled: false,
-    });
+    let state =
+        GatewayHttpState::new(handover, Some(dataplane)).with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir.clone()),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        });
     let app = build_gateway_router(state);
 
     // 1. Standalone model catalog respects API key `allowed_models`
@@ -202,6 +193,16 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
         .unwrap();
     assert_eq!(anth_resp.status(), StatusCode::OK);
     let anth_json = json_body(anth_resp).await;
+    assert!(!anth_json.to_string().contains("Official preamble"));
+    assert_eq!(anth_json["usage"]["cache_read_input_tokens"], 16);
+    {
+        let logs = log_sink.usage.lock().unwrap();
+        let billing = auth_store.billing.lock().unwrap();
+        assert_eq!((logs.len(), billing.len()), (1, 1));
+        assert_eq!((logs[0].input_tokens, logs[0].cache_read_tokens), (100, 16));
+        assert_eq!((billing[0].tokens_in, billing[0].cache_read), (100, 16));
+        assert_eq!(logs[0].actual_cost, Some(billing[0].cost_usd));
+    }
     assert_eq!(
         anth_json["content"]
             .as_array()

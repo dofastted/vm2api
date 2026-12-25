@@ -1017,7 +1017,9 @@ fn evaluate_anthropic_gates(
         let is_fable = req.is_fable_model || req.model.to_ascii_lowercase().contains("fable");
         if is_fable
             && policy.quota.fable_requires_max
-            && !AnthropicQuotaPolicy::is_max_plan(effective_plan_tier)
+            && !effective_override
+                .and_then(|o| o.fable_plan_eligible)
+                .unwrap_or_else(|| AnthropicQuotaPolicy::is_max_plan(effective_plan_tier))
         {
             out.dispatchable_now = false;
             out.exclude_reason = Some(ExcludeReason::ModelUnsupported);
@@ -1612,20 +1614,14 @@ pub fn classify_node_with_state(
     }
 
     // 2a2. OpenAI Codex degraded-model restriction (`openai-degraded` plugin).
-    // Regular API key traffic skips degraded-restricted Codex slots until manually recovered;
-    // admin diagnostic/probe requests and dedicated image-gen API keys remain exempt.
-    if node.node_type == NodeType::CodexVm && st_opt.is_some_and(|st| st.openai_degraded_restricted)
-    {
-        let exempt = req_opt.is_some_and(|req| openai_degraded_request_exempt(req, node));
-        if !exempt {
-            cls.push_restrict(RestrictReason::OpenaiDegraded);
-            cls.restricted_band = cls.restricted_band.max(2);
-            cls.dispatchable_now = false;
-            cls.probe_eligible_until_ms = None;
-            if cls.exclude_reason.is_none() {
-                cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
-                cls.exclude_detail = Some("openai_degraded".to_owned());
-            }
+    if st_opt.is_some_and(|st| openai_degraded_blocks(node, st, req_opt)) {
+        cls.push_restrict(RestrictReason::OpenaiDegraded);
+        cls.restricted_band = cls.restricted_band.max(2);
+        cls.dispatchable_now = false;
+        cls.probe_eligible_until_ms = None;
+        if cls.exclude_reason.is_none() {
+            cls.exclude_reason = Some(ExcludeReason::NotSchedulable);
+            cls.exclude_detail = Some("openai_degraded".to_owned());
         }
     }
 
@@ -1713,7 +1709,11 @@ pub fn classify_node_with_state(
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
                 let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
-                let hit7 = block7 && metrics.quota_util_7d_pct >= lim7;
+                let spent = codex_week_spent(node, metrics.quota_util_7d_pct);
+                let hit7 = spent || (block7 && metrics.quota_util_7d_pct >= lim7);
+                if spent {
+                    cls.push_restrict(RestrictReason::Quota7dExhausted);
+                }
                 if let Some(st) = st_opt {
                     if hit5 {
                         if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
@@ -2012,36 +2012,28 @@ pub fn classify_node_with_state(
     {
         cls.probe_eligible_until_ms = None;
     }
+    // Live status (including seat frames) needs the weekly reset, not the first short
+    // cooldown to expire. Request retries keep their normal earliest wakeup.
+    if req_opt.is_none()
+        && cls
+            .restrict_reasons
+            .contains(&RestrictReason::Quota7dExhausted)
+    {
+        cls.restriction_until_ms = st_opt.and_then(NodeMutable::effective_quota_7d_reset_at_ms);
+    }
     (cls, metrics)
 }
 
-/// Returns `true` when `req` is explicitly exempt from `openai_degraded` scheduling restriction:
-/// - Admin diagnostic / test-chat / plugin probes (`is_admin_diagnostic`)
-/// - Dedicated image-generation API keys (`KeyMode::ImageOnly`, which carry `image_model_ids`)
-/// - Image requests (`protocol == "openai.images"`) whose key scope explicitly names this node
-///   in `allowed_node_keys`.
-pub(crate) fn openai_degraded_request_exempt(
-    req: &AcquireRequest,
+/// The gateway routes image-model bridges through `openai.images` too. Image inputs and
+/// tool declarations on ordinary conversations keep their original protocol.
+pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
+    st: &NodeMutable,
+    req: Option<&AcquireRequest>,
 ) -> bool {
-    if req.is_admin_diagnostic {
-        return true;
-    }
-    if req.api_key_scope.image_model_ids.is_some() {
-        return true;
-    }
-    if req.protocol == "openai.images"
-        && req.api_key_scope.resource_routes.is_empty()
-        && !req.api_key_scope.allowed_node_keys.is_empty()
-        && req
-            .api_key_scope
-            .allowed_node_keys
-            .iter()
-            .any(|k| *k == node.node_key)
-    {
-        return true;
-    }
-    false
+    node.node_type == NodeType::CodexVm
+        && st.openai_degraded_restricted
+        && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
 }
 
 /// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
@@ -2221,7 +2213,7 @@ pub fn filter_members_for<'a>(
 }
 
 /// Detailed Stage 0 filter returning `(admitted, excluded, earliest_restricted_until_ms)`.
-/// Uses `PoolCompiledIndex` pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
+/// Uses the snapshot's pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_members_detailed<'a>(
     snap: &'a IndexedSnapshot,
@@ -3167,6 +3159,11 @@ fn quota_soft_exhausted_at(
     quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
+/// Per-slot thresholds control early cutoffs. A spent plan still needs spendable credits.
+pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool {
+    node.node_type == NodeType::CodexVm && used_pct >= 100.0
+}
+
 fn quota_soft_exhausted_with_state(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
@@ -3181,7 +3178,9 @@ fn quota_soft_exhausted_with_state(
         return false;
     }
     let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
-    (block5 && metrics.quota_util_5h_pct >= lim5) || (block7 && metrics.quota_util_7d_pct >= lim7)
+    codex_week_spent(node, metrics.quota_util_7d_pct)
+        || (block5 && metrics.quota_util_5h_pct >= lim5)
+        || (block7 && metrics.quota_util_7d_pct >= lim7)
 }
 
 fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) -> Option<String> {
@@ -3329,7 +3328,7 @@ mod fable_7d_gate_tests {
             provider: Provider::Anthropic,
             protocol: None,
             owner_id: None,
-            plan_tier: None,
+            plan_tier: Some(CompactString::const_new("max")),
             weight_tier_mode: WeightTierMode::Manual,
             weight_tier: 5,
             auto_weight_tier: None,
@@ -4293,24 +4292,25 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Regular standard API key calling `/v1/images/generations` without explicit node pin is ALSO blocked.
+        // 2b. Images are eligible without a node pin. Resource scope still limits access.
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
         regular_img_req.model = CompactString::const_new("gpt-image-1.5");
         let (adm_reg_img, _) =
             filter_members(&snap, &snap.raw.pools[0], &regular_img_req, &nodes, now);
-        assert!(
-            adm_reg_img.is_empty(),
-            "unpinned regular API key must not bypass openai_degraded even on image protocol"
-        );
+        assert_eq!(adm_reg_img.len(), 1);
         regular_img_req.api_key_scope.allowed_node_keys = vec![node.node_key.clone()];
-        assert!(openai_degraded_request_exempt(&regular_img_req, &node));
         regular_img_req.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
             pool_id: pool.id.clone(),
             node_keys: vec![node.node_key.clone()],
             preferred: false,
         }];
-        assert!(!openai_degraded_request_exempt(&regular_img_req, &node));
+        let (scoped, _) = filter_members(&snap, &pool, &regular_img_req, &nodes, now);
+        assert_eq!(scoped.len(), 1);
+        regular_img_req.api_key_scope.allowed_node_keys = vec!["codex_vm:other".into()];
+        regular_img_req.api_key_scope.resource_routes[0].node_keys = vec!["codex_vm:other".into()];
+        let (outside, _) = filter_members(&snap, &pool, &regular_img_req, &nodes, now);
+        assert!(outside.is_empty());
 
         // 3. Admin diagnostic / test-chat request is exempt.
         let mut diag_req = regular_req.clone();
@@ -4337,14 +4337,25 @@ mod api_endpoint_protocol_tests {
             1,
             "dedicated image-gen key bound to degraded slot must be allowed, excl={excl_img_key:?}"
         );
+        image_only_req.protocol = "openai.responses".into();
+        let (non_image, _) = filter_members(&snap, &pool, &image_only_req, &nodes, now);
+        assert!(non_image.is_empty());
 
-        // 5. Manual recovery via `health::unrest_node` clears restriction and restores regular scheduling.
+        // Clearing unrelated cooldowns must not recover the plugin's persisted restriction.
         let delta_ring = crate::delta::DirtyDeltaRing::new();
         let events = crate::events::EventRingBuffer::new("ep-1");
         let unrest =
             crate::health::unrest_node(&nodes, &delta_ring, &events, &node.node_key, None, false);
         assert!(unrest.ok);
-        assert!(unrest.cleared_cooldowns >= 1);
+        assert_eq!(unrest.cleared_cooldowns, 0);
+        let (after_unrest, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
+        assert!(after_unrest.is_empty());
+        rt.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            openai_degraded_restricted: Some(false),
+            ..Default::default()
+        });
         let (adm_recovered, _) =
             filter_members(&snap, &snap.raw.pools[0], &regular_req, &nodes, now);
         assert_eq!(
@@ -4618,7 +4629,7 @@ mod api_endpoint_protocol_tests {
                 .contains(&RestrictReason::OpenaiDegraded)
         );
 
-        // 5. Manual unrest clears restriction in engine and restores regular dispatch.
+        // 5. A credential/cooldown reset followed by partial telemetry cannot release the slot.
         engine.unrest(UnrestRequest {
             node_key: deg_node.node_key.clone(),
             model_scope: None,
@@ -4626,12 +4637,33 @@ mod api_endpoint_protocol_tests {
             clear_ban: true,
             credential_replaced: false,
         });
+        let push_restriction = |restricted| {
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key: deg_node.node_key.clone(),
+                    openai_degraded_restricted: restricted,
+                    ..Default::default()
+                }],
+            });
+        };
+        push_restriction(None);
+        reg.exclude_nodes = vec![ok_node.node_key.clone()];
+        reg.no_queue = true;
+        reg.request_id = "req-only-restricted".into();
+        assert!(engine.acquire(reg.clone()).await.is_err());
+
+        push_restriction(Some(false));
+        reg.request_id = "req-after-recovery".into();
+        let recovered = engine.acquire(reg).await.expect("plugin recovered");
+        assert_eq!(recovered.selected_node.node_key, deg_node.node_key);
+        release_ok(recovered.lease_id);
         let live_after = engine.live_snapshot();
         let live_deg_after = live_after
             .nodes
             .iter()
             .find(|n| n.node_key == deg_node.node_key)
-            .expect("deg node after unrest");
+            .expect("deg node after plugin recovery");
         assert!(!live_deg_after.restricted);
         assert!(
             !live_deg_after

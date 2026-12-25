@@ -29,7 +29,6 @@
 | 20 | `pool/account-quota.mjs:497` `_applyQuotaBatchToPg` | 账号 / 窗口 / 分配 / 修剪四条语句各自自动提交 | `QuotaFlusher` 同样四条语句、同一连接顺序执行（不包事务，与 Node 相同的失败恢复：放回未覆盖的条目） | 计数列 `GREATEST` 保证不倒退，语义不变 |
 | 21 | `db/repos/jev-usage-repo.mjs:44` record（逐次） | 每次审核 5 次往返 | 另提供 `JevUsageAccumulator`：内存累加，每秒一条语句（UNNEST 插事件 + 汇总后的加法 upsert）；`JevUsageRepo::record` 逐次路径保留 | totals 与逐次路径逐行相同（`jev_accumulator_matches_per_call_totals` 对比两个库） |
 | 22 | `db/pg/pg-log-writer.mjs` 多通道 | 一个共享队列，2 路并发各自取批；同一请求的行可能分在两路并发写 | 队列按 request_id 哈希分成 `concurrency` 条 lane，每条 lane 同时只有一批在写；续写合并父行时只等父行所在 lane（`flush_request`，只等调用前已入队的行） | architecture §4.4「按父 request_id 固定通道」；`log_writer_lanes_keep_every_continuation`：16 个父行 × 6 个并发续写全保留 |
-| 23 | `db/repos/redeem-codes-repo.mjs:144` redeemAsync | 事务外先查 code/用户，事务内乐观 `WHERE status='unused'` | 相同（乐观更新保证只记一次账） | 已核对等价，`redeem_code_credits_once` 并发验证 |
 | 24 | 缓存失效 | 写库后由 `notifyPrimaryTablesMutated` 按表名路由 | 写方法返回 `Committed<T>`，失效 = 同一张路由表（`cache::table_prefixes`，与 Node `onDbTablesMutated` 黄金样例逐表一致），另加两个 Rust 独有缓存前缀 `entity:pool:client_policy:`、`risk:guards:` | architecture §5.7 |
 | 25 | `db/repos/usage-logs-view.mjs:1480` listRiskEvents | 只在同步 PgSyncDb 路径可用（`json_valid`/`json_extract`/`instr` 靠 sql-compat 翻译；异步路径直接报 `function json_valid(text) does not exist`） | `risk_events` 过滤在 Rust 里直接写成 PG 语法（`pg_input_is_valid` / `#>>` / `strpos`），任何路径都能用 | 黄金样例对比的是 Node 同步路径的结果 |
 

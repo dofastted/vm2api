@@ -9,11 +9,15 @@ CLI usage:
     python3 scripts/gemini_agy_patch.py status  --path <agy> [--require-patched] [--json]
     python3 scripts/gemini_agy_patch.py patch   --path <agy> [--no-backup] [--json]
     python3 scripts/gemini_agy_patch.py restore --path <agy>
+    python3 scripts/gemini_agy_patch.py verify-payload  --source <dir> --public-key <pem>
+    python3 scripts/gemini_agy_patch.py install-payload --source <dir> --public-key <pem> --dest <dir>
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import errno
 import hashlib
 import json
 import mmap
@@ -24,12 +28,14 @@ import shutil
 import stat
 import struct
 import sys
+import tempfile
 from types import MappingProxyType
 
 BAK = ".agybak"
 CHUNK_SIZE = 1 << 20
 
 # Official Linux amd64 Antigravity CLI 1.5.9 digests (unpatched & eligibility-patched).
+SIGNED_AGY_VERSION = "1.5.9"
 AGY_UNPATCHED_SHA256 = (
     "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43"
 )
@@ -108,6 +114,31 @@ def agy_version_ge(actual: str | None, minimum: str | None) -> bool | None:
     return cur >= req
 
 
+def _check_signed_agy_digest(digest):
+    # The signed releases bundle 1.5.9, which has no standalone download pin.
+    if not (isinstance(digest, str) and digest in (AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256)):
+        raise PayloadError("unsupported signed Gemini agy SHA-256; check the original payload")
+
+
+def signed_agy_member(manifest):
+    """Schema 1 ships its own agy. Encrypted CRAG manifests bind it dynamically."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        return None
+    if manifest.get("family") == "crag" and manifest.get("encrypted") is True:
+        return None
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise ValueError("signed Gemini manifest missing files[] for agy")
+    entries = [entry for entry in files if isinstance(entry, dict) and entry.get("name") == "agy"]
+    if len(entries) != 1:
+        raise ValueError("signed Gemini manifest must list exactly one agy")
+    member = entries[0]
+    _check_signed_agy_digest(member.get("sha256"))
+    if type(member.get("size")) is not int or not 0 < member["size"] <= _MEMBER_LIMIT:
+        raise ValueError("invalid signed Gemini agy size")
+    return {"name": "agy", "sha256": member["sha256"], "size": member["size"]}
+
+
 def resolve_payload_agy_requirement(
     manifest,
     *,
@@ -127,6 +158,10 @@ def resolve_payload_agy_requirement(
             if isinstance(raw_min, str) and parse_agy_semver(raw_min) is not None:
                 min_version = raw_min.strip()
                 break
+        if signed_agy_member(manifest) is not None:
+            if min_version and not agy_version_ge(SIGNED_AGY_VERSION, min_version):
+                raise ValueError(f"signed agy {SIGNED_AGY_VERSION} is below payload min_agy_version {min_version}")
+            return min_version, SIGNED_AGY_VERSION
         for raw_pref in (
             manifest.get("calibrated_agy_version"),
             proto_caps.get("calibrated_agy_version"),
@@ -765,10 +800,382 @@ def _default_agy_path() -> Path:
     )
 
 
+# ---------------------------------------------------------------------------
+# Signed CRAGGemini payload: verify and install.
+#
+# This lives here rather than in its own module because every released installer
+# and maintenance bundle copies a fixed file list, and this file is on all of them.
+# Output lines and error codes are read by gemini-host, gemini-maintenance and
+# install.sh, so keep them stable.
+# ---------------------------------------------------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _point_add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    e1, e2 = (y1 - x1) * (y2 - x2) % _P, (y1 + x1) * (y2 + x2) % _P
+    c, d = 2 * t1 * t2 * _D % _P, 2 * z1 * z2 % _P
+    e, f, g, h = e2 - e1, d - c, d + c, e2 + e1
+    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+
+
+def _point_mul(scalar, point):
+    result = (0, 1, 1, 0)
+    while scalar:
+        if scalar & 1:
+            result = _point_add(result, point)
+        point = _point_add(point, point)
+        scalar >>= 1
+    return result
+
+
+def _point_decode(raw):
+    value = int.from_bytes(raw, "little")
+    y, sign = value & ((1 << 255) - 1), value >> 255
+    if y >= _P:
+        return None
+    u, v = (y * y - 1) % _P, (_D * y * y + 1) % _P
+    x = u * pow(v, 3, _P) * pow(u * pow(v, 7, _P) % _P, (_P - 5) // 8, _P) % _P
+    if (v * x * x - u) % _P:
+        x = x * _SQRT_M1 % _P
+    if (v * x * x - u) % _P or (x == 0 and sign):
+        return None
+    if x & 1 != sign:
+        x = _P - x
+    return x, y, 1, x * y % _P
+
+
+_BASE_Y = 4 * pow(5, _P - 2, _P) % _P
+_BASE = _point_decode(_BASE_Y.to_bytes(32, "little"))
+
+
+def ed25519_verify(public_key, message, signature) -> bool:
+    """RFC 8032 verification of public data only; there is nothing secret to leak."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    key, commitment = _point_decode(public_key), _point_decode(signature[:32])
+    scalar = int.from_bytes(signature[32:], "little")
+    if key is None or commitment is None or scalar >= _L:
+        return False
+    challenge = int.from_bytes(
+        hashlib.sha512(signature[:32] + public_key + message).digest(), "little"
+    ) % _L
+    left = _point_mul(scalar, _BASE)
+    right = _point_add(commitment, _point_mul(challenge, key))
+    return not (
+        (left[0] * right[2] - right[0] * left[2]) % _P
+        or (left[1] * right[2] - right[1] * left[2]) % _P
+    )
+
+
+_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
+class PayloadError(ValueError):
+    pass
+
+
+def ed25519_public_bytes(pem) -> bytes:
+    """Raw key from an Ed25519 SubjectPublicKeyInfo PEM."""
+    text = pem.decode("ascii", "strict") if isinstance(pem, bytes) else pem
+    match = re.fullmatch(
+        r"\s*-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)-----END PUBLIC KEY-----\s*",
+        text,
+    )
+    try:
+        der = base64.b64decode("".join(match[1].split()), validate=True) if match else b""
+    except ValueError:
+        der = b""
+    if len(der) != 44 or not der.startswith(_SPKI_PREFIX):
+        raise PayloadError("gemini_payload_invalid_signature")
+    return der[12:]
+
+
+def b64url_decode_strict(value, length=None) -> bytes:
+    """Canonical unpadded base64url only."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise PayloadError("gemini_payload_invalid_manifest")
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except ValueError:
+        raise PayloadError("gemini_payload_invalid_manifest") from None
+    if (length is not None and len(raw) != length) or (
+        base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != value
+    ):
+        raise PayloadError("gemini_payload_invalid_manifest")
+    return raw
+
+
+_PAYLOAD_DOMAIN = b"CRAG-PAYLOAD-V1\x00"
+_PAYLOAD_PRODUCT = "craggemini"
+_SIGNED_MANIFEST_VERSIONS = ("0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0")
+_SIGNED_MANIFEST_FILES = {"craggemini": 0o755, "libagy_bridge.so": 0o644, "agy": 0o755}
+_ENCRYPTED_REQUIRED = {
+    "craggemini": 0o755,
+    "craggemini.payload.enc": 0o644,
+    "libagy_bridge.so": 0o644,
+    "crag-license-public.pem": 0o644,
+    "agy": 0o755,
+}
+_ENCRYPTED_OPTIONAL = {"LICENSES.txt": 0o644, "unpack-note.md": 0o644}
+_MEMBER_LIMIT = 512 * 1024 * 1024
+_HEX64 = re.compile(r"[a-f0-9]{64}")
+
+
+def _is_hex64(value) -> bool:
+    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
+
+
+def _open_member(path, limit):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    handle = os.fdopen(os.open(path, flags), "rb")
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+        handle.close()
+        raise PayloadError("gemini_payload_invalid_file")
+    return handle
+
+
+def _read_member(path, limit) -> bytes:
+    with _open_member(path, limit) as handle:
+        raw = handle.read(limit + 1)
+    if not 0 < len(raw) <= limit:
+        raise PayloadError("gemini_payload_invalid_file")
+    return raw
+
+
+def _parse_encrypted_manifest(manifest, public_key):
+    invalid = PayloadError("gemini_payload_invalid_manifest")
+    version = manifest.get("software_version")
+    if (
+        manifest.get("family") != "crag"
+        or manifest.get("encrypted") is not True
+        or manifest.get("runtime") != "native"
+        or manifest.get("entrypoint") != _PAYLOAD_PRODUCT
+        or manifest.get("arch") != "amd64"
+        or not isinstance(version, str)
+        or not re.fullmatch(r"[a-zA-Z0-9.-]{1,64}", version)
+    ):
+        raise invalid
+    auth = manifest.get("authorization")
+    if (
+        not isinstance(auth, dict)
+        or auth.get("scheme") != "ed25519-x25519-v1"
+        or auth.get("product") != _PAYLOAD_PRODUCT
+        or not isinstance(auth.get("public_key"), str)
+        or not isinstance(auth.get("public_key_id"), str)
+    ):
+        raise invalid
+    manifest_key = b64url_decode_strict(auth["public_key"], 32)
+    if (
+        auth["public_key_id"] != hashlib.sha256(manifest_key).hexdigest()
+        or manifest_key != public_key
+    ):
+        raise PayloadError("gemini_payload_invalid_signature")
+    payload = manifest.get("payload")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("path") != "craggemini.payload.enc"
+        or payload.get("format") != "CRAGV2E1"
+        or payload.get("algorithm") != "aes-256-gcm"
+        or not all(
+            _is_hex64(payload.get(key))
+            for key in ("key_id", "plaintext_sha256", "ciphertext_sha256")
+        )
+        or not isinstance(payload.get("signature"), str)
+    ):
+        raise invalid
+    # Key order is part of the signature.
+    statement = {
+        "product": _PAYLOAD_PRODUCT,
+        **{
+            key: payload[key]
+            for key in ("format", "algorithm", "key_id", "plaintext_sha256", "ciphertext_sha256")
+        },
+    }
+    signed = _PAYLOAD_DOMAIN + json.dumps(statement, separators=(",", ":")).encode()
+    if not ed25519_verify(public_key, signed, b64url_decode_strict(payload["signature"], 64)):
+        raise PayloadError("gemini_payload_invalid_signature")
+    digests = manifest.get("sha256")
+    if not isinstance(digests, dict):
+        raise invalid
+    files = []
+    for name, mode in _ENCRYPTED_REQUIRED.items():
+        if name == "agy":
+            # The host's official agy upgrades on its own, so its digest is not binding here.
+            if name in digests and not _is_hex64(digests[name]):
+                raise invalid
+            files.append({"name": name, "mode": mode, "dynamic": True})
+            continue
+        digest = digests.get(name)
+        if not _is_hex64(digest) or (
+            name == "craggemini.payload.enc" and digest != payload["ciphertext_sha256"]
+        ):
+            raise invalid
+        files.append({"name": name, "sha256": digest, "mode": mode})
+    for name, digest in digests.items():
+        if name in _ENCRYPTED_REQUIRED:
+            continue
+        if name not in _ENCRYPTED_OPTIONAL or not _is_hex64(digest):
+            raise invalid
+        files.append({"name": name, "sha256": digest, "mode": _ENCRYPTED_OPTIONAL[name]})
+    return version, files
+
+
+def _read_signed_payload(source, public_key_pem):
+    manifest_bytes = _read_member(source / "manifest.json", 65536)
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (ValueError, RecursionError):
+        raise PayloadError("gemini_payload_invalid_manifest") from None
+    if not isinstance(manifest, dict):
+        raise PayloadError("gemini_payload_invalid_manifest")
+    public_key = ed25519_public_bytes(public_key_pem)
+    if manifest.get("family") == "crag" and manifest.get("encrypted") is True:
+        version, files = _parse_encrypted_manifest(manifest, public_key)
+        bundled = _read_member(source / "crag-license-public.pem", 4096)
+        if ed25519_public_bytes(bundled) != public_key:
+            raise PayloadError("gemini_payload_invalid_signature")
+        return version, files, [("manifest.json", manifest_bytes)]
+
+    signature = _read_member(source / "manifest.sig", 64)
+    if not ed25519_verify(public_key, manifest_bytes, signature):
+        raise PayloadError("gemini_payload_invalid_signature")
+    listed = manifest.get("files")
+    if (
+        manifest.get("schema") != 1
+        or manifest.get("platform") != "linux-amd64"
+        or manifest.get("version") not in _SIGNED_MANIFEST_VERSIONS
+        or not isinstance(listed, list)
+        or len(listed) != len(_SIGNED_MANIFEST_FILES)
+    ):
+        raise PayloadError("gemini_payload_invalid_manifest")
+    pending, files = dict(_SIGNED_MANIFEST_FILES), []
+    for entry in listed:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        mode = pending.pop(name, None) if isinstance(name, str) else None
+        size = entry.get("size") if mode is not None else None
+        if (
+            type(size) is not int
+            or not 0 < size <= _MEMBER_LIMIT
+            or not _is_hex64(entry.get("sha256"))
+        ):
+            raise PayloadError("gemini_payload_invalid_manifest")
+        if name == "agy":
+            _check_signed_agy_digest(entry["sha256"])
+        files.append({"name": name, "sha256": entry["sha256"], "size": size, "mode": mode})
+    return manifest["version"], files, [("manifest.json", manifest_bytes), ("manifest.sig", signature)]
+
+
+def matches_payload_member(member, actual, total):
+    if member.get("size") is not None and total != member["size"]:
+        return False
+    return actual == member["sha256"] or (
+        member["name"] == "agy"
+        and member["sha256"] == AGY_UNPATCHED_SHA256
+        and actual == AGY_PATCHED_SHA256
+    )
+
+
+def _check_member(source, member, destination=None):
+    limit = member.get("size") or _MEMBER_LIMIT
+    digest, total = hashlib.sha256(), 0
+    with _open_member(source / member["name"], limit) as handle:
+        output = None
+        if destination is not None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            output = os.fdopen(os.open(destination / member["name"], flags, member["mode"]), "wb")
+        try:
+            while chunk := handle.read(CHUNK_SIZE):
+                total += len(chunk)
+                if total > limit:
+                    raise PayloadError("gemini_payload_member_mismatch")
+                digest.update(chunk)
+                if output is not None:
+                    output.write(chunk)
+        finally:
+            if output is not None:
+                output.close()
+    if member.get("dynamic"):
+        return
+    if not matches_payload_member(member, digest.hexdigest(), total):
+        raise PayloadError("gemini_payload_member_mismatch")
+
+
+def verify_gemini_payload(source, public_key_pem) -> str:
+    source = Path(source)
+    version, files, _ = _read_signed_payload(source, public_key_pem)
+    for member in files:
+        _check_member(source, member)
+    return version
+
+
+def install_gemini_payload(source, destination, public_key_pem) -> str:
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        raise PayloadError("gemini_payload_unsupported_host")
+    source, destination = Path(source), Path(destination)
+    version, files, metadata = _read_signed_payload(source, public_key_pem)
+    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".gemini-payload-", dir=destination.parent))
+    try:
+        for member in files:
+            _check_member(source, member, staging)
+        for name, contents in metadata:
+            fd = os.open(staging / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(contents)
+                os.fchmod(handle.fileno(), 0o644)
+        for member in files:
+            os.chmod(staging / member["name"], member["mode"])
+        os.chmod(staging, 0o755)
+        os.rename(staging, destination)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return version
+
+
+def _payload_main(args) -> int:
+    install = args.action == "install-payload"
+    try:
+        if not args.source or not args.public_key or bool(args.dest) != install:
+            raise PayloadError(
+                "usage: gemini_agy_patch.py verify-payload|install-payload "
+                "--source DIR --public-key FILE [--dest DIR]"
+            )
+        key = args.public_key.read_bytes()
+        # Absolute without resolving symlinks, so a symlinked member stays rejected.
+        source = Path(os.path.abspath(args.source))
+        if install:
+            version = install_gemini_payload(source, Path(os.path.abspath(args.dest)), key)
+        else:
+            version = verify_gemini_payload(source, key)
+    except PayloadError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError) as exc:
+        print(errno.errorcode.get(getattr(exc, "errno", None), exc), file=sys.stderr)
+        return 1
+    print(f"Gemini payload {version} {'installed' if install else 'verified'}")
+    return 0
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Antigravity CLI (agy) eligibility patcher")
-    parser.add_argument("action", choices=("status", "patch", "restore"))
+    parser = argparse.ArgumentParser(
+        description="Antigravity CLI (agy) patcher and signed Gemini payload installer"
+    )
+    parser.add_argument(
+        "action", choices=("status", "patch", "restore", "verify-payload", "install-payload")
+    )
     parser.add_argument("--path", type=Path, default=None, help="Full path to agy / agy.exe")
+    parser.add_argument("--payload-manifest", type=Path, help="Check the signed payload's bundled agy")
+    parser.add_argument("--source", type=Path, help="Payload directory to verify or install")
+    parser.add_argument("--dest", type=Path, help="Install destination (install-payload)")
+    parser.add_argument("--public-key", type=Path, help="Payload signer PEM")
     parser.add_argument(
         "--require-patched",
         "--require-verified",
@@ -783,9 +1190,26 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON result")
     args = parser.parse_args(argv)
+    if args.action.endswith("-payload"):
+        return _payload_main(args)
 
     target = args.path if args.path is not None else _default_agy_path()
     if args.action == "status":
+        if args.payload_manifest is not None:
+            try:
+                member = signed_agy_member(json.loads(_read_member(args.payload_manifest, 65536)))
+                if member is not None:
+                    if target.name != "agy" or not os.access(target, os.X_OK):
+                        raise ValueError("expected executable bundled agy")
+                    _check_member(target.parent, member)
+                    if args.json:
+                        print(json.dumps({"state": "signed", "version": SIGNED_AGY_VERSION}))
+                    else:
+                        print(f"Verified bundled agy {SIGNED_AGY_VERSION}")
+                    return 0
+            except (OSError, ValueError, RecursionError) as exc:
+                print(f"Cannot verify bundled agy: {exc}", file=sys.stderr)
+                return 2
         info = inspect_agy_patch(target)
         if args.json:
             print(json.dumps(info, separators=(",", ":")))

@@ -56,6 +56,20 @@ pub fn public_snapshot(s: &Value) -> Value {
     s
 }
 
+fn class_state(c: &VmClass) -> &'static str {
+    if c.is_off {
+        "off"
+    } else if c.is_valid {
+        "valid"
+    } else if c.is_limited {
+        "limited"
+    } else if c.is_fault {
+        "fault"
+    } else {
+        "invalid"
+    }
+}
+
 /// `collectOperationalSnapshot({ baseSnapshot, ... })` once its reads are done.
 pub fn build_operational_snapshot(
     base: Option<&Value>,
@@ -107,7 +121,11 @@ pub fn build_operational_snapshot(
                 row["revoked"] = r.clone();
             }
             row["invalid"] = item["invalid"].clone();
-            row["status"] = json!(if rev { "已吊销" } else { "已失效" });
+            row["status"] = if truthy(item.get("label")) {
+                item["label"].clone()
+            } else {
+                json!(if rev { "已吊销" } else { "已失效" })
+            };
             row["issue_at"] = item["issue_at"].clone();
             issue.push(row);
         }
@@ -124,17 +142,12 @@ pub fn build_operational_snapshot(
         .flatten()
         .map(|x| to_js_string(Some(x)).trim().to_owned())
         .filter(|s| !s.is_empty());
-        let state = if c.is_valid {
-            "valid"
-        } else if c.is_limited {
-            "limited"
-        } else {
-            "invalid"
-        };
+        let state = class_state(&c);
         push_meta(
             vm.get("id"),
             json!({ "platform": c.platform, "plan": c.plan, "email": email, "state": state,
-                    "revoked": c.is_revoked, "invalid": c.is_invalid && !c.is_revoked, "issue_at": c.issue_at }),
+                    "revoked": c.is_revoked, "invalid": c.is_invalid && !c.is_revoked, "issue_at": c.issue_at,
+                    "label": c.label }),
             &mut classified,
             &mut issue,
         );
@@ -150,22 +163,11 @@ pub fn build_operational_snapshot(
             .flatten()
             .map(|x| to_js_string(Some(x)).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let issue_at = if c.is_invalid || c.is_revoked {
-            resolve_account_issue_at(&e.env)
-        } else {
-            None
-        };
-        let state = if c.is_valid {
-            "valid"
-        } else if c.is_limited {
-            "limited"
-        } else {
-            "invalid"
-        };
+        let state = class_state(&c);
         push_meta(
             e.env.get("id"),
             json!({ "platform": "google", "plan": plan, "email": email, "state": state,
-                    "invalid": c.is_invalid, "issue_at": issue_at }),
+                    "invalid": c.is_invalid, "issue_at": c.issue_at, "label": c.label }),
             &mut classified,
             &mut issue,
         );
@@ -213,7 +215,8 @@ pub fn build_operational_snapshot(
                 .map(|x| to_js_string(Some(x)))
                 .unwrap_or_else(|| "默认池".into());
             let avail = resolved.iter().filter(|a| a["state"] == "valid").count();
-            json!({ "name": name, "count": resolved.len(), "available": avail, "accounts": resolved })
+            let limited = resolved.iter().filter(|a| a["state"] == "limited").count();
+            json!({ "name": name, "count": resolved.len(), "available": avail, "limited": limited, "accounts": resolved })
         })
         .filter(|p| p["count"].as_u64().unwrap_or(0) > 0)
         .collect();
@@ -388,6 +391,43 @@ fn acc_map(snap: Option<&Value>) -> Vec<(String, Value)> {
     out
 }
 
+/// An account that died this recently is reported even when no check saw it alive.
+const CRED_CATCH_UP_MS: f64 = 86_400_000.0;
+
+fn is_reported(row: Option<&Value>) -> bool {
+    row.is_some_and(|r| r["state"] == "firing" && num0(r.get("sent_count")) > 0.0)
+}
+
+/// The incident of one dead account.
+fn cred_signal(kind: &str, a: &Value) -> Value {
+    let p = normalize_provider_key(a.get("platform"));
+    let label = match kind {
+        "revoked" if truthy(a.get("banned")) => "账号封禁",
+        "revoked" => "凭证吊销",
+        "invalid" => "凭证失效",
+        _ => "账号不可用",
+    };
+    let status = match kind {
+        _ if truthy(a.get("status")) => a["status"].clone(),
+        "revoked" => json!("已吊销"),
+        "invalid" => json!("已失效"),
+        _ => json!("不可用"),
+    };
+    let email = a.get("email").filter(|e| truthy(Some(e)));
+    json!({
+        "fingerprint": format!("cred_unavail:{kind}:{p}:{}", to_js_string_or_empty(a.get("id"))),
+        "account": email, "event_type": kind, "severity": "p1", "platform": p,
+        "title": format!("{} {label}", platform_display_label(p)),
+        "debounce_sec": 0, "supports_recovery": false,
+        "issue_accounts": [{
+            "platform": if truthy(a.get("platform")) { a["platform"].clone() } else { json!(p) },
+            "plan": a.get("plan"), "email": email, "status": status,
+            "revoked": kind == "revoked", "invalid": kind == "invalid", "issue_at": a.get("issue_at"),
+        }],
+        "details": ["至少间隔 30 秒的两次检查均确认不可用"],
+    })
+}
+
 fn with_issue(row: &Value, issue: &str) -> Value {
     let mut m = row.as_object().cloned().unwrap_or_default();
     if !truthy(m.get("issue_at")) {
@@ -550,114 +590,151 @@ impl Monitor {
         (ok, result, failed, err)
     }
 
+    /// Dead accounts of this check: the ones to report now, and the incidents that stay open
+    /// without a message. What was reported is read from the stored incidents, so a flap, a
+    /// restart or an upgrade does not repeat it.
     async fn reconcile_creds(
         &self,
         prev: Option<&Value>,
         next: Option<&Value>,
         started: f64,
         cfg: &Value,
-    ) -> Vec<Value> {
-        let Some(next) = next else { return Vec::new() };
+    ) -> (Vec<Value>, Vec<(Value, Option<Value>)>) {
+        let mut open = Vec::new();
+        let Some(next) = next else {
+            return (Vec::new(), open);
+        };
         if self.confirm_wait_ms <= 0.0 {
-            return Vec::new();
+            return (Vec::new(), open);
         }
-        let ev = cfg.get("events").cloned().unwrap_or(json!({}));
+        let on = |k: &str| truthy(cfg.pointer(&format!("/events/{k}")));
         let before = acc_map(prev);
         let after = acc_map(Some(next));
         let t = |r: &Value, k: &str| truthy(r.get(k));
-        {
-            let mut st = self.state.lock();
-            for (_, row) in &after {
-                let id = to_js_string(row.get("id"));
-                let keys = [
-                    format!("revoked:{id}"),
-                    format!("invalid:{id}"),
-                    format!("account_down:{id}"),
-                ];
-                if t(row, "usable") && !t(row, "revoked") && !t(row, "invalid") {
-                    for k in &keys {
-                        map_del(&mut st.pending_cred, k);
-                        map_del(&mut st.confirmed_bad, k);
+        let mut ready: Vec<(String, Value)> = Vec::new();
+        for (_, row) in &after {
+            // Another account in the same slot is another incident.
+            let id = format!(
+                "{}:{}",
+                to_js_string(row.get("id")),
+                to_js_string_or_empty(row.get("email"))
+            );
+            // One dead account is one problem: only its most specific state is reported.
+            let kind = if t(row, "usable") || !t(row, "has_token") {
+                None
+            } else if on("revoked") && t(row, "revoked") {
+                Some("revoked")
+            } else if on("invalid") && t(row, "invalid") {
+                Some("invalid")
+            } else if on("account_down") && !t(row, "off") {
+                Some("account_down")
+            } else {
+                None
+            };
+            {
+                let mut st = self.state.lock();
+                for k in ["revoked", "invalid", "account_down"] {
+                    if Some(k) != kind {
+                        map_del(&mut st.pending_cred, &format!("{k}:{id}"));
                     }
-                    continue;
-                }
-                if !t(row, "has_token") {
-                    for k in &keys {
-                        map_del(&mut st.pending_cred, k);
+                    if t(row, "usable") {
+                        map_del(&mut st.confirmed_bad, &format!("{k}:{id}"));
                     }
-                    continue;
-                }
-                let mut kinds = Vec::new();
-                if truthy(ev.get("revoked")) && t(row, "revoked") {
-                    kinds.push("revoked");
-                } else {
-                    map_del(&mut st.pending_cred, &keys[0]);
-                }
-                if truthy(ev.get("invalid")) && t(row, "invalid") {
-                    kinds.push("invalid");
-                } else {
-                    map_del(&mut st.pending_cred, &keys[1]);
-                }
-                if truthy(ev.get("account_down")) && !t(row, "usable") {
-                    kinds.push("account_down");
-                } else {
-                    map_del(&mut st.pending_cred, &keys[2]);
-                }
-                let old = before
-                    .iter()
-                    .find(|(k, _)| *k == crate::pool::id_key(row.get("id")))
-                    .map(|(_, v)| v);
-                for kind in kinds {
-                    let k = format!("{kind}:{id}");
-                    if map_get(&st.confirmed_bad, &k).is_some() {
-                        continue;
-                    }
-                    if let Some(p) = st.pending_cred.iter().position(|(x, _)| *x == k) {
-                        let e = &mut st.pending_cred[p].1;
-                        if started > e.last_checked_at || e.checks < 2 {
-                            e.checks += 1;
-                            e.last_checked_at = started;
-                        }
-                        e.account = with_issue(row, &e.issue_at);
-                        continue;
-                    }
-                    let newly = prev.is_some()
-                        && match kind {
-                            "revoked" => !old.is_some_and(|o| t(o, "revoked")),
-                            "invalid" => !old.is_some_and(|o| t(o, "invalid")),
-                            _ => old.is_none_or(|o| t(o, "usable")),
-                        };
-                    if !newly {
-                        continue;
-                    }
-                    let issue = if truthy(row.get("issue_at")) {
-                        to_js_string(row.get("issue_at"))
-                    } else {
-                        iso(started)
-                    };
-                    st.pending_cred.push((
-                        k,
-                        PendingCred {
-                            id: row.get("id").cloned().unwrap_or(Value::Null),
-                            kind: kind.into(),
-                            first_seen_at: started,
-                            last_checked_at: started,
-                            checks: 1,
-                            issue_at: issue.clone(),
-                            account: with_issue(row, &issue),
-                        },
-                    ));
                 }
             }
+            let Some(kind) = kind else { continue };
+            let k = format!("{kind}:{id}");
+            let sig = cred_signal(kind, row);
+            if kind != "revoked" {
+                // Reported as banned or revoked before: a milder label is the same problem.
+                let worse = cred_signal("revoked", row);
+                let stored = self.cred_row(&worse).await;
+                if is_reported(stored.as_ref()) {
+                    open.push((worse, stored));
+                    continue;
+                }
+            }
+            let stored = self.cred_row(&sig).await;
+            let issue = date_parse(&to_js_string_or_empty(row.get("issue_at")));
+            let last_sent = date_parse(&to_js_string_or_empty(
+                stored.as_ref().and_then(|r| r.get("last_sent_at")),
+            ));
+            let same_failure = last_sent.is_finite()
+                && if issue.is_finite() {
+                    issue <= last_sent
+                } else {
+                    // Rows of older versions were closed right after the message.
+                    stored
+                        .as_ref()
+                        .is_some_and(|r| r.pointer("/meta/rules").is_none())
+                };
+            if is_reported(stored.as_ref()) || same_failure {
+                map_set(&mut self.state.lock().confirmed_bad, &k, started);
+                open.push((sig, stored));
+                continue;
+            }
+            if stored.as_ref().is_some_and(|r| r["state"] == "firing") {
+                // Confirmed, but quiet hours or a failed delivery kept the message back.
+                ready.push((kind.into(), row.clone()));
+                continue;
+            }
+            let mut st = self.state.lock();
+            if map_get(&st.confirmed_bad, &k).is_some() {
+                continue;
+            }
+            if let Some(p) = st.pending_cred.iter().position(|(x, _)| *x == k) {
+                let e = &mut st.pending_cred[p].1;
+                if started > e.last_checked_at || e.checks < 2 {
+                    e.checks += 1;
+                    e.last_checked_at = started;
+                }
+                e.account = with_issue(row, &e.issue_at);
+                continue;
+            }
+            let seen_alive = prev.is_some()
+                && !before
+                    .iter()
+                    .find(|(x, _)| *x == crate::pool::id_key(row.get("id")))
+                    .is_some_and(|(_, o)| {
+                        o.get("email") == row.get("email")
+                            && match kind {
+                                "account_down" => !t(o, "usable"),
+                                _ => t(o, kind),
+                            }
+                    });
+            // It may also have died while this process was not running.
+            if !seen_alive && !(issue.is_finite() && started - issue < CRED_CATCH_UP_MS) {
+                drop(st);
+                open.push((sig, stored));
+                continue;
+            }
+            let issue_at = if issue.is_finite() {
+                to_js_string(row.get("issue_at"))
+            } else {
+                iso(started)
+            };
+            st.pending_cred.push((
+                k,
+                PendingCred {
+                    id: row.get("id").cloned().unwrap_or(Value::Null),
+                    kind: kind.into(),
+                    first_seen_at: started,
+                    last_checked_at: started,
+                    checks: 1,
+                    issue_at: issue_at.clone(),
+                    account: with_issue(row, &issue_at),
+                },
+            ));
         }
-        let mut ready: [Vec<Value>; 3] = Default::default();
         let entries: Vec<(String, PendingCred)> = self.state.lock().pending_cred.clone();
         for (k, mut e) in entries {
             let cur = after
                 .iter()
                 .find(|(x, _)| *x == crate::pool::id_key(Some(&e.id)))
                 .map(|(_, v)| v);
-            if cur.is_none_or(|c| t(c, "usable") || !t(c, "has_token")) {
+            if cur.is_none_or(|c| {
+                t(c, "usable") || !t(c, "has_token") || c.get("email") != e.account.get("email")
+            }) {
                 map_del(&mut self.state.lock().pending_cred, &k);
                 continue;
             }
@@ -683,31 +760,43 @@ impl Monitor {
             let mut st = self.state.lock();
             map_del(&mut st.pending_cred, &k);
             map_set(&mut st.confirmed_bad, &k, started);
-            let i = match e.kind.as_str() {
-                "revoked" => 0,
-                "invalid" => 1,
-                _ => 2,
-            };
-            ready[i].push(e.account.clone());
+            ready.push((e.kind, e.account));
         }
         let mut out = Vec::new();
-        for (i, kind) in ["revoked", "invalid"].iter().enumerate() {
-            if !ready[i].is_empty() {
+        for kind in ["revoked", "invalid"] {
+            let accounts: Vec<&Value> = ready
+                .iter()
+                .filter(|(k, _)| k == kind)
+                .map(|(_, a)| a)
+                .collect();
+            if !accounts.is_empty() {
                 out.push(json!({
-                    "type": kind, "title": event_title(kind), "count": ready[i].len(),
-                    "ids": ready[i].iter().map(|a| a.get("id").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-                    "accounts": ready[i],
+                    "type": kind, "title": event_title(kind), "count": accounts.len(),
+                    "ids": accounts.iter().map(|a| a.get("id").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+                    "accounts": accounts,
                 }));
             }
         }
-        for a in &ready[2] {
+        for (_, a) in ready.iter().filter(|(k, _)| k == "account_down") {
             out.push(json!({
                 "type": "account_down", "title": event_title("account_down"), "id": a.get("id"),
                 "email": if truthy(a.get("email")) { a["email"].clone() } else { Value::Null },
                 "platform": a.get("platform"), "plan": a.get("plan"), "status": a.get("status"), "issue_at": a.get("issue_at"),
             }));
         }
-        out
+        (out, open)
+    }
+
+    /// The stored incident of this account (not of an earlier account in the same slot).
+    async fn cred_row(&self, sig: &Value) -> Option<Value> {
+        let row = self
+            .noise()?
+            .get_state(sig["fingerprint"].as_str().unwrap_or(""))
+            .await?;
+        match (truthy(sig.get("account")), row.pointer("/meta/account")) {
+            (true, Some(a)) if truthy(Some(a)) && *a != sig["account"] => None,
+            _ => Some(row),
+        }
     }
 
     /// `runOnce({ send, force, digest })` → `{ snapshot, events, dispatched, prev }` (snapshot public).
@@ -811,7 +900,7 @@ impl Monitor {
         }
         self.state.lock().snapshot = next.clone();
         let raw_events = detect_pool_notify_events(prev.as_ref(), next.as_ref(), &cfg);
-        let confirmed = self
+        let (confirmed, open_creds) = self
             .reconcile_creds(prev.as_ref(), next.as_ref(), started, &cfg)
             .await;
         let is_cred = |e: &Value| {
@@ -834,8 +923,6 @@ impl Monitor {
                 || truthy(n.get("servers"))
                 || truthy(n.get("anthropic_400_recent"))
         });
-        let pending_n = self.state.lock().pending_cred.len();
-        let has_anomalies = !events.is_empty() || pending_n > 0;
         let digest_on = truthy(cfg.pointer("/events/digest"));
         {
             let (want, allowed_now) = {
@@ -846,11 +933,12 @@ impl Monitor {
             if digest {
                 events.push(json!({ "type": "digest", "title": event_title("digest") }));
             } else if want && allowed_now {
-                if truthy(cfg.pointer("/anti_noise/skip_healthy_digest")) && !has_anomalies {
+                // Every event has its own message; a digest triggered by one only repeats it.
+                if truthy(cfg.pointer("/anti_noise/skip_healthy_digest")) {
                     if let Some(n) = self.noise() {
                         n.record_healthy_skip(
                             &json!({ "category": "digest", "event_type": "digest", "fingerprint": "digest:healthy",
-                                     "reason": "账号池健康无异常，已跳过冗余巡检汇总", "title": event_title("digest") }),
+                                     "reason": "异常已单独通知，不再发巡检汇总", "title": event_title("digest") }),
                             started,
                         )
                         .await;
@@ -1012,7 +1100,15 @@ impl Monitor {
             if op_active {
                 let next_v = next.clone().unwrap_or(json!({}));
                 let mut op = Vec::new();
-                for s in detect_operational_signals(&next_v, &cfg, started) {
+                let mut pool_open = Vec::new();
+                if let Some(n) = self.noise() {
+                    for p in crate::snapshot::PLATFORMS {
+                        if is_reported(n.get_state(&format!("pool_low:{p}")).await.as_ref()) {
+                            pool_open.push(p);
+                        }
+                    }
+                }
+                for s in detect_operational_signals(&next_v, &cfg, started, &pool_open) {
                     if s.get("stale_expired") != Some(&Value::Bool(true)) {
                         op.push(s);
                         continue;
@@ -1043,49 +1139,7 @@ impl Monitor {
                             "revoked": et == "revoked", "invalid": et == "invalid", "issue_at": ev.get("issue_at"),
                         })],
                     };
-                    let mut by: Vec<(&'static str, Vec<Value>)> = Vec::new();
-                    for a in accounts {
-                        let p = normalize_provider_key(a.get("platform"));
-                        match by.iter_mut().find(|(x, _)| *x == p) {
-                            Some(b) => b.1.push(a),
-                            None => by.push((p, vec![a])),
-                        }
-                    }
-                    for (p, accs) in by {
-                        let label = platform_display_label(p);
-                        let kind = match et {
-                            "revoked" => "凭证吊销",
-                            "invalid" => "凭证失效",
-                            _ => "账号不可用",
-                        };
-                        let mut ids: Vec<String> = accs
-                            .iter()
-                            .map(|a| to_js_string_or_empty(a.get("id")))
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        ids.sort();
-                        let id_key = ids.join(",");
-                        let cd = {
-                            let c = cfg.get("cooldown_sec");
-                            let v = if truthy(c) { to_number(c) } else { 1800.0 };
-                            v.max(300.0)
-                        };
-                        op.push(json!({
-                            "fingerprint": format!("cred_unavail:{et}:{p}:{}", if id_key.is_empty() { number_to_string(started) } else { id_key }),
-                            "event_type": et, "severity": "p1", "platform": p,
-                            "title": format!("{label} {kind}（30s 复核确认）"),
-                            "value": accs.len(), "debounce_sec": 0, "cooldown_sec": num(cd),
-                            "repeat_on_cooldown": false, "supports_recovery": false,
-                            "issue_accounts": accs.iter().map(|a| json!({
-                                "platform": if truthy(a.get("platform")) { a["platform"].clone() } else { json!(p) },
-                                "plan": a.get("plan"),
-                                "email": if truthy(a.get("email")) { a["email"].clone() } else { Value::Null },
-                                "status": if truthy(a.get("status")) { a["status"].clone() } else { json!(if et == "revoked" { "已吊销" } else { "已失效" }) },
-                                "revoked": et == "revoked", "invalid": et == "invalid", "issue_at": a.get("issue_at"),
-                            })).collect::<Vec<_>>(),
-                            "details": [format!("经 30s 窗口持续复核确认，共 {} 个账号100%不可用", accs.len())],
-                        }));
-                    }
+                    op.extend(accounts.iter().map(|a| cred_signal(et, a)));
                 }
                 if let Some(n) = self.noise() {
                     let unavailable: &[&str] = if cfg
@@ -1097,7 +1151,12 @@ impl Monitor {
                     } else {
                         &[]
                     };
-                    let ev = n.evaluate(&op, &cfg, started, unavailable).await;
+                    let mut open = Vec::new();
+                    for (sig, row) in &open_creds {
+                        n.adopt(sig, row.as_ref(), started).await;
+                        open.push(to_js_string(sig.get("fingerprint")));
+                    }
+                    let ev = n.evaluate(&op, &cfg, started, unavailable, &open).await;
                     for b in &ev.send_batches {
                         let msg = render_incident_message(&b.events, &cfg, &self.base_url);
                         let primary = &b.events[0];
@@ -1110,6 +1169,14 @@ impl Monitor {
                         });
                         let (ok, result, _, err) =
                             self.dispatch_with_audit(&cfg, &msg, &meta, None).await;
+                        // One channel that got it is enough: a retry would repeat it there.
+                        if !ok
+                            && !arr(result.get("results"))
+                                .iter()
+                                .any(|r| r.get("ok") == Some(&Value::Bool(true)))
+                        {
+                            n.undo_sent(b).await;
+                        }
                         if !ok {
                             delivery_error = Some(if truthy(Some(&err)) {
                                 err

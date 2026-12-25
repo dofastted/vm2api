@@ -35,7 +35,10 @@ import {
   unwrapGeminiEnvironment,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { clearVmRestriction } from '@/features/vm/clear-restriction'
+import {
+  clearVmRestriction,
+  recoverCopy,
+} from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import {
   SchedulableSwitch,
@@ -332,7 +335,7 @@ export function VmActionsProvider({
     meta: { vmWrite: true },
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
-      toast.success(vm.gemini ? '模型复测完成' : '已清除冷却 / 熔断并刷新状态')
+      toast.success(recoverCopy(vm).done)
       setRecoverTarget(null)
       await invalidate(vm)
     },
@@ -382,6 +385,7 @@ export function VmActionsProvider({
   const disablingId = busyId(disablePending, disableVars)
   const enablingId = busyId(enablePending, enableVars)
   const recoveringId = busyId(recoverPending, recoverVars)
+  const recoverCopyFor = recoverTarget ? recoverCopy(recoverTarget) : null
   const activatingId = busyId(activePending, activeVars?.vm)
 
   const actions = useMemo<VmActions>(
@@ -616,15 +620,9 @@ export function VmActionsProvider({
       <ConfirmDialog
         open={recoverTarget != null}
         onOpenChange={(open) => !open && setRecoverTarget(null)}
-        title={recoverTarget?.gemini ? '立即复测模型' : '清除冷却 / 熔断'}
-        desc={
-          recoverTarget?.gemini
-            ? '使用当前账号测试模型，测试通过后恢复调度。'
-            : recoverTarget
-              ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
-              : ''
-        }
-        confirmText={recoverTarget?.gemini ? '立即复测' : '确认清除'}
+        title={recoverCopyFor?.title ?? ''}
+        desc={recoverCopyFor?.desc ?? ''}
+        confirmText={recoverCopyFor?.confirmText}
         destructive
         isLoading={recoverPending}
         returnFocusRef={recoverReturnRef}

@@ -777,7 +777,8 @@ async fn run_patch(
             ops.account_limits(&obj_value(&record), true, false);
         }
         if let Some(runtime) = rt {
-            if has_slots {
+            // The Codex kernel enforces the account's request limit itself.
+            if has_slots || (has_conc && is_codex) {
                 runtime.project_kernel_config(&obj_value(&record)).await;
             }
             runtime.scheduler_changed();
@@ -1246,8 +1247,10 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
         return (
             number(
-                vm2_core::routing::capacity::table(routing)
-                    [vm2_core::routing::capacity::openai_key(vm)]
+                vm2_core::routing::capacity::row(
+                    routing,
+                    vm2_core::routing::capacity::openai_key(vm),
+                )
                 .get("max_concurrency"),
             ),
             number(p.get("max_rpm")).max(0.0),
@@ -1264,8 +1267,10 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     let p = super::quota::resolve_tier_policy(routing.get("tiers"), tier);
     (
         number(
-            vm2_core::routing::capacity::table(routing)
-                [vm2_core::routing::capacity::claude_key(vm, None)]
+            vm2_core::routing::capacity::row(
+                routing,
+                vm2_core::routing::capacity::claude_key(vm, None),
+            )
             .get("max_concurrency"),
         ),
         number(p.get("max_rpm")),

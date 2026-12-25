@@ -14,6 +14,7 @@ use super::detail::{crag_telemetry_status, named_kernel, to_public_kernel_health
 use super::js::Obj;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use vm2_slot::kernel_config::{CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, GuestIdentity};
 
 /// The kernel side of `readSlotProcessStatus`.
 #[async_trait]
@@ -22,7 +23,40 @@ pub trait ProcessProbe: Send + Sync {
     async fn health(&self) -> Result<Value, ()>;
     /// `callWorkerPost(exec, '/internal/v1/telemetry/apply', body, ...)` → `(status, body)`.
     async fn telemetry_apply(&self, body: Value) -> (u16, Value);
+    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
+    fn guest_identity(&self) -> GuestIdentity;
 }
+
+/// Why a live apply must not turn telemetry on: the slot reports its guest's identity and the
+/// running kernel is not known to read it. Turning telemetry off is never held back.
+pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option<&'static str> {
+    if health.is_some_and(|h| is_true(h, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) {
+        return None;
+    }
+    match slot {
+        GuestIdentity::NotUsed => None,
+        GuestIdentity::PushedKernel => {
+            Some("运行中的 CRAG 内核较旧，遥测未开启；重启虚拟机换上新内核后生效")
+        }
+        GuestIdentity::SharedStoreKernel => Some(
+            "运行中的 CRAG 内核较旧，遥测未开启；重启不会换内核，需先更新节点共享仓里的 CRAG 内核",
+        ),
+    }
+}
+
+/// A guest-identity slot with a current kernel that is still off: a custom-erofs guest boots
+/// off, and a kernel-only restart pushes the node the `kernel.json` already on disk.
+const GUEST_KERNEL_BOOTED_OFF: &str =
+    "虚拟机内核重启后遥测仍为关闭；解锁后点一次「写入配置」即可开启";
+
+/// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`).
+pub const APPLY_SCOPES: [&str; 5] = [
+    "native_claude_launch",
+    "headless_bridge",
+    "native_tui",
+    "native_cc",
+    "companion_pty",
+];
 
 const UNCONFIRMED: &str = "未能核验 CRAG 启动策略";
 
@@ -59,10 +93,6 @@ fn supports_upload(h: &Value) -> bool {
 
 fn supports_log(h: &Value) -> bool {
     supports_apply(h) && is_true(h, "crag_telemetry_log_v1")
-}
-
-fn supports_audit(h: &Value) -> bool {
-    supports_upload(h) && is_true(h, "crag_telemetry_audit_v1")
 }
 
 /// `cragStatus({...})`'s inputs (destructuring defaults: absent = `null` / `false`).
@@ -233,26 +263,15 @@ fn crag_error_text(code: &str) -> Option<&'static str> {
 
 /// `verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays)` over the apply answer,
 /// shaped straight into `cragStatus({ ...verified, upload_supported })`.
-fn verified_status(
-    status: u16,
-    body: &Value,
-    enabled: bool,
-    audit_days: Option<f64>,
-    upload_supported: bool,
-) -> Value {
-    let scope_ok = matches!(
-        body.get("scope").and_then(Value::as_str),
-        Some("native_claude_launch" | "headless_bridge")
-    );
+fn verified_status(status: u16, body: &Value, enabled: bool, upload_supported: bool) -> Value {
+    let scope_ok = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| APPLY_SCOPES.contains(&s));
     if status == 200
         && is_true(body, "ok")
         && is_true(body, "applied")
         && body.get("enabled") == Some(&Value::Bool(enabled))
-        && audit_days.is_none_or(|d| {
-            body.get("audit_retention_days")
-                .and_then(Value::as_f64)
-                .is_some_and(|x| x == d)
-        })
         && scope_ok
         && matches!(body.get("upload_confirmed"), Some(Value::Bool(_)))
     {
@@ -366,8 +385,17 @@ pub async fn read_slot_process_status(
         };
         let opted_out = runtime.get("opted_out") == Some(&Value::Bool(true));
         let enabled = runtime.get("enabled") == Some(&Value::Bool(true));
-        let mismatch = if desired && opted_out {
+        let slot = if desired && !enabled {
+            probe.guest_identity()
+        } else {
+            GuestIdentity::NotUsed
+        };
+        let mismatch = if let Some(reason) = telemetry_held_off(slot, Some(&observed)) {
+            json!(reason)
+        } else if desired && opted_out {
             json!("Claude Code 槽内设置或 OS 特征阻止开启遥测")
+        } else if slot != GuestIdentity::NotUsed {
+            json!(GUEST_KERNEL_BOOTED_OFF)
         } else if Some(&Value::Bool(desired)) != runtime.get("enabled") {
             json!("槽内设置与运行中的 CRAG 策略不一致；需排空并重启 CRAG 内核")
         } else {
@@ -407,19 +435,154 @@ pub async fn read_slot_process_status(
     let Ok(enabled) = telemetry_enabled(vm) else {
         return unconfirmed();
     };
-    let audit_days =
-        supports_audit(&observed).then(|| crate::routing::telemetry_audit_retention_days(routing));
+    if enabled && let Some(reason) = telemetry_held_off(probe.guest_identity(), Some(&observed)) {
+        return crag_status(CragArgs {
+            enabled: json!(false),
+            error: json!(reason),
+            ..CragArgs::default()
+        });
+    }
     let mut body = Obj::new();
     body.set("enabled", enabled);
-    if let Some(d) = audit_days {
-        body.set("audit_retention_days", super::js::num(d));
-    }
     let (status, answer) = probe.telemetry_apply(body.build()).await;
-    verified_status(
-        status,
-        &answer,
-        enabled,
-        audit_days,
-        supports_upload(&observed),
-    )
+    verified_status(status, &answer, enabled, supports_upload(&observed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
+    struct StrictKernel {
+        health: Value,
+        sent: Mutex<Vec<Value>>,
+        slot: GuestIdentity,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessProbe for StrictKernel {
+        fn guest_identity(&self) -> GuestIdentity {
+            self.slot
+        }
+
+        async fn health(&self) -> Result<Value, ()> {
+            Ok(self.health.clone())
+        }
+
+        async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
+            self.sent.lock().unwrap().push(body.clone());
+            match body.as_object().filter(|o| o.len() == 1) {
+                Some(o) if o.get("enabled").is_some_and(Value::is_boolean) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "applied": true,
+                        "enabled": o["enabled"],
+                        "scope": "native_tui",
+                        "upload_confirmed": o["enabled"],
+                    }),
+                ),
+                _ => (400, json!({ "error": { "type": "invalid_request_error" } })),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_page_confirms_the_policy_a_running_crag_kernel_accepted() {
+        let probe = StrictKernel {
+            health: json!({
+                "ok": true,
+                "runtime_variant": "crag-v2",
+                "crag_telemetry_apply_v1": true,
+                "crag_telemetry_upload_v1": true,
+                "crag_telemetry_audit_v1": true,
+            }),
+            sent: Mutex::new(Vec::new()),
+            slot: GuestIdentity::NotUsed,
+        };
+        let vm = json!({
+            "id": "vm-strict-1",
+            "kernel_dataplane": "crag",
+            "seed_policy": { "telemetry_disabled": false },
+        });
+        let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+        assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+        assert_eq!(out["telemetry"]["enabled"], true);
+        assert_eq!(out["telemetry"]["upload_confirmed"], true);
+        assert_eq!(
+            *probe.sent.lock().unwrap(),
+            vec![json!({ "enabled": true })]
+        );
+    }
+
+    async fn guest_identity_status(
+        slot: GuestIdentity,
+        current: bool,
+        runtime: bool,
+        desired: bool,
+    ) -> (Value, Vec<Value>) {
+        let mut health = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "crag_telemetry_apply_v1": true,
+        });
+        if current {
+            health["crag_native_tui_telemetry_v1"] = json!(true);
+        }
+        if runtime {
+            health["telemetry"] = json!({ "enabled": false, "upload_confirmed": false });
+        }
+        let probe = StrictKernel {
+            health,
+            sent: Mutex::new(Vec::new()),
+            slot,
+        };
+        let vm = json!({
+            "id": "vm-guest-1",
+            "kernel_dataplane": "crag",
+            "seed_policy": { "telemetry_disabled": !desired },
+        });
+        let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+        let sent = probe.sent.lock().unwrap().clone();
+        (out, sent)
+    }
+
+    #[tokio::test]
+    async fn status_page_never_turns_an_old_guest_kernel_on() {
+        for (slot, advice) in [
+            (GuestIdentity::PushedKernel, "重启虚拟机换上新内核后生效"),
+            (GuestIdentity::SharedStoreKernel, "节点共享仓里的 CRAG 内核"),
+        ] {
+            for runtime in [false, true] {
+                let (out, sent) = guest_identity_status(slot, false, runtime, true).await;
+                assert_eq!(out["telemetry"]["enabled"], false, "{out}");
+                let error = out["telemetry"]["error"].as_str().unwrap_or_default();
+                assert!(error.contains(advice), "{out}");
+                assert!(sent.is_empty(), "{sent:?}");
+
+                // Off is still confirmed, or applied when health carries no status.
+                let (out, sent) = guest_identity_status(slot, false, runtime, false).await;
+                assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+                assert_eq!(sent.is_empty(), runtime, "{sent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_page_advises_a_current_guest_kernel_that_booted_off() {
+        for slot in [
+            GuestIdentity::PushedKernel,
+            GuestIdentity::SharedStoreKernel,
+        ] {
+            let (out, sent) = guest_identity_status(slot, true, true, true).await;
+            assert_eq!(out["telemetry"]["error"], GUEST_KERNEL_BOOTED_OFF, "{out}");
+            assert!(sent.is_empty(), "{sent:?}");
+
+            // Without a runtime status the page applies on to a current kernel.
+            let (out, sent) = guest_identity_status(slot, true, false, true).await;
+            assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+            assert_eq!(sent, vec![json!({ "enabled": true })]);
+        }
+    }
 }

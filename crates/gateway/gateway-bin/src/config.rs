@@ -8,7 +8,6 @@ use gateway_store::{
     resolve_redis_url_from_env,
 };
 use scheduler_proto::NodeType;
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
@@ -16,45 +15,12 @@ pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
 pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_REQUEST_MIB_MIN: u64 = 8;
-pub const MAX_REQUEST_MIB_MAX: u64 = 128;
-/// `KIN_SCHEDULER_LEASE_TTL_MS` default (same as `scheduler-daemon`).
+/// `KIN_SCHEDULER_LEASE_TTL_MS` default.
 pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
 /// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
 pub const DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS: u64 = 2_000;
-/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default (same as `scheduler-daemon`).
+/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default.
 pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
-
-/// Who compiles and pushes the scheduler topology (`ConfigSnapshot`), the 2s control-plane
-/// telemetry and owns the `scheduler_*` persistence (`KIN_SCHEDULER_TOPOLOGY_OWNER`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TopologyOwner {
-    /// Hosted Node `SchedulerRuntime` bootstraps / syncs the engine (legacy, opt-in via
-    /// `KIN_SCHEDULER_TOPOLOGY_OWNER=node`).
-    Node,
-    /// `kin-gateway` builds the snapshot with `vm2-schedcfg` and Node backs off (default).
-    #[default]
-    Rust,
-}
-
-impl TopologyOwner {
-    /// Only an explicit `node` falls back to the legacy Node owner; unset, blank or anything else
-    /// is `rust`.
-    pub fn parse_env(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "node" => Self::Node,
-            _ => Self::Rust,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Rust => "rust",
-        }
-    }
-}
 
 /// A positive integer env var, else `default` (unset, empty, `0` or garbage).
 fn positive_u64_env(name: &str, default: u64) -> u64 {
@@ -65,163 +31,16 @@ fn positive_u64_env(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataplaneMode {
-    #[default]
-    Off,
-    Anthropic,
-    All,
-}
+/// `dataplane_mode` in the gateway stats and listen log. Every platform is on Rust.
+pub const DATAPLANE_MODE: &str = "all";
 
-impl DataplaneMode {
-    pub fn parse_env(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "anthropic" => Self::Anthropic,
-            "all" | "*" => Self::All,
-            _ => Self::Off,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Anthropic => "anthropic",
-            Self::All => "all",
-        }
-    }
-}
-
-/// Resolve `KIN_RUST_DATAPLANE_MODE` + `KIN_RUST_DATAPLANE_PLATFORMS` into the effective mode and
-/// per-platform switches. Both unset/blank means the default: every platform on Rust (`all`). An
-/// explicit value always wins, including `off` / `none` (which never falls back to `all`).
-pub fn resolve_dataplane(
-    mode_raw: Option<&str>,
-    platforms_raw: Option<&str>,
-) -> (DataplaneMode, DataplanePlatforms) {
-    let is_blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
-    if is_blank(mode_raw) && is_blank(platforms_raw) {
-        return (DataplaneMode::All, DataplanePlatforms::all());
-    }
-    let mut mode = DataplaneMode::parse_env(mode_raw);
-    let platforms = DataplanePlatforms::parse_env(platforms_raw, mode);
-    if mode == DataplaneMode::Off && platforms.any_enabled() {
-        mode = if platforms == DataplanePlatforms::all() {
-            DataplaneMode::All
-        } else {
-            DataplaneMode::Anthropic
-        };
-    }
-    (mode, platforms)
-}
-
-/// Per-platform Rust dataplane cutover switches (`KIN_RUST_DATAPLANE_PLATFORMS`).
-/// `Default` is all `false`; the process default (both env vars unset) is `all`, see
-/// [`resolve_dataplane`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DataplanePlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl DataplanePlatforms {
-    pub const fn off() -> Self {
-        Self {
-            anthropic: false,
-            codex: false,
-            gemini: false,
-            api: false,
-        }
-    }
-
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub const fn anthropic_default() -> Self {
-        Self {
-            anthropic: true,
-            codex: false,
-            gemini: false,
-            api: true,
-        }
-    }
-
-    pub fn from_mode(mode: DataplaneMode) -> Self {
-        match mode {
-            DataplaneMode::Off => Self::off(),
-            DataplaneMode::Anthropic => Self::anthropic_default(),
-            DataplaneMode::All => Self::all(),
-        }
-    }
-
-    pub fn parse_env(platforms_raw: Option<&str>, fallback_mode: DataplaneMode) -> Self {
-        let Some(trimmed) = platforms_raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Self::from_mode(fallback_mode);
-        };
-        let lower = trimmed.to_ascii_lowercase();
-        if matches!(lower.as_str(), "off" | "none" | "0" | "false") {
-            return Self::off();
-        }
-        if matches!(lower.as_str(), "all" | "*") {
-            return Self::all();
-        }
-
-        let mut out = Self::off();
-        for tok in lower.split(',') {
-            match tok.trim() {
-                "all" | "*" => return Self::all(),
-                "anthropic" | "claude" | "cc" => out.anthropic = true,
-                "codex" | "openai" => out.codex = true,
-                "gemini" | "google" => out.gemini = true,
-                "api" | "api_direct" | "direct" => out.api = true,
-                _ => {}
-            }
-        }
-        out
-    }
-
-    pub fn any_enabled(&self) -> bool {
-        self.anthropic || self.codex || self.gemini || self.api
-    }
-
-    pub fn all_enabled(&self) -> bool {
-        self.anthropic && self.codex && self.gemini && self.api
-    }
-
-    pub fn is_node_type_enabled(&self, node_type: NodeType) -> bool {
-        match node_type {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
-    }
-
-    pub fn owned_node_types(&self) -> Vec<NodeType> {
-        let mut out = Vec::with_capacity(4);
-        if self.anthropic {
-            out.push(NodeType::ClaudeVm);
-        }
-        if self.codex {
-            out.push(NodeType::CodexVm);
-        }
-        if self.gemini {
-            out.push(NodeType::GeminiEnv);
-        }
-        if self.api {
-            out.push(NodeType::ApiEndpoint);
-        }
-        out
-    }
-}
+/// Node types whose live telemetry the Rust dataplane owns in the scheduler.
+pub const DATAPLANE_NODE_TYPES: [NodeType; 4] = [
+    NodeType::ClaudeVm,
+    NodeType::CodexVm,
+    NodeType::GeminiEnv,
+    NodeType::ApiEndpoint,
+];
 
 pub fn default_host_worker_threads() -> usize {
     std::thread::available_parallelism()
@@ -238,34 +57,14 @@ pub fn resolve_worker_threads_from_raw(raw: Option<&str>, host_cores: usize) -> 
         .unwrap_or(fallback)
 }
 
-/// Resolve a filesystem path override from a raw env value: a non-blank value wins
-/// verbatim (same blank handling as `KIN_ROUTING_FILE`), otherwise `default()` is used.
-pub fn resolve_path_override_from_raw(
-    raw: Option<&str>,
-    default: impl FnOnce() -> PathBuf,
-) -> PathBuf {
-    raw.filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default)
-}
-
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
     pub listen_host: String,
     pub listen_port: u16,
-    pub node_host: String,
-    pub node_port: u16,
-    pub node_bin: String,
-    pub node_script: PathBuf,
-    pub manage_node: bool,
-    pub scheduler_socket: PathBuf,
-    pub scheduler_cap_file: PathBuf,
     pub scheduler_token_file: PathBuf,
     pub internal_token: String,
-    pub dataplane_mode: DataplaneMode,
-    pub dataplane_platforms: DataplanePlatforms,
     pub db_driver: DbBackend,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
@@ -281,7 +80,6 @@ pub struct GatewayConfig {
     pub shutdown_drain_timeout_ms: u64,
     pub bluegreen_enabled: bool,
     pub standby_start: bool,
-    pub crag_protocol_spec_path: Option<PathBuf>,
     pub rate_capacity: f64,
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
@@ -292,9 +90,9 @@ pub struct GatewayConfig {
     pub scheduler_config_barrier_timeout_ms: u64,
     /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
     pub scheduler_reap_interval_ms: u64,
-    /// `KIN_SCHEDULER_TOPOLOGY_OWNER` (`node` | `rust`, default `rust`). Forced to `rust` when no
-    /// route needs the Node child (see [`GatewayConfig::enforce_zero_node_topology`]).
-    pub topology_owner: TopologyOwner,
+    /// The embedding caller pushes the scheduler topology itself, so no Rust topology controller
+    /// runs. Never set from the environment; the gateway binary always leaves it `false`.
+    pub external_topology: bool,
 }
 
 impl Default for GatewayConfig {
@@ -303,22 +101,13 @@ impl Default for GatewayConfig {
         let data_dir = project_root.join("data");
         let run_dir = data_dir.join("run");
         Self {
-            node_script: project_root.join("src").join("server.mjs"),
             routing_file: resolve_project_config_file(&project_root, "routing.json"),
             project_root,
             data_dir,
             listen_host: "0.0.0.0".to_owned(),
             listen_port: 8787,
-            node_host: "127.0.0.1".to_owned(),
-            node_port: 8788,
-            node_bin: "node".to_owned(),
-            manage_node: true,
-            scheduler_socket: run_dir.join("scheduler.sock"),
-            scheduler_cap_file: run_dir.join("scheduler.cap.json"),
             scheduler_token_file: run_dir.join("scheduler.token"),
             internal_token: generate_ephemeral_token(),
-            dataplane_mode: DataplaneMode::Off,
-            dataplane_platforms: DataplanePlatforms::off(),
             db_driver: DbBackend::Postgres,
             database_url: None,
             redis_url: None,
@@ -333,7 +122,6 @@ impl Default for GatewayConfig {
             shutdown_drain_timeout_ms: 30_000,
             bluegreen_enabled: false,
             standby_start: false,
-            crag_protocol_spec_path: None,
             rate_capacity: 60.0,
             rate_refill_per_sec: 1.0,
             rate_capacity_explicit: false,
@@ -341,7 +129,7 @@ impl Default for GatewayConfig {
             scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
             scheduler_config_barrier_timeout_ms: DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
             scheduler_reap_interval_ms: DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
-            topology_owner: TopologyOwner::Rust,
+            external_topology: false,
         }
     }
 }
@@ -357,19 +145,8 @@ impl GatewayConfig {
         })
     }
 
-    /// Zero-Node invariant: with no hosted Node child (`!needs_node`) nothing else can own the
-    /// scheduler topology, so it is locked to `rust`. Returns `true` when a `node` owner was
-    /// overridden (the caller logs it).
-    pub fn enforce_zero_node_topology(&mut self, needs_node: bool) -> bool {
-        if needs_node || self.topology_owner == TopologyOwner::Rust {
-            return false;
-        }
-        self.topology_owner = TopologyOwner::Rust;
-        true
-    }
-
     /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
-    /// both fields explicit (the same knobs `kin-scheduler` honours).
+    /// both fields explicit.
     pub fn engine_options(&self) -> scheduler_core::EngineOptions {
         scheduler_core::EngineOptions {
             lease_ttl_ms: self.scheduler_lease_ttl_ms,
@@ -394,48 +171,7 @@ impl GatewayConfig {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(8787);
-        let node_port = std::env::var("KIN_NODE_INTERNAL_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(8788);
-        let node_bin = std::env::var("KIN_NODE_BIN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "node".to_owned());
-        // The Node fallback entry is a runtime interface, not a source-tree assumption:
-        // `KIN_NODE_SCRIPT` wins; otherwise `<root>/legacy/node/src/server.mjs` is the default,
-        // falling back to `<root>/src/server.mjs` when only the pre-cleanup path exists.
-        let node_script = resolve_path_override_from_raw(
-            std::env::var("KIN_NODE_SCRIPT").ok().as_deref(),
-            || {
-                let primary = project_root
-                    .join("legacy")
-                    .join("node")
-                    .join("src")
-                    .join("server.mjs");
-                if primary.exists() {
-                    return primary;
-                }
-                let fallback = project_root.join("src").join("server.mjs");
-                if fallback.exists() { fallback } else { primary }
-            },
-        );
-        let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
-            .ok()
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
 
-        let scheduler_socket = std::env::var("KIN_SCHEDULER_SOCK")
-            .or_else(|_| std::env::var("KIN_SCHEDULER_SOCKET"))
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| run_dir.join("scheduler.sock"));
-        let scheduler_cap_file = std::env::var("KIN_SCHEDULER_CAP_FILE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| run_dir.join("scheduler.cap.json"));
         let scheduler_token_file = std::env::var("KIN_SCHEDULER_TOKEN_FILE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -454,12 +190,6 @@ impl GatewayConfig {
             })
             .unwrap_or_else(generate_ephemeral_token);
 
-        let (dataplane_mode, dataplane_platforms) = resolve_dataplane(
-            std::env::var("KIN_RUST_DATAPLANE_MODE").ok().as_deref(),
-            std::env::var("KIN_RUST_DATAPLANE_PLATFORMS")
-                .ok()
-                .as_deref(),
-        );
         let database_url = resolve_pg_database_url_from_env();
         let redis_url = resolve_redis_url_from_env();
         let redis_state_url = resolve_redis_state_url_from_env();
@@ -494,11 +224,6 @@ impl GatewayConfig {
             .filter(|v| !v.trim().is_empty())
             .is_some_and(|p| PathBuf::from(p).exists());
         let standby_start = bluegreen_enabled && !active_marker_present;
-        let crag_protocol_spec_path = std::env::var("CRAG_PROTOCOL_SPEC_PATH")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         let (rate_capacity, rate_refill_per_sec, rate_capacity_explicit) = parse_rate_limit_env(
             std::env::var("KIN_RATE_CAP").ok().as_deref(),
             std::env::var("KIN_RATE_REFILL").ok().as_deref(),
@@ -514,28 +239,14 @@ impl GatewayConfig {
             "KIN_SCHEDULER_REAP_INTERVAL_MS",
             DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
         );
-        let topology_owner = TopologyOwner::parse_env(
-            std::env::var("KIN_SCHEDULER_TOPOLOGY_OWNER")
-                .ok()
-                .as_deref(),
-        );
 
         Ok(Self {
             project_root,
             data_dir,
             listen_host,
             listen_port,
-            node_host: "127.0.0.1".to_owned(),
-            node_port,
-            node_bin,
-            node_script,
-            manage_node,
-            scheduler_socket,
-            scheduler_cap_file,
             scheduler_token_file,
             internal_token,
-            dataplane_mode,
-            dataplane_platforms,
             db_driver,
             database_url,
             redis_url,
@@ -551,7 +262,6 @@ impl GatewayConfig {
             shutdown_drain_timeout_ms,
             bluegreen_enabled,
             standby_start,
-            crag_protocol_spec_path,
             rate_capacity,
             rate_refill_per_sec,
             rate_capacity_explicit,
@@ -559,7 +269,7 @@ impl GatewayConfig {
             scheduler_lease_ttl_ms,
             scheduler_config_barrier_timeout_ms,
             scheduler_reap_interval_ms,
-            topology_owner,
+            external_topology: false,
         })
     }
 
@@ -630,22 +340,7 @@ pub fn resolve_inbound_body_limit_bytes(
     routing: &serde_json::Value,
     ceiling_bytes: usize,
 ) -> usize {
-    let cap = if ceiling_bytes > 0 {
-        ceiling_bytes
-    } else {
-        DEFAULT_MAX_REQUEST_BYTES
-    };
-    let panel_bytes = routing
-        .get("failover")
-        .and_then(|f| f.get("max_request_mib"))
-        .and_then(|v| v.as_f64())
-        .filter(|&mib| mib.is_finite() && mib > 0.0)
-        .map(|mib| {
-            let clamped = (mib.round() as u64).clamp(MAX_REQUEST_MIB_MIN, MAX_REQUEST_MIB_MAX);
-            (clamped as usize).saturating_mul(1024 * 1024)
-        })
-        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
-    cap.min(panel_bytes)
+    vm2_core::config::inbound_body_limit(Some(routing), ceiling_bytes as f64) as usize
 }
 
 fn generate_ephemeral_token() -> String {

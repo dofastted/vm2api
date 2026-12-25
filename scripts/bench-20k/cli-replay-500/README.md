@@ -1,5 +1,31 @@
 # 连续 500 RPM 的隔离回放
 
+## P1-Q 持久化和执行位核对
+
+使用含 `pg_wait_io_wal` 的 PG 18 模板时，`stage_replay.py` 在临时副本内接入 `replay_io.py`。创建全新的隔离环境前，将启动模板字节交给 `replay_io.instrument_setup(raw)`，保留 PG 同步写入及 Redis AOF always，并开启 WAL I/O 计时和 Redis 1 ms 事件采集。实验室脚本和容器名称不匹配时应停止并核对版本。老模板缺少 WAL 字段时仅更新执行位审计。
+
+`python3 -B replay_io.py joint/out/host.jsonl` 计算相邻采样的写入及同步耗时增量，单位微秒。缺样、计数回退或计时关闭的区间不可当作零。Redis LATENCY LATEST 只提供每类事件最近一条及历史峰值，按服务端秒去重，不能据此计算单请求刷盘分位数。AOF 审计要求每次盘从空到非空都有带容量的首条 HSET，此后允许复用容量，DEL 后重新核验。保留完整 AOF 和原始 `host.jsonl`。
+
+## P1 连续调度出站窗口
+
+完整分钟使用 `stage_replay.py` 的 `--minutes` 选项，与 `--windows` 互斥。在 Q 模板的 12 秒 100 条预热后，每 12 ms 发送一条，连续三个完整分钟，共 15,100 条，持位 2 秒。用 `verify_p15.py joint --baseline reference --require-window` 和 `pg_windows.py joint` 分别核对闭环、逐分钟交接与借池分段。保留正式窗口之后的所有返回和 PG 结算。严格退出码要求同批同窗，单独用 `every_window_at_rate` 判定各自然测试窗口实际交接与收包是否都达到 5,000。第一分钟只接在低速预热之后，须明确列出窗末积压。
+
+在下文的 Q 模板准备命令追加 `--windows`，校验原模板后生成模式为 `windows`、发送 5100 条的新副本。该命令只调整回放计划与校验工具，网关、迁移和观测补丁仍需来自同一测试版本。保留前 100 条 12 秒预热，随后连续 60 秒按 12 ms 间隔发送，期间不排空。每个 6 秒窗口 500 条，模拟上游持位 2 秒。用 `python3 -B verify_p15.py joint --require-window` 核对。不得将短持位结果代替长流验收。
+
+报告中 `windows` 的 handoff 和 upstream 包含前窗延后处理的请求，带 _same 后缀的列只看本窗发送，_pending 为窗末仍未到达相应阶段的累计请求数。每窗实际至少 500 次交接和收包对应 `every_window_at_rate`。严格同批同窗还要求每条都在所属窗口截止前收到，延后返回和结算按实际发送分钟单列。任一窗口出现迟发跨窗、缺失账本或多重授权都不能作为通过依据。
+
+同宿主的 Redis TIME 作为脚本开始附近的时钟样本，`to_script_us` 计客户端开始至该时刻，`from_script_us` 含脚本、AOF 同步、响应和任务重新获得调度的时间。跨宿主时钟不同步时不可据此归因。
+
+当合成回放没有专用 grant 事件时，仅对单次授权模式使用 `native_grants.py`。保留现场，在全新副本中排除 `out/grants.csv`，待生成 joined.csv 和 joint-owners.csv 后执行下列命令。只有原授权列全部为空或零，且原生成功申请、调度身份、AOF 持有者、端点、调度租约和交接逐条唯一吻合，才输出标注来源的派生文件。任一缺失、重复、未释放或混合证据均停止。绑定是交叉推导，不能当作独立的 grant 埋点。仍须执行原始闭环检查。
+
+```sh
+python3 -B native_grants.py "$COPY/joint/out" "$RAW/joint/out/grants.csv"
+python3 -B verify_p15.py "$COPY/joint" --baseline "$BASELINE" --require-window
+python3 -B pg_windows.py "$COPY/joint" > "$COPY/pg.csv"
+```
+
+`pg_windows.py` 仅支持完整的 windows 和 sustain 计划。按实际发送时间拆分网关内同键并发等待、连接池、事务准备、获取锁结果、写入、提交和返回。各阶段分位不可相加。lane_share_pct 为该批同键等待时长之和占该批 PG 预留时长之和的百分比。
+
 ## P0-15 快速定位与长流验收
 
 `replay-plan.cjs` 为发送端和持位端提供同一份计划。`burst` 先用 12 秒发 100 条，再用 6 秒发 500 条，每条持位 2 秒，适合定位瞬时入口积压。`sustain` 按下文的原始混合时长和 120 ms 间隔发 7500 条。发送使用绝对截止时间，同时等单调时钟和墙钟到期，以免提前跨分钟。发送中触发停发标志、超过 2048 条未完成或时钟明显跳变时停止新请求，等待已发请求。发送端和模拟上游均拒绝带非回环接口的环境。
@@ -95,6 +121,8 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
 
 普通文件每两秒追增量，每次接收写盘后同步。AOF 在关闭标记后传输。回执包含相对路径与 SHA-256，仍需用 `verify_match.py` 和 `flow_windows.py` 对账。这条管道没有替代数据库持久化，也不能恢复源端首次采集前已丢失的数据。详见[本轮实验记录](../../../docs/rust-pg-redis/p12-atomic.md)。
 
+断线后保留原目录，确认原镜像接收端已退出。在同一采集源重新执行只读发送命令，接收端改用 `mirror.py receive "$NEW_COPY/out" --previous "$INTERRUPTED/out"`。将文件完整传到新目录后，工具校验源端回执和旧文件的每个已保存字节，任一缺失或前缀变化都拒绝出具回执。原发压控制器不重启。接收端要求 Python 3.11 及以上。
+
 从 P0-12 起，使用 `verify_match.py "$ALIGN" --baseline "$SCALEUP" --require-monotonic` 同时核对墙钟与单调计时。缺少任一结束事件、重复、非有限数或哪怕提前不足一毫秒都会失败。该选项不降低原授权、窗口和计费条件。旧实验没有单调时钟字段，只能沿用原命令。
 
 ## P0-13 入站准入
@@ -106,3 +134,9 @@ python3 -Bu scripts/bench-20k/cli-replay-500/mirror.py send "$SOURCE/out" --seco
 在完成采集并按上面步骤核对执行位和 PG 后，运行 `python3 -B scripts/bench-20k/cli-replay-500/admission_report.py "$ALIGN"`。仅适用于本轮 `lab11joint` 独立前缀、`lab1` 合成用户与密钥、两个网关都打开 `gateway_dispatch=debug` 的数据。要求 `out/joined.csv`、网关日志及完整的 `out/full.aof` 或 `out/held.aof`。
 
 按入站 ID 汇总任务启动、结果取回、客户端轮询、挂起到唤醒、唤醒到再次轮询。数组依次为 p50、p95、p99、最大值，单位微秒。`round_trips` 只统计合并准入决策。`out/commands-start.log` 和 `out/commands-end.log` 为状态 Redis 的 `INFO commandstats` 快照，`server_all_scripts` 是两次采样间全实例 EVAL 和 EVALSHA 统计差，覆盖准入、归还及其他业务，不分摊到单请求。AOF 中的 RPM、密钥和用户并发许可单独核对过期与显式释放，执行位授权仍须使用 `verify_match.py` 与 `flow_windows.py` 检查。
+
+## P1 连续满速预热和固定稳态窗口
+
+短持位模板可用 `stage_replay.py --steady`。原 `--minutes` 计划保持不变。新计划开头 100 条低速请求后连续六个整分钟，每 12 ms 一条，合计 30,100 条。第 1–3 分钟作为原严格对照并为稳态预热，第 4–6 分钟单列。原样保留每条请求的截止时间和所有时间戳。
+
+运行 `verify_p15.py "$CAPTURE/joint" --require-window` 后分别检查 `closure_ok`、`original` 和 `steady`。只有闭环成功且对应区间的 `every_window_at_rate` 为真才能判定该区间连续吞吐达标。每分钟核对交接及实收两套积压守恒，跨窗流入只计当窗事件。严格同批同窗还要求 `every_cohort_in_window`。统计中 `returned_before_board_free` 包含密钥、用户任一并发令牌比执行位先归还，缺少令牌摘要的旧记录不能通过本轮释放顺序校验。

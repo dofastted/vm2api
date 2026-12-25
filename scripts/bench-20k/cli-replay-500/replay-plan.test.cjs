@@ -3,6 +3,40 @@ const { test } = require('node:test')
 const { plan, delayUntil } = require('./replay-plan.cjs')
 const { build, fixture } = require('./sender.cjs')
 
+test('three consecutive full minutes at 5000 RPM use one warmup', () => {
+  const load = plan('minutes')
+  assert.equal(load.count, 15100)
+  for (let minute = 0; minute < 3; minute++) {
+    const first = 100 + minute * 5000
+    assert.equal(load.offset(first), 12000 + minute * 60000)
+    assert.equal(load.offset(first + 4999), 12000 + (minute + 1) * 60000 - 12)
+    assert.equal(load.hold(first), 2000)
+  }
+})
+
+test('steady keeps the original three minutes and continues at full rate without a drain', () => {
+  const load = plan('steady')
+  const old = plan('minutes')
+  assert.equal(load.count, 30100)
+  for (let i = 0; i < load.count; i++) {
+    assert.equal(load.offset(i), i < old.count ? old.offset(i) : 192000 + (i - old.count) * 12)
+    assert.equal(load.hold(i), 2000)
+    assert.equal(load.id(i), i)
+  }
+  assert.equal(load.offset(load.count), 372000)
+})
+
+test('ten dispatch windows have a single ramp and no drain gaps', () => {
+  const load = plan('windows')
+  assert.equal(load.count, 5100)
+  for (let i = 100; i < load.count; i++) {
+    assert.equal(load.offset(i), 12000 + (i - 100) * 12)
+    assert.equal(load.id(i), i)
+    assert.equal(load.hold(i), 2000)
+  }
+  assert.equal(load.offset(load.count), 72000)
+})
+
 test('immutable body slices match all five original payloads, headers and sessions', () => {
   for (const seed of [0, 95, 995, 5000, 7495]) {
     for (let i = seed; i < seed + 5; i++) {

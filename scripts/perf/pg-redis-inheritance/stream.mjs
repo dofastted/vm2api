@@ -36,9 +36,7 @@ function parseArgs(argv) {
     pgAppUser: process.env.VM2API_PG_APP_USER || '',
     pgAppName: process.env.VM2API_PG_APP_NAME || '',
     pgDb: process.env.VM2API_PG_DB || 'vm2api',
-    idleCalibrateMs: process.env.VM2API_IDLE_CALIBRATE_MS
-      ? Number(process.env.VM2API_IDLE_CALIBRATE_MS)
-      : 5000,
+    idleCalibrateMs: process.env.VM2API_IDLE_CALIBRATE_MS ? Number(process.env.VM2API_IDLE_CALIBRATE_MS) : 5000,
     redisContainer: process.env.VM2API_REDIS_CONTAINER || 'vm2api-wsl-stack-redis-test-1',
     redisPrefix: process.env.VM2API_REDIS_KEY_PREFIX || 'wslstack:',
     pid: process.env.VM2API_PID ? Number(process.env.VM2API_PID) : null,
@@ -56,30 +54,77 @@ function parseArgs(argv) {
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i]
     const v = argv[i + 1]
-    if (k === '--base') { args.base = v; i++ }
-    else if (k === '--peer-base') { args.peerBase = v; i++ }
-    else if (k === '--api-key') { args.apiKey = v; i++ }
-    else if (k === '--pg-url') { args.pgUrl = v; i++ }
-    else if (k === '--pg-container') { args.pgContainer = v; i++ }
-    else if (k === '--pg-user') { args.pgUser = v; i++ }
-    else if (k === '--pg-app-user') { args.pgAppUser = v; i++ }
-    else if (k === '--pg-app-name') { args.pgAppName = v; i++ }
-    else if (k === '--pg-db') { args.pgDb = v; i++ }
-    else if (k === '--idle-calibrate-ms') { args.idleCalibrateMs = Number(v); i++ }
-    else if (k === '--redis-container') { args.redisContainer = v; i++ }
-    else if (k === '--redis-prefix') { args.redisPrefix = v; i++ }
-    else if (k === '--pid') { args.pid = Number(v); i++ }
-    else if (k === '--peer-pid') { args.peerPid = Number(v); i++ }
-    else if (k === '--internal-token') { args.internalToken = v; i++ }
-    else if (k === '--out') { args.out = v; i++ }
-    else if (k === '--steady-rate') { args.steadyRate = Number(v); i++ }
-    else if (k === '--steady-sec') { args.steadySec = Number(v); i++ }
-    else if (k === '--burst-rate') { args.burstRate = Number(v); i++ }
-    else if (k === '--burst-sec') { args.burstSec = Number(v); i++ }
-    else if (k === '--dual-subscribers') { args.dualSubscribers = Number(v); i++ }
-    else if (k === '--model') { args.model = v; i++ }
-    else if (k === '--subscribers') {
-      args.subscriberCounts = v.split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0)
+    if (k === '--base') {
+      args.base = v
+      i++
+    } else if (k === '--peer-base') {
+      args.peerBase = v
+      i++
+    } else if (k === '--api-key') {
+      args.apiKey = v
+      i++
+    } else if (k === '--pg-url') {
+      args.pgUrl = v
+      i++
+    } else if (k === '--pg-container') {
+      args.pgContainer = v
+      i++
+    } else if (k === '--pg-user') {
+      args.pgUser = v
+      i++
+    } else if (k === '--pg-app-user') {
+      args.pgAppUser = v
+      i++
+    } else if (k === '--pg-app-name') {
+      args.pgAppName = v
+      i++
+    } else if (k === '--pg-db') {
+      args.pgDb = v
+      i++
+    } else if (k === '--idle-calibrate-ms') {
+      args.idleCalibrateMs = Number(v)
+      i++
+    } else if (k === '--redis-container') {
+      args.redisContainer = v
+      i++
+    } else if (k === '--redis-prefix') {
+      args.redisPrefix = v
+      i++
+    } else if (k === '--pid') {
+      args.pid = Number(v)
+      i++
+    } else if (k === '--peer-pid') {
+      args.peerPid = Number(v)
+      i++
+    } else if (k === '--internal-token') {
+      args.internalToken = v
+      i++
+    } else if (k === '--out') {
+      args.out = v
+      i++
+    } else if (k === '--steady-rate') {
+      args.steadyRate = Number(v)
+      i++
+    } else if (k === '--steady-sec') {
+      args.steadySec = Number(v)
+      i++
+    } else if (k === '--burst-rate') {
+      args.burstRate = Number(v)
+      i++
+    } else if (k === '--burst-sec') {
+      args.burstSec = Number(v)
+      i++
+    } else if (k === '--dual-subscribers') {
+      args.dualSubscribers = Number(v)
+      i++
+    } else if (k === '--model') {
+      args.model = v
+      i++
+    } else if (k === '--subscribers') {
+      args.subscriberCounts = v
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n >= 0)
       i++
     }
   }
@@ -107,7 +152,10 @@ function readProcCpuTicks(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
     const closeIdx = stat.lastIndexOf(')')
-    const fields = stat.slice(closeIdx + 2).trim().split(/\s+/)
+    const fields = stat
+      .slice(closeIdx + 2)
+      .trim()
+      .split(/\s+/)
     const utime = Number(fields[11] || 0)
     const stime = Number(fields[12] || 0)
     return utime + stime
@@ -408,11 +456,15 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
       isEnded: () => true,
       getErrors: () => [],
       closedPromise: Promise.resolve(),
-      close: async () => { ac.abort() },
+      close: async () => {
+        ac.abort()
+      },
     }
   }
   let resolveConnected
-  const connectedPromise = new Promise((resolve) => { resolveConnected = resolve })
+  const connectedPromise = new Promise((resolve) => {
+    resolveConnected = resolve
+  })
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -447,9 +499,7 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
         })
       }
       if (!closing && buffer.trim().length > 0) {
-        const trailingErr = new Error(
-          `SSE stream ended with unclosed trailing frame: ${buffer.trim().slice(0, 160)}`,
-        )
+        const trailingErr = new Error(`SSE stream ended with unclosed trailing frame: ${buffer.trim().slice(0, 160)}`)
         streamErrors.push(trailingErr)
         throw trailingErr
       }
@@ -464,7 +514,10 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
   if (streamErrors.length > 0) {
     throw streamErrors[0]
   }
-  assert(connected === true, `SSE subscriber to ${base}/api/panel/usage-logs/stream${qs} did not receive ': connected' within 5s`)
+  assert(
+    connected === true,
+    `SSE subscriber to ${base}/api/panel/usage-logs/stream${qs} did not receive ': connected' within 5s`,
+  )
   return {
     status: res.status,
     headers: Object.fromEntries(res.headers.entries()),
@@ -548,13 +601,15 @@ async function verifyContractAndResume(args) {
   }
   await sub.close()
   assert(Boolean(completedFrame), `Did not receive completed SSE row for reqId=${sent.reqId} within 5s`)
-  assert(completedFrame.row.statusCode === 200, `Expected statusCode=200 in SSE row, got ${completedFrame.row.statusCode}`)
+  assert(
+    completedFrame.row.statusCode === 200,
+    `Expected statusCode=200 in SSE row, got ${completedFrame.row.statusCode}`,
+  )
 
   const targetReqId = completedFrame.row.requestId
-  const listRes = await fetch(
-    `${args.base}/api/panel/usage-logs?request_id=${encodeURIComponent(targetReqId)}`,
-    { headers: auth },
-  )
+  const listRes = await fetch(`${args.base}/api/panel/usage-logs?request_id=${encodeURIComponent(targetReqId)}`, {
+    headers: auth,
+  })
   assert(listRes.ok, `GET /api/panel/usage-logs returned ${listRes.status}`)
   const listJson = await listRes.json()
   const listRow = listJson?.data?.logs?.[0]
@@ -581,20 +636,15 @@ async function verifyContractAndResume(args) {
   const replayed = new Set()
   let dupCount = 0
   const seenCompleted = new Set()
-  const sub2 = await openSseSubscriber(
-    args.base,
-    auth,
-    `after=${encodeURIComponent(resumeAnchor)}`,
-    (f) => {
-      if (f.event !== 'log' || !f.data) return
-      const row = parseFrameJson(f, 'contract-resume')
-      if (row.inFlight === false) {
-        if (seenCompleted.has(row.requestId)) dupCount++
-        seenCompleted.add(row.requestId)
-        if (offlineReqIds.includes(row.requestId)) replayed.add(row.requestId)
-      }
-    },
-  )
+  const sub2 = await openSseSubscriber(args.base, auth, `after=${encodeURIComponent(resumeAnchor)}`, (f) => {
+    if (f.event !== 'log' || !f.data) return
+    const row = parseFrameJson(f, 'contract-resume')
+    if (row.inFlight === false) {
+      if (seenCompleted.has(row.requestId)) dupCount++
+      seenCompleted.add(row.requestId)
+      if (offlineReqIds.includes(row.requestId)) replayed.add(row.requestId)
+    }
+  })
   assert(
     sub2.status === 200,
     `Contract replay with after=${resumeAnchor} MUST return HTTP 200, got ${sub2.status}: ${sub2.bodyText || ''}`,
@@ -875,8 +925,14 @@ async function runSubscriberScenario(
   assert(httpErrors === 0, `[${label}] httpErrors=${httpErrors} (must be 0): ${JSON.stringify(firstErrors)}`)
   assert(completionMap.size === seq && seq > 0, `[${label}] trackedCompleted=${completionMap.size} != sent=${seq}`)
   assert(snapshotRequiredSeen === 0, `[${label}] unexpected snapshot_required frames=${snapshotRequiredSeen}`)
-  assert(totalMissed === 0, `[${label}] totalMissedAcrossSubs=${totalMissed} (maxMissedOnAnyConn=${maxMissedOnAnyConn})`)
-  assert(totalDuplicates === 0, `[${label}] totalDuplicatesAcrossSubs=${totalDuplicates} (maxDupOnAnyConn=${maxDupOnAnyConn})`)
+  assert(
+    totalMissed === 0,
+    `[${label}] totalMissedAcrossSubs=${totalMissed} (maxMissedOnAnyConn=${maxMissedOnAnyConn})`,
+  )
+  assert(
+    totalDuplicates === 0,
+    `[${label}] totalDuplicatesAcrossSubs=${totalDuplicates} (maxDupOnAnyConn=${maxDupOnAnyConn})`,
+  )
   assert(missedEventsDelta === 0, `[${label}] hub missedEventsDelta=${missedEventsDelta}`)
   assert(droppedSlowDelta === 0, `[${label}] hub droppedSlowDelta=${droppedSlowDelta}`)
   assert(
@@ -919,16 +975,12 @@ async function verifyFaultTriggersSnapshotRequired(args, targetBase, faultName, 
     await sleep(40)
   }
   await sub.close()
-  assert(
-    sawSnapshotRequired,
-    `[fault:${faultName}] did not emit event: snapshot_required on ${targetBase}`,
-  )
+  assert(sawSnapshotRequired, `[fault:${faultName}] did not emit event: snapshot_required on ${targetBase}`)
 
   // Reconnecting with the pre-fault cursor MUST now return HTTP 409 {"ok":false,"code":"snapshot_required"}.
-  const r409 = await fetch(
-    `${targetBase}/api/panel/usage-logs/stream?after=${encodeURIComponent(lastCursor)}`,
-    { headers: { Accept: 'text/event-stream', ...auth } },
-  )
+  const r409 = await fetch(`${targetBase}/api/panel/usage-logs/stream?after=${encodeURIComponent(lastCursor)}`, {
+    headers: { Accept: 'text/event-stream', ...auth },
+  })
   const body409 = await r409.json().catch(() => null)
   assert(r409.status === 409, `[fault:${faultName}] post-fault old cursor expected 409, got ${r409.status}`)
   assert(
@@ -952,60 +1004,45 @@ async function runFaultInjectionScenario(args) {
   const journalKey = `${args.redisPrefix}usage_logs:journal`
 
   // 1. Unprovable Redis watermark gap (`INCRBY seq 5` without journal).
-  const watermarkGap = await verifyFaultTriggersSnapshotRequired(
-    args,
-    targetBase,
-    'watermark-gap',
-    async () => {
-      runRedisCli(args, ['INCRBY', seqKey, '5'])
-      const r1 = await sendInference(args.base, args.apiKey, args.model, 'fault-gap-trigger')
-      assert(r1.status === 200, `Fault gap trigger request failed: ${r1.status}`)
-      return { seqKey }
-    },
-  )
+  const watermarkGap = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'watermark-gap', async () => {
+    runRedisCli(args, ['INCRBY', seqKey, '5'])
+    const r1 = await sendInference(args.base, args.apiKey, args.model, 'fault-gap-trigger')
+    assert(r1.status === 200, `Fault gap trigger request failed: ${r1.status}`)
+    return { seqKey }
+  })
 
   // 2. Seq reset (`DEL usage_logs:seq`) + rapid catch-up -> publisher generation increments & triggers snapshot_required.
-  const seqReset = await verifyFaultTriggersSnapshotRequired(
-    args,
-    targetBase,
-    'seq-reset',
-    async () => {
-      const genBefore = runRedisCli(args, ['GET', genKey])
-      const seqBefore = Number(runRedisCli(args, ['GET', seqKey]) || 0)
-      runRedisCli(args, ['DEL', seqKey])
-      for (let i = 0; i < 4; i++) {
-        const r = await sendInference(args.base, args.apiKey, args.model, `fault-seq-reset-${i}`)
-        assert(r.status === 200, `Fault seq-reset trigger ${i} failed: ${r.status}`)
-      }
-      await sleep(250)
-      const genAfter = runRedisCli(args, ['GET', genKey])
-      assert(
-        Boolean(genAfter) && genAfter !== genBefore,
-        `Seq reset MUST rotate ${genKey} (before=${genBefore}, after=${genAfter})`,
-      )
-      return { seqKey, genKey, seqBefore, genBefore, genAfter }
-    },
-  )
+  const seqReset = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'seq-reset', async () => {
+    const genBefore = runRedisCli(args, ['GET', genKey])
+    const seqBefore = Number(runRedisCli(args, ['GET', seqKey]) || 0)
+    runRedisCli(args, ['DEL', seqKey])
+    for (let i = 0; i < 4; i++) {
+      const r = await sendInference(args.base, args.apiKey, args.model, `fault-seq-reset-${i}`)
+      assert(r.status === 200, `Fault seq-reset trigger ${i} failed: ${r.status}`)
+    }
+    await sleep(250)
+    const genAfter = runRedisCli(args, ['GET', genKey])
+    assert(
+      Boolean(genAfter) && genAfter !== genBefore,
+      `Seq reset MUST rotate ${genKey} (before=${genBefore}, after=${genAfter})`,
+    )
+    return { seqKey, genKey, seqBefore, genBefore, genAfter }
+  })
 
   // 3. Publisher generation switch / Redis key wipe (`DEL seq gen journal`) -> fresh nonce & snapshot_required.
-  const genSwitch = await verifyFaultTriggersSnapshotRequired(
-    args,
-    targetBase,
-    'gen-switch',
-    async () => {
-      const genBefore = runRedisCli(args, ['GET', genKey])
-      runRedisCli(args, ['DEL', seqKey, genKey, journalKey])
-      const r = await sendInference(args.base, args.apiKey, args.model, 'fault-gen-switch-trigger')
-      assert(r.status === 200, `Fault gen-switch trigger failed: ${r.status}`)
-      await sleep(250)
-      const genAfter = runRedisCli(args, ['GET', genKey])
-      assert(
-        Boolean(genAfter) && genAfter !== genBefore,
-        `Gen switch MUST assign a distinct ${genKey} (before=${genBefore}, after=${genAfter})`,
-      )
-      return { seqKey, genKey, genBefore, genAfter }
-    },
-  )
+  const genSwitch = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'gen-switch', async () => {
+    const genBefore = runRedisCli(args, ['GET', genKey])
+    runRedisCli(args, ['DEL', seqKey, genKey, journalKey])
+    const r = await sendInference(args.base, args.apiKey, args.model, 'fault-gen-switch-trigger')
+    assert(r.status === 200, `Fault gen-switch trigger failed: ${r.status}`)
+    await sleep(250)
+    const genAfter = runRedisCli(args, ['GET', genKey])
+    assert(
+      Boolean(genAfter) && genAfter !== genBefore,
+      `Gen switch MUST assign a distinct ${genKey} (before=${genBefore}, after=${genAfter})`,
+    )
+    return { seqKey, genKey, genBefore, genAfter }
+  })
 
   return {
     targetBase,
@@ -1069,10 +1106,7 @@ async function runRevocationScenario(args) {
   )
   const keyId = createKeyJson?.item?.id || createKeyJson?.data?.item?.id
   const keySecret = createKeyJson?.item?.key || createKeyJson?.data?.item?.key
-  assert(
-    Boolean(keyId) && Boolean(keySecret),
-    `Create Alice API key missing id/key: ${JSON.stringify(createKeyJson)}`,
-  )
+  assert(Boolean(keyId) && Boolean(keySecret), `Create Alice API key missing id/key: ${JSON.stringify(createKeyJson)}`)
   // Allow this test key to route onto platform mock VMs while remaining tenant-owned by Alice
   // (api_keys.user_id controls panel SSE visibility; api_keys.owner_id controls scheduler pool scope).
   runPsql(args, `UPDATE api_keys SET owner_id = '__platform__' WHERE id = '${keyId}';`)
@@ -1084,15 +1118,10 @@ async function runRevocationScenario(args) {
   // 1. Alice subscribes, receives pre-transfer row (via key ownership).
   const aliceFrames = []
   let preTransferCursor = null
-  const subAlice = await openSseSubscriber(
-    args.base,
-    { authorization: `Bearer ${aliceToken}` },
-    '',
-    (f) => {
-      if (f.id) preTransferCursor = f.id
-      if (f.event === 'log' && f.data) aliceFrames.push(parseFrameJson(f, 'rev-alice'))
-    },
-  )
+  const subAlice = await openSseSubscriber(args.base, { authorization: `Bearer ${aliceToken}` }, '', (f) => {
+    if (f.id) preTransferCursor = f.id
+    if (f.event === 'log' && f.data) aliceFrames.push(parseFrameJson(f, 'rev-alice'))
+  })
   assert(subAlice.status === 200, `Alice subscribe expected 200, got ${subAlice.status}`)
 
   const preRes = await sendInference(args.base, keySecret, args.model, 'rev-pre-transfer')
@@ -1122,14 +1151,9 @@ async function runRevocationScenario(args) {
 
   // Open Bob's stream and verify Bob receives post-transfer rows while Alice receives 0!
   const bobFrames = []
-  const subBob = await openSseSubscriber(
-    args.base,
-    { authorization: `Bearer ${bobToken}` },
-    '',
-    (f) => {
-      if (f.event === 'log' && f.data) bobFrames.push(parseFrameJson(f, 'rev-bob'))
-    },
-  )
+  const subBob = await openSseSubscriber(args.base, { authorization: `Bearer ${bobToken}` }, '', (f) => {
+    if (f.event === 'log' && f.data) bobFrames.push(parseFrameJson(f, 'rev-bob'))
+  })
   assert(subBob.status === 200, `Bob subscribe expected 200, got ${subBob.status}`)
   const preAliceCount = aliceFrames.length
 
@@ -1277,7 +1301,9 @@ async function main() {
 
   let dualInstance = null
   if (args.peerBase) {
-    console.log(`[stream-perf] running dual-instance write=${args.base} -> read=${args.peerBase} subscribers=${args.dualSubscribers}...`)
+    console.log(
+      `[stream-perf] running dual-instance write=${args.base} -> read=${args.peerBase} subscribers=${args.dualSubscribers}...`,
+    )
     dualInstance = await runSubscriberScenario(args, {
       label: `dual-sub-${args.dualSubscribers}`,
       writeBase: args.base,

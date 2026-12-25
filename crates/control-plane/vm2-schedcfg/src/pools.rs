@@ -330,216 +330,55 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     Value::Object(m)
 }
 
-/// Default `failover.total_retry_deadline_ms` the gateway enforces when routing omits it or
-/// carries a non-positive / non-numeric value (`FailoverConfig::default()` keeps 120s and
-/// `resolve_with_routing` only overlays a positive number).
-const DEFAULT_TOTAL_RETRY_DEADLINE_MS: u64 = 120_000;
-
-/// Upper bound of `session_queue_timeout_ms` on user pools (panel range `1000..=300000`).
-const MAX_SESSION_QUEUE_TIMEOUT_MS: u64 = 300_000;
-
-/// `session_queue_timeout_ms` of the virtual Codex pool: never shorter than the retry budget a
-/// Codex turn carries (`failover.total_retry_deadline_ms`), so a same-session successor is not
-/// rejected at the FIFO gate while its predecessor is still inside that budget. The engine caps
-/// the gate wait by the request's own remaining deadline, so the longer pool timeout never makes
-/// a request wait past its own budget. Mirrors the gateway's reading of the setting (a positive
-/// JSON number wins, anything else keeps the 120s default) instead of JS `Number()` coercion.
-fn codex_session_queue_timeout_ms(routing: &Value) -> u64 {
-    let configured = routing
-        .get("failover")
-        .and_then(|failover| failover.get("total_retry_deadline_ms"))
-        .and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= u64::MAX as f64)
-                    .map(|f| f.round() as u64)
-            })
-        })
-        .filter(|&ms| ms > 0)
-        .unwrap_or(DEFAULT_TOTAL_RETRY_DEADLINE_MS);
-    configured.clamp(60_000, MAX_SESSION_QUEUE_TIMEOUT_MS)
-}
-
-/// Shared settings of the synthesized virtual pools (:3429-3513).
+/// Materialized defaults. Mixed user pools retain their migration-time values.
 pub struct VirtualCfg {
-    strategy: String,
-    codex_strategy: String,
-    codex_session_queue_timeout_ms: u64,
-    queue_wait_ms: f64,
-    codex_queue_wait_ms: f64,
-    queue_max: f64,
-    session_sticky: bool,
-    session_ttl: f64,
-    machine_sticky: bool,
-    machine_ttl: f64,
-    busy_wait_ms: f64,
-    overflow_policy: String,
-    gemini_strategy: String,
-    gemini_queue_wait_ms: f64,
-    gemini_queue_max: f64,
-    gemini_sticky_ttl: f64,
-    gemini_session_sticky: bool,
-    gemini_machine_sticky: bool,
-    gemini_idle_first: f64,
-    claude_idle_first: f64,
+    policies: Value,
+    mixed: Value,
+    idle_first: f64,
 }
 
 impl VirtualCfg {
-    pub fn strategy_for_scope(&self, provider_scope: &str) -> &str {
-        match provider_scope {
-            "openai" => &self.codex_strategy,
-            "google" => &self.gemini_strategy,
-            _ => &self.strategy,
+    pub fn from_routing(routing: &Value) -> Self {
+        let mut policies = json!({});
+        for name in vm2_core::routing::vendors::NAMES {
+            policies[name] = if let Some(policy) = routing.get("vendors").and_then(|v| v.get(name))
+            {
+                json!({"scheduler":policy["scheduler"],"session":policy["session"]})
+            } else {
+                vm2_core::routing::vendors::legacy_policy(routing, name)
+            };
+        }
+        let mixed = routing
+            .get("mixed_pool_defaults")
+            .unwrap_or(&policies["anthropic"]["scheduler"])
+            .clone();
+        let raw_idle = routing.pointer("/pool/unbound_idle_first_window_seconds");
+        let idle_first = if !is_nullish(raw_idle)
+            && raw_idle.and_then(Value::as_str) != Some("")
+            && is_finite_number(raw_idle)
+        {
+            clamp_int(raw_idle, 0.0, 86_400.0, 300.0)
+        } else {
+            300.0
+        };
+        Self {
+            policies,
+            mixed,
+            idle_first,
         }
     }
 
-    pub fn from_routing(routing: &Value) -> Self {
-        let r = Some(routing);
-        let pool = prop(r, "pool");
-        let strategy = normalize_pool_strategy(prop(pool, "strategy"), "balanced");
-        let codex_pool = crate::js::path(r, &["codex", "pool"]);
-        let codex_strategy = normalize_optional_pool_strategy(prop(codex_pool, "strategy"))
-            .unwrap_or_else(|| strategy.clone());
-        let queue_wait_ms = clamp_int(
-            coalesce(&[
-                prop(pool, "fallback_wait_timeout_ms"),
-                prop(pool, "queue_timeout_ms"),
-            ]),
-            0.0,
-            600_000.0,
-            15_000.0,
-        );
-        let codex_queue_wait_ms = clamp_int(
-            coalesce(&[
-                prop(codex_pool, "queue_timeout_ms"),
-                prop(codex_pool, "fallback_wait_timeout_ms"),
-            ]),
-            0.0,
-            600_000.0,
-            queue_wait_ms,
-        );
-        let codex_session_queue_timeout_ms = codex_session_queue_timeout_ms(routing);
-        let queue_max = clamp_int(prop(pool, "queue_max"), 1.0, 999.0, 50.0);
-        let sticky = match prop(r, "sticky") {
-            Some(v @ Value::Object(_)) => Some(v),
-            _ => None,
-        };
-        let session_sticky = not_false(prop(sticky, "enabled"));
-        let session_ttl = clamp_int(
-            coalesce(&[
-                prop(sticky, "session_ttl_seconds"),
-                prop(sticky, "ttl_seconds"),
-            ]),
-            60.0,
-            604_800.0,
-            86_400.0,
-        );
-        let machine_sticky = match prop(sticky, "machine_enabled") {
-            None => session_sticky,
-            v => truthy(v),
-        };
-        let machine_ttl = clamp_int(
-            coalesce(&[
-                prop(sticky, "machine_ttl_seconds"),
-                prop(sticky, "device_ttl_seconds"),
-            ]),
-            60.0,
-            2_592_000.0,
-            604_800.0,
-        );
-        let raw_idle = prop(pool, "unbound_idle_first_window_seconds");
-        let has_idle = !is_nullish(raw_idle)
-            && raw_idle.and_then(Value::as_str) != Some("")
-            && is_finite_number(raw_idle);
-        let busy_wait_ms = clamp_int(
-            coalesce(&[
-                prop(pool, "session_busy_wait_ms"),
-                prop(sticky, "busy_wait_ms"),
-                prop(pool, "sticky_wait_timeout_ms"),
-            ]),
-            0.0,
-            30_000.0,
-            5_000.0,
-        );
-        let raw_overflow = if truthy(prop(pool, "session_overflow_policy")) {
-            js_trim(&to_js_string(prop(pool, "session_overflow_policy"))).to_lowercase()
-        } else {
-            String::new()
-        };
-        let overflow_policy = if matches!(
-            raw_overflow.as_str(),
-            "wait_then_spill" | "spill_immediately" | "strict"
-        ) {
-            raw_overflow
-        } else if busy_wait_ms > 0.0 {
-            "wait_then_spill".into()
-        } else {
-            "spill_immediately".into()
-        };
-        let g_pool = match crate::js::path(r, &["gemini", "pool"]) {
-            Some(v @ Value::Object(_)) => Some(v),
-            _ => None,
-        };
-        let g_sticky = match crate::js::path(r, &["gemini", "sticky"]) {
-            Some(v @ Value::Object(_)) => Some(v),
-            _ => None,
-        };
-        let gemini_strategy = normalize_optional_pool_strategy(prop(g_pool, "strategy"))
-            .unwrap_or_else(|| strategy.clone());
-        let gqw = prop(g_pool, "queue_timeout_ms");
-        let gemini_queue_wait_ms = if !is_nullish(gqw) && is_finite_number(gqw) {
-            clamp_int(gqw, 0.0, 600_000.0, queue_wait_ms)
-        } else {
-            queue_wait_ms
-        };
-        let gqm = prop(g_pool, "max_queue");
-        let gemini_queue_max = if !is_nullish(gqm) && is_finite_number(gqm) {
-            // Gemini Settings allows zero to reject overflow without a queue ticket.
-            clamp_int(gqm, 0.0, 999.0, queue_max)
-        } else {
-            queue_max
-        };
-        let gst = prop(g_sticky, "ttl_seconds");
-        let gemini_sticky_ttl = if !is_nullish(gst) && is_finite_number(gst) {
-            clamp_int(gst, 0.0, 604_800.0, session_ttl)
-        } else {
-            session_ttl
-        };
-        let gemini_session_sticky = match prop(g_sticky, "enabled") {
-            None => session_sticky && gemini_sticky_ttl > 0.0,
-            v => truthy(v) && gemini_sticky_ttl > 0.0,
-        };
-        let gemini_machine_sticky = match prop(g_sticky, "machine_enabled") {
-            None => machine_sticky,
-            v => truthy(v),
-        };
-        let idle = if has_idle {
-            Some(clamp_int(raw_idle, 0.0, 86_400.0, 300.0))
-        } else {
-            None
-        };
-        Self {
-            strategy,
-            codex_strategy,
-            codex_session_queue_timeout_ms,
-            queue_wait_ms,
-            codex_queue_wait_ms,
-            queue_max,
-            session_sticky,
-            session_ttl,
-            machine_sticky,
-            machine_ttl,
-            busy_wait_ms,
-            overflow_policy,
-            gemini_strategy,
-            gemini_queue_wait_ms,
-            gemini_queue_max,
-            gemini_sticky_ttl,
-            gemini_session_sticky,
-            gemini_machine_sticky,
-            gemini_idle_first: idle.unwrap_or(300.0),
-            claude_idle_first: idle.unwrap_or(300.0),
+    pub fn scheduler(&self, scope: &str) -> &Value {
+        match main_pool_for_provider_scope(scope) {
+            Some(provider) => &self.policies[provider]["scheduler"],
+            None => &self.mixed,
         }
+    }
+
+    pub fn strategy_for_scope(&self, scope: &str) -> &str {
+        self.scheduler(scope)["strategy"]
+            .as_str()
+            .unwrap_or("balanced")
     }
 
     /// `makeVirtualPool(id, name, providerScope, promptMode, members, overrides)` (:3514).
@@ -550,7 +389,6 @@ impl VirtualCfg {
         scope: &str,
         prompt_mode: &str,
         members: Vec<Value>,
-        overrides: &[(&str, Value)],
     ) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), s(id));
@@ -567,26 +405,48 @@ impl VirtualCfg {
         m.insert("sort_order".into(), n(10_000.0));
         m.insert("fallback_pool_id".into(), Value::Null);
         m.insert("allow_cross_prompt_fallback".into(), json!(false));
-        m.insert("intra_tier_strategy".into(), s(&self.strategy));
-        m.insert("session_queue_max".into(), n(16.0));
-        m.insert("session_queue_timeout_ms".into(), n(60_000.0));
-        m.insert("queue_wait_ms".into(), n(self.queue_wait_ms));
-        m.insert("queue_max".into(), n(self.queue_max));
-        m.insert("machine_sticky_enabled".into(), json!(self.machine_sticky));
-        m.insert("machine_ttl_seconds".into(), n(self.machine_ttl));
-        m.insert("session_sticky_enabled".into(), json!(self.session_sticky));
-        m.insert("session_ttl_seconds".into(), n(self.session_ttl));
-        m.insert("session_busy_wait_ms".into(), n(self.busy_wait_ms));
-        m.insert("session_overflow_policy".into(), s(&self.overflow_policy));
+        // Mixed virtual pools use the matching single-provider settings at acquire time.
+        let name = main_pool_for_provider_scope(scope).unwrap_or("anthropic");
+        let scheduler = self.scheduler(name);
+        let session = &self.policies[name]["session"];
+        m.insert(
+            "intra_tier_strategy".into(),
+            s(self.strategy_for_scope(scope)),
+        );
+        m.insert(
+            "queue_wait_ms".into(),
+            scheduler["queue_timeout_ms"].clone(),
+        );
+        m.insert("queue_max".into(), scheduler["queue_max"].clone());
+        m.insert(
+            "unbound_idle_first_window_seconds".into(),
+            n(self.idle_first),
+        );
+        m.insert(
+            "machine_sticky_enabled".into(),
+            session["machine_enabled"].clone(),
+        );
+        m.insert("session_sticky_enabled".into(), session["enabled"].clone());
+        for key in [
+            "machine_ttl_seconds",
+            "session_ttl_seconds",
+            "session_queue_max",
+            "session_queue_timeout_ms",
+            "session_busy_wait_ms",
+            "session_overflow_policy",
+            "sticky_escape_enabled",
+            "sticky_escape_ttft_ms",
+            "sticky_escape_error_rate",
+            "sticky_escape_cooldown_ms",
+        ] {
+            m.insert(key.into(), session[key].clone());
+        }
         m.insert("system_prompt_mode".into(), s(prompt_mode));
         m.insert("system_prompt_preset".into(), s("official_full"));
         m.insert("system_prompt_text".into(), s(""));
         m.insert("client_system_policy".into(), s("prepend_pool"));
         m.insert("jev_profile".into(), s("inherit_global"));
         m.insert("members".into(), Value::Array(members));
-        for (k, v) in overrides {
-            m.insert((*k).to_owned(), v.clone());
-        }
         Value::Object(m)
     }
 
@@ -605,10 +465,6 @@ impl VirtualCfg {
             .chain(api.iter())
             .cloned()
             .collect();
-        let claude_idle = [(
-            "unbound_idle_first_window_seconds",
-            n(self.claude_idle_first),
-        )];
         vec![
             self.make(
                 VIRTUAL_CLAUDE,
@@ -616,7 +472,6 @@ impl VirtualCfg {
                 "anthropic",
                 "inherit_global",
                 claude,
-                &claude_idle,
             ),
             self.make(
                 VIRTUAL_CODEX,
@@ -624,18 +479,6 @@ impl VirtualCfg {
                 "openai",
                 "passthrough",
                 codex,
-                &[
-                    ("intra_tier_strategy", s(&self.codex_strategy)),
-                    ("queue_wait_ms", n(self.codex_queue_wait_ms)),
-                    (
-                        "unbound_idle_first_window_seconds",
-                        n(self.claude_idle_first),
-                    ),
-                    (
-                        "session_queue_timeout_ms",
-                        n(self.codex_session_queue_timeout_ms as f64),
-                    ),
-                ],
             ),
             self.make(
                 VIRTUAL_GEMINI,
@@ -643,25 +486,6 @@ impl VirtualCfg {
                 "google",
                 "passthrough",
                 gemini,
-                &[
-                    ("intra_tier_strategy", s(&self.gemini_strategy)),
-                    ("queue_wait_ms", n(self.gemini_queue_wait_ms)),
-                    ("queue_max", n(self.gemini_queue_max)),
-                    ("machine_sticky_enabled", json!(self.gemini_machine_sticky)),
-                    ("session_sticky_enabled", json!(self.gemini_session_sticky)),
-                    (
-                        "session_ttl_seconds",
-                        n(if self.gemini_sticky_ttl > 0.0 {
-                            self.gemini_sticky_ttl
-                        } else {
-                            self.session_ttl
-                        }),
-                    ),
-                    (
-                        "unbound_idle_first_window_seconds",
-                        n(self.gemini_idle_first),
-                    ),
-                ],
             ),
             self.make(
                 VIRTUAL_API,
@@ -669,10 +493,6 @@ impl VirtualCfg {
                 "api",
                 "inherit_global",
                 api,
-                &[(
-                    "unbound_idle_first_window_seconds",
-                    n(self.claude_idle_first),
-                )],
             ),
             self.make(
                 VIRTUAL_ALL,
@@ -680,7 +500,6 @@ impl VirtualCfg {
                 "mixed",
                 "inherit_global",
                 all,
-                &claude_idle,
             ),
         ]
     }
@@ -850,6 +669,7 @@ pub fn codex_quota(routing: &Value) -> Value {
 /// `buildAnthropicQuotaPolicy(routing, dailyGateOverride)` (:774).
 pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Value>) -> Value {
     let r = Some(routing);
+    let scheduler = vm2_core::routing::vendors::scheduler(routing, "anthropic");
     let raw_quota = match prop(r, "quota") {
         Some(v @ Value::Object(_)) => Some(v),
         _ => None,
@@ -909,10 +729,10 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "guard_large_cold": not_false(prop(raw_quota, "guard_large_cold")),
             "critical_band": n(vm2_sched_helpers::panel::slots::quota::critical_band_of(raw_quota)),
             "large_cold_uncached_tokens": n(large_cold),
-            "fable_requires_max": is_true(crate::js::path(r, &["pool", "fable_requires_max"])),
+            "fable_requires_max": not_false(prop(scheduler, "fable_requires_max")),
             // #4492 shipped the Fable weekly gate in the scheduler policy but nothing projected
             // it, so `fable_7d_gate` could never be turned on from routing config.
-            "fable_7d_gate": is_true(crate::js::path(r, &["pool", "fable_7d_gate"])),
+            "fable_7d_gate": is_true(prop(scheduler, "fable_7d_gate")),
             "weekly_split": { "enabled": split_enabled, "fable_share": n(fable_share) },
             "daily_session_gate": {
                 "enabled": is_true(gate.get("enabled")),

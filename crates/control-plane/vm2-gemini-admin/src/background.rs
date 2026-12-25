@@ -288,7 +288,9 @@ impl Background {
                 && env["credential_state"]["has_refresh"] == true
                 && env["onboarding"]["current_step"] != "token_exchange";
             let Some(id) = id.filter(|id| {
-                (auth == Some("authorized") || (auth == Some("reauth_required") && refresh_only))
+                env["auth_method"] != "api_key"
+                    && (auth == Some("authorized")
+                        || (auth == Some("reauth_required") && refresh_only))
                     && !runtime.get(*id).is_some_and(|v| {
                         v["liveNode"]["health_verdict"]["gemini"]["status"] == "reauth_required"
                     })
@@ -511,7 +513,8 @@ impl Background {
             let Some(id) = env["id"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
-            if env["oauth_imported"] == true
+            if env["auth_method"] == "api_key"
+                || env["oauth_imported"] == true
                 || self.panel.onboarding.is_running(id)
                 || prefs.resolved(id)["schedulable"] == false
             {
@@ -679,7 +682,8 @@ pub struct PanelProbeBackend {
 impl ProbeBackend for PanelProbeBackend {
     fn publish_usage(&self) {
         self.bg.scheduler().invalidate_catalog_cache();
-        self.bg.panel.invalidate_inventory_cache(None);
+        // Probe results are part of the raw row fingerprint.
+        self.bg.panel.invalidate_inventory(true);
     }
 
     fn policy(&self) -> ProbePolicy {

@@ -574,7 +574,7 @@ export function CragGeminiKernelRow({
             <Link
               to='/crag-subscription'
               search={{ product: 'craggemini' }}
-              className='inline-flex text-sm text-primary underline underline-offset-4'
+              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
             >
               兑换槽位
             </Link>
@@ -582,7 +582,7 @@ export function CragGeminiKernelRow({
               to='/crag-subscription'
               search={{ product: 'craggemini' }}
               hash='craggemini-cf-download'
-              className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+              className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
             >
               <Download aria-hidden='true' className='size-3.5' />
               {downloadAllowed
@@ -591,9 +591,9 @@ export function CragGeminiKernelRow({
             </Link>
             <Link
               to='/settings/$tab'
-              params={{ tab: 'gemini' }}
+              params={{ tab: 'google-host' }}
               hash={GEMINI_MAINTENANCE_SECTION_ID}
-              className='inline-flex text-sm text-primary underline underline-offset-4'
+              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
             >
               诊断与高级维护
             </Link>

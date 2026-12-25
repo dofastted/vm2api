@@ -141,6 +141,19 @@ pub struct FsmConfig {
     pub quarantine_threshold: u32,
     pub cooldown_base_ms: u64,
     pub cooldown_max_ms: u64,
+    /// How long an exit stays `QUARANTINED` after a network-class failure (timeout,
+    /// transport, protocol, upstream rejection) before one trial connection, DNS query
+    /// or active probe is let through as `HALF_OPEN`. A failed trial re-quarantines
+    /// and restarts the wait; a passing one returns the exit to `HEALTHY`.
+    /// Auth (407) and TLS-verify quarantines never recover on their own.
+    /// `0` keeps quarantine sticky until a manual probe or manual enable.
+    ///
+    /// When the process has only one exit, `quarantine_*` and `cooldown_base_ms` /
+    /// `cooldown_max_ms` do not apply (TLS verify still quarantines): from
+    /// `cooldown_threshold` on, one attempt per second is let through, 407 included.
+    /// Timeouts inside `boot_grace_ms` still leave the state and failure count alone, but the
+    /// same number of consecutive rounds of them paces attempts the same way.
+    pub quarantine_recheck_ms: u64,
     /// Sliding window (ms) for Fleet Circuit Breaker.
     pub fleet_window_ms: u64,
     /// Percentage [1..=100] of active exits failing inside `fleet_window_ms`
@@ -160,6 +173,7 @@ impl Default for FsmConfig {
             quarantine_threshold: 6,
             cooldown_base_ms: 15_000,
             cooldown_max_ms: 5 * 60 * 1000,
+            quarantine_recheck_ms: 5 * 60 * 1000,
             fleet_window_ms: 60_000,
             fleet_threshold_pct: 25,
             fleet_min_active: 4,

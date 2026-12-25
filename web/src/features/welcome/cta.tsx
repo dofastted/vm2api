@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { REPO_URL } from '@/config/repo'
 import { ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -32,7 +33,7 @@ export function WelcomeCta({ signedIn }: { signedIn: boolean }) {
         <div className='mt-8 flex items-center justify-center gap-3'>
           {signedIn ? (
             <Button asChild className='group rounded-lg'>
-              <Link to='/overview'>
+              <Link to={consoleEntry()}>
                 进入控制台
                 <ArrowRight
                   aria-hidden
