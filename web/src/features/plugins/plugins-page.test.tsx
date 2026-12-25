@@ -72,12 +72,14 @@ const slots = [
   slot({
     vm_id: 'vm-ok',
     status: 'normal',
+    consecutive_degraded: 2,
+    last_probe_result: 'degraded',
     scheduled_eligible: false,
   }),
   slot({
     vm_id: 'vm-deg',
     status: 'degraded',
-    consecutive_degraded: 2,
+    consecutive_degraded: 3,
     scheduled_eligible: true,
     next_scheduled_probe_at: '2099-01-01T00:00:00.000Z',
   }),
@@ -342,6 +344,8 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
   it('says when each slot is probed next and names its buttons (item 4)', () => {
     const html = renderPage()
     const ok = rowOf(html, 'vm-ok')
+    expect(ok).toContain('data-slot-degradation="normal"')
+    expect(ok).toContain('降智信号 2/3')
     expect(ok).toContain('data-slot-schedule="manual"')
     expect(ok).toContain('定时不测，仅手动')
     expect(ok).toContain('手动测试')

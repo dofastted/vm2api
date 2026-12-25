@@ -149,7 +149,7 @@ export function actionText(slot: PluginSlotState, threshold: number): string {
     text = `换代理失败：${main.slice(10)}`
   }
   if (!text) return raw
-  // 受限账号再次被动降级、还没到阈值时，后端不更新 last_action，留着的是更早的动作。
+  // 旧记录中受限账号再次被动命中时，last_action 可能仍是更早的动作。
   if (
     slot.restricted &&
     result === 'degraded' &&
