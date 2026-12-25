@@ -456,13 +456,6 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
             }
             let ttl = self.ttl();
             let dp = (self.data_path)(&v);
-            // `getWorkerHealth`: a fresh cached answer (same path, < ttl) is not re-probed.
-            let now = (self.now)();
-            if let Some(c) = self.cache.health.lock().get(&id) {
-                if c.data_path == dp && now - c.at_ms < ttl {
-                    return;
-                }
-            }
             let timeout = if dp == DataPath::Direct {
                 DIRECT_HEALTH_TIMEOUT_MS
             } else {
@@ -991,6 +984,43 @@ mod health_probe_update_tests {
                 "{record}"
             );
         }
+    }
+
+    /// An answer arrives a little after the tick that asked for it, so at the next tick it is not
+    /// yet one whole interval old.
+    #[tokio::test]
+    async fn every_maintenance_tick_probes_the_kernel() {
+        use vm2_slotjobs::misc::PoolHealthPort;
+        let clock = Arc::new(Mutex::new(0.0_f64));
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let pool = PoolHealth {
+            cache: Arc::new(WorkerHealthCache::default()),
+            probe: {
+                let (clock, probes) = (Arc::clone(&clock), Arc::clone(&probes));
+                Arc::new(move |_vm: Value, _timeout: u64| {
+                    probes.lock().push(*clock.lock());
+                    *clock.lock() += 20.0;
+                    Box::pin(async { json!({"ok": true}) })
+                })
+            },
+            data_path: Arc::new(|_: &Value| DataPath::Local),
+            routing: Arc::new(|| json!({})),
+            now: {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || *clock.lock())
+            },
+            on_answer: Arc::new(|_| {}),
+        };
+        let vm = match vm2_slot::json_bridge::from_serde(&json!({"id": "vm1"})) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        let ticks = [0.0, 5_000.0, 10_000.0];
+        for tick in ticks {
+            *clock.lock() = tick;
+            pool.refresh(&vm).await;
+        }
+        assert_eq!(*probes.lock(), ticks);
     }
 
     /// vm2api#4806 re-review: the gate is the running worker's fresh answer only. A missed probe
