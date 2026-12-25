@@ -722,6 +722,7 @@ impl FailoverRunner {
             native_redactor,
             mut anthropic_sanitizer_cfg,
             preserve_thinking_signatures,
+            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -1905,6 +1906,8 @@ impl FailoverRunner {
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
                     preserve_thinking_signatures && !thinking_sig_retried;
+                anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch =
+                    preserve_thinking_signatures_on_switch && !thinking_sig_retried;
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,

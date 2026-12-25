@@ -695,17 +695,24 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
 }
 
 pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_switched_turns() {
-    let owned = "sig_ant_policy_owner_a_111122223333";
-    record_anthropic_signature_owner(owned, "policy-a");
+    let owned_a = "sig_ant_policy_owner_a_111122223333";
+    let owned_b = "sig_ant_policy_owner_b_444455556666";
+    record_anthropic_signature_owner(owned_a, "policy-a");
+    record_anthropic_signature_owner(owned_b, "policy-b");
     let body = json!({
         "model":"claude-sonnet-4-6", "max_tokens":2048,
         "thinking":{"type":"enabled","budget_tokens":1024},
         "messages":[
             {"role":"user","content":"hello"},
             {"role":"assistant","content":[
-                {"type":"thinking","thinking":"plan","signature":owned},
+                {"type":"thinking","thinking":"plan-a","signature":owned_a},
                 {"type":"redacted_thinking","data":"sealed_policy_data"},
                 {"type":"text","text":"answer"}
+            ]},
+            {"role":"user","content":"follow-up"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan-b","signature":owned_b},
+                {"type":"text","text":"answer-b"}
             ]},
             {"role":"user","content":"continue"}
         ]
@@ -733,10 +740,27 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
             ctx.slot_switched = switched;
             ctx.session_purified = purified;
             ctx.needs_signature_strip = purified;
-            for setting in [None, Some(true), Some(false)] {
-                let mut routing = json!({"compatibility":{"craggemini_preserve_thought_signatures":setting != Some(true)}});
-                if let Some(enabled) = setting {
+            // Omitted keys (`None, None`) default to `(true, false)`, plus all 4 explicit combinations.
+            for (inbound_opt, switch_opt) in [
+                (None, None),
+                (Some(true), Some(false)),
+                (Some(true), Some(true)),
+                (Some(false), Some(false)),
+                (Some(false), Some(true)),
+            ] {
+                let eff_inbound = inbound_opt.unwrap_or(true);
+                let eff_switch = switch_opt.unwrap_or(false);
+                let mut routing = json!({
+                    "compatibility": {
+                        "craggemini_preserve_thought_signatures": !eff_inbound
+                    }
+                });
+                if let Some(enabled) = inbound_opt {
                     routing["compatibility"]["preserve_thinking_signatures"] = json!(enabled);
+                }
+                if let Some(enabled) = switch_opt {
+                    routing["compatibility"]["preserve_thinking_signatures_on_switch"] =
+                        json!(enabled);
                 }
                 let mut draft = AttemptDraft::from_shared(parsed.clone());
                 let pending = run_sanitizer_with_prefix_cache(
@@ -773,14 +797,32 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                     )
                     .unwrap()
                 };
-                assert!(wire.contains("answer"));
-                for value in [owned, "sealed_policy_data"] {
+                assert!(wire.contains("answer") && wire.contains("answer-b"));
+                let (expect_a_and_sealed, expect_b) = if switched {
+                    (eff_switch, eff_switch)
+                } else if purified {
+                    if eff_switch {
+                        (true, true)
+                    } else if eff_inbound {
+                        (false, true)
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    (eff_inbound, eff_inbound)
+                };
+                for value in [owned_a, "sealed_policy_data"] {
                     assert_eq!(
                         wire.contains(value),
-                        setting == Some(true),
-                        "{channel:?} {account} {setting:?} {value}"
+                        expect_a_and_sealed,
+                        "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {value}"
                     );
                 }
+                assert_eq!(
+                    wire.contains(owned_b),
+                    expect_b,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {owned_b}"
+                );
             }
         }
     }

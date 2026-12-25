@@ -2097,6 +2097,16 @@ pub fn persona(body: &Value) -> Vec<String> {
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");
+    if c.contains_key("preserve_thinking_signatures")
+        && !is_bool(c.get("preserve_thinking_signatures"))
+    {
+        p.push("preserve_thinking_signatures 必须是布尔".into());
+    }
+    if c.contains_key("preserve_thinking_signatures_on_switch")
+        && !is_bool(c.get("preserve_thinking_signatures_on_switch"))
+    {
+        p.push("preserve_thinking_signatures_on_switch 必须是布尔".into());
+    }
     if c.contains_key("tool_result_prune_cache_mib")
         && !is_nullish(c.get("tool_result_prune_cache_mib"))
     {
