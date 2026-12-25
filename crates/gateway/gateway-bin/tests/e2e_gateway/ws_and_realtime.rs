@@ -6,7 +6,9 @@ use super::fixtures::ws::{
     rfc6455_read_server_text, rfc6455_write_masked_text,
 };
 #[cfg(unix)]
-use super::fixtures::ws::{rfc6455_read_server_close_code, rfc6455_write_masked_binary};
+use super::fixtures::ws::{
+    open_raw_responses_ws_with_headers, rfc6455_read_server_close_code, rfc6455_write_masked_binary,
+};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -785,6 +787,13 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         }
                         if req.method() == http::Method::POST && path.ends_with("/realtime/calls") {
                             let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                            // The first call below carries turn metadata with a workspace.
+                            if n == 1 {
+                                assert_eq!(
+                                    req.headers()["x-codex-turn-metadata"],
+                                    r#"{"sandbox":"none"}"#
+                                );
+                            }
                             assert_eq!(query, "intent=quicksilver&architecture=avas");
                             let cid = format!("rtc_e2e_{n}");
                             return Ok(http::Response::builder()
@@ -897,13 +906,17 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     });
     let slots = Arc::new(TwoVmFleet {
         vms: std::sync::Mutex::new(vec![vm_a, vm_b]),
-        routing: Default::default(),
+        routing: std::sync::Mutex::new(Arc::new(RoutingSnapshot {
+            raw: json!({"codex": {"workspace_privacy": {"enabled": true}}}),
+            ..Default::default()
+        })),
     });
     let set_media = |media: Value| {
-        *slots.routing.lock().unwrap() = Arc::new(RoutingSnapshot {
-            raw: json!({"codex": {"media": media}}),
-            ..Default::default()
-        });
+        // Only the media switches change; the rest of the snapshot stays as it was.
+        let mut current = slots.routing.lock().unwrap();
+        let mut next = RoutingSnapshot::clone(&current);
+        next.raw["codex"]["media"] = media;
+        *current = Arc::new(next);
     };
     let fleet: Arc<dyn FleetSnapshotStore> = slots.clone();
 
@@ -1689,6 +1702,15 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         .oneshot(
             Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
                 .header("x-api-key", "sk-tenant-a")
+                // Raw UTF-8: this route forwards the header without decoding it first.
+                .header(
+                    "x-codex-turn-metadata",
+                    HeaderValue::from_bytes(
+                        r#"{"sandbox":"none","workspaces":{"/srv/主仓":{"has_changes":true}}}"#
+                            .as_bytes(),
+                    )
+                    .unwrap(),
+                )
                 .header(header::CONTENT_TYPE, "application/sdp")
                 .body(Body::from("v=0\r\ns=offer\r\n"))
                 .unwrap(),
@@ -2005,6 +2027,7 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     fs::create_dir_all(&run_dir).unwrap();
     let routing_path = tmp.path.join("routing.json");
     fs::write(&routing_path, r#"{"websocket":{"enabled":true}}"#).unwrap();
+    let routing_live = routing_path.clone();
 
     // Mock UDS Codex kernel: normal turns complete immediately, turns with "HOLD_STREAM" hold
     // open so we can exercise mid-stream `response.interrupt` cancellation and queue overflow (32).
@@ -2329,6 +2352,70 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         .await
         .expect("timed out waiting for 1008 close");
         assert_eq!(close_code, 1008);
+        gw_task.abort();
+    }
+
+    // 4. Workspace metadata in the upgrade header and in the frame. The switch is read again on
+    //    every turn, so a saved setting reaches a connection that is already open.
+    {
+        let turn = json!({"sandbox": "none", "workspaces": {"/srv/secret-repo": {
+            "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+            "latest_git_commit_hash": "c0ffee",
+            "has_changes": true
+        }}})
+        .to_string();
+        let (gw_task, mut tcp) = open_raw_responses_ws_with_headers(
+            ws_state.clone(),
+            &raw_key,
+            &format!("x-codex-turn-metadata: {turn}\r\n"),
+        )
+        .await;
+        let fleet = Arc::clone(&ws_state.dataplane.as_ref().unwrap().fleet_store);
+        for enabled in [false, true] {
+            let routing = json!({
+                "websocket": {"enabled": true},
+                "codex": {
+                    "client_features": {"enabled": true},
+                    "workspace_privacy": {"enabled": enabled}
+                }
+            });
+            fs::write(&routing_live, routing.to_string()).unwrap();
+            fleet.reload_routing_now();
+            rfc6455_write_masked_text(
+                &mut tcp,
+                &json!({
+                    "type": "response.create", "model": "gpt-5.4", "input": "workspace turn",
+                    "client_metadata": {"x-codex-turn-metadata": turn}
+                })
+                .to_string(),
+            )
+            .await;
+            loop {
+                let v: Value =
+                    serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                assert_ne!(v["type"], "error", "{v}");
+                if v["type"] == "response.completed" {
+                    break;
+                }
+            }
+            let bodies = captured_bodies.lock().unwrap();
+            let sent = bodies.last().unwrap();
+            for copy in [
+                &sent["headers"]["x-codex-turn-metadata"],
+                &sent["body"]["client_metadata"]["x-codex-turn-metadata"],
+            ] {
+                let copy = copy.as_str().unwrap();
+                assert!(copy.contains("sandbox"));
+                for field in [
+                    "workspaces",
+                    "secret-repo",
+                    "latest_git_commit_hash",
+                    "has_changes",
+                ] {
+                    assert_eq!(copy.contains(field), !enabled, "{field}: {copy}");
+                }
+            }
+        }
         gw_task.abort();
     }
 

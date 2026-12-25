@@ -62,6 +62,14 @@ pub fn codex_upstream_transport_is_http(routing_raw: &Value) -> bool {
     resolve_codex_upstream_transport(routing_raw) == "http"
 }
 
+/// Returns `true` when `codex.workspace_privacy.enabled` is on (default off).
+pub fn is_codex_workspace_privacy_enabled(routing_raw: &Value) -> bool {
+    unwrap_routing_root(routing_raw)
+        .pointer("/codex/workspace_privacy/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +113,28 @@ mod tests {
         });
         assert!(is_responses_websocket_enabled(&explicit_http));
         assert_eq!(resolve_codex_upstream_transport(&explicit_http), "http");
+    }
+
+    #[test]
+    fn workspace_privacy_is_off_unless_explicitly_enabled() {
+        for (routing, enabled) in [
+            (json!({}), false),
+            (json!({"codex": {"workspace_privacy": {}}}), false),
+            (
+                json!({"codex": {"workspace_privacy": {"enabled": "true"}}}),
+                false,
+            ),
+            (
+                json!({"codex": {"workspace_privacy": {"enabled": true}}}),
+                true,
+            ),
+            (
+                json!({"routing": {"codex": {"workspace_privacy": {"enabled": true}}}}),
+                true,
+            ),
+        ] {
+            assert_eq!(is_codex_workspace_privacy_enabled(&routing), enabled);
+        }
     }
 
     #[test]

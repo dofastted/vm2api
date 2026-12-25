@@ -1466,6 +1466,9 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
         S('上报运行环境', 'codex.analytics.enabled', {
           hint: '每个会话上报一次系统和版本。',
         }),
+        S('清理工作区元数据', 'codex.workspace_privacy.enabled', {
+          hint: '不上报仓库路径、Git 远端和提交号。仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。',
+        }),
         S('请求带安装标识', 'codex.client_features.enabled'),
       ]),
     ],

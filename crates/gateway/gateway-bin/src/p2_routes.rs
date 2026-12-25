@@ -27,10 +27,10 @@ pub(crate) use action_common::{
 use action_common::{
     ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, build_sanitized_codex_op_headers,
-    classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
-    header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,
-    parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
-    record_action_billing_and_log,
+    classify_action_failed_node, codex_vm_is_free_plan, codex_workspace_privacy_enabled,
+    desensitize_action_terminal_outcome, header_trimmed, is_failoverable_action_status,
+    is_failoverable_gemini_image_response, parse_json_object_or_400, parse_retry_after_header,
+    prepare_redacted_action_body, record_action_billing_and_log,
 };
 #[cfg(test)]
 use action_common::{

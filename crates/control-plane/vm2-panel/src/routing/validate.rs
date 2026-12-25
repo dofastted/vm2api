@@ -289,6 +289,13 @@ pub fn websocket(body: &Value) -> VResult {
             v_bool(media, key, "codex.media", code)?;
         }
     }
+    if codex.contains_key("workspace_privacy") {
+        validate_enabled_toggle(
+            codex.get("workspace_privacy"),
+            "codex.workspace_privacy",
+            "invalid_codex_workspace_privacy",
+        )?;
+    }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));

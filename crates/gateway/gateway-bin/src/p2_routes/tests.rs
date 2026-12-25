@@ -1928,3 +1928,31 @@ async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], "daily_image_limit");
 }
+
+#[test]
+fn codex_op_headers_drop_workspace_metadata_only_when_asked() {
+    let turn = json!({"session_id": "s1", "workspaces": {"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }}});
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_str(&turn.to_string()).unwrap(),
+    );
+    let sent = |strip, scope| {
+        let out = build_sanitized_codex_op_headers(&headers, false, strip, "cvm1", scope);
+        serde_json::from_str::<serde_json::Value>(&out["x-codex-turn-metadata"]).unwrap()
+    };
+    assert_eq!(sent(false, None), turn);
+    assert_eq!(sent(true, None), json!({"session_id": "s1"}));
+
+    // Key isolation rewrites the same header; both settings apply together.
+    let routing = json!({"codex": {"session_isolation_by_key": true}});
+    let scope = gateway_platform::codex_oauth::CodexKeyScope::from_routing(&routing, "key-a");
+    assert_eq!(
+        sent(true, scope),
+        json!({"session_id": scope.unwrap().id("s1")})
+    );
+}

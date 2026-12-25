@@ -868,6 +868,7 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
                 ws_replay: Some(json!({"turn": 2})),
                 ..Default::default()
             },
+            strip_workspace_metadata: false,
             use_packed: false,
             raw_inbound_body: None,
         });
@@ -3586,4 +3587,118 @@ fn native_passthrough_strips_reserved_internal_and_spoof_keys_from_raw_body() {
     let out_hdrs = env["headers"].as_object().unwrap();
     assert!(!out_hdrs.contains_key("x-openai-internal-codex-responses-lite"));
     assert!(!out_hdrs.contains_key("x-codex-parent-thread-id"));
+}
+
+#[test]
+fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthrough() {
+    use gateway_proto::wire::InboundParser as _;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    // Shape sent by official Codex (`core/src/responses_metadata.rs`), non-ASCII path included.
+    let turn = json!({
+        "turn_id": "turn-1",
+        "workspaces": {
+            "/Users/主人/secret-repo": {
+                "associated_remote_urls": {"origin": "git@example.invalid:team/secret-repo.git"},
+                "latest_git_commit_hash": "c0ffee",
+                "has_changes": true
+            }
+        },
+        "sandbox": "none"
+    });
+    let turn_text = serialize_ascii_json_string(&turn).unwrap();
+    let raw = json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "look at /Users/me/visible"}
+        ]}],
+        "turn_metadata": turn,
+        "metadata": {"turnMetadata": turn_text, "team": "kept"},
+        "client_metadata": {
+            "x-codex-turn-metadata": turn_text,
+            "turn_metadata": turn,
+            "turnMetadata": "not json /Users/me/secret-repo",
+            "has_changes": true,
+            "x-openai-subagent": "review"
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-turn-metadata", turn_text.parse().unwrap());
+    let draft = AttemptDraft::from_shared(Arc::new(
+        OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &headers)
+            .unwrap(),
+    ));
+    let build = |strip_workspace_metadata: bool, redaction_enabled: bool| {
+        let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-privacy");
+        ctx.redaction_enabled = redaction_enabled;
+        CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                inbound_headers: headers.clone(),
+                raw_inbound_body: Some(raw.clone()),
+                strip_workspace_metadata,
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap()
+    };
+    let leaked = |sent: &str| {
+        [
+            "workspaces",
+            "secret-repo",
+            "associated_remote_urls",
+            "latest_git_commit_hash",
+            "c0ffee",
+            "has_changes",
+        ]
+        .into_iter()
+        .filter(|field| sent.contains(field))
+        .collect::<Vec<_>>()
+    };
+
+    // Off: every copy goes out exactly as the client wrote it.
+    let off = build(false, false);
+    assert!(off.payload.is_raw_passthrough());
+    assert_eq!(off.headers["x-codex-turn-metadata"], turn_text);
+    let off = off.transport_envelope.unwrap();
+    for field in ["turn_metadata", "metadata", "client_metadata"] {
+        assert_eq!(off["body"][field], raw[field]);
+    }
+
+    // On: the native passthrough stays, and so does everything that is not workspace metadata.
+    let on = build(true, false);
+    assert!(on.payload.is_raw_passthrough());
+    let env = on.transport_envelope.unwrap();
+    assert_eq!(leaked(&env.to_string()), Vec::<&str>::new());
+    let clean = json!({"turn_id": "turn-1", "sandbox": "none"});
+    let clean_text = clean.to_string();
+    assert_eq!(env["headers"]["x-codex-turn-metadata"], clean_text);
+    assert_eq!(env["body"]["input"], raw["input"]);
+    assert_eq!(env["body"]["turn_metadata"], clean);
+    assert_eq!(
+        env["body"]["metadata"],
+        json!({"turnMetadata": clean_text, "team": "kept"})
+    );
+    assert_eq!(
+        env["body"]["client_metadata"],
+        json!({
+            "x-codex-turn-metadata": clean_text,
+            "turn_metadata": clean,
+            "x-openai-subagent": "review"
+        })
+    );
+    // The gateway's own upstream WebSocket handshake reads the same envelope.
+    let env: CodexKernelEnvelope = serde_json::from_value(env).unwrap();
+    let handshake = assemble_codex_outbound_headers(&env, None, None, true);
+    assert!(handshake.contains(&("x-codex-turn-metadata".to_owned(), clean_text.clone())));
+
+    // Redaction rebuilds the request instead of passing it through; the switch works there too.
+    let rebuilt = build(true, true);
+    assert!(!rebuilt.payload.is_raw_passthrough());
+    let rebuilt = rebuilt.transport_envelope.unwrap();
+    assert_eq!(leaked(&rebuilt.to_string()), Vec::<&str>::new());
+    assert_eq!(
+        rebuilt["body"]["client_metadata"]["x-codex-turn-metadata"],
+        clean_text
+    );
 }
