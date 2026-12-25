@@ -1646,6 +1646,12 @@ impl FailoverRunner {
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
             let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            let admission_details = serde_json::json!({
+                "blocked_by": "admission",
+                "ban_scope": "request",
+                "ban_reason": code.as_str(),
+                "model": pre_input.model.as_str(),
+            });
             self.record_pre_dispatch_block_log(
                 ctx,
                 facts,
@@ -1660,6 +1666,7 @@ impl FailoverRunner {
                 &rendered,
                 None,
                 None,
+                Some(&admission_details),
             );
             return PreDispatchGateOutcome::ShortCircuit(UnifiedExecutionOutcome::Immediate(
                 rendered,
@@ -1776,6 +1783,7 @@ impl FailoverRunner {
                 message,
                 intercept: outcome.intercept,
                 labels: outcome.block_labels,
+                block_details: outcome.block_details,
             },
         })
     }
@@ -2092,6 +2100,8 @@ pub(super) enum SelectedAccountVerdict {
         intercept: Option<String>,
         /// `via` / `final_state` of the usage row when the gate names them.
         labels: Option<gateway_risk::BlockLabels>,
+        /// Structured metadata explaining specifically what was blocked.
+        block_details: Option<Value>,
     },
     TimedOut,
 }
@@ -2150,11 +2160,20 @@ fn render_risk_block(
     code: &CompactString,
     message: &str,
 ) -> RenderedClientResponse {
+    let effective_message = if message.trim().is_empty() {
+        if code.as_str() == "refusal_guard" {
+            "Request blocked by the refusal guard.".to_owned()
+        } else {
+            format!("Request blocked by gateway policy ({code}).")
+        }
+    } else {
+        message.to_owned()
+    };
     let mut rendered = write_error_as(
         proto,
         &CanonicalStreamError {
             code: code.clone(),
-            message: message.to_owned(),
+            message: effective_message,
             status: http_status,
             retryable: false,
             is_context_length_exceeded: false,

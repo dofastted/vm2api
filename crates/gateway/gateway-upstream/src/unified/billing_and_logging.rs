@@ -1390,10 +1390,8 @@ impl FailoverRunner {
         rendered: &RenderedClientResponse,
         pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
+        block_details: Option<&Value>,
     ) {
-        if log_cfg.is_off() {
-            return;
-        }
         let (via, final_state, stop_reason) = match err_code {
             "refusal_guard" => {
                 let state = if is_session_block_refusal_message(err_message) {
@@ -1429,6 +1427,54 @@ impl FailoverRunner {
             }
             _ => ("pre-dispatch", "rejected", None),
         };
+        let mut details_map = serde_json::Map::new();
+        if let Some(obj) = block_details.and_then(Value::as_object) {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    details_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(sid) = gemini_ban_session_id.filter(|s| s.starts_with("gemfp_")) {
+            details_map.insert("ban_session_id".to_owned(), Value::String(sid.to_owned()));
+        }
+        details_map
+            .entry("blocked_by".to_owned())
+            .or_insert_with(|| Value::String(final_state.to_owned()));
+        details_map
+            .entry("error_code".to_owned())
+            .or_insert_with(|| Value::String(err_code.to_owned()));
+        if let Some(sid) = effective_pre_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details_map
+                .entry("session_id".to_owned())
+                .or_insert_with(|| Value::String(sid.to_owned()));
+        }
+        if let Some(did) = effective_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            details_map
+                .entry("device_id".to_owned())
+                .or_insert_with(|| Value::String(did.to_owned()));
+        }
+        let details_json_str = Value::Object(details_map).to_string();
+        tracing::warn!(
+            target: "gateway_upstream::risk_block",
+            request_id = %ctx.request_id,
+            http_status = rendered.status.as_u16(),
+            error_code = %err_code,
+            via = %via,
+            final_state = %final_state,
+            session_id = ?effective_pre_session_id,
+            device_id = ?effective_device_id,
+            api_key_id = %ctx.api_key.id,
+            block_details = %details_json_str,
+            message = %err_message,
+            "request blocked by pre-dispatch risk guard"
+        );
+        if log_cfg.is_off() {
+            return;
+        }
         let now_ms = self.engine().now_ms();
         let user_agent = ctx
             .headers
@@ -1436,9 +1482,7 @@ impl FailoverRunner {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let reasoning_effort = reasoning_effort_of_inbound(inbound_body_json).map(str::to_owned);
-        let error_details = gemini_ban_session_id
-            .filter(|s| s.starts_with("gemfp_"))
-            .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
+        let error_details = Some(details_json_str);
         let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
             .then(|| "blocked".to_owned());
         let mut row = UsageLogRow {
