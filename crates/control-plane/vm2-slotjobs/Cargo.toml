@@ -13,7 +13,9 @@ publish.workspace = true
 #   proxy pool probe verdicts.
 # - vm2-core: role watch for the runner in tests.
 # - parking_lot / tokio / tracing / serde_json: as in the other vm2 crates.
+# - futures-util: bounded concurrent health probes.
 [dependencies]
+futures-util.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }

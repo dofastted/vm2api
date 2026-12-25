@@ -10,6 +10,7 @@ import type {
 } from '@/types/panel-vm'
 import type { VmKernelSwitchJob } from '@/lib/api'
 import { ApiError, api, getVmCragLicense, getVmKernelSwitch } from '@/lib/api'
+import { type ReadState, untilNextPoll } from '@/lib/query-poll'
 
 /** 创建表单默认规格 + 本机 KVM 能力。ACL 与 POST /vms/create 相同，租户可读。 */
 export function vmCreateOptionsQueryOptions() {
@@ -35,7 +36,11 @@ export function vmsListQueryOptions(refetchInterval?: number) {
       }
     },
     ...(refetchInterval
-      ? { refetchInterval, refetchOnWindowFocus: false }
+      ? {
+          refetchInterval: ({ state }: { state: ReadState }) =>
+            untilNextPoll(state, refetchInterval),
+          refetchOnWindowFocus: false,
+        }
       : {}),
   })
 }

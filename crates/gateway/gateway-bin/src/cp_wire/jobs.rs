@@ -32,6 +32,7 @@
 
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::inference::KernelSlots;
 use crate::cp_wire::monitors::Monitors;
 use crate::cp_wire::slots::{
     FlusherLifecycleStore, HostEgress, KernelWatchView, SlotPlane, TrackerSink,
@@ -195,6 +196,20 @@ impl UdsKernel {
             token,
         )
     }
+
+    fn slots(&self, vm: &Value, routing: &JsValue, health: &Value) -> Option<KernelSlots> {
+        let root = &self.plane.project_root;
+        KernelSlots::of(root, &self.env, process_arch(), vm, routing, health)
+    }
+
+    /// `launchRustKernel`: the current slot count first, then the start.
+    async fn relaunch(&self, vm: &Value, timeout_ms: u64) -> Value {
+        let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
+        if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
+            slots.write();
+        }
+        self.host.supervisor.restart(vm, timeout_ms, false).await
+    }
 }
 
 impl KernelPort for UdsKernel {
@@ -244,7 +259,7 @@ impl KernelPort for UdsKernel {
             } else {
                 30_000
             };
-            let r = self.host.supervisor.restart(&v, timeout, false).await;
+            let r = self.relaunch(&v, timeout).await;
             let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
             Ok(Ensured {
                 ok: r.get("ok") == Some(&Value::Bool(true)),
@@ -258,8 +273,31 @@ impl KernelPort for UdsKernel {
     fn restart<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Value> {
         Box::pin(async move {
             let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            self.host.supervisor.restart(&v, 30_000, false).await
+            self.relaunch(&v, 30_000).await
         })
+    }
+
+    fn slot_mismatch(&self, vm: &JsObject, health: &Value, routing: &JsValue) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        let slots = self.slots(&v, routing, health)?;
+        // A reload that is already queued applies the new count as well.
+        let queued = (self.plane.runtime.idle_reload.get())
+            .is_some_and(|idle| idle.is_pending(v["id"].as_str().unwrap_or_default()));
+        if queued || slots.uses_cc_node() {
+            return None;
+        }
+        slots.mismatch(health)
+    }
+
+    fn configured_slots(&self, vm: &JsObject) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        self.slots(&v, &JsValue::object(), &Value::Null)?
+            .configured()
+    }
+
+    fn hop_inflight(&self, vm_id: &str) -> u32 {
+        let sched = &self.plane.runtime.sched;
+        sched.node_inflight(&format!("claude_vm:{vm_id}"))
     }
 
     /// The supervisor's start control (`starts`): a create / credential import / install boot of

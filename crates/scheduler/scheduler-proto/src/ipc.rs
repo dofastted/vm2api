@@ -1100,10 +1100,9 @@ pub struct LiveNodeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
-    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
-    /// this node is in-flight and later turns of the same session queue behind it).
-    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
-    /// used to project onto every member.
+    /// Requests waiting for THIS node: later turns behind its sticky session gate, and
+    /// pool-queue requests no other node may take. A request another node may still take
+    /// counts only in the pool-level `queue_depth`.
     #[serde(default)]
     pub session_queue_depth: u32,
     #[serde(default)]
