@@ -15,6 +15,7 @@ use super::{
 
 use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::codex_rate_limits::CodexRateLimitTap;
+use crate::reply_injection::{ECHO_INDEX, ReplyDisplay, ReplyStream};
 
 pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 
@@ -440,12 +441,48 @@ impl GenericStreamMaskState {
     }
 }
 
+/// 展示段是完整文本，独立还原、遮罩；不触碰原流的跨帧缓冲或任何记录状态。
+fn encode_display(
+    display: ReplyDisplay,
+    stream: &mut ReplyStream,
+    id_map: &AttemptIdMap,
+    mask_cfg: Option<&PersonaResponseMaskConfig>,
+    encoder: &mut dyn ClientStreamEncoder,
+    out: &mut BytesMut,
+) {
+    let (index, text) = match display {
+        // 回显来自客户端自己的提问，已带校验和，改一个字下一轮就剥不掉。
+        ReplyDisplay::Echo(text) => (ECHO_INDEX, text),
+        ReplyDisplay::Suffix { index, mut text } => {
+            if let std::borrow::Cow::Owned(restored) = id_map.restore_mapped_text_cow(&text) {
+                text = restored;
+            }
+            if let Some(cfg) = mask_cfg {
+                text = super::mask_persona_response_text(&text, cfg).0;
+            }
+            (index, stream.segment(index, &text))
+        }
+    };
+    if text.is_empty() {
+        return;
+    }
+    let _ = encoder.encode(
+        FlatStreamEvent::TextDelta {
+            index,
+            text,
+            phase: None,
+        },
+        out,
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Events update the active stream's encoding, restoration, masking, limiter, and observation state"
 )]
-pub(super) fn encode_stream_events(
+pub(super) async fn encode_stream_events(
     raw_events: Vec<FlatStreamEvent>,
+    mut reply_stream: Option<&mut ReplyStream>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -456,28 +493,9 @@ pub(super) fn encode_stream_events(
     observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
     mask_state: &mut GenericStreamMaskState,
+    mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    let mut emit_one = |event: FlatStreamEvent| {
-        if let FlatStreamEvent::Usage(ref event_usage) = event {
-            usage.merge_from(event_usage);
-        }
-        if matches!(event, FlatStreamEvent::Error(_)) {
-            *saw_error_event = true;
-        }
-        if let FlatStreamEvent::Stop { ref reason, .. } = event {
-            if *reason == FlatStopReason::Refusal {
-                *saw_refusal = true;
-            }
-            if let Some(sr) = flat_stop_reason_to_log(reason) {
-                *observed_stop_reason = Some(sr);
-            }
-        }
-        if let Some(collector) = collector.as_mut() {
-            collector.push(event.clone());
-        }
-        let _ = encoder.encode(event, &mut out_bytes);
-    };
 
     for mut event in raw_events {
         if limiter
@@ -486,6 +504,11 @@ pub(super) fn encode_stream_events(
         {
             break;
         }
+        // 逐条取展示段，限额触发后不再预译同批剩余事件。
+        let mut display = match reply_stream.as_deref_mut() {
+            Some(stream) => stream.push(&event).await,
+            None => None,
+        };
         let mut pre_flushed = Vec::new();
         restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
         let mut masked = Vec::new();
@@ -493,24 +516,103 @@ pub(super) fn encode_stream_events(
             mask_state.process_event(flushed, &mut masked);
         }
         mask_state.process_event(event, &mut masked);
-        if let Some(lim) = limiter.as_mut() {
+        let ready = if let Some(lim) = limiter.as_mut() {
             let mut filtered = Vec::new();
             for ev in masked {
                 lim.push_event(ev, &mut filtered);
             }
-            for ev in filtered {
-                emit_one(ev);
+            // 限额可能截掉待译原文的一部分，不能把完整译文补回去。
+            if lim.is_triggered() && matches!(display, Some(ReplyDisplay::Suffix { .. })) {
+                display = None;
             }
-            if lim.is_triggered() {
-                break;
-            }
+            filtered
         } else {
-            for ev in masked {
-                emit_one(ev);
+            masked
+        };
+        // 先排出上一块尚未发完的英文，再发译文，最后才允许新块或 Stop 关闭它。
+        for ev in ready {
+            if let Some(stream) = reply_stream.as_deref_mut() {
+                if let Some(extra) = display.take_if(|extra| !extra.follows(&ev)) {
+                    encode_display(
+                        extra,
+                        stream,
+                        id_map,
+                        mask_state.mask_cfg.as_ref(),
+                        encoder,
+                        &mut out_bytes,
+                    );
+                }
+                stream.observe_shown(&ev);
             }
+            observe_and_encode_stream_event(
+                ev,
+                encoder,
+                usage,
+                collector,
+                saw_error_event,
+                saw_refusal,
+                observed_stop_reason,
+                defer_stop.as_deref_mut(),
+                &mut out_bytes,
+            );
+        }
+        if let Some(extra) = display
+            && let Some(stream) = reply_stream.as_deref_mut()
+        {
+            encode_display(
+                extra,
+                stream,
+                id_map,
+                mask_state.mask_cfg.as_ref(),
+                encoder,
+                &mut out_bytes,
+            );
         }
     }
     out_bytes
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stream event recording and encoding share active usage, collector, and optional deferred stop state"
+)]
+fn observe_and_encode_stream_event(
+    event: FlatStreamEvent,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
+    defer_stop: Option<&mut Option<FlatStreamEvent>>,
+    out_bytes: &mut BytesMut,
+) {
+    if let FlatStreamEvent::Usage(ref event_usage) = event {
+        usage.merge_from(event_usage);
+    }
+    if matches!(event, FlatStreamEvent::Error(_)) {
+        *saw_error_event = true;
+    }
+    if let FlatStreamEvent::Stop { ref reason, .. } = event {
+        if *reason == FlatStopReason::Refusal {
+            *saw_refusal = true;
+        }
+        if let Some(sr) = flat_stop_reason_to_log(reason) {
+            *observed_stop_reason = Some(sr);
+        }
+    }
+    if let Some(collector) = collector.as_mut() {
+        collector.push(event.clone());
+    }
+    if let Some(slot) = defer_stop {
+        if matches!(event, FlatStreamEvent::Stop { .. }) {
+            if slot.is_none() {
+                *slot = Some(event);
+            }
+            return;
+        }
+    }
+    let _ = encoder.encode(event, out_bytes);
 }
 
 #[expect(
@@ -520,6 +622,7 @@ pub(super) fn encode_stream_events(
 pub(super) async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
+    mut reply_stream: Option<&mut ReplyStream>,
     restorer: &mut SseRedactionRestorer,
     limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
@@ -532,14 +635,19 @@ pub(super) async fn flush_stream_tail(
     truncated: bool,
     mut debug_resp_tap: Option<&mut DebugResponseCapture>,
     mask_state: &mut GenericStreamMaskState,
+    mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> Result<(), mpsc::error::SendError<Bytes>> {
+    // A caller that defers `Stop` also owns the terminal frame.
+    let defers_terminal = defer_stop.is_some();
     if !tail_events.is_empty()
         && !limiter
             .as_ref()
             .is_some_and(ClientOutputLimiter::is_triggered)
     {
+        // 解码器可能在 EOF 才吐出正文、工具或 Stop，仍由同一状态机按序闭块。
         let tail_bytes = encode_stream_events(
             tail_events,
+            reply_stream.as_deref_mut(),
             restorer,
             limiter,
             encoder,
@@ -550,7 +658,9 @@ pub(super) async fn flush_stream_tail(
             observed_stop_reason,
             id_map,
             mask_state,
-        );
+            defer_stop.as_deref_mut(),
+        )
+        .await;
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
             if let Some(tap) = debug_resp_tap.as_deref_mut() {
@@ -582,47 +692,77 @@ pub(super) async fn flush_stream_tail(
         } else {
             final_masked
         };
-        if !final_remaining.is_empty() {
-            let mut remaining_bytes = BytesMut::new();
-            for event in final_remaining {
-                if let FlatStreamEvent::Usage(ref event_usage) = event {
-                    usage.merge_from(event_usage);
-                }
-                if let FlatStreamEvent::Stop { ref reason, .. } = event {
-                    if *reason == FlatStopReason::Refusal {
-                        *saw_refusal = true;
-                    }
-                    if let Some(sr) = flat_stop_reason_to_log(reason) {
-                        *observed_stop_reason = Some(sr);
-                    }
-                }
-                if let Some(collector) = collector.as_mut() {
-                    collector.push(event.clone());
-                }
-                let _ = encoder.encode(event, &mut remaining_bytes);
+        let mut remaining_bytes = BytesMut::new();
+        for event in final_remaining {
+            if let Some(stream) = reply_stream.as_deref_mut() {
+                stream.observe_shown(&event);
             }
-            if !remaining_bytes.is_empty() {
-                let frozen = remaining_bytes.freeze();
-                if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                    tap.push_bytes(&frozen);
-                }
-                tx.send(frozen).await?;
-            }
+            observe_and_encode_stream_event(
+                event,
+                encoder,
+                usage,
+                collector,
+                saw_error_event,
+                saw_refusal,
+                observed_stop_reason,
+                defer_stop.as_deref_mut(),
+                &mut remaining_bytes,
+            );
         }
-    }
-
-    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
-    if !truncated && !*saw_error_event {
-        let mut finish_bytes = BytesMut::new();
-        if encoder.finish(&mut finish_bytes).is_ok() && !finish_bytes.is_empty() {
-            let frozen = finish_bytes.freeze();
-            if let Some(tap) = debug_resp_tap {
+        // 没有 Stop 时，最后一段译文要等所有真实尾字发完，且必须在 finish 前发出。
+        if !truncated
+            && !*saw_error_event
+            && !limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            && let Some(stream) = reply_stream
+            && let Some(extra) = stream.flush().await
+        {
+            encode_display(
+                extra,
+                stream,
+                id_map,
+                mask_state.mask_cfg.as_ref(),
+                encoder,
+                &mut remaining_bytes,
+            );
+        }
+        if !remaining_bytes.is_empty() {
+            let frozen = remaining_bytes.freeze();
+            if let Some(tap) = debug_resp_tap.as_deref_mut() {
                 tap.push_bytes(&frozen);
             }
             tx.send(frozen).await?;
         }
     }
+
+    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
+    if !defers_terminal
+        && !truncated
+        && !*saw_error_event
+        && let Some(frozen) = prepare_stream_terminal_frame(None, encoder)
+    {
+        if let Some(tap) = debug_resp_tap {
+            tap.push_bytes(&frozen);
+        }
+        tx.send(frozen).await?;
+    }
     Ok(())
+}
+
+pub(super) fn prepare_stream_terminal_frame(
+    deferred_stop: Option<FlatStreamEvent>,
+    encoder: &mut dyn ClientStreamEncoder,
+) -> Option<Bytes> {
+    let mut terminal_bytes = BytesMut::new();
+    if let Some(stop_event) = deferred_stop {
+        let _ = encoder.encode(stop_event, &mut terminal_bytes);
+    }
+    if encoder.finish(&mut terminal_bytes).is_ok() && !terminal_bytes.is_empty() {
+        Some(terminal_bytes.freeze())
+    } else {
+        None
+    }
 }
 
 pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
@@ -1323,6 +1463,9 @@ pub(super) struct RawSseFastPathInput<'a> {
     pub(super) native_handoff_v1: bool,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) cc_identity: Option<&'a Arc<CcIdentity>>,
+    /// The `claude-translation` reply side is attached: the fast path cannot inject the
+    /// bilingual segments (it re-emits upstream bytes verbatim), so the IR path runs.
+    pub(super) reply_translation: bool,
 }
 
 pub(super) struct BuiltRawSseProcessor {
@@ -1353,6 +1496,7 @@ pub(super) fn try_build_raw_sse_processor(
         .unwrap_or(0);
     let raw_sse_eligible = input.inbound_proto == WireProtocol::Anthropic
         && input.upstream_is_sse
+        && !input.reply_translation
         && matches!(
             input.target_channel,
             TargetChannel::CcNativeCrag

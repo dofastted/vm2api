@@ -19,7 +19,6 @@ services:
     environment:
       HOST: ${VM2API_BIND_HOST:-127.0.0.1}
       KIN_CLUSTER_WORKER_BIN: /opt/vm2api/cluster-bin-amd64/kin-worker
-      KIN_CLUSTER_EGRESS_BIN: /opt/vm2api/cluster-bin-amd64/kin-egress
       KIN_CLUSTER_GATE_BIN: /opt/vm2api/cluster-bin-amd64/kin-slot-gate
     volumes:
       # Keep native runtime helpers out of the repository's amd64 bin/ assets.

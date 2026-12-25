@@ -114,7 +114,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     compatibility.min_max_tokens.value`),
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
-    codex.quota.new_session_ratio codex.upstream_transport
+    codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport
     codex.convert.completions_to_codex codex.convert.chat_to_codex`),
   google: words(`gemini.shm gemini.pool.accounts_per_daemon
     gemini.pool.timeout_ms gemini.pool.usage_probe_account_ids

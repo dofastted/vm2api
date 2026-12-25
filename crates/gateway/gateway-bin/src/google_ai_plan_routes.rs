@@ -983,6 +983,7 @@ async fn handle_native_interactions_inner(
             has_trailing_tool_results: false,
             codex_response_node: None,
             max_wait_ms,
+            requested_image_count: 0,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {

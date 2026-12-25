@@ -801,6 +801,53 @@ fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
 }
 
 #[tokio::test]
+async fn gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids() {
+    gemini_tool_continuation::gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids().await;
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard() {
+    gemini_tool_continuation::gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard().await;
+}
+
+#[tokio::test]
+async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
+    gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
+}
+
+#[tokio::test]
+async fn gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries() {
+    gemini_tool_continuation::gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries().await;
+}
+
+#[test]
+fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
+    gemini_tool_continuation::gemini_isolate_trailing_branch_ids_unit_edge_cases();
+}
+
+#[test]
+fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation() {
+    gemini_tool_continuation::gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation();
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths() {
+    gemini_tool_continuation::gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation() {
+    gemini_tool_continuation::gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
+    gemini_tool_continuation::gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation(
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;

@@ -573,6 +573,7 @@ impl LiveBatch {
                 crag_admitted: None,
                 external_in_flight: ext,
                 daily_sessions_used: None,
+                daily_images_used: None,
             }
         };
         let gext = |key: &str, id: &str| {

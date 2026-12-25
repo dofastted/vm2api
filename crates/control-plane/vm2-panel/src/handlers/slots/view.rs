@@ -2485,13 +2485,14 @@ pub fn enrich_vm_with(
         )
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
-        o.set(
-            "openai_quota_inherited",
-            json!({
-                "limit_5h": open_ai_global["limit_5h"],
-                "limit_7d": open_ai_global["limit_7d"],
-            }),
-        );
+        let mut inherited = json!({
+            "limit_5h": open_ai_global["limit_5h"],
+            "limit_7d": open_ai_global["limit_7d"],
+        });
+        if let Some(limit) = open_ai_global.get("daily_image_limit") {
+            inherited["daily_image_limit"] = limit.clone();
+        }
+        o.set("openai_quota_inherited", inherited);
     }
     o.set(
         "quota_policy",

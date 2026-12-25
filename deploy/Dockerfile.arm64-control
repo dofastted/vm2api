@@ -32,9 +32,8 @@ COPY config/capacity-defaults.json ./config/capacity-defaults.json
 COPY config/claude-code-spec.json ./config/claude-code-spec.json
 COPY migrations/ ./migrations/
 COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
-# Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
-# cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
-# release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
+# Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`,
+# so the amd64 kin-proxy for cluster nodes comes from the pinned payload (see the last stage).
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-gateway \
     && CC_aarch64_unknown_linux_musl=musl-gcc \
        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
@@ -102,6 +101,8 @@ COPY docker/kin-kvm/guest/kin-crag-subscription ./docker/kin-kvm/guest/kin-crag-
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/amd64/ /opt/vm2api/cluster-bin-amd64/
+# Node slots are linux/amd64. The payload ships the amd64 kin-proxy under the name kin-egress.
+COPY --from=payload /payload/bin/kin-egress /opt/vm2api/cluster-bin-amd64/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
