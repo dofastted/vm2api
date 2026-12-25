@@ -673,6 +673,15 @@ pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
             || p.starts_with("proxies")
             || p.starts_with("entity:accounts")
             || p.starts_with("entity:vms")
+            // Pool writes (members, bindings, client policy) publish the
+            // `entity:pool:*` cache prefixes — without this entry a pool member
+            // change never wakes the topology syncer and only lands on the next
+            // unrelated wake (idle systems could serve a stale pool for a long time).
+            || p.starts_with("entity:pool:")
+            // VM writes publish `entity:vm:owner:` (note: `entity:vms` above never
+            // matches it — the singular/plural mismatch left owner reassignment
+            // dependent on the vm-file fingerprint path).
+            || p.starts_with("entity:vm:")
             || p.starts_with("entity:gemini")
             || p.starts_with("gemini")
             || p.starts_with("entity:codex")
@@ -5210,6 +5219,20 @@ mod tests {
             "entity:accounts:a1".to_string()
         ]));
         assert!(should_wake_metadata_sync(&["entity:vms:vm1".to_string()]));
+        // Pool writes publish `entity:pool:*`; VM owner writes publish the
+        // singular `entity:vm:owner:` (never matched by `entity:vms`).
+        assert!(should_wake_metadata_sync(&[
+            "entity:pool:members:p1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(&[
+            "entity:pool:access:p1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(&[
+            "entity:vm:owner:vm1".to_string()
+        ]));
+        assert!(!should_wake_metadata_sync(&[
+            "entity:unrelated:thing".to_string()
+        ]));
 
         let engine = Arc::new(SchedulerEngine::new(
             scheduler_core::EngineOptions::default(),
