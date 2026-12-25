@@ -153,3 +153,20 @@ export function uploadPluginAudio(
 export function deletePluginAudio(id: string) {
   return api<PluginDetail>(audioPath(id), { method: 'DELETE' })
 }
+
+export function setPelicanManualVerdict(
+  vmId: string,
+  verdict: 'normal' | 'degraded' | 'clear',
+  syncOpenAiDegraded: boolean
+) {
+  return api<PluginDetail>('/api/panel/plugins/pelican-bicycle', {
+    method: 'PUT',
+    body: JSON.stringify({
+      manual_verdict: {
+        vm_id: vmId,
+        verdict,
+        sync_openai_degraded: syncOpenAiDegraded,
+      },
+    }),
+  })
+}

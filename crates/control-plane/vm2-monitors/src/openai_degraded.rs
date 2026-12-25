@@ -44,6 +44,55 @@ pub use audio::{AudioKind, CUSTOM_AUDIO_ID};
 pub use question::CustomQuestion;
 
 pub const PLUGIN_ID: &str = "openai-degraded";
+pub const MANUAL_RESTRICTION: &str = "manual_pelican_degraded";
+
+fn is_manual_pelican_hold(rec: &PluginSlotStateRecord) -> bool {
+    rec.restricted && rec.restricted_reason.as_deref() == Some(MANUAL_RESTRICTION)
+}
+
+/// Apply an explicit administrator degraded/clear verdict from the pelican gallery.
+/// Never fabricates probe samples or clears an unrelated restriction when `degraded == false`
+/// unless the existing hold was created by `manual_pelican_degraded`.
+pub async fn sync_pelican_review(
+    world: &dyn OpenAiDegradedWorld,
+    vm_id: &str,
+    degraded: bool,
+    at: &str,
+) -> Result<(), String> {
+    let mut rec = world
+        .get_slot_state(vm_id)
+        .await?
+        .unwrap_or_else(|| PluginSlotStateRecord {
+            plugin_id: PLUGIN_ID.to_owned(),
+            vm_id: vm_id.to_owned(),
+            status: "unknown".to_owned(),
+            ..Default::default()
+        });
+    rec.plugin_id = PLUGIN_ID.to_owned();
+    rec.vm_id = vm_id.to_owned();
+    if degraded {
+        rec.status = "degraded".to_owned();
+        rec.restricted = true;
+        rec.restricted_at = Some(at.to_owned());
+        rec.restricted_reason = Some(MANUAL_RESTRICTION.to_owned());
+        rec.detection_source = Some("manual_pelican".to_owned());
+        rec.last_action = Some("MANUAL_RESTRICT".to_owned());
+        rec.consecutive_degraded = 0;
+    } else if is_manual_pelican_hold(&rec) || rec.detection_source.as_deref() == Some("manual_pelican") {
+        rec.status = "unknown".to_owned();
+        rec.restricted = false;
+        rec.restricted_at = None;
+        rec.restricted_reason = None;
+        rec.detection_source = Some("manual_recover".to_owned());
+        rec.last_action = Some("MANUAL_RECOVER".to_owned());
+        rec.consecutive_degraded = 0;
+    } else {
+        return Ok(());
+    }
+    rec.updated_at = at.to_owned();
+    world.save_slot_state(&rec).await?;
+    Ok(())
+}
 pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
 pub const PLUGIN_VERSION: &str = "1.0.0";
 pub const PLUGIN_CATEGORY: &str = "monitor";
@@ -289,7 +338,7 @@ pub struct OpenAiSlotInfo {
 /// and either restricted, degraded, or never conclusively probed (`unknown` / no state row).
 /// Healthy slots are probed only when picked one by one.
 pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -> bool {
-    vm_status == "running" && st.is_none_or(|r| r.restricted || r.status != "normal")
+    vm_status == "running" && st.is_none_or(|r| !is_manual_pelican_hold(r) && (r.restricted || r.status != "normal"))
 }
 
 fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
@@ -441,6 +490,9 @@ type CompletedProbe = (usize, Result<ProbeRound, String>);
 
 impl ProbeRound {
     fn can_apply_to(&self, current: Option<&PluginSlotStateRecord>) -> bool {
+        if current.is_some_and(is_manual_pelican_hold) {
+            return false;
+        }
         let before = self.before.as_ref();
         if before == current {
             return true;

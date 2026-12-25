@@ -53,6 +53,7 @@ import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { PelicanBicyclePanel } from './pelican-panel'
 import { ProbeAudioPanel } from './probe-audio'
 import {
   pluginDetailQueryOptions,
@@ -1146,6 +1147,8 @@ export function PluginsPage() {
           {detail.data ? (
             isClaudeTranslation(detail.data) ? (
               <ClaudeTranslationPanel plugin={detail.data} />
+            ) : detail.data.id === 'pelican-bicycle' ? (
+              <PelicanBicyclePanel plugin={detail.data} />
             ) : (
               <OpenAiDegradedPanel plugin={detail.data} />
             )
