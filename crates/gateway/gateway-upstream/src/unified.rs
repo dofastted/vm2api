@@ -827,6 +827,12 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        // The response side of `claude-translation`, set when the rewritten request promised
+        // a bilingual transcript: the stream task and the non-streaming finaliser append each
+        // block's Chinese segment through it.
+        let mut reply_translation: Option<
+            std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+        > = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && codex_slot_pin.is_none()
@@ -1646,6 +1652,17 @@ impl FailoverRunner {
                 shared_flat_direction = direction;
             }
             if shared_flat_opt.is_none() {
+                let mut reply_injection: Option<
+                    std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+                > = None;
+                // The reply side of the plugin outlives this call (the stream task holds
+                // the handle), so the slot's data boundary crosses in an owned form: a
+                // cloned redactor behind an `Arc`.
+                let reply_filter = redaction_enabled.then(|| {
+                    let redactor = native_redactor.clone();
+                    std::sync::Arc::new(move |text: &str| redactor.would_redact(text))
+                        as std::sync::Arc<dyn for<'a> Fn(&'a str) -> bool + Send + Sync>
+                });
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
@@ -1657,10 +1674,35 @@ impl FailoverRunner {
                         translation_scope,
                         &native_redactor,
                         redaction_enabled,
+                        &mut reply_injection,
+                        reply_filter,
                     )
                     .await
                 {
-                    Ok(parsed) => shared_flat_opt = Some(parsed),
+                    Ok(parsed) => {
+                        // 标题、分类器等旁路请求和结构化输出由程序解析，插入展示段会破坏结果；
+                        // 压缩摘要会作为用户消息回来，那里不剥展示段。
+                        let program_read = is_auto_mode_classifier
+                            || is_auxiliary_or_side_call
+                            || ctx
+                                .headers
+                                .get("x-claude-code-request-class")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|class| {
+                                    ["compaction", "auxiliary", "classifier"]
+                                        .iter()
+                                        .any(|c| class.trim().eq_ignore_ascii_case(c))
+                                })
+                            || parsed
+                                .params
+                                .response_format
+                                .as_ref()
+                                .is_some_and(|format| {
+                                    format.get("type").and_then(Value::as_str) != Some("text")
+                                });
+                        reply_translation = reply_injection.filter(|_| !program_read);
+                        shared_flat_opt = Some(parsed);
+                    }
                     Err(attempt_prep::Step2NormalizeAbort::ParseError(e)) => {
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_wire_error_response(inbound_proto, &e),
@@ -3919,6 +3961,7 @@ impl FailoverRunner {
                     // without lossy round-tripping through `FlatResultCollector`.
                     let native_anthropic_nonstream_eligible = inbound_proto
                         == WireProtocol::Anthropic
+                        && reply_translation.is_none()
                         && matches!(
                             target_channel,
                             TargetChannel::CcNativeCrag
@@ -3995,6 +4038,7 @@ impl FailoverRunner {
                                     .finalize_native_anthropic_non_stream_response(
                                         native,
                                         cancel_state,
+                                        reply_translation.as_ref(),
                                         non_stream_finalize::NativeAnthropicFinalizeArgs {
                                             ctx: &ctx,
                                             parsed_inbound: &parsed_inbound,
@@ -4201,6 +4245,7 @@ impl FailoverRunner {
                                     extra_billing,
                                     &mut decoder,
                                     cancel_state,
+                                    reply_translation.as_ref(),
                                     non_stream_finalize::CollectedNonStreamFinalizeArgs {
                                         ctx: &ctx,
                                         response_metadata: response_metadata(target_channel),
@@ -4551,6 +4596,7 @@ impl FailoverRunner {
                         processor,
                     }) = response_stream::try_build_raw_sse_processor(
                         response_stream::RawSseFastPathInput {
+                            reply_translation: reply_translation.is_some(),
                             inbound_proto,
                             upstream_is_sse,
                             target_channel,
@@ -5673,6 +5719,7 @@ impl FailoverRunner {
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
+                            reply_injection: reply_translation.take(),
                             stream_inflight,
                             up_stream,
                             inflight_guard,

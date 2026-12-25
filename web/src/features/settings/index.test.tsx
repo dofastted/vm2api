@@ -374,6 +374,32 @@ describe('SettingsPage', () => {
     })
   })
 
+  it('reloads the accounts after their limits or scheduling change', async () => {
+    const accounts = [
+      ['panel', 'vms'],
+      ['panel', 'vm', 'vm-01'],
+      ['panel', 'gemini-environments'],
+      ['panel', 'gemini-stats', 'gem-1'],
+    ]
+    const stale = () =>
+      accounts.map((key) => client.getQueryState(key)?.isInvalidated)
+    const load = () => accounts.forEach((key) => client.setQueryData(key, {}))
+
+    load()
+    render('openai-scheduler')
+    button('填充').run()
+    render()
+    await press('保存 OpenAI')
+    expect(stale()).toEqual([true, true, true, true])
+
+    load()
+    expect(stale()).toEqual([false, false, false, false])
+    button('高并发').run()
+    render()
+    await press('保存 OpenAI')
+    expect(stale()).toEqual([true, true, true, true])
+  })
+
   it('says a field was not returned instead of showing a default', () => {
     const html = render('openai-access')
     expect(html).toContain('没有读到')

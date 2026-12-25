@@ -308,9 +308,7 @@ function SlotRow({
             <Play className='size-3' />
             {slotGroup(slot) === 'normal' ? '手动测试' : '立即测试'}
           </Button>
-          {slot.restricted ||
-          slot.status === 'degraded' ||
-          slot.consecutive_degraded > 0 ? (
+          {slot.restricted || slot.status === 'degraded' ? (
             <Button
               size='sm'
               variant='ghost'

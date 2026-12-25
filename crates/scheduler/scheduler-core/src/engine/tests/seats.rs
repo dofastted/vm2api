@@ -1274,6 +1274,71 @@ async fn cross_vm_gate_ticket_is_counted_once() {
     assert_eq!(queued(), 0);
 }
 
+#[tokio::test]
+async fn a_vm_queues_only_the_requests_no_other_vm_can_take() {
+    for codex in [false, true] {
+        let key = |id: &str| -> NodeKey {
+            let kind = if codex { "codex_vm" } else { "claude_vm" };
+            format!("{kind}:{id}").into()
+        };
+        let mut results = Vec::new();
+        for case in ["waits for home", "key of A", "returning", "new"] {
+            let mut cfg = two_vms(codex, true);
+            let pool = &mut cfg.config_snapshot.pools[0];
+            pool.queue_max = 8;
+            pool.queue_wait_ms = 5_000;
+            if case == "waits for home" {
+                pool.session_overflow_policy =
+                    scheduler_proto::SessionOverflowPolicy::WaitThenSpill;
+                pool.session_busy_wait_ms = 5_000;
+            }
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            engine.bootstrap(cfg);
+            let only_on = |vm: &str, session: &str| {
+                let mut req = platform_request(codex, session, None);
+                req.api_key_scope.allowed_node_keys = vec![key(vm)];
+                req
+            };
+            turn(&engine, only_on("A", "home"), ReleaseOutcome::Ok).await;
+            for (vm, session) in [("A", "fills-a"), ("B", "fills-b")] {
+                engine.acquire(only_on(vm, session)).await.unwrap();
+            }
+            let mut waiting = match case {
+                "key of A" => only_on("A", "bound"),
+                "new" => platform_request(codex, "new", None),
+                _ => platform_request(codex, "home", None),
+            };
+            waiting.request_id = "waiting".into();
+            waiting.no_queue = false;
+            let queues = || {
+                let live = engine.live_snapshot();
+                let of = |id| {
+                    let node = live.nodes.iter().find(|n| n.node_id == id).unwrap();
+                    node.session_queue_depth
+                };
+                ([of("A"), of("B")], live.global_queue_depth)
+            };
+            {
+                let mut pending = std::pin::pin!(engine.acquire(waiting));
+                tokio::select! { biased; result = &mut pending => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {} }
+                results.push((case, queues()));
+            }
+            assert_eq!(queues(), ([0, 0], 0), "{case}");
+        }
+        assert_eq!(
+            results,
+            [
+                ("waits for home", ([1, 0], 0)),
+                ("key of A", ([1, 0], 1)),
+                // Both may still go to either VM.
+                ("returning", ([0, 0], 1)),
+                ("new", ([0, 0], 1)),
+            ],
+            "codex: {codex}"
+        );
+    }
+}
+
 fn codex_boot(limit: u32) -> BootstrapRequest {
     let mut cfg = boot(limit);
     let pool = &mut cfg.config_snapshot.pools[0];

@@ -866,6 +866,8 @@ impl FailoverRunner {
         translation_scope: crate::prompt_translation::PromptTranslationScope<'_>,
         native_redactor: &NativeRedactor,
         redaction_enabled: bool,
+        reply_injection: &mut Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
+        reply_filter: Option<crate::prompt_translation::OwnedFilter>,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -885,7 +887,7 @@ impl FailoverRunner {
         // failure policy).
         let redaction_filter =
             redaction_enabled.then_some(move |text: &str| native_redactor.would_redact(text));
-        crate::prompt_translation::translate_prompt(
+        let outcome = crate::prompt_translation::translate_prompt(
             self.prompt_translator(),
             &mut parsed,
             translation_scope,
@@ -896,9 +898,12 @@ impl FailoverRunner {
             redaction_filter
                 .as_ref()
                 .map(|f| f as &(dyn Fn(&str) -> bool + Send + Sync)),
+            reply_filter,
         )
         .await
         .map_err(Step2NormalizeAbort::Translation)?;
+        // 无论本轮请求是否改写，流式与非流式响应都沿用引擎给出的句柄。
+        *reply_injection = outcome.into_reply();
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
