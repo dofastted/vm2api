@@ -116,7 +116,7 @@
 | POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经回环 `/v1/messages/count_tokens` 执行本地计数（固定 `local` 本地估算，不发起真实上游请求、不选号、不绑定 sticky、不计费；`count_tokens_mode` 历史值兼容并在保存时归一化为 `local`）。body `{ model, messages, system?, tools? }`。完整 OAuth 仍返回 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（仅显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
 | POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token |
 | POST | `/vms/:id/oauth/to-setup-token` | 把当前完整 OAuth 活票改成 Setup Token（保留 refresh/过期）。已是 setup-token 则幂等 |
-| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端 |
+| POST | `/vms/:id/oauth/generate-auth-url` | CAI / Setup Token PKCE 授权链接；要求绑定可用出口。`claude_code` 返回 409 `native_login_required`，请使用专用终端。Codex 槽同时返回 `state`；传 `batch: true` 时链接有效期由 10 分钟改为 60 分钟 |
 | POST | `/vms/:id/oauth/exchange-code` | CAI / Setup Token 提交会话 ID 和授权码；导入并同步后才返回成功。Claude Code 的回调由专用终端处理 |
 | POST | `/vms/:id/credentials/sync` | 管理员手动同步 Claude 客户端凭证，成功返回 `{ synced: true }`。无凭证返回 409，同步失败返回 502；不换票、不回传 token，并排除凭证内邮箱字段。远程槽保留节点已轮换凭证、剔除遗留邮箱并修复客户端链接 |
 | GET/POST | `/vms/:id/official-cc-bootstrap` | 初装进度 / `{ manual:true }` 再跑 |
@@ -147,7 +147,9 @@
 | POST | `/vms/:id/update-claude-code` | 410，`claude_cli_removed` |
 | DELETE | `/vms/:id` | 多槽时不能删仍占 `active.json` 的槽（409 `switch active first`）；管理台删除确认可在有健康可调度候选时先 `activate` 再删。只解绑本槽代理。成功返回 `{ deleted, reclaim_pending? }`；`reclaim_pending: true` 表示槽已删除，但其 CRAG 订阅绑定仍待回收确认 |
 | POST | `/vms/create` | 种子 VM + Claude Code home；依赖私有 `kin-computer`。未安装返回 400 `computer_service_missing`，身份生成失败返回 400 `computer_create_failed`。Docker 槽可在 `machine` 里可选传 `docker_cpus`（见下）；Claude 槽可传 `desktop: true` 同时启用伴生浏览器桌面 |
-| POST | `/vms/import` | sessionKey 导入（必须已有 VM+代理） |
+| POST | `/vms/import` | sessionKey 导入（必须已有 VM+代理）。Codex 槽可传 `skip_existing: true`：账号已在别的槽时返回 409 `account_exists`，`data.existing` 为 `{ id, name }`，且不消耗 refresh_token；`/vms/:id/oauth/exchange-code` 同样支持 |
+| POST | `/codex/batch/preview` | 仅 admin。`{ files: [{ name, text }] }`，识别其中的 Codex 账号，只读、不换票；最多 200 个，超出返回 400 `too_many_accounts`。返回 `items[]`：`source`（文件序号）、`pointer`（账号在文件里的 JSON Pointer）、`status`（`ready` / `exists` / `duplicate` / `invalid`）、`message`、`email`，不含令牌 |
+| GET | `/codex/batch/capacity` | 仅 admin。`?proxy_id=` 可选。返回 `{ max, available, message }`：还能新建多少个本机 Codex 槽，取出口空位、共享内核账号上限和节点内存三者的最小值，`message` 说明卡在哪一项 |
 | POST | `/vms/:id/shell-ticket` | 管理员获取 30 秒单次票据和 `cli_bin`。`{login:true}` 申请专用登录终端，要求绑定可用出口 |
 | WS | `/vms/:id/shell?ticket=&cols=&rows=` | 运维票据打开槽内 shell；登录票据须附 `login=1`，只运行包内原生 `claude auth login`。输入 `{"t":"d","d":"…"}`，尺寸 `{"t":"r","c":列,"r":行}`；二进制帧为终端输出，文本帧为 `exit` / `error`。保存并同步成功后登录会话发送 `{"t":"login","ok":true,"official_cc_bootstrap":…}`，不返回 token |
 | GET | `/vms/:id/desktop` | 伴生浏览器桌面状态 `{enabled, supported, state: running\|stale\|absent\|unsupported, image, container}`（见 [slot-desktop.md](slot-desktop.md)） |
