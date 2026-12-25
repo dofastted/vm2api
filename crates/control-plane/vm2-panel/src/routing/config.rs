@@ -830,7 +830,6 @@ pub fn merge_gemini_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
                 "rewrite_codemode",
                 "text_data_url_mode",
                 "sanitize_tools_description",
-                "apply_to_google_direct",
                 "custom_rules",
             ] {
                 if let Some(v) = prop(Some(pp), k) {

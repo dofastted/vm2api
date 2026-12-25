@@ -513,15 +513,22 @@ export function crossFieldProblem(
   }
   if (touched('gemini.pool.min_warm_slots')) {
     const warm = get('gemini.pool.min_warm_slots')
-    const limit = getIn(docs.routing, [
-      'gemini',
-      'pool',
-      'max_concurrency_per_account',
-    ])
-    if (typeof warm === 'number' && typeof limit === 'number' && warm > limit) {
+    const geminiCapacities = Object.values(
+      capacityRows(docs.routing?.[CAPACITY_ROOT], 'google')
+    )
+      .map((row) => row.max_concurrency)
+      .filter((n): n is number => typeof n === 'number')
+    const maxConc = geminiCapacities.length
+      ? Math.max(...geminiCapacities)
+      : undefined
+    if (
+      typeof warm === 'number' &&
+      typeof maxConc === 'number' &&
+      warm > maxConc
+    ) {
       return {
         path: 'gemini.pool.min_warm_slots',
-        message: `不能超过单个账号的并发 ${limit}。`,
+        message: `不能超过套餐最大并发 ${maxConc}。`,
       }
     }
   }

@@ -1467,6 +1467,38 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Read live `settings.proxy_pool_config.ipv6_enabled` (fail-closed: `false` when unset,
+    /// malformed, or table missing).
+    pub async fn load_proxy_pool_ipv6_enabled(&self) -> Result<bool, StoreError> {
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT value FROM settings WHERE key = 'proxy_pool_config'",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_missing_table(&e) => return Ok(false),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                let Some(r) = row else {
+                    return Ok(false);
+                };
+                let raw: Option<String> = r.try_get(0).ok().flatten();
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
+                    == Some(true))
+            }
+        }
+    }
+
     /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
     /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
     pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {

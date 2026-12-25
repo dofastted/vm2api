@@ -948,10 +948,15 @@ impl GoogleAiPlanStore {
         Ok(true)
     }
 
-    /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
+    /// Whether Google `reset_priority` is enabled (defaults to `true`).
+    /// Reads the vendor-projected routing snapshot so migrated `vendors.google.scheduler.reset_priority`
+    /// is honored instead of a stale top-level `/pool/reset_priority` path.
     pub fn reset_priority_enabled(&self) -> bool {
         self.fleet_store()
-            .map(|f| f.routing().raw.pointer("/pool/reset_priority") != Some(&Value::Bool(false)))
+            .map(|f| {
+                let snap = f.routing_for_vendor(f.routing(), "google");
+                snap.raw.pointer("/pool/reset_priority") != Some(&Value::Bool(false))
+            })
             .unwrap_or(true)
     }
 
@@ -1304,7 +1309,44 @@ impl GoogleAiPlanStore {
             .await
     }
 
+    /// Checks whether a normalized proxy URL is permitted under `proxy_pool_config.ipv6_enabled`
+    /// (fail-closed: IPv6 proxy hosts are rejected when IPv6 egress is disabled).
+    async fn enforce_proxy_ipv6_policy(&self, url: &str) -> Result<(), String> {
+        let ipv6_host = url::Url::parse(url)
+            .ok()
+            .is_some_and(|u| matches!(u.host(), Some(url::Host::Ipv6(_))));
+        if !ipv6_host {
+            return Ok(());
+        }
+        let ipv6_enabled = match &self.persistence {
+            Some(pg) => pg.load_proxy_pool_ipv6_enabled().await.unwrap_or(false),
+            None => false,
+        };
+        if !ipv6_enabled {
+            return Err(
+                "ipv6_disabled: proxy uses an IPv6 address while IPv6 egress is disabled"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     async fn resolve_proxy_url_with_options(
+        &self,
+        env_id: &str,
+        explicit_override: Option<&str>,
+        bypass_host_cache: bool,
+    ) -> Result<Option<String>, String> {
+        let resolved = self
+            .resolve_proxy_url_inner(env_id, explicit_override, bypass_host_cache)
+            .await?;
+        if let Some(ref url) = resolved {
+            self.enforce_proxy_ipv6_policy(url).await?;
+        }
+        Ok(resolved)
+    }
+
+    async fn resolve_proxy_url_inner(
         &self,
         env_id: &str,
         explicit_override: Option<&str>,
@@ -3213,6 +3255,44 @@ mod tests {
         assert_eq!(man_off.weight_tier_mode, WeightTierMode::Manual);
         assert_eq!(man_off.weight_tier, 7);
 
+        // 4. Migrated vendor schema (no top-level /pool/reset_priority) honors vendors.google.scheduler.reset_priority.
+        *fleet.routing.write() = serde_json::json!({
+            "vendors": {
+                "google": { "scheduler": { "reset_priority": false } },
+                "anthropic": { "scheduler": { "reset_priority": true } }
+            }
+        });
+        assert!(!store.reset_priority_enabled());
+        *fleet.routing.write() = serde_json::json!({
+            "vendors": {
+                "google": { "scheduler": { "reset_priority": true } },
+                "anthropic": { "scheduler": { "reset_priority": false } }
+            }
+        });
+        assert!(store.reset_priority_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_url_blocks_ipv6_when_ipv6_egress_disabled() {
+        let dir =
+            std::env::temp_dir().join(format!("gap-ipv6-{}", uuid::Uuid::new_v4().simple()));
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+        let err = store
+            .resolve_proxy_url("env-1", Some("socks5h://[2001:db8::1]:1080"))
+            .await
+            .expect_err("IPv6 proxy must fail closed when ipv6_enabled is false");
+        assert!(
+            err.contains("ipv6_disabled"),
+            "expected ipv6_disabled error, got: {err}"
+        );
+        // IPv4 proxies remain unaffected.
+        let ok = store
+            .resolve_proxy_url("env-1", Some("socks5h://127.0.0.1:1080"))
+            .await
+            .expect("IPv4 proxy must pass");
+        assert_eq!(ok.as_deref(), Some("socks5h://127.0.0.1:1080"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

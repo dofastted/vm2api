@@ -1218,7 +1218,14 @@ impl RoutingRuntime {
                             | "side_request_block_list"
                     )
                 })
-            });
+            })
+            || body
+                .pointer("/vendors/google/session")
+                .and_then(Value::as_object)
+                .is_some_and(|m| {
+                    m.keys()
+                        .any(|k| matches!(k.as_str(), "enabled" | "session_ttl_seconds"))
+                });
         let gemini_sync = if gem_touches || host_patch {
             let res = h.gemini_apply(&gemini_policy_with_mode).await;
             let v = match res {
@@ -2100,10 +2107,15 @@ mod tests {
         rt.put(json!({"vendors":{"anthropic":{"scheduler":{"strategy":"cache_first"}}}}))
             .await
             .unwrap();
+        rt.put(json!({"vendors":{"google":{"session":{"enabled":false,"session_ttl_seconds":900}}}}))
+            .await
+            .unwrap();
         let applies = hooks.applies.lock().unwrap();
-        assert_eq!(applies.len(), 1);
+        assert_eq!(applies.len(), 2);
         assert_eq!(applies[0]["pool"]["strategy"], "fill");
         assert_eq!(applies[0]["attach_native_side_requests"], false);
+        assert_eq!(applies[1]["sticky"]["enabled"], false);
+        assert_eq!(applies[1]["sticky"]["ttl_seconds"], 900);
         assert!(hooks.broadcasts.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
