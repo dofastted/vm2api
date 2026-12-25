@@ -20,6 +20,7 @@ Node 基准：2.0.148.2（工作树 `src/`）。U1（12-10 用户决定）：Nod
 | S9-12 | kernel-watchdog.mjs:388 `healBridgesOffPath` | 桥修复在后台跑，跳过上一轮还没完的 | 相同（`BridgeHealer::heal_off_path`）；探测判死的代理照样按其原绑定重启 kin-egress，不换绑 | 与 D13 一致 |
 | S9-13（SAFEFIX L1） | slot-capacity-reconciler.mjs:115-310 | 扩内存 / pids 只过滤 KVM、Codex 和状态 | Docker 槽另外跳过 PG 待删队列里的、迁移中的、看门狗 hold 中的（`auto_skip_reason`，与复活 / 看门狗 / 收尸同一条规则）；被跳过的槽仍计入本机内存预算 | 硬规矩「后台任务不碰待删、迁移中、被 hold 的槽」。线上全是 KVM 槽（本任务整个跳过 KVM），影响 0 |
 | S9-14 | slot-capacity-reconciler.mjs:150 | `stats` 为 null 时直接返回 `skipped: stats_unreadable`，不留任何日志 | 同样跳过，但每槽每小时发一条 `stats_unreadable`（target `slot-capacity` 的 warn + ActionLog，走 `emit` 既有的按 key 限频） | 读不到 cgroup 统计的槽会一直停在创建时的限额、永远到不了计划目标，而这条以前没有任何迹象，只能从「限额没涨」反推 |
+| S9-15 | kernel-watchdog.mjs:377-381、rust-kernel-supervisor.mjs:1256-1261 | 内核槽数与设置不一致就调 `ensure`：忙时改写 kernel.json 并排一次空闲重载，闲时直接重载；重载后仍不一致，下一轮再来 | 只在内核空闲时由看门狗重载，忙时等下一轮；同一个目标槽数只重载一次；kernel.json 在重载前写 | 看门狗本来每 20 秒看一次，不用另排队；内核起来后报别的槽数时，不会反复重启 |
 | S9-16 | pool-scheduler.mjs:804-820 `getWorkerHealth` | 每 5 秒跑一轮，但上次应答还不满 5 秒就不查；应答总比触发晚一点，所以实际每 10 秒查一次 | 每轮都查 | 内核的并发上限和空闲槽按 `worker_health_ttl_ms` 的间隔进调度器和面板 |
 
 ## 未在本包实现（属于别的包，见 README 清单）

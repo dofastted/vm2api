@@ -438,7 +438,7 @@ fn kernel_slots(vm: &Value, routing: &Value, health: &Value) -> Option<Value> {
         &vm2_slot::env::SlotEnv::from_process(),
         resolve_kernel_dataplane(&vm, &routing) == Some("crag"),
     );
-    let running = super::inference::running_kernel_slots(health).unwrap_or(planned);
+    let running = vm2_slotjobs::health::running_slots(Some(health)).unwrap_or(planned);
     Some(serde_json::json!({ "running": running as u32, "planned": planned as u32 }))
 }
 
