@@ -89,8 +89,11 @@ fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in
     req.items.push(FlatItem::user_text(2, "next"));
     req.after_parse();
     let shared = Arc::new(req);
-    // Default config has `preserve_thinking_signatures == false`: must NOT strip advisor blobs.
-    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    // Default config has `preserve_thinking_signatures == true` and
+    // `preserve_thinking_signatures_on_switch == false`: neither default nor explicit `false`
+    // strips advisor blobs.
+    assert!(AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures_on_switch);
 
     for channel in [
         TargetChannel::CcNativeCrag,
@@ -1460,7 +1463,7 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     ctx_t3.slot_switched = false;
     ctx_t3.session_purified = true;
     ctx_t3.needs_signature_strip = true;
-    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
     AnthropicPreSanitizer
         .sanitize(&mut draft_t3, &ctx_t3)
         .unwrap();
@@ -1474,9 +1477,27 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
             _ => None,
         })
         .collect();
+    assert_eq!(
+        remaining_sigs,
+        vec!["sig_verified_acct_b_owner_12345678"],
+        "default (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
+    );
+
+    // Explicit inbound=false, on_switch=false strips even verified target-account signatures on Turn N+1.
+    let mut draft_t3_strip = AttemptDraft::from_shared(Arc::new(req_t3));
+    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+        preserve_thinking_signatures: false,
+        preserve_thinking_signatures_on_switch: false,
+        ..Default::default()
+    })
+    .sanitize(&mut draft_t3_strip, &ctx_t3)
+    .unwrap();
     assert!(
-        remaining_sigs.is_empty(),
-        "default strips even verified signatures after a switch"
+        !draft_t3_strip
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "inbound=false + on_switch=false must strip even verified target-account signatures on Turn N+1"
     );
 }
 
@@ -1624,104 +1645,232 @@ fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
 
 #[test]
 fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
-    // 1. Unrecorded bogus signature (e.g. "forged_foreign_sig_xyz") is stripped even on
-    //    primary slot (`slot_switched = false`, `session_purified = false`).
-    let mut req_bogus = NormalizedFlatRequest::new(RoutingFacts::new(
+    // Verify config defaults from omitted JSON (`inbound = true`, `on_switch = false`).
+    let default_cfg = AnthropicSanitizerConfig::from_routing_json(&json!({}));
+    assert!(default_cfg.preserve_thinking_signatures);
+    assert!(!default_cfg.preserve_thinking_signatures_on_switch);
+
+    // Build a request with:
+    // - Turn 1: old/foreign thinking (`acct-a`) + unknown-owner `redacted_thinking`
+    // - Turn 3: target-slot thinking (`acct-b`) + target-slot `redacted_thinking` (`acct-b`)
+    // - Turn 3: foreign-vendor (`Gemini`) thinking signature (must ALWAYS be stripped)
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
         false,
     ));
-    req_bogus.items = vec![
+    req.items = vec![
         FlatItem::user_text(0, "hi"),
         FlatItem {
             role: FlatRole::Assistant,
             block: FlatBlock::Thinking {
-                text: Some("secret reasoning".to_owned()),
+                text: Some("acct-a thought".to_owned()),
                 signature: Some(VendorSignature::new(
                     VendorProto::Anthropic,
+                    Some("acct-a".into()),
+                    "sig_acct_a",
+                )),
+                sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_unknown".to_owned(),
+                    origin_account_id: None,
+                }),
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem::assistant_text(1, "answer-1"),
+        FlatItem::user_text(2, "next"),
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("acct-b thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acct-b".into()),
+                    "sig_acct_b",
+                )),
+                sealed: None,
+            },
+            turn_index: 3,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(3, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_acct_b".to_owned(),
+                    origin_account_id: Some("acct-b".into()),
+                }),
+            },
+            turn_index: 3,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(3, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("gemini thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
                     None,
-                    "forged_foreign_sig_xyz",
+                    "sig_foreign_gemini",
                 )),
                 sealed: None,
             },
-            turn_index: 1,
+            turn_index: 3,
             readonly_protected: true,
-            ..FlatItem::assistant_text(1, "")
+            ..FlatItem::assistant_text(3, "")
         },
-        FlatItem::assistant_text(1, "answer"),
+        FlatItem::assistant_text(3, "answer-2"),
     ];
-    req_bogus.after_parse();
-    let mut ctx_primary = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
-    ctx_primary.account_id = "acc-a".into();
-    let mut draft_bogus = AttemptDraft::from_shared(Arc::new(req_bogus));
-    AnthropicPreSanitizer
-        .sanitize(&mut draft_bogus, &ctx_primary)
-        .unwrap();
-    assert!(
-        !draft_bogus
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "unrecorded malformed signature must be stripped pre-dispatch"
-    );
+    req.after_parse();
+    let shared = Arc::new(req);
 
-    let mut req_owned = NormalizedFlatRequest::new(RoutingFacts::new(
-        WireProtocol::Anthropic,
-        "claude-sonnet-4-6",
-        false,
-    ));
-    req_owned.items = vec![
-        FlatItem::user_text(0, "hi"),
-        FlatItem {
-            role: FlatRole::Assistant,
-            block: FlatBlock::Thinking {
-                text: Some("valid reasoning".to_owned()),
-                signature: Some(VendorSignature::new(
-                    VendorProto::Anthropic,
-                    Some("acc-a".into()),
-                    "sig_recorded_acc_a",
-                )),
-                sealed: None,
-            },
-            turn_index: 1,
-            readonly_protected: true,
-            ..FlatItem::assistant_text(1, "")
-        },
-        FlatItem::assistant_text(1, "answer"),
-    ];
-    req_owned.after_parse();
-    let mut ctx_same = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
-    ctx_same.account_id = "acc-a".into();
-    ctx_same.session_purified = true;
-    ctx_same.needs_signature_strip = true;
-    let mut draft_same = AttemptDraft::from_shared(Arc::new(req_owned.clone()));
-    AnthropicPreSanitizer
-        .sanitize(&mut draft_same, &ctx_same)
-        .unwrap();
-    assert!(
-        !draft_same
+    let sigs_in = |draft: &AttemptDraft| -> Vec<String> {
+        draft
             .items()
             .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "default must strip even a same-account recorded signature"
-    );
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+                    ..
+                } => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    };
 
-    let mut ctx_cross = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
-    ctx_cross.account_id = "acc-b".into();
-    let mut draft_cross = AttemptDraft::from_shared(Arc::new(req_owned));
-    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
-        preserve_thinking_signatures: true,
-        ..Default::default()
-    })
-    .sanitize(&mut draft_cross, &ctx_cross)
-    .unwrap();
-    assert!(
-        draft_cross
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "enabled policy must retain recorded Anthropic signatures after changing accounts"
-    );
+    // Exhaustive 2×2 matrix across normal, switch, and post-switch purified turns on both channels.
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        for (inbound, on_switch) in [(true, false), (true, true), (false, false), (false, true)] {
+            let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({
+                "compatibility": {
+                    "preserve_thinking_signatures": inbound,
+                    "preserve_thinking_signatures_on_switch": on_switch,
+                }
+            }));
+            assert_eq!(cfg.preserve_thinking_signatures, inbound);
+            assert_eq!(cfg.preserve_thinking_signatures_on_switch, on_switch);
+
+            // 1. Normal turn (`!slot_switched && !session_purified`) -> governed by Stage 1 (`inbound`).
+            let mut ctx_normal = SlotContext::new(channel, "slot-b");
+            ctx_normal.account_id = "acct-b".into();
+            let mut draft_normal = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg.clone())
+                .sanitize(&mut draft_normal, &ctx_normal)
+                .unwrap();
+            let normal_sigs = sigs_in(&draft_normal);
+            assert!(!normal_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            assert_eq!(draft_normal.preserve_thinking_signatures, inbound);
+            if inbound {
+                assert_eq!(
+                    normal_sigs,
+                    vec![
+                        "sig_acct_a",
+                        "redacted_unknown",
+                        "sig_acct_b",
+                        "redacted_acct_b"
+                    ],
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}"
+                );
+            } else {
+                assert!(
+                    normal_sigs.is_empty(),
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}: {normal_sigs:?}"
+                );
+            }
+
+            // 2. Switch turn (`slot_switched = true, session_purified = true`) -> governed by Stage 2 (`on_switch`).
+            let mut ctx_switch = SlotContext::new(channel, "slot-b");
+            ctx_switch.account_id = "acct-b".into();
+            ctx_switch.slot_switched = true;
+            ctx_switch.session_purified = true;
+            ctx_switch.needs_signature_strip = true;
+            let mut draft_switch = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg.clone())
+                .sanitize(&mut draft_switch, &ctx_switch)
+                .unwrap();
+            let switch_sigs = sigs_in(&draft_switch);
+            assert!(!switch_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            assert_eq!(draft_switch.preserve_thinking_signatures, on_switch);
+            if on_switch {
+                assert_eq!(
+                    switch_sigs,
+                    vec![
+                        "sig_acct_a",
+                        "redacted_unknown",
+                        "sig_acct_b",
+                        "redacted_acct_b"
+                    ],
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}"
+                );
+            } else {
+                assert!(
+                    switch_sigs.is_empty(),
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}: {switch_sigs:?}"
+                );
+            }
+
+            // 3. Post-switch purified turn (`slot_switched = false, session_purified = true`):
+            //    - on_switch=true  -> PreserveAll
+            //    - on_switch=false, inbound=true -> PreserveTargetAccountOnly (only `acct-b` survives)
+            //    - on_switch=false, inbound=false -> StripAll
+            let mut ctx_post = SlotContext::new(channel, "slot-b");
+            ctx_post.account_id = "acct-b".into();
+            ctx_post.slot_switched = false;
+            ctx_post.session_purified = true;
+            ctx_post.needs_signature_strip = true;
+            let mut draft_post = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg)
+                .sanitize(&mut draft_post, &ctx_post)
+                .unwrap();
+            let post_sigs = sigs_in(&draft_post);
+            assert!(!post_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            match (inbound, on_switch) {
+                (_, true) => {
+                    assert!(draft_post.preserve_thinking_signatures);
+                    assert_eq!(
+                        post_sigs,
+                        vec![
+                            "sig_acct_a",
+                            "redacted_unknown",
+                            "sig_acct_b",
+                            "redacted_acct_b"
+                        ],
+                    );
+                }
+                (true, false) => {
+                    assert!(draft_post.preserve_thinking_signatures);
+                    assert_eq!(post_sigs, vec!["sig_acct_b", "redacted_acct_b"]);
+                }
+                (false, false) => {
+                    assert!(!draft_post.preserve_thinking_signatures);
+                    assert!(post_sigs.is_empty());
+                }
+            }
+        }
+    }
 }
 
 #[test]

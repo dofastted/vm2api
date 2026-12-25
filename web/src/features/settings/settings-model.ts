@@ -9,6 +9,7 @@ import {
   findRow,
   isRecord,
   type CapacityTable,
+  type ChoiceRow,
   type DurationRow,
   type NumRow,
   type ScopeId,
@@ -93,6 +94,9 @@ export function serverValue(
   path: string
 ): unknown {
   const own = ownSource(path)
+  if (own ? !isRecord(docs[own.source]) : !isRecord(docs.routing)) {
+    return undefined
+  }
   const raw = own
     ? docs[own.source]?.[own.key]
     : getIn(docs.routing, pathKeys(path))
@@ -170,20 +174,67 @@ export function switchValue(row: SwitchRow, on: boolean): unknown {
   return on ? row.onValue : row.offValue
 }
 
-/** 最上层那个关着的上级开关；都开着返回 null。 */
+type ParentRow = SwitchRow | ChoiceRow
+
+export type ClosedParent = {
+  path: string
+  label: string
+  hint: string
+}
+
+function isParentRow(row: SettingRow | undefined): row is ParentRow {
+  return row?.t === 'switch' || row?.t === 'choice'
+}
+
+function isParentOpen(row: ParentRow, value: unknown): boolean {
+  if (value === undefined) return true
+  return row.t === 'switch' ? isOn(row, value) : value === true
+}
+
+function closedFor(parents: readonly ParentRow[]): ClosedParent {
+  const names = parents.map((item) => `「${item.label}」`).join('或')
+  const choiceLabels = parents.every((item) => item.t === 'choice')
+    ? new Set(
+        parents.map(
+          (item) => item.options.find(([option]) => option === true)?.[1]
+        )
+      )
+    : null
+  const choiceLabel =
+    choiceLabels?.size === 1 ? [...choiceLabels][0] : undefined
+  return {
+    path: parents.map((item) => item.path).join('|'),
+    label: parents.map((item) => item.label).join('、'),
+    hint: choiceLabel ? `先将${names}设为${choiceLabel}。` : `先打开${names}。`,
+  }
+}
+
+/** 最上层那个关着的上级开关/选项；满足条件返回 null。 */
 export function closedParent(
   docs: ServerDocs,
   draft: Draft,
   scope: ScopeId,
   row: SettingRow
-): SwitchRow | null {
+): ClosedParent | null {
   if (!row.needs) return null
-  const parent = findRow(scope, row.needs)
-  if (!parent || parent.t !== 'switch') return null
-  const above = closedParent(docs, draft, scope, parent)
-  if (above) return above
-  const value = currentValue(docs, draft, scope, parent.path)
-  return value === undefined || isOn(parent, value) ? null : parent
+  if (typeof row.needs === 'string') {
+    const parent = findRow(scope, row.needs)
+    if (!isParentRow(parent)) return null
+    const above = closedParent(docs, draft, scope, parent)
+    if (above) return above
+    const value = currentValue(docs, draft, scope, parent.path)
+    return isParentOpen(parent, value) ? null : closedFor([parent])
+  }
+  const parents = row.needs
+    .map((path) => findRow(scope, path))
+    .filter(isParentRow)
+  if (!parents.length) return null
+  const anyOpen = parents.some(
+    (parent) =>
+      !closedParent(docs, draft, scope, parent) &&
+      isParentOpen(parent, currentValue(docs, draft, scope, parent.path))
+  )
+  return anyOpen ? null : closedFor(parents)
 }
 
 /* ---------- 数字 ---------- */

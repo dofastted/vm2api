@@ -111,6 +111,17 @@ const CUSTOM_RULE_MAX_REPLACEMENT_CHARS: usize = 16384;
 
 /// Production configuration for [`AnthropicPreSanitizer`], aligned 1:1 with
 /// `routing.anthropic.brand_sanitizer` (`anthropic-brand-sanitizer.mjs:58-65`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThinkingSignaturePolicy {
+    /// Preserve all non-empty Anthropic thinking signatures and `redacted_thinking`.
+    PreserveAll,
+    /// Post-switch purified follow-up turn: strip prior-slot/unknown-owner signatures while
+    /// preserving signatures verified as belonging to the current target account.
+    PreserveTargetAccountOnly,
+    /// Strip all thinking signatures and `redacted_thinking`.
+    StripAll,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
     #[serde(default = "default_true", alias = "brand_enabled")]
@@ -129,8 +140,10 @@ pub struct AnthropicSanitizerConfig {
     pub rewrite_mcp_tools: bool,
     #[serde(default)]
     pub preserve_tool_names: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub preserve_thinking_signatures: bool,
+    #[serde(default)]
+    pub preserve_thinking_signatures_on_switch: bool,
 }
 
 impl Default for AnthropicSanitizerConfig {
@@ -144,7 +157,8 @@ impl Default for AnthropicSanitizerConfig {
             custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
-            preserve_thinking_signatures: false,
+            preserve_thinking_signatures: true,
+            preserve_thinking_signatures_on_switch: false,
         }
     }
 }
@@ -180,6 +194,11 @@ impl AnthropicSanitizerConfig {
             .get("compatibility")
             .and_then(|compat| compat.get("preserve_thinking_signatures"))
             .and_then(Value::as_bool)
+            != Some(false);
+        config.preserve_thinking_signatures_on_switch = root
+            .get("compatibility")
+            .and_then(|compat| compat.get("preserve_thinking_signatures_on_switch"))
+            .and_then(Value::as_bool)
             == Some(true);
         config.rewrite_mcp_tools = root
             .get("compatibility")
@@ -187,6 +206,38 @@ impl AnthropicSanitizerConfig {
             .and_then(Value::as_bool)
             != Some(false);
         config
+    }
+
+    /// Resolves the effective Anthropic thinking-signature policy for this attempt:
+    /// - Switch turn (`ctx.slot_switched`): Stage 2 (`preserve_thinking_signatures_on_switch`).
+    /// - Post-switch purified follow-up (`!ctx.slot_switched && ctx.session_purified`):
+    ///   `PreserveAll` when Stage 2 is enabled; `PreserveTargetAccountOnly` when Stage 2 is off
+    ///   and Stage 1 is on (stripping residual prior-slot/unknown signatures while keeping
+    ///   signatures verified as issued by `ctx.account_id`); `StripAll` when both are off.
+    /// - Forced non-switch strip (`ctx.needs_signature_strip`): `StripAll`.
+    /// - Normal turn: Stage 1 (`preserve_thinking_signatures`).
+    pub fn thinking_signature_policy(&self, ctx: &SlotContext) -> ThinkingSignaturePolicy {
+        if ctx.slot_switched {
+            if self.preserve_thinking_signatures_on_switch {
+                ThinkingSignaturePolicy::PreserveAll
+            } else {
+                ThinkingSignaturePolicy::StripAll
+            }
+        } else if ctx.session_purified {
+            if self.preserve_thinking_signatures_on_switch {
+                ThinkingSignaturePolicy::PreserveAll
+            } else if self.preserve_thinking_signatures {
+                ThinkingSignaturePolicy::PreserveTargetAccountOnly
+            } else {
+                ThinkingSignaturePolicy::StripAll
+            }
+        } else if ctx.needs_signature_strip {
+            ThinkingSignaturePolicy::StripAll
+        } else if self.preserve_thinking_signatures {
+            ThinkingSignaturePolicy::PreserveAll
+        } else {
+            ThinkingSignaturePolicy::StripAll
+        }
     }
 
     /// Normalizes a `brand_sanitizer` JSON map using the exact limits and defaults from
@@ -299,7 +350,8 @@ impl AnthropicSanitizerConfig {
             custom_rules,
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
-            preserve_thinking_signatures: false,
+            preserve_thinking_signatures: true,
+            preserve_thinking_signatures_on_switch: false,
         }
     }
 
@@ -2811,6 +2863,28 @@ fn is_anthropic_messages_thread_object(v: &Value) -> bool {
         .is_some_and(|t| t == "create" || t == "continue")
 }
 
+fn draft_has_anthropic_thinking_signature(draft: &AttemptDraft) -> bool {
+    draft.items().iter().any(|it| match &it.block {
+        FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty(),
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+            ..
+        } => !data.is_empty(),
+        FlatBlock::Text {
+            signature: Some(sig),
+            ..
+        }
+        | FlatBlock::ToolCall {
+            signature: Some(sig),
+            ..
+        } => sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty(),
+        _ => false,
+    })
+}
+
 // ============================================================================
 // Core `AnthropicPreSanitizer` Implementation
 // ============================================================================
@@ -2827,8 +2901,15 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         cfg: &AnthropicSanitizerConfig,
     ) -> Result<(), SanitizeError> {
-        draft.preserve_thinking_signatures = cfg.preserve_thinking_signatures;
-        self.strip_incompatible_signatures(draft, ctx);
+        let sig_policy = cfg.thinking_signature_policy(ctx);
+        self.strip_incompatible_signatures_with_policy(draft, ctx, sig_policy);
+        draft.preserve_thinking_signatures = match sig_policy {
+            ThinkingSignaturePolicy::PreserveAll => true,
+            ThinkingSignaturePolicy::StripAll => false,
+            ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                draft_has_anthropic_thinking_signature(draft)
+            }
+        };
         // Runs before the API-Direct exemption and before slot boundary mapping so advisor pairing
         // compares client-domain `srvtoolu_*` ids on every Anthropic channel.
         strip_unreplayable_advisor_history(draft, ctx);
@@ -2892,19 +2973,62 @@ impl AnthropicPreSanitizer {
     /// Filters foreign vendor/account signatures and non-Anthropic `SealedBlob`s on the draft,
     /// safely downgrading open tool-call loop `thinking` when historical signed continuity breaks.
     pub fn strip_incompatible_signatures(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
-        let preserve = draft.preserve_thinking_signatures;
+        let policy = if draft.preserve_thinking_signatures {
+            ThinkingSignaturePolicy::PreserveAll
+        } else {
+            ThinkingSignaturePolicy::StripAll
+        };
+        self.strip_incompatible_signatures_with_policy(draft, ctx, policy);
+    }
+
+    /// Filters thinking signatures and `redacted_thinking` according to the resolved
+    /// [`ThinkingSignaturePolicy`], while preserving native Anthropic opaque blocks
+    /// (such as `compaction` / advisor history) and safely downgrading broken open tool loops.
+    pub fn strip_incompatible_signatures_with_policy(
+        &self,
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        policy: ThinkingSignaturePolicy,
+    ) {
+        let target_acct = ctx.account_id.as_str();
         let is_api_direct = ctx.is_exempt_api_direct();
 
-        let drop_unsigned_history =
-            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+        let drop_unsigned_history = ctx.slot_switched
+            || ctx.session_purified
+            || ctx.needs_signature_strip
+            || policy == ThinkingSignaturePolicy::StripAll;
 
         let is_sig_compatible = |sig: &gateway_ir::VendorSignature| -> bool {
-            preserve && sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty()
+            if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
+                return false;
+            }
+            match policy {
+                ThinkingSignaturePolicy::PreserveAll => true,
+                ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                    !target_acct.is_empty() && sig.origin_account_id.as_deref() == Some(target_acct)
+                }
+                ThinkingSignaturePolicy::StripAll => false,
+            }
         };
 
         let is_sealed_compatible = |blob: &SealedBlob| -> bool {
             match blob {
-                SealedBlob::AnthropicRedactedThinking { data, .. } => preserve && !data.is_empty(),
+                SealedBlob::AnthropicRedactedThinking {
+                    data,
+                    origin_account_id,
+                } => {
+                    if data.is_empty() {
+                        return false;
+                    }
+                    match policy {
+                        ThinkingSignaturePolicy::PreserveAll => true,
+                        ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                            !target_acct.is_empty()
+                                && origin_account_id.as_deref() == Some(target_acct)
+                        }
+                        ThinkingSignaturePolicy::StripAll => false,
+                    }
+                }
                 SealedBlob::Opaque {
                     proto: VendorProto::Anthropic,
                     ..

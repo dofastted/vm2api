@@ -345,6 +345,11 @@ impl std::fmt::Debug for ReplyHandle {
 }
 
 impl ReplyHandle {
+    /// 与本轮翻译方向共用同一份设置快照。
+    pub fn final_only(&self) -> bool {
+        self.settings.config.final_only
+    }
+
     /// The echo block to inject ahead of the first upstream block; empty when there is none.
     pub fn echo(&self) -> &str {
         &self.echo

@@ -1820,6 +1820,8 @@ impl FailoverRunner {
         let anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
         let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
+        let preserve_thinking_signatures_on_switch =
+            anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -2030,6 +2032,7 @@ impl FailoverRunner {
             native_redactor,
             anthropic_sanitizer_cfg,
             preserve_thinking_signatures,
+            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -2257,6 +2260,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) native_redactor: NativeRedactor,
     pub(super) anthropic_sanitizer_cfg: AnthropicSanitizerConfig,
     pub(super) preserve_thinking_signatures: bool,
+    pub(super) preserve_thinking_signatures_on_switch: bool,
     pub(super) gemini_waf_cfg: GeminiWafConfig,
     pub(super) official_cc_passthrough_enabled: bool,
     pub(super) global_persona_preset: Option<String>,

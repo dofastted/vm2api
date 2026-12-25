@@ -245,6 +245,9 @@ pub struct TranslationConfig {
     /// Translate Claude's replies back (#4058's `translate_replies`): the response-side half
     /// of the bilingual transcript. Off by default; only meaningful with `mode: zh-en`.
     pub translate_replies: bool,
+    /// 仅在无工具调用的答复正常结束后，合译整轮正文。
+    #[serde(default)]
+    pub final_only: bool,
     /// With `s2t`/`t2s` (script-only modes), first translate the English reply into Simplified
     /// Chinese and then convert (#4058's `english_fallback`).
     pub english_fallback: bool,
@@ -274,6 +277,7 @@ impl Default for TranslationConfig {
             max_retries: 1,
             on_failure: OnFailure::Forward,
             translate_replies: false,
+            final_only: false,
             english_fallback: false,
             input_price: 0.0,
             output_price: 0.0,
@@ -366,10 +370,9 @@ impl TranslationConfig {
             integer(obj, "max_retries", 0, 2).unwrap_or(u64::from(cfg.max_retries)) as u32;
         cfg.input_price = price(obj, "input_price").unwrap_or(cfg.input_price);
         cfg.output_price = price(obj, "output_price").unwrap_or(cfg.output_price);
-        cfg.adaptive_prompt = flag(obj, "adaptive_prompt") == Some(true);
-        cfg.split_prompt = flag(obj, "split_prompt") == Some(true);
-        cfg.translate_replies = flag(obj, "translate_replies") == Some(true);
-        cfg.english_fallback = flag(obj, "english_fallback") == Some(true);
+        for (key, field) in BOOL_FIELDS {
+            *field(&mut cfg) = flag(obj, key) == Some(true);
+        }
         cfg
     }
 }
@@ -420,10 +423,11 @@ fn price(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
 /// A boolean field of [`TranslationConfig`], addressed by its JSON key for patching and loading.
 type BoolField = (&'static str, fn(&mut TranslationConfig) -> &mut bool);
 
-const BOOL_FIELDS: [BoolField; 4] = [
+const BOOL_FIELDS: [BoolField; 5] = [
     ("adaptive_prompt", |c| &mut c.adaptive_prompt),
     ("split_prompt", |c| &mut c.split_prompt),
     ("translate_replies", |c| &mut c.translate_replies),
+    ("final_only", |c| &mut c.final_only),
     ("english_fallback", |c| &mut c.english_fallback),
 ];
 
@@ -740,6 +744,21 @@ mod tests {
         assert_eq!(cfg.max_retries, 1);
         assert_eq!(cfg.on_failure, OnFailure::Forward);
         assert!(!cfg.mode.is_local());
+    }
+
+    #[test]
+    fn final_only_is_opt_in_and_survives_partial_updates() {
+        let old = json!({"translate_replies":true});
+        assert!(!TranslationConfig::from_stored(Some(&old)).final_only);
+        let saved = patch(json!({"translate_replies":true,"final_only":true}))
+            .unwrap()
+            .stored;
+        let raw = serde_json::to_value(&saved).unwrap();
+        assert!(TranslationConfig::from_stored(Some(&raw)).final_only);
+        let off = apply_patch(&saved, &json!({"translate_replies":false})).unwrap();
+        assert!(off.stored.public.final_only);
+        assert!(!off.stored.public.translate_replies);
+        assert!(patch(json!({"final_only":"true"})).is_err());
     }
 
     #[test]

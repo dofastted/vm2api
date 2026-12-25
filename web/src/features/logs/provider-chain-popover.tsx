@@ -223,8 +223,9 @@ export function ProviderChainPopover({
           </span>
         </Button>
       </PopoverTrigger>
+      {/* z-[80]: sit above fullscreen log view (z-[70]) while staying below LogDetailDialog (z-[90]). */}
       <PopoverContent
-        className='w-[360px] max-w-[calc(100vw-2rem)] p-0'
+        className='z-[80] w-[360px] max-w-[calc(100vw-2rem)] p-0'
         align='start'
       >
         <div className='border-b p-3'>
