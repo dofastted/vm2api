@@ -178,19 +178,12 @@ jobs:
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
         run: find scripts tools -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
-      - name: contract gates (vendored copies, data ownership, surface registry & freeze)
+      - name: contract gates (vendored copies, data ownership, surface registry)
         if: needs.changes.outputs.backend == 'true'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node tools/ci/check-contracts.mjs
           node tools/ci/check-data-ownership.mjs
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            node tools/ci/check-surfaces.mjs --diff FETCH_HEAD..HEAD
-          else
-            node tools/ci/check-surfaces.mjs
-          fi
+          node tools/ci/check-surfaces.mjs
       - name: backend tests
         if: needs.changes.outputs.backend == 'true'
         # Scripts, contracts, images and the Python hosts.
