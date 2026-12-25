@@ -1799,17 +1799,20 @@ impl CodexKernelSupervisor {
         })
     }
 
+    fn kernel_proxy(vm: &Value) -> Result<(String, bool), &'static str> {
+        match crate::cp_routes::vm_codex::node_credential_proxy(vm)? {
+            Some(url) => Ok((url, true)),
+            None => Ok(resolve_slot_proxy(vm)),
+        }
+    }
+
     /// Build the shared ABI 2 `AccountEnv` payload for a Codex VM (`buildSharedAccountEnv`).
     pub fn build_shared_account_spec(
         &self,
         vm: &Value,
         routing: &Value,
     ) -> Result<Value, &'static str> {
-        let (proxy_url, proxy_required) =
-            match crate::cp_routes::vm_codex::node_credential_proxy(vm)? {
-                Some(url) => (url, true),
-                None => resolve_slot_proxy(vm),
-            };
+        let (proxy_url, proxy_required) = Self::kernel_proxy(vm)?;
         let vm_id = vm
             .get("id")
             .and_then(Value::as_str)
@@ -2490,6 +2493,7 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
+        let (proxy_url, proxy_required) = Self::kernel_proxy(vm)?;
         let paths = self.per_slot_paths(&vm_id);
         let token = ensure_random_token_file(&paths.token_path)
             .map_err(|e| format!("create per-slot token failed: {e}"))?;
@@ -2541,7 +2545,6 @@ impl CodexKernelSupervisor {
             .map_err(|e| format!("create per-slot run dir failed: {e}"))?;
         let identity = resolve_codex_identity(&self.project_root, vm, &paths.installation_id_path);
         let device_id = identity.device_id;
-        let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         let upstream_transport = codex_upstream_transport(routing);
         let user_agent = crate::cp_routes::vm_codex::codex_user_agent_override(routing)
@@ -3859,6 +3862,15 @@ mod diagnose_kernel_tests {
         r#"{"ok":true,"ref":"vm-a","state":"ready","credential":"ok","proxy_ok":true}"#;
     const UNKNOWN: &str = r#"{"ok":false,"code":"account_unknown"}"#;
     const PER_SLOT_OK: &str = r#"{"ok":true,"abi":1,"proxy_ok":true}"#;
+
+    #[tokio::test]
+    async fn per_slot_requires_connected_node_for_node_local_exit() {
+        let fx = Fixture::new();
+        let vm = json!({"id":"vm-a", "node_id":"disconnected-test-node",
+            "proxy":{"id":"px-local", "host":"local", "port":0}});
+        let result = fx.sup.ensure_per_slot_codex_kernel(&vm, &json!({})).await;
+        assert_eq!(result.err().as_deref(), Some("node_egress_unavailable"));
+    }
 
     #[tokio::test]
     async fn registered_shared_account_never_probes_the_per_slot_socket() {

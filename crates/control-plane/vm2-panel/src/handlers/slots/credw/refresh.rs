@@ -1,8 +1,8 @@
 //! `POST /vms/:id/oauth/refresh` (panel-routes.mjs:10507-10708, Claude branch) over vm2-oauth's
 //! refresh single writer: `refreshWorkerCredentialForVm` (server.mjs:1408) is
-//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`] (per-slot serial + host lock +
-//! `kin-worker oauth refresh --attempt-guard`; the panel never writes the rotated grant itself), the
-//! vm.json mirror / revocation verdict go through the slot store on the slot queue.
+//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`]. The coordinator serializes
+//! each slot and holds the host lock while the in-process executor guards the exchange with
+//! the credential lock and attempt journal. The slot queue handles vm.json updates and revocation.
 
 use super::commit::{CommitCtx, persist_profile_hook};
 use super::{commit_ctx, err, ok, read_existing, seg4, vm_not_found};
