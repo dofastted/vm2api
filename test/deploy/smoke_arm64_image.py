@@ -60,6 +60,9 @@ for name in ('kin-worker', 'kin-egress'):
     elf(root / 'image-bin' / name, 183, static=True)
     elf(root / 'cluster-bin-amd64' / name, 62, static=True)
 elf(root / 'image-bin' / 'kin-proxy', 183, static=True)
+# What node slots are given: the payload's amd64 Rust proxy, not the arm64 one.
+elf(root / 'cluster-bin-amd64' / 'kin-proxy', 62, static=True)
+assert b'Go buildinf:' not in (root / 'cluster-bin-amd64' / 'kin-proxy').read_bytes()
 # Rust kin-gateway links dynamically against bookworm glibc (not static).
 elf(root / 'image-bin' / 'kin-gateway', 183)
 elf(Path('/usr/local/bin/docker'), 183, static=True)

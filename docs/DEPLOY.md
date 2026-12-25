@@ -270,7 +270,7 @@ location / {
 
 ## 不用 Docker 跑控制面
 
-受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-worker`/`kin-egress`/`kin-slot-gate` 为仍在使用的 Go 组件），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
+受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-worker`/`kin-slot-gate` 为仍在使用的 Go 组件；`kin-egress` 现在是 Rust `kin-proxy`，沿用原文件名），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
 
 ## 不停服升级（蓝绿）
 
