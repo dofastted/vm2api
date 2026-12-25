@@ -559,9 +559,9 @@ fn observe_and_encode_stream_event(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "EOF content flush shares the active stream's encoding, restoration, masking, limiter, and collection state"
+    reason = "EOF output shares the active stream's encoding, restoration, masking, limiter, and collection state"
 )]
-pub(super) async fn flush_stream_tail_content(
+pub(super) async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
@@ -573,10 +573,13 @@ pub(super) async fn flush_stream_tail_content(
     saw_refusal: &mut bool,
     observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
+    truncated: bool,
     mut debug_resp_tap: Option<&mut DebugResponseCapture>,
     mask_state: &mut GenericStreamMaskState,
     mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> Result<(), mpsc::error::SendError<Bytes>> {
+    // A caller that defers `Stop` also owns the terminal frame.
+    let defers_terminal = defer_stop.is_some();
     if !tail_events.is_empty()
         && !limiter
             .as_ref()
@@ -652,18 +655,24 @@ pub(super) async fn flush_stream_tail_content(
         }
     }
 
+    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
+    if !defers_terminal
+        && !truncated
+        && !*saw_error_event
+        && let Some(frozen) = prepare_stream_terminal_frame(None, encoder)
+    {
+        if let Some(tap) = debug_resp_tap {
+            tap.push_bytes(&frozen);
+        }
+        tx.send(frozen).await?;
+    }
     Ok(())
 }
 
 pub(super) fn prepare_stream_terminal_frame(
     deferred_stop: Option<FlatStreamEvent>,
     encoder: &mut dyn ClientStreamEncoder,
-    truncated: bool,
-    saw_error_event: bool,
 ) -> Option<Bytes> {
-    if truncated || saw_error_event {
-        return None;
-    }
     let mut terminal_bytes = BytesMut::new();
     if let Some(stop_event) = deferred_stop {
         let _ = encoder.encode(stop_event, &mut terminal_bytes);
@@ -673,56 +682,6 @@ pub(super) fn prepare_stream_terminal_frame(
     } else {
         None
     }
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Unit test helper preserves original flush_stream_tail signature"
-)]
-pub(super) async fn flush_stream_tail(
-    tx: &mpsc::Sender<Bytes>,
-    tail_events: Vec<FlatStreamEvent>,
-    restorer: &mut SseRedactionRestorer,
-    limiter: &mut Option<ClientOutputLimiter>,
-    encoder: &mut dyn ClientStreamEncoder,
-    usage: &mut FlatUsage,
-    collector: &mut Option<FlatResultCollector>,
-    saw_error_event: &mut bool,
-    saw_refusal: &mut bool,
-    observed_stop_reason: &mut Option<String>,
-    id_map: &AttemptIdMap,
-    truncated: bool,
-    mut debug_resp_tap: Option<&mut DebugResponseCapture>,
-    mask_state: &mut GenericStreamMaskState,
-) -> Result<(), mpsc::error::SendError<Bytes>> {
-    flush_stream_tail_content(
-        tx,
-        tail_events,
-        restorer,
-        limiter,
-        encoder,
-        usage,
-        collector,
-        saw_error_event,
-        saw_refusal,
-        observed_stop_reason,
-        id_map,
-        debug_resp_tap.as_deref_mut(),
-        mask_state,
-        None,
-    )
-    .await?;
-
-    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
-    if let Some(frozen) = prepare_stream_terminal_frame(None, encoder, truncated, *saw_error_event)
-    {
-        if let Some(tap) = debug_resp_tap {
-            tap.push_bytes(&frozen);
-        }
-        tx.send(frozen).await?;
-    }
-    Ok(())
 }
 
 pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {

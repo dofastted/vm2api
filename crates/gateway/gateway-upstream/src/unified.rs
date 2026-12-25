@@ -336,11 +336,9 @@ pub(crate) use request_prep::{
     vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
-#[cfg(test)]
-use response_stream::flush_stream_tail;
 use response_stream::{
     GenericStreamMaskState, MAX_UPSTREAM_JSON_BYTES, UnifiedRawStream,
-    collect_full_response_from_upstream, encode_stream_events, flush_stream_tail_content,
+    collect_full_response_from_upstream, encode_stream_events, flush_stream_tail,
     hold_until_first_stream_commit_with_cancel, new_upstream_sse_framer,
     prepare_stream_terminal_frame, sse_frame_is_substantive_progress, valid_utf8_prefix_len,
 };

@@ -1032,6 +1032,9 @@ pub struct GeminiToolContinuationEntry {
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
+    /// Calls this live conversation already received results for. Some proxies merge those
+    /// earlier results into the next batch, which CRAGGemini accepts.
+    pub resolved_call_ids: Arc<HashSet<String>>,
     pub updated_at: Instant,
 }
 
@@ -1206,7 +1209,16 @@ impl GeminiToolContinuationStore {
             return;
         }
         let now = Instant::now();
+        let mut resolved_call_ids = Arc::default();
         if let Some(prev) = guard.by_conv_id.get(conv).cloned() {
+            resolved_call_ids = prev.entry.resolved_call_ids;
+            let delivered = consumed_call_ids.iter().map(|id| id.trim()).filter(|id| {
+                prev.entry
+                    .pending_tool_calls
+                    .iter()
+                    .any(|tc| tool_call_has_id(tc, id))
+            });
+            Arc::make_mut(&mut resolved_call_ids).extend(delivered.map(str::to_owned));
             for prev_tc in &prev.entry.pending_tool_calls {
                 let cid = prev_tc.call_id.trim();
                 if !cid.is_empty() {
@@ -1228,6 +1240,7 @@ impl GeminiToolContinuationStore {
                 .map(CompactString::from),
             parent_request_id: parent_request_id.trim().to_owned(),
             pending_tool_calls: tool_calls.to_vec(),
+            resolved_call_ids,
             updated_at: now,
         };
         let conv_seq = guard.bump_seq();
@@ -1705,6 +1718,10 @@ pub(super) struct GeminiToolContinuationPlan {
     pub(super) store_update: GeminiToolContinuationStoreUpdate,
 }
 
+fn tool_call_has_id(tc: &GeminiObservedToolCall, id: &str) -> bool {
+    tc.call_id.trim() == id || tc.raw_call_id.as_deref().map(str::trim) == Some(id)
+}
+
 /// Verifies whether an inbound trailing tool-result batch actually matches a
 /// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
 /// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
@@ -1719,9 +1736,7 @@ pub(super) fn continuation_binding_matches_inbound(
     if continuation_call_ids.is_empty() {
         return trailing_tool_result_count == binding.pending_tool_calls.len();
     }
-    if trailing_tool_result_count != binding.pending_tool_calls.len()
-        || continuation_call_ids.len() != binding.pending_tool_calls.len()
-    {
+    if trailing_tool_result_count != continuation_call_ids.len() {
         return false;
     }
     let mut used = vec![false; binding.pending_tool_calls.len()];
@@ -1730,21 +1745,18 @@ pub(super) fn continuation_binding_matches_inbound(
         if cid.is_empty() {
             return false;
         }
-        let Some(pos) = binding
+        let pending = binding
             .pending_tool_calls
             .iter()
             .enumerate()
-            .position(|(idx, tc)| {
-                !used[idx]
-                    && (tc.call_id.trim() == cid
-                        || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
-            })
-        else {
-            return false;
-        };
-        used[pos] = true;
+            .position(|(idx, tc)| !used[idx] && tool_call_has_id(tc, cid));
+        match pending {
+            Some(pos) => used[pos] = true,
+            None if binding.resolved_call_ids.contains(cid) => {}
+            None => return false,
+        }
     }
-    true
+    used.into_iter().all(|matched| matched)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

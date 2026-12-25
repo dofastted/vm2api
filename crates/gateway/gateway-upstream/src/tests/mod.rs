@@ -841,6 +841,13 @@ async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_cont
 }
 
 #[tokio::test]
+async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
+    gemini_tool_continuation::gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation(
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;

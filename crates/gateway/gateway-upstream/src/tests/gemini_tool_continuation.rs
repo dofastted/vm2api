@@ -3225,9 +3225,12 @@ struct OwnershipSeenReq {
     historical_result_texts: Vec<String>,
 }
 
-fn extract_trailing_fc_fr(
-    req_json: &serde_json::Value,
-) -> (Vec<(String, String)>, Vec<(String, String)>, Vec<String>) {
+/// `(name, call_id)` pairs in wire order.
+type ToolIds = Vec<(String, String)>;
+/// `(call_ids to park, SSE body)` replies served in order.
+type ScriptedReplies = std::collections::VecDeque<(Vec<String>, String)>;
+
+fn extract_trailing_fc_fr(req_json: &serde_json::Value) -> (ToolIds, ToolIds, Vec<String>) {
     let contents = req_json
         .get("body")
         .unwrap_or(req_json)
@@ -3309,7 +3312,7 @@ fn extract_trailing_fc_fr(
 fn spawn_ownership_guard_mock(
     pending_by_conv: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pending_owner: Arc<Mutex<HashMap<String, String>>>,
-    scripted: Arc<Mutex<std::collections::VecDeque<(Vec<String>, String)>>>,
+    scripted: Arc<Mutex<ScriptedReplies>>,
     seen: Arc<Mutex<Vec<OwnershipSeenReq>>>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3574,7 +3577,6 @@ pub(super) async fn gemini_mutated_batch_split_tool_call_proactively_isolates_wi
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -3812,7 +3814,6 @@ pub(super) async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_again
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -3858,17 +3859,21 @@ pub(super) async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_again
         h2.conv_id.clone()
     };
 
-    let usage_rows = log_sink.usage.lock().unwrap();
-    let row = usage_rows
+    let err_details_str = log_sink
+        .usage
+        .lock()
+        .unwrap()
         .iter()
         .find(|u| u.request_id == "req-cs-own-1")
-        .expect("usage row for req-cs-own-1");
-    let err_details_str = row.error_details.as_deref().unwrap_or("");
+        .expect("usage row for req-cs-own-1")
+        .error_details
+        .clone()
+        .unwrap_or_default();
     assert!(
         !err_details_str.contains(c_stale) && !err_details_str.contains(&stale_base),
         "telemetry must hash conv IDs and omit plaintext call IDs: {err_details_str}"
     );
-    let err_details: serde_json::Value = serde_json::from_str(err_details_str).unwrap();
+    let err_details: serde_json::Value = serde_json::from_str(&err_details_str).unwrap();
     let tel = err_details
         .get("gemini_lineage_telemetry")
         .expect("gemini_lineage_telemetry present");
@@ -3893,7 +3898,6 @@ pub(super) async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_again
             .as_str()
             .is_some_and(|s| s.len() == 12)
     );
-    drop(usage_rows);
 
     let UnifiedExecutionOutcome::Immediate(r2) = runner
         .execute_unified(make_req(
@@ -3963,7 +3967,6 @@ pub(super) async fn gemini_lineage_state_transitions_branch_isolation_and_stream
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -4267,7 +4270,6 @@ pub(super) async fn gemini_partial_overlap_broken_batch_never_proactively_isolat
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -4839,7 +4841,6 @@ pub(super) async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_s
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5017,7 +5018,8 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
                                 concat!(
                                     "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[",
                                     "{{\"functionCall\":{{\"id\":\"{cs_disc}\",\"name\":\"read_file\",\"args\":{{\"path\":\"x\"}}}}}}",
-                                    "]}},\"finishReason\":\"STOP\"}}]}}\n\n",
+                                    "]}},\"finishReason\":\"STOP\"}}],",
+                                    "\"usageMetadata\":{{\"promptTokenCount\":321,\"candidatesTokenCount\":7,\"totalTokenCount\":328}}}}\n\n",
                                     "event: kin_provider_result\n",
                                     "data: {{\"awaiting_tool_results\":true}}\n\n",
                                     "data: [DONE]\n\n"
@@ -5165,7 +5167,6 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5236,6 +5237,16 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
     drop(s1.body_rx);
     tokio::time::sleep(Duration::from_millis(80)).await;
 
+    {
+        let usage = log_sink.usage.lock().unwrap();
+        let row = usage
+            .iter()
+            .find(|row| row.request_id == "req-disc-1")
+            .expect("a turn the upstream finished must be logged when the client is gone");
+        assert_eq!(row.status, Some(499));
+        assert_eq!((row.input_tokens, row.output_tokens), (321, 7));
+    }
+
     let UnifiedExecutionOutcome::Immediate(r_after) = runner
         .execute_unified(make_req("req-disc-after-drop", false))
         .await
@@ -5255,6 +5266,74 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
             .resolve_by_call_ids(&[cs_disc.to_owned()])
             .is_none(),
         "continuation store must remain clear of cs_disc"
+    );
+    server.abort();
+}
+
+/// The connection breaks after `[DONE]` but before the clean EOF. The answer is complete, so the
+/// client still gets its stop reason, while the unsettled conversation must not be resumed.
+pub(super) async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let call_id = "call_lost_eof_1111111111111111111111";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 256 * 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"id\":\"{call_id}\",\"name\":\"read_file\",\"args\":{{}}}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\nevent: kin_provider_result\ndata: {{\"awaiting_tool_results\":true}}\n\ndata: [DONE]\n\n"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+                body.len() + 100
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+        }
+    });
+    let (_engine, _log_sink, runner) = build_single_gemini_runner("gem-lost", addr, vec![], vec![]);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_static("sess-lost-eof"));
+    let body = serde_json::json!({
+        "model": "gemini-3-pro",
+        "stream": true,
+        "max_tokens": 128,
+        "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": "read it"}],
+    });
+    let UnifiedExecutionOutcome::Stream(resp) = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-lost-eof"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak_lost"),
+                owner_id: Some(CompactString::const_new("user_lost")),
+                role: CompactString::const_new("user"),
+                status: CompactString::const_new("active"),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected stream response");
+    };
+    let wire = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
+    assert!(wire.contains("\"stop_reason\":\"tool_use\""), "{wire}");
+    assert!(
+        runner
+            .gemini_tool_continuations()
+            .resolve_by_call_ids(&[call_id.to_owned()])
+            .is_none()
     );
     server.abort();
 }
