@@ -951,19 +951,8 @@
 .m-log .l1 {
   font-size: calc(var(--logs-font-body) + 3px);
 }
-.m-log .l1 > b {
-  flex: none;
-  min-width: 36px;
-}
-.m-log [data-state='ok'] {
-  color: var(--status-ok);
-}
-.m-log [data-state='bad'],
 .m-log .err {
   color: var(--status-bad);
-}
-.m-log [data-state='run'] {
-  color: var(--status-caution);
 }
 .m-log .model {
   flex: 1;
