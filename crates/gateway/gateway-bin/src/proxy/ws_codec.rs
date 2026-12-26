@@ -447,9 +447,9 @@ pub(crate) fn normalize_ws_responses_input(
     input: Option<&serde_json::Value>,
 ) -> Cow<'_, [serde_json::Value]> {
     match input {
-        Some(serde_json::Value::String(s)) if !s.is_empty() => {
-            Cow::Owned(vec![json!({ "type": "message", "role": "user", "content": s })])
-        }
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Cow::Owned(vec![
+            json!({ "type": "message", "role": "user", "content": s }),
+        ]),
         Some(serde_json::Value::Array(items)) => Cow::Borrowed(items),
         _ => Cow::Borrowed(&[]),
     }

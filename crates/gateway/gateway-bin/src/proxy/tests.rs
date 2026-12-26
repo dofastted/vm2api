@@ -8,8 +8,8 @@ use super::unified_http::{
 };
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_extract_request_defaults,
-    normalize_ws_responses_input, ws_frame_body_session_fields, ws_http_error_to_frame,
+    normalize_ws_responses_input, peek_ws_control_frame_kind, response_interrupt_accepted_frame,
+    ws_extract_request_defaults, ws_frame_body_session_fields, ws_http_error_to_frame,
     ws_rendered_error_frame,
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
@@ -1701,13 +1701,42 @@ fn ws_retry_after_only_carries_one_bounded_numeric_hint() {
             body: bytes::Bytes::from_static(br#"{"error":{"code":"overloaded","message":"busy"}}"#),
         })
     };
-    assert_eq!(make(StatusCode::TOO_MANY_REQUESTS, &["12"])["headers"]["retry-after"], "12");
-    assert_eq!(make(StatusCode::SERVICE_UNAVAILABLE, &["605100"])["headers"]["retry-after"], "605100");
-    assert!(make(StatusCode::TOO_MANY_REQUESTS, &["0"]).get("headers").is_none());
-    assert!(make(StatusCode::TOO_MANY_REQUESTS, &["605101"]).get("headers").is_none());
-    assert!(make(StatusCode::TOO_MANY_REQUESTS, &["12", "34"]).get("headers").is_none());
-    assert!(make(StatusCode::BAD_GATEWAY, &["12"]).get("headers").is_none());
-    assert!(make(StatusCode::TOO_MANY_REQUESTS, &["Wed, 21 Oct 2026 07:28:00 GMT"]).get("headers").is_none());
+    assert_eq!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12"])["headers"]["retry-after"],
+        "12"
+    );
+    assert_eq!(
+        make(StatusCode::SERVICE_UNAVAILABLE, &["605100"])["headers"]["retry-after"],
+        "605100"
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["0"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["605101"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::TOO_MANY_REQUESTS, &["12", "34"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(StatusCode::BAD_GATEWAY, &["12"])
+            .get("headers")
+            .is_none()
+    );
+    assert!(
+        make(
+            StatusCode::TOO_MANY_REQUESTS,
+            &["Wed, 21 Oct 2026 07:28:00 GMT"]
+        )
+        .get("headers")
+        .is_none()
+    );
 }
 
 #[test]

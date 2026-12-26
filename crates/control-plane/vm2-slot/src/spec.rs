@@ -598,6 +598,9 @@ fn render_value(a: &RunArg) -> String {
 // ---------------------------------------------------------------------------
 // Inputs
 
+/// The kernel's DMI directory, also the bind target of a Docker slot's own DMI files.
+pub const SYS_DMI_ID: &str = "/sys/devices/virtual/dmi/id";
+
 /// Host-level facts Node probes at call time.
 #[derive(Clone, Debug)]
 pub struct HostFacts {
@@ -626,6 +629,9 @@ pub struct HostFacts {
     pub vsock_device: bool,
     /// All four `/var/lib/lxcfs/proc/*` files exist.
     pub lxcfs_files: bool,
+    /// [`SYS_DMI_ID`] exists. WSL2 and some ARM kernels lack it, and runc cannot create a mount
+    /// point inside sysfs, so binding over it there would fail the container start.
+    pub sys_dmi_id: bool,
     /// `fs.existsSync(WORKER_BIN)`. vm2d passes `false`: `kin-worker` is not staged for local
     /// slots (D22); kept so the Node goldens replay unchanged.
     pub worker_bin: bool,
@@ -682,7 +688,6 @@ pub struct SlotFacts {
 pub struct PhysicalPersonaFacts {
     pub sys_dmi_id: bool,
     pub usr_lib_os_release: bool,
-    pub utc_localtime: bool,
     pub etc_timezone: bool,
     pub proc_cpuinfo: bool,
     pub proc_meminfo: bool,
@@ -732,9 +737,13 @@ pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bo
 
     let brand = read_trimmed(&hw.join("cpu_brand"))
         .unwrap_or_else(|| "12th Gen Intel(R) Core(TM) i5-12400".into());
-    let is_amd = brand.to_ascii_lowercase().contains("amd")
-        || brand.to_ascii_lowercase().contains("ryzen");
-    let vendor_id = if is_amd { "AuthenticAMD" } else { "GenuineIntel" };
+    let is_amd =
+        brand.to_ascii_lowercase().contains("amd") || brand.to_ascii_lowercase().contains("ryzen");
+    let vendor_id = if is_amd {
+        "AuthenticAMD"
+    } else {
+        "GenuineIntel"
+    };
     let logical = read_trimmed(&hw.join("logical_cpus"))
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(8)
@@ -810,9 +819,14 @@ power management:
         .unwrap_or(16u64 * 1024 * 1024 * 1024)
         .max(4u64 * 1024 * 1024 * 1024);
     let total_kb = ram_bytes / 1024;
-    let seed_byte = read_trimmed(&fingerprint_dir.join("system").join("etc").join("machine-id"))
-        .and_then(|s| s.bytes().next())
-        .unwrap_or(7) as u64;
+    let seed_byte = read_trimmed(
+        &fingerprint_dir
+            .join("system")
+            .join("etc")
+            .join("machine-id"),
+    )
+    .and_then(|s| s.bytes().next())
+    .unwrap_or(7) as u64;
     let free_pct = 54 + (seed_byte % 14);
     let free_kb = total_kb * free_pct / 100;
     let buffers_kb = total_kb * 3 / 100;
@@ -1382,13 +1396,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 true,
             ));
         }
-        if s.physical_persona.utc_localtime {
-            a.push(vol(
-                h.host_of(&jspath::join(&[&etc, "localtime"])),
-                "/usr/share/zoneinfo/Etc/UTC",
-                true,
-            ));
-        }
         if s.physical_persona.etc_timezone {
             a.push(vol(
                 h.host_of(&jspath::join(&[&etc, "timezone"])),
@@ -1397,10 +1404,10 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             ));
         }
     }
-    if s.physical_persona.sys_dmi_id {
+    if s.physical_persona.sys_dmi_id && h.sys_dmi_id {
         a.push(vol(
             h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
-            "/sys/devices/virtual/dmi/id",
+            SYS_DMI_ID,
             true,
         ));
     }
@@ -2030,6 +2037,7 @@ mod tests {
             vhost_vsock_usable: false,
             vsock_device: false,
             lxcfs_files: false,
+            sys_dmi_id: false,
             worker_bin: false,
             kernel_bin: false,
             oauth_helper: false,
@@ -2236,7 +2244,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&hw).unwrap();
         std::fs::create_dir_all(&etc).unwrap();
-        std::fs::write(hw.join("cpu_brand"), "AMD Ryzen 5 5600G with Radeon Graphics").unwrap();
+        std::fs::write(
+            hw.join("cpu_brand"),
+            "AMD Ryzen 5 5600G with Radeon Graphics",
+        )
+        .unwrap();
         std::fs::write(hw.join("cpu_family"), "25").unwrap();
         std::fs::write(hw.join("cpu_model"), "80").unwrap();
         std::fs::write(hw.join("cpu_stepping"), "0").unwrap();
@@ -2264,16 +2276,15 @@ mod tests {
                 .with("kernel", "debian-12")
                 .with(
                     "proxy",
-                    JsObject::new()
-                        .with("id", "px-1")
-                        .with("kind", "local"),
+                    JsObject::new().with("id", "px-1").with("kind", "local"),
                 ),
         );
         let env = SlotEnv::empty();
-        let host = HostFacts {
+        let mut host = HostFacts {
             project_root: "/srv/vm2".into(),
             cwd: "/srv/vm2".into(),
             linux: true,
+            sys_dmi_id: true,
             ..host()
         };
         let slot = SlotFacts {
@@ -2282,7 +2293,6 @@ mod tests {
             physical_persona: PhysicalPersonaFacts {
                 sys_dmi_id: true,
                 usr_lib_os_release: true,
-                utc_localtime: true,
                 etc_timezone: true,
                 proc_cpuinfo: true,
                 proc_meminfo: true,
@@ -2291,23 +2301,25 @@ mod tests {
             ..SlotFacts::default()
         };
         let routing = JsValue::Object(JsObject::new());
-        let spec = build_spec(&SpecInput {
-            vm: &vm,
-            routing: &routing,
-            env: &env,
-            host: &host,
-            slot: &slot,
-            zone: "America/Denver",
-            image: ImageChoice {
-                image: "ghcr.io/dofastted/kin-os-debian:12".into(),
-                source: ImageSource::Catalog,
-            },
-        })
-        .unwrap();
+        let build = |host: &HostFacts| {
+            build_spec(&SpecInput {
+                vm: &vm,
+                routing: &routing,
+                env: &env,
+                host,
+                slot: &slot,
+                zone: "America/Denver",
+                image: ImageChoice {
+                    image: "ghcr.io/dofastted/kin-os-debian:12".into(),
+                    source: ImageSource::Catalog,
+                },
+            })
+            .unwrap()
+        };
+        let spec = build(&host);
         for target in [
-            "/sys/devices/virtual/dmi/id",
+            SYS_DMI_ID,
             "/usr/lib/os-release",
-            "/usr/share/zoneinfo/Etc/UTC",
             "/etc/timezone",
             "/proc/cpuinfo",
             "/proc/meminfo",
@@ -2324,5 +2336,19 @@ mod tests {
             a,
             RunArg::AddHost(h) if h == "deskmini-x300-series-149b50:127.0.1.1"
         )));
+        // The image's own UTC data must survive: `TZ=UTC` and `ZoneInfo("UTC")` read it.
+        assert!(!spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::Volume { target, .. } if target.starts_with("/usr/share/zoneinfo")
+        )));
+        // A host kernel without DMI (WSL2, some ARM) loses only the sysfs bind.
+        host.sys_dmi_id = false;
+        let without_dmi = build(&host);
+        let expected: Vec<_> = spec
+            .args
+            .iter()
+            .filter(|a| !matches!(a, RunArg::Volume { target, .. } if target == SYS_DMI_ID))
+            .collect();
+        assert_eq!(without_dmi.args.iter().collect::<Vec<_>>(), expected);
     }
 }

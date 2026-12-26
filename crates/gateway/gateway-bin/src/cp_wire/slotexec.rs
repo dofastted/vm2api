@@ -222,6 +222,7 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         lxcfs_files: ["cpuinfo", "meminfo", "stat", "uptime"]
             .iter()
             .all(|f| exists(&format!("{}/{f}", concat!("/var/lib", "/lxcfs/proc")))),
+        sys_dmi_id: Path::new(vm2_slot::spec::SYS_DMI_ID).is_dir(),
         // vm2-slot D22: `kin-worker` is not staged for local slots any more, so it does not make
         // the guest-bin mount on its own (Node: `fs.existsSync(WORKER_BIN)`).
         worker_bin: false,

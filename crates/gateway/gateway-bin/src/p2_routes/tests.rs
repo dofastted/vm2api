@@ -1222,6 +1222,19 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     assert!(resp_sse.contains("event: response.completed\n"));
     assert!(!resp_sse.contains("[DONE]"));
 
+    // A GIF product keeps its own MIME label.
+    let gif = json!({ "output_format": "gif", "data": [{ "b64_json": "R0lG" }] });
+    let ImageBridgeRendered::Json(gif_chat) =
+        render_image_model_answer(WireProtocol::OpenAiChat, &gif, "gpt-image-2", false, false)
+            .unwrap()
+    else {
+        panic!("expected chat JSON");
+    };
+    assert_eq!(
+        gif_chat["choices"][0]["message"]["content"],
+        "![image 1](data:image/gif;base64,R0lG)"
+    );
+
     // 5. Empty upstream data -> upstream_invalid_body
     let empty_err = render_image_model_answer(
         WireProtocol::OpenAiChat,
