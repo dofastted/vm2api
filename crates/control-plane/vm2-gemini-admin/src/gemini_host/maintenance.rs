@@ -2,7 +2,7 @@
 //! `gemini-maintenance.py`, root-only service) and the panel view built on it.
 //!
 //! Ports src/lib/gemini/maintenance.mjs: `callGeminiMaintenance` (:39, `POST /status` with
-//! `{}`, `POST /jobs {action, release_id?}` -> 202, 256 KiB answer cap, 8 s, no retry),
+//! `{}`, `POST /jobs {action, release_id?, force?}` -> 202, 256 KiB answer cap, 8 s, no retry),
 //! `snapshotView` (:99) and the request validation of `createGeminiMaintenanceHandler` (:221).
 
 use super::error::GeminiError;
@@ -645,14 +645,22 @@ fn host_bundle_outdated(status: &Value, control_plane_version: Option<&str>) -> 
     control.is_some_and(|c| compare_release_version(&host, &c) == Some(std::cmp::Ordering::Less))
 }
 
-/// `{action, release_id?}` with only those keys, a known action and a label release id.
+/// `{action, release_id?, force?}` with only those keys, a known action, a label release id and
+/// a boolean `force`, which `diagnose` cannot set (the host's `FORCE_ACTIONS`).
 pub fn valid_job_request(body: &Value) -> bool {
     let Value::Object(m) = body else { return false };
-    if m.keys().any(|k| k != "action" && k != "release_id") {
+    if m.keys()
+        .any(|k| !matches!(k.as_str(), "action" | "release_id" | "force"))
+    {
         return false;
     }
-    if !js::str_of(m.get("action")).is_some_and(|a| ACTIONS.contains(&a)) {
+    let Some(action) = js::str_of(m.get("action")).filter(|a| ACTIONS.contains(a)) else {
         return false;
+    };
+    match m.get("force") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) if action != "diagnose" => {}
+        _ => return false,
     }
     match m.get("release_id") {
         None => true,
@@ -818,5 +826,51 @@ mod tests {
             data["checks"],
             json!([{"id": "host_bundle", "state": "warning", "code": "gemini_host_bundle_outdated"}])
         );
+    }
+
+    #[tokio::test]
+    async fn force_jobs_reach_the_host_unchanged_and_bad_requests_do_not() {
+        async fn post(body: &Value, host: &str) -> (u16, Vec<(MaintenanceOp, Value)>) {
+            let calls = Mutex::new(Vec::new());
+            let jobs = format!("{MAINTENANCE_ROOT}/jobs");
+            let answer = handle(
+                "POST",
+                &jobs,
+                Some(Ok(body.clone())),
+                Some("2.0.238"),
+                |op, sent| {
+                    calls.lock().unwrap().push((op, sent));
+                    let raw = snapshot(Some(host), None);
+                    async move { Ok(raw) }
+                },
+            )
+            .await;
+            (answer.status, calls.into_inner().unwrap())
+        }
+        let status = (MaintenanceOp::Status, json!({}));
+
+        let forced = json!({"action": "update_native", "release_id": "r1", "force": true});
+        let (code, calls) = post(&forced, "2.0.238").await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            calls,
+            vec![status.clone(), (MaintenanceOp::Jobs, forced.clone())]
+        );
+        // Forcing does not get past the host bundle version check.
+        let (code, calls) = post(&forced, "2.0.231").await;
+        assert_eq!(code, 409);
+        assert_eq!(calls, vec![status]);
+
+        for body in [
+            json!({"action": "rollback", "force": "true"}),
+            json!({"action": "rollback", "force": 1}),
+            json!({"action": "rollback", "force": null}),
+            json!({"action": "diagnose", "force": true}),
+            json!({"action": "rollback", "extra": true}),
+        ] {
+            let (code, calls) = post(&body, "2.0.238").await;
+            assert_eq!(code, 400, "{body}");
+            assert!(calls.is_empty(), "{body}");
+        }
     }
 }
