@@ -1241,12 +1241,14 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let raw_free_only = "sk-p2-act-free";
     let raw_rpm1 = "sk-p2-act-rpm1";
     let raw_other = "sk-p2-act-other";
+    let raw_gem = "sk-p2-act-gem";
     seed_e2e_pg(&pg.pool, raw_all, "http://127.0.0.1:1").await;
     let secret = resolve_api_key_hash_secret(None);
     let h_ant = hmac_sha256_hex(secret.as_bytes(), raw_ant.as_bytes());
     let h_free = hmac_sha256_hex(secret.as_bytes(), raw_free_only.as_bytes());
     let h_rpm1 = hmac_sha256_hex(secret.as_bytes(), raw_rpm1.as_bytes());
     let h_other = hmac_sha256_hex(secret.as_bytes(), raw_other.as_bytes());
+    let h_gem = hmac_sha256_hex(secret.as_bytes(), raw_gem.as_bytes());
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1260,8 +1262,9 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                  ('ak_ant', 'ant', 'k_ant', $1, 'active', 'oauth', 'anthropic', '[]', 0),
                  ('ak_free', 'free', 'k_free', $2, 'active', 'oauth', 'openai', '[\"cvm_free\"]', 0),
                  ('ak_rpm1', 'rpm1', 'k_rpm1', $3, 'active', 'oauth', 'all', '[]', 1),
-                 ('ak_other', 'other', 'k_other', $4, 'active', 'oauth', 'all', '[]', 0)",
-                &[&h_ant, &h_free, &h_rpm1, &h_other],
+                 ('ak_other', 'other', 'k_other', $4, 'active', 'oauth', 'all', '[]', 0),
+                 ('ak_gem', 'gem', 'k_gem', $5, 'active', 'oauth', 'gemini', '[]', 0)",
+                &[&h_ant, &h_free, &h_rpm1, &h_other, &h_gem],
             )
             .await
             .unwrap();
@@ -1705,6 +1708,80 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 .unwrap()
                 .starts_with("data:image/gif;base64,")
         );
+    }
+
+    // The panel's model switch (`gemini-nano-banana-3` is off by default) covers conversations only:
+    // direct image requests keep working with that model and with no model at all.
+    let policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    let switch = Arc::new(move |model: &str| {
+        vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
+            == Some(false)
+    });
+    let hook = &wired.dataplane.failover.gemini_model_disabled;
+    assert!(hook.set(switch).is_ok());
+    let sent = || gem_captured.lock().unwrap().len();
+    for (key, body) in [
+        (raw_gem, json!({"prompt": "hi"})),
+        (
+            raw_gem,
+            json!({"model": "gemini-nano-banana-3", "prompt": "hi"}),
+        ),
+        (
+            raw_all,
+            json!({"model": "gemini-nano-banana-3", "prompt": "hi"}),
+        ),
+        (raw_all, json!({"model": "nano-banana-3", "prompt": "hi"})),
+    ] {
+        let before = sent();
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post("/v1/images/generations")
+                        .header("x-api-key", key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}: {reply}");
+        assert_eq!(sent(), before + 1, "{key} {body}");
+        assert_eq!(
+            gem_captured.lock().unwrap().last().unwrap().1["model"],
+            "gemini-nano-banana-3"
+        );
+    }
+    for (uri, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "nano-banana-3", "messages": [{"role": "user", "content": "draw"}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "nano-banana-3", "input": "draw"}),
+        ),
+    ] {
+        let before = sent();
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("x-api-key", raw_gem)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {reply}");
+        assert_eq!(reply["error"]["code"], "model_disabled", "{uri}: {reply}");
+        assert_eq!(sent(), before, "{uri}");
     }
 
     // Key isolation: two keys naming the same session reach the account under different IDs.

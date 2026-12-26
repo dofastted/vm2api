@@ -627,15 +627,6 @@ async fn execute_images_authorized(
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
-        // This branch only dispatches to Google accounts, so the panel's switch decides.
-        if let Some(err) = dp.failover.gemini_model_disabled_error(&effective_model) {
-            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
-                error_proto,
-                err.status,
-                "model_disabled",
-                err.message,
-            ));
-        }
         let mut risk = match ActionRisk::admit(
             dp,
             &api_key,
