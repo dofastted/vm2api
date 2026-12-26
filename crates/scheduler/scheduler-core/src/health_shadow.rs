@@ -602,7 +602,13 @@ impl CredentialHealthTracker {
                     codex_limited_until_ms: failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(|q| {
+                            (q.rejected_5h
+                                || q.rejected_7d
+                                || effective_class == ErrorClass::QuotaExhausted)
+                                .then_some(q.resets_at_ms)
+                                .flatten()
+                        })
                         .or(retry_at_ms.filter(|_| effective_class == ErrorClass::QuotaExhausted)),
                     grant_dead: matches!(
                         raw_error_code.as_deref(),
