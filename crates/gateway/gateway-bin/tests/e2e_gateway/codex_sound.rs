@@ -455,17 +455,24 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     settles_at(3, 0.06).await;
 
     // The client leaves before the reply: no charge, so a retry of that task pays for it.
-    let leaving = tokio::spawn(mcp(key, retry("slow-4", 1)));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !hits.lock().unwrap().iter().any(|hit| hit.2 == "slow-4") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let leave = |body: Value| {
+        let id = body["id"].as_str().unwrap().to_owned();
+        let leaving = tokio::spawn(mcp(key, body));
+        let (hits, resume) = (&hits, &resume);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !hits.lock().unwrap().iter().any(|hit| hit.2 == id) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the call reaches the kernel");
+            leaving.abort();
+            let _ = leaving.await;
+            resume.notify_one();
         }
-    })
-    .await
-    .expect("the retry reaches the kernel");
-    leaving.abort();
-    let _ = leaving.await;
-    resume.notify_one();
+    };
+    leave(retry("slow-4", 1)).await;
     settles_at(3, 0.06).await;
     let mut polled = 0;
     for _ in 0..100 {
@@ -480,6 +487,26 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     settles_at(4, 0.09).await;
     assert_eq!(mcp(key, retry("same", 4)).await.0, 200);
     settles_at(4, 0.09).await;
+
+    // Only the task named in `retry_task_id` is free. A paid one that turns up in the reply to a
+    // new call, or to the retry of another task, is charged.
+    assert_eq!(mcp(key, generate("task-1")).await.0, 200);
+    settles_at(5, 0.12).await;
+    assert_eq!(mcp(key, retry("task-1", 2)).await.0, 200);
+    settles_at(6, 0.15).await;
+    // Leaving such a call takes nothing back from what was paid before.
+    leave(generate("slow-1")).await;
+    settles_at(6, 0.15).await;
+    let left = "SELECT count(*) FROM usage_logs WHERE status=499";
+    for _ in 0..100 {
+        let _ = wired.store.logs.flush_one_batch().await;
+        if db.query_one(left, &[]).await.unwrap().get::<_, i64>(0) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(mcp(key, retry("same", 1)).await.0, 200);
+    settles_at(6, 0.15).await;
 
     // 5, 7. Files: each kind with its own tools, once confirmed, by its key.
     assert_eq!(send(key, "files", upload_dat()).await.0, 200);
@@ -537,7 +564,7 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(sent(), before + 2);
     assert_eq!(mcp(key, view("file_mp4")).await.0, 200);
     assert_eq!(mcp(key, extend("task-5", source("file_dat"))).await.0, 200);
-    settles_at(6, 0.09).await;
+    settles_at(8, 0.15).await;
 
     // A key that used up its quota still collects what it paid for, and nothing else.
     let set_key = |columns: &'static str| {
@@ -548,8 +575,25 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
             cache.invalidate_prefixes(&["apikey:".into()], Some("sound"));
         }
     };
-    set_key("quota_requests=quota_requests_used").await;
-    assert_eq!(mcp(key, result("poll", 1)).await.0, 200);
+    assert_eq!(mcp(other, generate("task-20")).await.0, 200);
+    let unavailable = || refused(404, "sound_task_unavailable");
+    for (used_up, want) in [
+        ("quota=quota_used", "quota_exhausted"),
+        (
+            "quota=10, quota_requests=quota_requests_used",
+            "api_key_quota_exhausted",
+        ),
+    ] {
+        set_key(used_up).await;
+        assert_eq!(code(&mcp(key, generate("broke")).await), refused(429, want));
+        assert_eq!(mcp(key, result("poll", 1)).await.0, 200);
+        // Another key's task, and one nobody has.
+        let before = sent();
+        for n in [20, 999] {
+            assert_eq!(code(&mcp(key, result("poll", n)).await), unavailable());
+        }
+        assert_eq!(sent(), before, "{used_up}");
+    }
     let before = sent();
     for body in [
         generate("broke"),
@@ -566,13 +610,36 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         code(&mcp(other, result("poll", 1)).await),
         refused(404, "sound_task_unavailable")
     );
+    // Marked as used up, a key is reported so before its expiry is looked at.
+    set_key("status='quota_exhausted'").await;
+    assert_eq!(mcp(key, result("poll", 1)).await.0, 200);
+    let before = before + 1;
     set_key("expires_at='2020-01-01T00:00:00.000Z'").await;
+    for status in ["status='quota_exhausted'", "status='active'"] {
+        set_key(status).await;
+        assert_eq!(
+            code(&mcp(key, result("poll", 1)).await),
+            refused(403, "api_key_expired")
+        );
+    }
+    set_key("expires_at=NULL, status='disabled'").await;
     assert_eq!(
         code(&mcp(key, result("poll", 1)).await),
-        refused(403, "api_key_expired")
+        refused(403, "api_key_disabled")
+    );
+    // One request a minute. The minute may turn once in between.
+    set_key("status='active', rpm=1").await;
+    let mut limited = Vec::new();
+    for _ in 0..3 {
+        limited.push(code(&mcp(key, result("poll", 999)).await));
+    }
+    assert_eq!(limited[0], unavailable());
+    assert!(
+        limited.contains(&refused(429, "api_key_rate_limit")),
+        "{limited:?}"
     );
     assert_eq!(sent(), before);
-    set_key("expires_at=NULL, quota_requests=50").await;
+    set_key("rpm=0, quota_requests=50").await;
 
     // 6. The slots switch logins: what the old one made is gone.
     binding.fetch_add(1, Ordering::SeqCst);
@@ -586,7 +653,7 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     }
     assert_eq!(sent(), before);
     assert_eq!(mcp(key, generate("task-6")).await.0, 200);
-    settles_at(7, 0.12).await;
+    settles_at(9, 0.18).await;
 
     // A rejected login cools the account, and still sends nothing twice.
     let before = sent();
@@ -660,17 +727,17 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         ("files.confirm", 200, None, 0.0, 0.0, 1),
         ("files.create", 200, None, 0.0, 0.0, 1),
         ("sound.extend_audio", 200, None, 0.0, 0.0, 2),
-        // Four charged tasks, three free retries.
-        ("sound.generate_audio", 200, None, 0.08, 0.12, 7),
+        // Seven charged calls, four free retries.
+        ("sound.generate_audio", 200, None, 0.14, 0.21, 11),
         (
             "sound.generate_audio",
             499,
             Some("client_cancelled"),
             0.0,
             0.0,
-            1,
+            2,
         ),
-        ("sound.get_audio_result", 200, None, 0.0, 0.0, 3),
+        ("sound.get_audio_result", 200, None, 0.0, 0.0, 5),
         ("sound.initialize", 200, None, 0.0, 0.0, 1),
         ("sound.tools_list", 200, None, 0.0, 0.0, 1),
     ]

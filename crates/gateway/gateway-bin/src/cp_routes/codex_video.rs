@@ -280,7 +280,7 @@ async fn handle_inner(
     let mut billing = MediaBilling::LogOnly;
     // File this request works on, plus the hash of the `download_url` it presents.
     let mut file = None;
-    let mut task = None;
+    let mut task_id = None;
     let list_both = route == CodexVideoRoute::Mcp
         && media.video
         && media.sound
@@ -326,7 +326,7 @@ async fn handle_inner(
                         billing = MediaBilling::PerCall { key, price };
                     }
                     file = call.file.map(|(id, hash)| (id, Some(hash)));
-                    task = call.task;
+                    task_id = call.task;
                     call.name
                 }
                 Some("tools/call") => {
@@ -398,8 +398,8 @@ async fn handle_inner(
                     let (protocol, via) = channel(kind);
                     call.set_channel(protocol, via);
                 }
-                let task = match task {
-                    Some(id) => Some(codex_sound::owned_task(&call.dp, &call.api_key, &id).await?),
+                let task = match &task_id {
+                    Some(id) => Some(codex_sound::owned_task(&call.dp, &call.api_key, id).await?),
                     None => None,
                 };
                 if let (Some((_, file, _)), Some(task)) = (&file, &task)
@@ -437,7 +437,7 @@ async fn handle_inner(
                 operation.session = session;
                 operation.once = kind == CodexMediaKind::Sound
                     && matches!(billing, MediaBilling::PerCall { .. });
-                serve(call, &route, operation, file.clone()).await
+                serve(call, &route, operation, file.clone(), task_id.as_deref()).await
             })
         })
         .await;
@@ -506,6 +506,7 @@ async fn serve(
     route: &CodexVideoRoute,
     operation: Operation<'_>,
     file: Option<OwnedFile>,
+    task_id: Option<&str>,
 ) -> Result<Response, Response> {
     let (kind, model, once) = (operation.kind, operation.model, operation.once);
     let done = dispatch(call, operation).await?;
@@ -539,7 +540,7 @@ async fn serve(
         CodexVideoRoute::Mcp => {
             call.failure = json_rpc_failure(&done.body);
             if once && call.failure.is_none() {
-                codex_sound::settle(call, &done).await?;
+                codex_sound::settle(call, &done, task_id).await?;
             }
         }
     }

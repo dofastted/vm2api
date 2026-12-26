@@ -203,9 +203,13 @@ pub(super) fn no_paid_account(err: &ScheduleError, ruled_out: &[NodeKey]) -> Opt
     })
 }
 
-/// Binds the task in a successful reply to the key, and drops the charge when it is one the key
-/// has paid for already.
-pub(super) async fn settle(call: &mut MediaCall, done: &Done) -> Result<(), Response> {
+/// Binds the task in a successful reply to the key. The charge is only dropped when that is the
+/// task the call asked to `retry` and the key has paid for it already.
+pub(super) async fn settle(
+    call: &mut MediaCall,
+    done: &Done,
+    retry: Option<&str>,
+) -> Result<(), Response> {
     let Some(id) = task_id(&done.body) else {
         tracing::warn!(request_id = %call.req_id, "sound reply names no task, it cannot be polled");
         return Ok(());
@@ -219,17 +223,16 @@ pub(super) async fn settle(call: &mut MediaCall, done: &Done) -> Result<(), Resp
         .await
         .map_err(|_| registry_unavailable())?;
     let mut owner = match found {
-        CodexFileLookupResult::Owned(owner) => {
-            if owner.sound_task.is_some_and(|task| task.charged) {
-                call.waive_charge();
-                return Ok(());
-            }
-            owner
-        }
+        CodexFileLookupResult::Owned(owner) => owner,
         CodexFileLookupResult::ForbiddenOwner => return Err(task_unavailable()),
         CodexFileLookupResult::NotTracked => done.ownership(&call.api_key),
     };
-    owner.sound_task = Some(CodexSoundTask { charged: false });
+    let charged = owner.sound_task.is_some_and(|task| task.charged);
+    if charged && retry == Some(id.as_str()) {
+        call.waive_charge();
+        return Ok(());
+    }
+    owner.sound_task = Some(CodexSoundTask { charged });
     call.unpaid = Some((key.clone(), owner.clone()));
     owner.sound_task = Some(CodexSoundTask { charged: true });
     save(&call.dp, &key, owner).await
