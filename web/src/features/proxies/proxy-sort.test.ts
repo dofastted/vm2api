@@ -159,6 +159,55 @@ describe('proxyMatchesQuery', () => {
     expect(proxyMatchesQuery(prx, 'tokyo', () => '')).toBe(true)
     expect(proxyMatchesQuery(prx, 'osaka', () => '')).toBe(false)
   })
+
+  it('finds proxies by host IPv4, IPv6, exit IPv4/IPv6, and proxy ID', () => {
+    const v4 = {
+      ...base,
+      id: 'px-26c98007',
+      host: '198.51.100.22',
+      port: 1080,
+      geo: { ip: '203.0.113.45', country: 'Japan' },
+      geo_v6: { ip: '2001:db8:cafe::88', country: 'Japan' },
+    }
+    const v6 = {
+      id: 'px-v6',
+      host: '2001:db8::1',
+      port: 10808,
+    }
+    expect(proxyMatchesQuery(v4, '198.51.100.22', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '198.51.100.22:1080', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '198.51.100.22:1081', () => '')).toBe(false)
+    expect(proxyMatchesQuery(v4, '203.0.113.45', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '2001:db8:cafe::88', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, 'px-26c98007', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '2001:db8::1', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '[2001:db8::1]', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '[2001:db8::1]:10808', () => '')).toBe(true)
+  })
+
+  it('matches pasted proxy URIs and import lines without requiring credentials', () => {
+    const prx = { ...base, host: '198.51.100.22', port: 1080 }
+    expect(
+      proxyMatchesQuery(
+        prx,
+        'socks5://alice:secret@198.51.100.22:1080',
+        () => ''
+      )
+    ).toBe(true)
+    expect(proxyMatchesQuery(prx, 'http://198.51.100.22:1080/', () => '')).toBe(
+      true
+    )
+    expect(
+      proxyMatchesQuery(prx, '198.51.100.22:1080:alice:secret', () => '')
+    ).toBe(true)
+    expect(
+      proxyMatchesQuery(
+        prx,
+        'socks5://alice:secret@198.51.100.22:9999',
+        () => ''
+      )
+    ).toBe(false)
+  })
 })
 
 describe('local proxy per VPS', () => {
