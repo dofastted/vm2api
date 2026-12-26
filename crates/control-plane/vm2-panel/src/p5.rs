@@ -193,12 +193,6 @@ impl P5Deps {
             evidence: None,
         }
     }
-
-    #[cfg(test)]
-    pub fn with_routing(mut self, v: Arc<crate::routing::RoutingRuntime>) -> Self {
-        self.routing = Some(v);
-        self
-    }
 }
 
 /// serde_json → JS value model.

@@ -711,3 +711,49 @@ pub fn finish_session_key_import(credential: &Value, inference: bool, body: &Val
     }
     out
 }
+
+/// oauth-identity.mjs `applyOauthIdentity(cred, identity)`.
+pub fn apply_oauth_identity(cred: &Value, id: &mode::OauthIdentity) -> Value {
+    let mut next = cred.as_object().cloned().unwrap_or_default();
+    if let Some(e) = &id.email {
+        next.insert("email".into(), json!(e));
+        next.insert("email_address".into(), json!(e));
+    }
+    let mut set = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            next.insert(k.into(), json!(v));
+        }
+    };
+    set("account_uuid", id.account_uuid.clone());
+    set("org_uuid", id.org_uuid.clone());
+    set(
+        "subscription_type",
+        id.subscription_type.map(str::to_string),
+    );
+    set("rate_limit_tier", id.rate_limit_tier.clone());
+    set("organization_role", id.organization_role.clone());
+    set(
+        "subscription_created_at",
+        id.subscription_created_at.clone(),
+    );
+    Value::Object(next)
+}
+
+/// `oauthIdentityComplete`: email, account and org all known.
+pub fn oauth_identity_complete(id: &mode::OauthIdentity) -> bool {
+    id.email.is_some() && id.account_uuid.is_some() && id.org_uuid.is_some()
+}
+
+/// The import route's condition for filling identity (panel-routes.mjs:10087): an OAuth access token, not a
+/// Console key, and either exchanged on the controller or (exchanged in the slot) still missing the email
+/// with a non-empty bound exit.
+pub fn should_enrich_identity(
+    oauth: &Value,
+    wants_api_key: bool,
+    exchanged_in_slot: bool,
+    proxy_url: &str,
+) -> bool {
+    truthy(oauth.get("access_token"))
+        && !wants_api_key
+        && (!exchanged_in_slot || (!truthy(oauth.get("email")) && !proxy_url.is_empty()))
+}

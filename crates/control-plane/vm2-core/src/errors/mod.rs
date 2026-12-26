@@ -32,7 +32,6 @@ pub mod error_type {
     pub const PERMISSION: &str = "permission_error";
     pub const POLICY: &str = "policy_blocked";
     pub const NOT_FOUND: &str = "not_found_error";
-    pub const QUOTA: &str = "quota_error";
     pub const API: &str = "api_error";
     pub const OVERLOADED: &str = "overloaded_error";
     pub const PROTOCOL: &str = "protocol_error";
@@ -43,7 +42,6 @@ pub mod error_code {
     pub const CLAUDE_CODE_ONLY: &str = "claude_code_only";
     pub const CLIENT_BLOCKED: &str = "client_blocked";
     pub const UPSTREAM_AUTH: &str = "upstream_auth_error";
-    pub const RUNTIME_QUEUE_FULL: &str = "runtime_queue_full";
     pub const REFUSAL_GUARD: &str = "refusal_guard";
     pub const NOT_FOUND: &str = "not_found";
     /// handover.mjs:18-19 (503 codes a non-leader returns).
