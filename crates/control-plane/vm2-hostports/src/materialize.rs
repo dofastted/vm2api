@@ -179,6 +179,42 @@ pub struct LayoutCtx<'a> {
     pub check_license: &'a dyn Fn(&Value) -> Value,
 }
 
+/// Whether a local slot is configured or installed to run CRAG v2 as its active inference
+/// dataplane (as opposed to a `wrap` / `cc` slot that only stages `.kin/crag-v2` for the
+/// bundled Claude Code auth CLI).
+pub fn is_crag_inference_slot(env: &vm2_crag::package::PackageEnv, vm: &Value) -> bool {
+    let dataplane = vm
+        .get("dataplane")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if dataplane == "crag" {
+        return true;
+    }
+    let kernel_installed = vm
+        .get("kernel_installation")
+        .and_then(|k| k.get("kernel"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if kernel_installed == "crag" {
+        return true;
+    }
+    let runtime_variant = vm
+        .get("runtime")
+        .and_then(|r| r.get("runtime_variant"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if runtime_variant == "crag-v2" {
+        return true;
+    }
+    crate::rollback::inspect_installed_crag_entry(env, vm)
+}
+
 /// `materializeWrapCli(projectRoot, vm, { uid, gid })`.
 pub fn materialize_wrap_cli(
     ctx: &LayoutCtx<'_>,
@@ -244,12 +280,27 @@ pub fn materialize_wrap_cli(
         Err(e) => return fail("wrap_cli_write_failed", e.to_string()),
     };
     chown_tree(&dest, uid, gid);
+    let mut auth_cli_changed = false;
+    if crate::host::node_id(vm).is_none()
+        && !vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
+        && is_dir(&dest.join(CRAG_V2_DIR))
+    {
+        let pkg_env = ctx.package.env();
+        let arch = pkg_env.slot_arch(vm);
+        if pkg_env.package_root(&arch).ok().flatten().is_some() {
+            let refreshed = materialize_crag_v2(ctx, vm, uid, gid, false);
+            if refreshed.get("ok") == Some(&Value::Bool(true)) {
+                auth_cli_changed = refreshed.get("changed") == Some(&Value::Bool(true));
+            }
+        }
+    }
     json!({
         "ok": true,
         "dest": dest.to_string_lossy(),
         "src": src.to_string_lossy(),
         "changed": changed,
         "kernel_changed": changed,
+        "auth_cli_changed": auth_cli_changed,
         "glibc_shim": is_dir(&dest.join(WRAP_GLIBC_DIR)),
         "wrapper": is_file(&dest.join(WRAP_KERNEL_WRAPPER)),
         "kernel_bin": is_file(&dest.join(WRAP_KERNEL_BIN)),
@@ -924,6 +975,89 @@ pub(crate) mod tests {
         let r = materialize_crag_v2(&ctx, &vm, None, None, true);
         assert_eq!(r["ok"], false, "blocked store must fail closed: {r}");
         assert_eq!(r["code"], "crag_v2_store_claude_sync_failed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn materialize_wrap_cli_refreshes_existing_auth_crag_without_kernel_changed() {
+        let root = temp_root("wrap-auth-refresh");
+        let wrap_src = root.join("share/wrap-cli");
+        fs::create_dir_all(&wrap_src).unwrap();
+        fs::write(wrap_src.join(WRAP_CLI_BIN), b"#!/bin/sh\necho cli\n").unwrap();
+        fs::write(wrap_src.join(WRAP_KERNEL_BIN), fake_elf64(b"wrap-kernel")).unwrap();
+
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+        };
+        let vm = json!({
+            "id": "slot-wrap-refresh",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+
+        // First materialize installs wrap files; no .kin/crag-v2 exists yet.
+        let r1 = materialize_wrap_cli(&ctx, &vm, None, None);
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r1["kernel_changed"], true);
+        assert_eq!(r1["auth_cli_changed"], false);
+
+        // Seed a legacy unsigned .kin/crag-v2 tree (like an older auth staging).
+        let dest = wrap_cli_home_dir(&root, "slot-wrap-refresh");
+        let crag_tree = dest.join(CRAG_V2_DIR);
+        fs::create_dir_all(crag_tree.join("claude-code-2.1.321")).unwrap();
+        fs::write(crag_tree.join("crag-v2"), fake_elf64(b"legacy")).unwrap();
+        fs::write(
+            crag_tree.join("claude-code-2.1.321/claude"),
+            fake_elf64(b"legacy-claude"),
+        )
+        .unwrap();
+        fs::write(
+            crag_tree.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "family": "crag",
+                "version": "v2",
+                "software_version": "3.1.3",
+                "arch": "amd64",
+                "entrypoint": "crag-v2",
+                "encrypted": true,
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude",
+                },
+                "sha256": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Second materialize refreshes .kin/crag-v2 without flipping kernel_changed or kin-kernel.
+        let r2 = materialize_wrap_cli(&ctx, &vm, None, None);
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(
+            r2["kernel_changed"], false,
+            "refreshing auth CLI must not report kernel_changed"
+        );
+        assert_eq!(r2["auth_cli_changed"], true);
+        assert_eq!(
+            fs::read_to_string(dest.join(WRAP_KERNEL_WRAPPER)).unwrap(),
+            vm2_kernelops::wrap::wrap_kernel_wrapper_script(),
+            "wrap kin-kernel wrapper must stay intact"
+        );
+        let mut opts = vm2_crag::package::VerifyOpts::new("amd64");
+        opts.allow_previous_claude = true;
+        vm2_crag::package::verify_crag_v2_tree(&crag_tree, &opts, package.digests())
+            .expect("refreshed auth CRAG tree must verify");
 
         let _ = fs::remove_dir_all(&root);
     }
