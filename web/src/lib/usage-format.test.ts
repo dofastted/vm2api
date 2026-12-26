@@ -20,10 +20,26 @@ describe('formatTokenAmount', () => {
 })
 
 describe('formatCurrency', () => {
-  it('keeps sub-cent debits visible in logs and dashboard amounts', () => {
-    expect(formatCurrency(0.00185184)).toBe('$0.00185184')
-    expect(fmtUsd(0.00185184, 2)).toBe(formatCurrency(0.00185184))
-    expect(fmtUsd(0.1 + 0.2, 2)).toBe('$0.30')
+  it.each([
+    [77971.41283746, '$77,971.41'],
+    [12.3456789, '$12.35'],
+    [0.0099999, '$0.01'],
+    [0.00185184, '$0.00185'],
+    [0.007215, '$0.00722'],
+    [0.00000001, '$0.00000001'],
+    [0, '$0.00'],
+    [-12.3456789, '$-12.35'],
+    [-0.00185184, '$-0.00185'],
+  ] as const)('formats %s consistently on all summaries', (value, expected) => {
+    expect(formatCurrency(value)).toBe(expected)
+    expect(fmtUsd(value)).toBe(expected)
+    expect(fmtUsd(value, 2)).toBe(expected)
+  })
+
+  it('keeps six digits in log rows and eight in settlement details', () => {
+    expect(formatCurrency(0.00185184, 6)).toBe('$0.001852')
+    expect(formatCurrency(0.00185184, 8)).toBe('$0.00185184')
+    expect(formatCurrency(0.00000001, 6)).toBe('$0.00000001')
   })
 
   it('prefixes $ with fixed digits and treats null as 0', () => {

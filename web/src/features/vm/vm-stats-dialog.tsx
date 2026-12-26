@@ -139,7 +139,7 @@ export function MetricCard({
           {icon}
         </span>
       </div>
-      <p className='truncate text-2xl leading-tight font-bold tabular-nums'>
+      <p className='text-xl leading-tight font-bold tabular-nums sm:text-2xl'>
         {value}
       </p>
       <p className='mt-1 truncate text-[11px] text-muted-foreground'>{hint}</p>
@@ -281,8 +281,8 @@ export function TrendChart({ points }: { points: StatsDayPoint[] }) {
             yAxisId='cost'
             tickLine={false}
             axisLine={false}
-            width={44}
-            tickFormatter={(v: number) => fmtUsd(v, v >= 10 ? 0 : 2)}
+            width='auto'
+            tickFormatter={(v: number) => fmtUsd(v)}
             tick={{ fontSize: 10.5, fill: 'var(--chart-2)' }}
           />
           <YAxis

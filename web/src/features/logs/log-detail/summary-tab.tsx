@@ -623,7 +623,7 @@ export function SummaryTab({
                 iconClass='text-emerald-600'
                 bgClass='bg-emerald-100 dark:bg-emerald-900/30'
                 label='总费用'
-                value={formatCurrency(totalCost)}
+                value={formatCurrency(totalCost, 6)}
               />
             ) : null}
             {totalTokens > 0 ? (
@@ -976,7 +976,7 @@ export function SummaryTab({
             <div className='flex items-center justify-between border-t pt-3'>
               <span className='font-medium'>总费用</span>
               <span className='font-mono text-lg font-semibold text-emerald-600'>
-                {formatCurrency(totalCost)}
+                {formatCurrency(totalCost, 8)}
               </span>
             </div>
           </div>

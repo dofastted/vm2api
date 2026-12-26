@@ -242,7 +242,7 @@ describe('顶部态势', () => {
     }))
     expect(
       html(<VmKpiBand vms={slots} kind='all' filter='all' onFilter={noop} />)
-    ).toContain('$1973.80')
+    ).toContain('$1,973.80')
   })
 
   const mixed: Vm[] = [

@@ -154,7 +154,7 @@ export function BillingPage() {
       >
         <section aria-label='当前筛选汇总'>
           <h2 className='mb-2 text-sm font-medium'>当前筛选汇总</h2>
-          <div className='mb-4 grid gap-3 max-md:grid-cols-2 sm:grid-cols-2 xl:grid-cols-4'>
+          <div className='mb-4 grid grid-cols-2 gap-3 xl:grid-cols-4 max-sm:[&_[data-slot=card-content]]:px-4'>
             <StatCard label='请求' value={fmtNum(totals.requests || 0)} />
             <StatCard label='成功' value={fmtNum(totals.ok || 0)} />
             <StatCard label='失败' value={fmtNum(totals.fail || 0)} />
@@ -166,7 +166,7 @@ export function BillingPage() {
             <h2 className='mb-2 text-sm font-medium'>
               平台费用对比（不受平台筛选影响）
             </h2>
-            <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
+            <div className='grid grid-cols-2 gap-3 xl:grid-cols-4 max-sm:[&_[data-slot=card-content]]:px-4'>
               <StatCard
                 label='Claude 费用'
                 value={fmtUsd(split.claude.cost_usd)}

@@ -22,19 +22,25 @@ export function formatTokenAmount(n: number | null | undefined): string {
   return `${(n / 1_000_000).toLocaleString(undefined, TOKEN_FORMAT)}M`
 }
 
-// 结算精度是 10⁻⁸ 美元。固定两位会把单次出图或短请求显示成零。
-export function spendDigits(value: number, minimum = 2): number {
-  const fraction = value.toFixed(8).split('.')[1] ?? ''
-  return Math.max(minimum, fraction.replace(/0+$/, '').length)
-}
+const SUB_CENT = new Intl.NumberFormat('en-US', {
+  minimumSignificantDigits: 2,
+  maximumSignificantDigits: 3,
+})
 
-/** 费用默认显示到有效的结算位。单独指定精度时按指定小数位展示。 */
+/** 汇总按美分展示。小额保留有效数字，单笔日志和明细可指定精度。 */
 export function formatCurrency(
   v: number | null | undefined,
-  digits?: number
+  digits = 2
 ): string {
   const value = v != null && Number.isFinite(v) ? v : 0
-  const precision = digits ?? spendDigits(value)
+  const abs = Math.abs(value)
+  if (digits === 2 && abs >= 0.000001 && abs < 0.01) {
+    const rounded = SUB_CENT.format(value)
+    // 进位到整分时统一显示 $0.01。
+    if (Math.abs(Number(rounded)) < 0.01) return `$${rounded}`
+  }
+  // 低于百万分之一美元时直接展示完整结算精度，避免日志也显示为零。
+  const precision = abs > 0 && abs < 0.000001 ? 8 : digits
   return `$${value.toLocaleString('en-US', {
     minimumFractionDigits: precision,
     maximumFractionDigits: precision,

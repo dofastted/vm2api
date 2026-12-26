@@ -187,7 +187,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
             </div>
           ) : null}
           <div className='text-sm font-semibold text-emerald-300 dark:text-emerald-700'>
-            {formatCurrency(total)}
+            {formatCurrency(total, 8)}
           </div>
         </div>
       </div>
