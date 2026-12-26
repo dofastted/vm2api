@@ -69,7 +69,7 @@ EOF
 
 两种做法执行完，**先打开面板确认账号、密钥和槽位都在，再执行第 1 步**。数据不对时不要继续：改名前的库在备份目录里，原 `.env` 是 `.env.before-rename`（做法一是 `.env.before-kin-db-path`）。
 
-默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](rust-pg-redis/storage-and-legacy.md)。
+默认 Rust 网关支持进程内缓存、可选 Redis 和跨进程失效，具体读写路径及降级限制见[存储归属与 legacy 分割](archive/rust-pg-redis/storage-and-legacy.md)。
 
 ---
 

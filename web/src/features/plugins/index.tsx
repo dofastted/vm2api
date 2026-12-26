@@ -53,6 +53,8 @@ import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { DubiasFingerprintPanel } from './dubias-panel'
+import { PelicanBicyclePanel } from './pelican-panel'
 import { ProbeAudioPanel } from './probe-audio'
 import {
   pluginDetailQueryOptions,
@@ -155,7 +157,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     onSuccess: (updated) => {
       qc.setQueryData(['panel', 'plugins', plugin.id, 50], updated)
       invalidateAll()
-      toast.success(updated.enabled ? '定时检测已启用' : '定时检测已停用')
+      toast.success(updated.enabled ? '插件已启用' : '插件已停用')
     },
     onError: (err: Error) => {
       toast.error(err.message || '切换插件状态失败')
@@ -329,7 +331,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <Badge variant='secondary' className='font-mono text-[11px]'>
                 v{plugin.version}
               </Badge>
-              {plugin.config.passive_detect_enabled ? (
+              {plugin.enabled && plugin.config.passive_detect_enabled ? (
                 <Badge className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'>
                   实时被动检测已开
                 </Badge>
@@ -349,7 +351,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 htmlFor='plugin-enabled-switch'
                 className='cursor-pointer text-xs text-muted-foreground'
               >
-                {plugin.enabled ? '定时检测已启用' : '定时检测已停用'}
+                {plugin.enabled ? '插件已启用' : '插件已停用'}
               </Label>
               <Switch
                 id='plugin-enabled-switch'
@@ -361,9 +363,13 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <Button
               size='sm'
               onClick={() => runMutation.mutate(undefined)}
-              disabled={isBusy}
+              disabled={isBusy || !plugin.enabled}
               loading={probingVmId === '__all__'}
-              title='测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
+              title={
+                plugin.enabled
+                  ? '测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
+                  : '插件已停用，请先启用后再执行探测'
+              }
             >
               <Play className='size-3.5' />
               手动批量测试
@@ -860,7 +866,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     <p className='text-xs text-muted-foreground'>
                       从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
                       response.top_p
-                      识别降智信号。被动检测正常时清零连续计数，降级或受限账号仍需双测恢复。
+                      识别降智信号（仅在插件启用时生效；停用插件后不会标记降级或限制调度）。被动检测正常时清零连续计数，降级或受限账号仍需双测恢复。
                     </p>
                   </div>
                   <Switch
@@ -1146,6 +1152,10 @@ export function PluginsPage() {
           {detail.data ? (
             isClaudeTranslation(detail.data) ? (
               <ClaudeTranslationPanel plugin={detail.data} />
+            ) : detail.data.id === 'pelican-bicycle' ? (
+              <PelicanBicyclePanel plugin={detail.data} />
+            ) : detail.data.id === 'dubias-fingerprint' ? (
+              <DubiasFingerprintPanel plugin={detail.data} />
             ) : (
               <OpenAiDegradedPanel plugin={detail.data} />
             )

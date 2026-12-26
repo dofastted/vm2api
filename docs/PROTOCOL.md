@@ -206,12 +206,14 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 ### Rust 网关：思考签名设置
 
-「设置 → Anthropic → 会话」和「设置 → Google → 会话」的「思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名，两项默认关闭。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
+「设置 → Anthropic → 会话」和「设置 → Google → 会话」的「思考签名」分别控制 Rust 网关的 Anthropic 和 Google 历史签名。保存后从下一次请求生效，既有会话的前缀缓存也按保留策略隔离。开关不改变模型新返回的签名。
 
-- `routing.compatibility.preserve_thinking_signatures`：Anthropic 账号与 API 直连。关闭时剥离历史 `thinking.signature` 和 `redacted_thinking`，包括同账号签发的内容；不发送无签名的思考块。开启时保留 Anthropic 原签名和 `redacted_thinking`，切槽及后续轮次也不按账号归属过滤。不同厂商的签名不能混用。
-- `routing.compatibility.craggemini_preserve_thought_signatures`：Google 账号清洗链路，详见下文「Google 思考签名」。
+- `routing.compatibility.preserve_thinking_signatures`（默认 `true`）：Anthropic 账号与 API 直连的正常入站请求策略。开启（不剥离）时保留入站 Anthropic 原签名和 `redacted_thinking`；关闭（剥离）时剥离历史 `thinking.signature` 和 `redacted_thinking`，不发送无签名的思考块。不同厂商的签名始终剥离。
+- `routing.compatibility.preserve_thinking_signatures_on_switch`（默认 `false`）：Anthropic 切换槽位/账号时的独立策略。关闭（默认，剥离）时，在切槽/故障切换当轮剥离历史思考签名与 `redacted_thinking`；切槽后的同槽后续轮次继续剥离旧槽及未知归属签名，同时在 `preserve_thinking_signatures` 为 `true` 时保留已登记属于当前新槽的签名以维持工具循环思考连续性（若两者均关闭则全部剥离）。开启（不剥离）时，切槽及后续轮次也保留 Anthropic 原签名与 `redacted_thinking`。
+- `routing.anthropic.thinking_signature_pool`（默认 `{"enabled": false, "signatures": []}`）：Anthropic 入站思考签名随机替换开关与思考指纹库（最多 2048 条，单条最长 32768 字符，自动去重）。开启且指纹库非空时，每一次入站 Anthropic 请求（含多轮前缀复用与切槽）中已携带的非空 `thinking.signature` 都会从指纹库随机抽取替换（一条对话含多个签名时分别随机替换）；未携带思考签名的请求（如首条请求）或无签名的思考块不会主动添加指纹，`redacted_thinking` 与异厂商签名不参与替换，模型新返回的签名保持原样。指纹库为空时自动回退到上述保留/剥离策略；若开启了 `signature_repair` 且替换后的签名触发上游 `400 Invalid signature in thinking`，重试一次时会临时关闭替换并剥离全部历史签名。
+- `routing.compatibility.craggemini_preserve_thought_signatures`（默认 `false`）：Google 账号清洗链路，详见下文「Google 思考签名」。
 
-`routing.failover.signature_repair`（设置 → Anthropic → 会话 → 签名报错时自动修复）是独立的错误恢复开关，默认关闭。开启后，保留签名的 Anthropic 请求遇到上游 `400 Invalid signature in thinking` 时，在同一槽位剥离历史签名重试一次，最终结果取决于重试。已剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
+`routing.failover.signature_repair`（`vendors.anthropic.scheduler.signature_repair`，设置 → Anthropic → 会话 → 签名报错时自动修复）是独立的错误恢复开关，默认关闭。开启后，当本次请求保留了思考签名（正常入站保留或切槽保留）且上游返回 `400 Invalid signature in thinking` 时，在同一槽位强制剥离全部历史签名重试一次，最终结果取决于重试。已全量剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
 
 `routing.compatibility.thinking_display` 默认 `summarized`（设置 → Anthropic → 接入 → 隐藏的思考过程；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
 
@@ -263,7 +265,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | `x-kin-debug` / `x-kin-log` | 单请求日志模式覆盖 |
 | `X-Request-ID` | 回写响应头 |
 
-槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`；仓库 `worker/` 目录中的 Go 模块仅保留为 `kin-worker` OAuth Chrome TLS、`kin-egress` 与 `kin-slot-gate` 基础设施），与非流同一终态记账。
+槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`；仓库已无 Go 模块），与非流同一终态记账。
 
 ## Google 通道的出站与会话
 

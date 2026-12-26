@@ -699,7 +699,11 @@ impl SchedulerView for DispatchSchedulerView {
     }
 
     fn reset_priority(&self) -> bool {
-        (self.routing)().pointer("/pool/reset_priority") != Some(&Value::Bool(false))
+        let r = (self.routing)();
+        vm2_core::routing::vendors::scheduler(&r, "google")
+            .and_then(|s| s.get("reset_priority"))
+            .or_else(|| r.pointer("/pool/reset_priority"))
+            != Some(&Value::Bool(false))
     }
 }
 
@@ -1424,6 +1428,9 @@ impl vm2_crag::shop::ShopSubscription for GeminiShopSubscription {
     }
     fn status(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
         Box::pin(async move { self.0.status(true).await.map_err(crag_err) })
+    }
+    fn sync_credit(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<()>> {
+        Box::pin(async move { self.0.sync_credit().await.map_err(crag_err) })
     }
     fn renewal_proof(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<String>> {
         Box::pin(async move { self.0.renewal_proof().await.map_err(crag_err) })

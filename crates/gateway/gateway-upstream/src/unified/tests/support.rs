@@ -51,6 +51,7 @@ impl TailOutput {
             truncated,
             None,
             &mut noop_mask,
+            None,
         )
         .await
     }

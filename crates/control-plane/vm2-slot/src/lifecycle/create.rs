@@ -2563,6 +2563,27 @@ pub(crate) mod codex_lifecycle_tests {
         // Write a codex-credentials.json and verify keep reset preserves it while traits clears it.
         let cred_path = tmp.join("vms").join(&id).join("codex-credentials.json");
         std::fs::write(&cred_path, r#"{"accounts":[{"access_token":"at-keep"}]}"#).unwrap();
+        // A ChatGPT sign-in follows the same rule, file and metadata together.
+        let siwc_path = tmp.join("vms").join(&id).join(crate::siwc::CREDENTIAL_FILE);
+        std::fs::write(&siwc_path, r#"{"refresh_token":"rt-keep"}"#).unwrap();
+        lc.deps
+            .store
+            .patch(&id, |r| {
+                let mut codex = r
+                    .get("codex")
+                    .and_then(JsValue::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                codex.set("siwc", JsObject::new().with("subject", "user-keep"));
+                r.set("codex", codex);
+                Patch::Mutated
+            })
+            .unwrap();
+        let siwc_subject = || {
+            let vm = lc.deps.store.read(&id).unwrap().unwrap();
+            let subject = vm.get("codex")?.get("siwc")?.get("subject")?.as_str()?;
+            Some(subject.to_owned())
+        };
         let _ = lc
             .execute(
                 &id,
@@ -2576,6 +2597,18 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(
             cred_path.exists(),
             "keep reset must preserve codex-credentials.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&siwc_path).unwrap(),
+            r#"{"refresh_token":"rt-keep"}"#
+        );
+        assert_eq!(siwc_subject().as_deref(), Some("user-keep"));
+        let kept = lc.deps.store.read(&id).unwrap().unwrap();
+        assert_eq!(
+            kept.get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .and_then(JsValue::as_str),
+            Some("no_credential")
         );
 
         let _ = lc
@@ -2592,6 +2625,8 @@ pub(crate) mod codex_lifecycle_tests {
             !cred_path.exists(),
             "traits reset must wipe codex-credentials.json"
         );
+        assert!(!siwc_path.exists());
+        assert_eq!(siwc_subject(), None);
         assert!(
             sched
                 .sticky_deleted

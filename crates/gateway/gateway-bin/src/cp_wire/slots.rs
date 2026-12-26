@@ -11,8 +11,8 @@
 //!   proxy routes and the lifecycle's [`ExitPort`] ([`ProxyExit`]) — one writer, never a silent
 //!   rebind (boots keep or refuse, only an exit-less slot gets a first exit);
 //! - lifecycle `Deps` with `cluster` = vm2-cluster `ManagerClusterPort`;
-//! - vm2-oauth single-writer refresh (`RefreshCoordinator` → `kin-worker oauth refresh
-//!   --attempt-guard`), the credential lifecycle tracker flushed into vm2-store.
+//! - vm2-oauth single-writer refresh (`RefreshCoordinator`), the credential lifecycle tracker
+//!   flushed into vm2-store.
 //!
 //! The container execution layer (`startSlotReady` / `reloadSlotReady` / destroy / diagnose) is
 //! [`crate::cp_wire::slotexec::EngineSlotRuntime`]; its host half is attached after the
@@ -857,7 +857,9 @@ pub fn slot_payload_source(
         package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
         env: env.clone(),
         egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(&env2, &root2, true).0)
+            Ok(crate::cp_wire::egress::resolve_egress_bin(
+                &env2, &root2, true,
+            ))
         }),
         cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
     })
@@ -1271,16 +1273,12 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ))),
     });
 
-    // Credential refresh: the single writer is kin-worker with --attempt-guard.
     // RFPUB + H11: mirror the refreshed credential metadata to vm.json (triggering PG write-through)
     // and then delegate projection to HostCredentialsService::refresh_publisher() attached in
     // control_plane.rs Step 6a (preserving local UDS, cluster-node SSH 2x retry, and custom-KVM).
     let refresh_publisher: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>> =
         Arc::new(std::sync::OnceLock::new());
     let mut executor = vm2_oauth::worker::WorkerExecutor::new(&project_root);
-    if let Some(bin) = refresh_worker_bin(|k| env.get(k)) {
-        executor.bin = bin;
-    }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
         on_resync: i.on_resync,
         vm_store: vm_store.clone(),
@@ -1346,8 +1344,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
     let mut out = vm2_slot::env::SlotEnv::empty();
     for k in [
         "KIN_COMPUTER_BIN",
-        "KIN_WORKER_BIN",
-        "KIN_CLUSTER_WORKER_BIN",
         "KIN_KERNEL_BIN",
         "KIN_WRAP_CLI_ROOT",
         "PUBLIC_HOST",
@@ -1363,15 +1359,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
         }
     }
     out
-}
-
-/// The control plane's refresh worker, in Node's `resolvePanelWorkerBin` order:
-/// `KIN_PANEL_WORKER_BIN` first, then `KIN_WORKER_BIN`; `None` = the executor's own default.
-pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
-    ["KIN_PANEL_WORKER_BIN", "KIN_WORKER_BIN"]
-        .iter()
-        .find_map(|k| get(k).map(str::trim).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

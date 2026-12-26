@@ -100,6 +100,17 @@ fn render_error(
     };
 
     let code_lower = err.code.to_ascii_lowercase();
+    let effective_message: std::borrow::Cow<'_, str> = if err.message.trim().is_empty() {
+        if code_lower == "refusal_guard" {
+            std::borrow::Cow::Borrowed("Request blocked by the refusal guard.")
+        } else if !err.code.is_empty() {
+            std::borrow::Cow::Borrowed(err.code.as_str())
+        } else {
+            std::borrow::Cow::Borrowed("Request failed.")
+        }
+    } else {
+        std::borrow::Cow::Borrowed(err.message.as_str())
+    };
 
     let mut body_val = match inbound_proto {
         WireProtocol::Anthropic => {
@@ -144,14 +155,13 @@ fn render_error(
                 "api_error"
             };
             let msg = if is_ctx
-                && !err
-                    .message
+                && !effective_message
                     .to_ascii_lowercase()
                     .contains("prompt is too long")
             {
-                format!("prompt is too long: {}", err.message)
+                format!("prompt is too long: {effective_message}")
             } else {
-                err.message.clone()
+                effective_message.to_string()
             };
             if err.code.is_empty() {
                 json!({
@@ -218,7 +228,7 @@ fn render_error(
             };
             json!({
                 "error": {
-                    "message": err.message,
+                    "message": effective_message.as_ref(),
                     "type": err_type,
                     "param": serde_json::Value::Null,
                     "code": code_val,
@@ -272,7 +282,7 @@ fn render_error(
             json!({
                 "error": {
                     "code": raw_status.as_u16(),
-                    "message": err.message,
+                    "message": effective_message.as_ref(),
                     "status": grpc_status,
                 }
             })
@@ -282,7 +292,7 @@ fn render_error(
     let resolved_details = explicit_details.cloned().or_else(|| {
         (code_lower == "refusal_guard").then(|| {
             json!({
-                "blocked_by": infer_refusal_guard_blocked_by(&err.message),
+                "blocked_by": infer_refusal_guard_blocked_by(&effective_message),
                 "retryable": false,
             })
         })
@@ -439,5 +449,22 @@ mod tests {
             Some(&explicit),
         ));
         assert_eq!(v_exp["error"]["details"]["blocked_by"], "device");
+
+        // Empty message on refusal_guard never produces an empty error message on any protocol
+        let empty_refusal = make_err(400, "refusal_guard", "   ");
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::OpenAiResponses,
+            WireProtocol::Gemini,
+        ] {
+            let (st, v) = parse_body(write_error_as(proto, &empty_refusal));
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let msg = v["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                !msg.trim().is_empty(),
+                "proto={proto:?} must not emit empty message on refusal_guard"
+            );
+        }
     }
 }

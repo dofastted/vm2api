@@ -205,6 +205,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
             "block_on_7d",
             "weekly_split",
             "daily_session_limit",
+            "daily_image_limit",
         ];
         if !known.contains(&k.as_str()) {
             return Err(format!("quota_override.{k} is not supported"));
@@ -218,7 +219,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
                     return Err(format!("quota_override.{k} must be a boolean"));
                 }
             }
-            "daily_session_limit" => {
+            "daily_session_limit" | "daily_image_limit" => {
                 let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)));
                 if !ok {
                     return Err(format!(
@@ -556,6 +557,8 @@ async fn run_patch(
     } else {
         None
     };
+    let vendor = if is_codex { "openai" } else { "anthropic" };
+    let session_max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let checks: Vec<(bool, &Value, f64, f64, &str)> = vec![
         (
             has_conc && !next_conc.is_null(),
@@ -589,14 +592,14 @@ async fn run_patch(
             has_primary && !b["max_primary_sessions"].is_null(),
             b.get("max_primary_sessions").unwrap_or(&Value::Null),
             1.0,
-            20.0,
+            session_max,
             "max_primary_sessions",
         ),
         (
             has_sub && !b["max_subagents_per_session"].is_null(),
             b.get("max_subagents_per_session").unwrap_or(&Value::Null),
             0.0,
-            20.0,
+            session_max,
             "max_subagents_per_session",
         ),
         (
@@ -643,12 +646,22 @@ async fn run_patch(
     };
     if is_codex {
         if let Some(Value::Object(map)) = quota.as_ref() {
-            if map.keys().any(|k| k != "limit_5h" && k != "limit_7d") {
+            if map
+                .keys()
+                .any(|k| k != "limit_5h" && k != "limit_7d" && k != "daily_image_limit")
+            {
                 return fail(
                     StatusCode::BAD_REQUEST,
                     json!({ "ok": false, "error": { "code": "gpt_quota_override_forbidden", "message": "GPT slots do not use Claude quota tiers" } }),
                 );
             }
+        }
+    } else if let Some(Value::Object(map)) = quota.as_ref() {
+        if map.contains_key("daily_image_limit") {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": { "code": "claude_image_limit_forbidden", "message": "Claude slots do not use OpenAI daily image limits" } }),
+            );
         }
     }
     if has_max_sessions && !is_codex {

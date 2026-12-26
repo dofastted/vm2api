@@ -1,0 +1,19 @@
+{
+ "schema": 1,
+ "routes": [
+  {
+   "method": "GET",
+   "path": "/api/panel/codex/batch/capacity",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/codex/batch/preview",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  }
+ ]
+}

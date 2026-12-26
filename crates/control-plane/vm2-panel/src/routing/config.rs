@@ -107,20 +107,22 @@ pub fn merge_tier_maps(prev: Js<'_>, next: Js<'_>) -> Value {
 pub fn sync_tier_defaults(r: &mut Obj) {
     let def = prop(prop(Some(&Value::Object(r.clone())), "tiers"), "default").cloned();
     let d = def.as_ref();
+    let cap_pro = vm2_core::routing::capacity::table(&Value::Object(r.clone()))["anthropic_pro"]
+        ["max_concurrency"]
+        .clone();
     let conc_v = r.get("concurrency").cloned();
     let mut conc = spread(conc_v.as_ref().filter(|v| truthy(Some(v))));
     let mc = prop(d, "max_concurrency");
-    set(
-        &mut conc,
-        "default_max_per_account",
-        num(to_number(Some(coalesce(mc, None).unwrap_or(&json!(2))))),
-    );
+    // `capacity_defaults` is the single source of truth for account concurrency.
+    if is_nullish(prop(conc_v.as_ref(), "default_max_per_account")) {
+        set(&mut conc, "default_max_per_account", cap_pro.clone());
+    }
     let key_conc = if !is_nullish(mc) {
         to_number(mc)
     } else if !is_nullish(prop(conc_v.as_ref(), "default_key_concurrency")) {
         to_number(prop(conc_v.as_ref(), "default_key_concurrency"))
     } else {
-        2.0
+        to_number(Some(&cap_pro))
     };
     set(&mut conc, "default_key_concurrency", num(key_conc));
     let rpm = prop(d, "max_rpm");
@@ -479,27 +481,81 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    json!({
-        "enabled": g("enabled") != Some(&Value::Bool(false)),
-        "skip_session_gate": g("skip_session_gate") == Some(&Value::Bool(true)),
-        "official_passthrough": g("official_passthrough") != Some(&Value::Bool(false)),
-        "catalog_client_version": catalog_ver,
-        "user_agent": ua,
-        "upstream_transport": transport,
-        "websocket": norm_toggle(g("websocket"), true),
-        "client_features": norm_toggle(g("client_features"), false),
-        "analytics": norm_toggle(g("analytics"), false),
-        "protocols": Value::Object(protocols),
-        "convert": {
+    let norm_limits = |raw: Js<'_>, allowed: &[&str]| -> Option<Obj> {
+        let map = plain_object(raw)?;
+        let mut out = Obj::new();
+        for &key in allowed {
+            if let Some(val) = map.get(key).and_then(Value::as_u64) {
+                out.insert(key.into(), json!(val));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let ws_limits = norm_limits(
+        g("ws_limits"),
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    );
+    let ingress_limits = norm_limits(g("ingress_limits"), &["requests", "body_mib", "images"]);
+
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "enabled".into(),
+        Value::Bool(g("enabled") != Some(&Value::Bool(false))),
+    );
+    out.insert(
+        "skip_session_gate".into(),
+        Value::Bool(g("skip_session_gate") == Some(&Value::Bool(true))),
+    );
+    out.insert(
+        "session_isolation_by_key".into(),
+        Value::Bool(g("session_isolation_by_key") == Some(&Value::Bool(true))),
+    );
+    out.insert("catalog_client_version".into(), json!(catalog_ver));
+    out.insert("user_agent".into(), json!(ua));
+    out.insert("upstream_transport".into(), json!(transport));
+    out.insert("websocket".into(), norm_toggle(g("websocket"), true));
+    out.insert(
+        "client_features".into(),
+        norm_toggle(g("client_features"), false),
+    );
+    out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert(
+        "media".into(),
+        vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
+    out.insert(
+        "workspace_privacy".into(),
+        norm_toggle(g("workspace_privacy"), false),
+    );
+    out.insert("protocols".into(), Value::Object(protocols));
+    out.insert(
+        "convert".into(),
+        json!({
             "chat_to_codex": prop(conv, "chat_to_codex") != Some(&Value::Bool(false)),
             "completions_to_codex": prop(conv, "completions_to_codex") != Some(&Value::Bool(false)),
-            "anthropic_to_codex": prop(conv, "anthropic_to_codex") == Some(&Value::Bool(true)),
-        },
-        "clients": Value::Object(clients),
-        "pool": { "strategy": strategy },
-        "quota": quota,
-        "model_mappings": model_mappings,
-    })
+        }),
+    );
+    out.insert("clients".into(), Value::Object(clients));
+    out.insert("pool".into(), json!({ "strategy": strategy }));
+    out.insert("quota".into(), quota);
+    out.insert("model_mappings".into(), model_mappings);
+    if let Some(ws) = ws_limits {
+        out.insert("ws_limits".into(), Value::Object(ws));
+    }
+    if let Some(ing) = ingress_limits {
+        out.insert("ingress_limits".into(), Value::Object(ing));
+    }
+    Value::Object(out)
 }
 
 /// Merge a validated `codex` routing patch into the existing `codex` section.
@@ -515,11 +571,15 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "media"
+                | "workspace_privacy"
                 | "protocols"
                 | "convert"
                 | "clients"
                 | "pool"
                 | "quota"
+                | "ws_limits"
+                | "ingress_limits"
         ) && plain_object(Some(v)).is_some()
         {
             let merged = merge2(base.get(k), Some(v));
@@ -686,7 +746,6 @@ pub fn normalize_inference(raw: Js<'_>) -> Value {
     };
     json!({
         "engine": "rust",
-        "fallback_to_go": false,
         "strict": is_true(g("strict")),
         "eager_start": opt_bool(g("eager_start"), true),
         "health_ttl_ms": num(opt_ttl(g("health_ttl_ms"), 2000.0)),
@@ -785,7 +844,6 @@ pub fn merge_gemini_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
                 "rewrite_codemode",
                 "text_data_url_mode",
                 "sanitize_tools_description",
-                "apply_to_google_direct",
                 "custom_rules",
             ] {
                 if let Some(v) = prop(Some(pp), k) {
@@ -834,6 +892,27 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
         base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
     };
     set(&mut next, "brand_sanitizer", bs);
+    let tsp = if pm.contains_key("thinking_signature_pool") {
+        let base_pool =
+            core::normalize_anthropic_thinking_signature_pool(base.get("thinking_signature_pool"));
+        match plain_object(pm.get("thinking_signature_pool")) {
+            None => base_pool,
+            Some(pp) => {
+                let mut m = base_pool.as_object().cloned().unwrap_or_default();
+                for k in ["enabled", "signatures"] {
+                    if let Some(v) = pp.get(k) {
+                        set(&mut m, k, v.clone());
+                    }
+                }
+                core::normalize_anthropic_thinking_signature_pool(Some(&Value::Object(m)))
+            }
+        }
+    } else {
+        base.get("thinking_signature_pool")
+            .cloned()
+            .unwrap_or_else(|| core::normalize_anthropic_thinking_signature_pool(None))
+    };
+    set(&mut next, "thinking_signature_pool", tsp);
     core::normalize_anthropic_routing(Some(&Value::Object(next)))
 }
 
@@ -968,6 +1047,10 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .get("daily_session_limit")
         .cloned()
         .unwrap_or_else(|| json!(defaults.daily_session_limit));
+    data["codex"]["quota"]["daily_image_limit"] = codex
+        .get("daily_image_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_image_limit));
     data["codex"]["quota"]["new_session_ratio"] = codex
         .get("new_session_ratio")
         .cloned()
@@ -978,12 +1061,28 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
     let kernel = from_serde(routing);
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
+    let ant_sig_cfg =
+        gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
+    if !data.get("anthropic").is_some_and(Value::is_object)
+        || !data["anthropic"]
+            .get("brand_sanitizer")
+            .is_some_and(Value::is_object)
+    {
+        data["anthropic"] =
+            vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+    }
+    data["anthropic"]["thinking_signature_pool"] = json!({
+        "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
+        "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),
+    });
     let compat = &mut data["compatibility"];
+    compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
+    compat["preserve_thinking_signatures_on_switch"] =
+        json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
     compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
     let admission = vm2_admission::AdmissionRouting::from_routing(routing);
-    compat["claude_code_only"] = json!(
-        admission.restricts_clients() || gateway_proto::claude_code_only_from_routing(routing)
-    );
+    compat["claude_client_policy"] = json!(admission.policy.as_str());
+    compat["claude_code_only"] = json!(admission.restricts_clients());
     compat["detect_proxied_official_cc"] = json!(
         gateway_proto::detect_proxied_official_cc_from_routing(routing)
     );
@@ -1458,6 +1557,22 @@ fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), S
             Value::Number(_) => value.as_f64().is_some_and(|n| {
                 n.fract() == 0.0
                     && match key.as_str() {
+                        "interval_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=86_400.0).contains(&n)
+                        }
+                        "cache_ttl_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=172_800.0).contains(&n)
+                        }
                         "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
                         "max_prompt_chars" => (1.0..=512.0).contains(&n),
                         "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),

@@ -400,6 +400,47 @@ impl ProxyPool {
         }
     }
 
+    /// Whether a new slot of `owner` may be auto-allocated to this row.
+    fn allocatable(&self, p: &JsObject, owner: Option<&str>, local_target: &str) -> bool {
+        if self
+            .eligibility
+            .as_ref()
+            .is_some_and(|e| e.reserved(p, owner))
+        {
+            return false;
+        }
+        if is_local_egress_proxy(Some(&row_value(p))) && str_or_empty(p.get("id")) != local_target {
+            return false;
+        }
+        let st = status(p);
+        if !enabled(p) || st == "dead" || st == "fail" {
+            return false;
+        }
+        if self.blocked(p).is_some() {
+            return false;
+        }
+        (bound_vm_ids_of(p).len() as f64) < self.bind_limit()
+    }
+
+    /// Slots a controller-local, platform-owned create can still bind: on one picked row
+    /// (the `bind` rules), or over every row auto-allocation may use.
+    pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
+        let limit = self.bind_limit();
+        let free = |p: &JsObject| (limit - bound_vm_ids_of(p).len() as f64).max(0.0) as usize;
+        match proxy_id {
+            Some(id) => self
+                .row(id)
+                .filter(|p| enabled(p) && status(p) != "dead" && self.blocked(p).is_none())
+                .map_or(0, free),
+            None => self
+                .rows
+                .iter()
+                .filter(|p| owner_of(p).is_none() && self.allocatable(p, None, LOCAL_EGRESS_ID))
+                .map(free)
+                .sum(),
+        }
+    }
+
     /// `allocateForVm(vmId, { ownerUserId, allowPlatformFallback })` — healthy row with room,
     /// same owner first (platform rows as fallback when allowed), `ok` before `unknown`,
     /// then fewest bound slots; stable order otherwise.
@@ -424,7 +465,6 @@ impl ProxyPool {
         }) {
             return Some(existing.clone());
         }
-        let limit = self.bind_limit();
         let owner = owner_user_id
             .map(jsjson::js_trim)
             .filter(|o| !o.is_empty())
@@ -435,28 +475,7 @@ impl ProxyPool {
             let n = local_egress_node_id(&local_target);
             self.ensure_local_for_node(n.as_deref());
         }
-        let eligible = |p: &JsObject| {
-            if self
-                .eligibility
-                .as_ref()
-                .is_some_and(|e| e.reserved(p, owner.as_deref()))
-            {
-                return false;
-            }
-            if is_local_egress_proxy(Some(&row_value(p)))
-                && str_or_empty(p.get("id")) != local_target
-            {
-                return false;
-            }
-            let st = status(p);
-            if !enabled(p) || st == "dead" || st == "fail" {
-                return false;
-            }
-            if self.blocked(p).is_some() {
-                return false;
-            }
-            (bound_vm_ids_of(p).len() as f64) < limit
-        };
+        let eligible = |p: &JsObject| self.allocatable(p, owner.as_deref(), &local_target);
         let mut candidates: Vec<&JsObject> = self
             .rows
             .iter()
@@ -853,6 +872,31 @@ mod proxy_geo_tests {
         pool.eligibility = Some(std::sync::Arc::new(Reserved));
         assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
         assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
+    }
+
+    #[test]
+    fn open_seats_counts_only_rows_a_new_slot_can_bind() {
+        let pool = ProxyPool::new(
+            vec![
+                obj(
+                    r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4","bound_vm_ids":["vm-a"]}"#,
+                ),
+                obj(r#"{"id":"p2","enabled":true,"status":"unknown","host":"1.2.3.5"}"#),
+                obj(r#"{"id":"dead","enabled":true,"status":"dead","host":"1.2.3.6"}"#),
+                obj(r#"{"id":"off","enabled":false,"status":"ok","host":"1.2.3.7"}"#),
+                obj(
+                    r#"{"id":"owned","enabled":true,"status":"ok","host":"1.2.3.8","owner_user_id":"u1"}"#,
+                ),
+            ],
+            PoolConfig {
+                bind_limit: JsValue::from(2.0),
+                ..PoolConfig::default()
+            },
+        );
+        assert_eq!(pool.open_seats(None), 3);
+        assert_eq!(pool.open_seats(Some("p1")), 1);
+        assert_eq!(pool.open_seats(Some("dead")), 0);
+        assert_eq!(pool.open_seats(Some("missing")), 0);
     }
 
     #[test]

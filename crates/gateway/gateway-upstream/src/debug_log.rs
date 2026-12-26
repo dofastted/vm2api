@@ -2,7 +2,7 @@
 //! `request_log_debug` record assembly aligned with Node's
 //! `src/lib/admin/request-log.mjs` and `src/lib/core/security.mjs`.
 
-use crate::codex_degraded::{is_openai_degraded_audio_probe, redact_probe_audio};
+use crate::codex_degraded::{has_probe_session, redact_probe_audio};
 use gateway_proto::CapturedSseResponse;
 use gateway_store::{RequestDebugRow, RoutingSnapshot, UsageLogRow};
 use http::HeaderMap;
@@ -828,7 +828,7 @@ pub fn build_request_debug_row(
     let redacted_in_headers = redact_header_map(input.inbound_headers);
     record.insert("headers".to_owned(), Value::Object(redacted_in_headers));
 
-    let is_probe = is_openai_degraded_audio_probe(input.inbound_headers, None);
+    let is_probe = has_probe_session(input.inbound_headers, None);
     let without_audio = |body: &Value| is_probe.then(|| redact_probe_audio(body));
     let probe_inbound = input.inbound_body.and_then(&without_audio);
 

@@ -347,6 +347,7 @@ impl SchedulerEngine {
         let eff_class = health::infer_error_class(failure);
         if mode == CredentialHealthMode::Off
             || health::is_request_scoped_failure(lease.node_type, failure)
+            || health::is_kernel_local_cooldown(lease.node_type, failure)
         {
             return health::apply_failure(
                 lease,

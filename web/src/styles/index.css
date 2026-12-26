@@ -239,6 +239,17 @@
   }
 }
 
+/* 手机上的电脑版：左下角有「切回手机版」（back-to-mobile.tsx）。侧栏底部让出它的位置；
+   侧栏收起时它压在正文上，就由正文让。 */
+:root[data-phone='desktop'] {
+  & [data-slot='sidebar-inner'] {
+    padding-bottom: var(--phone-switch-h);
+  }
+  &:has([data-slot='sidebar'][data-state='collapsed']) {
+    --bottom-inset: var(--phone-switch-h);
+  }
+}
+
 /* 切换 tab：内容轻微上浮进场。位移只有 6px——盯一天的工作面，
    动效要能被感知为「换了一页」，但不能大到打断视线。 */
 @keyframes settings-pane-in {

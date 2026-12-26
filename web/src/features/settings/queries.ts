@@ -313,8 +313,6 @@ export function geminiDaemonStatusQueryOptions() {
 export type GeminiConfig = {
   ok?: boolean
   telemetry_enabled: boolean
-  default_platform?: string
-  fallback_geos?: string[]
 }
 
 export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const

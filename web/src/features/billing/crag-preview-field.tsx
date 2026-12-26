@@ -94,7 +94,7 @@ export function PreviewField({
         type='button'
         aria-label={`编辑${label}`}
         title='点击编辑'
-        className={`group -mx-1 inline-flex max-w-full cursor-text items-center gap-1 rounded-md px-1 text-start whitespace-pre-line decoration-primary/60 decoration-dashed underline-offset-4 transition-colors hover:bg-primary/5 hover:underline focus-visible:underline focus-visible:outline-2 focus-visible:outline-ring ${TOUCH_TARGET_CLASS}`}
+        className={`group -mx-1 inline-flex max-w-[calc(100%+0.5rem)] cursor-text items-center gap-1 rounded-md px-1 text-start whitespace-pre-line decoration-primary/60 decoration-dashed underline-offset-4 transition-colors hover:bg-primary/5 hover:underline focus-visible:underline focus-visible:outline-2 focus-visible:outline-ring ${TOUCH_TARGET_CLASS}`}
         onClick={() => setInput(value)}
       >
         <span>

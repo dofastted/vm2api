@@ -16,6 +16,16 @@ use super::{
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
+/// Seconds left on CRAG's own principal cooldown, when its 429 says the local gate refused the
+/// request. A marker without a positive count is not recognised.
+pub(super) fn crag_local_cooldown_sec(body: &Value) -> Option<u64> {
+    let details = &body["error"]["details"];
+    (details["cooldown_source"] == "crag_local_gate")
+        .then(|| details["cooldown_remaining_sec"].as_u64())
+        .flatten()
+        .filter(|&sec| sec > 0)
+}
+
 /// On authenticated `/internal/v1/messages`, CRAG attaches `x-kin-provider-result` to
 /// provider errors, even when the provider has no request ID. CRAG 6.0.26 has no
 /// positive local marker, so only accept its bare validation shape for private fields.
@@ -165,8 +175,16 @@ pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> 
 /// respond") judges the prompt, not the account. It keeps its request-level handling even when
 /// it arrives with a 403 that the status-only classifier files under `AuthError`.
 pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
+    if canonical.code.as_str() == "refusal_guard" {
+        return true;
+    }
+    let check_status = if canonical.status == 403 {
+        400
+    } else {
+        canonical.status
+    };
     gateway_risk::pre_dispatch::classify_upstream_400_error(
-        canonical.status,
+        check_status,
         Some(canonical.code.as_str()),
         canonical.message.as_str(),
         None,
@@ -814,6 +832,12 @@ impl AttemptDiagnostics {
                     "source",
                     "root_cause",
                     "sub_category",
+                    // CRAG answered from its own principal cooldown; nothing went upstream.
+                    // Log-only: this `error_scope` is CRAG's, not the attempt row's column, and
+                    // these stay out of `PARTIAL_CONTINUATION_DETAIL_KEYS`, which reaches clients.
+                    "error_scope",
+                    "cooldown_source",
+                    "cooldown_remaining_sec",
                 ]) {
                     if let Some(v) = details.get(key) {
                         match v {
@@ -2243,6 +2267,22 @@ pub(super) fn gemini_429_flavour_details_json(
     }
     attempt_details.extend(map.clone());
     Some(Value::Object(map).to_string())
+}
+
+pub(super) fn merge_gemini_lineage_telemetry_for_error(
+    attempt_details: &serde_json::Map<String, Value>,
+    existing_json: Option<String>,
+) -> Option<String> {
+    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+        return existing_json;
+    };
+    let mut map = existing_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(map)).ok()
 }
 
 pub(super) fn extract_readable_upstream_error(

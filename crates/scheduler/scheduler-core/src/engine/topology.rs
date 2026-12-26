@@ -563,6 +563,14 @@ impl SchedulerEngine {
                 self.daily_ledger
                     .sync_telemetry(&acc_key, used, &daily_tz, now);
             }
+            if let Some(used) = upd.daily_images_used {
+                let acc_key = snap_ref
+                    .get_node(&upd.node_key)
+                    .map(DailySessionLedger::account_key)
+                    .unwrap_or_else(|| upd.node_key.clone());
+                self.daily_image_ledger
+                    .sync_telemetry(&acc_key, used, &daily_tz, now);
+            }
             telemetry_loaded += 1;
         }
 
@@ -1286,6 +1294,13 @@ impl SchedulerEngine {
                     self.daily_ledger
                         .sync_telemetry(&acc_key, used, daily_tz, now);
                 }
+            }
+            if let Some(used) = effective_upd.daily_images_used {
+                let acc_key = node_cfg
+                    .map(DailySessionLedger::account_key)
+                    .unwrap_or_else(|| upd.node_key.clone());
+                self.daily_image_ledger
+                    .sync_telemetry(&acc_key, used, daily_tz, now);
             }
             if became_freer {
                 freer_nodes.push(upd.node_key.clone());

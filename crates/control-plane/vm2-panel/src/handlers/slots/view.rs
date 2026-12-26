@@ -810,11 +810,11 @@ pub fn seat_session_label(value: Option<&Value>) -> Option<String> {
     Some(hex::encode(&Sha256::digest(raw.as_bytes())[..8]))
 }
 
-fn session_limit(v: Option<&Value>, min: f64) -> Option<f64> {
+fn session_limit(v: Option<&Value>, min: f64, max: f64) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n
             .as_f64()
-            .filter(|f| f.fract() == 0.0 && *f >= min && *f <= 20.0),
+            .filter(|f| f.fract() == 0.0 && *f >= min && *f <= max),
         _ => None,
     }
 }
@@ -842,14 +842,13 @@ fn family_limits(
     v: &Value,
     routing: &Value,
 ) -> (Option<f64>, Option<f64>, f64, Option<f64>, Option<f64>) {
-    let pool = vm2_core::routing::vendors::scheduler(
-        routing,
-        if super::summary::is_codex_vm_val(v) {
-            "openai"
-        } else {
-            "anthropic"
-        },
-    );
+    let vendor = if super::summary::is_codex_vm_val(v) {
+        "openai"
+    } else {
+        "anthropic"
+    };
+    let pool = vm2_core::routing::vendors::scheduler(routing, vendor);
+    let max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let default_slots = path(Some(routing), &["inference", "session_slots"]);
     let jv = from_serde(v);
     let jr = from_serde(routing);
@@ -868,10 +867,10 @@ fn family_limits(
         path(Some(v), &["policy", "maxSubagentsPerSessionOverride"]),
         v.get("max_subagents_per_session_override"),
     ]);
-    let inherited_primary = session_limit(at(pool, "max_primary_sessions"), 1.0)
+    let inherited_primary = session_limit(at(pool, "max_primary_sessions"), 1.0, max)
         .or_else(|| (!super::summary::is_codex_vm_val(v)).then_some(physical));
     let inherited_sub = if super::summary::is_codex_vm_val(v) {
-        session_limit(at(pool, "max_subagents_per_session"), 0.0)
+        session_limit(at(pool, "max_subagents_per_session"), 0.0, max)
     } else {
         vm2_core::routing::capacity::row(routing, vm2_core::routing::capacity::claude_key(v, None))
             ["max_subagents_per_session"]
@@ -884,6 +883,7 @@ fn family_limits(
                 v.get("max_primary_sessions"),
             ]),
             1.0,
+            max,
         )
     } else {
         None
@@ -896,6 +896,7 @@ fn family_limits(
                 v.get("max_subagents_per_session"),
             ]),
             0.0,
+            max,
         )
     } else {
         None
@@ -2485,13 +2486,14 @@ pub fn enrich_vm_with(
         )
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
-        o.set(
-            "openai_quota_inherited",
-            json!({
-                "limit_5h": open_ai_global["limit_5h"],
-                "limit_7d": open_ai_global["limit_7d"],
-            }),
-        );
+        let mut inherited = json!({
+            "limit_5h": open_ai_global["limit_5h"],
+            "limit_7d": open_ai_global["limit_7d"],
+        });
+        if let Some(limit) = open_ai_global.get("daily_image_limit") {
+            inherited["daily_image_limit"] = limit.clone();
+        }
+        o.set("openai_quota_inherited", inherited);
     }
     o.set(
         "quota_policy",
@@ -3285,6 +3287,24 @@ mod codex_computer_profile_tests {
             "policy":{"maxSessions":4, "sessionsOverride":true}});
         let out = enrich_vm(&codex, &ListInputs::default(), "admin", 0.0);
         assert_eq!(out["max_primary_sessions"], 4);
+        let mut high = json!({"platform":"openai", "codex":{}, "policy":{
+            "maxPrimarySessions":100, "maxPrimarySessionsOverride":true}});
+        let mut inputs = ListInputs {
+            routing: json!({"vendors":{
+                "openai":{"scheduler":{"max_primary_sessions":200,"max_subagents_per_session":101}},
+                "anthropic":{"scheduler":{}}}}),
+            ..Default::default()
+        };
+        let out = enrich_vm(&high, &inputs, "admin", 0.0);
+        assert_eq!(out["max_primary_sessions"], 100);
+        assert_eq!(out["max_subagents_per_session"], 101);
+        assert_eq!(out["scheduling_inherited"]["max_primary_sessions"], 200);
+        // Claude still ignores anything above 20.
+        high["platform"] = json!("anthropic");
+        high.as_object_mut().unwrap().remove("codex");
+        inputs.routing = Value::Null;
+        let out = enrich_vm(&high, &inputs, "admin", 0.0);
+        assert_ne!(out["max_primary_sessions"], 100);
         let inputs = ListInputs {
             routing: json!({"pool":{"max_primary_sessions":2,"max_subagents_per_session":3}}),
             pool: json!({"seats":{"cc":{"seats_used":2,"seats_max":6}}}),

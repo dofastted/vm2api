@@ -664,7 +664,7 @@ fn parse_quota(raw: Option<&JsValue>) -> Result<JsValue, PkgError> {
         let kind = match k {
             "limit_5h" | "limit_7d" => "ratio",
             "block_on_5h" | "block_on_7d" | "weekly_split" => "bool",
-            "daily_session_limit" => "int",
+            "daily_session_limit" | "daily_image_limit" => "int",
             _ => {
                 return Err(fail(
                     "invalid_package",
@@ -2817,6 +2817,19 @@ impl PackageCommit<'_> {
         } else {
             None
         };
+        // Under the slot lock: a sign-in that was finishing while this import waited counts too.
+        if !create
+            && let Ok(Some(target)) = self.store.read(&id)
+            && crate::siwc::holds_credential(&slot_dir, &target)
+        {
+            return Err(PkgError {
+                status: 409,
+                ..fail(
+                    "siwc_credential_present",
+                    "该槽已用 SIWC 上号，请先清除凭证",
+                )
+            });
+        }
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
@@ -4078,6 +4091,79 @@ mod codex_credential_writer_tests {
             .join("vm-pkg-01")
             .join("codex-credentials.json");
         (out, cred_path, record, creds)
+    }
+
+    /// Signs the slot in while the import waits for the slot lock.
+    struct SignInDuringLock(Option<PathBuf>);
+    impl PackageCredentials for SignInDuringLock {
+        fn lock_codex(&self, _: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
+            if let Some(file) = &self.0 {
+                fs::write(file, "{}").unwrap();
+            }
+            Ok(None)
+        }
+        fn write(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &serde_json::Value,
+            _: &WriteOptions,
+            _: bool,
+        ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+            unreachable!("the import is refused first")
+        }
+    }
+
+    /// `NoExit` and the credential writer panic when touched: the refusal comes before any effect.
+    #[test]
+    fn a_package_never_replaces_a_slot_signed_in_with_chatgpt() {
+        for during_lock in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "vm2-slot-pkg-siwc-{}",
+                crate::lifecycle::power::uuid_v4()
+            ));
+            let root_str = root.to_string_lossy().to_string();
+            let slot_dir = root.join("vms").join("vm-c-01");
+            fs::create_dir_all(&slot_dir).unwrap();
+            let store = crate::vm_file::VmStore::new(
+                root_str.clone(),
+                std::sync::Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            );
+            let mut codex = JsObject::new();
+            if !during_lock {
+                codex.set("siwc", JsObject::new().with("subject", "user-1"));
+            }
+            let record = JsObject::new()
+                .with("id", "vm-c-01")
+                .with("platform", "openai")
+                .with("codex", codex);
+            store.write("vm-c-01", &record).unwrap();
+            let before = store.read("vm-c-01").unwrap();
+            let source = JsObject::new()
+                .with("id", "vm-c-09")
+                .with("platform", "openai");
+            let pkg = crate::package::build_vm_package(&source, None, None, None, None, 0);
+            let mut spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
+            spec.credential = Some(codex_cred());
+            let file = slot_dir.join(crate::siwc::CREDENTIAL_FILE);
+            let err = PackageCommit {
+                project_root: &root_str,
+                store: &store,
+                exit: &NoExit,
+                identity: &NoIdentity,
+                credentials: &SignInDuringLock(during_lock.then_some(file)),
+                now_ms: 1_700_000_000_000,
+            }
+            .commit(&spec, Some("vm-c-01"), &CommitOpts::default(), &|_| true)
+            .expect_err("refused");
+            assert_eq!(
+                (err.status, err.code.as_str()),
+                (409, "siwc_credential_present")
+            );
+            assert_eq!(store.read("vm-c-01").unwrap(), before);
+            assert!(!slot_dir.join("codex-credentials.json").exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]

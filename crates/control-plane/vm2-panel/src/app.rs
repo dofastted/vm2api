@@ -1032,6 +1032,46 @@ mod mutation_cache_tests {
         }
     }
 
+    #[tokio::test]
+    async fn slot_session_limits_follow_the_vendor_range() {
+        use crate::handlers::slots::{
+            SlotsService, credw::refresh::admin_refresh_tests::test_lifecycle,
+        };
+        let root = std::env::temp_dir().join(format!("slot-limits-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let svc = SlotsService::new(Arc::new(FailedExit), Arc::new(|| 12345))
+            .with_lifecycle(test_lifecycle(&root))
+            .with_patch_runtime(Arc::new(FailedExit));
+        let app = panel_app(builder(Arc::default()).slots(Arc::new(svc)).build());
+        for (platform, max) in [("openai", 256), ("anthropic", 20)] {
+            let file = root.join(format!("vms/{platform}.json"));
+            let vm = json!({"id":platform,"platform":platform});
+            std::fs::write(&file, vm.to_string()).unwrap();
+            for (key, field) in [
+                ("max_primary_sessions", "maxPrimarySessions"),
+                ("max_subagents_per_session", "maxSubagentsPerSession"),
+            ] {
+                for value in [max, max + 1] {
+                    let req = Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/panel/vms/{platform}"))
+                        .header("content-type", "application/json")
+                        .extension(IntegrationDelegated)
+                        .body(Body::from(json!({(key):value}).to_string()))
+                        .unwrap();
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    // This stub lists no slots, so a saved patch answers 404 instead of the slot.
+                    let refused = res.status() == StatusCode::BAD_REQUEST;
+                    assert_eq!(refused, value > max, "{platform} {key} {value}");
+                    let saved: Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    assert_eq!(saved["policy"][field], max, "{platform} {key} {value}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
     /// look at the method, the path and the response status, and the real handlers need the slot
     /// and proxy services a framework state does not have.

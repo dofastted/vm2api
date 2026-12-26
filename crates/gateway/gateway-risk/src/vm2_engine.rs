@@ -837,12 +837,45 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
 }
 
 /// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
-/// receives ONLY the pure user+attachment first-8,000-token document (`jev_user_only_document`),
+/// receives ONLY the pure user+attachment 8,000-token document (`jev_user_only_document`),
 /// excluding system prompts, developer messages, and assistant/tool history.
 struct UserOnlyJevJudge {
     inner: Arc<JevClient>,
     builtins: Arc<JevBuiltins>,
-    user_docs: Arc<DashMap<String, Vec<u16>>>,
+    user_docs: Arc<DashMap<String, UserDoc>>,
+}
+
+#[derive(Clone)]
+struct UserDoc {
+    text: Vec<u16>,
+    /// Pass reason when `text` holds nothing to review.
+    empty_reason: &'static str,
+}
+
+impl UserDoc {
+    /// Largest request searched again for text the clipped view lost.
+    const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    /// `clipped_from` is the complete body and its raw size when `text` was read from a
+    /// clipped view.
+    fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
+        use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
+        let has_text = |body| {
+            let text = crate::text_prepare::extract_jev_user_and_attachment_text(
+                Some(body),
+                None,
+                true,
+                false,
+            );
+            !text.trim().is_empty()
+        };
+        let empty_reason = match clipped_from.filter(|_| user_only_doc_has_no_user_text(&text)) {
+            Some((_, bytes)) if bytes > Self::RECHECK_MAX_BYTES => PREFIX_UNVERIFIED,
+            Some((body, _)) if has_text(body) => PREFIX_CLIPPED,
+            _ => "user_empty",
+        };
+        Self { text, empty_reason }
+    }
 }
 
 fn user_only_doc_has_no_user_text(doc: &[u16]) -> bool {
@@ -904,12 +937,12 @@ impl Judge for UserOnlyJevJudge {
                     vm2_review::jev::config::JevConfig::from_raw(&self.builtins, Some(cfg));
                 let jev_active = jev_cfg.enabled
                     && !vm2_review::jev::config::decision_url(&jev_cfg.base_url).is_empty();
-                if jev_active && user_only_doc_has_no_user_text(&user_doc) {
-                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                if jev_active && user_only_doc_has_no_user_text(&user_doc.text) {
+                    return vm2_review::jev::verdict::Verdict::pass(user_doc.empty_reason);
                 }
                 let verdict = self
                     .inner
-                    .classify_raw_prepared(&user_doc, None, Some(cfg), signal)
+                    .classify_raw_prepared(&user_doc.text, None, Some(cfg), signal)
                     .await;
                 if jev_active
                     && verdict.is_pass()
@@ -917,7 +950,7 @@ impl Judge for UserOnlyJevJudge {
                         .reason()
                         .is_some_and(|r| vm2_jscompat::string::eq_str(r, "skip"))
                 {
-                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                    return vm2_review::jev::verdict::Verdict::pass(user_doc.empty_reason);
                 }
                 verdict
             } else {
@@ -930,7 +963,7 @@ impl Judge for UserOnlyJevJudge {
 }
 
 struct UserDocCleanupGuard<'a> {
-    map: &'a DashMap<String, Vec<u16>>,
+    map: &'a DashMap<String, UserDoc>,
     key: &'a str,
 }
 
@@ -1018,7 +1051,7 @@ pub struct Vm2RiskEngine {
     writer: Arc<RiskWriter>,
     gate: Arc<Gate>,
     client: Arc<JevClient>,
-    user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
+    user_jev_docs: Arc<DashMap<String, UserDoc>>,
     builtins: Arc<JevBuiltins>,
     project_root: PathBuf,
     distill_raw: parking_lot::RwLock<Option<JsValue>>,
@@ -1487,7 +1520,7 @@ impl Vm2RiskEngine {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Option<String> {
-        if input.is_auto_mode_classifier {
+        if input.is_auto_mode_classifier || input.http_status != 400 {
             return None;
         }
         let cfg = self.current_gate_config();
@@ -1612,12 +1645,17 @@ impl Vm2RiskEngine {
         is_auto_mode_classifier: bool,
         account: Option<&JsonValue>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
+        clipped_from: Option<&JsonValue>,
     ) -> GateOutcome {
         let cfg = self.current_gate_config();
         // Use the same policy snapshot as Gate::run. With JEV disabled the
         // evaluator returns before the judge, but refusal and regex still run.
         let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
-            let doc = review.user_document(&cfg, body_ctx);
+            let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
+            let doc = UserDoc::new(
+                review.user_document(&cfg, body_ctx),
+                clipped_from.map(|body| (body, raw_len)),
+            );
             self.user_jev_docs.insert(request_id.to_owned(), doc);
             UserDocCleanupGuard {
                 map: &self.user_jev_docs,
@@ -2219,12 +2257,12 @@ mod tests {
         assert!(user_only_doc_has_no_user_text(&user_doc));
 
         let rid = "req-tool-only-fail-closed";
-        user_docs.insert(rid.to_owned(), user_doc);
         let mut req = GateRequest::new(inbound_js, rid);
         req.account = Some(to_js(
             &serde_json::json!({ "id": "slot-1", "platform": "anthropic" }),
         ));
         req.repo_present = true;
+        let req = Arc::new(req);
 
         struct NoopRiskStore;
         impl vm2_risk::store::RiskReads for NoopRiskStore {
@@ -2310,13 +2348,34 @@ mod tests {
         }
 
         let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
-        let outcome = gate.run(&cfg, &Arc::new(req)).await;
-        user_docs.remove(rid);
-        assert!(
-            outcome.decision.is_pass(),
-            "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
-            outcome.decision.error
-        );
+        // The same empty document passes for two reasons: nothing was typed, or the clipped
+        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart,
+        // and says so when the request is too large to search again.
+        let attachment_raw = json!({"messages": [{"role": "user", "content": [{
+            "type": "document",
+            "source": { "type": "text", "media_type": "text/plain", "data": "quarterly notes" }
+        }]}]});
+        for (clipped_from, keyword) in [
+            (None, ""),
+            (Some((&tool_only_raw, 0)), ""),
+            (Some((&attachment_raw, 0)), "prefix_clipped"),
+            (
+                Some((&attachment_raw, UserDoc::RECHECK_MAX_BYTES + 1)),
+                "prefix_unverified",
+            ),
+        ] {
+            user_docs.insert(rid.to_owned(), UserDoc::new(user_doc.clone(), clipped_from));
+            let outcome = gate.run(&cfg, &req).await;
+            user_docs.remove(rid);
+            assert!(
+                outcome.decision.is_pass(),
+                "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
+                outcome.decision.error
+            );
+            let intercept = vm2_jscompat::string::lossy(&outcome.decision.intercept.unwrap());
+            let intercept: JsonValue = serde_json::from_str(&intercept).unwrap();
+            assert_eq!(intercept["keyword"], keyword);
+        }
     }
 
     #[test]

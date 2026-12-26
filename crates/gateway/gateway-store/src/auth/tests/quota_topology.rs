@@ -9,11 +9,11 @@ const PEER: &str = "VM2_TEST_QUOTA_PEER_PORT";
 const PREFIX: &str = "VM2_TEST_QUOTA_PREFIX";
 const TEST: &str = "auth::request_quota_tests::topology::two_process_recovery";
 
-async fn listen() -> TcpListener {
+pub(super) async fn listen() -> TcpListener {
     TcpListener::bind(("127.0.0.1", 0)).await.unwrap()
 }
 
-fn port(server: &TcpListener) -> u16 {
+pub(super) fn port(server: &TcpListener) -> u16 {
     server.local_addr().unwrap().port()
 }
 
@@ -56,7 +56,7 @@ async fn relay(target: u16, mut offline: watch::Receiver<bool>) -> String {
     url
 }
 
-async fn barrier(peer: &mut TcpStream, value: u8) -> u8 {
+pub(super) async fn barrier(peer: &mut TcpStream, value: u8) -> u8 {
     peer.write_u8(value).await.unwrap();
     peer.read_u8().await.unwrap()
 }
@@ -206,6 +206,8 @@ async fn scenario(topology: u8) {
     let prefix = format!("topology:{}:", uuid::Uuid::new_v4().simple());
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", TEST, "--nocapture"])
+        // Its own result line must not count as another passed case.
+        .stdout(std::process::Stdio::null())
         .env(PEER, port(&server).to_string())
         .env(PREFIX, &prefix)
         .env("VM2API_TEST_PG_URL", &pg.url);
@@ -235,7 +237,7 @@ async fn scenario(topology: u8) {
 #[ignore = "requires isolated loopback PG and two Redis instances"]
 async fn two_process_recovery() {
     let url = crate::db::test_pg::test_pg_url().unwrap();
-    assert!(url.starts_with("postgres://postgres@127.0.0.1:"));
+    assert!(crate::db::test_pg::is_loopback(&url));
     if let Ok(p) = std::env::var(PEER) {
         assert!(url.contains("search_path%3Dt_reqhold_"));
         let local = |name: &str| {

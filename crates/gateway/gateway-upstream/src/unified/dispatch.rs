@@ -26,6 +26,10 @@ use super::{
     vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
+use gateway_platform::codex_oauth::CodexKeyScope;
+use gateway_proto::session_identity::{
+    extract_direct_caller_session, is_valid_previous_response_id, unwrap_ws_response_envelope,
+};
 
 impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
@@ -698,6 +702,35 @@ impl FailoverRunner {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("");
+                // Key isolation rewrites the caller's IDs up front; everything below then
+                // treats them exactly like IDs the client had sent itself.
+                let key_scope = CodexKeyScope::from_routing(routing_raw, ctx.api_key.id.as_str());
+                let scoped_caller = key_scope.filter(|_| !raw_codex_caller.is_empty()).map(|s| {
+                    // Without a cache key the parser reports `previous_response_id`, which
+                    // changes every turn; follow the session the client named instead.
+                    let named = Some(raw_codex_caller)
+                        .filter(|id| is_valid_previous_response_id(id))
+                        .and(inbound_val)
+                        .and_then(|body| {
+                            let (body, outer) = unwrap_ws_response_envelope(body);
+                            extract_direct_caller_session("", &HeaderMap::new(), body, outer)
+                                .or_else(|| {
+                                    extract_direct_caller_session("", &ctx.headers, body, outer)
+                                })
+                        });
+                    s.id(named.as_deref().unwrap_or(raw_codex_caller))
+                });
+                let raw_codex_caller = scoped_caller.as_deref().unwrap_or(raw_codex_caller);
+                let scoped_draft = key_scope.map(|s| {
+                    let mut scoped = draft.clone();
+                    s.draft(&mut scoped);
+                    scoped
+                });
+                let draft = scoped_draft.as_ref().unwrap_or(draft);
+                let mut codex_headers = ctx.headers.clone();
+                if let Some(s) = key_scope {
+                    s.headers(&mut codex_headers);
+                }
                 let user_agent = ctx
                     .headers
                     .get(http::header::USER_AGENT)
@@ -767,7 +800,7 @@ impl FailoverRunner {
                 // `codex_uds.rs::inject_codex_identity_options` fills per-slot
                 // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
-                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                let mut raw_codex_inbound_body = if draft.facts().inbound_proto
                     == WireProtocol::OpenAiResponses
                     && !draft.passthrough().responses_prev_expanded
                 {
@@ -775,14 +808,20 @@ impl FailoverRunner {
                 } else {
                     None
                 };
+                if let (Some(s), Some(body)) = (key_scope, raw_codex_inbound_body.as_mut()) {
+                    s.body(body);
+                }
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
-                        inbound_headers: ctx.headers.clone(),
+                        inbound_headers: codex_headers,
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
+                        strip_workspace_metadata: gateway_proto::is_codex_workspace_privacy_enabled(
+                            routing_raw,
+                        ),
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
@@ -1146,8 +1185,13 @@ impl FailoverRunner {
                         &outbound,
                         Some(&gap_cfg),
                         None,
-                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
-                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                        Some(
+                            Duration::from_millis(gap_cfg.effective_header_timeout_ms(routing_raw))
+                                .min(fb_timeout),
+                        ),
+                        Some(Duration::from_millis(
+                            gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
+                        )),
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())

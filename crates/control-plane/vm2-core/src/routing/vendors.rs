@@ -1,5 +1,6 @@
 //! One schema for migration, partial panel updates and the runtime adapters. Legacy
 //! fields are retained on disk for rollback, never as overrides of a vendor policy.
+use super::capacity::session_limit_max;
 use super::normalize::{canonical_strategy_token, max_accounts_per_request, normalize_redaction};
 use serde_json::{Value, json};
 
@@ -391,7 +392,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         "strategy": strategy, "reset_priority": pool["reset_priority"] != false,
         "queue_timeout_ms":queue_wait.clamp(if google {100} else {0},600000),
         "queue_max":queue_max,
-        "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=20).contains(n)),
+        "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=session_limit_max(vendor)).contains(n)),
         "credential_health": if matches!(credential.as_str(),"off"|"shadow") { credential.as_str() } else {"enforce"},
         "max_account_switches":switches,
         "max_accounts_per_request":max_accounts_per_request(doc.get("failover")) as u64,
@@ -419,8 +420,9 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         "gate_derived_sessions":local["gate_derived_sessions"] == true,
     });
     if vendor != "anthropic" {
-        scheduler["max_subagents_per_session"] =
-            json!(number(&pool["max_subagents_per_session"]).filter(|&n| n <= 20));
+        scheduler["max_subagents_per_session"] = json!(
+            number(&pool["max_subagents_per_session"]).filter(|&n| n <= session_limit_max(vendor))
+        );
     }
     if !google {
         scheduler["keep_session_home"] = json!(fail["keep_session_home"] == true);
@@ -569,8 +571,8 @@ fn valid_field(vendor: &str, key: &str, value: &Value) -> bool {
         "queue_max" if google => integer(0, 64),
         "queue_max" => integer(1, 999),
         "queue_timeout_ms" => integer(if google { 100 } else { 0 }, 600000),
-        "max_primary_sessions" => value.is_null() || integer(1, 20),
-        "max_subagents_per_session" => value.is_null() || integer(0, 20),
+        "max_primary_sessions" => value.is_null() || integer(1, session_limit_max(vendor)),
+        "max_subagents_per_session" => value.is_null() || integer(0, session_limit_max(vendor)),
         "account_max_concurrency" => value.is_null() || integer(1, 1024),
         "max_account_switches" => integer(0, 20),
         "max_accounts_per_request" => integer(1, 16),

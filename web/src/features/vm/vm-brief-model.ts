@@ -103,6 +103,14 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
   const env = vm.gemini
+  if (vm.siwc) {
+    return {
+      kind: 'text',
+      reason: 'vacant',
+      title: '不读取额度',
+      detail: 'SIWC 账号不参与调度',
+    }
+  }
   if (vmCredDead(vm) && !needsServiceFix(vm)) {
     return {
       kind: 'text',
@@ -322,6 +330,7 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
+    if (vm.siwc) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
     return vm.unschedulable_text || poolStatus(vm).text || '不可用'
@@ -381,6 +390,11 @@ export function slotAction(vm: Vm): SlotAction {
           ? '去拉取模型'
           : '管理环境',
     }
+  }
+  if (vm.siwc) {
+    return vm.siwc.refresh_error === 'reauth_required'
+      ? { kind: 'reauth', label: '重新授权' }
+      : { kind: 'detail', label: '查看账号' }
   }
   if (!vm.has_token) return { kind: 'reauth', label: '绑定凭证' }
   if (needsServiceFix(vm)) return { kind: 'service', label: '恢复服务' }

@@ -18,9 +18,9 @@ use super::{
     build_unified_outbound_epoch, collect_model_gated_nodes_for_request,
     continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
-    is_compact_flat_request, is_google_ai_plan_model, lookup_session_last_message_id,
-    materialize_remote_image_sources, populate_acp_extra_fields, quota_reads,
-    request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
+    is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
+    lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
+    quota_reads, request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
@@ -99,6 +99,7 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) gemini_owner_scope_str: &'a Option<String>,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
     pub(super) direct_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
+    pub(super) conflicting_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) continuation_call_ids: &'a [String],
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
@@ -120,6 +121,11 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) attempt_routed_gemini_conv_id: Option<String>,
     pub(super) attempt_gemini_lineage_lease: Option<GeminiLineageInflightGuard>,
     pub(super) attempt_draft_tool_validation: DraftToolHistoryValidation,
+    pub(super) gemini_continuation_source: &'static str,
+    pub(super) gemini_lineage_branched: bool,
+    pub(super) gemini_fresh_branch_cold_seed: bool,
+    pub(super) gemini_trailing_tool_ids_isolated: usize,
+    pub(super) gemini_conflicting_conv_id: Option<String>,
     pub(super) resolved_cache_ttl: Option<ProtoCacheTtl>,
 }
 
@@ -151,6 +157,7 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             effective_pre_session_id,
             direct_continuation_binding,
+            conflicting_continuation_binding,
             continuation_call_ids,
             trailing_tool_result_count,
             has_trailing_tool_results,
@@ -315,36 +322,74 @@ impl FailoverRunner {
         };
 
         // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
-        // Never bind to a prior continuation on an active account switch (`sticky_switched`) or
-        // on a reactive cold-start state-mismatch retry (`gemini_state_mismatch_retry_salt`).
+        // Never bind to a prior continuation on an active account switch (`sticky_switched`),
+        // partial/mutated batch mismatch, or reactive cold-start state-mismatch retry.
+        let mut gemini_continuation_source: &'static str = "none";
+        let mut gemini_conflicting_conv_id: Option<String> = None;
         let attempt_continuation_binding = if target_channel == TargetChannel::GeminiCrag
             && !is_gemini_compact
             && !sticky_switched
             && gemini_state_mismatch_retry_salt.is_none()
         {
-            direct_continuation_binding
-                .as_ref()
-                .filter(|b| b.account_id == slot_ctx.account_id)
-                .cloned()
-                .or_else(|| {
-                    if !has_trailing_tool_results {
-                        return None;
-                    }
-                    let scoped_conv_id = attempt_base_gemini_conv_id.as_deref()?;
-                    self.gemini_tool_continuations()
-                        .resolve_by_conv_id(scoped_conv_id)
-                        .filter(|b| {
-                            b.account_id == slot_ctx.account_id
-                                && continuation_binding_matches_inbound(
-                                    b,
-                                    continuation_call_ids,
-                                    trailing_tool_result_count,
-                                )
-                        })
-                })
+            if let Some(binding) = direct_continuation_binding.as_ref().filter(|b| {
+                b.account_id == slot_ctx.account_id
+                    && continuation_binding_matches_inbound(
+                        b,
+                        continuation_call_ids,
+                        trailing_tool_result_count,
+                    )
+            }) {
+                gemini_continuation_source = "direct";
+                Some(binding.clone())
+            } else if has_trailing_tool_results {
+                let by_conv = attempt_base_gemini_conv_id
+                    .as_deref()
+                    .and_then(|scoped_conv_id| {
+                        self.gemini_tool_continuations()
+                            .resolve_by_conv_id(scoped_conv_id)
+                            .or_else(|| {
+                                if !continuation_call_ids.is_empty() {
+                                    return None;
+                                }
+                                let routed_cid = self
+                                    .gemini_conversation_lineage()
+                                    .lookup_prefix_route_conv_id(
+                                        slot_ctx.account_id.as_str(),
+                                        scoped_conv_id,
+                                        &shared_flat.items,
+                                    )?;
+                                self.gemini_tool_continuations()
+                                    .resolve_by_conv_id(&routed_cid)
+                            })
+                            .filter(|b| {
+                                b.account_id == slot_ctx.account_id
+                                    && continuation_binding_matches_inbound(
+                                        b,
+                                        continuation_call_ids,
+                                        trailing_tool_result_count,
+                                    )
+                            })
+                    });
+                if by_conv.is_some() {
+                    gemini_continuation_source = "by_conv";
+                    by_conv
+                } else if let Some(conflict) = conflicting_continuation_binding
+                    .as_ref()
+                    .filter(|b| b.account_id == slot_ctx.account_id)
+                {
+                    gemini_continuation_source = "partial_mismatch";
+                    gemini_conflicting_conv_id = Some(conflict.conversation_id.clone());
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
+        let avoid_conv_id = gemini_conflicting_conv_id.as_deref();
 
         let pre_tool_validation =
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -359,35 +404,41 @@ impl FailoverRunner {
 
         // Resolve stateful branch lineage so conflicting tabs / rewound histories isolate
         // onto deterministic `cs_<24hex>` `conversation_id`s without resetting shared `base_conv_id`.
-        let (attempt_routed_gemini_conv_id, gemini_lineage_branched, attempt_gemini_lineage_lease) =
-            if let Some(ref binding) = attempt_continuation_binding {
-                let lease = self
-                    .gemini_conversation_lineage()
-                    .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
-                (Some(binding.conversation_id.clone()), false, lease)
-            } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
-                let base_has_unmatched_pending_tools = self
-                    .gemini_tool_continuations()
-                    .resolve_by_conv_id(base_cid)
-                    .is_some_and(|b| b.account_id == slot_ctx.account_id);
-                let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
-                    slot_ctx.account_id.as_str(),
-                    base_cid,
-                    &shared_flat.items,
-                    pre_tool_validation.is_self_consistent(),
-                    base_has_unmatched_pending_tools,
-                    continuation_call_ids,
-                    trailing_tool_result_count,
-                    gemini_state_mismatch_retry_salt,
-                );
-                (
-                    Some(resolved.routed_conv_id),
-                    resolved.branched,
-                    resolved.inflight_guard,
-                )
-            } else {
-                (None, false, None)
-            };
+        let (
+            attempt_routed_gemini_conv_id,
+            gemini_lineage_branched,
+            gemini_fresh_branch_cold_seed,
+            attempt_gemini_lineage_lease,
+        ) = if let Some(ref binding) = attempt_continuation_binding {
+            let lease = self
+                .gemini_conversation_lineage()
+                .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
+            (Some(binding.conversation_id.clone()), false, false, lease)
+        } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
+            let base_has_unmatched_pending_tools = self
+                .gemini_tool_continuations()
+                .resolve_by_conv_id(base_cid)
+                .is_some_and(|b| b.account_id == slot_ctx.account_id);
+            let resolved = self.gemini_conversation_lineage().resolve_conversation_id(
+                slot_ctx.account_id.as_str(),
+                base_cid,
+                &shared_flat.items,
+                pre_tool_validation.is_self_consistent(),
+                base_has_unmatched_pending_tools,
+                continuation_call_ids,
+                trailing_tool_result_count,
+                gemini_state_mismatch_retry_salt,
+                avoid_conv_id,
+            );
+            (
+                Some(resolved.routed_conv_id),
+                resolved.branched,
+                resolved.fresh_branch,
+                resolved.inflight_guard,
+            )
+        } else {
+            (None, false, false, None)
+        };
 
         if attempt_continuation_binding.is_some()
             || (gemini_lineage_branched && attempt_routed_gemini_conv_id.is_some())
@@ -588,6 +639,28 @@ impl FailoverRunner {
             }
         }
 
+        let should_isolate_trailing_tool_ids = target_channel == TargetChannel::GeminiCrag
+            && !is_gemini_compact
+            && !is_ephemeral_probe
+            && attempt_continuation_binding.is_none()
+            && has_trailing_tool_results
+            && pre_tool_validation.is_self_consistent()
+            && (gemini_state_mismatch_retry_salt.is_some()
+                || avoid_conv_id.is_some()
+                || gemini_fresh_branch_cold_seed);
+        let gemini_trailing_tool_ids_isolated = if should_isolate_trailing_tool_ids {
+            attempt_routed_gemini_conv_id.as_deref().map_or(0, |cid| {
+                isolate_trailing_branch_tool_call_ids(&mut draft, cid)
+            })
+        } else {
+            0
+        };
+        if attempt_continuation_binding.is_none()
+            && (gemini_lineage_branched || gemini_trailing_tool_ids_isolated > 0)
+        {
+            attempt_continuation_call_ids.clear();
+        }
+
         let attempt_draft_tool_validation =
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
                 validate_gemini_tool_history_strictly_paired(
@@ -641,6 +714,11 @@ impl FailoverRunner {
             attempt_routed_gemini_conv_id,
             attempt_gemini_lineage_lease,
             attempt_draft_tool_validation,
+            gemini_continuation_source,
+            gemini_lineage_branched,
+            gemini_fresh_branch_cold_seed,
+            gemini_trailing_tool_ids_isolated,
+            gemini_conflicting_conv_id,
             resolved_cache_ttl,
         })
     }
@@ -1195,6 +1273,7 @@ impl FailoverRunner {
                     .as_millis()
                     .min(u64::MAX as u128) as u64,
             ),
+            requested_image_count: 0,
         };
         let overlay = self
             .fleet_store()

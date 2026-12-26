@@ -134,6 +134,19 @@ impl LeaseGuard {
         resp
     }
 
+    /// Idempotently commit an image lease with the exact generated image count.
+    /// Passing `0` (e.g. non-failoverable HTTP 400) clears slot cooldown without charging the
+    /// account's daily image quota.
+    pub fn commit_images(&self, actual_images: u32) -> CommitResponse {
+        let resp = self
+            .engine
+            .commit_with_images(self.lease_id.clone(), Some(actual_images));
+        if resp.committed || resp.already_committed {
+            self.committed.store(true, Ordering::Release);
+        }
+        resp
+    }
+
     /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();

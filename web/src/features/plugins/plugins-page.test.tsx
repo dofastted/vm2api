@@ -366,6 +366,28 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     }
   })
 
+  it('hides passive active badge and disables probes while keeping manual recovery available when plugin is disabled', () => {
+    const html = renderPage({
+      ...detail,
+      enabled: false,
+      config: { ...cfg, passive_detect_enabled: true },
+    })
+    expect(html).toContain('插件已停用')
+    expect(html).not.toContain('实时被动检测已开')
+
+    const restrictedRow = rowOf(html, 'vm-res-deg')
+    expect(restrictedRow).toContain('data-slot-degradation="restricted"')
+    const probeBtn = restrictedRow.match(
+      /<button[^>]*data-slot-action="probe"[^>]*>/
+    )?.[0]
+    expect(probeBtn).toContain('disabled=""')
+    const recoverBtn = restrictedRow.match(
+      /<button[^>]*data-slot-action="recover"[^>]*>/
+    )?.[0]
+    expect(recoverBtn).toBeDefined()
+    expect(recoverBtn).not.toContain('disabled=""')
+  })
+
   it('keeps the raw records and every proxy switch in the expanded detail', () => {
     const at = '2026-12-24T19:11:55.025Z'
     const html = detailOf(

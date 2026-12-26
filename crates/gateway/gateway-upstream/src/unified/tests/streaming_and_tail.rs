@@ -293,6 +293,8 @@ pub(super) fn committed_stream_log_distinguishes_timeouts_from_other_truncation(
     );
 }
 
+mod final_only;
+
 struct BilingualReply;
 
 #[async_trait::async_trait]
@@ -361,6 +363,7 @@ async fn reply_translation_stops_when_the_client_disconnects_and_keeps_usage() {
             &mut reason,
             &output.id_map,
             &mut mask,
+            None,
         );
         let disconnect = async {
             tokio::task::yield_now().await;
@@ -429,6 +432,7 @@ async fn reply_display_keeps_tool_and_stop_in_order_without_recording_injections
         &mut reason,
         &output.id_map,
         &mut mask,
+        None,
     )
     .await;
     let wire = std::str::from_utf8(&bytes).unwrap();
@@ -484,6 +488,7 @@ async fn reply_display_does_not_bypass_a_real_stop_sequence() {
         &mut reason,
         &output.id_map,
         &mut GenericStreamMaskState::default(),
+        None,
     )
     .await;
     let wire = std::str::from_utf8(&bytes).unwrap();
@@ -546,6 +551,7 @@ async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
             &mut reason,
             &output.id_map,
             &mut mask,
+            None,
         )
         .await;
         let (tx, mut rx) = mpsc::channel(4);
@@ -565,6 +571,7 @@ async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
             false,
             None,
             &mut mask,
+            None,
         )
         .await
         .unwrap();
@@ -620,6 +627,7 @@ pub(super) async fn streaming_encode_entry_emits_text_tail_before_tool_use_block
         &mut stop_reason,
         &id_map,
         &mut mask_state,
+        None,
     )
     .await;
     let wire = String::from_utf8(bytes.to_vec()).unwrap();
@@ -2316,7 +2324,7 @@ pub(super) fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings()
         (json!({}), true),
         (
             json!({"compatibility": {"eager_tool_streaming": false}}),
-            false,
+            true,
         ),
         (json!({"failover": {"eager_tool_streaming": false}}), false),
         (

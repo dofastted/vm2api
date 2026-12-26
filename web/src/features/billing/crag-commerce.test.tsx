@@ -2,6 +2,7 @@ import type { ButtonHTMLAttributes, InputHTMLAttributes } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
+import { defaultCopy } from './crag-catalog'
 import { CragCommerce, type CommerceRules } from './crag-commerce'
 import { normalizeLayout } from './crag-layout'
 
@@ -76,9 +77,14 @@ function render(overrides: Partial<Parameters<typeof CragCommerce>[0]> = {}) {
       enabled
       busy={false}
       initialQuoteKey={0}
+      copy={(key) => defaultCopy(key, 'crag-v2')}
       paymentMethods={['alipay', 'wxpay']}
+      method='wxpay'
+      onMethod={vi.fn()}
       onOrder={onOrder}
       layout={normalizeLayout({})}
+      detailOpen={false}
+      onToggle={vi.fn()}
       {...overrides}
     />
   )
@@ -117,13 +123,14 @@ afterEach(() => {
 const lastButton = () => state.buttons[state.buttons.length - 1]
 
 describe('CragCommerce', () => {
-  it('renders custom dimensions in their own group without editing fixed plans', () => {
-    const html = render({ sku: fixed.sku })
-    const customGroup = html.split('</fieldset>')[1]
-    expect(customGroup).toContain('自定义槽位和时长')
-    expect(customGroup).not.toContain('槽位数')
-    expect(customGroup).not.toContain('月数')
+  it('asks for slots and months only after 自定义 is chosen', () => {
+    const fixedHtml = render({ sku: fixed.sku })
+    expect(fixedHtml).toContain('自定义')
+    expect(fixedHtml).toContain('需要几个槽位')
+    expect(fixedHtml).not.toContain('槽位数')
+    expect(fixedHtml).not.toContain('月数')
     const custom = render()
+    expect(custom).toContain('自定义槽位和时长')
     expect(custom).toContain('槽位数')
     expect(custom).toContain('月数')
     expect(state.inputs.slice(0, 2).every((input) => !input.disabled)).toBe(
@@ -255,6 +262,8 @@ describe('CragCommerce', () => {
 
   it('renders fixed metadata as text in supplier order, including sold-out plans', () => {
     const html = render({
+      sku: 'other',
+      detailOpen: true,
       plans: [
         {
           ...fixed,
@@ -276,11 +285,11 @@ describe('CragCommerce', () => {
     expect(html.indexOf('季度优先')).toBeLessThan(html.indexOf('后一套餐'))
     expect(html).toContain('&lt;b&gt;说明&lt;/b&gt;')
     expect(html).toContain('3 个月')
-    expect(html).toContain('首批售罄')
+    expect(html).toContain('首批已售完')
     expect(html).not.toContain('不展示')
   })
 
-  it('shows one-time access pass and combined checkout for new Gemini hosts, and grandfathered status for existing hosts', async () => {
+  it('offers the one-time access pass only while the host does not own it, however it was granted', async () => {
     const geminiRules: CommerceRules = {
       unit_amount_minor: 2000,
       max_amount_minor: 999900,
@@ -327,6 +336,7 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
     await quote()
     const afterStatus = render({
@@ -335,10 +345,11 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
-    expect(afterStatus).toContain('首次开通使用权（一次性门槛）')
-    expect(afterStatus).toContain('赠送 2 个槽位 · 30 天有效')
-    expect(afterStatus).toContain('一次结账：使用权 + 加购月度扩展槽位')
+    expect(afterStatus).toContain('只开使用权')
+    expect(afterStatus).toContain('本机还没有，一起开通，只需一次')
+    expect(afterStatus).toContain('¥100，送 2 个槽位，可用 30 天')
 
     await quote()
     const quoteCall = vi
@@ -358,10 +369,12 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
-    expect(quotedHtml).toContain('一次性使用权（送 2 槽 · 30 天）')
-    expect(quotedHtml).toContain('优惠（整单抵扣）')
-    expect(quotedHtml).toContain('后续续费仅按扩展槽位锁定原价（¥60）计算')
+    expect(quotedHtml).toContain('送 2 个槽位 30 天，只需开通一次')
+    expect(quotedHtml).toMatch(/自定义槽位.*?<dd[^>]*>¥60<\/dd>/)
+    expect(quotedHtml).toMatch(/优惠（整单抵扣）<\/dt><dd[^>]*>−¥20<\/dd>/)
+    expect(quotedHtml).toContain('续费只算槽位，不再收取')
 
     lastButton()?.onClick?.({} as never)
     expect(onOrder).toHaveBeenCalledWith(
@@ -370,7 +383,7 @@ describe('CragCommerce', () => {
       'wxpay'
     )
 
-    // 2. Grandfathered host (owned: true) -> green banner, standalone extension without include_access_pass.
+    // 2. Host already owns the pass -> nothing to sell, no 新老用户 wording, slots only.
     state.values = []
     vi.mocked(api).mockReset()
     onOrder.mockReset()
@@ -399,6 +412,7 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
     await quote()
     const legacyHtml = render({
@@ -407,9 +421,12 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
-    expect(legacyHtml).toContain('老用户豁免')
-    expect(legacyHtml).not.toContain('首次开通使用权（一次性门槛）')
+    expect(legacyHtml).toContain('这台机器已有一次性使用权')
+    expect(legacyHtml).not.toMatch(/[新老]用户/)
+    expect(legacyHtml).not.toContain('只开使用权')
+    expect(legacyHtml).not.toContain('一起开通')
 
     await quote()
     const legacyQuoteCall = vi
@@ -439,6 +456,7 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
     await quote()
     const failedHtml = render({
@@ -447,10 +465,12 @@ describe('CragCommerce', () => {
       sku: 'custom',
       quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
       accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+      detailOpen: true,
     })
     expect(failedHtml).toContain('无法读取本机宿主设备 ID')
     expect(failedHtml).toContain('重试核验')
-    expect(failedHtml).not.toContain('首次开通使用权（一次性门槛）')
+    expect(failedHtml).not.toContain('只开使用权')
+    expect(failedHtml).not.toContain('一起开通')
     await quote()
     expect(
       vi

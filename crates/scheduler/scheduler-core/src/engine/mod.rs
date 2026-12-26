@@ -24,6 +24,7 @@ use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};
 use crate::clock::{Clock, SystemClock};
 use crate::daily_gate::DailySessionLedger;
+use crate::daily_image_gate::DailyImageLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::PoisonWindow;
@@ -87,6 +88,13 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    /// The part of `blocked` where only the shared board has no unit left.
+    full: Vec<NodeKey>,
+    /// Compatible nodes beyond the probe limit. Collected for a shared line only.
+    unprobed: Vec<NodeKey>,
+    /// Place in the shared line, and the nodes it offered for this round.
+    ticket: u64,
+    turns: Vec<NodeKey>,
     /// Nodes this session may return to above their ordinary limit.
     returning: SmallVec<[NodeKey; 2]>,
     blocked_index: std::collections::HashSet<NodeKey>,
@@ -123,7 +131,26 @@ impl SelectionProbeBudget {
         }
     }
 
+    fn block_full(&mut self, key: &NodeKey) {
+        if !self.is_blocked(key) {
+            self.full.push(key.clone());
+            self.block(key);
+        }
+    }
+
+    /// This gateway already runs all units it may. If the board nevertheless
+    /// offered one, step out of the line so that a peer can take it.
+    fn block_local(&mut self, key: &NodeKey) {
+        if self.turns.contains(key) {
+            self.block(key);
+        } else {
+            self.block_full(key);
+        }
+    }
+
     fn clear_blocked(&mut self) {
+        self.full.clear();
+        self.unprobed.clear();
         self.blocked.clear();
         self.blocked_index.clear();
     }
@@ -314,6 +341,7 @@ pub struct SchedulerEngine {
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
+    daily_image_ledger: DailyImageLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
@@ -373,6 +401,7 @@ impl SchedulerEngine {
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            daily_image_ledger: DailyImageLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -669,6 +698,15 @@ impl SchedulerEngine {
         }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
+        let daily_tz = self
+            .config
+            .load()
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+            .unwrap_or_else(|| CompactString::const_new("UTC"));
+        self.daily_image_ledger.prune_expired(now, &daily_tz);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();

@@ -2,6 +2,8 @@ pub mod auth;
 pub mod cli;
 pub mod control;
 pub mod log_file;
+#[cfg(unix)]
+pub mod slot_gate;
 
 use crate::cli::DaemonArgs;
 use crate::control::{RunningControlServer, start_control_server};

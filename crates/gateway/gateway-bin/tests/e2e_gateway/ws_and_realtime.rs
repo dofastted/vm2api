@@ -6,7 +6,9 @@ use super::fixtures::ws::{
     rfc6455_read_server_text, rfc6455_write_masked_text,
 };
 #[cfg(unix)]
-use super::fixtures::ws::{rfc6455_read_server_close_code, rfc6455_write_masked_binary};
+use super::fixtures::ws::{
+    open_raw_responses_ws_with_headers, rfc6455_read_server_close_code, rfc6455_write_masked_binary,
+};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -483,11 +485,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     struct TwoVmFleet {
         vms: std::sync::Mutex<Vec<Arc<VmRuntimeRecord>>>,
-        routing: Arc<RoutingSnapshot>,
+        routing: std::sync::Mutex<Arc<RoutingSnapshot>>,
     }
     impl FleetSnapshotStore for TwoVmFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
-            Arc::clone(&self.routing)
+            Arc::clone(&self.routing.lock().unwrap())
         }
         fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
             let vms = self.vms.lock().unwrap();
@@ -538,8 +540,12 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     // (op, account, forwarded body)
     let video_ops: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> = Arc::default();
 
+    // `session-id`, `x-session-id` and `voice-session-id` of every realtime create and sideband
+    let realtime_sessions: Arc<std::sync::Mutex<Vec<[Option<String>; 3]>>> = Arc::default();
+
     let uds_listener = UnixListener::bind(&shared_sock).unwrap();
     let srv_vo = Arc::clone(&video_ops);
+    let srv_rt = Arc::clone(&realtime_sessions);
     // Added to every account's `binding_generation`: a changed value is another login.
     let rebound = Arc::new(AtomicUsize::new(0));
     let srv_rebound = Arc::clone(&rebound);
@@ -561,6 +567,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
         while let Ok((stream, _)) = uds_listener.accept().await {
             let vo = Arc::clone(&srv_vo);
+            let rt = Arc::clone(&srv_rt);
             let rebound = Arc::clone(&srv_rebound);
             let caps = Arc::clone(&srv_caps);
             let r410 = Arc::clone(&srv_410);
@@ -575,6 +582,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             tokio::spawn(async move {
                 let svc = service_fn(move |mut req: http::Request<Incoming>| {
                     let vo = Arc::clone(&vo);
+                    let rt = Arc::clone(&rt);
                     let rebound = rebound.load(Ordering::SeqCst);
                     let caps = Arc::clone(&caps);
                     let r410 = Arc::clone(&r410);
@@ -589,6 +597,14 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                     async move {
                         let path = req.uri().path().to_owned();
                         let query = req.uri().query().unwrap_or("").to_owned();
+                        if path.ends_with("/realtime/calls") || path.ends_with("/sideband") {
+                            let sent =
+                                ["session-id", "x-session-id", "voice-session-id"].map(|name| {
+                                    let value = req.headers().get(name)?;
+                                    Some(value.to_str().unwrap().to_owned())
+                                });
+                            rt.lock().unwrap().push(sent);
+                        }
                         if req.method() == http::Method::GET && path == "/internal/v1/describe" {
                             let cap_list = if caps.load(Ordering::SeqCst) {
                                 json!([
@@ -771,6 +787,13 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                         }
                         if req.method() == http::Method::POST && path.ends_with("/realtime/calls") {
                             let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                            // The first call below carries turn metadata with a workspace.
+                            if n == 1 {
+                                assert_eq!(
+                                    req.headers()["x-codex-turn-metadata"],
+                                    r#"{"sandbox":"none"}"#
+                                );
+                            }
                             assert_eq!(query, "intent=quicksilver&architecture=avas");
                             let cid = format!("rtc_e2e_{n}");
                             return Ok(http::Response::builder()
@@ -883,8 +906,18 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     });
     let slots = Arc::new(TwoVmFleet {
         vms: std::sync::Mutex::new(vec![vm_a, vm_b]),
-        routing: Arc::new(RoutingSnapshot::default()),
+        routing: std::sync::Mutex::new(Arc::new(RoutingSnapshot {
+            raw: json!({"codex": {"workspace_privacy": {"enabled": true}}}),
+            ..Default::default()
+        })),
     });
+    let set_media = |media: Value| {
+        // Only the media switches change; the rest of the snapshot stays as it was.
+        let mut current = slots.routing.lock().unwrap();
+        let mut next = RoutingSnapshot::clone(&current);
+        next.raw["codex"]["media"] = media;
+        *current = Arc::new(next);
+    };
     let fleet: Arc<dyn FleetSnapshotStore> = slots.clone();
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -1302,8 +1335,48 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         assert_eq!(st, 404, "{body}");
         assert_eq!(body["error"]["code"], "video_file_unavailable");
     }
+    // With video off nothing new starts, but the upload above can still be confirmed.
+    set_media(json!({"video": false}));
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    for (path, body) in [
+        ("files", create("clip.mp4")),
+        ("ps/mcp", list),
+        ("ps/mcp", view.clone()),
+        ("ps/mcp", metadata("https://blob.invalid/get")),
+    ] {
+        let (st, body) = video(a, path, body).await;
+        assert_eq!(
+            (st, &body["error"]["code"]),
+            (403, &json!("codex_video_disabled")),
+            "{path}"
+        );
+    }
+    // `/v1/files` also carries audio, which stays available.
+    let uploads = file_upload_hits.load(Ordering::SeqCst);
+    for (name, mime, status) in [
+        ("clip.MP4", "application/octet-stream", 403),
+        ("clip", "video/webm", 403),
+        ("voice.webm", "audio/webm", 200),
+        ("a.wav", "application/octet-stream", 200),
+    ] {
+        let sent = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/files")
+                    .header("x-api-key", a)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header("x-kin-file-name", name)
+                    .body(Body::from("RIFF"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.status().as_u16(), status, "{name} {mime}");
+    }
+    assert_eq!(file_upload_hits.load(Ordering::SeqCst), uploads + 2);
     let (st, confirmed) = video(a, uploaded, json!({"extension": true})).await;
     assert_eq!(st, 200, "{confirmed}");
+    set_media(json!({"video": true}));
     for (key, body) in [
         (b, view.clone()),
         (a, metadata("https://blob.invalid/other")),
@@ -1403,7 +1476,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         ),
         "a re-bound slot must not receive the old login's files"
     );
-    assert_eq!(video(a, "ps/mcp", view).await.0, 200);
+    assert_eq!(video(a, "ps/mcp", view.clone()).await.0, 200);
     assert_eq!(reference("file_audio_1").await.0, 200);
 
     // C3b) An ID this key has no record of may be another key's file whose record was lost, so no
@@ -1629,6 +1702,15 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         .oneshot(
             Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
                 .header("x-api-key", "sk-tenant-a")
+                // Raw UTF-8: this route forwards the header without decoding it first.
+                .header(
+                    "x-codex-turn-metadata",
+                    HeaderValue::from_bytes(
+                        r#"{"sandbox":"none","workspaces":{"/srv/主仓":{"has_changes":true}}}"#
+                            .as_bytes(),
+                    )
+                    .unwrap(),
+                )
                 .header(header::CONTENT_TYPE, "application/sdp")
                 .body(Body::from("v=0\r\ns=offer\r\n"))
                 .unwrap(),
@@ -1682,6 +1764,24 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(st_xsb, StatusCode::FORBIDDEN, "{body_xsb}");
     assert_eq!(body_xsb["error"]["code"], "realtime_call_forbidden");
     assert_eq!(realtime_sideband_hits.load(Ordering::SeqCst), 0);
+
+    // With voice calls off no new call starts; the open one keeps its sideband and can hang up.
+    set_media(json!({"live": false}));
+    let new_call = || {
+        app.clone().oneshot(
+            Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::CONTENT_TYPE, "application/sdp")
+                .body(Body::from("v=0\r\ns=offer\r\n"))
+                .unwrap(),
+        )
+    };
+    let (st, _, body) = resp_json_and_status(new_call().await.unwrap()).await;
+    assert_eq!(
+        (st, &body["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("codex_live_disabled"))
+    );
+    assert_eq!(realtime_create_hits.load(Ordering::SeqCst), 1);
 
     // Real TCP server for full bidirectional WebSocket relay over `/v1/realtime?call_id=rtc_e2e_1`
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1776,6 +1876,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(hang_after_410.status(), StatusCode::NOT_FOUND);
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
 
+    set_media(json!({"live": true}));
     // Create second call -> hangup succeeds with bound account & binding_generation -> clears registry!
     let create2 = app
         .clone()
@@ -1793,6 +1894,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         create2.headers().get("x-kin-realtime-call-id").unwrap(),
         "rtc_e2e_2"
     );
+    set_media(json!({"live": false}));
     let hang_ok = app
         .clone()
         .oneshot(
@@ -1812,6 +1914,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     );
     // Repeat hangup -> already evicted, returns 404 with zero additional kernel hits!
     let hang_again = app
+        .clone()
         .oneshot(
             Request::post("/v1/realtime/calls/rtc_e2e_2/hangup")
                 .header("x-api-key", "sk-tenant-a")
@@ -1822,6 +1925,89 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         .unwrap();
     assert_eq!(hang_again.status(), StatusCode::NOT_FOUND);
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 1);
+
+    // Key isolation covers call create, its sideband and the video tools' `_meta`.
+    for isolated in [false, true] {
+        *slots.routing.lock().unwrap() = Arc::new(RoutingSnapshot {
+            raw: json!({"codex": {"session_isolation_by_key": isolated}}),
+            ..Default::default()
+        });
+        realtime_sessions.lock().unwrap().clear();
+        let mut sessions = Vec::new();
+        // A sideband either belongs to the call its client just created and repeats that
+        // client's session, or joins an existing call and names it by its upstream ID.
+        for (key, existing) in [(a, false), (a, true), (b, false), (b, true)] {
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                        .header("x-api-key", key)
+                        .header("session-id", "fixed-session")
+                        .header("x-session-id", "fixed-session")
+                        .header("voice-session-id", "fixed-voice")
+                        .header(header::CONTENT_TYPE, "application/sdp")
+                        .body(Body::from("v=0\r\ns=offer\r\n"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED);
+            let call = created.headers()["x-kin-realtime-call-id"]
+                .to_str()
+                .unwrap();
+            let (uri, x_session) = if existing {
+                (format!("/v1/realtime?call_id={call}"), call)
+            } else {
+                (format!("/v1/realtime/calls/{call}"), "fixed-session")
+            };
+            let sideband = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("x-api-key", key)
+                        .header("session-id", "fixed-session")
+                        .header("x-session-id", x_session)
+                        .header("voice-session-id", "fixed-voice")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::CONNECTION, "Upgrade")
+                        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header(header::SEC_WEBSOCKET_VERSION, "13")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sideband.status(), StatusCode::GONE);
+            let sent = std::mem::take(&mut *realtime_sessions.lock().unwrap());
+            let [create_sent, sideband_sent] = &sent[..] else {
+                panic!("{sent:?}")
+            };
+            assert_eq!(create_sent[0], create_sent[1], "one session, one ID");
+            assert_eq!(create_sent[2].as_deref(), Some("fixed-voice"));
+            if existing {
+                assert_eq!(sideband_sent[0], create_sent[0]);
+                assert_eq!(sideband_sent[1].as_deref(), Some(call));
+                assert_eq!(sideband_sent[2], create_sent[2]);
+            } else {
+                assert_eq!(sideband_sent, create_sent);
+            }
+            sessions.push(create_sent[1].clone().unwrap());
+        }
+        assert_eq!(sessions[0], sessions[1], "one key keeps its session");
+        assert_eq!(sessions[2], sessions[3], "one key keeps its session");
+        assert_eq!(sessions[0] != sessions[2], isolated);
+        assert_eq!(sessions[0] == "fixed-session", !isolated);
+
+        assert_eq!(video(a, "files", create("clip.mp4")).await.0, 200);
+        assert_eq!(video(a, uploaded, json!({})).await.0, 200);
+        let mut call = view.clone();
+        call["params"]["_meta"] = json!({"threadId": "fixed-thread"});
+        let (st, reply) = video(a, "ps/mcp", call).await;
+        assert_eq!(st, 200, "{reply}");
+        let forwarded = video_ops.lock().unwrap().last().unwrap().2.to_string();
+        assert!(forwarded.contains("threadId"), "{forwarded}");
+        assert_eq!(forwarded.contains("fixed-thread"), !isolated, "{forwarded}");
+    }
 
     gw_task.abort();
     kernel_srv.abort();
@@ -1841,6 +2027,7 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
     fs::create_dir_all(&run_dir).unwrap();
     let routing_path = tmp.path.join("routing.json");
     fs::write(&routing_path, r#"{"websocket":{"enabled":true}}"#).unwrap();
+    let routing_live = routing_path.clone();
 
     // Mock UDS Codex kernel: normal turns complete immediately, turns with "HOLD_STREAM" hold
     // open so we can exercise mid-stream `response.interrupt` cancellation and queue overflow (32).
@@ -2165,6 +2352,70 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         .await
         .expect("timed out waiting for 1008 close");
         assert_eq!(close_code, 1008);
+        gw_task.abort();
+    }
+
+    // 4. Workspace metadata in the upgrade header and in the frame. The switch is read again on
+    //    every turn, so a saved setting reaches a connection that is already open.
+    {
+        let turn = json!({"sandbox": "none", "workspaces": {"/srv/secret-repo": {
+            "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+            "latest_git_commit_hash": "c0ffee",
+            "has_changes": true
+        }}})
+        .to_string();
+        let (gw_task, mut tcp) = open_raw_responses_ws_with_headers(
+            ws_state.clone(),
+            &raw_key,
+            &format!("x-codex-turn-metadata: {turn}\r\n"),
+        )
+        .await;
+        let fleet = Arc::clone(&ws_state.dataplane.as_ref().unwrap().fleet_store);
+        for enabled in [false, true] {
+            let routing = json!({
+                "websocket": {"enabled": true},
+                "codex": {
+                    "client_features": {"enabled": true},
+                    "workspace_privacy": {"enabled": enabled}
+                }
+            });
+            fs::write(&routing_live, routing.to_string()).unwrap();
+            fleet.reload_routing_now();
+            rfc6455_write_masked_text(
+                &mut tcp,
+                &json!({
+                    "type": "response.create", "model": "gpt-5.4", "input": "workspace turn",
+                    "client_metadata": {"x-codex-turn-metadata": turn}
+                })
+                .to_string(),
+            )
+            .await;
+            loop {
+                let v: Value =
+                    serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                assert_ne!(v["type"], "error", "{v}");
+                if v["type"] == "response.completed" {
+                    break;
+                }
+            }
+            let bodies = captured_bodies.lock().unwrap();
+            let sent = bodies.last().unwrap();
+            for copy in [
+                &sent["headers"]["x-codex-turn-metadata"],
+                &sent["body"]["client_metadata"]["x-codex-turn-metadata"],
+            ] {
+                let copy = copy.as_str().unwrap();
+                assert!(copy.contains("sandbox"));
+                for field in [
+                    "workspaces",
+                    "secret-repo",
+                    "latest_git_commit_hash",
+                    "has_changes",
+                ] {
+                    assert_eq!(copy.contains(field), !enabled, "{field}: {copy}");
+                }
+            }
+        }
         gw_task.abort();
     }
 

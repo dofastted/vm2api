@@ -361,6 +361,55 @@ pub(super) async fn record_usage_and_billing_standalone(
     .await;
 }
 
+fn is_notable_gemini_lineage_telemetry(tel: &Value) -> bool {
+    let Some(obj) = tel.as_object() else {
+        return false;
+    };
+    obj.get("retry_salt").is_some_and(|v| !v.is_null())
+        || obj
+            .get("trailing_tool_ids_isolated")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        || obj
+            .get("continuation_source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "partial_mismatch")
+        || obj
+            .get("lineage_branched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("fresh_branch_cold_seed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("slot_switched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("hop1_state_mismatch_error")
+            .is_some_and(|v| !v.is_null())
+}
+
+fn merge_notable_gemini_lineage_telemetry(
+    existing: Option<String>,
+    diagnostics: &AttemptDiagnostics,
+) -> Option<String> {
+    let Some(tel) = diagnostics.error_details.get("gemini_lineage_telemetry") else {
+        return existing;
+    };
+    if !is_notable_gemini_lineage_telemetry(tel) {
+        return existing;
+    }
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_usage_and_billing_impl(
     engine: Option<&scheduler_core::SchedulerEngine>,
@@ -591,10 +640,12 @@ pub(super) async fn record_usage_and_billing_impl(
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
                 error_message: meta.error_message,
-                error_details: meta
-                    .codex_degradation
-                    .as_ref()
-                    .and_then(|obs| obs.merge_into_error_details_json(None)),
+                error_details: merge_notable_gemini_lineage_telemetry(
+                    meta.codex_degradation
+                        .as_ref()
+                        .and_then(|obs| obs.merge_into_error_details_json(None)),
+                    &meta.diagnostics,
+                ),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
                 cache_read_tokens: cache_read as i64,
@@ -1339,10 +1390,8 @@ impl FailoverRunner {
         rendered: &RenderedClientResponse,
         pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
+        block_details: Option<&Value>,
     ) {
-        if log_cfg.is_off() {
-            return;
-        }
         let (via, final_state, stop_reason) = match err_code {
             "refusal_guard" => {
                 let state = if is_session_block_refusal_message(err_message) {
@@ -1378,6 +1427,54 @@ impl FailoverRunner {
             }
             _ => ("pre-dispatch", "rejected", None),
         };
+        let mut details_map = serde_json::Map::new();
+        if let Some(obj) = block_details.and_then(Value::as_object) {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    details_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(sid) = gemini_ban_session_id.filter(|s| s.starts_with("gemfp_")) {
+            details_map.insert("ban_session_id".to_owned(), Value::String(sid.to_owned()));
+        }
+        details_map
+            .entry("blocked_by".to_owned())
+            .or_insert_with(|| Value::String(final_state.to_owned()));
+        details_map
+            .entry("error_code".to_owned())
+            .or_insert_with(|| Value::String(err_code.to_owned()));
+        if let Some(sid) = effective_pre_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details_map
+                .entry("session_id".to_owned())
+                .or_insert_with(|| Value::String(sid.to_owned()));
+        }
+        if let Some(did) = effective_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            details_map
+                .entry("device_id".to_owned())
+                .or_insert_with(|| Value::String(did.to_owned()));
+        }
+        let details_json_str = Value::Object(details_map).to_string();
+        tracing::warn!(
+            target: "gateway_upstream::risk_block",
+            request_id = %ctx.request_id,
+            http_status = rendered.status.as_u16(),
+            error_code = %err_code,
+            via = %via,
+            final_state = %final_state,
+            session_id = ?effective_pre_session_id,
+            device_id = ?effective_device_id,
+            api_key_id = %ctx.api_key.id,
+            block_details = %details_json_str,
+            message = %err_message,
+            "request blocked by pre-dispatch risk guard"
+        );
+        if log_cfg.is_off() {
+            return;
+        }
         let now_ms = self.engine().now_ms();
         let user_agent = ctx
             .headers
@@ -1385,9 +1482,7 @@ impl FailoverRunner {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let reasoning_effort = reasoning_effort_of_inbound(inbound_body_json).map(str::to_owned);
-        let error_details = gemini_ban_session_id
-            .filter(|s| s.starts_with("gemfp_"))
-            .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
+        let error_details = Some(details_json_str);
         let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
             .then(|| "blocked".to_owned());
         let mut row = UsageLogRow {
@@ -1702,6 +1797,13 @@ impl FailoverRunner {
                 "ban_session_id".to_owned(),
                 serde_json::json!(principal.session_id.as_deref()),
             );
+            if let Some(val) = log_ctx
+                .diagnostics
+                .error_details
+                .get("gemini_lineage_telemetry")
+            {
+                details_map.insert("gemini_lineage_telemetry".to_owned(), val.clone());
+            }
             insert_gemini_429_flavour_details(
                 &mut details_map,
                 http_status,

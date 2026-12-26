@@ -28,7 +28,7 @@ pub struct Facts {
     /// The exit's helper (`egressListening(projectRoot, proxy.id)`: `{ ok, reason, pending }`), or
     /// the local row's masquerade network (`localEgressStatus(proxy)`: `{ ok }` / null).
     pub egress: Value,
-    /// File name of the resolved exit helper program (`kin-proxy`, or Go `kin-egress`).
+    /// File name of the resolved exit helper program (`kin-proxy`, or a custom program).
     pub egress_bin: String,
     /// `inspectSlotContainer(vm)` (`{ exists, running, restarting, restart_count, status,
     /// exit_code, oom_killed, error, finished_at, log_tail }`).

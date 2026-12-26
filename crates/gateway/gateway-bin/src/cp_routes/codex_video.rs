@@ -25,6 +25,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
     CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
@@ -37,6 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
+use vm2_core::routing::CodexMedia;
 
 const FILES_PATH: &str = "/v1/openai/backend-api/files";
 const MCP_PATH: &str = "/v1/openai/backend-api/ps/mcp";
@@ -82,6 +84,14 @@ fn reject(status: u16, code: &'static str, message: impl Into<String>) -> Respon
 
 fn invalid(message: &'static str) -> Response {
     reject(400, "invalid_request_error", message)
+}
+
+pub(super) fn video_disabled() -> Response {
+    reject(
+        403,
+        "codex_video_disabled",
+        "Codex video is disabled by the administrator",
+    )
 }
 
 /// Unknown, expired and foreign files share one answer so IDs cannot be probed.
@@ -182,6 +192,11 @@ async fn handle_inner(
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
     }
+    // Confirming only finishes an upload that was created while video was still on.
+    if !matches!(route, CodexVideoRoute::Confirm(_)) && !CodexMedia::of(&routing.raw["codex"]).video
+    {
+        return Err(video_disabled());
+    }
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms = cfg.total_retry_deadline_ms.max(1);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
@@ -266,6 +281,12 @@ async fn handle_inner(
                     return Err(unavailable());
                 }
                 file = Some(owned);
+            }
+            if let Some(scope) =
+                CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
+                && let Some(meta) = body.pointer_mut("/params/_meta")
+            {
+                scope.metadata(meta);
             }
             ("video_mcp", CODEX_CAP_VIDEO_MCP)
         }

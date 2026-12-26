@@ -38,6 +38,7 @@ export function vmSchedulableProps(vm: Vm) {
     vmId: vm.id,
     isGemini: Boolean(vm.gemini),
     disabled:
+      Boolean(vm.siwc) ||
       vm.gemini?.auth_state === 'disabled' ||
       vm.gemini?.auth_method === 'api_key',
     // 二态口径：available（含受限）开关为开；unavailable 中 off/unschedulable 为关。

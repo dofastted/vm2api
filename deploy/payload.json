@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.22-codex-kernel-0.5.25",
+  "release": "payload-2026.12.26-codex-kernel-0.5.26",
   "crag_release": "payload-2026.12.25-crag-6.0.46",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -53,14 +53,14 @@
     {
       "path": "bin/kin-kernel",
       "asset": "kin-kernel",
-      "size": 13283576,
-      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
+      "size": 13249472,
+      "sha256": "4367fa76b29f5a477553aa538b007d65a8cd25077951e2b050993c3f461be429"
     },
     {
       "path": "bin/kin-codex-kernel",
       "asset": "kin-codex-kernel",
-      "size": 17155536,
-      "sha256": "7220bce5fac8d564cc60ddb1f333d93bfe932c4c49b40b0def8e9e8f7e4b14e7"
+      "size": 17693208,
+      "sha256": "406dec8d922459c42e118e5427c8afdf060618478684cbc1482613e1dfac02c1"
     },
     {
       "path": "bin/kin-oauth-auth",
@@ -75,22 +75,10 @@
       "sha256": "c7cf82e42f932353c5f6bd1396b8a524a3b27f02bcd07c9b87c9b024ead4bf45"
     },
     {
-      "path": "bin/kin-worker",
-      "asset": "kin-worker",
-      "size": 16850365,
-      "sha256": "d111d1342cf05af6182ccd0519b74aa7d71a97f63c2d3e3d58aa50c9bb624393"
-    },
-    {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 9542001,
-      "sha256": "f520e4c007c372febd6506ff0d0687f03bbc0be423da2df498fae667c8f49182"
-    },
-    {
-      "path": "bin/kin-slot-gate",
-      "asset": "kin-slot-gate",
-      "size": 8498145,
-      "sha256": "855dba38128b2cde23724e949ead13a19e146d49fce5cb6cf2db22624e71943d"
+      "size": 7005128,
+      "sha256": "8092dbaffc5b245cd2bab185e6d62c0a87521e19689370b36455c340367468ee"
     },
     {
       "path": "share/wrap-cli/cli-node",
@@ -101,8 +89,8 @@
     {
       "path": "share/wrap-cli/kin-kernel.bin",
       "asset": "kin-kernel",
-      "size": 13283576,
-      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
+      "size": 13249472,
+      "sha256": "4367fa76b29f5a477553aa538b007d65a8cd25077951e2b050993c3f461be429"
     },
     {
       "path": "share/wrap-cli/glibc239/ld-linux-x86-64.so.2",

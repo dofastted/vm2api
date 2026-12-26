@@ -7,6 +7,7 @@ use gateway_ir::{FlatBlock, FlatMedia, FlatRole, MediaKind, MediaSource, Normali
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Maximum reading budget (in gateway-estimated tokens) sent to Stage 3 JEV classifiers.
@@ -15,7 +16,6 @@ pub const JEV_MAX_READING_TOKENS: usize = 8_000;
 const MAX_ATTACHMENT_DECODED_BYTES: usize = 512 * 1024;
 
 const REMINDER_OPEN_PREFIX: &str = "<system-reminder";
-const REMINDER_CLOSE: &str = "</system-reminder>";
 const REMINDER_CLOSE_PREFIX: &str = "</system-reminder";
 const MIN_RUN: usize = 32;
 const MAX_RUN: usize = 64 * 1024;
@@ -88,14 +88,19 @@ fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
         .find_map(|(i, _)| starts_with_ignore_ascii_case(&haystack[i..], needle).then_some(i))
 }
 
-fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option<&str>)> {
+/// Length and optional hex ID of the tag at `idx`, which starts with `prefix`.
+fn parse_reminder_tag<'a>(
+    text: &'a str,
+    idx: usize,
+    prefix: &str,
+) -> Option<(usize, Option<&'a str>)> {
     let bytes = text.as_bytes();
-    let after_prefix = open_idx + REMINDER_OPEN_PREFIX.len();
+    let after_prefix = idx + prefix.len();
     if after_prefix >= bytes.len() {
         return None;
     }
     if bytes[after_prefix] == b'>' {
-        return Some((REMINDER_OPEN_PREFIX.len() + 1, None));
+        return Some((prefix.len() + 1, None));
     }
     if !bytes[after_prefix].is_ascii_whitespace() {
         return None;
@@ -119,34 +124,23 @@ fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option
     if hex_end + 1 >= bytes.len() || bytes[hex_end] != b'"' || bytes[hex_end + 1] != b'>' {
         return None;
     }
-    Some((hex_end + 2 - open_idx, Some(&text[hex_start..hex_end])))
+    Some((hex_end + 2 - idx, Some(&text[hex_start..hex_end])))
 }
 
-fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option<(usize, usize)> {
-    let bytes = after.as_bytes();
-    let id_len = expected_hex_id.len();
-    let mut offset = 0usize;
-    while let Some(rel) = find_reminder_tag(&after[offset..], REMINDER_CLOSE_PREFIX) {
-        let pos = offset + rel;
-        let mut i = pos + REMINDER_CLOSE_PREFIX.len();
-        if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i + 4 + id_len + 2 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"id=\"") {
-                let id_start = i + 4;
-                let id_end = id_start + id_len;
-                if bytes[id_end] == b'"'
-                    && bytes[id_end + 1] == b'>'
-                    && after[id_start..id_end].eq_ignore_ascii_case(expected_hex_id)
-                {
-                    return Some((pos, id_end + 2 - pos));
-                }
-            }
+/// `(start, len)` of every closing tag, by lowercase ID (empty for a plain one). Collected once:
+/// searching ahead from each opener is quadratic when the openers have no match.
+fn reminder_closes(text: &str) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut closes: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut from = 0usize;
+    while let Some(rel) = find_reminder_tag(&text[from..], REMINDER_CLOSE_PREFIX) {
+        let pos = from + rel;
+        if let Some((len, id)) = parse_reminder_tag(text, pos, REMINDER_CLOSE_PREFIX) {
+            let id = id.unwrap_or_default().to_ascii_lowercase();
+            closes.entry(id).or_default().push((pos, len));
         }
-        offset = pos + REMINDER_CLOSE_PREFIX.len();
+        from = pos + REMINDER_CLOSE_PREFIX.len();
     }
-    None
+    closes
 }
 
 /// Drop closed `<system-reminder>...</system-reminder>` and CC `2.1.337+` paired hex-ID
@@ -156,40 +150,32 @@ pub fn strip_reminders(text: &str) -> String {
     if find_reminder_tag(text, REMINDER_OPEN_PREFIX).is_none() {
         return text.to_owned();
     }
-    let mut rest = text;
+    let closes = reminder_closes(text);
+    let mut pos = 0usize;
     let mut out = String::with_capacity(text.len());
     let mut saw_valid_open = false;
-    loop {
-        let Some(open) = find_reminder_tag(rest, REMINDER_OPEN_PREFIX) else {
-            out.push_str(rest);
-            break;
-        };
-        let Some((open_len, hex_id)) = parse_reminder_open_tag(rest, open) else {
-            let step = open + REMINDER_OPEN_PREFIX.len();
-            out.push_str(&rest[..step]);
-            rest = &rest[step..];
+    while let Some(rel) = find_reminder_tag(&text[pos..], REMINDER_OPEN_PREFIX) {
+        let open = pos + rel;
+        let Some((open_len, id)) = parse_reminder_tag(text, open, REMINDER_OPEN_PREFIX) else {
+            let after = open + REMINDER_OPEN_PREFIX.len();
+            out.push_str(&text[pos..after]);
+            pos = after;
             continue;
         };
         saw_valid_open = true;
-        let after = &rest[open + open_len..];
-        if let Some(expected_id) = hex_id {
-            if let Some((close_off, close_len)) =
-                find_matching_id_reminder_close(after, expected_id)
-            {
-                out.push_str(&rest[..open]);
-                rest = &after[close_off + close_len..];
-            } else {
-                out.push_str(&rest[..open + open_len]);
-                rest = after;
-            }
-        } else if let Some(close) = find_reminder_tag(after, REMINDER_CLOSE) {
-            out.push_str(&rest[..open]);
-            rest = &after[close + REMINDER_CLOSE.len()..];
+        let after = open + open_len;
+        let close = closes
+            .get(&id.unwrap_or_default().to_ascii_lowercase())
+            .and_then(|at| at.get(at.partition_point(|&(start, _)| start < after)));
+        if let Some(&(start, len)) = close {
+            out.push_str(&text[pos..open]);
+            pos = start + len;
         } else {
-            out.push_str(&rest[..open + open_len]);
-            rest = after;
+            out.push_str(&text[pos..after]);
+            pos = after;
         }
     }
+    out.push_str(&text[pos..]);
     if saw_valid_open {
         out.trim().to_owned()
     } else {
@@ -1345,6 +1331,48 @@ mod tests {
     use super::*;
     use gateway_ir::{RoutingFacts, SystemDirective};
     use serde_json::json;
+
+    #[test]
+    fn reminder_pairs_match_across_unclosed_openers_and_cut_tags() {
+        const A: &str = "0123456789abcdef";
+        const B: &str = "fedcba9876543210";
+        let open = |id: &str| format!("<system-reminder id=\"{id}\">");
+        let close = |id: &str| format!("</system-reminder id=\"{id}\">");
+        // Clipping can end a text right after the quote of a closing tag.
+        let cut = format!("{}x</system-reminder id=\"{A}\"", open(A));
+        let unclosed = "<system-reminder>".repeat(60_000);
+        for (text, expected) in [
+            // An unmatched ID stays literal and does not hide the pair after it.
+            (
+                format!("{}a{}b{}c", open(B), open(A), close(&A.to_uppercase())),
+                format!("{}ac", open(B)),
+            ),
+            // A closing tag before its opener does not count; a repeated ID pairs forward.
+            (
+                format!(
+                    "{}{}a{}b{}c{}d",
+                    close(A),
+                    open(A),
+                    close(A),
+                    open(A),
+                    close(A)
+                ),
+                format!("{}bd", close(A)),
+            ),
+            // Plain and ID tags never close each other.
+            (
+                format!("<system-reminder>a{}b</system-reminder>c", close(A)),
+                "c".to_owned(),
+            ),
+            (cut.clone(), cut),
+            (unclosed.clone(), unclosed),
+        ] {
+            assert_eq!(strip_reminders(&text), expected);
+            let units = vm2_jscompat::string::w(&text);
+            let stripped = vm2_review::prepare::strip_reminders(&units);
+            assert_eq!(vm2_jscompat::string::lossy(&stripped), expected);
+        }
+    }
 
     #[test]
     fn long_reminder_search_preserves_unicode_and_mixed_case_offsets() {

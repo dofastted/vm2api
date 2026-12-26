@@ -168,6 +168,7 @@ impl SchedulerEngine {
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
+            daily_image_account_key: slot.daily_image_account_key,
             account_key: slot.account_key,
             is_ephemeral_probe: req.is_ephemeral_probe,
             is_probe_one: slot.is_probe_one,
@@ -304,12 +305,32 @@ impl SchedulerEngine {
     /// bindings, committing daily session reservation, updating O(1) recent-session cache,
     /// and clearing Sink/failures.
     pub fn commit(&self, req: CommitRequest) -> CommitResponse {
-        self.commit_with_hook(req, || {})
+        self.commit_with_hook_and_images(req, None, || {})
     }
 
+    /// Commit a lease while explicitly specifying the actual generated image count
+    /// (`Some(0)` releases the pending image reservation without charging the daily budget).
+    pub fn commit_with_images(
+        &self,
+        lease_id: scheduler_proto::LeaseId,
+        committed_images: Option<u32>,
+    ) -> CommitResponse {
+        self.commit_with_hook_and_images(CommitRequest { lease_id }, committed_images, || {})
+    }
+
+    #[cfg(test)]
     pub(super) fn commit_with_hook(
         &self,
         req: CommitRequest,
+        before_publish: impl FnOnce(),
+    ) -> CommitResponse {
+        self.commit_with_hook_and_images(req, None, before_publish)
+    }
+
+    fn commit_with_hook_and_images(
+        &self,
+        req: CommitRequest,
+        committed_images: Option<u32>,
         before_publish: impl FnOnce(),
     ) -> CommitResponse {
         let now = self.now_ms();
@@ -394,6 +415,22 @@ impl SchedulerEngine {
                     self.delta_ring.record_daily_session_creation(dto);
                 }
             }
+        }
+
+        if let Some(acc_key) = lease_snapshot.daily_image_account_key.as_ref() {
+            let tz = snap
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
+                .unwrap_or("UTC");
+            self.daily_image_ledger.commit(
+                acc_key,
+                &lease_snapshot.lease_id,
+                committed_images,
+                tz,
+                now,
+            );
         }
 
         if !lease_snapshot.is_ephemeral_probe
@@ -730,6 +767,9 @@ impl SchedulerEngine {
             if let Some(acc_key) = lease.daily_account_key.as_deref() {
                 self.daily_ledger.rollback(acc_key, &lease.lease_id);
             }
+            if let Some(acc_key) = lease.daily_image_account_key.as_deref() {
+                self.daily_image_ledger.rollback(acc_key, &lease.lease_id);
+            }
         }
 
         // Record failed probe timestamp before clearing `probe_in_flight` so concurrent
@@ -805,6 +845,9 @@ impl SchedulerEngine {
         if !lease.committed {
             if let Some(acc_key) = lease.daily_account_key.as_deref() {
                 self.daily_ledger.rollback(acc_key, &lease.lease_id);
+            }
+            if let Some(acc_key) = lease.daily_image_account_key.as_deref() {
+                self.daily_image_ledger.rollback(acc_key, &lease.lease_id);
             }
         }
 
@@ -888,7 +931,11 @@ impl SchedulerEngine {
                 .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
-                && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
+                && failure.is_some_and(|f| {
+                    // A slot that is only parked keeps its sticky pins.
+                    !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
+                });
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -911,6 +958,7 @@ impl SchedulerEngine {
                     if matches!(verdict, FailureVerdict::Recorded)
                         && !stale_rotation_401
                         && !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }

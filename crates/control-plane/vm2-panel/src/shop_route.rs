@@ -18,7 +18,7 @@ static ORDER_PATH: LazyLock<Regex> = LazyLock::new(|| {
 
 static GEMINI_ORDER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^/api/panel/gemini/crag-shop/orders/([^/]+)(/(?:claim|resume|cancel|apply-renewal))?$",
+        r"^/api/panel/gemini/crag-shop/orders/([^/]+)(/(?:claim|resume|cancel|apply-renewal|retry-activation))?$",
     )
     .expect("gemini order path regex")
 });
@@ -83,6 +83,9 @@ pub fn crag_shop_route(method: &str, pathname: &str) -> Option<&'static str> {
     }
     if !device && method == "GET" && rest == Some("/activation-targets") {
         return Some("activation-targets");
+    }
+    if !device && method == "GET" && rest == Some("/slots") {
+        return Some("slots");
     }
     if method == "POST" && rest == Some("/quote") {
         return Some("quote");

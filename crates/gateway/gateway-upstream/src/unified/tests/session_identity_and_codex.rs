@@ -1760,8 +1760,8 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
             log[2].1
         );
         assert!(
-            !log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-            "Anthropic default policy must also strip ant-b's own verified signature: {}",
+            log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+            "Anthropic default policy (inbound=true, on_switch=false) must preserve ant-b's own verified signature on post-switch Turn 3 while stripping residual unknown signatures: {}",
             log[2].1
         );
     }
@@ -2494,6 +2494,258 @@ fn codex_two_slot_runner_with_routing(
     (runner, api_key, gate.bans.clone())
 }
 
+const ISOLATION_IDS: [&str; 3] = [
+    "019a5f3c-1d2e-7abc-8def-0123456789ab",
+    "019a5f3c-1d2e-7abc-8def-0123456789ac",
+    "019a5f3c-1d2e-7abc-8def-0123456789ad",
+];
+
+/// Sends two turns of one fixed client session under `key` through a fresh runner and returns
+/// what the serving account received. `switch` makes the first account answer 429.
+async fn codex_isolation_turns(
+    key: &str,
+    isolation: Option<bool>,
+    mode: &str,
+    official: bool,
+    switch: bool,
+    cache_key: bool,
+    ws: bool,
+) -> Vec<(BTreeMap<String, String>, Value)> {
+    use http_body_util::{BodyExt, Full};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&seen);
+    let (ok_url, ok_srv) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&capture);
+        async move {
+            let headers = req
+                .headers()
+                .iter()
+                .filter(|(k, _)| *k != http::header::HOST)
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+                .collect::<BTreeMap<_, _>>();
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let turn = {
+                let mut seen = seen.lock().unwrap();
+                seen.push((headers, serde_json::from_slice::<Value>(&bytes).unwrap()));
+                seen.len()
+            };
+            let id = format!("resp_isolation_{turn}");
+            let sse = [
+                json!({"type": "response.created", "response": {
+                    "id": id, "status": "in_progress", "model": "gpt-5.4"
+                }}),
+                json!({"type": "response.output_item.done", "item": {
+                    "id": format!("msg_{turn}"), "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK"}]
+                }}),
+                json!({"type": "response.completed", "response": {
+                    "id": id, "status": "completed",
+                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                }}),
+            ]
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .concat();
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(sse)))
+                .unwrap()
+        }
+    })
+    .await;
+    let (limited_url, limited_srv) = spawn_qa_mock_server(|_| async {
+        http::Response::builder()
+            .status(429)
+            .header("content-type", "application/json")
+            .header("retry-after", "30")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let mut codex = json!({"upstream_transport": "http", "client_features": {"enabled": true}});
+    if let Some(on) = isolation {
+        codex["session_isolation_by_key"] = json!(on);
+    }
+    let (runner, mut api_key, _) = codex_two_slot_runner_with_routing(
+        if switch { limited_url } else { ok_url.clone() },
+        ok_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 3},
+            "pool": {"session_affinity_first": true},
+            "sticky": {"outbound_session": mode},
+            "vendors": {"openai": {"session": {"outbound_session": mode}}},
+            "codex": codex,
+        }),
+    );
+    api_key.id = key.into();
+
+    let [session, thread, parent] = ISOLATION_IDS;
+    let window = format!("{thread}:2");
+    let turn_metadata = json!({
+        "session_id": session, "thread_id": thread, "window_id": window, "turn_id": "turn-1"
+    })
+    .to_string();
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("session-id", session),
+        ("thread-id", thread),
+        ("x-client-request-id", thread),
+        ("x-codex-window-id", &window),
+        ("x-codex-parent-thread-id", parent),
+        ("x-codex-turn-metadata", &turn_metadata),
+    ] {
+        headers.insert(name, HeaderValue::from_str(value).unwrap());
+    }
+    if official {
+        headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.180.0 (Debian 12.0.0; x86_64) xterm-256color"),
+        );
+    }
+    for turn in 1..=2 {
+        let mut body = json!({
+            "model": "gpt-5.4", "stream": true, "instructions": "Be brief.",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": format!("Keep this conversation open, turn {turn}.")}
+            ]}],
+            "client_metadata": {
+                "session_id": session, "thread_id": thread, "x-codex-window-id": window,
+                "x-codex-turn-metadata": turn_metadata
+            }
+        });
+        if cache_key {
+            body["prompt_cache_key"] = json!(session);
+        } else if turn == 2 {
+            body["previous_response_id"] = json!("resp_isolation_1");
+        }
+        if ws {
+            body["type"] = json!("response.create");
+        }
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: format!("req-isolation-{turn}").into(),
+                endpoint_kind: if ws {
+                    InboundEndpointKind::OpenAiResponsesWs
+                } else {
+                    InboundEndpointKind::OpenAiResponsesHttp
+                },
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                headers: headers.clone(),
+                raw_body: Bytes::from(body.to_string()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream) = outcome else {
+            panic!(
+                "key={key} isolation={isolation:?} mode={mode} official={official} switch={switch} \
+                 cache_key={cache_key} turn={turn}: {outcome:?}"
+            )
+        };
+        while stream.body_rx.recv().await.is_some() {}
+    }
+    ok_srv.abort();
+    limited_srv.abort();
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen.len(), 2);
+    seen
+}
+
+#[tokio::test]
+async fn codex_key_isolation_separates_one_client_session_between_keys() {
+    let session_headers = |headers: &BTreeMap<String, String>| {
+        [
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "x-codex-window-id",
+            "x-codex-parent-thread-id",
+            "x-codex-turn-metadata",
+        ]
+        .map(|name| headers.get(name).cloned())
+        // After an account switch the turn metadata carries no session field.
+        .map(|value| value.filter(|v| !v.starts_with('{') || v.contains("session_id")))
+    };
+    for mode in ["rebuild", "passthrough"] {
+        for official in [true, false] {
+            for (switch, cache_key, ws) in [
+                (false, true, false),
+                (false, false, false),
+                (true, true, false),
+                (false, true, true),
+                (false, false, true),
+            ] {
+                let case = format!(
+                    "mode={mode} official={official} switch={switch} cache_key={cache_key} ws={ws}"
+                );
+                let run =
+                    |key, on| codex_isolation_turns(key, on, mode, official, switch, cache_key, ws);
+                let a = run("key-a", Some(true)).await;
+                let b = run("key-b", Some(true)).await;
+                let (a_ids, b_ids) = (session_headers(&a[0].0), session_headers(&b[0].0));
+                for (a, b) in a_ids.iter().zip(&b_ids) {
+                    assert!(a.is_none() || a != b, "{case}: {a:?}");
+                }
+                if !switch {
+                    assert!(
+                        a[0].1["client_metadata"]["session_id"].is_string(),
+                        "{case}"
+                    );
+                }
+                assert!(uuid::Uuid::parse_str(a_ids[0].as_deref().unwrap()).is_ok());
+                assert_ne!(
+                    a[0].1["prompt_cache_key"], b[0].1["prompt_cache_key"],
+                    "{case}"
+                );
+                for (headers, body) in a.iter().chain(&b) {
+                    let sent = format!("{headers:?}{body}");
+                    for raw in ISOLATION_IDS {
+                        assert!(!sent.contains(raw), "{case}: {raw} reached {sent}");
+                    }
+                }
+                // The second turn of a switched run starts on the other account directly.
+                if !switch {
+                    assert_eq!(a_ids, session_headers(&a[1].0), "{case}");
+                    assert_eq!(
+                        a[0].1["prompt_cache_key"], a[1].1["prompt_cache_key"],
+                        "{case}"
+                    );
+                    for name in ["session_id", "thread_id", "x-codex-window-id"] {
+                        assert_eq!(
+                            a[0].1["client_metadata"][name], a[1].1["client_metadata"][name],
+                            "{case}: {name}"
+                        );
+                    }
+                }
+
+                let off = run("key-a", Some(false)).await;
+                assert_eq!(off, run("key-a", None).await, "{case}");
+                if official && mode == "passthrough" && !switch && cache_key {
+                    let [session, thread, parent] = ISOLATION_IDS;
+                    let (headers, body) = &off[0];
+                    assert_eq!(headers["session-id"], session);
+                    assert_eq!(headers["thread-id"], thread);
+                    assert_eq!(headers["x-codex-parent-thread-id"], parent);
+                    assert_eq!(body["prompt_cache_key"], session);
+                    assert_eq!(off, run("key-b", Some(false)).await, "{case}");
+                }
+            }
+        }
+    }
+}
+
 fn codex_audio_request(
     api_key: &ApiKeyAuthRecord,
     id: &str,
@@ -2531,12 +2783,36 @@ fn codex_audio_request(
 /// parent restored from the owner-checked response, instead of joining the root FIFO.
 #[tokio::test]
 async fn codex_child_continuation_without_markers_restores_the_child_identity() {
+    let shared = codex_child_continuation_cache_keys("ak-a", false).await;
+    let a = codex_child_continuation_cache_keys("ak-a", true).await;
+    let b = codex_child_continuation_cache_keys("ak-b", true).await;
+    for keys in [&shared, &a, &b] {
+        assert_eq!(keys[0], keys[1], "child turns share one cache key");
+        assert_eq!(keys[2], keys[3], "guardian turns share one cache key");
+        assert_eq!(keys[3], keys[4], "guardian turns share one cache key");
+        assert_ne!(keys[0], keys[2]);
+    }
+    for turn in 0..a.len() {
+        assert_ne!(a[turn], b[turn]);
+        assert_ne!(a[turn], shared[turn]);
+    }
+}
+
+/// Runs the child and guardian turns and returns the `prompt_cache_key` sent on each.
+async fn codex_child_continuation_cache_keys(key_id: &str, isolated: bool) -> Vec<Value> {
     use http_body_util::{BodyExt, Full};
-    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&sent);
     let (url, server) = spawn_qa_mock_server(move |req| {
-        let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let sent = Arc::clone(&capture);
         async move {
-            let _ = req.into_body().collect().await;
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let n = {
+                let mut sent = sent.lock().unwrap();
+                sent.push(body["prompt_cache_key"].clone());
+                sent.len()
+            };
             let event = json!({"type":"response.completed",
                 "response":{"id":format!("resp_child_review_{n}"),"status":"completed"}});
             http::Response::builder()
@@ -2548,12 +2824,17 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
         }
     })
     .await;
-    let (runner, key, _) = codex_two_slot_runner(
+    let (runner, mut key, _) = codex_two_slot_runner_with_routing(
         url.clone(),
         url,
         Arc::new(scheduler_core::SystemClock),
-        true,
+        json!({
+            "failover": { "max_account_switches": 3 },
+            "pool": { "keep_pin_on_model_gate": true, "session_affinity_first": true },
+            "codex": { "session_isolation_by_key": isolated }
+        }),
     );
+    key.id = key_id.into();
     let child = "01a296db-eb72-7c32-8437-cdbbcb6f6c5d";
     let turn = |id: &str, kind: InboundEndpointKind, body: Value| {
         let mut headers = HeaderMap::new();
@@ -2649,6 +2930,7 @@ async fn codex_child_continuation_without_markers_restores_the_child_identity() 
         assert_eq!(next.subagent_parent.as_deref(), Some(CODEX_ROOT), "{id}");
     }
     server.abort();
+    std::mem::take(&mut *sent.lock().unwrap())
 }
 
 #[tokio::test]
@@ -4396,7 +4678,10 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         routing: json!({
             "codex": {
                 "upstream_transport": "http",
-                "client_features": { "enabled": true }
+                "client_features": { "enabled": true },
+                // Both off in the first variant and both on in the second.
+                "workspace_privacy": { "enabled": truncate_first },
+                "session_isolation_by_key": truncate_first
             }
         }),
         vms: vec![gateway_store::VmRuntimeRecord {
@@ -4432,6 +4717,11 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         Arc::new(crate::api_direct::ApiDirectClient::default()),
     )));
 
+    let workspaces = json!({"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }});
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
         "x-openai-internal-codex-responses-lite",
@@ -4440,15 +4730,17 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     hdrs.insert("originator", "codex-tui".parse().unwrap());
     hdrs.insert(
         http::header::USER_AGENT,
-        "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+        "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
             .parse()
             .unwrap(),
     );
     hdrs.insert(
         "x-codex-turn-metadata",
-        format!(r#"{{"installation_id":"{down_uuid}","cwd":"/中文路径"}}"#)
-            .parse()
-            .unwrap(),
+        format!(
+            r#"{{"installation_id":"{down_uuid}","session_id":"caller-session","cwd":"/\u4e2d\u6587","workspaces":{workspaces}}}"#
+        )
+        .parse()
+        .unwrap(),
     );
 
     let req_body = serde_json::to_vec(&json!({
@@ -4461,6 +4753,9 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         "parallel_tool_calls": true,
         "client_metadata": {
             "x-codex-installation-id": down_uuid,
+            "x-codex-turn-metadata": json!({
+                "session_id": "caller-session", "workspaces": workspaces
+            }).to_string(),
             "x-openai-subagent": "review"
         },
         "input": [
@@ -4578,12 +4873,36 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     );
     assert_eq!(
         sent_hdrs.get("version").map(String::as_str),
-        Some("0.177.4")
+        Some("0.180.0")
     );
     let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
     assert!(tm_hdr.is_ascii());
     assert!(tm_hdr.contains(slot_uuid));
     assert!(!tm_hdr.contains(down_uuid));
+    // `codex.workspace_privacy` and `codex.session_isolation_by_key` on the real wire, on every
+    // attempt. The checks above show the body is still the native one with both switched on.
+    let scoped = gateway_platform::codex_oauth::CodexKeyScope::from_routing(
+        &json!({"codex": {"session_isolation_by_key": true}}),
+        "ak-astra",
+    )
+    .unwrap()
+    .id("caller-session");
+    for (body, headers) in caps.iter().take(if truncate_first { 2 } else { 1 }) {
+        let nested = body["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap();
+        for turn in [nested, headers["x-codex-turn-metadata"].as_str()] {
+            let turn: Value = serde_json::from_str(turn).unwrap();
+            assert_eq!(turn["installation_id"], slot_uuid);
+            if truncate_first {
+                assert!(turn.get("workspaces").is_none(), "{turn}");
+                assert_eq!(turn["session_id"], scoped);
+            } else {
+                assert_eq!(turn["session_id"], "caller-session");
+                assert_eq!(turn["workspaces"], workspaces);
+            }
+        }
+    }
 
     srv.abort();
 }

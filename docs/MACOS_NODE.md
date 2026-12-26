@@ -1,11 +1,14 @@
 # 实验性 macOS 原生节点（Apple Silicon）
 
+> **主线不支持此功能。** 现在的 Rust 控制面（`kin-gateway`）没有移植 macOS 原生节点，对这类节点会拒绝。本文只描述
+> `legacy-node` 分支（Node 控制面）的行为，作历史参考。
+
 把一台常开的 Apple Silicon Mac（例如 Mac mini）作为集群节点接入，用它的算力和本机网络出口承载槽位。
 账号、调度和用量仍由现有 Linux 控制面管理。节点上不需要 Docker、OrbStack 或 Linux 虚拟机：每个槽位是
 SSH 用户的两个 launchd 服务（kernel 和 telemetry 边车）。
 
 > 前提：槽位里的 `kin-kernel`、`cli-node` 需要 **darwin/arm64** 构建（已退役的 `cc-node` 不再作为必填文件；若目录存在有效 Mach-O `cc-node` 仍会一并兼容携带）。目前发布物只有 linux/amd64，
-> 这两个文件要由维护者另外提供；`kin-worker` 可直接从本仓库交叉编译。必填产物不全时预检会报出缺哪个文件，槽位不会启动。
+> 这两个文件要由维护者另外提供；`kin-worker` 可从 `legacy-node` 分支的 `worker/` 交叉编译。必填产物不全时预检会报出缺哪个文件，槽位不会启动。
 
 ## 准备 Mac
 
@@ -22,7 +25,7 @@ SSH 用户的两个 launchd 服务（kernel 和 telemetry 边车）。
 payload/darwin-arm64/
   kin-kernel   # 维护者提供
   cli-node     # 维护者提供
-  kin-worker   # cd worker && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o ../payload/darwin-arm64/kin-worker ./cmd/kin-worker
+  kin-worker   # 在 legacy-node 分支：cd worker && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o ../payload/darwin-arm64/kin-worker ./cmd/kin-worker
   # cc-node    # 已退役：不再必填；如保留旧版且为有效 Mach-O 会可选一并携带
 ```
 

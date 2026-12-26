@@ -44,6 +44,13 @@ pub use audio::{AudioKind, CUSTOM_AUDIO_ID};
 pub use question::CustomQuestion;
 
 pub const PLUGIN_ID: &str = "openai-degraded";
+pub const MANUAL_RESTRICTION: &str = "manual_pelican_degraded";
+
+/// Whether an administrator holds this slot out of scheduling. Only an administrator lifts it.
+fn is_manual_pelican_hold(rec: &PluginSlotStateRecord) -> bool {
+    rec.restricted && rec.restricted_reason.as_deref() == Some(MANUAL_RESTRICTION)
+}
+
 pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
 pub const PLUGIN_VERSION: &str = "1.0.0";
 pub const PLUGIN_CATEGORY: &str = "monitor";
@@ -289,7 +296,8 @@ pub struct OpenAiSlotInfo {
 /// and either restricted, degraded, or never conclusively probed (`unknown` / no state row).
 /// Healthy slots are probed only when picked one by one.
 pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -> bool {
-    vm_status == "running" && st.is_none_or(|r| r.restricted || r.status != "normal")
+    vm_status == "running"
+        && st.is_none_or(|r| !is_manual_pelican_hold(r) && (r.restricted || r.status != "normal"))
 }
 
 fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
@@ -441,6 +449,9 @@ type CompletedProbe = (usize, Result<ProbeRound, String>);
 
 impl ProbeRound {
     fn can_apply_to(&self, current: Option<&PluginSlotStateRecord>) -> bool {
+        if current.is_some_and(is_manual_pelican_hold) {
+            return false;
+        }
         let before = self.before.as_ref();
         if before == current {
             return true;
@@ -464,9 +475,7 @@ pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
     st.restricted_at = None;
     st.restricted_reason = None;
     st.consecutive_degraded = 0;
-    if st.status == "degraded" {
-        st.status = "unknown".to_owned();
-    }
+    st.status = "normal".to_owned();
     st.detection_source = Some("manual_recover".to_owned());
     st.last_action = Some("MANUAL_RECOVER".to_owned());
     let mut signals = st
@@ -1027,58 +1036,63 @@ impl OpenAiDegradedMonitor {
                 "request body must be a JSON object",
             ));
         };
-        let (cur_enabled, cur_cfg, cur_rec) = self
-            .load_effective_record()
-            .await
-            .map_err(PluginRunError::internal)?;
+        {
+            // Serialize master-switch and config writes with passive observations and probe
+            // writebacks so disabling the plugin takes effect immediately without trailing writes.
+            let _state_guard = self.state_lock.lock().await;
+            let (cur_enabled, cur_cfg, cur_rec) = self
+                .load_effective_record()
+                .await
+                .map_err(PluginRunError::internal)?;
 
-        let enabled = match obj.get("enabled") {
-            None => cur_enabled,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => {
+            let enabled = match obj.get("enabled") {
+                None => cur_enabled,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PluginRunError::bad_request(
+                        "invalid_config",
+                        "enabled must be a boolean",
+                    ));
+                }
+            };
+
+            let next_cfg = match obj.get("config") {
+                None | Some(Value::Null) => cur_cfg,
+                Some(patch) => OpenAiDegradedConfig::apply_patch(&cur_cfg, patch)
+                    .map_err(|msg| PluginRunError::bad_request("invalid_config", msg))?,
+            };
+
+            let picks_custom = obj
+                .get("config")
+                .and_then(|c| c.get("probe_audio"))
+                .is_some()
+                && next_cfg.probe_audio == AudioKind::Custom;
+            if picks_custom
+                && self
+                    .custom_audio()
+                    .await
+                    .map_err(PluginRunError::internal)?
+                    .is_none()
+            {
                 return Err(PluginRunError::bad_request(
-                    "invalid_config",
-                    "enabled must be a boolean",
+                    "custom_audio_missing",
+                    "请先上传自定义音频并填写正确答案",
                 ));
             }
-        };
 
-        let next_cfg = match obj.get("config") {
-            None | Some(Value::Null) => cur_cfg,
-            Some(patch) => OpenAiDegradedConfig::apply_patch(&cur_cfg, patch)
-                .map_err(|msg| PluginRunError::bad_request("invalid_config", msg))?,
-        };
-
-        let picks_custom = obj
-            .get("config")
-            .and_then(|c| c.get("probe_audio"))
-            .is_some()
-            && next_cfg.probe_audio == AudioKind::Custom;
-        if picks_custom
-            && self
-                .custom_audio()
+            let rec = PluginRecord {
+                id: PLUGIN_ID.to_owned(),
+                enabled,
+                config: next_cfg.to_json(),
+                last_run_at: cur_rec.as_ref().and_then(|r| r.last_run_at.clone()),
+                last_run_summary: cur_rec.as_ref().and_then(|r| r.last_run_summary.clone()),
+                updated_at: self.now_iso(),
+            };
+            self.world
+                .save_plugin(&rec)
                 .await
-                .map_err(PluginRunError::internal)?
-                .is_none()
-        {
-            return Err(PluginRunError::bad_request(
-                "custom_audio_missing",
-                "请先上传自定义音频并填写正确答案",
-            ));
+                .map_err(PluginRunError::internal)?;
         }
-
-        let rec = PluginRecord {
-            id: PLUGIN_ID.to_owned(),
-            enabled,
-            config: next_cfg.to_json(),
-            last_run_at: cur_rec.as_ref().and_then(|r| r.last_run_at.clone()),
-            last_run_summary: cur_rec.as_ref().and_then(|r| r.last_run_summary.clone()),
-            updated_at: self.now_iso(),
-        };
-        self.world
-            .save_plugin(&rec)
-            .await
-            .map_err(PluginRunError::internal)?;
         self.world.on_state_changed();
         self.detail(50).await
     }
@@ -1161,7 +1175,7 @@ impl OpenAiDegradedMonitor {
         }
         match self.run_internal("scheduled", None).await {
             Ok(res) => Some(res),
-            Err(e) if e.code == "plugin_busy" => None,
+            Err(e) if matches!(e.code, "plugin_busy" | "plugin_disabled") => None,
             Err(e) => {
                 tracing::warn!(
                     code = e.code,
@@ -1185,11 +1199,13 @@ impl OpenAiDegradedMonitor {
 
     /// Record a passive real-time Codex observation from live upstream traffic.
     ///
-    /// Independent of the scheduled hourly audio-probe toggle (`enabled`): gated strictly by
-    /// `cfg.passive_detect_enabled` (default `true`). When `consecutive_degraded` reaches
-    /// `cfg.degraded_threshold` (default `3`) and `cfg.restrict_on_degraded` (default `true`),
-    /// places the slot into `openai_degraded` scheduling restriction. A passive normal breaks
-    /// the streak but cannot certify recovery of a degraded or restricted slot.
+    /// Gated by both the plugin master switch (`enabled`) and `cfg.passive_detect_enabled`
+    /// (default `true`). When `enabled = false`, passive observations are ignored regardless of
+    /// stored config flags so disabling the plugin never marks slots degraded or restricted.
+    /// When `consecutive_degraded` reaches `cfg.degraded_threshold` (default `3`) and
+    /// `cfg.restrict_on_degraded` (default `true`), places the slot into `openai_degraded`
+    /// scheduling restriction. A passive normal breaks the streak but cannot certify recovery of
+    /// a degraded or restricted slot.
     pub async fn record_passive_observation(
         &self,
         input: PassiveDegradationInput,
@@ -1198,12 +1214,12 @@ impl OpenAiDegradedMonitor {
         if vm_id.is_empty() {
             return Ok(None);
         }
-        let (_, cfg, _) = self.load_effective_record().await?;
-        if !cfg.passive_detect_enabled {
-            return Ok(None);
-        }
 
         let _state_guard = self.state_lock.lock().await;
+        let (enabled, cfg, _) = self.load_effective_record().await?;
+        if !enabled || !cfg.passive_detect_enabled {
+            return Ok(None);
+        }
         let ts = self.now_iso();
         let mut st_rec =
             self.world
@@ -1215,6 +1231,11 @@ impl OpenAiDegradedMonitor {
                     status: "unknown".to_owned(),
                     ..Default::default()
                 });
+        // Live traffic never rewrites an administrator's hold: replacing its reason would let
+        // the next automatic probe lift it.
+        if is_manual_pelican_hold(&st_rec) {
+            return Ok(None);
+        }
         st_rec.plugin_id = PLUGIN_ID.to_owned();
         st_rec.vm_id = vm_id.clone();
 
@@ -1286,6 +1307,85 @@ impl OpenAiDegradedMonitor {
         }
         self.world.on_state_changed();
         Ok(Some(st_rec))
+    }
+
+    /// Apply an administrator verdict from the pelican / Dubias panels and push it to the
+    /// scheduler. `degraded = false` lifts only a hold created by such a verdict, never an
+    /// automatic restriction.
+    pub async fn apply_manual_review(&self, vm_id: &str, degraded: bool) -> Result<(), String> {
+        let _state_guard = self.state_lock.lock().await;
+        let ts = self.now_iso();
+        let mut rec =
+            self.world
+                .get_slot_state(vm_id)
+                .await?
+                .unwrap_or_else(|| PluginSlotStateRecord {
+                    plugin_id: PLUGIN_ID.to_owned(),
+                    vm_id: vm_id.to_owned(),
+                    status: "unknown".to_owned(),
+                    ..Default::default()
+                });
+        if degraded {
+            rec.status = "degraded".to_owned();
+            rec.restricted = true;
+            rec.restricted_at = Some(ts.clone());
+            rec.restricted_reason = Some(MANUAL_RESTRICTION.to_owned());
+            rec.detection_source = Some("manual_pelican".to_owned());
+            rec.last_action = Some("MANUAL_RESTRICT".to_owned());
+            rec.consecutive_degraded = 0;
+            if let Some(signals) = rec.last_signals.as_mut().and_then(Value::as_object_mut) {
+                signals.remove("quality");
+            }
+            rec.updated_at = ts;
+        } else if is_manual_pelican_hold(&rec) {
+            apply_manual_recovery(&mut rec, ts);
+        } else {
+            return Ok(());
+        }
+        self.world.save_slot_state(&rec).await?;
+        self.world
+            .set_degraded_restricted(vm_id, degraded, degraded.then_some(MANUAL_RESTRICTION))
+            .await?;
+        self.world.on_state_changed();
+        Ok(())
+    }
+
+    /// Annotate a manual-hold slot as `suspected_recovered` after a high-confidence Dubias match
+    /// without lifting the administrator's restriction.
+    pub async fn note_suspected_recovery(
+        &self,
+        vm_id: &str,
+        model: &str,
+        detail: &str,
+        fingerprint: &Value,
+        at: &str,
+    ) -> Result<bool, String> {
+        let _state_guard = self.state_lock.lock().await;
+        let Some(mut rec) = self.world.get_slot_state(vm_id).await? else {
+            return Ok(false);
+        };
+        if !is_manual_pelican_hold(&rec) {
+            return Ok(false);
+        }
+        let mut signals = rec
+            .last_signals
+            .take()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        if !signals["quality"].is_object() {
+            signals["quality"] = json!({});
+        }
+        let quality = &mut signals["quality"];
+        quality["suspected_recovered"] = json!(true);
+        quality["suspected_recovered_at"] = json!(at);
+        quality["suspected_recovered_model"] = json!(model);
+        quality["suspected_recovered_detail"] = json!(detail);
+        quality["suspected_recovered_fingerprint"] = fingerprint.clone();
+        rec.last_signals = Some(signals);
+        rec.updated_at = at.to_owned();
+        self.world.save_slot_state(&rec).await?;
+        self.world.on_state_changed();
+        Ok(true)
     }
 
     /// Manually recover a slot from `openai_degraded` scheduling restriction
@@ -1477,6 +1577,12 @@ impl OpenAiDegradedMonitor {
             .load_effective_record()
             .await
             .map_err(PluginRunError::internal)?;
+        if !enabled {
+            return Err(PluginRunError::conflict(
+                "plugin_disabled",
+                "OpenAI 降级检测插件已停用，请先启用后再执行探测",
+            ));
+        }
 
         let all_slots = self.world.list_openai_slots().await;
         let targets: Vec<OpenAiSlotInfo> = match single_vm_id {
@@ -1561,11 +1667,14 @@ impl OpenAiDegradedMonitor {
                 .load_effective_record()
                 .await
                 // A clip switched mid-round does not discard it: the round holds its own clip.
-                .is_ok_and(|(_, latest, _)| {
-                    OpenAiDegradedConfig {
-                        probe_audio: cfg.probe_audio,
-                        ..latest
-                    } == *cfg
+                // Disabling the plugin mid-round discards in-flight results so no slot is marked
+                // degraded, restricted, or rotated after disable.
+                .is_ok_and(|(latest_enabled, latest, _)| {
+                    latest_enabled
+                        && OpenAiDegradedConfig {
+                            probe_audio: cfg.probe_audio,
+                            ..latest
+                        } == *cfg
                 });
             let current = self.world.get_slot_state(&slot.id).await;
             let (round, current) = match (round, current) {
@@ -2419,6 +2528,7 @@ mod tests {
         );
 
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![OpenAiSlotInfo {
                 id: "vm-03".into(),
                 name: "codex-03".into(),
@@ -2634,7 +2744,15 @@ mod tests {
             }),
         };
 
-        // Passive detection works out of the box even while scheduled audio probe `enabled = false`.
+        // Passive detection requires the plugin master switch `enabled = true`.
+        assert!(
+            mon.record_passive_observation(mk_obs(true))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        mon.update(&json!({ "enabled": true })).await.unwrap();
+
         for initial_status in ["unknown", "normal"] {
             for count in 1..=2 {
                 let hit = mon
@@ -2701,6 +2819,7 @@ mod tests {
         {
             let st = world.st.lock();
             let rec = st.slot_states.get("vm-pass").unwrap();
+            assert_eq!(rec.status, "normal");
             assert!(!rec.restricted);
             assert_eq!(rec.restricted_reason, None);
             assert_eq!(rec.consecutive_degraded, 0);
@@ -2722,6 +2841,69 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn manual_hold_reaches_the_scheduler_and_only_an_administrator_lifts_it() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-h", "running")],
+            plugin: Some(enabled_plugin()),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_770_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        let hold = Some(MANUAL_RESTRICTION.to_owned());
+
+        mon.apply_manual_review("vm-h", true).await.unwrap();
+        assert_eq!(
+            world.st.lock().restrict_calls,
+            vec![("vm-h".into(), true, hold.clone())]
+        );
+
+        for degraded in [true, true, true, false] {
+            mon.record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm-h".into(),
+                degraded,
+                model: "gpt-6.3-astra".into(),
+                detail: "passive".into(),
+                signals: json!({}),
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(world.st.lock().slot_states["vm-h"].restricted_reason, hold);
+
+        let noted = mon
+            .note_suspected_recovery("vm-h", "gpt-6.3-astra", "match", &json!({}), "t")
+            .await
+            .unwrap();
+        assert!(noted);
+        {
+            let st = world.st.lock();
+            let rec = &st.slot_states["vm-h"];
+            assert!(rec.restricted);
+            assert_eq!(
+                crate::dubias_fingerprint::is_manual_suspected(Some(rec)),
+                (true, Some("t".to_owned()))
+            );
+        }
+
+        mon.apply_manual_review("vm-h", false).await.unwrap();
+        let st = world.st.lock();
+        assert!(!st.slot_states["vm-h"].restricted);
+        assert_eq!(
+            st.restrict_calls.last(),
+            Some(&("vm-h".into(), false, None))
+        );
+    }
+
+    fn enabled_plugin() -> PluginRecord {
+        PluginRecord {
+            id: PLUGIN_ID.into(),
+            enabled: true,
+            config: json!({}),
+            ..Default::default()
+        }
     }
 
     fn state(vm_id: &str, status: &str, restricted: bool, streak: i32) -> PluginSlotStateRecord {
@@ -2958,6 +3140,7 @@ mod tests {
     #[tokio::test]
     async fn optional_question_config_roundtrips_and_applies_to_both_paths() {
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![slot("vm", "running")],
             ..Default::default()
         });
@@ -3042,6 +3225,7 @@ mod tests {
     #[tokio::test]
     async fn inconclusive_question_preserves_pending_recovery_without_retries() {
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![slot("vm", "running")],
             slot_states: HashMap::from([("vm".into(), state("vm", "degraded", true, 3))]),
             ..Default::default()
@@ -3078,6 +3262,8 @@ mod tests {
         let (finish_read, ready) = tokio::sync::oneshot::channel();
         let world = FakeWorld::new(FakeWorldState {
             plugin: Some(PluginRecord {
+                id: PLUGIN_ID.into(),
+                enabled: true,
                 config: json!({"concurrency":2}),
                 ..Default::default()
             }),
@@ -3117,6 +3303,7 @@ mod tests {
     async fn passive_normal_during_question_allows_same_round_recovery() {
         let resume = Arc::new(tokio::sync::Notify::new());
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![slot("vm", "running")],
             slot_states: HashMap::from([("vm".into(), state("vm", "degraded", false, 1))]),
             pause_question: Some(resume.clone()),
@@ -3164,9 +3351,10 @@ mod tests {
 
     #[tokio::test]
     async fn pending_question_does_not_lock_state_or_overwrite_a_newer_decision() {
-        for change in ["passive", "manual", "account", "config"] {
+        for change in ["passive", "manual", "account", "config", "disable"] {
             let resume = Arc::new(tokio::sync::Notify::new());
             let world = FakeWorld::new(FakeWorldState {
+                plugin: Some(enabled_plugin()),
                 slots: vec![slot("vm", "running")],
                 slot_states: HashMap::from([("vm".into(), state("vm", "degraded", true, 3))]),
                 pause_question: Some(resume.clone()),
@@ -3209,6 +3397,9 @@ mod tests {
                 "config" => {
                     mon.update(&json!({"config":{"custom_question":{"name":"题","prompt":"问","answer":"答"}}})).await.unwrap();
                 }
+                "disable" => {
+                    mon.update(&json!({"enabled": false})).await.unwrap();
+                }
                 _ => world.st.lock().slots[0].binding = Some(("other".into(), Some(2))),
             }
             let expected = world.st.lock().slot_states["vm"].clone();
@@ -3221,6 +3412,7 @@ mod tests {
     #[tokio::test]
     async fn restricted_normal_needs_a_correct_answer_even_with_legacy_config() {
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![slot("vm-r", "running")],
             slot_states: HashMap::from([("vm-r".into(), state("vm-r", "normal", true, 0))]),
             probe_replies: HashMap::from([(
@@ -3249,6 +3441,7 @@ mod tests {
         let mut states = HashMap::new();
         states.insert("vm-x".to_owned(), state("vm-x", "normal", false, 2));
         let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
             slots: vec![slot("vm-x", "running")],
             slot_states: states,
             probe_replies: HashMap::from([(
@@ -3411,7 +3604,7 @@ mod tests {
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
         mon.put_custom_audio(&upload("苹果", 1_000)).await.unwrap();
-        mon.update(&json!({"config":{"probe_audio":"custom","concurrency":1}}))
+        mon.update(&json!({"enabled":true,"config":{"probe_audio":"custom","concurrency":1}}))
             .await
             .unwrap();
 
@@ -3481,5 +3674,230 @@ mod tests {
         assert!(!st.slot_states["vm"].restricted);
         let detail = st.slot_states["vm"].last_probe_detail.clone().unwrap();
         assert!(detail.contains("最简音频 · 回复「OK」"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn disabled_plugin_blocks_detection_and_recovers_to_normal() {
+        let mut existing = state("vm-existing", "degraded", true, 4);
+        existing.restricted_at = Some("2026-12-25T00:00:00.000Z".into());
+        existing.last_probe_detail = Some("top_p=0.98".into());
+        let mut s_existing = slot("vm-existing", "running");
+        s_existing.proxy_id = Some("px-old".into());
+        let mut s_normal = slot("vm-normal", "running");
+        s_normal.proxy_id = Some("px-old".into());
+
+        let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(PluginRecord {
+                id: PLUGIN_ID.into(),
+                enabled: false,
+                // Stored flags remain true while the plugin master switch is off (PH24 scenario).
+                config: json!({
+                    "passive_detect_enabled": true,
+                    "restrict_on_degraded": true,
+                    "auto_switch_proxy": true,
+                }),
+                ..Default::default()
+            }),
+            slots: vec![s_existing, s_normal],
+            proxies: vec![
+                ProxyCandidate {
+                    id: "px-old".into(),
+                    host: "10.0.0.1".into(),
+                    port: 1080,
+                    running_vms: 2,
+                    bound_count: 2,
+                    bind_limit: 5,
+                    ..Default::default()
+                },
+                ProxyCandidate {
+                    id: "px-new".into(),
+                    host: "10.0.0.2".into(),
+                    port: 1080,
+                    running_vms: 0,
+                    bound_count: 0,
+                    bind_limit: 5,
+                    ..Default::default()
+                },
+            ],
+            slot_states: HashMap::from([
+                ("vm-existing".into(), existing.clone()),
+                ("vm-normal".into(), state("vm-normal", "normal", false, 0)),
+            ]),
+            probe_replies: HashMap::from([(
+                "vm-normal".into(),
+                VecDeque::from([
+                    json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } }),
+                    json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } }),
+                    json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } }),
+                ]),
+            )]),
+            ..Default::default()
+        });
+
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_770_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+
+        // 1. Existing restricted slot remains visible for display while plugin is disabled.
+        let detail = mon.detail(10).await.unwrap();
+        assert_eq!(detail["enabled"], false);
+        assert_eq!(detail["stats"]["restricted"], 1);
+        let existing_view = detail["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-existing")
+            .unwrap();
+        assert_eq!(existing_view["restricted"], true);
+        assert_eq!(existing_view["status"], "degraded");
+
+        // 2. Passive signals must not mark normal slots degraded/restricted or mutate existing ones.
+        let mk_obs = |vm_id: &str| PassiveDegradationInput {
+            vm_id: vm_id.into(),
+            degraded: true,
+            model: DEFAULT_MODEL.into(),
+            detail: "top_p=0.98 + safety-buffering absent".into(),
+            signals: json!({ "degraded": true, "observed_top_p": 0.98 }),
+        };
+        for _ in 0..5 {
+            assert!(
+                mon.record_passive_observation(mk_obs("vm-normal"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                mon.record_passive_observation(mk_obs("vm-existing"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        {
+            let st = world.st.lock();
+            assert_eq!(st.slot_states["vm-normal"].status, "normal");
+            assert!(!st.slot_states["vm-normal"].restricted);
+            assert_eq!(st.slot_states["vm-normal"].consecutive_degraded, 0);
+            assert_eq!(st.slot_states["vm-existing"].consecutive_degraded, 4);
+            assert!(st.restrict_calls.is_empty());
+            assert!(st.switch_calls.is_empty());
+        }
+
+        // 3. Active probes (scheduled and manual) are refused while disabled: no probes, no
+        // restrictions, no proxy switches.
+        assert!(mon.maybe_run_scheduled().await.is_none());
+        assert_eq!(mon.run_now(None).await.unwrap_err().code, "plugin_disabled");
+        assert_eq!(
+            mon.run_now(Some("vm-normal")).await.unwrap_err().code,
+            "plugin_disabled"
+        );
+        {
+            let st = world.st.lock();
+            assert!(st.seen_sessions.is_empty());
+            assert!(st.restrict_calls.is_empty());
+            assert!(st.switch_calls.is_empty());
+        }
+
+        // 4. Manual recovery while disabled transitions to normal / unrestricted / streak=0
+        // and pushes scheduler unrestrict; subsequent passive signals do not re-restrict it.
+        let recovered = mon.recover_slot("vm-existing").await.unwrap();
+        assert_eq!(recovered["recovered"], true);
+        assert_eq!(recovered["slot"]["status"], "normal");
+        assert_eq!(recovered["slot"]["restricted"], false);
+        assert_eq!(recovered["slot"]["consecutive_degraded"], 0);
+        assert_eq!(
+            world.st.lock().restrict_calls,
+            vec![("vm-existing".into(), false, None)]
+        );
+
+        // Shared helper used by `POST /api/panel/vms/:id/cooldown/clear` produces the same normal state.
+        let mut via_cooldown_clear = existing;
+        apply_manual_recovery(&mut via_cooldown_clear, "2026-12-26T00:00:00.000Z".into());
+        assert_eq!(via_cooldown_clear.status, "normal");
+        assert!(!via_cooldown_clear.restricted);
+        assert_eq!(via_cooldown_clear.restricted_at, None);
+        assert_eq!(via_cooldown_clear.restricted_reason, None);
+        assert_eq!(via_cooldown_clear.consecutive_degraded, 0);
+        assert_eq!(
+            via_cooldown_clear.detection_source.as_deref(),
+            Some("manual_recover")
+        );
+
+        for _ in 0..5 {
+            assert!(
+                mon.record_passive_observation(mk_obs("vm-existing"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        {
+            let st = world.st.lock();
+            let rec = &st.slot_states["vm-existing"];
+            assert_eq!(rec.status, "normal");
+            assert!(!rec.restricted);
+            assert_eq!(rec.consecutive_degraded, 0);
+            assert_eq!(st.restrict_calls.len(), 1);
+        }
+
+        // 5. Disabling mid-flight during an active probe discards degraded/restrict/proxy-switch.
+        mon.update(&json!({ "enabled": true })).await.unwrap();
+        let pause = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = world.st.lock();
+            st.slot_states
+                .get_mut("vm-normal")
+                .unwrap()
+                .consecutive_degraded = 2;
+            st.pause_audio = Some(pause.clone());
+        }
+        let inflight = mon.run_now(Some("vm-normal"));
+        tokio::pin!(inflight);
+        tokio::select! {
+            biased;
+            _ = &mut inflight => panic!("probe finished while paused"),
+            _ = tokio::task::yield_now() => {}
+        }
+        mon.update(&json!({ "enabled": false })).await.unwrap();
+        pause.notify_one();
+        let aborted = inflight.await.unwrap();
+        assert_eq!(aborted.run.error_count, 1);
+        {
+            let st = world.st.lock();
+            assert_eq!(st.slot_states["vm-normal"].status, "normal");
+            assert!(!st.slot_states["vm-normal"].restricted);
+            assert!(st.switch_calls.is_empty());
+            assert_eq!(st.restrict_calls.len(), 1);
+        }
+
+        // 6. Re-enabling restores normal passive detection and active probe rotation/restriction.
+        mon.update(&json!({ "enabled": true })).await.unwrap();
+        for _ in 0..3 {
+            mon.record_passive_observation(mk_obs("vm-existing"))
+                .await
+                .unwrap();
+        }
+        {
+            let st = world.st.lock();
+            let rec = &st.slot_states["vm-existing"];
+            assert_eq!(rec.status, "degraded");
+            assert!(rec.restricted);
+            assert_eq!(rec.consecutive_degraded, 3);
+            assert_eq!(
+                st.restrict_calls.last(),
+                Some(&("vm-existing".into(), true, Some("openai_degraded".into())))
+            );
+        }
+        let active = mon.run_now(Some("vm-normal")).await.unwrap();
+        assert_eq!(active.run.degraded_count, 1);
+        assert_eq!(active.run.switched_count, 1);
+        {
+            let st = world.st.lock();
+            assert_eq!(st.slot_states["vm-normal"].status, "degraded");
+            assert!(st.slot_states["vm-normal"].restricted);
+            assert_eq!(
+                st.switch_calls,
+                vec![("vm-normal".into(), Some("px-old".into()), "px-new".into())]
+            );
+        }
     }
 }

@@ -562,9 +562,21 @@ impl SlotLifecycle {
         let mut released = false;
         let mut reclaim_pending = false;
         if release_requested {
-            match ctx.runtime.release_stopped_binding(&saved).await {
+            let mut release = ctx.runtime.release_stopped_binding(&saved).await;
+            // A running slot keeps its seat until it is confirmed stopped: stop it, then release.
+            if was_running
+                && matches!(&release, Err(c) if c == "crag_subscription_stop_unconfirmed")
+            {
+                let halt = self.deps.runtime.stop(&saved).await;
+                if halt.ok {
+                    saved = self.record_stopped(id, &saved, &halt).await;
+                    stopped_for_release = true;
+                    release = ctx.runtime.release_stopped_binding(&saved).await;
+                }
+            }
+            match release {
                 Ok(rel) => {
-                    if rel.needs_stop {
+                    if rel.needs_stop && !stopped_for_release {
                         let halt = self.deps.runtime.stop(&saved).await;
                         if !halt.ok {
                             return self
@@ -577,28 +589,7 @@ impl SlotLifecycle {
                                 .await;
                         }
                         stopped_for_release = true;
-                        let hr = halt.runtime.clone();
-                        if let Some(v) = self
-                            .patch(id, move |r| {
-                                r.set("status", "stopped");
-                                let mut rt = r
-                                    .get("runtime")
-                                    .and_then(JsValue::as_object)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if let Some(h) = &hr {
-                                    rt.assign(h);
-                                }
-                                rt.set("stopped", true);
-                                rt.set("pid", JsValue::Null);
-                                rt.set("ip", JsValue::Null);
-                                r.set("runtime", rt);
-                                Patch::Mutated
-                            })
-                            .await
-                        {
-                            saved = v;
-                        }
+                        saved = self.record_stopped(id, &saved, &halt).await;
                     }
                     released = rel.released;
                     reclaim_pending = rel.reclaim_pending;
@@ -786,6 +777,15 @@ impl SlotLifecycle {
 
     async fn park_stopped(&self, id: &str, saved: &JsObject) -> JsObject {
         let halt = self.deps.runtime.stop(saved).await;
+        self.record_stopped(id, saved, &halt).await
+    }
+
+    async fn record_stopped(
+        &self,
+        id: &str,
+        saved: &JsObject,
+        halt: &super::ports::Halt,
+    ) -> JsObject {
         let hr = halt.runtime.clone();
         self.patch(id, move |r| {
             r.set("status", "stopped");
