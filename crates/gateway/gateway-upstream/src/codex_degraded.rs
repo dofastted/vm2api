@@ -706,16 +706,27 @@ fn is_internal_probe_session(raw: &str) -> bool {
         || s.starts_with("kin-test-")
 }
 
-/// Detect whether an inbound request is an active internal probe (`audio-probe-`, `pelican-probe-`,
-/// `dubias-probe-`, or panel `kin-test-`) that must be excluded from passive real-traffic
-/// degradation accounting.
-pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&str>) -> bool {
+/// Whether the request carries an internal probe session id. Any client can send one, so this only
+/// decides what to redact; see [`is_internal_probe`] for trust decisions.
+pub fn has_probe_session(headers: &HeaderMap, session_key: Option<&str>) -> bool {
     ["x-session-id", "session-id"].iter().any(|name| {
         headers
             .get(*name)
             .and_then(|v| v.to_str().ok())
             .is_some_and(is_internal_probe_session)
     }) || session_key.is_some_and(is_internal_probe_session)
+}
+
+/// Whether the request is an active probe sent by the gateway itself (master key pinned to a
+/// slot), excluded from passive real-traffic degradation accounting. A probe session id alone
+/// never exempts a client's own traffic.
+pub fn is_internal_probe(
+    api_key: &gateway_store::ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    session_key: Option<&str>,
+) -> bool {
+    crate::unified::is_panel_diagnostics_request(api_key, headers)
+        && has_probe_session(headers, session_key)
 }
 
 /// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
@@ -1052,25 +1063,27 @@ mod tests {
     }
 
     #[test]
-    fn active_audio_pelican_dubias_and_panel_test_sessions_excluded_from_passive_hook() {
+    fn only_pinned_master_key_probes_are_excluded_from_passive_accounting() {
+        let key = |role: &str| gateway_store::ApiKeyAuthRecord {
+            role: role.into(),
+            ..Default::default()
+        };
         for sid in [
-            "audio-probe-gpt-slot-01-abc",
-            "pelican-probe-gpt-slot-22-xyz",
-            "dubias-probe-gpt-slot-05-123",
-            "kin-test-gpt-slot-03",
+            "audio-probe-vm-1-abc",
+            "pelican-probe-vm-1-xyz",
+            "dubias-probe-123",
+            "kin-test-vm-1",
         ] {
-            assert!(is_openai_degraded_audio_probe(
-                &hdrs(&[("x-session-id", sid)]),
-                None
-            ));
-            assert!(is_openai_degraded_audio_probe(
-                &hdrs(&[("session-id", sid)]),
-                None
-            ));
-            assert!(is_openai_degraded_audio_probe(&HeaderMap::new(), Some(sid)));
+            for name in ["x-session-id", "session-id"] {
+                let pinned = hdrs(&[(name, sid), ("x-kin-vm", "vm-1")]);
+                assert!(is_internal_probe(&key("master"), &pinned, None));
+                // The same headers from a client key stay real traffic.
+                assert!(!is_internal_probe(&key("user"), &pinned, Some(sid)));
+            }
         }
-        assert!(!is_openai_degraded_audio_probe(
-            &hdrs(&[("x-session-id", "user-session-123")]),
+        assert!(!is_internal_probe(
+            &key("master"),
+            &hdrs(&[("x-session-id", "user-session-123"), ("x-kin-vm", "vm-1")]),
             Some("user-session-123")
         ));
     }

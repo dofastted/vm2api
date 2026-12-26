@@ -2807,7 +2807,8 @@ impl FailoverRunner {
                                 .get("response")
                                 .and_then(|r| r.get("top_p"))
                                 .is_some_and(|v| !v.is_null());
-                        let is_audio_probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                        let is_audio_probe = crate::codex_degraded::is_internal_probe(
+                            &ctx.api_key,
                             &ctx.headers,
                             facts.session_key.as_deref(),
                         );

@@ -4,9 +4,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const METHOD: &str = "dubias-v1";
@@ -24,8 +24,8 @@ fn worker_path() -> Option<PathBuf> {
     if installed.is_file() {
         return Some(installed);
     }
-    let repo_worker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../tools/dubias/worker.py");
+    let repo_worker =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/dubias/worker.py");
     repo_worker.is_file().then_some(repo_worker)
 }
 
@@ -197,7 +197,12 @@ impl Round {
         args
     }
 
-    pub(crate) fn accept(&mut self, slot: &str, model: &str, mut out: Value) -> Result<(), &'static str> {
+    pub(crate) fn accept(
+        &mut self,
+        slot: &str,
+        model: &str,
+        mut out: Value,
+    ) -> Result<(), &'static str> {
         let Some(q) = self.questions.get(self.samples.len()) else {
             return Err("invalid_sample");
         };
@@ -205,9 +210,15 @@ impl Round {
             return Err(match out["error"]["code"].as_str() {
                 Some("fingerprint_stale") => "stale",
                 Some("fingerprint_incomplete") => "incomplete",
-                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => "timeout",
+                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => {
+                    "timeout"
+                }
                 Some("fingerprint_output_overflow") => "output_overflow",
-                Some("fingerprint_unavailable" | "fingerprint_quota_exhausted" | "fingerprint_cooldown") => "busy",
+                Some(
+                    "fingerprint_unavailable"
+                    | "fingerprint_quota_exhausted"
+                    | "fingerprint_cooldown",
+                ) => "busy",
                 _ => "sample_failed",
             });
         }
@@ -271,9 +282,15 @@ impl Round {
             return Err(match out["error"]["code"].as_str() {
                 Some("fingerprint_stale") => "stale",
                 Some("fingerprint_incomplete") => "incomplete",
-                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => "timeout",
+                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => {
+                    "timeout"
+                }
                 Some("fingerprint_output_overflow") => "output_overflow",
-                Some("fingerprint_unavailable" | "fingerprint_quota_exhausted" | "fingerprint_cooldown") => "busy",
+                Some(
+                    "fingerprint_unavailable"
+                    | "fingerprint_quota_exhausted"
+                    | "fingerprint_cooldown",
+                ) => "busy",
                 _ => "sample_failed",
             });
         }
@@ -345,7 +362,6 @@ impl Round {
             .await
             .unwrap_or_default()
     }
-
 }
 
 pub(crate) fn empty(code: &'static str) -> Value {
@@ -384,4 +400,3 @@ pub(crate) fn model_meta(id: &str) -> Option<(String, String)> {
 pub(crate) fn known_model(id: &str) -> bool {
     model_meta(id).is_some()
 }
-

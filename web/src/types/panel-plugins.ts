@@ -22,7 +22,11 @@ export type OpenAiDegradationSignals = {
   duration_ms?: number | null
   normal_score?: number | null
   dumbed_score?: number | null
-  hits?: Array<{ word: string; side: 'normal' | 'dumbed'; count: number }> | null
+  hits?: Array<{
+    word: string
+    side: 'normal' | 'dumbed'
+    count: number
+  }> | null
   inherited_from?: string | null
   top_model?: string | null
   top_model_name?: string | null
@@ -300,7 +304,6 @@ export type PluginSlotState = {
   image_key_available?: boolean
   suspected_recovered?: boolean | null
   automatic_rest?: boolean | null
-
 }
 
 export type PluginRunRecord = {

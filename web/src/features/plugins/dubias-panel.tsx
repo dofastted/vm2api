@@ -51,8 +51,6 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { generateChallenges } from '../../../vendor/dubias/challenge-browser.js'
-import type { Challenge, Output } from '../../../vendor/dubias/types'
 import { Ranking } from '@/features/vm/fingerprint/ranking'
 import {
   maxChars,
@@ -60,6 +58,8 @@ import {
   sampleStatus,
 } from '@/features/vm/fingerprint/samples'
 import { useScorer } from '@/features/vm/fingerprint/use-scorer'
+import { generateChallenges } from '../../../vendor/dubias/challenge-browser.js'
+import type { Challenge, Output } from '../../../vendor/dubias/types'
 import {
   runDubiasPlugin,
   setDubiasManualVerdict,
@@ -67,12 +67,7 @@ import {
 } from './queries'
 
 type DubiasFilter =
-  | 'all'
-  | 'match'
-  | 'mismatch'
-  | 'suspected'
-  | 'restricted'
-  | 'pending'
+  'all' | 'match' | 'mismatch' | 'suspected' | 'restricted' | 'pending'
 
 type DubiasViewMode = 'matrix' | 'table'
 
@@ -203,7 +198,8 @@ function OfflinePasteScorer({ model }: { model: string }) {
         <div>
           <CardTitle className='text-sm'>离线粘贴数字评分（零额度）</CardTitle>
           <CardDescription className='text-xs'>
-            在当前浏览器通过本地参考库计算 89 模型后验概率，不发送任何请求、不改变账号限制。
+            在当前浏览器通过本地参考库计算 89
+            模型后验概率，不发送任何请求、不改变账号限制。
           </CardDescription>
         </div>
         <Button size='sm' variant='ghost' onClick={resetRound}>
@@ -303,12 +299,15 @@ function failureReasonText(
 ): string {
   const detail = slot.last_probe_detail || slot.last_error
   if (detail && detail.trim()) return detail.trim()
-  if (info.code === 'quota_exhausted') return '5h/7d 额度已用尽（100%），暂不可采样'
+  if (info.code === 'quota_exhausted')
+    return '5h/7d 额度已用尽（100%），暂不可采样'
   if (info.code === 'cooldown') return '槽位处于冷却期，暂不可采样'
-  if (info.code === 'timeout') return '单次采样超时（流空闲超过 75 秒或总耗时超 360 秒）'
+  if (info.code === 'timeout')
+    return '单次采样超时（流空闲超过 75 秒或总耗时超 360 秒）'
   if (info.code === 'output_overflow') return '模型输出失控超长（已自动中止）'
   if (info.code === 'busy') return '槽位忙碌或暂不可用'
-  if (info.code && info.code !== 'scorer_unavailable') return `未完成排名（${info.code}）`
+  if (info.code && info.code !== 'scorer_unavailable')
+    return `未完成排名（${info.code}）`
   return '尚未采集 3 组指纹样本'
 }
 
@@ -698,7 +697,9 @@ export function DubiasFingerprintPanel({ plugin }: { plugin: PluginDetail }) {
                 最近检测
               </div>
               <div className='mt-1 truncate text-sm font-medium'>
-                {plugin.last_run_at ? fmtAgo(plugin.last_run_at, now) : '尚未运行'}
+                {plugin.last_run_at
+                  ? fmtAgo(plugin.last_run_at, now)
+                  : '尚未运行'}
               </div>
               {plugin.enabled && plugin.next_scheduled_run_at ? (
                 <div className='truncate text-[11px] text-muted-foreground'>
@@ -865,9 +866,7 @@ export function DubiasFingerprintPanel({ plugin }: { plugin: PluginDetail }) {
                     </Button>
                     <Button
                       size='sm'
-                      variant={
-                        info.manual === 'normal' ? 'default' : 'outline'
-                      }
+                      variant={info.manual === 'normal' ? 'default' : 'outline'}
                       className='h-7 px-2 text-xs'
                       disabled={verdictVm === slot.vm_id}
                       onClick={() =>
@@ -1044,7 +1043,8 @@ export function DubiasFingerprintPanel({ plugin }: { plugin: PluginDetail }) {
             <CardHeader>
               <CardTitle className='text-sm'>Dubias 指纹检测参数</CardTitle>
               <CardDescription>
-                默认关闭定时巡检以避免额外额度消耗；手动检测或开启定时巡检后，每槽每次发送 3 组独立数字采样请求。
+                默认关闭定时巡检以避免额外额度消耗；手动检测或开启定时巡检后，每槽每次发送
+                3 组独立数字采样请求。
               </CardDescription>
             </CardHeader>
             <CardContent className='space-y-4'>

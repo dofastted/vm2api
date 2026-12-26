@@ -466,7 +466,7 @@ pub fn extract_html(text: &str) -> Option<String> {
     let chosen = good
         .last()
         .copied()
-        .or_else(|| fences.iter().copied().filter(|f| f.contains('<')).last());
+        .or_else(|| fences.iter().copied().rfind(|f| f.contains('<')));
     if let Some(html) = chosen {
         return Some(truncate_utf8_bytes(html, MAX_STORED_HTML_BYTES));
     }
@@ -571,7 +571,9 @@ fn next_scheduled_ms(rec: Option<&PluginRecord>, now_ms: i64) -> Option<i64> {
     let last_ms = rec
         .last_run_at
         .as_deref()
-        .and_then(crate::js::date_parse).filter(|v| v.is_finite()).map(|v| v as i64)
+        .and_then(crate::js::date_parse)
+        .filter(|v| v.is_finite())
+        .map(|v| v as i64)
         .unwrap_or(0);
     if last_ms <= 0 {
         return Some(now_ms);
@@ -631,7 +633,8 @@ impl PelicanBicycleMonitor {
             .load_slot_states()
             .await
             .map_err(PluginRunError::internal)?;
-        let (mut normal, mut degraded, mut unknown, mut with_error) = (0usize, 0usize, 0usize, 0usize);
+        let (mut normal, mut degraded, mut unknown, mut with_error) =
+            (0usize, 0usize, 0usize, 0usize);
         for slot in &slots {
             match states.get(&slot.id) {
                 Some(st) => {
@@ -700,6 +703,7 @@ impl PelicanBicycleMonitor {
             .map(|slot| {
                 let st = states.get(&slot.id);
                 let deg = deg_states.get(&slot.id);
+                let (suspected, suspected_at) = crate::dubias_fingerprint::is_manual_suspected(deg);
                 json!({
                     "vm_id": slot.id,
                     "vm_name": slot.name,
@@ -726,32 +730,8 @@ impl PelicanBicycleMonitor {
                     "restricted": deg.is_some_and(|d| d.restricted),
                     "restricted_at": deg.and_then(|d| d.restricted_at.clone()),
                     "restricted_reason": deg.and_then(|d| d.restricted_reason.clone()),
-                    "suspected_recovered": deg.is_some_and(|d| {
-                        d.restricted
-                            && d.restricted_reason.as_deref()
-                                == Some(crate::openai_degraded::MANUAL_RESTRICTION)
-                            && d.last_signals
-                                .as_ref()
-                                .and_then(|s| s.pointer("/quality/suspected_recovered"))
-                                == Some(&Value::Bool(true))
-                    }),
-                    "suspected_recovered_at": deg.and_then(|d| {
-                        (d.restricted
-                            && d.restricted_reason.as_deref()
-                                == Some(crate::openai_degraded::MANUAL_RESTRICTION)
-                            && d.last_signals
-                                .as_ref()
-                                .and_then(|s| s.pointer("/quality/suspected_recovered"))
-                                == Some(&Value::Bool(true)))
-                        .then(|| {
-                            d.last_signals
-                                .as_ref()
-                                .and_then(|s| s.pointer("/quality/suspected_recovered_at"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .flatten()
-                    }),
+                    "suspected_recovered": suspected,
+                    "suspected_recovered_at": suspected_at,
                     "tried_proxies": [],
                     "switches": [],
                     "updated_at": st.map(|r| r.updated_at.clone()),
@@ -948,7 +928,9 @@ impl PelicanBicycleMonitor {
         let last_ms = rec
             .last_run_at
             .as_deref()
-            .and_then(crate::js::date_parse).filter(|v| v.is_finite()).map(|v| v as i64)
+            .and_then(crate::js::date_parse)
+            .filter(|v| v.is_finite())
+            .map(|v| v as i64)
             .unwrap_or(0);
         if last_ms > 0 && now_ms.saturating_sub(last_ms) < interval_ms {
             return None;
@@ -973,10 +955,16 @@ impl PelicanBicycleMonitor {
                 "pelican-bicycle 正在执行测试，请稍后重试",
             ));
         };
+        // Cleared on drop: the run future is dropped when a client disconnects or a job aborts.
+        struct RunningGuard<'a>(&'a AtomicBool);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         self.running.store(true, Ordering::SeqCst);
-        let res = self.run_locked(trigger_kind, target_vm_id).await;
-        self.running.store(false, Ordering::SeqCst);
-        res
+        let _flag = RunningGuard(&self.running);
+        self.run_locked(trigger_kind, target_vm_id).await
     }
 
     async fn run_locked(
@@ -1008,6 +996,18 @@ impl PelicanBicycleMonitor {
         };
 
         let started_at = self.now_iso();
+        if trigger_kind == "scheduled" {
+            // Claim the interval first: an interrupted round must not restart every tick.
+            self.world
+                .update_last_run(
+                    DEFAULT_ENABLED,
+                    &PelicanBicycleConfig::default().to_json(),
+                    &started_at,
+                    &Value::Null,
+                )
+                .await
+                .map_err(PluginRunError::internal)?;
+        }
         let sem = Arc::new(tokio::sync::Semaphore::new(cfg.concurrency.max(1)));
         let mut join_set = tokio::task::JoinSet::new();
 
@@ -1076,8 +1076,7 @@ impl PelicanBicycleMonitor {
             let row_json = if ok && (200..300).contains(&status_code) {
                 let (sample, stopped_by) =
                     take_sample(text, cfg.sample_paragraphs, cfg.sample_max_chars);
-                let judged =
-                    judge_pelican(&sample, &cfg.keywords_dumbed, &cfg.keywords_normal);
+                let judged = judge_pelican(&sample, &cfg.keywords_dumbed, &cfg.keywords_normal);
                 let html = extract_html(text);
                 let has_svg = html
                     .as_deref()
@@ -1309,7 +1308,8 @@ mod tests {
         assert!(h1.starts_with("<!DOCTYPE html>"));
         assert!(h1.contains("<svg"));
 
-        let svg = "如下：<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></svg> 完成";
+        let svg =
+            "如下：<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></svg> 完成";
         let h2 = extract_html(svg).unwrap();
         assert!(h2.starts_with("<svg"));
         assert!(h2.ends_with("</svg>"));
@@ -1504,7 +1504,10 @@ mod tests {
         );
         let _ = mon.run_now(Some("vm-p2")).await.unwrap();
         assert_eq!(state.lock().states["vm-p2"].status, "degraded");
-        assert_eq!(state.lock().states["vm-p2"].last_signals.as_ref().unwrap()["has_svg"], true);
+        assert_eq!(
+            state.lock().states["vm-p2"].last_signals.as_ref().unwrap()["has_svg"],
+            true
+        );
 
         state.lock().replies.insert(
             "vm-p2".into(),

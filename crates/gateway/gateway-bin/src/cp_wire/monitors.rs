@@ -322,7 +322,8 @@ impl Shared {
         let extra_hdrs = [
             ("x-session-id", session_id),
             ("session-id", session_id),
-            ("x-kin-max-body-bytes", "1048576"),
+            // SSE framing costs a few hundred bytes per token; `max_text_chars` bounds the text.
+            ("x-kin-max-body-bytes", "33554432"),
         ];
         self.test_chat(
             vm_id,
@@ -381,10 +382,16 @@ impl Shared {
             .await;
         self.panel_test_chat_after(id, &mut out).await;
         if out["ok"] != true {
-            let raw = out["error"]["code"].as_str().unwrap_or("fingerprint_failed");
+            let raw = out["error"]["code"]
+                .as_str()
+                .unwrap_or("fingerprint_failed");
             let mapped = match raw {
-                "aborted" | "stream_timeout" | "gateway_timeout" | "upstream_timeout"
-                | "upstream_stream_idle_timeout" | "stream_idle_timeout"
+                "aborted"
+                | "stream_timeout"
+                | "gateway_timeout"
+                | "upstream_timeout"
+                | "upstream_stream_idle_timeout"
+                | "stream_idle_timeout"
                 | "fingerprint_stream_idle_timeout" => "fingerprint_timeout",
                 "output_overflow" | "fingerprint_output_overflow" => "fingerprint_output_overflow",
                 other => other,
