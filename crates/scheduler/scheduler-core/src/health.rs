@@ -2133,6 +2133,28 @@ mod tests {
     use scheduler_proto::{ModelFamily, ScopedSessionKey};
 
     #[test]
+    fn clearing_cooldowns_preserves_quality_holds() {
+        let nodes = DashMap::new();
+        let key = CompactString::const_new("codex_vm:qa");
+        let node = Arc::new(NodeRuntimeState::default());
+        {
+            let mut st = node.inner.lock();
+            st.openai_degraded_restricted = true;
+            st.node_cooldown_until_ms = 123;
+        }
+        nodes.insert(key.clone(), node.clone());
+        let ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        for expected in [1, 0] {
+            let cleared = unrest_node(&nodes, &ring, &events, &key, None, false);
+            assert_eq!(cleared.cleared_cooldowns, expected);
+            let st = node.inner.lock();
+            assert!(st.openai_degraded_restricted);
+            assert_eq!(st.node_cooldown_until_ms, 0);
+        }
+    }
+
+    #[test]
     fn kernel_busy_records_repeated_failures_without_node_penalty() {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
