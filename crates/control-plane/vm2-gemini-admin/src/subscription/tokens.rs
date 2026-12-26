@@ -5,7 +5,7 @@
 use super::{GResult, gfail};
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const PRODUCT: &str = "craggemini";
@@ -515,20 +515,4 @@ pub fn parse_machine_code(code: &str) -> GResult<String> {
         403,
     )?;
     Ok(vm.to_owned())
-}
-
-/// Claims as the recorder prints them (for goldens).
-pub fn claims_json(c: &HostClaims) -> Value {
-    let mut m = Map::new();
-    m.insert("version".into(), Value::from(c.version));
-    m.insert("host_id".into(), Value::from(c.host_id.as_str()));
-    m.insert("revision".into(), Value::from(c.revision));
-    m.insert("issued_at".into(), Value::from(c.issued_at));
-    m.insert("expires_at".into(), Value::from(c.expires_at));
-    if let Some(l) = c.slot_limit {
-        m.insert("slot_limit".into(), l.to_json());
-    }
-    m.insert("roster_len".into(), Value::from(c.roster.len()));
-    m.insert("grants_len".into(), Value::from(c.grants.len()));
-    Value::Object(m)
 }

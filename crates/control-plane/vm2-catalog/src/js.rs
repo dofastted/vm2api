@@ -76,20 +76,3 @@ pub fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         ca.cmp(&cb)
     })
 }
-
-/// String items of a JS array (`String(x || '')` per item; non-arrays give `[]`).
-pub fn str_items(v: Option<&Value>) -> Vec<String> {
-    match v {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|x| {
-                if truthy(Some(x)) {
-                    string(Some(x))
-                } else {
-                    String::new()
-                }
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}

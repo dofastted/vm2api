@@ -38,7 +38,7 @@ struct PoolKey {
 }
 
 impl PoolKey {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn normalize(proxy_url: Option<&str>, tls_mode: UpstreamTlsMode) -> Self {
         Self::normalize_partitioned(proxy_url, tls_mode, None)
     }
@@ -429,10 +429,12 @@ impl ApiDirectClient {
         &self.spec_registry
     }
 
+    #[cfg(test)]
     pub fn cached_pool_len(&self) -> usize {
         self.clients.len()
     }
 
+    #[cfg(test)]
     pub fn client_for_proxy(
         &self,
         proxy_url: Option<&str>,
@@ -696,6 +698,15 @@ fn resolve_effective_endpoint_for_sub_key(
     cloned.api_key = selected.api_key.clone();
     cloned.proxy_url = selected.proxy_url.clone();
     cloned
+}
+
+/// Public request name used by both the endpoint catalog and the panel price fallback.
+pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
+    let alias = alias.trim();
+    match prefix.trim() {
+        "" => alias.to_owned(),
+        prefix => format!("{prefix}/{alias}"),
+    }
 }
 
 /// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).

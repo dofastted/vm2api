@@ -3,7 +3,7 @@
  *
  * 形状对齐 claude-code-hub 的 `UserStatisticsData` / `ChartDataItem` 与排行榜，
  * 数据由 vm2api 的 `usage_logs` 聚合（`vm2-panel/src/handlers/statistics.rs`，
- * 路由 `/api/panel/statistics*`）。所有接口带 `tz`（IANA，浏览器时区），
+ * 路由 `/api/panel/statistics*`）。所有接口带 `tz`（IANA，面板传 `Asia/Shanghai`），
  * 分桶与「今天 / 本月」边界按该时区计算。
  */
 
@@ -100,7 +100,7 @@ export type LeaderboardEntry = {
   avgTtftMs: number | null
 }
 
-/** `GET /api/panel/statistics/leaderboard?range=&scope=&limit=&tz=` 的 `data`，按 totalCost 降序。 */
+/** `GET /api/panel/statistics/leaderboard?range=&scope=&limit=&tz=` 的 `data`，按 totalActualCost 降序。 */
 export type LeaderboardData = {
   scope: LeaderboardScope
   range: StatsRange

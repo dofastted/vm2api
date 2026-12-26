@@ -708,21 +708,6 @@ fn drop_linux_keys(o: &mut JsObject) {
     }
 }
 
-/// `exportPortableSlotMachineProfile(profile)`.
-pub fn export_portable_slot_machine_profile(profile: &JsValue) -> Option<JsObject> {
-    let JsValue::Object(_) = profile else {
-        return None;
-    };
-    let Some(JsValue::Object(mut c)) = clone_safe(profile, 0) else {
-        return None;
-    };
-    c.remove("account_key");
-    if c.get("os_family").and_then(JsValue::as_str) != Some("linux") {
-        drop_linux_keys(&mut c);
-    }
-    Some(c)
-}
-
 /// `optionalHex64(value)` → `(present, valid, value)`.
 fn optional_hex64(v: Option<&JsValue>) -> (bool, bool, String) {
     match v {

@@ -11,7 +11,7 @@ use tokio::time::timeout;
 struct Fixture {
     root: PathBuf,
     file: PathBuf,
-    target: WorkerTarget,
+    target: SlotRef,
     executor: WorkerExecutor,
     listener: TcpListener,
 }
@@ -23,9 +23,9 @@ impl Fixture {
         let file = credfile::slot_worker_credential_path(&home);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, json!({"claudeAiOauth":{"accessToken":"fixture-access", "refreshToken":"fixture-refresh"}}).to_string()).unwrap();
-        let target = WorkerTarget {
+        let target = SlotRef {
             vm_id: "vm-1".into(),
-            home_dir: Some(home),
+            home_dir: home,
             egress: EgressView::Local(Ok(String::new())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -37,14 +37,6 @@ impl Fixture {
             target,
             executor,
             listener,
-        }
-    }
-
-    fn slot(&self) -> SlotRef {
-        SlotRef {
-            vm_id: self.target.vm_id.clone(),
-            home_dir: self.target.home_dir.clone().unwrap(),
-            egress: self.target.egress.clone(),
         }
     }
 
@@ -112,18 +104,70 @@ async fn respond(socket: &mut TcpStream, status: u16, headers: &str, body: &[u8]
 }
 
 #[tokio::test]
-async fn guard_probe_needs_neither_executable_nor_config() {
-    let executor = WorkerExecutor::new(Path::new("/missing"));
-    assert!(executor.probe_attempt_guard().await);
-    let target = WorkerTarget {
-        vm_id: String::new(),
-        home_dir: None,
-        egress: EgressView::Unbound,
-    };
-    let r = executor
-        .run_read_only(&target, WorkerOp::GuardProbe, &WorkerCall::default())
-        .await;
-    assert_eq!(r["body"]["attempt_guard"], true);
+async fn monitor_clears_only_the_old_worker_park_without_refreshing() {
+    use crate::monitor::{MonitorHost, RefreshMonitor};
+    use crate::refresh::{SlotRecordWriter, VmUpdate};
+
+    struct Records(parking_lot::Mutex<Vec<Value>>);
+
+    impl MonitorHost for Records {
+        fn list_targets(&self) -> Vec<Value> {
+            self.0.lock().clone()
+        }
+        fn slot_ref(&self, _: &Value) -> Option<SlotRef> {
+            None
+        }
+        fn ipv6_enabled(&self) -> bool {
+            false
+        }
+        fn dead_slot_reap(&self) -> crate::revocation::DeadSlotReapConfig {
+            Default::default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SlotRecordWriter for Records {
+        async fn update_vm(&self, id: &str, update: VmUpdate) -> Result<(), String> {
+            let mut rows = self.0.lock();
+            let vm = rows.iter_mut().find(|vm| vm["id"] == id).unwrap();
+            if id == "changed" {
+                vm["claude"]["refresh_error"] = json!("refresh_outcome_unknown");
+            }
+            update(vm);
+            Ok(())
+        }
+    }
+
+    let rows = ["parked", "changed"]
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id, "proxy": {"id": "px-local"},
+                "claude": {"has_refresh": true, "refresh_error": "worker_upgrade_required"}
+            })
+        })
+        .collect();
+    let records = Arc::new(Records(parking_lot::Mutex::new(rows)));
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let executor = Arc::new(WorkerExecutor::new(&root));
+    let run = RefreshMonitor::new(
+        Default::default(),
+        Arc::new(RefreshCoordinator::new(&root, executor)),
+        Arc::new(crate::leader::StaticLeader::new(true)),
+        records.clone(),
+        records.clone(),
+        Arc::new(crate::lifecycle::NoLifecycle),
+    )
+    .run_once()
+    .await;
+    assert_eq!(run.due, 0);
+    assert_eq!(run.revived, ["parked"]);
+    let rows = records.0.lock();
+    assert_eq!(rows[0]["claude"]["refresh_error"], Value::Null);
+    assert_eq!(
+        rows[1]["claude"]["refresh_error"],
+        "refresh_outcome_unknown"
+    );
 }
 
 #[tokio::test]
@@ -202,7 +246,7 @@ async fn rotation_preserves_unknown_fields_and_generation_strips_email_and_resea
 #[tokio::test]
 async fn setup_and_api_key_import_roundtrip_schemes_and_type_switches() {
     let fx = Fixture::new().await;
-    let home = fx.target.home_dir.as_ref().unwrap();
+    let home = &fx.target.home_dir;
     let key = format!("{}{}", "sk-ant-api03-", "fixture");
     let crate::import::ImportPlan::Direct(import) =
         crate::import::plan_import(&json!({"api_key":key}), false, js::now_ms())
@@ -460,6 +504,7 @@ async fn validation_blocks_bad_grants_missing_credentials_and_bad_proxies_before
         assert_eq!(r["body"]["error"]["code"], "invalid_arguments");
     }
     assert!(WorkerOp::parse("not-an-operation").is_none());
+    assert!(WorkerOp::parse("guard-probe").is_none());
     for url in [
         "",
         " ",
@@ -606,7 +651,6 @@ impl RefreshPublisher for Published {
 #[tokio::test]
 async fn cancelled_leader_finishes_once_and_follower_uses_rotation_then_forced_refresh_runs() {
     let fx = Fixture::new().await;
-    let slot = fx.slot();
     let mut executor = WorkerExecutor::new(&fx.root);
     executor.test_addr = fx.executor.test_addr;
     let published = Arc::new(Published::default());
@@ -614,7 +658,7 @@ async fn cancelled_leader_finishes_once_and_follower_uses_rotation_then_forced_r
     let coordinator = Arc::new(RefreshCoordinator::new(&fx.root, Arc::new(executor)));
     let start = |force| {
         let c = coordinator.clone();
-        let s = slot.clone();
+        let s = fx.target.clone();
         tokio::spawn(async move {
             c.ensure(
                 &s,

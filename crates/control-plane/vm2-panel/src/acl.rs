@@ -134,12 +134,6 @@ pub fn capabilities_for_role(role: PanelRole) -> &'static [&'static str] {
     }
 }
 
-/// `hasCapability(role, cap)`.
-pub fn has_capability(role: PanelRole, cap: &str) -> bool {
-    let caps = capabilities_for_role(role);
-    caps.contains(&"*") || caps.contains(&cap)
-}
-
 /// `canViewPage(role, view)`.
 pub fn can_view_page(role: PanelRole, view: &str) -> bool {
     views_for_role(role).contains(&view)

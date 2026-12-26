@@ -1193,7 +1193,7 @@ impl ProcessPorts {
              WHEN LOWER(COALESCE(u.model, '')) LIKE 'gpt%' OR LOWER(COALESCE(u.model, '')) LIKE 'codex%' \
                OR LOWER(COALESCE(u.model, '')) LIKE 'o1%' OR LOWER(COALESCE(u.model, '')) LIKE 'o3%' \
                OR LOWER(COALESCE(u.model, '')) LIKE 'o4%' THEN 'openai' ELSE 'anthropic' END AS provider, \
-             COUNT(*)::bigint AS requests, SUM(COALESCE(u.total_cost, 0))::float8 AS total_cost, \
+             COUNT(*)::bigint AS requests, SUM(COALESCE(u.actual_cost, 0))::float8 AS total_cost, \
              SUM(CASE WHEN {err} THEN 1 ELSE 0 END)::bigint AS errors, \
              SUM(CASE WHEN {sla} THEN 1 ELSE 0 END)::bigint AS sla_errors, \
              COUNT(*) FILTER (WHERE {fault})::bigint AS fault_errors, \

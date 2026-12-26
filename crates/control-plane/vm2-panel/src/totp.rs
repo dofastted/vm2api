@@ -234,27 +234,6 @@ pub fn counter_for(at_ms: i64, period: u64) -> i64 {
     seconds.div_euclid(period.max(1) as i64)
 }
 
-/// `timeRemaining(at, period)` in milliseconds.
-pub fn time_remaining(at_ms: i64, period: u64) -> i64 {
-    let p = period.max(1) as i64;
-    let seconds = at_ms.div_euclid(1000);
-    (p - seconds.rem_euclid(p)) * 1000
-}
-
-/// `generateCode(secret, at, opts)`.
-pub fn generate_code(secret: &str, at_ms: i64, opts: &TotpOptions) -> Result<String, TotpError> {
-    let o = normalize_options(opts)?;
-    let key = decode_secret(secret)?;
-    let counter = counter_for(at_ms, o.period);
-    if counter < 0 {
-        return Err(TotpError {
-            code: "invalid_counter",
-            message: "counter out of range".to_owned(),
-        });
-    }
-    Ok(hotp(&key, counter as u64, o.digits, o.algorithm))
-}
-
 /// `matchCounter(code, secret, at, opts)`: the matching time step, or `None`.
 /// `code` is the JS value already stringified (`String(code ?? '')`).
 pub fn match_counter(

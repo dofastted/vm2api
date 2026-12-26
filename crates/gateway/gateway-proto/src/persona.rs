@@ -34,6 +34,7 @@ impl PersonaHideConfig {
         (read > 0 || written > 0).then_some(self.cache_hide)
     }
 
+    #[cfg(test)]
     pub fn from_total(total: u64) -> Self {
         Self {
             official: total,

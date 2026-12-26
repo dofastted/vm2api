@@ -129,7 +129,7 @@ export default function StatisticsAreaChart({
             tickLine={false}
             axisLine={false}
             tickMargin={8}
-            width={56}
+            width={metric === 'cost' ? 'auto' : 56}
             domain={[0, 'dataMax']}
             tickFormatter={(value: number) => formatMetric(metric, value)}
             tick={tick}

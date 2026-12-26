@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 
 use crate::error::ClusterResult;
-use crate::migration::{BoxFut, MigrationPlan, migration_error};
+use crate::migration::{MigrationPlan, migration_error};
 use crate::ssh::session::{SshSession, shell_quote};
 
 /// `slot-transfer.py` (Node's file, byte for byte).
@@ -259,12 +259,6 @@ pub struct RemotePlan {
     pub source_root: String,
 }
 
-/// Remote steps of a node → node move (manager-backed implementation of the copy / preserve /
-/// publish / rollback / finish primitives). Preflight lives with the node image code.
-pub trait RemoteNodes: Send + Sync {
-    fn session(&self, node_id: &str) -> ClusterResult<Arc<dyn SshSession>>;
-}
-
 /// `remove` / `unmark` / `publish` helper calls (15 s each).
 pub async fn helper_call(s: &dyn SshSession, action: &str, args: &[&str]) -> ClusterResult<String> {
     crate::remote_fs::run_remote(
@@ -312,6 +306,3 @@ pub fn summary(
     s.set("same_node", same);
     s
 }
-
-/// Unused-type anchor so the trait object type in docs resolves.
-pub type RemoteFut<'a, T> = BoxFut<'a, T>;

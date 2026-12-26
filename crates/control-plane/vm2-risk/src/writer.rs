@@ -19,9 +19,7 @@ use gateway_store::vm2_risk_repo::policy_device_cooldowns::{
     CooldownRecord, MAX_ROWS as COOLDOWN_MAX_ROWS, UpstreamOutcome,
     ViolationInput as CooldownViolation, ViolationOutcome, WINDOW_MS,
 };
-use gateway_store::vm2_risk_repo::refusal_device_blocks::{
-    BanIdentity, DeviceBanRecord, TimedBlockInput, ViolationInput as BanViolation,
-};
+use gateway_store::vm2_risk_repo::refusal_device_blocks::{DeviceBanRecord, TimedBlockInput};
 use gateway_store::vm2_risk_repo::refusal_guards::{GuardRecord, RememberInput};
 use gateway_store::vm2_risk_repo::refusal_session_blocks::{SessionBlockInput, SessionBlockRecord};
 use gateway_store::vm2_risk_repo::{
@@ -270,67 +268,6 @@ impl RiskWriter {
             c.store.refusal_device_blocks().hit_at(&id, now).await?;
             sync_device(&c, &id).await
         });
-    }
-
-    /// `RefusalDeviceBlocksRepo.recordViolation(identity, ...)` (subject keys + aliases; not on the
-    /// fork's request path). Serialised on the session / first device subject lane; vm2-store
-    /// additionally holds one advisory lock for all such writes.
-    pub async fn device_record_violation(
-        &self,
-        identity: BanIdentity,
-        input: BanViolation,
-        accept_sessions: bool,
-    ) -> Result<Option<DeviceBanRecord>> {
-        let subject = identity
-            .device_id
-            .clone()
-            .or_else(|| identity.machine_id.clone())
-            .or_else(|| identity.session_id.clone())
-            .unwrap_or_default();
-        self.run(&format!("device:{subject}"), move |c| async move {
-            let no_session = |r: &DeviceBanRecord| r.subject_kind != "session";
-            let accepts: Option<&(dyn Fn(&DeviceBanRecord) -> bool + Sync)> = if accept_sessions {
-                None
-            } else {
-                Some(&no_session)
-            };
-            let out = c
-                .store
-                .refusal_device_blocks()
-                .record_violation(&identity, &input, accepts)
-                .await?;
-            // The rows a violation can touch: the session subject, every device subject (keys and
-            // aliases) and the legacy raw rows.
-            let mut keys = vec![crate::index::session_subject_key(&identity)];
-            let subjects = c
-                .store
-                .refusal_device_blocks()
-                .device_subjects(&identity)
-                .await?;
-            for s in &subjects {
-                keys.push(s.key.clone());
-                keys.push(s.alias.clone());
-                let alias = {
-                    let conn = c.store.get_conn().await?;
-                    conn.query_opt(
-                        "SELECT device_key FROM risk_device_aliases WHERE alias_key = $1",
-                        &[&s.alias],
-                    )
-                    .await
-                    .map_err(|e| StoreError::Database(e.to_string()))?
-                    .map(|r| r.get::<_, String>(0))
-                };
-                c.index.apply_alias(&s.alias, alias);
-            }
-            if let Some(r) = &out {
-                keys.push(r.device_id.clone());
-            }
-            for k in keys.into_iter().filter(|k| !k.is_empty()) {
-                sync_device(&c, &k).await?;
-            }
-            Ok(out)
-        })
-        .await
     }
 
     pub async fn device_remove(&self, device_id: &str) -> Result<bool> {

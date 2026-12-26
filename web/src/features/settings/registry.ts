@@ -41,6 +41,7 @@ export type SlotId =
   | 'brand-rules'
   | 'waf-rules'
   | 'thinking-signatures'
+  | 'thinking-signature-accounts'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -756,6 +757,17 @@ function session(v: VendorId): SettingPage {
               read: (raw) => (Array.isArray(raw) ? raw : []),
               all: '还没有指纹',
               hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
+            }
+          ),
+          X(
+            '生效账号',
+            'anthropic.thinking_signature_pool.account_ids',
+            'thinking-signature-accounts',
+            {
+              needs: 'anthropic.thinking_signature_pool.enabled',
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '全部账号',
+              hint: '不选时对全部 Anthropic 账号生效；勾选后仅对指定账号执行思考签名随机替换。',
             }
           ),
           S('签名报错时自动修复', s('signature_repair'), {

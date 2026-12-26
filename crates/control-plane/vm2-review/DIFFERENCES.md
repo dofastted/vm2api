@@ -33,9 +33,7 @@ Kept on purpose:
   title request" check.
 
 R1b additions with the same rule (not read): policy-shadow-context.mjs:52 `shadowToolOrigins` over
-`source.input` items; case-features.mjs:29 `TEST14_OPENAI_INBOUND` (the OpenAI Chat fixture of a
-test-only module) is not ported. `extractCaseFeatures` still reads `tool_choice.function.name` /
-`tools[].function.name` generically, like Node.
+`source.input` items.
 
 Effect: a Claude or Gemini request that also carries Responses fields gets the document,
 fingerprint and distill verdict of the same request without those fields. In the committed
@@ -76,15 +74,6 @@ Retirement keeps Node's semantics exactly: 401/429/529 on a key-bearing target i
 authoritative lane retires it; only a config save that touches `api_keys`/`api_key` re-arms
 (`configure(…, api_keys_changed = true)` ↔ `rearmJevKeys`); no automatic recovery. Nothing in Node
 corresponds to the statistics; they change no decision.
-
-## D4 — Malformed classifier tool schemas do not throw (request-purpose.mjs:29-38)
-
-`isClassifyResultContract` (inside `classifyClaudeRequestPurpose`) reads `body.tools?.find(…)` and
-`schema.required?.includes(…)`. When a client sends a truthy non-array `tools` or a `required` that
-is neither array nor string, Node throws a `TypeError`, which handle-protocol.mjs:2238 does not
-catch (the request fails with a 500). `request_purpose::classify_claude_request_purpose` treats
-such a body as "not the classify_result contract" (no auto-mode context), so it is reviewed like
-any other request. Well-formed bodies give identical results (golden `r1b_purpose`, 800 cases).
 
 ## D5 — Regex step budget (catastrophic backtracking) instead of hanging
 

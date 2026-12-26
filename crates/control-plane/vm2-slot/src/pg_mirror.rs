@@ -549,14 +549,6 @@ impl PgVmMirror {
         wrote
     }
 
-    /// Rows the write-through wrote / upserts that failed (`getVmDbSyncFailureCount`).
-    pub fn write_through_counts(&self) -> (u64, u64) {
-        (
-            self.wt.flushed.load(Ordering::Relaxed),
-            self.wt.failures.load(Ordering::Relaxed),
-        )
-    }
-
     fn queue(&self, id: &str, vm: JsObject, mtime: Option<f64>) {
         self.wt
             .pending

@@ -729,12 +729,21 @@ pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
 
 pub const MAX_ANTHROPIC_THINKING_SIGNATURES: usize = 2048;
 pub const MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS: usize = 32_768;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS: usize = 512;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS: usize = 128;
 
 pub fn is_valid_anthropic_thinking_signature(sig: &str) -> bool {
     !sig.is_empty()
         && sig.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS
         && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
         && !sig.chars().any(char::is_whitespace)
+}
+
+pub fn is_valid_anthropic_thinking_signature_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS
+        && !id.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !id.chars().any(char::is_whitespace)
 }
 
 pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
@@ -759,9 +768,29 @@ pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
             }
         }
     }
+    let mut account_ids: Vec<String> = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "account_ids") {
+        for item in items {
+            if account_ids.len() >= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+                break;
+            }
+            let Some(raw_id) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_id.trim();
+            if !is_valid_anthropic_thinking_signature_account_id(trimmed) {
+                continue;
+            }
+            if seen_accounts.insert(trimmed.to_owned()) {
+                account_ids.push(trimmed.to_owned());
+            }
+        }
+    }
     json!({
         "enabled": enabled,
         "signatures": signatures,
+        "account_ids": account_ids,
     })
 }
 
@@ -911,9 +940,6 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
-
-/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
-pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
 /// `routing.vm.default_computer_os` when absent or invalid.
 pub const DEFAULT_COMPUTER_OS: &str = "macos";
 

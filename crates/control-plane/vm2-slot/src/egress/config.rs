@@ -9,7 +9,7 @@
 //! ensure after the switch.
 
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, is_js_whitespace};
-use crate::kind::{str_or_empty, trimmed};
+use crate::kind::str_or_empty;
 use crate::proxy_pool::{is_local_forwarder_host, js_number};
 use crate::socks::proxy_blocked_reason;
 
@@ -400,9 +400,4 @@ pub fn egress_config_body(cfg: &JsObject) -> String {
     let mut s = jsjson::stringify_pretty(&JsValue::Object(cfg.clone()));
     s.push('\n');
     s
-}
-
-/// `trimmed` re-export for callers building entity ids.
-pub fn trim_id(v: Option<&JsValue>) -> String {
-    trimmed(v)
 }

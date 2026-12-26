@@ -12,7 +12,7 @@ use super::{
 };
 use crate::error::{CragError, CragResult};
 use crate::fsx;
-use crate::host_id::{normalize_device_uuid, uuid_to_host_id};
+use crate::host_id::uuid_to_host_id;
 use crate::js;
 use crate::license::LicenseView;
 use serde_json::{Map, Value, json};
@@ -895,11 +895,6 @@ impl HostSubscription {
         self.redeem(voucher, false, Some(&host_id), order_id)
             .await
             .map(|_| ())
-    }
-
-    /// `resolveDeviceUuid(input)`.
-    pub fn resolve_device_uuid(input: &str) -> Option<String> {
-        normalize_device_uuid(input).and_then(|_| uuid_to_host_id(input))
     }
 
     /// `renewalProof()`.

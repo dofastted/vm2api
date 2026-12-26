@@ -365,15 +365,6 @@ impl SessionService {
         }))
     }
 
-    /// Read-only session verification for background/long-lived streams (e.g. SSE re-checks).
-    /// Unlike [`Self::verify`], this NEVER performs sliding renewal, NEVER writes/prunes PG, and
-    /// NEVER mutates `neg_cache` or `fallback`.
-    pub async fn verify_readonly(&self, token: &str, now: i64) -> Option<SessionEntry> {
-        self.verify_readonly_with_subject(token, now)
-            .await
-            .map(|v| v.session)
-    }
-
     /// Read-only counterpart of [`Self::verify_with_subject`]: reuses the backend's single-query
     /// `read_with_subject` LEFT JOIN to return both [`SessionEntry`] and [`SessionUserLookup`]
     /// without sliding renewal, PG writes/prunes, or cache mutation.

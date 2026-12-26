@@ -14,12 +14,11 @@ import { useVmActions } from '@/features/vm/vm-actions-context'
 import { allowedAction, slotReason } from '@/features/vm/vm-brief-model'
 import {
   SlotActionButton,
-  StateMark,
   type SlotSection,
 } from '@/features/vm/vm-brief-parts'
 import { VmDrawerBody, VmDrawerHead } from '@/features/vm/vm-drawer'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { VM_STATES, vmListState } from '@/features/vm/vm-rack-model'
+import { vmListState } from '@/features/vm/vm-rack-model'
 import { vmOpenButton } from '@/features/vm/vm-tree-model'
 import { useCloseGuard, useWriteBusy } from '@/features/vm/vm-write-guard'
 import { BottomSheet } from './bottom-sheet'
@@ -119,10 +118,9 @@ export function VmSheet({
         </span>
       }
       description={
-        <span className='ve-ell block'>
-          <StateMark state={state} /> {VM_STATES[state].label}
-          {code ? `，${slotListName(shown)}` : ''}
-        </span>
+        code ? (
+          <span className='ve-ell block'>{slotListName(shown)}</span>
+        ) : undefined
       }
       onCloseAutoFocus={(e) => {
         e.preventDefault()

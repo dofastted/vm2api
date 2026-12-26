@@ -947,7 +947,11 @@ impl ImageUsageInput {
             Some(v) => {
                 if let Some(od) = v.as_object() {
                     let img_tok = json_safe_u64(od.get("image_tokens"));
-                    let txt_tok = json_safe_u64(od.get("text_tokens"));
+                    // Codex omits the zero text split when image tokens exhaust the output.
+                    let txt_tok = match od.get("text_tokens") {
+                        None if img_tok == Some(output_tokens) => Some(0),
+                        value => json_safe_u64(value),
+                    };
                     if img_tok.is_none() || txt_tok.is_none() {
                         // Force fail-closed output modality mismatch.
                         (Some(output_tokens.saturating_add(1)), Some(1))

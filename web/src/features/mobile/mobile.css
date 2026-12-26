@@ -1,4 +1,4 @@
-/* 手机版（768px 以下）的外壳和五个主入口。配色来自 .vm-ed，只随手机版代码下载。 */
+/* 手机版（768px 以下）的外壳和五个主入口。 */
 
 /* ---------- 顶栏和底部导航 ---------- */
 .m-top {
@@ -19,9 +19,8 @@
 .m-top > .title {
   flex: 1;
   min-width: 0;
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: var(--text-lg);
+  font-weight: 600;
   white-space: nowrap;
 }
 .m-top > .back {
@@ -109,8 +108,8 @@
   min-width: 18px;
   padding: 0 4px;
   border-radius: 9px;
-  background: #a11a4c;
-  color: #fff;
+  background: var(--status-bad-bg);
+  color: var(--status-bad);
   font-size: 11px;
   font-style: normal;
   font-weight: 650;
@@ -219,7 +218,7 @@
   font-weight: 650;
 }
 .dark .m-seg [aria-pressed='true'] {
-  background: #3b3832;
+  background: var(--select-surface);
 }
 .m-pfs {
   display: grid;
@@ -772,9 +771,6 @@
   font-size: 14px;
   color: var(--muted-foreground);
 }
-.m-sheet > header p .ve-mk {
-  margin-inline-end: 4px;
-}
 .m-sheet > footer {
   display: flex;
   flex: none;
@@ -883,10 +879,6 @@
   width: 17px;
   height: 17px;
 }
-.m-act.main {
-  background: var(--primary);
-  color: var(--primary-foreground);
-}
 /* 列表自己滚动，页面不滚；高度正好是顶栏和底部导航之间 */
 .m-logs {
   display: flex;
@@ -951,19 +943,8 @@
 .m-log .l1 {
   font-size: calc(var(--logs-font-body) + 3px);
 }
-.m-log .l1 > b {
-  flex: none;
-  min-width: 36px;
-}
-.m-log [data-state='ok'] {
-  color: var(--status-ok);
-}
-.m-log [data-state='bad'],
 .m-log .err {
   color: var(--status-bad);
-}
-.m-log [data-state='run'] {
-  color: var(--status-caution);
 }
 .m-log .model {
   flex: 1;
@@ -1021,12 +1002,6 @@
 }
 
 /* ---------- 密钥 ---------- */
-.m-keys [data-slot='select-trigger'] {
-  flex: none;
-  height: 46px;
-  border-radius: 12px;
-  background: var(--card);
-}
 .m-key {
   display: grid;
   gap: 7px;
@@ -1036,16 +1011,17 @@
   background: var(--card);
   text-align: start;
 }
-.m-key:active {
-  background: var(--ve-selected);
+.m-key[data-inactive] {
+  background: var(--muted);
 }
-.m-key > span {
+.m-key:active {
+  background: var(--select-surface);
+}
+.m-key :is(.l1, .l2) {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-.m-key :is(.l1, .l2) {
   justify-content: space-between;
 }
 .m-key .l1 > b {
@@ -1055,22 +1031,6 @@
 }
 .m-key .l2 > :last-child {
   font-size: 13px;
-  color: var(--muted-foreground);
-}
-.m-key .l3 {
-  min-height: 20px;
-  font-size: 13px;
-  color: var(--muted-foreground);
-}
-.m-key .l3 .ve-tr {
-  flex: 1;
-  height: 8px;
-}
-.m-key .l3 b {
-  flex: none;
-}
-:where(.m-key .l3 b) {
-  color: var(--foreground);
 }
 .m-facts {
   padding-top: 12px;

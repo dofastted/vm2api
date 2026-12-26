@@ -149,11 +149,6 @@ pub fn vs(s: &str) -> Value {
     Value::str(s)
 }
 
-/// `Value::String` from UTF-16.
-pub fn vu(s: JsString) -> Value {
-    Value::String(s)
-}
-
 /// Optional string or `null`.
 pub fn vs_opt(s: Option<&str>) -> Value {
     s.map_or(Value::Null, Value::str)

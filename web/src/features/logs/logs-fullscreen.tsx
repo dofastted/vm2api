@@ -2,7 +2,7 @@ import { useId, useState, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { Minimize2, SlidersHorizontal } from 'lucide-react'
-import { formatCurrency } from '@/lib/usage-format'
+import { BILLING_TIME_ZONE, formatCurrency } from '@/lib/usage-format'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
@@ -135,9 +135,11 @@ function LogsFullscreenBody({
   const isMobile = useIsMobile()
   const [hideProvider, setHideProvider] = useState(false)
   const hideProviderSwitchId = useId()
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   const overview = useQuery(
-    usageLogsOverviewQueryOptions(tz, FULLSCREEN_POLL_INTERVAL_MS)
+    usageLogsOverviewQueryOptions(
+      BILLING_TIME_ZONE,
+      FULLSCREEN_POLL_INTERVAL_MS
+    )
   )
   const data = overview.data
 
@@ -245,7 +247,7 @@ function LogsFullscreenBody({
                 overview.isError && !data
                   ? '概览加载失败'
                   : data
-                    ? formatCurrency(data.todayActualCost ?? 0, 2)
+                    ? formatCurrency(data.todayActualCost ?? 0)
                     : '—'
               }
             />

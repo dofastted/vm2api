@@ -1111,37 +1111,22 @@ impl Pool {
 
     // -- operator edits ----------------------------------------------------
 
-    /// `setEnabled(proxyId, enabled)`. Disable = operator quarantine
-    /// (`status: dead`, `last_error: null`) plus `proxy_manually_disabled` holds;
-    /// enable resets the streak. Bindings are untouched either way.
-    pub fn set_enabled(
-        &mut self,
-        proxy_id: &str,
-        on: bool,
-    ) -> Result<(JsObject, Vec<Cascade>), PoolError> {
+    /// Manual disable has no probe error. The controller applies holds from the slot records.
+    pub fn set_enabled(&mut self, proxy_id: &str, on: bool) -> Result<JsObject, PoolError> {
         let idx = self
             .index_of(proxy_id)
             .ok_or_else(|| PoolError::code("proxy_not_found"))?;
         self.replace_identity(proxy_id);
-        let mut cascades = Vec::new();
         let row = &mut self.pool.rows[idx];
         row.set("enabled", on);
+        row.set("last_error", JsValue::Null);
         if on {
             row.set("status", "unknown");
             row.set("consecutive_failures", 0.0);
-            row.set("last_error", JsValue::Null);
         } else {
             row.set("status", "dead");
-            row.set("last_error", JsValue::Null);
-            for vm in bound_vm_ids_of(row) {
-                cascades.push(Cascade::Disable {
-                    vm_id: vm,
-                    reason: "proxy_manually_disabled".into(),
-                    proxy_id: proxy_id.to_string(),
-                });
-            }
         }
-        Ok((row.clone(), cascades))
+        Ok(row.clone())
     }
 
     /// `remove(proxyId)`: the row goes; the slots that listed it keep their

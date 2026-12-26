@@ -649,10 +649,7 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
             if !enabled(p) || status(p) == "dead" {
                 return false;
             }
-            let ids = bound_ids(p);
-            let codex_count = input.facts.bound_codex_ids(&ids).len();
-            let claude_count = ids.len().saturating_sub(codex_count);
-            (claude_count as f64) < limit || (codex_count as f64) < codex_limit
+            (bound_ids(p).len() as f64) < limit
         })
         .count();
     let bound = proxies.iter().filter(|p| !bound_ids(p).is_empty()).count();
@@ -670,7 +667,8 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
         let ids = bound_ids(p);
         let codex_count = input.facts.bound_codex_ids(&ids).len();
         codex_slots_used += codex_count;
-        slots_used += ids.len().saturating_sub(codex_count);
+        // ProxyPool::bind applies one limit across all VM platforms.
+        slots_used += ids.len();
     }
     let total = proxies.len();
     let mut out = Map::new();

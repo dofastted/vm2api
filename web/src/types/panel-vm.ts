@@ -1282,7 +1282,7 @@ export type VmUsageStats = {
   endpoints: VmUsageStatsRank[]
 }
 
-/** `billing.window_5h` / `window_7d`：本窗口官方价汇总。 */
+/** `billing.window_5h` / `window_7d`：本窗口实扣汇总。 */
 export type VmBillingPeriod = {
   requests: number
   input_tokens: number

@@ -11,7 +11,7 @@ use crate::error::{CragError, CragResult};
 use crate::fetch::{Fetch, FetchRequest};
 use crate::fsx::{self, Meta};
 use crate::js;
-use crate::subscription::{is_kvm_runtime, is_valid_vm_id};
+use crate::subscription::is_kvm_runtime;
 use serde_json::{Map, Value, json};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -1586,9 +1586,4 @@ impl PackageTrust for FixedTrust {
     fn package_manifest(&self) -> Option<PathBuf> {
         self.manifest.clone()
     }
-}
-
-#[allow(dead_code)]
-fn _vm_ok(id: &str) -> bool {
-    is_valid_vm_id(id)
 }

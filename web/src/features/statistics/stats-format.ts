@@ -26,15 +26,6 @@ export const STATS_RANGES: { id: StatsRange; label: string }[] = [
   { id: 'thisMonth', label: '本月' },
 ]
 
-/** 浏览器 IANA 时区；取不到时退回 UTC，与后端默认一致。 */
-export function browserTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-  } catch {
-    return 'UTC'
-  }
-}
-
 const formatters = new Map<string, Intl.DateTimeFormat>()
 
 function zonedParts(iso: string, timeZone: string) {

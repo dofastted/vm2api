@@ -258,6 +258,3 @@ pub fn is_containerized() -> bool {
         .iter()
         .any(|f| Path::new(f).exists())
 }
-
-/// The kind of a sampled source (`identity_source`).
-pub type SourceKind = &'static str;
