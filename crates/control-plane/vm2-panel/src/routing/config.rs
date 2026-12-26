@@ -904,7 +904,7 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             None => base_pool,
             Some(pp) => {
                 let mut m = base_pool.as_object().cloned().unwrap_or_default();
-                for k in ["enabled", "signatures"] {
+                for k in ["enabled", "signatures", "account_ids"] {
                     if let Some(v) = pp.get(k) {
                         set(&mut m, k, v.clone());
                     }
@@ -1079,6 +1079,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     data["anthropic"]["thinking_signature_pool"] = json!({
         "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
         "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),
+        "account_ids": ant_sig_cfg.thinking_signature_pool.account_ids.as_ref(),
     });
     let compat = &mut data["compatibility"];
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
