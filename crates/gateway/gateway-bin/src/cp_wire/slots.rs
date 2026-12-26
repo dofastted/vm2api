@@ -1226,6 +1226,26 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         clock.clone(),
     ));
     let tracker = Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new());
+    // Restore identity/generation before accepting imports or terminal events after restart.
+    // list_active is newest-first; other providers can retain legacy duplicates.
+    let persisted = store
+        .credential_lifecycles()
+        .list_active(None)
+        .await
+        .map_err(|e| format!("hydrate credential lifecycles: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut hydrated = Vec::new();
+    for row in persisted {
+        if !seen.insert(row.slot_id.clone()) {
+            continue;
+        }
+        let mut value = serde_json::to_value(&row).map_err(|e| e.to_string())?;
+        value["last_state"] = Value::String(row.last_state.unwrap_or_else(|| "ok".into()));
+        let row =
+            serde_json::from_value(value).map_err(|e| format!("hydrate lifecycle row: {e}"))?;
+        hydrated.push(row);
+    }
+    tracker.hydrate(hydrated);
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),

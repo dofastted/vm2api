@@ -304,10 +304,25 @@ impl LifecycleTracker {
     pub async fn flush(&self, store: &dyn LifecycleStore) -> Result<(), String> {
         let (rows, events) = self.drain();
         if !rows.is_empty() {
-            store.upsert_lifecycles(rows).await?;
+            if let Err(err) = store.upsert_lifecycles(rows.clone()).await {
+                let mut st = self.state.lock();
+                let newer = std::mem::take(&mut st.dirty);
+                st.dirty = rows;
+                st.dirty.extend(newer);
+                let newer = std::mem::take(&mut st.events);
+                st.events = events;
+                st.events.extend(newer);
+                return Err(err);
+            }
         }
         if !events.is_empty() {
-            store.insert_events(events).await?;
+            if let Err(err) = store.insert_events(events.clone()).await {
+                let mut st = self.state.lock();
+                let newer = std::mem::take(&mut st.events);
+                st.events = events;
+                st.events.extend(newer);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -317,6 +332,8 @@ impl LifecycleTracker {
         let mut st = self.state.lock();
         if let Some(existing) = st.active.get_mut(&c.slot_id)
             && existing.credential_key == c.credential_key
+            && existing.provider == c.provider
+            && existing.owner_user_id == c.owner_user_id
         {
             let mut changed = false;
             let mut set = |field: &mut Option<String>, v: &Option<String>| {
@@ -369,10 +386,7 @@ impl LifecycleTracker {
             slot_code: c.slot_code.clone(),
             external_account_id: c.external_account_id.clone(),
             email: c.email.clone(),
-            owner_user_id: c
-                .owner_user_id
-                .clone()
-                .or_else(|| swapped.as_ref().and_then(|s| s.owner_user_id.clone())),
+            owner_user_id: c.owner_user_id.clone(),
             load_source: c.load_source.clone(),
             end_detail: None,
             actor: c.actor.clone(),
@@ -554,5 +568,75 @@ pub struct RecordingSink(pub Mutex<Vec<TrackerCall>>);
 impl LifecycleSink for RecordingSink {
     fn call(&self, call: TrackerCall) {
         self.0.lock().push(call);
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    fn loaded(owner: Option<&str>) -> CredentialLoaded {
+        CredentialLoaded {
+            slot_id: "slot".into(),
+            provider: "openai".into(),
+            credential_key: "openai:a".into(),
+            auth_method: "oauth".into(),
+            external_account_id: None,
+            email: None,
+            owner_user_id: owner.map(str::to_owned),
+            load_source: Some("json".into()),
+            actor: None,
+            slot_code: None,
+            healthy: true,
+        }
+    }
+
+    #[test]
+    fn hydrated_reimport_keeps_generation_but_owner_change_does_not() {
+        let first = LifecycleTracker::new();
+        first.call(TrackerCall::CredentialLoaded(loaded(Some("tenant"))));
+        let original = first.active("slot").unwrap();
+        let restarted = LifecycleTracker::new();
+        restarted.hydrate(vec![original.clone()]);
+        restarted.call(TrackerCall::CredentialLoaded(loaded(Some("tenant"))));
+        assert_eq!(
+            restarted.active("slot").unwrap().lifecycle_id,
+            original.lifecycle_id
+        );
+        restarted.call(TrackerCall::CredentialLoaded(loaded(None)));
+        let next = restarted.active("slot").unwrap();
+        assert_ne!(next.lifecycle_id, original.lifecycle_id);
+        assert_eq!(
+            next.owner_user_id, None,
+            "unassigned credentials must not inherit a previous tenant"
+        );
+    }
+
+    struct FailingStore;
+    #[async_trait::async_trait]
+    impl LifecycleStore for FailingStore {
+        async fn upsert_lifecycles(&self, _: Vec<LifecycleRow>) -> Result<(), String> {
+            Err("offline".into())
+        }
+        async fn insert_events(&self, _: Vec<Value>) -> Result<(), String> {
+            panic!("must preserve events until structural write succeeds")
+        }
+        async fn active_by_slot(&self, _: &str) -> Result<Option<LifecycleRow>, String> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_flush_retains_structural_rows_and_events_for_retry() {
+        let tracker = LifecycleTracker::new();
+        tracker.call(TrackerCall::CredentialLoaded(loaded(None)));
+        assert!(tracker.flush(&FailingStore).await.is_err());
+        let (rows, events) = tracker.drain();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            rows[0].lifecycle_id,
+            tracker.active("slot").unwrap().lifecycle_id
+        );
     }
 }

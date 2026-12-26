@@ -76,6 +76,12 @@ fn estimate_evidence_input_bytes(input: &EvidenceCaptureInput) -> usize {
 /// Per-request or per-attempt additive statistics delta targeting `credential_lifecycles`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CredentialLifecycleDelta {
+    /// Stable across a retry of the same completed request; retained independently of logs.
+    #[serde(default)]
+    pub event_id: Option<String>,
+    /// Request start reconstructed from completion time/duration; separate from usage time.
+    #[serde(default)]
+    pub attribution_at: Option<String>,
     /// Canonical slot id (`vm-01` for Claude/Codex, `gemini:<raw_id>` for Gemini).
     pub slot_id: String,
     /// `"anthropic" | "openai" | "gemini"`.
@@ -130,6 +136,11 @@ impl CredentialLifecycleDelta {
             .unwrap_or(row.cache_creation_5m_tokens + row.cache_creation_1h_tokens)
             .max(0);
         Some(Self {
+            event_id: clean_opt_str(Some(&row.request_id))
+                .or_else(|| clean_opt_str(Some(&row.id)))
+                .map(|id| format!("request:{id}")),
+            attribution_at: parse_iso_to_ms(&ts)
+                .map(|ms| ms_to_iso(ms.saturating_sub(row.duration_ms.unwrap_or(0).max(0) as u64))),
             slot_id,
             provider: provider.to_string(),
             account_id: row
@@ -634,6 +645,8 @@ WHERE t.lifecycle_id = d.lifecycle_id
 
 #[derive(Clone, Debug)]
 struct CoalescedSlotDelta {
+    event_id: Option<String>,
+    attribution_at: String,
     slot_id: String,
     provider: String,
     account_id: Option<String>,
@@ -840,13 +853,32 @@ fn merge_raw_delta_into_map(
         .unwrap_or(d.http_status);
     let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
 
-    if !by_slot.contains_key(&slot_id) && by_slot.len() >= max_pending {
+    let map_key = if prov == "openai" {
+        serde_json::to_string(&(
+            slot_id.as_str(),
+            &d.credential_key,
+            &d.account_id,
+            &d.owner_user_id,
+            &d.attribution_at,
+            &d.event_id,
+            ts.as_str(),
+        ))
+        .expect("lifecycle accounting key")
+    } else {
+        slot_id.clone()
+    };
+    if prov == "openai" && d.event_id.is_some() && by_slot.contains_key(&map_key) {
+        return;
+    }
+    if !by_slot.contains_key(&map_key) && by_slot.len() >= max_pending {
         by_slot.pop_first();
     }
 
     let entry = by_slot
-        .entry(slot_id.clone())
+        .entry(map_key)
         .or_insert_with(|| CoalescedSlotDelta {
+            event_id: d.event_id.clone(),
+            attribution_at: d.attribution_at.clone().unwrap_or_else(|| ts.clone()),
             slot_id,
             provider: prov.to_string(),
             account_id: clean_opt_str(d.account_id.as_deref()),
@@ -988,7 +1020,9 @@ fn restore_failed_lifecycle_deltas(
 ) {
     for (slot_id, failed_delta) in failed {
         if let Some(existing) = pending.get_mut(&slot_id) {
-            merge_coalesced_slot_delta(existing, &failed_delta);
+            if failed_delta.provider != "openai" || failed_delta.event_id.is_none() {
+                merge_coalesced_slot_delta(existing, &failed_delta);
+            }
         } else if pending.len() < max_pending {
             pending.insert(slot_id, failed_delta);
         }
@@ -1016,10 +1050,22 @@ async fn apply_lifecycle_deltas_pg(
     pool: &deadpool_postgres::Pool,
     coalesced: &[CoalescedSlotDelta],
 ) -> Result<(), StoreError> {
-    let client = pool
+    let mut connection = pool
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let client = connection
+        .transaction()
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let ordered_slots: std::collections::BTreeSet<&str> =
+        coalesced.iter().map(|d| d.slot_id.as_str()).collect();
+    for slot in ordered_slots {
+        client
+            .query_one("SELECT vm2_lifecycle_lock($1)", &[&slot])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+    }
 
     let slot_ids: Vec<String> = coalesced.iter().map(|d| d.slot_id.clone()).collect();
     let active_rows = match client
@@ -1059,8 +1105,27 @@ async fn apply_lifecycle_deltas_pg(
     let mut new_owners: Vec<Option<String>> = Vec::new();
 
     let mut resolved_lids = Vec::with_capacity(coalesced.len());
+    let mut accepted = Vec::with_capacity(coalesced.len());
     for d in coalesced {
-        if let Some(lid) = active_map.get(&d.slot_id) {
+        if d.provider == "openai" {
+            if let Some(id) = &d.event_id {
+                let inserted = client.execute("INSERT INTO codex_lifecycle_accounted_events(event_id) VALUES($1) ON CONFLICT DO NOTHING", &[id])
+                    .await.map_err(|e| StoreError::Database(e.to_string()))?;
+                if inserted == 0 {
+                    continue;
+                }
+            }
+            let key = derive_fallback_credential_key(d);
+            let at = &d.attribution_at;
+            let row = client
+                .query_one(
+                    "SELECT vm2_resolve_codex_lifecycle($1,$2,$3,$4,$5)",
+                    &[&d.slot_id, &key, &d.owner_user_id, &at, &d.updated_at],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            resolved_lids.push(row.get(0));
+        } else if let Some(lid) = active_map.get(&d.slot_id) {
             resolved_lids.push(lid.clone());
         } else {
             let lid = Uuid::new_v4().to_string();
@@ -1077,6 +1142,7 @@ async fn apply_lifecycle_deltas_pg(
             new_owners.push(d.owner_user_id.clone());
             resolved_lids.push(lid);
         }
+        accepted.push(d);
     }
 
     if !new_lids.is_empty() {
@@ -1110,6 +1176,19 @@ async fn apply_lifecycle_deltas_pg(
             .map_err(|e| StoreError::Database(e.to_string()))?;
     }
 
+    // Keep deltas aligned with the resolved IDs after deduplication.
+    // PostgreSQL UPDATE ... FROM must receive at most one delta per target row.
+    // Different identities/timestamps may have resolved to the same durable lifecycle.
+    let mut by_lifecycle: BTreeMap<String, CoalescedSlotDelta> = BTreeMap::new();
+    for (id, delta) in resolved_lids.into_iter().zip(accepted) {
+        if let Some(existing) = by_lifecycle.get_mut(&id) {
+            merge_coalesced_slot_delta(existing, delta);
+        } else {
+            by_lifecycle.insert(id, delta.clone());
+        }
+    }
+    let (resolved_lids, merged): (Vec<_>, Vec<_>) = by_lifecycle.into_iter().unzip();
+    let coalesced = &merged;
     let n = coalesced.len();
     let zeros = vec![0i64; n];
     let none_dates: Vec<Option<String>> = vec![None; n];
@@ -1160,7 +1239,7 @@ async fn apply_lifecycle_deltas_pg(
     }
 
     let stmt = client
-        .prepare_cached(PG_UNNEST_APPLY_DELTAS_SQL)
+        .prepare(PG_UNNEST_APPLY_DELTAS_SQL)
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
     client
@@ -1198,6 +1277,10 @@ async fn apply_lifecycle_deltas_pg(
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
 
+    client
+        .commit()
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -2341,53 +2424,7 @@ mod tests {
         let client = pg.pool.get().await.unwrap();
         client
             .batch_execute(
-                "CREATE TABLE credential_lifecycles (
-                    lifecycle_id TEXT PRIMARY KEY,
-                    credential_key TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    auth_method TEXT NOT NULL DEFAULT 'oauth',
-                    slot_id TEXT NOT NULL,
-                    slot_code TEXT,
-                    external_account_id TEXT,
-                    email TEXT,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    loaded_at TEXT NOT NULL,
-                    first_used_at TEXT,
-                    last_used_at TEXT,
-                    ended_at TEXT,
-                    end_reason TEXT,
-                    active_since TEXT,
-                    active_ms BIGINT NOT NULL DEFAULT 0,
-                    last_state TEXT,
-                    refresh_count BIGINT NOT NULL DEFAULT 0,
-                    refresh_fail_count BIGINT NOT NULL DEFAULT 0,
-                    last_refreshed_at TEXT,
-                    requests BIGINT NOT NULL DEFAULT 0,
-                    success_requests BIGINT NOT NULL DEFAULT 0,
-                    error_requests BIGINT NOT NULL DEFAULT 0,
-                    status_429_count BIGINT NOT NULL DEFAULT 0,
-                    status_401_count BIGINT NOT NULL DEFAULT 0,
-                    status_403_count BIGINT NOT NULL DEFAULT 0,
-                    status_5xx_count BIGINT NOT NULL DEFAULT 0,
-                    status_529_count BIGINT NOT NULL DEFAULT 0,
-                    attempt_errors BIGINT NOT NULL DEFAULT 0,
-                    input_tokens BIGINT NOT NULL DEFAULT 0,
-                    output_tokens BIGINT NOT NULL DEFAULT 0,
-                    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
-                    cache_creation_tokens BIGINT NOT NULL DEFAULT 0,
-                    total_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    actual_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    duration_ms_sum BIGINT NOT NULL DEFAULT 0,
-                    ttft_ms_sum BIGINT NOT NULL DEFAULT 0,
-                    ttft_count BIGINT NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    owner_user_id TEXT,
-                    load_source TEXT,
-                    end_detail TEXT,
-                    actor TEXT
-                );
-                CREATE TABLE evidence_files (
+                "CREATE TABLE evidence_files (
                     evidence_id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
                     request_id TEXT NOT NULL,
@@ -2412,8 +2449,132 @@ mod tests {
             )
             .await
             .unwrap();
+        for sql in [
+            include_str!("../../../../migrations/001_init.sql"),
+            include_str!(
+                "../../../../migrations/019_slot_identities_and_credential_lifecycles.sql"
+            ),
+            include_str!("../../../../migrations/025_credential_lifecycle_events_and_meta.sql"),
+            include_str!("../../../../migrations/068_codex_lifecycle_accounting.sql"),
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
         let store = GatewayObservabilityStore::new(pg.db(), None, dir.clone());
         Some((dir, pg, store))
+    }
+
+    #[tokio::test]
+    async fn codex_deltas_do_not_mix_identities_owners_or_drop_same_lifecycle_updates() {
+        let Some((dir, pg, store)) = setup_pg_obs_store("codex_identity").await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client.batch_execute("INSERT INTO credential_lifecycles(lifecycle_id,credential_key,provider,slot_id,loaded_at,created_at,updated_at) VALUES
+          ('account-a','openai:a','openai','slot','2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z'),
+          ('account-b','openai:b','openai','slot','2026-12-24T01:00:00.000Z','2026-12-24T01:00:00.000Z','2026-12-24T01:00:00.000Z');").await.unwrap();
+        drop(client);
+        for (key, at, cost, owner) in [
+            ("openai:a", "2026-12-24T00:30:00.000Z", 10.0, None),
+            ("openai:a", "2026-12-24T00:50:00.000Z", 3.0, None),
+            ("openai:b", "2026-12-24T01:10:00.000Z", 5.0, None),
+            ("openai:b", "2026-12-24T01:11:00.000Z", 2.0, None),
+            (
+                "openai:b",
+                "2026-12-24T01:10:00.000Z",
+                500.0,
+                Some("other-owner"),
+            ),
+        ] {
+            store.record_lifecycle_delta(CredentialLifecycleDelta {
+                slot_id: "slot".into(),
+                provider: "openai".into(),
+                credential_key: Some(key.into()),
+                timestamp_iso: at.into(),
+                total_cost: cost,
+                is_success: true,
+                http_status: 200,
+                owner_user_id: owner.map(str::to_owned),
+                ..Default::default()
+            });
+        }
+        store.flush().await.unwrap();
+        let client = pg.pool.get().await.unwrap();
+        let rows = client.query("SELECT lifecycle_id,total_cost,requests FROM credential_lifecycles WHERE lifecycle_id IN ('account-a','account-b') ORDER BY lifecycle_id", &[]).await.unwrap();
+        assert_eq!(rows[0].get::<_, f64>(1), 13.0);
+        assert_eq!(rows[0].get::<_, i64>(2), 2);
+        assert_eq!(rows[1].get::<_, f64>(1), 7.0);
+        assert_eq!(rows[1].get::<_, i64>(2), 2);
+        let active = client
+            .query_one(
+                "SELECT lifecycle_id FROM credential_lifecycles WHERE status='active'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(active.get::<_, String>(0), "account-b");
+        drop(client);
+        pg.cleanup().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn codex_completed_event_dedup_is_shared_with_usage_log_commit() {
+        let Some((dir, pg, store)) = setup_pg_obs_store("codex_dedup").await else {
+            return;
+        };
+        let row = UsageLogRow {
+            id: "row".into(),
+            request_id: "req".into(),
+            vm_id: Some("slot".into()),
+            usage_account_id: Some("openai:a".into()),
+            via: Some("codex".into()),
+            created_at: "2026-12-24T00:10:00.000Z".into(),
+            status: Some(200),
+            total_cost: Some(5.0),
+            ..Default::default()
+        };
+        let delta = CredentialLifecycleDelta::from_usage_log(&row).unwrap();
+        store.record_lifecycle_delta(delta.clone());
+        store.record_lifecycle_delta(delta.clone());
+        store.flush().await.unwrap();
+        // Simulate commit acknowledgement loss: replay the identical failed batch.
+        store.record_lifecycle_delta(delta.clone());
+        store.flush().await.unwrap();
+        let c = pg.pool.get().await.unwrap();
+        c.batch_execute("INSERT INTO usage_logs(id,request_id,vm_id,usage_account_id,created_at,status,total_cost)
+          VALUES('row','req','slot','openai:a','2026-12-24T00:10:00.000Z',200,5),
+          ('row2','req2','slot','openai:a','2026-12-24T00:11:00.000Z',200,7)").await.unwrap();
+        let mut row2 = row.clone();
+        row2.request_id = "req2".into();
+        row2.id = "row2".into();
+        row2.total_cost = Some(7.0);
+        row2.created_at = "2026-12-24T00:11:00.000Z".into();
+        store.record_lifecycle_delta(CredentialLifecycleDelta::from_usage_log(&row2).unwrap());
+        store.flush().await.unwrap();
+        // Exercise actual concurrent writers, in addition to both sequential orders above.
+        let mut row3 = row2.clone();
+        row3.request_id = "req3".into();
+        row3.id = "row3".into();
+        row3.total_cost = Some(11.0);
+        row3.created_at = "2026-12-24T00:12:00.000Z".into();
+        store.record_lifecycle_delta(CredentialLifecycleDelta::from_usage_log(&row3).unwrap());
+        let (sideband, inserted) = tokio::join!(store.flush(), c.batch_execute(
+            "INSERT INTO usage_logs(id,request_id,vm_id,usage_account_id,created_at,status,total_cost)
+             VALUES('row3','req3','slot','openai:a','2026-12-24T00:12:00.000Z',200,11)"));
+        sideband.unwrap();
+        inserted.unwrap();
+        let result = c
+            .query_one(
+                "SELECT SUM(total_cost)::float8,SUM(requests)::bigint FROM credential_lifecycles",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.get::<_, f64>(0), 23.0);
+        assert_eq!(result.get::<_, i64>(1), 3);
+        drop(c);
+        pg.cleanup().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2867,7 +3028,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            derive_fallback_credential_key(&by_slot["vm-09"]),
+            derive_fallback_credential_key(by_slot.values().next().unwrap()),
             "openai:acct-uuid-9"
         );
 
@@ -2887,7 +3048,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            derive_fallback_credential_key(&by_slot_vm["vm-09"]),
+            derive_fallback_credential_key(by_slot_vm.values().next().unwrap()),
             "openai:slot:vm-09"
         );
     }
