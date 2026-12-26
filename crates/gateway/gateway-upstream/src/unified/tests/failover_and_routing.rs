@@ -3890,3 +3890,351 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
 
     srv_handle.abort();
 }
+
+/// CRAG's local-gate 429 takes the whole slot out until the gate lifts, so other models move to
+/// another slot without being penalised; a real upstream Fable 429 still cools only Fable.
+pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    const OK: u16 = 200;
+    const LOCAL_GATE: u16 = 1;
+    const UPSTREAM_429: u16 = 429;
+
+    async fn slot(
+        mode: Arc<AtomicU16>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_qa_mock_server(move |_req| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mode = mode.load(Ordering::SeqCst);
+            async move {
+                let (status, retry_after, body) = match mode {
+                    LOCAL_GATE => (
+                        429,
+                        Some("120"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 120s","details":{"retry_after_sec":120,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":120}}}"#,
+                    ),
+                    UPSTREAM_429 => (
+                        429,
+                        Some("30"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                    ),
+                    _ => (
+                        200,
+                        None,
+                        concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        ),
+                    ),
+                };
+                let mut builder = http::Response::builder()
+                    .status(status)
+                    .header(
+                        "content-type",
+                        if status == 200 {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    );
+                if let Some(secs) = retry_after {
+                    builder = builder.header("retry-after", secs);
+                }
+                builder
+                    .body(http_body_util::Full::new(Bytes::from(body)))
+                    .unwrap()
+            }
+        })
+        .await
+    }
+
+    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>);
+    impl FleetSnapshotStore for SlotFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({ "failover": { "max_account_switches": 1 } }),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0
+                .iter()
+                .find(|v| v.vm_id.as_str() == id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0.iter().cloned().map(Arc::new).collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("slot-tok"))
+        }
+    }
+
+    struct SlotLicense;
+    impl gateway_risk::CragLicenseVerifier for SlotLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let a_mode = Arc::new(AtomicU16::new(OK));
+    let b_mode = Arc::new(AtomicU16::new(OK));
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let (a_url, a_srv) = slot(Arc::clone(&a_mode), Arc::clone(&a_hits)).await;
+    let (b_url, b_srv) = slot(Arc::clone(&b_mode), Arc::clone(&b_hits)).await;
+    let hits = || (a_hits.load(Ordering::SeqCst), b_hits.load(Ordering::SeqCst));
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let slots = [("vm-a", MemberRole::Active), ("vm-b", MemberRole::Standby)];
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gate"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: slots
+                .iter()
+                .map(|(id, _)| BackendNodeConfig {
+                    node_key: NodeKey::from(format!("claude_vm:{id}")),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::from(*id),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                })
+                .collect(),
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, role))| PoolMemberConfig {
+                        node_key: NodeKey::from(format!("claude_vm:{id}")),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::from(*id),
+                        enabled: true,
+                        member_role: *role,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: (i + 1) as i32,
+                    })
+                    .collect(),
+                // Short, so requests that find every slot parked give up quickly.
+                queue_wait_ms: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let fleet = Arc::new(SlotFleet(
+        [("vm-a", &a_url, "a"), ("vm-b", &b_url, "b")]
+            .into_iter()
+            .map(|(id, url, n)| gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::from(id),
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                account_id: Some(CompactString::from(format!(
+                    "11111111-1111-4111-8111-00000000000{n}"
+                ))),
+                dataplane: CompactString::const_new("http_mock"),
+                proxy_url: Some(url.clone()),
+                persona_preset: Some("official_full".to_owned()),
+                ..Default::default()
+            })
+            .collect(),
+    ));
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(SlotLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let sent = AtomicUsize::new(0);
+    let send = async |session: &'static str, model: &str| {
+        let n = sent.fetch_add(1, Ordering::SeqCst);
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::from(format!("req-gate-{n}")),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::from_iter([(
+                http::header::HeaderName::from_static("x-session-id"),
+                http::HeaderValue::from_static(session),
+            )]),
+            raw_body: Bytes::from(
+                json!({
+                    "model": model,
+                    "stream": true,
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": session }],
+                    "metadata": { "user_id": session }
+                })
+                .to_string(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-gate"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        };
+        // Status and Retry-After, either rendered or still as the scheduler's error.
+        match runner.execute_unified(ctx).await {
+            Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
+                resp.status.as_u16(),
+                resp.headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()),
+            ),
+            Ok(UnifiedExecutionOutcome::Stream(mut stream)) => {
+                while stream.body_rx.recv().await.is_some() {}
+                (stream.status.as_u16(), None)
+            }
+            Err(GatewayError::Schedule(err)) => (err.http_status_code(), err.retry_after_sec()),
+            other => panic!("expected a reply or a scheduler refusal, got {other:?}"),
+        }
+    };
+    let slot_a = || {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm-a")
+            .expect("slot a present")
+    };
+    let ok = (200, None);
+    let sticky = "550e8400-e29b-41d4-a716-4466554400a1";
+    let second = "550e8400-e29b-41d4-a716-4466554400a2";
+    let third = "550e8400-e29b-41d4-a716-4466554400a3";
+
+    assert_eq!(send(sticky, "claude-sonnet-4-6").await, ok);
+    assert_eq!(hits(), (1, 0));
+
+    // The pinned slot's gate closes: the same request is answered by the other slot.
+    a_mode.store(LOCAL_GATE, Ordering::SeqCst);
+    assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (2, 1));
+    let parked = slot_a();
+    assert!(parked.restricted);
+    assert_eq!(parked.restriction_until_ms, Some(130_000));
+    assert_eq!(parked.active_model_cooldowns, 0);
+    assert_eq!(parked.node_cooldown_until_ms, 0);
+    assert_eq!(parked.sink_seq, 0);
+    assert_eq!(parked.consecutive_failures, 0);
+
+    // No further request reaches the parked slot, although it would answer now.
+    a_mode.store(OK, Ordering::SeqCst);
+    assert_eq!(send(second, "claude-sonnet-4-6").await, ok);
+    assert_eq!(hits(), (2, 2));
+
+    // Both slots parked: the client gets a 429 and no slot is tried again.
+    clock.advance_ms(20_000);
+    b_mode.store(LOCAL_GATE, Ordering::SeqCst);
+    // The request that discovers b's gate has nowhere left to go. The client-facing Retry-After
+    // keeps the existing 60s ceiling for pool-busy replies.
+    assert_eq!(send(second, "claude-sonnet-4-6").await, (429, Some(60)));
+    assert_eq!(hits(), (2, 3));
+    // Later requests are refused without touching a slot. The scheduler error carries the nearest
+    // expiry; the HTTP layer renders it as the same pool-busy 429.
+    assert_eq!(send(third, "claude-sonnet-4-6").await, (503, Some(100)));
+    assert_eq!(hits(), (2, 3));
+    b_mode.store(OK, Ordering::SeqCst);
+
+    // At expiry the slot serves again, and the session goes back to it.
+    clock.advance_ms(100_000);
+    assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (3, 3));
+    assert!(!slot_a().restricted);
+
+    clock.advance_ms(20_000);
+    a_mode.store(UPSTREAM_429, Ordering::SeqCst);
+    assert_eq!(send(third, "claude-fable-5-2").await, ok);
+    assert_eq!(hits(), (4, 4));
+    let cooled = slot_a();
+    assert_eq!(cooled.node_cooldown_until_ms, 0);
+    assert!(
+        !cooled.model_cooldowns.is_empty()
+            && cooled
+                .model_cooldowns
+                .iter()
+                .all(|m| format!("{m:?}").contains("fable")),
+        "only Fable may cool: {:?}",
+        cooled.model_cooldowns
+    );
+    // The Fable-only cooldown still leaves slot a serving Opus: it takes over when b refuses.
+    a_mode.store(OK, Ordering::SeqCst);
+    b_mode.store(UPSTREAM_429, Ordering::SeqCst);
+    assert_eq!(send(second, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (5, 5));
+
+    a_srv.abort();
+    b_srv.abort();
+}

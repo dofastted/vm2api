@@ -1216,3 +1216,157 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
     assert_eq!(cf_counts.get("vm-b").copied(), Some(2));
     assert_eq!(cf_counts.get("vm-c").copied(), Some(2));
 }
+
+#[tokio::test]
+async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires() {
+    let clock = Arc::new(crate::ManualClock::new(10_000));
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn crate::Clock>,
+    );
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let ids = [("claude_vm:vm-a", "vm-a", 5), ("claude_vm:vm-b", "vm-b", 1)];
+    let nodes = ids
+        .iter()
+        .map(|&(key, id, tier)| BackendNodeConfig {
+            weight_tier: tier,
+            ..seat_test_node(key, id, 8, 100, None, None)
+        })
+        .collect();
+    let members = ids
+        .iter()
+        .map(|&(key, id, _)| PoolMemberConfig {
+            node_key: NodeKey::from(key),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        })
+        .collect();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool-gate"),
+                members,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let req = |id: &str, model: &str| {
+        let mut r = minimal_acquire_req("pool-gate", model);
+        r.request_id = CompactString::from(id);
+        r.session_id = CompactString::from(id);
+        r.is_fable_model = model.contains("fable");
+        r
+    };
+    let fail = |lease_id, retry_after_sec, signature: &str| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(scheduler_proto::ErrorClass::RateLimit429),
+            error_signature: Some(signature.to_owned()),
+            retry_after_sec: Some(retry_after_sec),
+            ..Default::default()
+        });
+    };
+    let succeed = |lease_id| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let view = |key: &str| {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == key)
+            .expect("node present")
+    };
+    let control_plane_park = |key: &str, until_ms: u64, reason: Option<&'static str>| {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: NodeKey::from(key),
+                    temp_unschedulable_until_ms: Some(Some(until_ms)),
+                    temp_unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    };
+
+    let first = engine.acquire(req("r1", "claude-fable-5-2")).await.unwrap();
+    let second = engine.acquire(req("r2", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(first.selected_node.node_id, "vm-a");
+    assert_eq!(second.selected_node.node_id, "vm-a");
+
+    fail(second.lease_id, 120, "kernel_local_rate_limit");
+    let parked = view("claude_vm:vm-a");
+    assert!(parked.restricted);
+    assert_eq!(parked.restriction_until_ms, Some(130_000));
+    assert_eq!(parked.active_model_cooldowns, 0);
+    assert_eq!(parked.node_cooldown_until_ms, 0);
+    assert_eq!(parked.sink_seq, 0);
+    assert_eq!(parked.consecutive_failures, 0);
+
+    // A real Fable 429 on the parked slot leaves a model cooldown, which would otherwise make
+    // the slot eligible for a probe.
+    fail(first.lease_id, 200, "rate_limit_error");
+
+    let other = engine.acquire(req("r3", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(other.selected_node.node_id, "vm-b");
+    fail(other.lease_id, 30, "kernel_local_rate_limit");
+
+    for (id, model, wait_sec) in [
+        ("r4", "claude-fable-5-2", 30),
+        ("r5", "claude-opus-5-5", 29),
+    ] {
+        match engine.acquire(req(id, model)).await {
+            Err(ScheduleError::PoolExhausted {
+                retry_after_sec, ..
+            }) => assert_eq!(retry_after_sec, Some(wait_sec)),
+            other => panic!("{model}: no slot may be probed while parked, got {other:?}"),
+        }
+        clock.advance_ms(1_500);
+    }
+
+    control_plane_park("claude_vm:vm-b", 0, None);
+    assert!(engine.acquire(req("r6", "claude-opus-5-5")).await.is_err());
+
+    clock.advance_ms(27_100);
+    let back = engine.acquire(req("r7", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(back.selected_node.node_id, "vm-b");
+    succeed(back.lease_id);
+
+    // The elapsed park must not shield itself from a later control-plane park.
+    control_plane_park("claude_vm:vm-b", 100_000, Some("verification_required"));
+    assert!(engine.acquire(req("r8", "claude-opus-5-5")).await.is_err());
+
+    // A slot kernel restart drops the kernel's in-memory cooldown, so unrest drops the park.
+    engine.unrest(UnrestRequest {
+        node_key: NodeKey::from("claude_vm:vm-a"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: false,
+        credential_replaced: false,
+    });
+    let restarted = engine.acquire(req("r9", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(restarted.selected_node.node_id, "vm-a");
+}
