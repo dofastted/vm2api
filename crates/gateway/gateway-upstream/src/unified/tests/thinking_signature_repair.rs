@@ -2764,17 +2764,34 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "EvUCCosBCBAYAipA_ZERO_POOL_2".to_owned(),
     ];
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let fail_next_with_400 = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen_srv = Arc::clone(&seen);
+    let fail_srv = Arc::clone(&fail_next_with_400);
     let (base_url, server) = spawn_qa_mock_server(move |req| {
         let seen = Arc::clone(&seen_srv);
+        let fail_srv = Arc::clone(&fail_srv);
         async move {
             let body = http_body_util::BodyExt::collect(req.into_body())
                 .await
                 .unwrap()
                 .to_bytes();
-            seen.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&body).into_owned());
+            let text = String::from_utf8_lossy(&body).into_owned();
+            seen.lock().unwrap().push(text);
+            if fail_srv.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let err = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages.1.content.0: Invalid 'signature' in 'thinking' block"
+                    }
+                })
+                .to_string();
+                return http::Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from(err)))
+                    .unwrap();
+            }
             let reply = json!({
                 "id": "msg_zero_sig",
                 "type": "message",
@@ -2797,6 +2814,7 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
     let run_case = |pool_prompt_mode: scheduler_proto::SystemPromptMode,
                     pool_sig_mode: scheduler_proto::ThinkingSignatureReplaceMode,
                     global_enabled: bool,
+                    preserve_inbound: Option<bool>,
                     req_id: &'static str| {
         let base_url = base_url.clone();
         let pool_sigs = pool_sigs.clone();
@@ -2840,9 +2858,12 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
                 },
                 ..Default::default()
             });
+            let mut compat = serde_json::Map::new();
+            if let Some(preserve) = preserve_inbound {
+                compat.insert("preserve_thinking_signatures".to_owned(), json!(preserve));
+            }
             let routing = json!({
-                "failover": { "signature_repair": true },
-                "compatibility": { "preserve_thinking_signatures": true },
+                "compatibility": Value::Object(compat),
                 "anthropic": {
                     "official_cc_passthrough_enabled": false,
                     "thinking_signature_pool": {
@@ -2915,34 +2936,68 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         }
     };
 
-    // Case 1: zero_inject pool with mode=On, global enabled=false -> MUST replace from pool!
+    // Case 1: zero_inject pool with mode=On, global enabled=false, explicit preserve=true -> MUST replace!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::On,
         false,
+        Some(true),
         "req_zero_on",
     )
     .await;
-    // Case 2: zero_inject pool with mode=Off, global enabled=true -> MUST NOT replace!
+    // Case 2: zero_inject pool with mode=Off, global enabled=true, explicit preserve=true -> keeps original!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::Off,
         true,
+        Some(true),
         "req_zero_off",
     )
     .await;
-    // Case 3: non-zero_inject (Official) pool with mode=On, global enabled=false -> MUST NOT replace!
+    // Case 3: non-zero_inject (Official) pool with mode=On, global enabled=false, preserve=true -> ignored!
     run_case(
         scheduler_proto::SystemPromptMode::Official,
         scheduler_proto::ThinkingSignatureReplaceMode::On,
         false,
+        Some(true),
         "req_official_ignored",
+    )
+    .await;
+    // Case 4: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=On
+    //         + global enabled=false -> MUST replace from pool despite default StripAll!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        None,
+        "req_zero_on_default_strip",
+    )
+    .await;
+    // Case 5: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=Off
+    //         + global enabled=true -> suppresses pool AND strips inbound thinking block!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::Off,
+        true,
+        None,
+        "req_zero_off_default_strip",
+    )
+    .await;
+    // Case 6: default routing (preserve omitted -> false, signature_repair omitted -> true)
+    //         + zero_inject mode=On + upstream single-quoted 400 -> auto-repairs on retry with stripped thinking!
+    fail_next_with_400.store(true, std::sync::atomic::Ordering::SeqCst);
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        None,
+        "req_zero_on_400_repair",
     )
     .await;
 
     server.abort();
     let captured = seen.lock().unwrap();
-    assert_eq!(captured.len(), 3);
+    assert_eq!(captured.len(), 7);
 
     // Case 1 replaced with pool signature.
     assert!(
@@ -2962,5 +3017,34 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         captured[2].contains("INBOUND_ORIG_SIG_1"),
         "non-zero_inject pool must ignore pool thinking_signature_replace_mode: {}",
         captured[2]
+    );
+    // Case 4 replaced despite omitted preserve_thinking_signatures (default false).
+    assert!(
+        !captured[3].contains("INBOUND_ORIG_SIG_1")
+            && pool_sigs.iter().any(|s| captured[3].contains(s)),
+        "zero_inject + On must replace even under default preserve_thinking_signatures=false: {}",
+        captured[3]
+    );
+    // Case 5 suppressed replacement and stripped inbound thinking under default preserve=false.
+    assert!(
+        !captured[4].contains("INBOUND_ORIG_SIG_1")
+            && !pool_sigs.iter().any(|s| captured[4].contains(s))
+            && !captured[4].contains("\"signature\""),
+        "zero_inject + Off under default preserve=false must strip inbound thinking: {}",
+        captured[4]
+    );
+    // Case 6 attempt 1 replaced from pool, triggered single-quoted 400, attempt 2 stripped and succeeded!
+    assert!(
+        !captured[5].contains("INBOUND_ORIG_SIG_1")
+            && pool_sigs.iter().any(|s| captured[5].contains(s)),
+        "case 6 attempt 1 must send pool-replaced signature: {}",
+        captured[5]
+    );
+    assert!(
+        !captured[6].contains("INBOUND_ORIG_SIG_1")
+            && !pool_sigs.iter().any(|s| captured[6].contains(s))
+            && !captured[6].contains("\"signature\""),
+        "case 6 retry under default signature_repair=true must strip thinking signatures: {}",
+        captured[6]
     );
 }

@@ -5394,7 +5394,11 @@ fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_in
     assert!(!cfg_global_on.should_replace_thinking_signatures(&ctx_off));
     assert!(cfg_global_on.should_replace_thinking_signatures(&ctx_inherit));
 
-    // End-to-end sanitizer check: override=Some(true) replaces inbound signature even when global enabled=false.
+    // End-to-end sanitizer check under the default `preserve_thinking_signatures = false` policy:
+    // - override=Some(true) replaces inbound signature (even foreign-owned) and rebinds
+    //   `origin_account_id` to the target account while stripping unreplaceable `redacted_thinking`
+    //   and arming `draft.preserve_thinking_signatures = true` for `signature_repair`.
+    assert!(!cfg_global_off.preserve_thinking_signatures);
     let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-opus-5-5",
@@ -5409,10 +5413,23 @@ fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_in
                 text: Some("reasoning".to_owned()),
                 signature: Some(VendorSignature::new(
                     VendorProto::Anthropic,
-                    None,
+                    Some(CompactString::const_new("acct-foreign")),
                     "ORIGINAL_ZERO_SIG",
                 )),
                 sealed: None,
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "foreign_redacted_blob".to_owned(),
+                    origin_account_id: Some(CompactString::const_new("acct-foreign")),
+                }),
             },
             ..FlatItem::user_text(1, "")
         },
@@ -5423,10 +5440,10 @@ fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_in
     AnthropicPreSanitizer
         .sanitize_with_config(&mut draft_on, &ctx_on, &cfg_global_off)
         .unwrap();
-    let replaced_sig = match &draft_on.items()[1].block {
+    let (replaced_sig, rebound_owner) = match &draft_on.items()[1].block {
         FlatBlock::Thinking {
             signature: Some(s), ..
-        } => s.raw_signature.as_str(),
+        } => (s.raw_signature.as_str(), s.origin_account_id.as_deref()),
         other => panic!("expected replaced thinking block, got {other:?}"),
     };
     assert!(
@@ -5434,11 +5451,60 @@ fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_in
         "zero-inject pool override=On must replace from global signature library, got {replaced_sig}"
     );
     assert_ne!(replaced_sig, "ORIGINAL_ZERO_SIG");
+    assert_eq!(
+        rebound_owner,
+        Some("acct-zero"),
+        "replaced signature must rebind origin_account_id to target account so api_direct foreign-owner guard accepts it"
+    );
+    assert!(
+        !draft_on.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                ..
+            }
+        )),
+        "default StripAll must still strip foreign redacted_thinking under override=On"
+    );
+    assert!(
+        draft_on.preserve_thinking_signatures,
+        "override=On with replaced thinking signatures must keep signature_repair armed"
+    );
 
-    // End-to-end sanitizer check: override=Some(false) keeps original signature even when global enabled=true.
+    // End-to-end sanitizer check under default `preserve_thinking_signatures = false`:
+    // override=Some(false) suppresses global pool and strips inbound thinking signatures cleanly.
+    assert!(!cfg_global_on.preserve_thinking_signatures);
+    let mut draft_off_default = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off_default, &ctx_off, &cfg_global_on)
+        .unwrap();
+    assert!(
+        !draft_off_default.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                signature: Some(_),
+                ..
+            }
+        )),
+        "override=Off under default preserve=false must strip inbound thinking signatures"
+    );
+    assert!(!draft_off_default.preserve_thinking_signatures);
+
+    // End-to-end sanitizer check with explicit `preserve_thinking_signatures = true`:
+    // override=Some(false) keeps unknown-owner/same-account signature even when global enabled=true.
+    let mut flat_unknown_owner = flat;
+    flat_unknown_owner.items[1].block = FlatBlock::Thinking {
+        text: Some("reasoning".to_owned()),
+        signature: Some(VendorSignature::new(
+            VendorProto::Anthropic,
+            None,
+            "ORIGINAL_ZERO_SIG",
+        )),
+        sealed: None,
+    };
     let mut cfg_preserve = cfg_global_on.clone();
     cfg_preserve.preserve_thinking_signatures = true;
-    let mut draft_off = AttemptDraft::from_shared(Arc::new(flat));
+    let mut draft_off = AttemptDraft::from_shared(Arc::new(flat_unknown_owner));
     AnthropicPreSanitizer
         .sanitize_with_config(&mut draft_off, &ctx_off, &cfg_preserve)
         .unwrap();
