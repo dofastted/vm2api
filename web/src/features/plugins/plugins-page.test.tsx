@@ -1,14 +1,29 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { PluginDetail, PluginSlotState } from '@/types/panel-plugins'
+import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { api } from '@/lib/api'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import {
+  changeDegradedPool,
+  degradedPoolChange,
+  importProbeTargets,
+  importToDegradedPool,
+  searchPoolChoices,
+  setAllChecked,
+} from './degraded-pool'
 import { PluginsPage } from './index'
 import { probeText } from './probe-text'
 import SlotDetail from './slot-detail'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+}))
+
+vi.mock('@/lib/api', async (load) => ({
+  ...(await load<typeof import('@/lib/api')>()),
+  api: vi.fn(),
 }))
 
 // Server rendering has no click events. Mount the tab under assertion.
@@ -133,8 +148,9 @@ const detail: PluginDetail = {
   runs: [],
 }
 
-function renderPage(plugin: PluginDetail = detail) {
+function renderPage(plugin: PluginDetail = detail, pool?: ProxyPoolPayload) {
   const qc = new QueryClient()
+  if (pool) qc.setQueryData(['panel', 'proxies'], pool)
   qc.setQueryData(['panel', 'plugins'], { plugins: [plugin] })
   qc.setQueryData(['panel', 'plugins', 'openai-degraded', 50], plugin)
   return renderToStaticMarkup(
@@ -486,6 +502,129 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(html).toMatch(
       /<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
     )
+  })
+})
+
+describe('/plugins openai-degraded dedicated proxy pool', () => {
+  const node = (id: string, host: string, over = {}) => ({
+    id,
+    host,
+    port: 1080,
+    scheme: 'socks5',
+    enabled: true,
+    status: 'ok',
+    bound_vm_ids: [],
+    ...over,
+  })
+  const proxies = [
+    node('px-local', 'local', { scheme: 'local' }),
+    node('px-a', '192.0.2.1', { latency_ms: 80, bound_vm_ids: ['vm-1'] }),
+    node('px-b', '192.0.2.2', { status: 'unknown' }),
+    node('px-v6', '2001:db8::1', { blocked_reason: 'ipv6_disabled' }),
+  ]
+  const show = (ids: string[]) =>
+    renderPage(detail, {
+      proxies,
+      config: { bind_limit: 5, degraded_pool_ids: ids },
+    })
+
+  it('lists the chosen nodes and says when none of them can be used', () => {
+    const none = '名单里的节点现在都不能用'
+    expect(show([])).toContain('未设置，使用整个代理池')
+
+    const usable = show(['px-a', 'px-b'])
+    expect(usable).toContain('192.0.2.1:1080')
+    expect(usable).toContain('80ms')
+    expect(usable).toContain('已绑 1/5')
+    expect(usable).toContain('待探测')
+    expect(usable).not.toContain(none)
+
+    const unusable = show(['px-b', 'px-v6', 'px-gone'])
+    expect(unusable).toContain(none)
+    expect(unusable).toContain('IPv6 已关闭')
+    expect(unusable).toContain('设置 → SOCKS5')
+    expect(unusable).toContain('节点已删除')
+    expect(unusable).toContain('aria-label="从名单移除 px-gone"')
+  })
+
+  it('checks every search result at once, and saves and imports into the list', async () => {
+    const found = searchPoolChoices(proxies, ' 192.0.2. ')
+    expect(found.map((p) => p.id)).toEqual(['px-a', 'px-b'])
+    const checked = setAllChecked(new Set(['px-v6']), found, true)
+    expect([...checked]).toEqual(['px-v6', 'px-a', 'px-b'])
+    expect([...setAllChecked(checked, found, false)]).toEqual(['px-v6'])
+    expect(searchPoolChoices(proxies, '').map((p) => p.id)).not.toContain(
+      'px-local'
+    )
+
+    const call = vi.mocked(api)
+    // The list changed elsewhere since the page loaded: px-new must survive.
+    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-v6', 'px-new'] })
+    await changeDegradedPool({ add: ['px-a'], remove: ['px-v6'] })
+    expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/config', {
+      method: 'PUT',
+      body: JSON.stringify({ degraded_pool_ids: ['px-new', 'px-a'] }),
+    })
+    await importToDegradedPool('[2001:db8::2]:1080', 'socks5')
+    expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        text: '[2001:db8::2]:1080',
+        default_scheme: 'socks5',
+        degraded_pool: true,
+      }),
+    })
+  })
+
+  it('searches the picker by address or name only', () => {
+    const rows = [
+      ...proxies,
+      node('px-port', '198.51.100.1', { port: 19201, label: '东京-01' }),
+      node('px-exit', '198.51.100.2', { geo: { ip: '192.0.2.8' } }),
+      node('px-bound', '198.51.100.3', { bound_vm_ids: ['vm-192'] }),
+    ]
+    const ids = (search: string) =>
+      searchPoolChoices(rows, search).map((p) => p.id)
+    expect(ids('192')).toEqual(['px-a', 'px-b'])
+    expect(ids('198.51.100.2')).toEqual(['px-exit'])
+    expect(ids('东京')).toEqual(['px-port'])
+    expect(ids('192.0.2.1:1080')).toEqual(['px-a'])
+    expect(ids('198.51.100.1:19201')).toEqual(['px-port'])
+    expect(ids('2001:DB8::1')).toEqual(['px-v6'])
+    expect(ids('[2001:db8::1]:1080')).toEqual(['px-v6'])
+  })
+
+  it('drops picked nodes deleted meanwhile, and probes matched nodes that are not healthy', () => {
+    // px-gone was listed before it was deleted; px-lost was ticked and then deleted.
+    const listed = new Set(['px-gone', 'px-v6'])
+    expect(
+      degradedPoolChange(
+        listed,
+        new Set(['px-gone', 'px-a', 'px-lost']),
+        proxies
+      )
+    ).toEqual({ add: ['px-a'], remove: ['px-v6'] })
+    expect(
+      degradedPoolChange(listed, new Set(['px-v6']), proxies).remove
+    ).toEqual(['px-gone'])
+
+    const added = node('px-new', '192.0.2.3', { status: 'unknown' })
+    // Both are off: px-off by hand, px-down after failed probes (it keeps last_error).
+    const off = { enabled: false, status: 'dead' }
+    const matched = ['px-a', 'px-b', 'px-b', 'px-new', 'px-off', 'px-down']
+    const targets = importProbeTargets(
+      { items: [added], matched_ids: matched },
+      [
+        ...proxies,
+        added,
+        node('px-off', '192.0.2.4', off),
+        node('px-down', '192.0.2.5', {
+          ...off,
+          last_error: 'proxy_probe_failed',
+        }),
+      ]
+    )
+    expect(targets.map((p) => p.id)).toEqual(['px-new', 'px-b', 'px-down'])
   })
 })
 

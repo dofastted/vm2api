@@ -91,7 +91,10 @@ export const geminiProxyOptions = queryOptions({
     api<{
       proxies: GeminiProxy[]
       /** `bind_limit_gemini` is present when the server caps Gemini environments per row. */
-      config?: { bind_limit_gemini?: number | null }
+      config?: {
+        bind_limit_gemini?: number | null
+        degraded_pool_ids?: string[]
+      }
     }>('/api/panel/proxies', { signal }),
 })
 
@@ -242,13 +245,16 @@ export function geminiBatchProxyIds(
   chosenId: string,
   rows: readonly { id: string }[],
   count: number,
-  seats: GeminiSeats | null | undefined
+  seats: GeminiSeats | null | undefined,
+  /** Rows kept for degraded accounts: used only when chosen by hand. */
+  dedicatedIds: readonly string[] = []
 ): (string | null)[] {
   if (!seats) return Array.from({ length: count }, () => chosenId || null)
   const chosen = rows.find((proxy) => proxy.id === chosenId)
-  const ordered = chosen
-    ? [chosen, ...rows.filter((proxy) => proxy.id !== chosenId)]
-    : rows
+  const others = rows.filter(
+    (proxy) => proxy.id !== chosenId && !dedicatedIds.includes(proxy.id)
+  )
+  const ordered = chosen ? [chosen, ...others] : others
   const out: (string | null)[] = []
   for (const proxy of ordered) {
     const free = geminiSeatsOf(proxy.id, seats).free
