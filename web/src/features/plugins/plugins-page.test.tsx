@@ -7,6 +7,8 @@ import { api } from '@/lib/api'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import {
   changeDegradedPool,
+  degradedPoolChange,
+  importProbeTargets,
   importToDegradedPool,
   searchPoolChoices,
   setAllChecked,
@@ -572,6 +574,28 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
         degraded_pool: true,
       }),
     })
+  })
+
+  it('drops picked nodes deleted meanwhile, and probes matched nodes that are not healthy', () => {
+    // px-gone was listed before it was deleted; px-lost was ticked and then deleted.
+    const listed = new Set(['px-gone', 'px-v6'])
+    expect(
+      degradedPoolChange(
+        listed,
+        new Set(['px-gone', 'px-a', 'px-lost']),
+        proxies
+      )
+    ).toEqual({ add: ['px-a'], remove: ['px-v6'] })
+    expect(
+      degradedPoolChange(listed, new Set(['px-v6']), proxies).remove
+    ).toEqual(['px-gone'])
+
+    const added = node('px-new', '192.0.2.3', { status: 'unknown' })
+    const targets = importProbeTargets(
+      { items: [added], matched_ids: ['px-a', 'px-b', 'px-b', 'px-new'] },
+      [...proxies, added]
+    )
+    expect(targets.map((p) => p.id)).toEqual(['px-new', 'px-b'])
   })
 })
 

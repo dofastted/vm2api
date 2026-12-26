@@ -1,5 +1,5 @@
 import { memo, useCallback, useDeferredValue, useMemo, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { AlertTriangle, Import, ListChecks, X } from 'lucide-react'
@@ -44,8 +44,10 @@ import {
   type DegradedPoolChange,
   canSwitchTo,
   changeDegradedPool,
+  degradedPoolChange,
   degradedPoolEntries,
   degradedPoolIds,
+  importProbeTargets,
   importToDegradedPool,
   poolBindLimit,
   searchPoolChoices,
@@ -126,8 +128,7 @@ function PickerForm({
   const toggle = useCallback((proxy: VmProxySnap, checked: boolean) => {
     setSelected((cur) => setAllChecked(cur, [proxy], checked))
   }, [])
-  const add = [...selected].filter((id) => !initial.has(id))
-  const remove = [...initial].filter((id) => !selected.has(id))
+  const { add, remove } = degradedPoolChange(initial, selected, proxies)
 
   return (
     <>
@@ -246,6 +247,7 @@ function ImportForm({
 /** 降级检测的专属代理池：改动即时保存，不跟随下方的「保存配置」。 */
 export function DegradedProxyPool() {
   const pool = useQuery(proxiesQueryOptions())
+  const qc = useQueryClient()
   const refresh = useRefreshProxies()
   const [dialog, setDialog] = useState<'pick' | 'import' | null>(null)
   const [probing, setProbing] = useState<string | null>(null)
@@ -276,7 +278,11 @@ export function DegradedProxyPool() {
         toast.success(summary)
       } else toast.warning(summary)
       await refresh()
-      const { eligible } = partitionProxyBatchTargets('probe', data.items ?? [])
+      const latest = qc.getQueryData(proxiesQueryOptions().queryKey)
+      const { eligible } = partitionProxyBatchTargets(
+        'probe',
+        importProbeTargets(data, latest?.proxies ?? [])
+      )
       if (!eligible.length) return
       const done = await runProxyBatchOperation({
         action: 'probe',
@@ -285,7 +291,7 @@ export function DegradedProxyPool() {
       })
       setProbing(null)
       const { succeeded, failed } = summarizeProxyBatchOutcomes(done.outcomes)
-      toast.info(`新节点探测完成：${succeeded} 个正常，${failed} 个失败`)
+      toast.info(`节点探测完成：${succeeded} 个正常，${failed} 个失败`)
       await refresh()
     },
     onError: (error: Error) => toast.error(`导入失败：${error.message}`),
@@ -429,7 +435,7 @@ export function DegradedProxyPool() {
       )}
       {probing ? (
         <p role='status' className='text-xs text-muted-foreground tabular-nums'>
-          正在探测新节点 {probing}
+          正在探测节点 {probing}
         </p>
       ) : null}
 

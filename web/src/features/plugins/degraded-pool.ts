@@ -78,6 +78,19 @@ export function setAllChecked(
 
 export type DegradedPoolChange = { add?: string[]; remove?: string[] }
 
+/** 勾选结果相对原名单的增减。勾选后被删掉的节点不再提交，否则接口会拒绝整次保存。 */
+export function degradedPoolChange(
+  initial: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
+  proxies: VmProxySnap[]
+) {
+  const existing = new Set(proxies.map((p) => p.id))
+  return {
+    add: [...selected].filter((id) => !initial.has(id) && existing.has(id)),
+    remove: [...initial].filter((id) => !selected.has(id)),
+  }
+}
+
 /** 接口整体替换名单，所以先读最新名单再套用增减，不覆盖别处刚加的节点。 */
 export async function changeDegradedPool({
   add = [],
@@ -99,8 +112,26 @@ export type DegradedPoolImport = {
   added?: number
   skipped?: number
   degraded_pool_added?: number
-  /** 只有新增的节点；重复的节点不在里面。 */
+  /** 只有新增的节点；命中的已有节点看 matched_ids。 */
   items?: VmProxySnap[]
+  /** 重复行命中的节点编号，可能有重复，也可能是本次刚新增的节点。 */
+  matched_ids?: string[]
+}
+
+/** 导入后要探测的节点：新增的，加上命中的已有节点里状态还不正常的。 */
+export function importProbeTargets(
+  { items = [], matched_ids = [] }: DegradedPoolImport,
+  proxies: VmProxySnap[]
+): VmProxySnap[] {
+  const added = new Set(items.map((p) => p.id))
+  const matched = new Set(matched_ids)
+  return [
+    ...items,
+    ...proxies.filter(
+      (p) =>
+        !!p.id && matched.has(p.id) && !added.has(p.id) && p.status !== 'ok'
+    ),
+  ]
 }
 
 export function importToDegradedPool(text: string, scheme: ProxyScheme) {

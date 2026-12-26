@@ -1653,7 +1653,6 @@ impl OpenAiDegradedMonitor {
         mut rounds: mpsc::Receiver<CompletedProbe>,
     ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
         let started_at = self.now_iso();
-        let mut proxies = self.world.list_healthy_proxies().await;
         let mut normal_count: i32 = 0;
         let mut degraded_count: i32 = 0;
         let mut error_count: i32 = 0;
@@ -1747,18 +1746,14 @@ impl OpenAiDegradedMonitor {
                     st_rec.last_error_at = None;
                     let mut action = "-".to_owned();
                     if reached_threshold && cfg.auto_switch_proxy {
-                        if let Some(nxt_id) = pick_next_proxy(
+                        // Read per switch: the list may change during a round, and the counts
+                        // must include the switches this round already made.
+                        let proxies = self.world.list_healthy_proxies().await;
+                        if let Some(nxt_snap) = pick_next_proxy(
                             slot.proxy_id.as_deref(),
                             &proxies,
                             &st_rec.tried_proxies,
-                        )
-                        .map(|p| p.id.clone())
-                        {
-                            let nxt_snap = proxies
-                                .iter()
-                                .find(|p| p.id == nxt_id)
-                                .cloned()
-                                .unwrap_or_default();
+                        ) {
                             match self
                                 .world
                                 .switch_proxy(
@@ -1807,12 +1802,6 @@ impl OpenAiDegradedMonitor {
                                         "to_host": to_host,
                                         "detail": swap_msg,
                                     }));
-                                    if let Some(p) =
-                                        proxies.iter_mut().find(|p| p.id == nxt_snap.id)
-                                    {
-                                        p.running_vms = p.running_vms.saturating_add(1);
-                                        p.bound_count = p.bound_count.saturating_add(1);
-                                    }
                                 }
                                 Err(e) => {
                                     action = format!("SWAP_ERR: {}", char_prefix(&e, 120));
@@ -2366,6 +2355,10 @@ mod tests {
             ));
             if let Some(s) = st.slots.iter_mut().find(|s| s.id == vm_id) {
                 s.proxy_id = Some(new_proxy_id.to_owned());
+            }
+            if let Some(p) = st.proxies.iter_mut().find(|p| p.id == new_proxy_id) {
+                p.running_vms += 1;
+                p.bound_count += 1;
             }
             Box::pin(async { Ok(()) })
         }
@@ -3515,6 +3508,72 @@ mod tests {
                 assert!(st.switch_calls.is_empty());
                 assert_eq!(st.slots[0].proxy_id.as_deref(), Some("px-old"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_changed_during_a_round_decides_where_the_round_switches() {
+        let node = |id: &str, host: &str| ProxyCandidate {
+            id: id.into(),
+            host: host.into(),
+            port: 1080,
+            bind_limit: 1,
+            ..Default::default()
+        };
+        // Two single-seat nodes for three slots, then a list without a usable node.
+        for listed in [
+            vec![node("px-a", "192.0.2.1"), node("px-b", "192.0.2.2")],
+            vec![],
+        ] {
+            let ids = ["vm-1", "vm-2", "vm-3"];
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let world = FakeWorld::new(FakeWorldState {
+                plugin: Some(PluginRecord {
+                    config: json!({ "concurrency": 1 }),
+                    ..enabled_plugin()
+                }),
+                slots: ids.iter().map(|id| slot(id, "running")).collect(),
+                proxies: vec![node("px-unlisted", "192.0.2.9")],
+                slot_states: ids
+                    .iter()
+                    .map(|id| ((*id).to_owned(), state(id, "degraded", false, 2)))
+                    .collect(),
+                probe_replies: ids
+                    .iter()
+                    .map(|id| {
+                        let refused = json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } });
+                        ((*id).to_owned(), VecDeque::from([refused]))
+                    })
+                    .collect(),
+                pause_audio: Some(resume.clone()),
+                ..Default::default()
+            });
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+            let mon = zero_delay_monitor(world.clone(), &clock);
+
+            let run = mon.run_now(None);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("finished while the first probe was paused"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(world.st.lock().clips.len(), 1, "the round has started");
+            let seats = listed.len();
+            world.st.lock().proxies = listed;
+            resume.notify_one();
+            let out = run.await.unwrap();
+
+            assert_eq!(out.run.degraded_count, 3, "{:?}", out.results);
+            let st = world.st.lock();
+            let mut used: Vec<&str> = st.switch_calls.iter().map(|c| c.2.as_str()).collect();
+            used.sort_unstable();
+            assert_eq!(used, ["px-a", "px-b"][..seats]);
+            let refused = ids.iter().filter(|id| {
+                let action = st.slot_states[**id].last_action.as_deref();
+                action.is_some_and(|a| a.starts_with("NO_ALT_PROXY"))
+            });
+            assert_eq!(refused.count(), 3 - seats);
         }
     }
 

@@ -4582,6 +4582,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn proxy_pool_projection_hides_the_degraded_pool_list() {
+        let out = project_proxy_pool(&json!({
+            "proxies": [{ "id": "px-a" }],
+            "config": { "bind_limit": 5, "degraded_pool_ids": ["px-a"] }
+        }));
+        assert_eq!(
+            out,
+            json!({ "proxies": [{ "id": "px-a" }], "config": { "bind_limit": 5 } })
+        );
+    }
+
+    #[test]
     fn p2_1_cache_key_preserves_duplicate_param_value_order() {
         // Distinct keys sort deterministically.
         assert_eq!(
