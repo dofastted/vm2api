@@ -698,6 +698,15 @@ fn resolve_effective_endpoint_for_sub_key(
     cloned
 }
 
+/// Public request name used by both the endpoint catalog and the panel price fallback.
+pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
+    let alias = alias.trim();
+    match prefix.trim() {
+        "" => alias.to_owned(),
+        prefix => format!("{prefix}/{alias}"),
+    }
+}
+
 /// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
 pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
     let raw = model.trim();

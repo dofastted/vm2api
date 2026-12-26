@@ -13,7 +13,7 @@ use gateway_store::{
     ApiKeyAuthRecord, KeyRecentCursor, KeyUsagePeriodSpec, QuotaCheckVerdict, WINDOW_1D_MS,
     WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
 };
-use gateway_upstream::format_utc_rfc3339_ms;
+use gateway_upstream::{format_utc_rfc3339_ms, round8 as round_money};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -554,10 +554,6 @@ pub fn decode_cursor(raw: Option<&str>) -> Result<Option<KeyRecentCursor>, Inval
         created_at: ts_part.to_owned(),
         id: Some(id_part.to_owned()),
     }))
-}
-
-fn round_money(n: f64) -> f64 {
-    (n * 1_000_000.0).round() / 1_000_000.0
 }
 
 fn limit_view_f64(limit: Option<f64>, used: f64) -> Value {

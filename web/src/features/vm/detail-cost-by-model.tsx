@@ -22,7 +22,7 @@ function billingBandLabels(row: VmBillingModelRow): string[] {
   return out
 }
 
-/** 按模型 × 计费档位的官方价费用拆分（累计）。 */
+/** 按模型 × 计费档位的实扣费用拆分（累计）。 */
 export function VmCostByModel({
   rows,
   compact = false,
@@ -37,7 +37,7 @@ export function VmCostByModel({
       <CardHeader className={compact ? 'px-3.5' : undefined}>
         <CardTitle className='text-sm'>按模型费用</CardTitle>
         <p className='text-xs text-muted-foreground'>
-          官方价 · 保留日志 · 按计费档位拆分
+          实扣 · 保留日志 · 按计费档位拆分
         </p>
       </CardHeader>
       <CardContent

@@ -2362,7 +2362,7 @@ pub fn enrich_vm_with(
             o.set(
                 "lifetime_usage",
                 json!({
-                    "cost": num(number_or0(lc.get("total_cost"))),
+                    "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
                     "tokens": num(number_or0(lc.get("total_tokens"))),
                     "requests": num(number_or0(lc.get("requests"))),
                 }),

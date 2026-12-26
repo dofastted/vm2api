@@ -682,7 +682,7 @@ const LogRow = memo(function LogRow({
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {!row.costBreakdown?.imageBilling &&
-          (nonBilling || row.costUsd == null) ? (
+          (nonBilling || row.actualCostUsd == null) ? (
             '-'
           ) : (
             <TooltipButton
@@ -698,7 +698,7 @@ const LogRow = memo(function LogRow({
             >
               {row.costBreakdown?.imageBilling
                 ? imageAmount(row)
-                : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+                : formatCurrency(row.actualCostUsd)}
               <CostBadges row={row} />
             </TooltipButton>
           )}
@@ -973,11 +973,11 @@ const MobileLogRow = memo(function MobileLogRow({
           </span>
         ) : null}
         {!row.costBreakdown?.imageBilling &&
-        (nonBilling || row.costUsd == null) ? null : (
+        (nonBilling || row.actualCostUsd == null) ? null : (
           <span className='ml-auto inline-flex shrink-0 items-center gap-1 text-foreground/90'>
             {row.costBreakdown?.imageBilling
               ? imageAmount(row)
-              : formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
+              : formatCurrency(row.actualCostUsd)}
             <CostBadges row={row} />
           </span>
         )}

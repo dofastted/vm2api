@@ -1009,11 +1009,64 @@ fn attach_endpoint_supplier(mut view: Value, tag: Option<Value>) -> Value {
     view
 }
 
+fn available_key<'a>(ep: &'a ApiEndpointRecord, now: &str) -> Option<&'a ApiEndpointKeyRecord> {
+    ep.api_key_entries.iter().find(|key| {
+        !key.disabled
+            && (ep.disable_cooling
+                || key
+                    .cooldown_until
+                    .as_deref()
+                    .is_none_or(|until| until <= now))
+    })
+}
+
+// Only send the channel and model fields needed by /models. Credentials, headers,
+// upstream URLs and supplier information do not belong in this view.
+fn model_view(ep: &ApiEndpointRecord, now: &str, resolve: impl Fn(&str) -> Option<Value>) -> Value {
+    let models: Vec<Value> = ep
+        .models
+        .iter()
+        .map(|m| {
+            let price = resolve(&m.name).or_else(|| {
+                let requested = gateway_upstream::api_endpoint_model_id(&ep.prefix, &m.alias);
+                if requested.is_empty() || requested == m.name {
+                    return None;
+                }
+                resolve(&requested)
+            });
+            let pricing = price.map(|hit| {
+                json!({
+                    "id": hit["id"], "platform": hit["platform"], "source": hit["source"],
+                    "effective": hit["price"],
+                })
+            });
+            json!({"name":m.name, "alias":m.alias, "pricing":pricing})
+        })
+        .collect();
+    json!({"id":ep.id, "name":ep.name, "protocol":ep.protocol, "prefix":ep.prefix,
+        "disabled":ep.disabled, "available": !ep.disabled && available_key(ep, now).is_some(), "models":models})
+}
+
 /// `GET /api/panel/api-endpoints` (live PG rows + `API_ENDPOINT_PRESETS`)
 async fn list_endpoints(
+    axum::extract::State(state): axum::extract::State<PanelState>,
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
+    let prices = if url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+        .any(|(k, v)| k == "view" && v == "models")
+    {
+        let Some(pc) = state.p10.as_ref().and_then(|d| d.prices.as_deref()) else {
+            return panel_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"ok":false,"error":{"code":"price_catalog_unavailable"}}),
+            );
+        };
+        Some(pc)
+    } else {
+        None
+    };
+    let now = CpRoutesState::now_iso();
     let filter_owner = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == "owner_user_id")
         .map(|(_, v)| v.trim().to_owned())
@@ -1050,6 +1103,9 @@ async fn list_endpoints(
                     != Some(want_sup)
             {
                 return None;
+            }
+            if let Some(pc) = prices {
+                return Some(model_view(ep, &now, |id| pc.resolve(id)));
             }
             Some(attach_endpoint_supplier(
                 public_endpoint_view(ep, false),
@@ -1922,19 +1978,7 @@ fn pick_scheduled_endpoint(
             continue;
         };
         matched_model = true;
-        let key = ep.api_key_entries.iter().find(|k| {
-            if k.disabled {
-                return false;
-            }
-            if ep.disable_cooling {
-                return true;
-            }
-            !matches!(
-                k.cooldown_until.as_deref(),
-                Some(until) if until > now_iso.as_str()
-            )
-        });
-        if let Some(k) = key {
+        if let Some(k) = available_key(ep, &now_iso) {
             return Ok((ep.clone(), k.clone(), upstream_model));
         }
     }
@@ -2746,9 +2790,56 @@ mod tests {
                 .is_err()
         );
 
-        let ep = store.api_endpoints().get_hydrated("ep_1").await.unwrap();
-        let view = public_endpoint_view(&ep.unwrap(), true);
+        let mut ep = store
+            .api_endpoints()
+            .get_hydrated("ep_1")
+            .await
+            .unwrap()
+            .unwrap();
+        let view = public_endpoint_view(&ep, true);
         assert_eq!(view["api_key_entries"][0]["proxy_url"], "http://10.0.0.9:9");
+        ep.models = parse_models_input(
+            &ep.id,
+            &[
+                json!({"name":"custom", "alias":"deepseek-chat"}),
+                json!({"name":"unknown"}),
+            ],
+        );
+        let prices = gateway_upstream::PriceCatalog::new();
+        prices.update_from_settings_json(
+            Some(&json!({"openai/deepseek-chat":{"input":1,"output":2,"cache_read":0.1}})),
+            None,
+        );
+        let models = |ep: &ApiEndpointRecord| {
+            model_view(ep, "2026-12-26T00:00:00Z", |id| {
+                let hit = prices.resolve_price(id, 0)?;
+                Some(
+                    json!({"id":hit.id, "platform":hit.platform, "source":hit.source, "price":hit.price}),
+                )
+            })
+        };
+        let result = models(&ep);
+        assert_eq!(result["available"], true);
+        assert_eq!(result["models"][0]["pricing"]["effective"]["output"], 2.0);
+        assert_eq!(result["models"][0]["pricing"]["source"], "override");
+        assert!(result["models"][1]["pricing"].is_null());
+        ep.prefix = "relay".into();
+        let prefixed = models(&ep);
+        assert_eq!(
+            prefixed["models"][0]["pricing"],
+            result["models"][0]["pricing"]
+        );
+        assert_eq!(prefixed["models"][0]["pricing"]["id"], "deepseek-chat");
+        assert!(prefixed["models"][1]["pricing"].is_null());
+        for key in ["api_key_entries", "headers", "base_url", "supplier"] {
+            assert!(result.get(key).is_none());
+        }
+        ep.api_key_entries[0].cooldown_until = Some("2026-12-27T00:00:00Z".into());
+        assert_eq!(models(&ep)["available"], false);
+        ep.disable_cooling = true;
+        assert_eq!(models(&ep)["available"], true);
+        ep.disabled = true;
+        assert_eq!(models(&ep)["available"], false);
         cleanup.await;
     }
 }

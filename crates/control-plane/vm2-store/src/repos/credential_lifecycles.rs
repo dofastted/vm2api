@@ -990,7 +990,7 @@ fn order_by(sort: Option<&Value>) -> &'static str {
         "ended_at_desc" => {
             "ORDER BY CASE WHEN ended_at IS NULL THEN 1 ELSE 0 END ASC, ended_at DESC, loaded_at DESC, created_at DESC"
         }
-        "total_cost_desc" => "ORDER BY total_cost DESC, loaded_at DESC, created_at DESC",
+        "total_cost_desc" => "ORDER BY actual_cost DESC, loaded_at DESC, created_at DESC",
         "requests_desc" => "ORDER BY requests DESC, loaded_at DESC, created_at DESC",
         _ => "ORDER BY loaded_at DESC, created_at DESC",
     }

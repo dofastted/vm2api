@@ -78,7 +78,7 @@ function OpenaiWindowStats({
       <CardHeader className='pb-2'>
         <CardTitle className='text-sm'>计费窗口</CardTitle>
         <p className='text-xs text-muted-foreground'>
-          官方价 · {weeklyOnly ? null : '5 小时、'}7 天、今日和全生命周期
+          实扣 · {weeklyOnly ? null : '5 小时、'}7 天、今日和全生命周期
         </p>
       </CardHeader>
       <CardContent

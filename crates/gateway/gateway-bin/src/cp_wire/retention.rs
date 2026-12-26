@@ -233,7 +233,7 @@ deleted AS (
     final_account_id,
     account_id,
     vm_id,
-    total_cost,
+    actual_cost,
     input_tokens,
     output_tokens,
     cache_read_tokens,
@@ -243,7 +243,7 @@ archived AS (
   INSERT INTO account_lifetime_usage_archive (account_id, total_cost, total_tokens)
   SELECT
     {PG_LIFETIME_ACCOUNT_SQL} AS acc_id,
-    COALESCE(SUM(total_cost), 0)::double precision AS total_cost,
+    COALESCE(SUM(actual_cost), 0)::double precision AS total_cost,
     COALESCE(SUM({PG_TOTAL_TOKENS_SQL}), 0)::bigint AS total_tokens
   FROM deleted
   WHERE ({PG_LIFETIME_ACCOUNT_SQL}) IS NOT NULL

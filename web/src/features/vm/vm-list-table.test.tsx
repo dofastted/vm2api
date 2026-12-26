@@ -1145,7 +1145,7 @@ describe('VM list summary', () => {
     const table = html(<Table vms={vms} />)
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
-      '单凭证全生命周期总消耗（按官方 API 列表价估算）'
+      '单凭证全生命周期累计实扣'
     )
     expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
     expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')

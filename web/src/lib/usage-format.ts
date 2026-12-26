@@ -4,6 +4,9 @@
  * 日志页、统计页共用；面板只结算美元。
  */
 
+// 与 VM、密钥统计和总览的自然日边界一致。
+export const BILLING_TIME_ZONE = 'Asia/Shanghai'
+
 const TOKEN_FORMAT: Intl.NumberFormatOptions = {
   minimumFractionDigits: 0,
   maximumFractionDigits: 2,
@@ -19,15 +22,22 @@ export function formatTokenAmount(n: number | null | undefined): string {
   return `${(n / 1_000_000).toLocaleString(undefined, TOKEN_FORMAT)}M`
 }
 
-/** `$` + 固定小数位（en-US 千分位）；空值按 0 计，与 hub 一致。 */
+// 结算精度是 10⁻⁸ 美元。固定两位会把单次出图或短请求显示成零。
+export function spendDigits(value: number, minimum = 2): number {
+  const fraction = value.toFixed(8).split('.')[1] ?? ''
+  return Math.max(minimum, fraction.replace(/0+$/, '').length)
+}
+
+/** 费用默认显示到有效的结算位。单独指定精度时按指定小数位展示。 */
 export function formatCurrency(
   v: number | null | undefined,
-  digits = 2
+  digits?: number
 ): string {
   const value = v != null && Number.isFinite(v) ? v : 0
+  const precision = digits ?? spendDigits(value)
   return `$${value.toLocaleString('en-US', {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
+    minimumFractionDigits: precision,
+    maximumFractionDigits: precision,
   })}`
 }
 

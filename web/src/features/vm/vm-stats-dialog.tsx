@@ -667,7 +667,7 @@ function QuotaWindows({
         tone='bg-sky-500/15 text-sky-600 dark:text-sky-400'
         icon={<Timer />}
         title='当前窗口'
-        meta='官方价'
+        meta='实扣'
       >
         {current.length ? (
           current.map((cell) => <WindowLine key={cell.key} cell={cell} />)
@@ -721,7 +721,7 @@ function QuotaWindows({
                 </div>
               </dl>
               <p className='mt-auto text-[11px] text-[color:var(--text-tertiary)]'>
-                按官方价估算；账号在网关外使用会偏低
+                按网关实扣估算，未计入网关外用量
               </p>
             </>
           )}
@@ -770,7 +770,7 @@ function StatsBody({
               </div>
             </div>
             <div className='text-xs text-muted-foreground'>
-              近 {usage?.days ?? 30} 天用量 · 官方价
+              近 {usage?.days ?? 30} 天用量 · 实扣
             </div>
           </div>
         </div>

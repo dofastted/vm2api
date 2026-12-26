@@ -27,7 +27,7 @@ import { CragShopLink } from '@/features/vm/crag-license-editor'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { type BillingPlatform, emptyTotals, splitBilling } from './split'
 
-type PlatformFilter = 'all' | BillingPlatform
+type PlatformFilter = 'all' | 'other' | BillingPlatform
 
 export function BillingPage() {
   const [groupBy, setGroupBy] = useState<'vm' | 'key'>('vm')
@@ -64,7 +64,7 @@ export function BillingPage() {
 
   const visible = split.rows.filter((item) => {
     if (groupBy !== 'vm' || platform === 'all') return true
-    return item.kind === platform
+    return (item.kind ?? 'other') === platform
   })
   const totals =
     groupBy === 'vm' && platform !== 'all'
@@ -72,7 +72,9 @@ export function BillingPage() {
         ? split.gpt
         : platform === 'gemini'
           ? split.gemini
-          : split.claude
+          : platform === 'other'
+            ? split.other
+            : split.claude
       : q.data?.totals || emptyTotals()
 
   return (
@@ -119,6 +121,7 @@ export function BillingPage() {
                   ['claude', 'Claude'],
                   ['codex', 'GPT'],
                   ['gemini', 'Gemini'],
+                  ['other', 'API / 其他'],
                 ] as const
               ).map(([value, label]) => {
                 const active = platform === value
@@ -163,7 +166,7 @@ export function BillingPage() {
             <h2 className='mb-2 text-sm font-medium'>
               平台费用对比（不受平台筛选影响）
             </h2>
-            <div className='grid gap-3 max-md:grid-cols-2 sm:grid-cols-3'>
+            <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
               <StatCard
                 label='Claude 费用'
                 value={fmtUsd(split.claude.cost_usd)}
@@ -178,6 +181,11 @@ export function BillingPage() {
                 label='Gemini 费用'
                 value={fmtUsd(split.gemini.cost_usd)}
                 hint={`${fmtNum(split.gemini.requests)} 请求`}
+              />
+              <StatCard
+                label='API / 其他费用'
+                value={fmtUsd(split.other.cost_usd)}
+                hint={`${fmtNum(split.other.requests)} 请求，含未识别槽位`}
               />
             </div>
           </section>

@@ -462,7 +462,7 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         if !archive_has_usage {
             return true;
         }
-        let lc_cost = number_or0(lc.get("total_cost"));
+        let lc_cost = number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")));
         let lc_tokens = number_or0(lc.get("total_tokens"));
         let has_matching_usage = if archive_has_cost {
             lc_cost > 0.0
@@ -477,7 +477,7 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     });
     let usage = match lifecycle {
         Some(lc) => json!({
-            "cost": num(number_or0(lc.get("total_cost"))),
+            "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
             "tokens": num(number_or0(lc.get("total_tokens"))),
             "requests": num(number_or0(lc.get("requests"))),
         }),
@@ -555,10 +555,10 @@ mod tests {
                     ('json','openai:shared-org','openai','slot-a','active',
                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z','2026-12-24T00:30:00.000Z',
                     'json',null,0);
-                INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost)
-                VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,13),
-                    ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,999,777),
-                    ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,999);").await.unwrap();
+                INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
+                VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13),
+                    ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,999,777,777),
+                    ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,999,999);").await.unwrap();
         }
         let lc = store
             .credential_lifecycles()

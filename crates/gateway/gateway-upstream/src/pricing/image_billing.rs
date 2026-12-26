@@ -160,15 +160,7 @@ impl ImageTokens {
     }
 
     pub fn openai(u: &Value) -> Option<Self> {
-        let mut normalized = u.clone();
-        if let Some(details) = u.get("output_tokens_details")
-            && details.get("text_tokens").is_none()
-            && details["image_tokens"].is_u64()
-            && details["image_tokens"] == u["output_tokens"]
-        {
-            normalized["output_tokens_details"]["text_tokens"] = Value::from(0);
-        }
-        let usage = ImageUsageInput::from_usage_json(&normalized, None, true);
+        let usage = ImageUsageInput::from_usage_json(u, None, true);
         let split = match u["input_tokens_details"].get("cached_tokens_details") {
             Some(value) => Some((
                 value["text_tokens"].as_u64()?,
@@ -211,6 +203,49 @@ impl PriceCatalog {
         n: u32,
         at: i64,
     ) -> Option<ImageBillingQuote> {
+        self.quote_for_policy(key, key.image_billing.as_ref()?, spec, n, at)
+    }
+
+    /// Standard keys pay for the whole response's measured tokens, irrespective of image count.
+    pub fn standard_image_cost(
+        &self,
+        key: &ApiKeyAuthRecord,
+        model: &str,
+        usage: &Value,
+        at: i64,
+    ) -> Option<UnifiedCostBreakdown> {
+        let spec = gateway_ir::resolve_image_model(model)?;
+        let quote = self.quote_for_policy(key, &ImageBilling::Actual, spec, 1, at)?;
+        let tokens = if quote.google
+            && (usage.get("usageMetadata").is_some() || usage.get("promptTokenCount").is_some())
+        {
+            ImageTokens::google(usage.get("usageMetadata").unwrap_or(usage))?
+        } else {
+            ImageTokens::openai(usage)?
+        };
+        let amount = quote.settle(1, Some(tokens), false)?;
+        let total_cost = amount.base as f64 / SCALE as f64;
+        Some(UnifiedCostBreakdown {
+            known: true,
+            pricing_model: Some(spec.pricing_id.into()),
+            price_source: Some(quote.price_source),
+            price_version: quote.price_version,
+            image_cost: Some(total_cost),
+            total_cost,
+            actual_cost: amount.actual as f64 / SCALE as f64,
+            effective_rate_multiplier: quote.rate_multiplier,
+            ..Default::default()
+        })
+    }
+
+    fn quote_for_policy(
+        &self,
+        key: &ApiKeyAuthRecord,
+        policy: &ImageBilling,
+        spec: &ImageModelSpec,
+        n: u32,
+        at: i64,
+    ) -> Option<ImageBillingQuote> {
         if !(1..=4).contains(&n) {
             return None;
         }
@@ -220,7 +255,6 @@ impl PriceCatalog {
         } else {
             PricingPlatform::OpenAi
         };
-        let policy = key.image_billing.as_ref()?;
         let mut quote = ImageBillingQuote {
             mode: "actual",
             model: spec.id,
@@ -458,8 +492,19 @@ mod tests {
             let amount = |v: &Value| q.settle(1, ImageTokens::google(v), false);
             assert_eq!(amount(&u).unwrap().base, expected);
             assert_eq!(amount(&u).unwrap().actual, expected * 12 / 10);
+            let key = ApiKeyAuthRecord {
+                rate_multiplier: 1.2,
+                ..Default::default()
+            };
+            let catalog = PriceCatalog::new();
+            let standard = catalog.standard_image_cost(&key, id, &u, 0).unwrap();
+            assert_eq!(
+                standard.actual_cost,
+                amount(&u).unwrap().actual as f64 / 1e8
+            );
             u["thoughtsTokenCount"] = json!(20);
             assert!(amount(&u).is_none());
+            assert!(catalog.standard_image_cost(&key, id, &u, 0).is_none());
             u["candidatesTokenCount"] = json!(1270);
             u["candidatesTokensDetails"][0]["tokenCount"] = json!(1270);
             assert_ne!(amount(&u).unwrap().base, expected);

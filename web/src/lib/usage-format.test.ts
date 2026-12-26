@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { fmtUsd } from './format'
 import {
   calculateOutputRate,
   formatCurrency,
@@ -19,6 +20,12 @@ describe('formatTokenAmount', () => {
 })
 
 describe('formatCurrency', () => {
+  it('keeps sub-cent debits visible in logs and dashboard amounts', () => {
+    expect(formatCurrency(0.00185184)).toBe('$0.00185184')
+    expect(fmtUsd(0.00185184, 2)).toBe(formatCurrency(0.00185184))
+    expect(fmtUsd(0.1 + 0.2, 2)).toBe('$0.30')
+  })
+
   it('prefixes $ with fixed digits and treats null as 0', () => {
     expect(formatCurrency(1.5)).toBe('$1.50')
     expect(formatCurrency(0.0123456, 6)).toBe('$0.012346')

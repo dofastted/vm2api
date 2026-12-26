@@ -104,7 +104,7 @@ export const UsageLogsStatsPanel = memo(function UsageLogsStatsPanel({
               <Tile
                 label='总消耗金额'
                 value={formatCurrency(data.totalActualCost)}
-                rows={[['官方价', formatCurrency(data.totalCost)]]}
+                rows={[['基础价', formatCurrency(data.totalCost)]]}
               />
               <Tile
                 label='总 Token 数'
