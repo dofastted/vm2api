@@ -2875,7 +2875,7 @@ pub(crate) fn extract_custom_system_texts_from_json(
 /// hard rules (full user/attachment content + custom `system` prompts across all 4 protocols).
 ///
 /// NOTE: Tier-3 JEV MUST NOT call this helper; Tier-3 JEV strictly reads pure user+attachment
-/// text capped at the first 8,000 tokens without system prompts.
+/// text capped at 8,000 tokens without system prompts.
 fn extract_tier2_hard_rules_text(
     input: &PreDispatchInput<'_>,
     body_ctx: Option<&PreDispatchBodyContext<'_>>,
