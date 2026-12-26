@@ -931,7 +931,11 @@ impl SchedulerEngine {
                 .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
-                && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
+                && failure.is_some_and(|f| {
+                    // A slot that is only parked keeps its sticky pins.
+                    !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
+                });
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -954,6 +958,7 @@ impl SchedulerEngine {
                     if matches!(verdict, FailureVerdict::Recorded)
                         && !stale_rotation_401
                         && !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }

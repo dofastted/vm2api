@@ -2960,8 +2960,16 @@ impl FailoverRunner {
                     let mut cc_error = None;
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
+                    let mut local_cooldown_sec = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                        ) && up_status == StatusCode::TOO_MANY_REQUESTS
+                        {
+                            local_cooldown_sec = failure_and_retry::crag_local_cooldown_sec(&body);
+                        }
                         crag_local_validation = crag_messages_400
                             && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
@@ -3860,6 +3868,8 @@ impl FailoverRunner {
                             Some(class.reason.clone())
                         } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
+                        } else if local_cooldown_sec.is_some() {
+                            Some(scheduler_core::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
                                 scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()
@@ -3867,7 +3877,7 @@ impl FailoverRunner {
                         },
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
-                        retry_after_sec: class.retry_after_sec,
+                        retry_after_sec: local_cooldown_sec.or(class.retry_after_sec),
                         quota_headers: non_2xx_quota_headers,
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| fable_cooldown_scope(class.reason.as_str())),

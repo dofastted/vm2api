@@ -562,6 +562,39 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
+    // Kernel-local cooldown: park the slot until it lifts. No model or node cooldown, no Sink,
+    // no `consecutive_failures`.
+    if is_kernel_local_cooldown(lease.node_type, failure)
+        && let Some(secs) = failure.retry_after_sec
+    {
+        let secs = secs.min(KERNEL_LOCAL_COOLDOWN_MAX_SEC);
+        let until = now_ms.saturating_add(secs * 1000);
+        let node_cfg = snap.and_then(|s| s.get_node(&lease.node_key));
+        let mut st = node_rt.inner.lock();
+        // Never shorten a running park or relabel a hard one.
+        let keep_running = crate::admission::temp_park_until_live(&st, node_cfg, now_ms)
+            .is_some_and(|(running, reason)| {
+                running >= until || crate::admission::is_hard_non_quota_park_reason(reason)
+            });
+        if !keep_running {
+            st.temp_unschedulable_until_ms = Some(until);
+            st.temp_unschedulable_reason =
+                Some(CompactString::const_new(KERNEL_LOCAL_COOLDOWN_SIGNATURE));
+            st.sync_fast(&node_rt.fast);
+        }
+        drop(st);
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "park_sec={secs} reason={KERNEL_LOCAL_COOLDOWN_SIGNATURE}"
+            )),
+        );
+        return FailureVerdict::Recorded;
+    }
+
     if gemini_environment_conflict(lease.node_type, failure) {
         // A stale host snapshot can advertise a removed or onboarding environment.
         // Give discovery time to catch up without treating it as a revoked account.
@@ -1771,6 +1804,17 @@ const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
 /// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
 pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
+/// A 429 the slot kernel answered from its own principal cooldown: nothing went upstream and
+/// every model on the slot is refused until it lifts. The `rate_limit` wording makes the park a
+/// quota park, so a control-plane sync cannot clear it while it runs.
+pub const KERNEL_LOCAL_COOLDOWN_SIGNATURE: &str = "kernel_local_rate_limit";
+/// CRAG's own ceiling for that cooldown.
+const KERNEL_LOCAL_COOLDOWN_MAX_SEC: u64 = 600;
+
+pub fn is_kernel_local_cooldown(node_type: NodeType, f: &FailureReport) -> bool {
+    node_type == NodeType::ClaudeVm
+        && f.error_signature.as_deref() == Some(KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+}
 const CODEX_AUDIO_UNSUPPORTED_TTL_MS: u64 = 5 * 60_000;
 
 /// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
@@ -2056,6 +2100,13 @@ pub fn unrest_node(
                     }
                 }
                 None => {
+                    // A restarted slot kernel has forgotten its own cooldown.
+                    if st.temp_unschedulable_reason.as_deref()
+                        == Some(KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                    {
+                        st.temp_unschedulable_until_ms = None;
+                        st.temp_unschedulable_reason = None;
+                    }
                     if st.node_cooldown_until_ms > 0
                         || st.permanent_unschedulable
                         || st.has_transient_ban()
