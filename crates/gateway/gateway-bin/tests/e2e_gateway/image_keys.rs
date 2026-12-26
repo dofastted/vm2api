@@ -459,7 +459,8 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         ('locked','locked','2026-12-19T00:00:01.000Z','{"v":1,"locked":true,"mode":"per_image"}',0.08,0.08);
         INSERT INTO usage_logs(id,request_id,created_at,model,pricing_model,price_source,total_cost,actual_cost) VALUES
         ('media','media','2026-12-19T00:00:02.000Z','video_understanding.video_view','video_understanding.video_view','media_per_call',0.02,0.03),
-        ('chat','chat','2026-12-19T00:00:03.000Z','gpt-5.4','gpt-5.4','builtin',9,9)"#).await.unwrap();
+        ('chat','chat','2026-12-19T00:00:03.000Z','gpt-5.4','gpt-5.4','builtin',9,9),
+        ('old-chat','old-chat','2026-12-19T00:00:04.000Z','gpt-5.4','gpt-5.4',NULL,9,9)"#).await.unwrap();
     for (method, suffix, body) in [
         ("DELETE", "", "{}"),
         ("POST", "/reset-quota", "{}"),
@@ -503,18 +504,21 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
             .unwrap();
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
         assert_eq!(status, 200, "{body}");
-        // The image row and the media row keep their prices; the token-priced one is worked out again.
+        // The image row and the media row keep their prices. The token-priced ones are worked out
+        // again, with or without a recorded price source.
         assert_eq!(body["data"]["skipped_locked"], 2);
-        assert_eq!(body["data"]["rows"], 1);
+        assert_eq!(body["data"]["rows"], 2);
         let costs = client
             .query(
-                "SELECT total_cost, actual_cost FROM usage_logs WHERE id IN ('media','chat') ORDER BY id DESC",
+                "SELECT total_cost, actual_cost FROM usage_logs WHERE id IN ('old-chat','media','chat') ORDER BY id",
                 &[],
             )
             .await
             .unwrap();
-        assert_eq!((costs[0].get(0), costs[0].get(1)), (Some(0.02), Some(0.03)));
-        assert_ne!(costs[1].get::<_, Option<f64>>(0), Some(9.0));
+        assert_eq!((costs[1].get(0), costs[1].get(1)), (Some(0.02), Some(0.03)));
+        for chat in [&costs[0], &costs[2]] {
+            assert_ne!(chat.get::<_, Option<f64>>(0), Some(9.0));
+        }
         assert_eq!(
             client
                 .query_one(locked, &[])
@@ -525,7 +529,7 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         );
     }
     client
-        .batch_execute("DELETE FROM image_billing_holds; DELETE FROM usage_logs WHERE id IN ('locked','media','chat')")
+        .batch_execute("DELETE FROM image_billing_holds; DELETE FROM usage_logs WHERE id IN ('locked','media','chat','old-chat')")
         .await
         .unwrap();
     drop(client);

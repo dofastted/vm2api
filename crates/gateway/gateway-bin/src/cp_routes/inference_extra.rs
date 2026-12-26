@@ -18,9 +18,9 @@ use crate::handover::InflightGuard;
 use crate::p2_routes::MediaBilling;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, handle_unified_http,
-    localized_error_response, rendered_to_axum_response, resolve_request_id, rollback_rpm_bounded,
-    stamp_dataplane_response,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
+    handle_unified_http, localized_error_response, rendered_to_axum_response, resolve_request_id,
+    rollback_rpm_bounded, stamp_dataplane_response,
 };
 use axum::Json;
 use axum::body::Body;
@@ -2929,12 +2929,13 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
     }
 
     // Security gate: authenticate + verify quota & key scope BEFORE touching any call binding.
-    let api_key = match authenticate_and_peek_quota(
+    let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
         req.headers(),
         req.uri(),
         WireProtocol::OpenAiResponses,
+        &call_id,
     )
     .await
     {
@@ -3172,12 +3173,13 @@ async fn handle_codex_realtime_hangup_inner(
     }
 
     // Security gate: authenticate & verify ownership BEFORE reading body or calling kernel.
-    let api_key = match authenticate_and_peek_quota(
+    let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
         req.headers(),
         req.uri(),
         WireProtocol::OpenAiResponses,
+        &call_id,
     )
     .await
     {

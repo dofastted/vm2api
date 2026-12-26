@@ -117,6 +117,7 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp`、`text/plain`（SDP 文本）或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
 - **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
 - **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
+- **额度用完后**：建链用掉密钥最后的请求数或金额额度后，这通电话仍可由原 Key 连接 sideband 和挂断；新建通话照常返回 429。密钥停用、过期和 RPM 限制不受此影响。
 
 ### Codex 媒体用量与计费
 
@@ -132,7 +133,8 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **单价**：在面板「设置 → OpenAI → 接入 → 媒体」填写，单位美元/次，默认都是 0，不能为负。实际扣费为单价 × 密钥倍率。单价为 0 时不扣钱，仍计 1 次请求数。`sound_generate`、`sound_extend` 两项为 Sound 预留，目前不生效。
 - **失败**：记 0 元和 `error_code`，不计请求数。JSON-RPC 返回 `error` 或 `result.isError` 为 `true` 也算失败：客户端仍收到上游的 HTTP 200，日志里记 502 与 `mcp_error` / `mcp_tool_error`。
 - **客户端提前断开**：结果交回之前断开的，记 499 `client_cancelled`、0 元，不计请求数。已发出的 `video_view` 和建链会在后台执行完，期间仍占用并发。
-- 在确定要执行哪项操作之前就被拒绝的请求（密钥无效、额度或 RPM 不足、开关已关、正文不合法）不记用量日志。
+- 在确定要执行哪项操作之前就被拒绝的请求（密钥无效、额度已用完、RPM 不足、开关已关、正文不合法）不记用量日志。通过这些检查后，收费操作在预留请求数时才发现额度已被占满的，返回 `429 api_key_quota_exhausted`，并记一行 0 元日志。
+- **SLA 统计**：`mcp_error`、`mcp_tool_error` 是工具拒绝了请求，仍显示为失败，但不拉低 SLA。
 - 重新计算价格时跳过这些记录。
 
 ### Anthropic 工具续接

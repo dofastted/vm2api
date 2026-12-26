@@ -3054,6 +3054,13 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
                 (StatusCode::CREATED, headers, "v=0\r\n").into_response()
             } else if path.ends_with("/hangup") {
                 Json(json!({"ok": true})).into_response()
+            } else if path.ends_with("/sideband") {
+                let headers = [
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                ];
+                (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
             }
@@ -3342,6 +3349,105 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
     assert!(stored.len() > rows.len(), "debug records are written too");
     for record in stored {
         assert!(!record.contains("blob.invalid"), "{record}");
+    }
+
+    // A call that used up the key can still be joined and hung up, by that key and only it.
+    fs::write(
+        &cfg.routing_file,
+        r#"{"claude_code_only":false,"codex":{"media_prices":{"live_call":0.02}}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.refresh_files_now();
+    let other = "sk-media-other";
+    let secret = gateway_store::resolve_api_key_hash_secret(None);
+    db.execute(
+        "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id,
+                               group_type, quota_requests, quota_requests_used)
+         VALUES ('ak_other', 'other', 'sk-other-redacted', $1, 'active', 4, 1, 'openai', 1, 1)",
+        &[&gateway_store::hmac_sha256_hex(
+            secret.as_bytes(),
+            other.as_bytes(),
+        )],
+    )
+    .await
+    .unwrap();
+    let set_key = |columns: &'static str| {
+        let (db, cache) = (&db, &wired.store.cache);
+        async move {
+            let sql = format!("UPDATE api_keys SET {columns} WHERE id='ak_e2e_1'");
+            db.batch_execute(&sql).await.unwrap();
+            cache.invalidate_prefixes(&["apikey:".into()], Some("media"));
+        }
+    };
+    let steer = |key: &'static str, call: &'static str, hangup: bool| {
+        let path = format!("/v1/realtime/calls/{call}");
+        let request = if hangup {
+            Request::post(format!("{path}/hangup"))
+        } else {
+            Request::get(path)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+        };
+        let request = request.header("x-api-key", key).body(Body::empty());
+        let app = app.clone();
+        async move {
+            let (status, _, body) =
+                resp_json_and_status(app.oneshot(request.unwrap()).await.unwrap()).await;
+            let code = body["error"]["code"].as_str().unwrap_or_default();
+            (status.as_u16(), code.to_owned())
+        }
+    };
+    let refused = |status: u16, code: &str| (status, code.to_owned());
+    for (limit, code) in [
+        (
+            "quota=0, quota_requests=quota_requests_used+1",
+            "api_key_quota_exhausted",
+        ),
+        ("quota=quota_used+0.03, quota_requests=0", "quota_exhausted"),
+        (
+            "quota=0, quota_requests=0, rate_limit_5h=0.03, usage_5h=0, window_5h_start=NULL",
+            "rate_limit_exceeded",
+        ),
+    ] {
+        set_key("status='active'").await;
+        set_key(limit).await;
+        let (requests, usd, _) = usage().await;
+        let start = || send("/v1/realtime/calls", "application/sdp", "v=0\r\n".into());
+        assert_eq!(start().await.status(), 201, "{code}");
+        settles_at((requests + 1, ((usd + 0.03) * 1e6).round() / 1e6, 0)).await;
+
+        let (status, _, body) = resp_json_and_status(start().await).await;
+        assert_eq!(
+            (status.as_u16(), &body["error"]["code"]),
+            (429, &json!(code))
+        );
+        for hangup in [false, true] {
+            assert_eq!(steer(key, "rtc_unknown", hangup).await, refused(429, code));
+            assert_eq!(
+                steer(other, "rtc_media", hangup).await,
+                refused(429, "api_key_quota_exhausted")
+            );
+        }
+        // Being used up hides neither a disabled key nor an expired one.
+        if code == "api_key_quota_exhausted" {
+            set_key("expires_at='2020-01-01T00:00:00.000Z'").await;
+            assert_eq!(
+                steer(key, "rtc_media", true).await,
+                refused(403, "api_key_expired")
+            );
+            set_key("expires_at=NULL, status='disabled'").await;
+            assert_eq!(
+                steer(key, "rtc_media", true).await,
+                refused(403, "api_key_disabled")
+            );
+            set_key("status='quota_exhausted'").await;
+        }
+        assert_eq!(steer(key, "rtc_media", false).await.0, 101, "{code}");
+        assert_eq!(steer(key, "rtc_media", true).await.0, 200, "{code}");
+        // Hung up, it is no longer a call of this key.
+        assert_eq!(steer(key, "rtc_media", true).await, refused(429, code));
     }
 
     kernel.abort();

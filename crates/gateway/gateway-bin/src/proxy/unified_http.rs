@@ -502,6 +502,7 @@ async fn handle_unified_http_inner(
         pre_verified_api_key,
         super::KeyOperation::Other,
         Some(req_id.as_str()),
+        None,
     )
     .await
     {
