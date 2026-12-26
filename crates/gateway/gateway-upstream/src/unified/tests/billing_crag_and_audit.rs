@@ -3284,12 +3284,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             "caller_cwd_env_passthrough_v1"
         ]
     });
-    let vm_win = gateway_store::parse_vm_runtime_record(
+    let mut vm_win = gateway_store::parse_vm_runtime_record(
         std::path::Path::new("/virtual"),
         &raw_win_vm,
         &json!({}),
     )
     .expect("parse win32 vm record");
+    // 3-OS retirement: Docker/KVM VM records on disk are transparently coerced to Linux.
+    assert_eq!(vm_win.slot_os_family.as_deref(), Some("linux"));
+    assert_eq!(vm_win.slot_work_root.as_deref(), Some("/home/slotwin/work"));
+    // Explicitly test generic Win32 SSE `# Memory` reverse-mapping for native non-Docker nodes.
+    vm_win.slot_os_family = Some("win32".into());
+    vm_win.slot_work_root = Some(r"C:\Users\slotwin\work".into());
     fleet.0.lock().unwrap()[0] = vm_win;
     mode_win.store(true, std::sync::atomic::Ordering::SeqCst);
 

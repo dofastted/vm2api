@@ -272,7 +272,7 @@ async fn template(Extension(meta): Extension<RequestMeta>) -> Response {
     let kind = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == "kind")
         .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| "macos".into());
+        .unwrap_or_else(|| "pc".into());
     match database_template(&kind) {
         Some(t) => {
             let name = format!("computer-db-{kind}-template.json");
@@ -293,11 +293,7 @@ async fn template(Extension(meta): Extension<RequestMeta>) -> Response {
             )
                 .into_response()
         }
-        None => err(&SpecError::new(
-            400,
-            "invalid_kind",
-            "kind 应为 macos 或 pc",
-        )),
+        None => err(&SpecError::new(400, "invalid_kind", "kind 应为 pc")),
     }
 }
 
@@ -441,10 +437,10 @@ mod tests {
         ))
     }
 
-    fn mac_spec() -> Value {
-        json!({ "name": "Air", "os": "macos", "hardware": {
-            "model_identifier": "Mac14,2", "model_name": "MacBook Air", "arch": "arm64",
-            "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4, "ram_gb": 16,
+    fn pc_spec() -> Value {
+        json!({ "name": "OptiPlex", "os": "linux", "hardware": {
+            "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+            "cpu_model": "Intel Core i5-13500", "ram_gb": 16,
             "serial_number": "C02XYZ" } })
     }
 
@@ -458,13 +454,26 @@ mod tests {
             who("super", "u-s"),
             who("admin", "u-admin"),
         );
-        // A fills in a spec (identifiers stripped) and imports PC templates.
+        // Legacy macOS spec creation is rejected.
+        let (s, _) = call(
+            &st,
+            a.clone(),
+            "POST",
+            "/api/panel/computer-specs",
+            json!({ "name": "Air", "os": "macos", "hardware": {
+                "model_identifier": "Mac14,2", "model_name": "MacBook Air", "arch": "arm64",
+                "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4, "ram_gb": 16 } }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // A fills in a Linux PC spec (identifiers stripped) and imports PC templates.
         let (s, body) = call(
             &st,
             a.clone(),
             "POST",
             "/api/panel/computer-specs",
-            mac_spec(),
+            pc_spec(),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");
@@ -518,8 +527,8 @@ mod tests {
             assert_eq!(opts["computer_database"]["distribution"]["pc"], 3);
         }
         // B edits A's spec; super deletes one template; B replaces the PC templates.
-        let mut edited = mac_spec();
-        edited["name"] = json!("Air (B)");
+        let mut edited = pc_spec();
+        edited["name"] = json!("OptiPlex (B)");
         let (s, body) = call(
             &st,
             b.clone(),
@@ -634,7 +643,7 @@ mod tests {
                 "the value is never echoed"
             );
         }
-        let mut spec = mac_spec();
+        let mut spec = pc_spec();
         spec["hardware"]["access_token"] = json!("abc");
         let (s, body) = call(&st, a.clone(), "POST", "/api/panel/computer-specs", spec).await;
         assert_eq!(
@@ -671,7 +680,7 @@ mod tests {
             (s, body["error"]["code"].as_str()),
             (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large"))
         );
-        // Template download.
+        // Template download: pc works, macos and traversal are rejected.
         let (s, _) = call(
             &st,
             a.clone(),
@@ -681,86 +690,50 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        let (s, _) = call(
-            &st,
-            a,
-            "GET",
-            "/api/panel/computer-databases/template?kind=../x",
-            Value::Null,
-        )
-        .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        for bad in ["macos", "../x"] {
+            let (s, _) = call(
+                &st,
+                a.clone(),
+                "GET",
+                &format!("/api/panel/computer-databases/template?kind={bad}"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Codex round 3 P2: the dry run answers what the import would do against the stored
-    /// database in the requested `mode` (append by default), and still stores nothing.
+    /// 3-OS retirement: macOS database templates are rejected during dry-run validate and import.
     #[tokio::test]
-    async fn validate_follows_the_stored_database_and_mode() {
+    async fn macos_database_templates_are_rejected_without_writing() {
         const MAC_SAMPLE: &str = include_str!(
             "../../../vm2-slot/tests/fixtures/computer-corpus/macos_machine_profiles.sample.json"
         );
         let root = scratch();
         let st = state(&root);
         let a = who("user", "u-a");
-        let mac: Value = serde_json::from_str(MAC_SAMPLE).unwrap();
-        let pick = |arch: &str| {
-            mac["profiles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["arch"] == arch)
-                .cloned()
-                .unwrap()
-        };
-        let add_arm = json!({ "arch_weights": { "x64": 100, "arm64": 0 },
-            "profiles": [pick("arm64")] })
-        .to_string();
-        let validate = |mode: Option<&str>| {
-            let mut b = json!({ "content": add_arm });
-            if let Some(m) = mode {
-                b["mode"] = json!(m);
-            }
-            b
-        };
-        // Empty store: the arm64 template gets no weight.
         let (s, body) = call(
             &st,
             a.clone(),
             "POST",
             "/api/panel/computer-databases/validate",
-            validate(None),
+            json!({ "content": MAC_SAMPLE }),
         )
         .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(body["data"]["valid"], false, "{body}");
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
-        // With x64 templates stored, appending is valid; replacing them is not.
         let (s, _) = call(
             &st,
-            a.clone(),
+            a,
             "POST",
             "/api/panel/computer-databases",
-            json!({ "content": json!({ "profiles": [pick("x64")] }).to_string() }),
+            json!({ "content": MAC_SAMPLE }),
         )
         .await;
-        assert_eq!(s, StatusCode::OK);
-        for (mode, valid) in [
-            (None, true),
-            (Some("append"), true),
-            (Some("replace"), false),
-        ] {
-            let (s, body) = call(
-                &st,
-                a.clone(),
-                "POST",
-                "/api/panel/computer-databases/validate",
-                validate(mode),
-            )
-            .await;
-            assert_eq!(s, StatusCode::OK);
-            assert_eq!(body["data"]["valid"], valid, "{mode:?}: {body}");
-        }
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -797,7 +770,7 @@ mod tests {
                 }
             }
         }
-        let mut spec = mac_spec();
+        let mut spec = pc_spec();
         spec["preset"] = json!({ "apikey": "plainvalue123" });
         let (s, out) = call(&st, a, "POST", "/api/panel/computer-specs", spec).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);

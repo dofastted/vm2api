@@ -21,7 +21,7 @@ import {
   strippedSummary,
 } from './custom-spec-model'
 
-async function downloadTemplate(kind: 'macos' | 'pc') {
+async function downloadTemplate(kind: 'pc') {
   try {
     const res = await panelFetch(
       `/api/panel/computer-databases/template?kind=${kind}`
@@ -59,7 +59,7 @@ export function ReportView({ report }: { report: ComputerDatabaseReport }) {
         有效模板 <strong>{report.entries}</strong> / {report.total} 条
         <span className='text-muted-foreground'>
           {' '}
-          · macOS {report.distribution.macos} · PC {report.distribution.pc}
+          · PC {report.distribution.pc}
         </span>
       </p>
       {stripped ? (
@@ -236,7 +236,7 @@ export default function DatabaseImport({
           id='computer-db-content'
           className='h-40 font-mono text-xs'
           spellCheck={false}
-          placeholder='macos_machine_profiles.json / pc_dmi_profiles.json 格式，或每行一条的 JSONL'
+          placeholder='pc_dmi_profiles.json 格式，或每行一条的 JSONL'
           value={content}
           {...errProps}
           onChange={(e) => {
@@ -251,14 +251,6 @@ export default function DatabaseImport({
         </p>
       </div>
       <div className='flex flex-wrap items-center gap-2'>
-        <Button
-          type='button'
-          size='sm'
-          variant='ghost'
-          onClick={() => void downloadTemplate('macos')}
-        >
-          下载 macOS 样例
-        </Button>
         <Button
           type='button'
           size='sm'

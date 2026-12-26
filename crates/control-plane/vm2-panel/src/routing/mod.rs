@@ -1682,32 +1682,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vm_default_computer_os_round_trips_and_rejects_unknown_systems() {
+    async fn vm_default_computer_os_coerces_legacy_reads_and_rejects_non_linux_writes() {
         let path =
             std::env::temp_dir().join(format!("vm2-vm-computer-os-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Legacy persisted routing.json with macos/win32/auto loads cleanly as "linux".
+        for legacy in ["macos", "darwin", "windows", "win32", "auto"] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({"vm": {"default_computer_os": legacy}})).unwrap(),
+            )
+            .unwrap();
+            let loaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+            assert_eq!(
+                loaded.view().await["data"]["vm"]["default_computer_os"],
+                "linux",
+                "legacy persisted {legacy} must coerce to linux"
+            );
+        }
         let _ = std::fs::remove_file(&path);
         let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
         assert_eq!(
             rt.view().await["data"]["vm"]["default_computer_os"],
-            "macos"
+            "linux"
         );
-        for (sent, stored) in [
-            ("linux", "linux"),
-            ("win32", "windows"),
-            ("auto", "auto"),
-            ("darwin", "macos"),
-        ] {
-            rt.put(json!({"vm":{"default_computer_os":sent}}))
-                .await
-                .unwrap();
-            let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
-            assert_eq!(
-                reloaded.view().await["data"]["vm"]["default_computer_os"],
-                stored
-            );
-        }
+        rt.put(json!({"vm":{"default_computer_os":"linux"}}))
+            .await
+            .unwrap();
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        assert_eq!(
+            reloaded.view().await["data"]["vm"]["default_computer_os"],
+            "linux"
+        );
         let before = std::fs::read(&path).unwrap();
-        for bad in [json!("freebsd"), json!(""), json!(1)] {
+        for bad in [
+            json!("macos"),
+            json!("darwin"),
+            json!("windows"),
+            json!("win32"),
+            json!("auto"),
+            json!("freebsd"),
+            json!(""),
+            json!(1),
+        ] {
             let err = rt
                 .put(json!({"vm":{"default_computer_os":bad}}))
                 .await
@@ -1717,7 +1734,7 @@ mod tests {
             assert!(
                 err.body["error"]["message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("必须是 macos、linux、windows 或 auto"))
+                    .is_some_and(|m| m.contains("仅支持 linux"))
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }

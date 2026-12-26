@@ -132,10 +132,10 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         "linux_kernel",
         "timezone",
         "locale",
-        "macos_persona",
     ] {
         put(&mut next, k, generated.get(k));
     }
+    next.remove("macos_persona");
     next.set("source", "generated");
     put(&mut next, "generated_at", generated.get("generated_at"));
     let reset = generated
@@ -542,6 +542,9 @@ pub fn build_recreated_vm_record(
     if had_3os {
         next.set("machine_profile_opt_in", true);
     }
+    if !is_codex && (had_3os || prev.contains_key("machine_profile_mode")) {
+        next.set("machine_profile_mode", "linux");
+    }
     if next_gen > 0.0 {
         next.set("profile_generation", next_gen);
     }
@@ -551,10 +554,16 @@ pub fn build_recreated_vm_record(
     if next_epoch > 0.0 {
         next.set("slot_epoch", next_epoch);
     }
-    if keep && !is_codex {
-        if let Some(mp) = plain(prev.get("machine_profile")) {
-            next.set("machine_profile", mp.clone());
-        }
+    let prev_id = prev
+        .get("id")
+        .map(JsValue::to_js_string)
+        .unwrap_or_default();
+    let kept_mp = (keep && !is_codex)
+        .then(|| plain(prev.get("machine_profile")))
+        .flatten()
+        .map(|mp| crate::machine_profile::coerce_legacy_profile_to_linux(mp, &prev_id));
+    if let Some(mp) = &kept_mp {
+        next.set("machine_profile", mp.clone());
     } else if let Some(mp) = &rotated {
         next.set("machine_profile", mp.clone());
     }
@@ -582,14 +591,11 @@ pub fn build_recreated_vm_record(
                 base.remove("locale");
             }
         }
-        let mut projected = if !is_codex {
-            match plain(prev.get("machine_profile")) {
-                Some(mp) => ids.project_profile(mp, &base),
-                None => base,
-            }
-        } else {
-            base
+        let mut projected = match &kept_mp {
+            Some(mp) => ids.project_profile(mp, &base),
+            None => base,
         };
+        projected.remove("macos_persona");
         if let Some(g) = prev_fp.get("guest_machine_id").filter(|v| v.truthy()) {
             projected.set("guest_machine_id", g.clone());
         }
@@ -656,8 +662,6 @@ pub fn build_recreated_vm_record(
         "dataplane",
         "crag_kernel_version",
         "persona_preset",
-        "computer_os",
-        "target_computer_os",
         // A slot built from a hand-filled spec / user corpus rebuilds from its pinned copy.
         "computer_source",
         "computer_spec_id",
@@ -669,6 +673,15 @@ pub fn build_recreated_vm_record(
     ] {
         if let Some(v) = prev.get(k).filter(|v| v.truthy()) {
             next.set(k, v.clone());
+        }
+    }
+    if !is_codex {
+        for k in ["computer_os", "target_computer_os"] {
+            if let Some(os) = crate::machine_spec::coerce_legacy_computer_os(
+                prev.get(k).and_then(JsValue::as_str),
+            ) {
+                next.set(k, os);
+            }
         }
     }
     if keep {
@@ -1094,6 +1107,9 @@ impl SlotLifecycle {
                         .map_err(|e| StepError::new(500, "reset_copy_failed", &e.to_string()))?;
                 }
                 strip_credential_email(&slot_dir.join("cli-home"));
+                crate::identity::computer::scrub_retired_persona_files(
+                    &slot_dir.join("kvm").join("fingerprint"),
+                );
             }
         }
         let prev_val = JsValue::Object(prev.clone());
@@ -1956,6 +1972,122 @@ mod tests {
         let g1 = super::fresh_slot_generation();
         let g2 = super::fresh_slot_generation();
         assert!(!g1.is_empty() && !g2.is_empty() && g1 != g2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reset_keep_scrubs_retired_persona_files_while_preserving_identity_and_oauth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-reset-keep-scrub-{}",
+            super::super::power::uuid_v4()
+        ));
+        let root = tmp.to_string_lossy().to_string();
+        let id = "vm-keep-scrub";
+        let slot_dir = tmp.join("vms").join(id);
+        let fp_dir = slot_dir.join("kvm").join("fingerprint");
+        let cred_file = slot_dir
+            .join("cli-home")
+            .join(".claude")
+            .join("credentials.json");
+        std::fs::create_dir_all(fp_dir.join("persona/usr/local/bin")).unwrap();
+        std::fs::create_dir_all(cred_file.parent().unwrap()).unwrap();
+        std::fs::write(fp_dir.join("macos_persona.json"), r#"{"model":"Mac15,3"}"#).unwrap();
+        std::fs::write(fp_dir.join("SystemVersion.plist"), "<plist/>").unwrap();
+        std::fs::write(fp_dir.join("persona/usr/local/bin/sw_vers"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            fp_dir.join("identity.json"),
+            r#"{"hostname":"pc-keep","machine_id":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        std::fs::write(fp_dir.join("qemu-smbios.args"), "-uuid\n1234\n").unwrap();
+        std::fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"tok-keep","refreshToken":"ref-keep"}}"#,
+        )
+        .unwrap();
+
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root,
+            store: store.clone(),
+            trash,
+            runtime: Arc::new(RecreateTestRuntime {
+                fail_seed: AtomicBool::new(false),
+            }),
+            exit: Arc::new(StubExit {
+                store: store.clone(),
+            }),
+            mirror: Arc::new(RecordingMirror {
+                upserts: Mutex::new(Vec::new()),
+            }),
+            events: Arc::new(NoopEvents),
+            scheduler: Arc::new(RecordingScheduler {
+                sticky_deleted: Mutex::new(Vec::new()),
+                inactive: Mutex::new(Vec::new()),
+            }),
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(ToggleIdentity {
+                fail_pack: AtomicBool::new(false),
+            }),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        let mut prev = running_slot_record(id);
+        prev.set("computer_os", "macos");
+        prev.set(
+            "machine_profile",
+            JsObject::new()
+                .with("os_family", "darwin")
+                .with("device_id", "dev-keep-123")
+                .with("machine_id", "0123456789abcdef0123456789abcdef")
+                .with("cwd_seed", "seed-cwd-keep"),
+        );
+        store.write(id, &prev).unwrap();
+
+        let done = lc
+            .reset_route(id, super::super::ResetMode::Keep, "op")
+            .await
+            .unwrap();
+        assert_eq!(done.status, 200);
+        // Retired persona artifacts are scrubbed cleanly.
+        assert!(!fp_dir.join("macos_persona.json").exists());
+        assert!(!fp_dir.join("SystemVersion.plist").exists());
+        assert!(!fp_dir.join("persona").exists());
+        // Core computer files, OAuth credentials, and identity fields remain intact.
+        assert!(fp_dir.join("identity.json").is_file());
+        assert!(fp_dir.join("qemu-smbios.args").is_file());
+        assert!(
+            std::fs::read_to_string(&cred_file)
+                .unwrap()
+                .contains("tok-keep")
+        );
+        let rec = store.read(id).unwrap().expect("record kept");
+        assert_eq!(
+            rec.get("computer_os").and_then(JsValue::as_str),
+            Some("linux")
+        );
+        let mp = rec.get("machine_profile").unwrap();
+        assert_eq!(mp.get("os_family").and_then(JsValue::as_str), Some("linux"));
+        assert_eq!(
+            mp.get("device_id").and_then(JsValue::as_str),
+            Some("dev-keep-123")
+        );
+        assert_eq!(
+            mp.get("machine_id").and_then(JsValue::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            mp.get("cwd_seed").and_then(JsValue::as_str),
+            Some("seed-cwd-keep")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

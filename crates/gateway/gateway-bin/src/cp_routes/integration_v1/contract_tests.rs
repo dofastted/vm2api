@@ -322,7 +322,7 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
         (
             "POST",
             "vms",
-            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_mode":"auto","enable_3os":true,"machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
+            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
         ),
         ("POST", "vms", json!({"zone":"eu","region":"us"})),
         (
