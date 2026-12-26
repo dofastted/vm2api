@@ -632,9 +632,6 @@ pub struct HostFacts {
     /// [`SYS_DMI_ID`] exists. WSL2 and some ARM kernels lack it, and runc cannot create a mount
     /// point inside sysfs, so binding over it there would fail the container start.
     pub sys_dmi_id: bool,
-    /// `fs.existsSync(WORKER_BIN)`. vm2d passes `false`: `kin-worker` is not staged for local
-    /// slots (D22); kept so the Node goldens replay unchanged.
-    pub worker_bin: bool,
     /// `KIN_KERNEL_BIN` is set and exists (`mountKernel`).
     pub kernel_bin: bool,
     /// `oauthAuthBinPath(projectRoot)` exists.
@@ -1138,7 +1135,7 @@ fn label_args(id: &str, kernel: &str, kvm: bool) -> Vec<RunArg> {
 }
 
 fn guest_bin_args(h: &HostFacts, guest_dir: &str) -> Vec<RunArg> {
-    if !(h.worker_bin || h.kernel_bin || h.oauth_helper) {
+    if !(h.kernel_bin || h.oauth_helper) {
         return Vec::new();
     }
     vec![vol(
@@ -2038,7 +2035,6 @@ mod tests {
             vsock_device: false,
             lxcfs_files: false,
             sys_dmi_id: false,
-            worker_bin: false,
             kernel_bin: false,
             oauth_helper: false,
         }
@@ -2107,6 +2103,23 @@ mod tests {
             } if t == target => Some((source.as_str(), *readonly)),
             _ => None,
         })
+    }
+
+    #[test]
+    fn guest_bin_mount_requires_a_staged_helper() {
+        for dir in [DOCKER_GUEST_BIN_DIR, KVM_GUEST_BIN_DIR] {
+            let mut h = host();
+            assert!(guest_bin_args(&h, dir).is_empty());
+            for (kernel, oauth) in [(true, false), (false, true)] {
+                h.kernel_bin = kernel;
+                h.oauth_helper = oauth;
+                let args = guest_bin_args(&h, dir);
+                assert_eq!(
+                    mount(&args, dir),
+                    Some(("/srv/vm2/data/run/slot-guest-bin", true))
+                );
+            }
+        }
     }
 
     /// `LANG` / `LC_ALL` carry a locale the guest image compiles (the stock images only
