@@ -880,10 +880,6 @@
   width: 17px;
   height: 17px;
 }
-.m-act.main {
-  background: var(--primary);
-  color: var(--primary-foreground);
-}
 /* 列表自己滚动，页面不滚；高度正好是顶栏和底部导航之间 */
 .m-logs {
   display: flex;
@@ -1007,12 +1003,6 @@
 }
 
 /* ---------- 密钥 ---------- */
-.m-keys [data-slot='select-trigger'] {
-  flex: none;
-  height: 46px;
-  border-radius: 12px;
-  background: var(--card);
-}
 .m-key {
   display: grid;
   gap: 7px;
@@ -1022,16 +1012,17 @@
   background: var(--card);
   text-align: start;
 }
-.m-key:active {
-  background: var(--ve-selected);
+.m-key[data-inactive] {
+  background: var(--muted);
 }
-.m-key > span {
+.m-key:active {
+  background: var(--select-surface);
+}
+.m-key :is(.l1, .l2) {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-.m-key :is(.l1, .l2) {
   justify-content: space-between;
 }
 .m-key .l1 > b {
@@ -1041,22 +1032,6 @@
 }
 .m-key .l2 > :last-child {
   font-size: 13px;
-  color: var(--muted-foreground);
-}
-.m-key .l3 {
-  min-height: 20px;
-  font-size: 13px;
-  color: var(--muted-foreground);
-}
-.m-key .l3 .ve-tr {
-  flex: 1;
-  height: 8px;
-}
-.m-key .l3 b {
-  flex: none;
-}
-:where(.m-key .l3 b) {
-  color: var(--foreground);
 }
 .m-facts {
   padding-top: 12px;
