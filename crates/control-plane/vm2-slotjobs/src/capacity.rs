@@ -29,8 +29,6 @@ use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
 
 use crate::common::{ActionLog, Holds, auto_skip_reason, node_id, vm_id};
 use crate::world::{BoxFut, NodeHooks, SlotRecords};
-
-pub const INTERVAL_MS: u64 = 30_000;
 pub const STATS_CONCURRENCY: usize = 5;
 pub const NODE_MEMORY_STALE_MS: i64 = 120_000;
 const EVENT_REPEAT_MS: i64 = 60 * 60 * 1000;

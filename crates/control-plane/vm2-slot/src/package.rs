@@ -225,12 +225,6 @@ pub fn active_hours_of(policy: &JsObject) -> JsValue {
     JsValue::Object(out)
 }
 
-/// `policyFromVm(vm, isCodexVm(vm))`.
-pub fn policy_from_vm(vm: &JsObject) -> JsObject {
-    let codex = crate::kind::is_codex_vm(&JsValue::Object(vm.clone()));
-    policy_from_vm_kind(vm, codex)
-}
-
 fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
     let empty = JsObject::new();
     let policy = plain(vm.get("policy")).unwrap_or(&empty);

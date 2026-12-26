@@ -27,8 +27,7 @@
 //! and transition table ([`state`]), the per-slot serial executor replacing
 //! `withVmLock` ([`executor`]), the exit rule — a bound proxy is never
 //! silently replaced ([`exit`]), slot codes and the immutable physical id
-//! ([`slot_code`]), deterministic machine profiles ([`machine_profile`]), the
-//! CRAG host identity ([`host_identity`]) and the 24-hour recycle bin for
+//! ([`slot_code`]), deterministic machine profiles ([`machine_profile`]) and the 24-hour recycle bin for
 //! delete/reset ([`trash`]).
 //!
 //! Part 2 (slotdrv): container specs of Docker slots and KVM runners
@@ -42,7 +41,7 @@
 //! the two allowed doors for changing `vm.proxy` (explicit rebind with audit,
 //! first exit of an exit-less slot) and the write-time assertion
 //! ([`exit_control`]); the host plumbing of each exit — networks, subnets,
-//! iptables, kin-proxy config/helper, startup claim, residue, reprovision plan
+//! iptables, kin-proxy config/helper, startup claim and residue
 //! ([`egress`]).
 //!
 //! Slot lifecycle (S6): every operation as a command on the slot's serial
@@ -65,7 +64,7 @@
 //! preset / timezone / passwd files, with the production `IdentitySource`
 //! ([`identity`]).
 //!
-//! Interfaces for the driver and store packages are in [`interfaces`].
+//! [`interfaces::Destroyed`] records the outcome of a confirmed teardown.
 //! Deliberate differences from Node are listed in `DIFFERENCES.md`.
 
 pub mod capacity;
@@ -82,7 +81,6 @@ pub mod exit;
 pub mod exit_control;
 pub mod fleet;
 pub mod guest_bin;
-pub mod host_identity;
 pub mod host_path;
 pub mod identity;
 pub mod interfaces;

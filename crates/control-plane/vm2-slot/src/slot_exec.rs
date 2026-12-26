@@ -27,10 +27,6 @@ use crate::kind::is_kvm_runtime;
 
 /// `KVM_GUEST_EXEC`.
 pub const KVM_GUEST_EXEC: &str = "/usr/local/bin/kin-guest-exec";
-/// `runDocker` default and floor (`Math.max(200, Number(timeoutMs) || 5000)`).
-pub const RUN_DOCKER_DEFAULT_MS: u64 = 5_000;
-pub const RUN_DOCKER_MIN_MS: u64 = 200;
-
 fn truthy_string(v: Option<&JsValue>) -> Option<String> {
     v.filter(|x| x.truthy()).map(JsValue::to_js_string)
 }
@@ -261,14 +257,6 @@ pub struct CliExecResult {
 fn js_slice(s: &str, n: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().take(n).collect();
     String::from_utf16_lossy(&units)
-}
-
-/// `Math.max(200, Number(timeoutMs) || 5000)`.
-pub fn run_docker_timeout_ms(timeout_ms: Option<u64>) -> u64 {
-    timeout_ms
-        .filter(|t| *t > 0)
-        .unwrap_or(RUN_DOCKER_DEFAULT_MS)
-        .max(RUN_DOCKER_MIN_MS)
 }
 
 /// The CLI-runner view of an Engine exec outcome. Daemon refusals look like the docker

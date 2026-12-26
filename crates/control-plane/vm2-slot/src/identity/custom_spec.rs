@@ -84,10 +84,6 @@ impl ComputerSource {
             _ => None,
         }
     }
-
-    pub fn uses_database(self) -> bool {
-        matches!(self, Self::UserDb | Self::MergedPreferUser)
-    }
 }
 
 /// The create request's source choice.

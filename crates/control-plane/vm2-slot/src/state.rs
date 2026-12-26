@@ -123,23 +123,6 @@ impl MigrationStatus {
     }
 }
 
-/// Migration phases in journal order (slot-migration.mjs).
-pub const MIGRATION_PHASES: &[&str] = &[
-    "queued",
-    "preflight",
-    "draining",
-    "stopping",
-    "copying",
-    "switching",
-    "starting",
-    "verifying",
-    "cleanup",
-    "done",
-    "rolling_back",
-    "rolled_back",
-    "rollback_failed",
-];
-
 /// `vm.slot_migration.status`, if any.
 pub fn migration_status(vm: &JsObject) -> Option<MigrationStatus> {
     vm.get("slot_migration")
@@ -154,41 +137,6 @@ pub fn migration_blocks(vm: &JsObject) -> bool {
     matches!(
         migration_status(vm),
         Some(MigrationStatus::Running | MigrationStatus::NeedsAttention)
-    )
-}
-
-/// `vm.auto_stop.state` (dead-slot reaper): `pending` → `completed` | `cancelled`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoStopState {
-    Pending,
-    Completed,
-    Cancelled,
-}
-
-pub fn auto_stop_state(vm: &JsObject) -> Option<AutoStopState> {
-    match vm
-        .get("auto_stop")
-        .and_then(|a| a.get("state"))
-        .and_then(JsValue::as_str)
-    {
-        Some("pending") => Some(AutoStopState::Pending),
-        Some("completed") => Some(AutoStopState::Completed),
-        Some("cancelled") => Some(AutoStopState::Cancelled),
-        _ => None,
-    }
-}
-
-/// Allowed auto_stop moves.
-pub fn auto_stop_transition_ok(from: Option<AutoStopState>, to: AutoStopState) -> bool {
-    matches!(
-        (from, to),
-        (
-            None | Some(AutoStopState::Cancelled | AutoStopState::Completed),
-            AutoStopState::Pending
-        ) | (
-            Some(AutoStopState::Pending),
-            AutoStopState::Completed | AutoStopState::Cancelled
-        )
     )
 }
 
@@ -241,54 +189,6 @@ pub fn transition(
     }
 }
 
-/// Whether control-plane restart may revive this slot (`slot-recovery.mjs:727`):
-/// recorded `running`, not migrating / needs_attention, not held by the watchdog.
-pub fn revive_eligible(vm: &JsObject, watchdog_hold: bool) -> bool {
-    RunStatus::of(vm) == RunStatus::Running && !migration_blocks(vm) && !watchdog_hold
-}
-
-/// Watchdog restart back-off (kernel-watchdog.mjs): 60/300/900 s within one hour.
-pub const WATCHDOG_INTERVAL_SECS: u64 = 20;
-pub const WATCHDOG_BACKOFF_SECS: [u64; 3] = [60, 300, 900];
-pub const WATCHDOG_WINDOW_SECS: u64 = 3600;
 /// Docker slot stop grace (`docker stop -t 3`) and KVM runner grace (`-t 30`).
 pub const STOP_GRACE_DOCKER_SECS: u32 = 3;
 pub const STOP_GRACE_KVM_SECS: u32 = 30;
-/// Dead-slot reaper default delay before stopping a dead account's slot.
-pub const AUTO_STOP_DEFAULT_SECS: u64 = 3600;
-
-/// `docker stop -t <grace> kin-<id>` (vm-runtime.mjs:2474-2475): KVM when the
-/// record or the live container says so.
-pub fn stop_argv(vm: &JsValue, live_runtime_label: Option<&str>) -> Vec<String> {
-    let kvm = crate::kind::is_kvm_runtime(vm) || live_runtime_label == Some("kvm");
-    let grace = if kvm {
-        STOP_GRACE_KVM_SECS
-    } else {
-        STOP_GRACE_DOCKER_SECS
-    };
-    let id = str_or_empty(vm.get("id"));
-    vec![
-        "docker".into(),
-        "stop".into(),
-        "-t".into(),
-        grace.to_string(),
-        crate::naming::container_name(&id),
-    ]
-}
-
-/// `updateSlotRestartPolicy`: `docker update --restart <policy> <name>` only when it differs.
-pub fn restart_policy_update_argv(
-    existing_policy: Option<&str>,
-    want: &str,
-    container: &str,
-) -> Option<Vec<String>> {
-    (existing_policy != Some(want)).then(|| {
-        vec![
-            "docker".into(),
-            "update".into(),
-            "--restart".into(),
-            want.to_string(),
-            container.to_string(),
-        ]
-    })
-}

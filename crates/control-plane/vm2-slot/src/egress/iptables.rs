@@ -131,20 +131,6 @@ pub fn iptables_plan(i: &PlanInput<'_>) -> IptablesPlan {
     IptablesPlan { add, del }
 }
 
-/// `sharedIptablesPlan(...)`: the per-VM plan plus the bridge-internal isolation drop.
-pub fn shared_iptables_plan(i: &PlanInput<'_>) -> IptablesPlan {
-    let base = iptables_plan(i);
-    let iso = ["-i", i.bridge, "-o", i.bridge, "-j", "DROP"];
-    let mut add = vec![
-        cat(&["-t", "filter", "-C", "FORWARD"], &v(&iso)),
-        cat(&["-t", "filter", "-I", "FORWARD", "1"], &v(&iso)),
-    ];
-    add.extend(base.add);
-    let mut del = base.del;
-    del.push(cat(&["-t", "filter", "-D", "FORWARD"], &v(&iso)));
-    IptablesPlan { add, del }
-}
-
 fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }

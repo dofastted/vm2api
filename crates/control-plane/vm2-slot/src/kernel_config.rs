@@ -2093,19 +2093,6 @@ pub fn write_worker_files(
     })
 }
 
-/// The kernel.json `vm2d` would write for this slot, without touching disk
-/// (V3 dry-run: compare with the live file byte for byte).
-pub fn kernel_json_text(
-    ctx: &KernelCtx<'_>,
-    record: &JsValue,
-    vm: &JsValue,
-    previous: &JsObject,
-    secret: &str,
-    opts: &KernelOpts,
-) -> String {
-    config_text(&plan_kernel_config(ctx, record, vm, previous, secret, opts).config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
