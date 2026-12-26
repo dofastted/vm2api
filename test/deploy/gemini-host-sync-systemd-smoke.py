@@ -292,7 +292,7 @@ class Fixture(base.Fixture):
         self.boot()
         # The last manual sync: the installer of a release that knows `sync_host`.
         self.sh(
-            f"bash /fixture/releases/{OLD}/deploy/install.sh sync-gemini-maintenance "
+            f"VM2API_GITHUB_REPO=someone/fork bash /fixture/releases/{OLD}/deploy/install.sh sync-gemini-maintenance "
             f"--version v{OLD} --dir {INSTALL} >/fixture/manual.log 2>&1 "
             "|| { cat /fixture/manual.log >&2; exit 1; }"
         )

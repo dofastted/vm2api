@@ -1613,6 +1613,20 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
 /// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
 /// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
 /// so the host sync command names this one (#4773).
+/// Whether this image is the formal release `version` of the official repository. release.yml
+/// writes `OFFICIAL_RELEASE` for tag builds only (see Dockerfile); a source, fork, edge or
+/// release candidate build leaves the host to its operator.
+fn is_official_release(project_root: &Path, version: &str) -> bool {
+    let formal = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    formal
+        && std::fs::read_to_string(project_root.join("OFFICIAL_RELEASE")).is_ok_and(|built| {
+            built.trim() == format!("{}@v{version}", vm2_panel::handlers::release::GITHUB_REPO)
+        })
+}
+
 fn panel_deps(
     host: Arc<dyn HostApi>,
     maintenance: Arc<dyn MaintenanceApi>,
@@ -1623,13 +1637,10 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    // Written by release.yml for tag builds only (Dockerfile `OFFICIAL_RELEASE`): a source, fork
-    // or edge build has another value or none and leaves the host to its operator.
-    deps.official_release = deps.control_plane_version.clone().filter(|version| {
-        std::fs::read_to_string(project_root.join("OFFICIAL_RELEASE")).is_ok_and(|built| {
-            built.trim() == format!("{}@v{version}", vm2_panel::handlers::release::GITHUB_REPO)
-        })
-    });
+    deps.official_release = deps
+        .control_plane_version
+        .clone()
+        .filter(|version| is_official_release(project_root, version));
     deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
@@ -3401,6 +3412,28 @@ mod tests {
         )
         .await;
         assert_eq!(body["data"]["control_plane_version"], "2.0.238", "{body}");
+    }
+
+    #[test]
+    fn only_a_formal_official_release_may_sync_the_host() {
+        let root = std::env::temp_dir().join(format!("vm2-gemini-official-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let official = |built: &str, version: &str| {
+            std::fs::write(root.join("OFFICIAL_RELEASE"), built).unwrap();
+            is_official_release(&root, version)
+        };
+        assert!(official("dofastted/vm2api@v2.0.274\n", "2.0.274"));
+        for (built, version) in [
+            ("\n", "2.0.274"),
+            ("someone/vm2api@v2.0.274\n", "2.0.274"),
+            ("dofastted/vm2api@v2.0.273\n", "2.0.274"),
+            ("dofastted/vm2api@v2.0.274-rc.1\n", "2.0.274-rc.1"),
+        ] {
+            assert!(!official(built, version), "{built}");
+        }
+        std::fs::remove_file(root.join("OFFICIAL_RELEASE")).unwrap();
+        assert!(!is_official_release(&root, "2.0.274"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the

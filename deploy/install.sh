@@ -4276,6 +4276,9 @@ case "$COMMAND" in
       err "源码安装请在宿主机更新源码后执行 prepare-gemini"
       exit 10
     fi
+    # The daemon only ever installs official releases; no environment variable may change that.
+    GITHUB_REPO=dofastted/vm2api
+    RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}"
     prepare_gemini_maintenance "$TARGET_VERSION" image
     ;;
   prepare-deps) need_root; require_cmds; ok "全部宿主基础、Docker 与 PostgreSQL 客户端依赖已就绪" ;;
