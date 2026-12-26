@@ -351,6 +351,7 @@ impl ImageRequest {
             let headers = build_sanitized_codex_op_headers(
                 &parts.headers,
                 false,
+                gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw),
                 &vm.vm_id,
                 CodexKeyScope::from_routing(&routing.raw, key.id.as_str()),
             );

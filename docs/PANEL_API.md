@@ -445,6 +445,7 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 | `codex.session_isolation_by_key` | `false` | 开启后把客户端自带的会话标识按 API Key 换成各自独立的值再发往 Codex 账号，不同 Key 传相同标识时互不共用；同一 Key 的同一会话保持稳定，切换时已有会话的缓存重建一次。`x-codex-turn-state`、`previous_response_id` 与轮次编号由上游签发或只标识单次请求，保持原样 |
 | `codex.client_features.enabled` | `false` | 显式开启后上送槽位独立安装 UUID 与官方 `client_metadata`；不使用 VM/硬件指纹 |
 | `codex.analytics.enabled` | `false` | 显式开启后独立上报运行环境 Analytics，不是推理成功的前提 |
+| `codex.workspace_privacy.enabled` | `false` | 开启后从发往上游的 turn 元数据中移除 `workspaces`（仓库绝对路径）、`associated_remote_urls`、`latest_git_commit_hash`、`has_changes`；覆盖推理（HTTP / WebSocket）、搜索、生图与 Live 建链。与脱敏总开关无关，不影响原生直通；不处理对话正文与工具参数中的路径 |
 | `codex.model_mappings` | 见下 | 入站 `model` 精确别名 → 上游 GPT id（对标 [codex-proxy-rs `modelMappings`](https://github.com/zyycn/codex-proxy-rs)）；保存后随 `routing.json` 热读，无需重启 Node |
 
 **`codex.model_mappings`（MVP）**：键为客户端请求的模型 id（精确匹配，含 Codex CLI 硬编码的 `codex-auto-review`），值为出站 GPT 模型 id。未配置或空对象时仍应用内置默认：`codex-auto-review` → `gpt-6-luna`；若显式将该键设为空字符串，则回退 `gpt-6.1-sol`。其它别名需自行添加映射；未命中键的请求模型保持原样（不会默认透传未知 id）。目标必须是已启用的 `gpt*`；否则 400（`codex_model_mapping_invalid` / `model_disabled`），且不会误判为 Anthropic。映射在 `detectInboundPlatform` 之前执行；日志 `requested_model` 保留客户端值，`upstream_model` 为映射结果，计费按上游模型。

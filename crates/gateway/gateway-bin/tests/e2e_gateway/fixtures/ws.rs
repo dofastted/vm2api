@@ -194,6 +194,15 @@ pub(crate) async fn open_raw_responses_ws(
     ws_state: GatewayHttpState,
     raw_key: &str,
 ) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
+    open_raw_responses_ws_with_headers(ws_state, raw_key, "").await
+}
+
+/// `extra_headers` are complete upgrade header lines, each ending in CRLF.
+pub(crate) async fn open_raw_responses_ws_with_headers(
+    ws_state: GatewayHttpState,
+    raw_key: &str,
+    extra_headers: &str,
+) -> (tokio::task::JoinHandle<()>, tokio::net::TcpStream) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
@@ -203,7 +212,7 @@ pub(crate) async fn open_raw_responses_ws(
     });
     let mut tcp = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
     let upgrade_req = format!(
-        "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {raw_key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra_headers}\r\n"
     );
     tcp.write_all(upgrade_req.as_bytes()).await.unwrap();
     let mut reader = BufReader::new(&mut tcp);

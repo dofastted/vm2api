@@ -4,11 +4,11 @@ use super::{
     ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
-    codex_account_ref, codex_billing_account_id, desensitize_action_terminal_outcome,
-    forward_codex_image_quota_headers, header_trimmed, is_failoverable_action_status,
-    parse_json_object_or_400, parse_retry_after_header, payload_image_count,
-    prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
-    resolve_codex_env_generation, schedule_error_to_response,
+    codex_account_ref, codex_billing_account_id, codex_workspace_privacy_enabled,
+    desensitize_action_terminal_outcome, forward_codex_image_quota_headers, header_trimmed,
+    is_failoverable_action_status, parse_json_object_or_400, parse_retry_after_header,
+    payload_image_count, prepare_redacted_action_body, read_decompressed_request_parts,
+    record_action_billing_and_log, resolve_codex_env_generation, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -270,6 +270,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
         let op_headers = build_sanitized_codex_op_headers(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            codex_workspace_privacy_enabled(dp),
             &vm_id,
             CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );
@@ -857,6 +858,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         let op_headers = build_sanitized_codex_op_headers(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            codex_workspace_privacy_enabled(dp),
             &vm_id,
             CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );

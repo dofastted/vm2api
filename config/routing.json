@@ -99,6 +99,7 @@
     "websocket": { "enabled": true },
     "client_features": { "enabled": false },
     "analytics": { "enabled": false },
+    "workspace_privacy": { "enabled": false },
     "protocols": {
       "openai.responses": { "mode": "native", "enabled": true },
       "openai.chat": { "mode": "convert", "enabled": true },

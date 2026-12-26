@@ -2486,6 +2486,14 @@ async fn handle_codex_realtime_create_inner(
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
     let mut call_headers = parts.headers.clone();
+    if gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw)
+        && let Some(raw) = call_headers.remove("x-codex-turn-metadata")
+        && let Some(clean) =
+            gateway_platform::codex_oauth::strip_codex_turn_metadata_workspace(raw.as_bytes())
+        && let Ok(value) = HeaderValue::from_str(&clean)
+    {
+        call_headers.insert("x-codex-turn-metadata", value);
+    }
     if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
         scope.headers(&mut call_headers);
     }

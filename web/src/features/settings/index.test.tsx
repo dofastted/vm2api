@@ -282,6 +282,32 @@ describe('SettingsPage', () => {
     expect(saved).not.toContain('有未保存的改动')
   })
 
+  it('saves the workspace privacy switch for OpenAI only and shows it back', async () => {
+    const name = '清理工作区元数据'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      codex: { workspace_privacy: { enabled: false } },
+    })
+    const before = render('openai-telemetry')
+    expect(before).toContain(`data-switch="${name}" data-on="false"`)
+    expect(before).toContain(
+      '仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。'
+    )
+    ui.switches.get(name)!(true)
+    render()
+    const saved = await press('保存 OpenAI')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        { codex: { workspace_privacy: { enabled: true } } },
+      ],
+    ])
+    expect(saved).toContain(`data-switch="${name}" data-on="true"`)
+    for (const tab of ['anthropic-telemetry', 'google-telemetry']) {
+      expect(render(tab)).not.toContain(name)
+    }
+  })
+
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
     render('openai-scheduler')
     expect(ui.leave?.('/overview')).toBe(false)

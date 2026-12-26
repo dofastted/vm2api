@@ -761,3 +761,33 @@ async fn codex_key_isolation_is_off_by_default_and_reaches_the_gateway_when_save
     assert_eq!(err.status, 400);
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn codex_workspace_privacy_is_off_by_default_and_saves_for_openai_only() {
+    let (rt, _) = routing_fixture("codex-workspace-privacy", json!({}));
+    let before = rt.view().await["data"].clone();
+    assert_eq!(before["codex"]["workspace_privacy"]["enabled"], false);
+
+    let saved = rt
+        .put(json!({ "codex": { "workspace_privacy": { "enabled": true } } }))
+        .await
+        .unwrap();
+    let reloaded = rt.view().await["data"].clone();
+    let disk: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    for doc in [&saved, &reloaded, &disk] {
+        assert_eq!(doc["codex"]["workspace_privacy"]["enabled"], true);
+    }
+    // Nothing else moves: not the other vendors, not OpenAI's own redaction or analytics.
+    for field in ["vendors", "gemini", "anthropic", "redaction"] {
+        assert_eq!(reloaded[field], before[field], "{field}");
+    }
+    let mut codex = before["codex"].clone();
+    codex["workspace_privacy"]["enabled"] = json!(true);
+    assert_eq!(reloaded["codex"], codex);
+
+    for bad in [json!(true), json!({ "enabled": "yes" })] {
+        let patch = json!({ "codex": { "workspace_privacy": bad } });
+        assert_eq!(rt.put(patch).await.unwrap_err().status, 400);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

@@ -533,6 +533,10 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         "media".into(),
         vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
     );
+    out.insert(
+        "workspace_privacy".into(),
+        norm_toggle(g("workspace_privacy"), false),
+    );
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert(
         "convert".into(),
@@ -568,6 +572,7 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
                 | "client_features"
                 | "analytics"
                 | "media"
+                | "workspace_privacy"
                 | "protocols"
                 | "convert"
                 | "clients"
