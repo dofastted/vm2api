@@ -14,15 +14,13 @@
 //! text like node-postgres. Rows go through [`crate::pgrow`] (Node's INT8 / NUMERIC parsers) and
 //! Node's `Number(x || 0)` shaping. Golden: tests/panelslot_detail.rs (gen/panelslot_detail.mjs).
 
+use crate::usage_stats;
 use serde_json::{Map, Value, json};
 use vm2_store::Store;
 use vm2_store::jscompat_local::{iso_from_ms, number_value, to_js_string, to_number, truthy};
 
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
-const MODEL_SQL: &str =
-    "COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), NULLIF(requested_model, ''), '—')";
-
 /// `new Date(v).toISOString()` (`None` = Node's `RangeError`).
 fn iso_of(v: &Value) -> Option<String> {
     let ms = match v {
@@ -108,14 +106,6 @@ fn n0(r: &Value, k: &str) -> Value {
     })
 }
 
-/// `r.k || null`.
-fn or_null(r: &Value, k: &str) -> Value {
-    r.get(k)
-        .filter(|v| truthy(v))
-        .cloned()
-        .unwrap_or(Value::Null)
-}
-
 /// `costByModel({ vmId, accountId })`.
 pub async fn cost_by_model(
     store: &Store,
@@ -123,58 +113,8 @@ pub async fn cost_by_model(
     account_id: Option<&str>,
 ) -> Result<Vec<Value>, ReadFailed> {
     let (cond, params) = filter_cond(None, None, vm_id, account_id)?;
-    let sql = format!(
-        "
-      SELECT {MODEL_SQL} AS model,
-             CASE
-               WHEN service_tier IS NULL OR service_tier IN ('', 'default', 'auto', 'standard') THEN NULL
-               WHEN service_tier IN ('priority', 'fast') THEN 'fast'
-               ELSE service_tier
-             END AS service_tier,
-             CASE WHEN speed = 'fast' THEN 'fast' ELSE NULL END AS speed,
-             COALESCE(long_context, 0) AS long_context,
-             COUNT(*) AS requests,
-             SUM(CASE WHEN pricing_model = 'unpriced' THEN 1 ELSE 0 END) AS unpriced_requests,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(input_cost), 0) AS input_cost,
-             COALESCE(SUM(output_cost), 0) AS output_cost,
-             COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
-             COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0) AS total_cost
-      FROM usage_logs {cond}
-      GROUP BY 1, 2, 3, 4
-      ORDER BY total_cost DESC, requests DESC
-      LIMIT 24
-    "
-    );
-    let rows = query(store, &sql, &params).await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            json!({
-                "model": r.get("model").cloned().unwrap_or(Value::Null),
-                "service_tier": or_null(r, "service_tier"),
-                "speed": or_null(r, "speed"),
-                "long_context": n0(r, "long_context"),
-                "requests": n0(r, "requests"),
-                "unpriced_requests": n0(r, "unpriced_requests"),
-                "input_tokens": n0(r, "input_tokens"),
-                "output_tokens": n0(r, "output_tokens"),
-                "cache_read_tokens": n0(r, "cache_read_tokens"),
-                "cache_creation_tokens": n0(r, "cache_creation_tokens"),
-                "prompt_tokens": n0(r, "prompt_tokens"),
-                "input_cost": n0(r, "input_cost"),
-                "output_cost": n0(r, "output_cost"),
-                "cache_read_cost": n0(r, "cache_read_cost"),
-                "cache_creation_cost": n0(r, "cache_creation_cost"),
-                "total_cost": n0(r, "total_cost"),
-            })
-        })
-        .collect())
+    let rows = query(store, &usage_stats::cost_by_model_sql(&cond), &params).await?;
+    Ok(rows.iter().map(usage_stats::cost_row).collect())
 }
 
 /// `vmUsageStats({ vmId, days })` = `_usageWindow({ vmId, days, rankExpr: path, rankKey:
@@ -198,76 +138,17 @@ pub async fn vm_usage_stats(
     let start_ms = vm2_core::jscompat_local::time::date_parse(&day_start).unwrap_or(0.0) as i64;
     let since = iso_from_ms(start_ms - (span - 1) * 86_400_000);
     let (cond, params) = filter_cond(Some(&Value::String(since.clone())), None, Some(vm), None)?;
-    let sla_err = vm2_store::usage_health::sla_error_pred();
-    let hist_sql = format!(
-        "
-      SELECT to_char((created_at)::timestamptz AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day,
-             COUNT(*) AS requests,
-             SUM(CASE WHEN {sla_err} THEN 1 ELSE 0 END) AS errors,
-             COALESCE(SUM(input_tokens), 0) AS input_tokens,
-             COALESCE(SUM(output_tokens), 0) AS output_tokens,
-             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-             COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost,
-             COALESCE(SUM(duration_ms), 0) AS duration_ms_sum,
-             SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS duration_n
-      FROM usage_logs {cond}
-      GROUP BY day ORDER BY day
-    "
-    );
-    let group_sql = |expr: &str, limit: u32| {
-        format!(
-            "
-      SELECT {expr} AS name,
-             COUNT(*) AS requests,
-             COALESCE(SUM({TOTAL_TOKENS_SQL}), 0) AS tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost
-      FROM usage_logs {cond}
-      GROUP BY name ORDER BY requests DESC, total_cost DESC LIMIT {limit}
-    "
-        )
-    };
-    let models_sql = group_sql(MODEL_SQL, 12);
-    let ep_sql = group_sql("COALESCE(NULLIF(path, ''), '—')", 8);
+    let hist_sql = usage_stats::history_sql(&cond);
+    let models_sql = usage_stats::group_sql(usage_stats::MODEL_EXPR, &cond, 12);
+    let ep_sql = usage_stats::group_sql("COALESCE(NULLIF(path, ''), '—')", &cond, 8);
     // One after another like Node: the drawer holds at most one connection of the shared `heavy`
     // pool (4 connections, also used by the slot list's billing), so opening a drawer can never
     // queue a `/api/panel/vms` build behind it.
     let h = query(store, &hist_sql, &params).await;
     let m = query(store, &models_sql, &params).await;
     let e = query(store, &ep_sql, &params).await;
-    let history: Vec<Value> = h?
-        .iter()
-        .map(|r| {
-            json!({
-                "day": r.get("day").cloned().unwrap_or(Value::Null),
-                "requests": n0(r, "requests"),
-                "errors": n0(r, "errors"),
-                "input_tokens": n0(r, "input_tokens"),
-                "output_tokens": n0(r, "output_tokens"),
-                "cache_read_tokens": n0(r, "cache_read_tokens"),
-                "cache_creation_tokens": n0(r, "cache_creation_tokens"),
-                "prompt_tokens": n0(r, "prompt_tokens"),
-                "total_cost": n0(r, "total_cost"),
-                "duration_ms_sum": n0(r, "duration_ms_sum"),
-                "duration_n": n0(r, "duration_n"),
-            })
-        })
-        .collect();
-    let ranked = |rows: Vec<Value>| -> Value {
-        Value::Array(
-            rows.iter()
-                .map(|r| {
-                    json!({
-                        "name": r.get("name").cloned().unwrap_or(Value::Null),
-                        "requests": n0(r, "requests"),
-                        "tokens": n0(r, "tokens"),
-                        "total_cost": n0(r, "total_cost"),
-                    })
-                })
-                .collect(),
-        )
-    };
+    let history = h?.iter().map(usage_stats::history_row).collect();
+    let ranked = |rows: Vec<Value>| Value::Array(rows.iter().map(usage_stats::group_row).collect());
     let mut out = Map::new();
     out.insert("days".into(), json!(span));
     out.insert("since".into(), json!(since));
@@ -299,7 +180,7 @@ pub async fn cost_between(
         COALESCE(SUM(output_cost), 0) AS output_cost,
         COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
         COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-        COALESCE(SUM(total_cost), 0) AS total_cost,
+        COALESCE(SUM(actual_cost), 0) AS total_cost,
         COALESCE(SUM(CASE WHEN pricing_model = 'unpriced' AND ({TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
       FROM usage_logs {cond}
     "

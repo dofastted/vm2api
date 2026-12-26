@@ -211,6 +211,7 @@ impl RoutingRuntime {
         self.log.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn clear_apply_log(&self) {
         self.log.lock().clear();
     }
@@ -2238,11 +2239,11 @@ mod tests {
             Arc::new(NoRoutingHooks),
         );
 
-        // Omitted on disk projects canonical default `{ enabled: false, signatures: [] }`.
+        // Omitted on disk projects canonical default `{ enabled: false, signatures: [], account_ids: [] }`.
         let initial = rt.view().await;
         assert_eq!(
             initial["data"]["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": false, "signatures": [] })
+            json!({ "enabled": false, "signatures": [], "account_ids": [] })
         );
 
         // Reject invalid payloads with 400.
@@ -2254,13 +2255,19 @@ mod tests {
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["   "] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has space"] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has\nnewline"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": "cf-1" } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": [123] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["   "] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["cf 1"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["cf\n1"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "account_ids": ["a".repeat(129)] } } }),
             json!({ "anthropic": { "thinking_signature_pool": { "unknown_key": true } } }),
         ] {
             let rej = rt.put(bad_patch.clone()).await.unwrap_err();
             assert_eq!(rej.status, 400, "expected 400 for {bad_patch}");
         }
 
-        // Partial PUT for signatures trims & deduplicates while keeping enabled=false.
+        // Partial PUT for signatures trims & deduplicates while keeping enabled=false and account_ids=[].
         let rec1 = rt
             .put(json!({
                 "anthropic": {
@@ -2273,10 +2280,30 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec1["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": false, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({ "enabled": false, "signatures": ["sig_a_123", "sig_b_456"], "account_ids": [] })
         );
 
-        // Partial PUT toggling enabled preserves existing signatures.
+        // Partial PUT for account_ids trims & deduplicates while preserving signatures & enabled.
+        let rec1b = rt
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "account_ids": ["  cf-pro-1  ", "cf-pro-2", "cf-pro-1"]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec1b["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": false,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
+        );
+
+        // Partial PUT toggling enabled preserves existing signatures and account_ids.
         let rec2 = rt
             .put(json!({
                 "anthropic": { "thinking_signature_pool": { "enabled": true } }
@@ -2285,7 +2312,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec2["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
 
         // Unrelated brand_sanitizer patch preserves thinking_signature_pool intact.
@@ -2297,7 +2328,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec3["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
         assert_eq!(
             rec3["anthropic"]["brand_sanitizer"]["enabled"],
@@ -2318,7 +2353,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             cap_rec["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+            json!({
+                "enabled": true,
+                "signatures": ["sig_a_123", "sig_b_456"],
+                "account_ids": ["cf-pro-1", "cf-pro-2"]
+            })
         );
         assert_eq!(
             cap_rec["anthropic"]["brand_sanitizer"]["enabled"],
@@ -2346,7 +2385,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             unrelated["anthropic"]["thinking_signature_pool"],
-            json!({ "enabled": true, "signatures": ["sig_disk_only"] })
+            json!({ "enabled": true, "signatures": ["sig_disk_only"], "account_ids": [] })
         );
         assert!(
             unrelated["anthropic"]["brand_sanitizer"].is_object(),

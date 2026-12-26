@@ -41,18 +41,6 @@ pub fn encode_head(method: &str, path: &str, headers: &[(String, String)]) -> Ve
     out
 }
 
-/// True when every char fits Node's header-value check (`[\t\x20-\x7e\x80-\xff]`).
-pub fn valid_header_value(value: &str) -> bool {
-    value
-        .chars()
-        .all(|c| c == '\t' || (' '..='\u{7e}').contains(&c) || ('\u{80}'..='\u{ff}').contains(&c))
-}
-
-/// True when Node would accept the request path (`/[^!-ÿ]/` rejects).
-pub fn valid_request_path(path: &str) -> bool {
-    !path.is_empty() && path.chars().all(|c| ('\u{21}'..='\u{ff}').contains(&c))
-}
-
 /// libuv-style errno name of an I/O error (`err.code` in Node).
 pub fn errno_name(err: &io::Error) -> &'static str {
     if let Some(code) = err.raw_os_error() {
@@ -523,18 +511,4 @@ fn framing_for(head: &ParsedHead) -> Result<Framing, ExchangeError> {
             });
     }
     Ok(Framing::Close)
-}
-
-/// Reads the whole body, keeping at most `keep` bytes (later bytes are drained and dropped).
-pub async fn read_body_capped(body: &mut Body, keep: usize) -> Result<(Vec<u8>, usize), BodyError> {
-    let mut out = Vec::new();
-    let mut total = 0usize;
-    while let Some(chunk) = body.next_chunk().await? {
-        total += chunk.len();
-        if out.len() < keep {
-            let take = (keep - out.len()).min(chunk.len());
-            out.extend_from_slice(&chunk[..take]);
-        }
-    }
-    Ok((out, total))
 }

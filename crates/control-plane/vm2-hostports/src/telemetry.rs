@@ -523,11 +523,6 @@ pub fn supports_crag_telemetry_upload(health: &Value) -> bool {
         && health.get("crag_telemetry_upload_v1") == Some(&Value::Bool(true))
 }
 
-pub fn supports_crag_telemetry_log(health: &Value) -> bool {
-    supports_crag_telemetry_apply(health)
-        && health.get("crag_telemetry_log_v1") == Some(&Value::Bool(true))
-}
-
 pub fn supports_crag_telemetry_audit(health: &Value) -> bool {
     supports_crag_telemetry_upload(health)
         && health.get("crag_telemetry_audit_v1") == Some(&Value::Bool(true))

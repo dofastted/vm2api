@@ -23,15 +23,13 @@ JavaScript semantics (UTF-16 strings, V8 RegExp, `JSON.stringify`, `Number#toStr
 | S3 scope (R4) | jev-intercept.mjs:488-746 (+ claude-tier.mjs, crs-usage-probe.mjs) | `jev::scope::{scope_account_from_vm, scope_key_of, build_scope_inventory, jev_scope_configured, jev_scope_waits, jev_account_in_scope, …}` |
 | S9 JEV client (R4) | jev-intercept.mjs:1132-1153, :1272, :1336-1538; policy-bounded-review.mjs | `jev::client::{JevClient, PolicyOptions, AbortSignal, jev_targets, split_key_line}`, `jev::http::{JudgeTransport, ReqwestTransport}`, `jev::verdict::{Verdict, parse_policy_decision, policy_scores}`, `document::bounded_active_review` (D5, D6) |
 | JEV errors (R4) | intercept-gate.mjs:742-776, :935-962; jev-intercept.mjs:1055 | `jev::errors::{policy_block_error, unavailable_block_error, unavailable_primary, judge_busy_error, review_incomplete_error}` |
-| usage / alerts (R4) | jev-usage.mjs, repos/jev-usage-repo.mjs, jev-failure-alert.mjs | `jev::usage::{normalize_jev_usage, JevUsageSink, MemoryUsageSink, UsageRecorder}`, `jev::usage_pg::{PgUsageSink, record_event, prune}` (Node's SQL), `jev::alert::{FailureWatch, FailureNotifier}` |
+| usage / alerts (R4) | jev-usage.mjs, repos/jev-usage-repo.mjs, jev-failure-alert.mjs | `jev::usage::{normalize_jev_usage, JevUsageSink, MemoryUsageSink, UsageRecorder}`, `jev::alert::{FailureWatch, FailureNotifier}` |
 | strike / rollout (R4) | policy-strike.mjs, intercept-gate.mjs:94, policy-rollout.mjs | `jev::strike::{policy_strike_identity, request_strike_identity, resolve_policy_mode, local_cooldown, UPSTREAM_REFUSAL_COOLDOWN_MS}` |
 
 | S9 bounded active review | policy-bounded-review.mjs:6 (64000) | `document::{bounded_active_review, ActiveReview, ACTIVE_REVIEW_MAX_CHARS}` |
 | incremental / replay windows | policy-incremental.mjs | `incremental::{normalize_incremental_config, customer_system_text, customer_instructions, policy_pieces, shadow_pieces, piece_units, build_review_windows, reviewed_keys, judge_overrides, window_result, judge_windows, summarize_review, conversation_key, sampled, IncrementalMemory, finish_conversation, incremental_report, blocked_units, clip_text, strip_harness_sentences}` |
 | shadow source | policy-shadow-context.mjs | `shadow_context::{prepare_shadow_source, shadow_tool_origins, shadow_prepare_options, shadow_policy_identity}` |
-| auto-mode classifier side request | request-purpose.mjs:56/:95/:275 | `request_purpose::{classify_claude_request_purpose, classifier_policy_source, classifier_request_summary}` |
 | official system texts | identity/crs-persona.mjs | `persona::{system_to_text, each_system_text, find_claude_security_monitor_prompt, has_official_claude_line, is_known_official_system_text, strip_leaky_client_text, parkable_system_texts}` |
-| case features (tests/scripts only in Node) | case-features.mjs | `case_features::{extract_case_features, official_system_kinds, matches_test14_features}` |
 
 `node_consts.rs` is generated from the live Node modules (`tests/golden/gen/gen_consts.mjs`): the
 exact regex sources/flags and fixed strings, so a change upstream shows up as a diff there.
@@ -83,9 +81,6 @@ with side effects belongs to the next packages. What they must supply or build a
 - **Regex step budget** (DIFFERENCES.md D5): run each request's review regex work inside
   `vm2_jscompat::regexp::with_step_limit(RULE_STEP_LIMIT, || …)` on the review thread and map
   `Err(StepLimitExceeded)` to "review unavailable" (not passed, not punished).
-- **Classifier purpose** (R1b): `classify_claude_request_purpose(inbound, official)` and
-  `classifier_policy_source(policy_body or inbound, context)` as handle-protocol.mjs:2238-2242
-  calls them; `classifier_request_summary` for `logBag.classifier`.
 
 ## Wiring the JEV client (R4) — what vm2d must provide
 
@@ -97,8 +92,7 @@ with side effects belongs to the next packages. What they must supply or build a
   `configure(&JevConfig, api_keys_changed)` at start and after every panel save
   (`apply_jev_patch` returns the flag). Set the failure watch's notifier to the panel notify
   channel (`routing.notify`, logged when disabled).
-- **Usage sink**: `PgUsageSink::spawn` (Node's SQL) or vm2-store's `repos::jev_usage` (F5, one
-  CTE statement) behind `JevUsageSink` — pick one.
+- **Usage sink** — The gateway connects `vm2_gate::usage_sink::StoreUsageSink` to `JevUsageSink`.
 - **Gate (R5)**: `client.classify_raw(text, Some(&jev_with_policy_fields), signal)` mirrors
   `classifyJev(text, cfg)`; `verdict.to_value()` is Node's verdict object.
 
@@ -115,8 +109,7 @@ with side effects belongs to the next packages. What they must supply or build a
 - R4: `tests/jev_config.rs` (26,161 checks), `tests/jev_verdict.rs` (7,815),
   `tests/jev_client.rs` (44,881: 700 scripted scenarios, 3,361 classifyJev calls),
   `tests/jev_wire.rs` (94: Node's real fetch vs ReqwestTransport against fake judge servers),
-  `tests/jev_usage_pg.rs` (462: both tables after Node's JevUsageRepo vs `usage_pg`, needs
-  `VM2API_TEST_PG_URL`), `tests/jev_hajimi.rs` (2,385). Generators `gen_jev_*.mjs` load Node
+  `tests/jev_hajimi.rs` (2,385). Generators `gen_jev_*.mjs` load Node
   through `jev_node.mjs`, which swaps every shipped JEV text for a synthetic set.
 - Generators: `tests/golden/gen/` (`gen_consts.mjs`, `gen_review.mjs`; `GOLDEN_SCALE`,
   `GOLDEN_SEED`, `GOLDEN_OUT` for larger local runs; `REQUESTS_GOLDEN=…` etc. point the tests at
@@ -157,7 +150,7 @@ output (asserted in `document_1mb`, all goldens unchanged). The remaining ~2.7 m
 expansion of this corpus's base64-heavy tool output (real decode work, as in Node).
 
 See `DIFFERENCES.md` for the intended deviations (D1 OpenAI shapes, D2 verdict cache, D3 key
-health, D4 malformed classifier schemas, D5 regex step budget) and what is deliberately not
+health, D5 regex step budget) and what is deliberately not
 ported.
 
 See `DIFFERENCES.md` for the intended deviations (D1 OpenAI shapes, D2 verdict cache, D3 key health,

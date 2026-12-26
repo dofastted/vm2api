@@ -77,10 +77,6 @@ pub fn is_within_quiet_hours(now: f64, qh: Js<'_>, tz: &str) -> bool {
     }
 }
 
-/// One evaluated signal (`sig` in `evaluate`).
-#[derive(Clone, Debug)]
-pub struct Sig(pub Value);
-
 pub struct Batch {
     pub events: Vec<Value>,
     /// The incident rows before this message, to put back when it reaches no channel.

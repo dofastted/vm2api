@@ -8,7 +8,7 @@
 use sha1::{Digest as _, Sha1};
 
 use super::{EgressDocker, HostNet};
-use crate::jscompat_local::json::{JsObject, JsValue};
+use crate::jscompat_local::json::JsObject;
 
 pub const DEFAULT_SUBNET_POOL: &str = "100.64.0.0/10";
 pub const DEFAULT_SUBNET_PREFIX: u32 = 28;
@@ -298,9 +298,4 @@ pub fn subnet_pool_config(config: Option<&JsObject>) -> (String, u32) {
             DEFAULT_SUBNET_PREFIX
         },
     )
-}
-
-/// For callers that only have a JS value.
-pub fn subnet_pool_config_value(config: &JsValue) -> (String, u32) {
-    subnet_pool_config(config.as_object())
 }

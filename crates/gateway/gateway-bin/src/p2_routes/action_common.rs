@@ -27,7 +27,7 @@ use gateway_store::{
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedCostBreakdown, UnifiedPricingInput,
+    ImageUsageInput, LeaseGuard, UnifiedCostBreakdown, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
     emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
     group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
@@ -1369,19 +1369,6 @@ pub(crate) async fn record_action_billing_and_log(
         error_message,
     } = spec;
     let now_ms = current_time_ms();
-    let image_usage = if is_images && status < 300 {
-        usage_json.map(|u| ImageUsageInput::from_usage_json(u, Some(up_model.to_owned()), true))
-    } else {
-        None
-    };
-    let pricing_in = UnifiedPricingInput {
-        image: image_usage,
-        channel: PricingChannelContext {
-            via: Some(via.to_owned()),
-            auth_method: Some("oauth".to_owned()),
-        },
-        ..Default::default()
-    };
     let cost = if let Some(billing) = media {
         Some(media_cost(
             billing,
@@ -1389,13 +1376,31 @@ pub(crate) async fn record_action_billing_and_log(
             status,
             api_key.rate_multiplier,
         ))
-    } else if is_images && status < 300 && usage_json.is_some() {
-        Some(dp.price_catalog.calculate_cost(
-            up_model,
-            &pricing_in,
-            api_key.rate_multiplier,
-            now_ms as i64,
-        ))
+    } else if is_images
+        && status < 300
+        && let Some(usage) = usage_json
+    {
+        let at = now_ms as i64;
+        Some(
+            dp.price_catalog
+                .standard_image_cost(api_key, up_model, usage, at)
+                .unwrap_or_else(|| {
+                    // Non-registry aliases and custom prices still use the catalog resolver.
+                    dp.price_catalog.calculate_cost(
+                        up_model,
+                        &UnifiedPricingInput {
+                            image: Some(ImageUsageInput::from_usage_json(
+                                usage,
+                                Some(up_model.to_owned()),
+                                true,
+                            )),
+                            ..Default::default()
+                        },
+                        api_key.rate_multiplier,
+                        at,
+                    )
+                }),
+        )
     } else {
         None
     };

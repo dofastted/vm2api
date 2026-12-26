@@ -251,6 +251,7 @@ impl PanelCache {
         })
     }
 
+    #[cfg(test)]
     /// Background stale-while-revalidate refreshes still running (tests wait for 0 instead of
     /// sleeping; a refresh that lands late would be stamped with a later clock).
     pub fn refreshing_count(&self) -> usize {

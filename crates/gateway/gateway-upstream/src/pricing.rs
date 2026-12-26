@@ -1,6 +1,6 @@
 //! Three-layer USD pricing engine SSOT (`override > models.dev > builtin`) & quota sync-flush
 //! policy aligned 1:1 with `src/lib/admin/{builtin-rates,price-catalog,pricing}.mjs`
-//! (`BUILTIN_SOURCE = "builtin-2026-12-22"`).
+//! (`BUILTIN_PRICE_VERSION` identifies the built-in rate table).
 
 use crate::error::parse_rfc3339_ms;
 use arc_swap::ArcSwap;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
-pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-22";
+pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-26";
 mod image_billing;
 pub use image_billing::*;
 pub const UNPRICED_MODEL: &str = "unpriced";
@@ -947,7 +947,11 @@ impl ImageUsageInput {
             Some(v) => {
                 if let Some(od) = v.as_object() {
                     let img_tok = json_safe_u64(od.get("image_tokens"));
-                    let txt_tok = json_safe_u64(od.get("text_tokens"));
+                    // Codex omits the zero text split when image tokens exhaust the output.
+                    let txt_tok = match od.get("text_tokens") {
+                        None if img_tok == Some(output_tokens) => Some(0),
+                        value => json_safe_u64(value),
+                    };
                     if img_tok.is_none() || txt_tok.is_none() {
                         // Force fail-closed output modality mismatch.
                         (Some(output_tokens.saturating_add(1)), Some(1))
@@ -1415,15 +1419,19 @@ fn openai_from(
     base
 }
 
-fn openai_62(input: f64, output: f64, cache_read: f64) -> ModelPriceSpec {
+// https://developers.openai.com/api/docs/pricing.md (2026-12-26)
+// Fast doubles each context band. Only models in the Flex table get the half-rate band.
+fn openai_gpt6(input: f64, output: f64, cache_read: f64, flex: bool) -> ModelPriceSpec {
     openai_from(
         input,
         output,
         cache_read,
         input * 1.25,
         OpenAiExtra {
+            flex: flex.then_some((input * 0.5, output * 0.5, cache_read * 0.5)),
             fast: Some((input * 2.0, output * 2.0, cache_read * 2.0)),
             long_standard: Some((input * 2.0, output * 1.5, cache_read * 2.0)),
+            long_flex: flex.then_some((input, output * 0.75, cache_read)),
             long_fast: Some((input * 4.0, output * 3.0, cache_read * 4.0)),
             ..Default::default()
         },
@@ -1539,70 +1547,14 @@ fn openai_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
     static MAP: OnceLock<BTreeMap<&'static str, ModelPriceSpec>> = OnceLock::new();
     MAP.get_or_init(|| {
         let rows: &[(&str, ModelPriceSpec)] = &[
-            ("gpt-6.2-astra", openai_62(8.0, 40.0, 0.4)),
-            ("gpt-6.2-sol", openai_62(2.0, 10.0, 0.1)),
-            (
-                "gpt-6-astra",
-                openai_from(
-                    10.0,
-                    50.0,
-                    1.0,
-                    12.5,
-                    OpenAiExtra {
-                        flex: Some((5.0, 25.0, 0.5)),
-                        fast: Some((20.0, 100.0, 2.0)),
-                        long_standard: Some((20.0, 75.0, 2.0)),
-                        long_flex: Some((10.0, 37.5, 1.0)),
-                        long_fast: Some((40.0, 150.0, 4.0)),
-                        unpriced_long_context: false,
-                    },
-                ),
-            ),
-            (
-                "gpt-6.1-sol",
-                openai_from(
-                    2.0,
-                    10.0,
-                    0.1,
-                    2.5,
-                    OpenAiExtra {
-                        flex: Some((1.0, 5.0, 0.05)),
-                        fast: Some((4.0, 20.0, 0.2)),
-                        long_standard: Some((4.0, 15.0, 0.2)),
-                        long_flex: Some((2.0, 7.5, 0.1)),
-                        long_fast: Some((8.0, 30.0, 0.4)),
-                        unpriced_long_context: false,
-                    },
-                ),
-            ),
-            (
-                "gpt-6-sol",
-                openai_from(
-                    2.0,
-                    10.0,
-                    0.2,
-                    2.5,
-                    OpenAiExtra {
-                        flex: Some((1.0, 5.0, 0.1)),
-                        fast: Some((4.0, 20.0, 0.4)),
-                        ..Default::default()
-                    },
-                ),
-            ),
-            (
-                "gpt-6-luna",
-                openai_from(
-                    0.1,
-                    0.5,
-                    0.01,
-                    0.125,
-                    OpenAiExtra {
-                        flex: Some((0.05, 0.25, 0.005)),
-                        fast: Some((0.2, 1.0, 0.02)),
-                        ..Default::default()
-                    },
-                ),
-            ),
+            ("gpt-6.3-astra", openai_gpt6(8.0, 40.0, 0.4, false)),
+            ("gpt-6.2-astra", openai_gpt6(8.0, 40.0, 0.4, false)),
+            ("gpt-6.2-sol", openai_gpt6(2.0, 10.0, 0.1, false)),
+            ("gpt-6-astra", openai_gpt6(10.0, 50.0, 1.0, true)),
+            ("gpt-6.1-sol", openai_gpt6(2.0, 10.0, 0.1, true)),
+            ("gpt-6.1-terra", openai_gpt6(1.0, 5.0, 0.05, true)),
+            ("gpt-6-sol", openai_gpt6(2.0, 10.0, 0.2, true)),
+            ("gpt-6-luna", openai_gpt6(0.1, 0.5, 0.01, true)),
             (
                 "gpt-5.6-sol",
                 openai_from(
@@ -3791,12 +3743,12 @@ mod tests {
     #[test]
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
         assert_eq!(anthropic_builtin_map().len(), 28);
-        assert_eq!(openai_builtin_map().len(), 59);
+        assert_eq!(openai_builtin_map().len(), 61);
         assert_eq!(google_builtin_map().len(), 20);
         assert_eq!(BUILTIN_ALIASES.len(), 50);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 28 + 59 + 20);
+        assert_eq!(cat.list_catalog(0).len(), 28 + 61 + 20);
         for (family, input) in [("opus", 4.0), ("sonnet", 2.0)] {
             let id = format!("claude-{family}-5-6");
             let alias = format!("claude-{family}-5.6");
@@ -4037,6 +3989,55 @@ mod tests {
             .find(|e| e.platform == PricingPlatform::Google && e.id == "gemini-4-hydrogen")
             .unwrap();
         assert!(entry.diff);
+    }
+
+    #[test]
+    fn gpt6_modes_fill_catalog_gaps_across_the_272k_boundary() {
+        // Standard USD at 272000 and 272001 prompt tokens, including 100k cache reads.
+        for (model, short, long, flex) in [
+            ("gpt-6.3-astra", 1.456, 2.892016, false),
+            ("gpt-6-sol", 0.374, 0.743004, true),
+            ("gpt-6-luna", 0.0187, 0.0371502, true),
+            ("gpt-6.1-terra", 0.182, 0.361502, true),
+        ] {
+            let cat = PriceCatalog::new();
+            let charge = |tier: &str, prompt: u64| {
+                let input = UnifiedPricingInput::from_wire_usage_json(&json!({
+                    "input_tokens":prompt, "input_tokens_details":{"cached_tokens":100_000},
+                    "output_tokens":1_000, "service_tier":tier
+                }));
+                cat.calculate_cost(model, &input, 1.5, 0)
+            };
+            close(charge("standard", 272_000).total_cost, short);
+            close(charge("standard", 272_001).total_cost, long);
+            let snapshot = json!({"openai": {(model): {"price": {
+                "input":8,"output":40,"cache_read":0.4,"modes":{}
+            }}}});
+            cat.update_from_settings_json(None, Some(&snapshot));
+            let (base, sources) = cat.resolve_price_with_mode_sources(model, 0).unwrap();
+            assert_eq!(base.source, "models.dev");
+            assert_eq!(sources["priority"], BUILTIN_PRICE_SOURCE);
+            for (tier, factor) in [("fast", 2.0), ("priority", 2.0), ("flex", 0.5)] {
+                if tier == "flex" && !flex {
+                    assert!(!charge(tier, 272_000).known);
+                    continue;
+                }
+                for (prompt, usd) in [(272_000, short), (272_001, long)] {
+                    let cost = charge(tier, prompt);
+                    assert!(cost.known, "{model} {tier}");
+                    assert_eq!(cost.long_context, prompt > 272_000);
+                    close(cost.total_cost, usd * factor);
+                    close(cost.actual_cost, round8(usd * factor * 1.5));
+                }
+            }
+            assert!(!charge("ultrafast", 272_000).known);
+            let manual = json!({(format!("openai/{model}")): {
+                "input":9,"output":44,"cache_read":0.5,
+                "modes":{"priority":{"input":20,"output":90,"cache_read":1}}
+            }});
+            cat.update_from_settings_json(Some(&manual), Some(&snapshot));
+            close(charge("fast", 272_001).total_cost, 3.63002);
+        }
     }
 
     #[test]

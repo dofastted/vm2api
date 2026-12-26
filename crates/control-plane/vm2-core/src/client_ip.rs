@@ -36,8 +36,3 @@ fn normalize_ip(value: &str) -> String {
     let ip = js_trim(value);
     ip.strip_prefix("::ffff:").unwrap_or(ip).to_owned()
 }
-
-/// Convenience over an `http::HeaderMap`-like lookup.
-pub fn client_ip_from<'a>(header: impl Fn(&str) -> Option<&'a str>, peer: Option<&str>) -> String {
-    client_ip(header("x-real-ip"), header("x-forwarded-for"), peer)
-}

@@ -110,12 +110,21 @@ const CUSTOM_RULE_MAX_PATTERN_CHARS: usize = 8192;
 const CUSTOM_RULE_MAX_REPLACEMENT_CHARS: usize = 16384;
 pub const THINKING_SIGNATURE_POOL_MAX_ENTRIES: usize = 2048;
 pub const THINKING_SIGNATURE_POOL_MAX_CHARS: usize = 32_768;
+pub const THINKING_SIGNATURE_POOL_MAX_ACCOUNT_IDS: usize = 512;
+pub const THINKING_SIGNATURE_POOL_MAX_ACCOUNT_ID_CHARS: usize = 128;
 
 pub fn is_valid_thinking_signature_entry(sig: &str) -> bool {
     !sig.is_empty()
         && sig.chars().count() <= THINKING_SIGNATURE_POOL_MAX_CHARS
         && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
         && !sig.chars().any(char::is_whitespace)
+}
+
+pub fn is_valid_thinking_signature_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= THINKING_SIGNATURE_POOL_MAX_ACCOUNT_ID_CHARS
+        && !id.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !id.chars().any(char::is_whitespace)
 }
 
 fn normalize_thinking_signature_entries(
@@ -138,11 +147,33 @@ fn normalize_thinking_signature_entries(
     Arc::from(out)
 }
 
+fn normalize_thinking_signature_account_ids(
+    raw: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Arc<[String]> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw {
+        if out.len() >= THINKING_SIGNATURE_POOL_MAX_ACCOUNT_IDS {
+            break;
+        }
+        let trimmed = entry.as_ref().trim();
+        if !is_valid_thinking_signature_account_id(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Arc::from(out)
+}
+
 /// Optional Anthropic thinking-signature replacement pool (`routing.anthropic.thinking_signature_pool`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnthropicThinkingSignaturePool {
     pub enabled: bool,
     pub signatures: Arc<[String]>,
+    /// Optional allowlist of VM/slot IDs or Anthropic account IDs. Empty applies to all Anthropic accounts.
+    pub account_ids: Arc<[String]>,
 }
 
 impl AnthropicThinkingSignaturePool {
@@ -150,7 +181,16 @@ impl AnthropicThinkingSignaturePool {
         Self {
             enabled,
             signatures: normalize_thinking_signature_entries(signatures),
+            account_ids: Arc::from([]),
         }
+    }
+
+    pub fn with_account_ids(
+        mut self,
+        account_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.account_ids = normalize_thinking_signature_account_ids(account_ids);
+        self
     }
 
     pub fn from_map(src: &Map<String, Value>) -> Self {
@@ -162,14 +202,35 @@ impl AnthropicThinkingSignaturePool {
                 normalize_thinking_signature_entries(items.iter().filter_map(Value::as_str))
             })
             .unwrap_or_default();
+        let account_ids = src
+            .get("account_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                normalize_thinking_signature_account_ids(items.iter().filter_map(Value::as_str))
+            })
+            .unwrap_or_default();
         Self {
             enabled,
             signatures,
+            account_ids,
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.enabled && !self.signatures.is_empty()
+    }
+
+    pub fn is_active_for_slot(&self, ctx: &SlotContext) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.account_ids.is_empty() {
+            return true;
+        }
+        self.account_ids.iter().any(|allowed| {
+            (!ctx.slot_id.is_empty() && allowed.as_str() == ctx.slot_id.as_str())
+                || (!ctx.account_id.is_empty() && allowed.as_str() == ctx.account_id.as_str())
+        })
     }
 }
 
@@ -179,10 +240,12 @@ impl Serialize for AnthropicThinkingSignaturePool {
         struct Helper<'a> {
             enabled: bool,
             signatures: &'a [String],
+            account_ids: &'a [String],
         }
         Helper {
             enabled: self.enabled,
             signatures: &self.signatures,
+            account_ids: &self.account_ids,
         }
         .serialize(serializer)
     }
@@ -196,9 +259,11 @@ impl<'de> Deserialize<'de> for AnthropicThinkingSignaturePool {
             enabled: bool,
             #[serde(default)]
             signatures: Vec<String>,
+            #[serde(default)]
+            account_ids: Vec<String>,
         }
         let helper = Helper::deserialize(deserializer)?;
-        Ok(Self::new(helper.enabled, helper.signatures))
+        Ok(Self::new(helper.enabled, helper.signatures).with_account_ids(helper.account_ids))
     }
 }
 
@@ -323,7 +388,7 @@ impl AnthropicSanitizerConfig {
     /// Respects explicit forced-strip retries (`ctx.needs_signature_strip` on non-switch/non-purified
     /// turns) so direct callers setting `needs_signature_strip = true` never re-inject pool entries.
     pub fn should_replace_thinking_signatures(&self, ctx: &SlotContext) -> bool {
-        self.is_thinking_signature_replace_active()
+        self.thinking_signature_pool.is_active_for_slot(ctx)
             && !(ctx.needs_signature_strip && !ctx.slot_switched && !ctx.session_purified)
     }
 
@@ -3131,7 +3196,7 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         pool: &AnthropicThinkingSignaturePool,
     ) -> usize {
-        if !pool.is_active() {
+        if !pool.is_active_for_slot(ctx) {
             return 0;
         }
         let replaceable_count = draft

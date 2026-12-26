@@ -17,7 +17,6 @@
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -504,10 +503,6 @@ impl JobRunner {
                 }
             })
             .collect()
-    }
-
-    pub fn stats_by_name(&self) -> HashMap<&'static str, JobStats> {
-        self.stats().into_iter().map(|s| (s.name, s)).collect()
     }
 }
 

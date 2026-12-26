@@ -125,6 +125,7 @@ impl RoutingFacts {
         self.tail_text_8kb = truncate_utf8_tail(raw, MAX_TAIL_TEXT_BYTES).to_owned();
     }
 
+    #[cfg(test)]
     /// Builder-style helper for setting bounded `tail_text_8kb`.
     pub fn with_tail_text(mut self, raw: &str) -> Self {
         self.set_tail_text_truncated(raw);

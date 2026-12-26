@@ -72,7 +72,7 @@ type Column = {
   key: SortKey
   header: string
   mono?: boolean
-  /** 未排序时加粗，标记默认的排序口径（后端按 totalCost 降序）。 */
+  /** 未排序时加粗，标记默认的排序口径（后端按 totalActualCost 降序）。 */
   defaultBold?: boolean
   value: (row: LeaderboardEntry) => number | null
   cell: (row: LeaderboardEntry) => ReactNode
@@ -117,15 +117,15 @@ const COLUMNS: Column[] = [
   },
   {
     key: 'totalCost',
-    header: '消耗金额',
+    header: '基础价',
     mono: true,
-    defaultBold: true,
     value: (row) => row.totalCost,
     cell: (row) => formatCurrency(row.totalCost),
   },
   {
     key: 'totalActualCost',
-    header: '实收',
+    header: '实扣',
+    defaultBold: true,
     mono: true,
     value: (row) => row.totalActualCost,
     cell: (row) => formatCurrency(row.totalActualCost),

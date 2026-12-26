@@ -1963,21 +1963,36 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         );
                         if picked.is_none() {
+                            // Not an upstream failure: no node or key penalty for it.
+                            let proxy_error = crate::api_direct::unusable_proxies_message(ep);
+                            let (code, error_class, upstream_status, error_scope) =
+                                if proxy_error.is_some() {
+                                    (
+                                        failure_and_retry::KEY_PROXY_UNAVAILABLE,
+                                        ErrorClass::RequestProtocol,
+                                        None,
+                                        "transport",
+                                    )
+                                } else {
+                                    (
+                                        "api_endpoint_no_ready_sub_keys",
+                                        ErrorClass::Server5xx,
+                                        Some(503),
+                                        "upstream",
+                                    )
+                                };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
                                 canonical: CanonicalStreamError {
-                                    code: CompactString::const_new(
-                                        "api_endpoint_no_ready_sub_keys",
-                                    ),
-                                    message: format!(
-                                        "api endpoint '{}' has no ready sub-keys",
-                                        ep.id
-                                    ),
+                                    code: CompactString::const_new(code),
+                                    message: proxy_error.unwrap_or_else(|| {
+                                        format!("api endpoint '{}' has no ready sub-keys", ep.id)
+                                    }),
                                     status: 503,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 },
-                                error_class: ErrorClass::Server5xx,
+                                error_class,
                                 retry_after_sec: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
@@ -1990,8 +2005,13 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
-                            let attempt_log =
-                                make_attempt_log(&diagnostics, Some(503), None, "upstream", None);
+                            let attempt_log = make_attempt_log(
+                                &diagnostics,
+                                upstream_status,
+                                None,
+                                error_scope,
+                                None,
+                            );
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -2019,8 +2039,10 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
-                                    last_attempt_log_snap =
-                                        Some(make_pre_dispatch_log_snap(&slot_ctx, Some(503)));
+                                    last_attempt_log_snap = Some(make_pre_dispatch_log_snap(
+                                        &slot_ctx,
+                                        upstream_status,
+                                    ));
                                     last_attempt_failure = Some(pending);
                                     break;
                                 }
@@ -2033,7 +2055,7 @@ impl FailoverRunner {
                                         started_at,
                                         &pending,
                                         &resp,
-                                        make_pre_dispatch_log_snap(&slot_ctx, Some(503)),
+                                        make_pre_dispatch_log_snap(&slot_ctx, upstream_status),
                                     );
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }

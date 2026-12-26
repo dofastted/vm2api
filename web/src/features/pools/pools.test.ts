@@ -150,8 +150,6 @@ vi.mock('@/components/ui/alert-dialog', () => ({
     open
       ? createElement('div', { 'data-slot': 'alert-dialog' }, children)
       : null,
-  AlertDialogTrigger: ({ children }: { children?: ReactNode }) =>
-    createElement('span', null, children),
   AlertDialogContent: ({ children }: { children?: ReactNode }) =>
     createElement('div', { 'data-slot': 'alert-dialog-content' }, children),
   AlertDialogHeader: ({ children }: { children?: ReactNode }) =>

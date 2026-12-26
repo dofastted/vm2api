@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
 import { hasSession, sessionEpoch } from '@/lib/session'
+import { BILLING_TIME_ZONE } from '@/lib/usage-format'
 import { meQueryOptions } from '@/features/auth/queries'
 import { StatisticsPage } from '@/features/statistics'
 
@@ -10,9 +11,8 @@ export const Route = createFileRoute('/_authenticated/statistics')({
     const epoch = sessionEpoch()
     const isStale = () => !hasSession() || sessionEpoch() !== epoch
     const qc = context.queryClient
-    const [queriesMod, formatMod, chartLoaderMod] = await Promise.all([
+    const [queriesMod, chartLoaderMod] = await Promise.all([
       import('@/features/statistics/queries'),
-      import('@/features/statistics/stats-format'),
       import('@/features/statistics/statistics-area-chart-loader'),
     ])
     if (isStale()) return
@@ -23,7 +23,7 @@ export const Route = createFileRoute('/_authenticated/statistics')({
       statisticsQueryOptions,
       usageOverviewQueryOptions,
     } = queriesMod
-    const tz = formatMod.browserTimeZone()
+    const tz = BILLING_TIME_ZONE
     void chartLoaderMod.warmStatisticsAreaChart()
     const prefetchForRole = (me?: {
       role?: string

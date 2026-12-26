@@ -202,6 +202,20 @@ fn vm_status(ctl: &ExitController<SharedSlots>, vm_id: &str) -> Option<String> {
     })
 }
 
+fn edit_workers(
+    ctl: &ExitController<SharedSlots>,
+    out: &vm2_slot::exit_control::ExplicitOutcome,
+) -> Vec<(String, Option<String>)> {
+    // The controller rewrites every record naming the exit, even if the row's list drifted.
+    out.egress
+        .iter()
+        .filter_map(|action| match action {
+            EgressAction::ReloadSlot(id) => Some((id.clone(), vm_status(ctl, id))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
 /// lives with the probe loop; the answers are Node's result objects.
 #[async_trait]
@@ -701,6 +715,74 @@ fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
 
 #[cfg(test)]
 #[test]
+fn proxy_edit_reloads_the_workers_whose_exit_was_rewritten() {
+    let mut slots = vm2_slot::exit_control::MemSlots::default();
+    for (vm, proxy) in [("vm-a", "px-1"), ("vm-b", "px-2")] {
+        slots.put(
+            vm,
+            obj_from_serde(
+                json!({"id":vm,"status":"running","proxy":{"id":proxy}})
+                    .as_object()
+                    .unwrap(),
+            ),
+        );
+    }
+    let row = JsObject::new()
+        .with("id", "px-1")
+        .with("host", "10.0.0.1")
+        .with("port", 1080.)
+        .with("enabled", true)
+        .with("bound_vm_id", "vm-b");
+    let mut ctl = ExitController::new(
+        Pool::load(&[row], None, 0),
+        SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+    );
+    let out = ctl
+        .explicit_update_proxy("px-1", &JsObject::new().with("host", "10.0.0.2"), "admin")
+        .unwrap();
+    assert_eq!(
+        edit_workers(&ctl, &out),
+        [("vm-a".into(), Some("running".into()))]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_totals_follow_the_same_slot_limit_as_binding() {
+    let row = JsObject::new().with("id", "px-1").with("enabled", true);
+    let config = JsObject::new().with("bind_limit", 2.0);
+    let mut pool = Pool::load(&[row], Some(&config), 0);
+    pool.pool.bind("px-1", "vm-a", false).unwrap();
+    pool.pool.bind("px-1", "vm-b", false).unwrap();
+    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
+    let vms = [
+        json!({"id":"vm-a"}),
+        json!({"id":"vm-b","platform":"codex"}),
+    ];
+    let snap = panel_snapshot(
+        &SnapshotInput {
+            rows: pool.rows(),
+            config: &pool.config,
+            facts: SlotFacts {
+                vms: &vms,
+                nodes: &[],
+            },
+            probing: false,
+            anthropic: &|_| None,
+        },
+        "admin",
+        None,
+    );
+    assert_eq!(snap["totals"]["codex_slots_used"], 1);
+    assert_eq!(
+        snap["totals"]["slots_used"],
+        snap["proxies"][0]["bound_count"]
+    );
+    assert_eq!(snap["totals"]["open"], 0);
+}
+
+#[cfg(test)]
+#[test]
 fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
     let row = |id: &str, owner: &str| {
         let value = json!({"id": id, "owner_user_id": owner, "host": "example.test", "port": 8080});
@@ -1169,25 +1251,14 @@ async fn update(
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
     let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
-    // Node lists the slots the row names (`result.proxy.bound_vm_ids`); the controller rewrote
-    // every slot whose record names the row (D16) and audited each.
-    let listed = vm2_slot::exit::bound_vm_ids_of(&row);
-    let connection_changed = !out.audits.is_empty()
-        || out
-            .egress
-            .iter()
-            .any(|a| matches!(a, EgressAction::ReloadSlot(_)));
-    let statuses: Vec<(String, Option<String>)> = listed
-        .iter()
-        .map(|v| (v.clone(), vm_status(&ctl, v)))
-        .collect();
+    let statuses = edit_workers(&ctl, &out);
     if c.svc.save(&ctl).await.is_err() {
         return crate::response::internal_error();
     }
     drop(ctl);
     let live = c.svc.egress.live();
     let mut egress = Value::Null;
-    if live && !listed.is_empty() {
+    if live {
         if let Some(EgressAction::Ensure(pid)) = out
             .egress
             .iter()
@@ -1198,15 +1269,13 @@ async fn update(
         }
     }
     let mut workers = Vec::new();
-    if connection_changed {
-        for (vm_id, status) in statuses {
-            match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
-                Some(r) => {
-                    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
-                    workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
-                }
-                None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
+    for (vm_id, status) in statuses {
+        match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
+            Some(r) => {
+                let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+                workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
             }
+            None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
         }
     }
     state.pool_stream.notify_proxy_change();

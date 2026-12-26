@@ -140,7 +140,7 @@ const SAMPLE_SUMMARY: CredentialLifecycleOverviewSummary = {
     cache_read_tokens: 200_000,
     cache_creation_tokens: 100_000,
     total_tokens: 1_800_000,
-    total_cost: 345.67,
+    total_cost: 400,
     actual_cost: 345.67,
     active_ms: 86_400_000,
   },

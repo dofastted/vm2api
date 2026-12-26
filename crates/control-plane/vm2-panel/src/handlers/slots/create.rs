@@ -23,7 +23,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::create::{Caller, CreateSpec, RecordFactory};
@@ -257,6 +256,3 @@ pub async fn create(
     }
     json(StatusCode::OK, &json!({ "ok": true, "data": data }))
 }
-
-/// Keep the shared pointer type nameable by vm2d.
-pub type CreateRuntimeHandle = Arc<dyn SlotCreateRuntime>;

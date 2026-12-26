@@ -32,6 +32,7 @@ describe('billing platform split', () => {
     expect(out.rows[0].kind).toBeNull()
     expect(out.claude.cost_usd).toBe(0)
     expect(out.gpt.cost_usd).toBe(0)
+    expect(out.other.cost_usd).toBe(7)
   })
 
   it('does not split when grouped by key', () => {

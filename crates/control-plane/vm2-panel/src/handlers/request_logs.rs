@@ -1424,7 +1424,7 @@ pub async fn totals(d: &UsageDeps) -> Result<Value, String> {
                  COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
                  COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
                  COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
-                 COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+                 COALESCE(SUM(actual_cost), 0)::double precision AS total_cost
           FROM usage_logs
         ",
         error_pred()
@@ -1497,7 +1497,7 @@ async fn aggregate(
              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
              COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost,
+             COALESCE(SUM(actual_cost), 0) AS total_cost,
              TRUNC(AVG(duration_ms))::bigint AS avg_duration_ms,
              TRUNC(AVG(first_token_ms))::bigint AS avg_first_token_ms
       FROM usage_logs {}
@@ -1657,7 +1657,7 @@ pub async fn window_stats(
           COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
           COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
           COALESCE(SUM({PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
-          COALESCE(SUM(total_cost), 0)::double precision AS total_cost,
+          COALESCE(SUM(actual_cost), 0)::double precision AS total_cost,
           COUNT(duration_ms)::bigint AS dur_samples,
           AVG(duration_ms) AS dur_avg,
           MAX(duration_ms) AS dur_max,

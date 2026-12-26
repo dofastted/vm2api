@@ -29,16 +29,6 @@ fn decode_hex32(raw: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Compute `HMAC-SHA256(api_key, "vm2-review-force-v1\n" + request_id)` as 64 lowercase hex digits.
-pub fn review_force_value(api_key: &str, request_id: &str) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(api_key.as_bytes())
-        .expect("HMAC-SHA256 accepts a key of any length");
-    mac.update(REVIEW_FORCE_CONTEXT.as_bytes());
-    mac.update(b"\n");
-    mac.update(request_id.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
-}
-
 /// Constant-time verification given the header value, raw managed API key, and request ID.
 pub fn verify_review_force(header_value: &str, api_key: &str, request_id: &str) -> bool {
     if api_key.is_empty() || request_id.is_empty() {

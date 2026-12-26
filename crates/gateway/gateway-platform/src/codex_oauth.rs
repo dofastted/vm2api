@@ -2161,6 +2161,7 @@ pub fn ensure_uuid_v4_installation_id(raw: Option<&str>, seed: &str) -> String {
     gateway_proto::uuid_from_seed(&format!("codex-install:{seed}")).to_string()
 }
 
+#[cfg(test)]
 /// Default Linux `x86_64` `client_environment` matching official Codex CLI TUI facts.
 pub fn default_codex_client_environment() -> Value {
     json!({
@@ -2170,6 +2171,7 @@ pub fn default_codex_client_environment() -> Value {
     })
 }
 
+#[cfg(test)]
 /// Default Linux `x86_64` `telemetry_runtime` matching official Codex CLI analytics runtime.
 pub fn default_codex_telemetry_runtime() -> Value {
     json!({
@@ -3161,8 +3163,8 @@ pub fn should_keep_responses_instructions(draft: &AttemptDraft) -> bool {
     has_leading_sys && !has_top_level_instructions
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_responses_instructions_and_input(
+#[cfg(test)]
+fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
     instructions_kept: bool,
 ) -> (Option<String>, Vec<Value>) {

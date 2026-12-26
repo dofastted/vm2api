@@ -2,7 +2,11 @@ import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import type { ModelsPayload } from '@/types/panel-models'
 import type { PricingPayload } from '@/types/panel-pricing'
 import { api } from '@/lib/api'
-import type { ModelPlatform, PolicyPayload } from '@/features/models/policy'
+import type {
+  ApiChannelsViewPayload,
+  ModelPlatform,
+  PolicyPayload,
+} from '@/features/models/policy'
 
 export function modelPolicyQueryOptions(
   platform: ModelPlatform = 'anthropic',
@@ -34,6 +38,14 @@ export function pricingQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'pricing'] as const,
     queryFn: () => api<PricingPayload>('/api/panel/pricing'),
+  })
+}
+
+export function apiModelsViewQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'api-endpoints', 'view-models'] as const,
+    queryFn: () =>
+      api<ApiChannelsViewPayload>('/api/panel/api-endpoints?view=models'),
   })
 }
 

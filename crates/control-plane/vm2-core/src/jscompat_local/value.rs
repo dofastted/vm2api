@@ -1,6 +1,6 @@
 //! JS operators over `serde_json::Value`. `Option<&Value>` models a property read: `None` is `undefined`.
 
-use super::json::{array_index, js_keys, num};
+use super::json::{js_keys, num};
 use super::number::{number_to_string, string_to_number};
 use serde_json::{Map, Value};
 
@@ -168,8 +168,4 @@ pub fn delete(m: &mut Map<String, Value>, key: &str) {
 
 pub fn number(x: f64) -> Value {
     num(x)
-}
-
-pub fn is_index_key(key: &str) -> bool {
-    array_index(key).is_some()
 }

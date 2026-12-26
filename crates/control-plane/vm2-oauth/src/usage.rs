@@ -6,8 +6,6 @@
 use serde_json::{Value, json};
 
 use crate::js::{self, truthy};
-use crate::refresh::{RefreshCoordinator, SlotRef};
-use crate::worker::{WorkerCall, WorkerOp};
 
 pub fn raw_number(v: Option<&Value>) -> Option<f64> {
     match v {
@@ -317,23 +315,4 @@ pub fn compare_usage_interpretations(data: &Value) -> Value {
         "disagree": disagree,
         "same_official_sub2api": same,
     })
-}
-
-/// The worker fallback of the usage probe: in-process OAuth usage (read-only, refresh-first when due).
-pub async fn fetch_usage_via_worker(
-    coordinator: &RefreshCoordinator,
-    slot: &SlotRef,
-    timeout_ms: u64,
-) -> Value {
-    coordinator
-        .run_oauth_op(
-            slot,
-            WorkerOp::Usage,
-            &WorkerCall {
-                timeout_ms: Some(timeout_ms),
-                ..Default::default()
-            },
-            true,
-        )
-        .await
 }

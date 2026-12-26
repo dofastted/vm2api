@@ -91,7 +91,7 @@ describe('CredentialLifecyclePanel dead-credential promotion and zero-sample lat
     expect(html).toContain('已吊销')
     expect(html).toContain('vm-a-01')
     expect(html).toContain('结束原因：')
-    expect(html).toContain('按官方价计')
+    expect(html).toContain('按网关记录')
     expect(html).not.toContain('均值 0ms')
     expect(html).not.toContain('TTFT 0ms')
   })
