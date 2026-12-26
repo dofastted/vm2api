@@ -544,6 +544,27 @@ fn kernel_renamed_model(name: &str) -> Option<(&'static str, Option<&'static str
     })
 }
 
+/// An old name in parentheses form under the kernel's name for it, parentheses as written. The switch
+/// reads `(auto)` as a tier, which the sender's normalization does not pass on.
+fn renamed_with_parentheses(name: &str) -> Option<String> {
+    fn without_1m(name: &str) -> &str {
+        let name = name.trim();
+        name.strip_suffix("[1m]")
+            .or_else(|| name.strip_suffix("[1M]"))
+            .unwrap_or(name)
+            .trim()
+    }
+    let name = without_1m(name);
+    let (stem, parentheses) = name.split_at(name.rfind('(')?);
+    let stem = without_1m(stem);
+    let stem = stem
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("anti-"))
+        .map_or(stem, |_| &stem[5..]);
+    let (model, _) = kernel_renamed_model(stem)?;
+    Some(format!("{model}{parentheses}"))
+}
+
 /// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
 /// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
 /// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
@@ -567,7 +588,8 @@ fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) ->
         let asked = segment.len() <= MAX_GOOGLE_MODEL_NAME
             && (ask(segment, effort.as_deref())
                 || kernel_renamed_model(segment)
-                    .is_some_and(|(model, tier)| ask(model, effort.as_deref().or(tier))));
+                    .is_some_and(|(model, tier)| ask(model, effort.as_deref().or(tier)))
+                || renamed_with_parentheses(segment).is_some_and(|name| disabled(&name)));
         if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
             return true;
         }

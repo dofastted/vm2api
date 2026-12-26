@@ -4577,6 +4577,8 @@ mod pre_first_frame_failure_exits {
                 row.aliases = vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()];
             } else if row.id == "anti-claude-opus-4-6" {
                 row.enabled = false;
+            } else if row.id == "anti-claude-sonnet-4-6" {
+                row.effort_overrides = vec![("medium".to_owned(), false, vec![])];
             }
         }
         let set = runner.gemini_model_disabled.set(Arc::new(move |model| {
@@ -4683,6 +4685,9 @@ mod pre_first_frame_failure_exits {
             "anti-claude-4.6-opus",
             "nano-banana-3-preview",
             "nano-banana-3-high",
+            // Only the medium tier is off, which is what the kernel makes of `auto`.
+            "anti-claude-4-6-sonnet-medium",
+            "anti-claude-4-6-sonnet(auto)",
         ] {
             for stream in [false, true] {
                 for ctx in gemini_policy_requests(model, stream, &key) {
@@ -4778,6 +4783,8 @@ mod pre_first_frame_failure_exits {
             "gemini-9-unseen",
             "anti-claude-opus-5-5-high",
             "gemini-3.1-pro",
+            "anti-claude-4-6-sonnet",
+            "anti-claude-4-6-sonnet-high",
         ] {
             for ctx in gemini_policy_requests(model, false, &key) {
                 let before = calls();
