@@ -22,6 +22,11 @@ const ModelPicker = lazy(() =>
 const UsageAccounts = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.UsageAccounts }))
 )
+const ThinkingSignatureAccounts = lazy(() =>
+  import('./pick-slots').then((m) => ({
+    default: m.ThinkingSignatureAccounts,
+  }))
+)
 const QuotaAccounts = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.QuotaAccounts }))
 )
@@ -66,6 +71,8 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       )
     case 'thinking-signatures':
       return <ThinkingSignaturePool path={row.path} disabled={disabled} />
+    case 'thinking-signature-accounts':
+      return <ThinkingSignatureAccounts path={row.path} disabled={disabled} />
     case 'probe-models':
     case 'cache-models':
       return <ModelPicker path={row.path} disabled={disabled} />
@@ -105,6 +112,7 @@ const LISTS: Partial<Record<SlotRow['slot'], { edit: string; unit: string }>> =
     'brand-rules': { edit: '编辑', unit: '条' },
     'waf-rules': { edit: '编辑', unit: '条' },
     'thinking-signatures': { edit: '管理', unit: '条' },
+    'thinking-signature-accounts': { edit: '选择', unit: '个' },
     'probe-models': { edit: '选择', unit: '个' },
     'cache-models': { edit: '选择', unit: '个' },
     'usage-accounts': { edit: '选择', unit: '个' },

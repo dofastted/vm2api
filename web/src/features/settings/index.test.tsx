@@ -517,6 +517,7 @@ describe('SettingsPage', () => {
       thinking_signature_pool: {
         enabled: false,
         signatures: ['EpMCCos_POOL_1', 'EvUCCos_POOL_2'],
+        account_ids: ['cf-pro-1'],
       },
     }
     client.setQueryData(routingQueryOptions().queryKey, server)
@@ -525,6 +526,8 @@ describe('SettingsPage', () => {
     expect(initial).toContain('随机替换思考签名')
     expect(initial).toContain('思考指纹库')
     expect(initial).toContain('2 条')
+    expect(initial).toContain('生效账号')
+    expect(initial).toContain('1 个')
 
     ui.switches.get('随机替换思考签名')?.(true)
     const dirty = render()
