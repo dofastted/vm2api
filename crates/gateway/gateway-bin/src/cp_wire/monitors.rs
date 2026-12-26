@@ -253,6 +253,9 @@ impl Shared {
     /// Panel `POST /api/panel/vms/:id/test-chat`: executes `runVmTestChat` over the in-process
     /// gateway dataplane router with `node_cooldown` rewrite and 401 revoked-token probe recording.
     pub async fn panel_test_chat(&self, vm_id: &str, args: &Value) -> Value {
+        if args["fingerprint"].is_object() {
+            return self.fingerprint_sample(vm_id, args).await;
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let mut out = self
             .test_chat(
@@ -343,18 +346,28 @@ impl Shared {
         .await
     }
 
+    /// One Dubias sample (`dubias-v1`), for the panel and the scheduled plugin. The binding ties
+    /// the samples of a round to one credential of the slot.
     pub async fn fingerprint_sample(&self, id: &str, args: &Value) -> Value {
         let failure = |code: &str| json!({"ok": false, "vm_id": id, "error": {"code": code}});
-        let Some(model) = args.get("model").and_then(Value::as_str) else {
+        let field = |k: &str| args.get(k).and_then(Value::as_str);
+        let fingerprint = &args["fingerprint"];
+        let round = fingerprint["round"]
+            .as_str()
+            .filter(|r| !r.is_empty() && r.len() <= 64);
+        let (Some(model), Some(prompt), Some(round)) = (field("model"), field("prompt"), round)
+        else {
             return failure("fingerprint_invalid_request");
         };
-        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+        if fingerprint["method"] != "dubias-v1" {
             return failure("fingerprint_invalid_request");
+        }
+        let Some(binding) = self.fingerprint_binding(id) else {
+            return failure("fingerprint_unavailable");
         };
-        let effort = args
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .unwrap_or("low");
+        if !fingerprint["binding"].is_null() && fingerprint["binding"] != binding.as_str() {
+            return failure("fingerprint_stale");
+        }
         let session_id = format!("dubias-probe-{}", uuid::Uuid::new_v4().simple());
         let headers = [
             ("x-session-id", session_id.as_str()),
@@ -370,7 +383,7 @@ impl Shared {
                     model,
                     prompt,
                     max_tokens: None,
-                    reasoning_effort: Some(effort),
+                    reasoning_effort: Some(field("reasoning_effort").unwrap_or("low")),
                     timeout_ms: Some(&timeout),
                     extra: &headers,
                     require_codex_terminal: true,
@@ -381,24 +394,25 @@ impl Shared {
             )
             .await;
         self.panel_test_chat_after(id, &mut out).await;
-        if out["ok"] != true {
-            let raw = out["error"]["code"]
-                .as_str()
-                .unwrap_or("fingerprint_failed");
-            let mapped = match raw {
-                "aborted"
-                | "stream_timeout"
-                | "gateway_timeout"
-                | "upstream_timeout"
-                | "upstream_stream_idle_timeout"
-                | "stream_idle_timeout"
-                | "fingerprint_stream_idle_timeout" => "fingerprint_timeout",
-                "output_overflow" | "fingerprint_output_overflow" => "fingerprint_output_overflow",
-                other => other,
-            };
-            return failure(mapped);
+        if out["ok"] == true && self.fingerprint_binding(id).as_ref() != Some(&binding) {
+            return failure("fingerprint_stale");
         }
-        out
+        if out["error"]["code"] != "node_cooldown"
+            && out["error"]["message"]
+                .as_str()
+                .is_some_and(pinned_node_busy)
+        {
+            return failure("fingerprint_unavailable");
+        }
+        vm2_monitors::dubias_fingerprint::sample_reply(id, out, round, &binding)
+    }
+
+    /// Opaque digest of the slot's account identity and credential generation.
+    fn fingerprint_binding(&self, id: &str) -> Option<String> {
+        use sha2::Digest as _;
+        let (identity, version) = super::plugins::probe_binding(&self.record(id)?)?;
+        let digest = sha2::Sha256::digest(json!([id, identity, version]).to_string());
+        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Post-request panel steps of `runVmTestChat`:

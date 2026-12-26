@@ -23,6 +23,7 @@ use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
 use crate::dubias_scorer as dubias;
+pub use crate::dubias_scorer::sample_reply;
 use crate::openai_degraded::{MANUAL_RESTRICTION, OpenAiSlotInfo, PluginRunError};
 
 pub const PLUGIN_ID: &str = "dubias-fingerprint";
@@ -1251,6 +1252,12 @@ impl DubiasFingerprintMonitor {
         target_vm_id: Option<&str>,
         only_untested: bool,
     ) -> Result<PreparedRun, PluginRunError> {
+        if !dubias::installed() {
+            return Err(PluginRunError::conflict(
+                "scorer_not_installed",
+                "当前服务端未安装指纹评分器，未发送模型请求；请在槽位测试页使用浏览器本地评分",
+            ));
+        }
         let rec = self
             .world
             .load_plugin()

@@ -70,7 +70,7 @@ RUN mkdir /out && cd /src && cp -L ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libg
 FROM --platform=linux/arm64 docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS dockercli
 FROM --platform=linux/arm64 ${RUNTIME_IMAGE}
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 python3-numpy postgresql-client tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -88,6 +88,9 @@ COPY docker/kin-kvm/guest/kin-crag-apparmor ./docker/kin-kvm/guest/kin-crag-appa
 COPY docker/kin-kvm/guest/kin-crag-license ./docker/kin-kvm/guest/kin-crag-license
 COPY docker/kin-kvm/guest/kin-crag-subscription ./docker/kin-kvm/guest/kin-crag-subscription
 COPY --from=web /src/web/dist ./web/dist
+# Offline Dubias scorer: must match the path in vm2-monitors `dubias_scorer.rs`.
+COPY tools/dubias/ web/vendor/dubias/bank.json web/vendor/dubias/detector.bin ./quality/
+RUN echo '{"model":"gpt-6.3-astra"}' | python3 -IB quality/worker.py | grep -q '"code":"ready"'
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 # Node slots are linux/amd64. The payload ships the amd64 kin-proxy under the name kin-egress.
 COPY --from=payload /payload/bin/kin-egress /opt/vm2api/cluster-bin-amd64/kin-proxy

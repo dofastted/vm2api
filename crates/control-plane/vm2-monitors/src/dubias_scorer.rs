@@ -13,6 +13,7 @@ pub(crate) const METHOD: &str = "dubias-v1";
 pub(crate) const BANK: &str = "567fb2bf";
 pub(crate) const BANK_SIZE: u64 = SIZE;
 const SIZE: u64 = 89;
+const PYTHON: &str = "/usr/bin/python3";
 fn worker_path() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("KIN_DUBIAS_WORKER_PY") {
         let p = PathBuf::from(custom.trim());
@@ -106,8 +107,9 @@ pub(crate) async fn worker(task: Value) -> Option<Value> {
             return None;
         }
         let worker = worker_path()?;
-        let mut child = tokio::process::Command::new("/usr/bin/python3")
-            .args(["-IBS"])
+        let mut child = tokio::process::Command::new(PYTHON)
+            // No `-S`: the image installs numpy in the system dist-packages.
+            .args(["-IB"])
             .arg(&worker)
             .env_clear()
             .current_dir("/")
@@ -154,11 +156,47 @@ pub(crate) struct Round {
     samples: Vec<Value>,
 }
 
+/// Whether this host can run the server-side scorer at all.
+pub(crate) fn installed() -> bool {
+    std::path::Path::new(PYTHON).is_file() && worker_path().is_some()
+}
+
+/// Shape one panel test-chat result as the fingerprint sample that [`Round`] and the browser
+/// scorer accept: echo the round, prove the slot's credential binding, and report failures by
+/// stable `fingerprint_*` codes.
+pub fn sample_reply(slot: &str, mut out: Value, round: &str, binding: &str) -> Value {
+    if out["ok"] != true {
+        let code = match out["error"]["code"]
+            .as_str()
+            .unwrap_or("fingerprint_failed")
+        {
+            "aborted"
+            | "stream_timeout"
+            | "gateway_timeout"
+            | "upstream_timeout"
+            | "upstream_stream_idle_timeout"
+            | "stream_idle_timeout" => "fingerprint_timeout",
+            "output_overflow" => "fingerprint_output_overflow",
+            "node_cooldown" => "fingerprint_cooldown",
+            "account_quota_exhausted" => "fingerprint_quota_exhausted",
+            "response_incomplete" | "response_not_completed" | "no_terminal_event" => {
+                "fingerprint_incomplete"
+            }
+            other => other,
+        };
+        return json!({"ok": false, "vm_id": slot, "error": {"code": code}});
+    }
+    out["round"] = json!(round);
+    out["binding"] = json!(binding);
+    out["reported_model"] = out["debug"]["upstream_model"].clone();
+    out
+}
+
 impl Round {
     pub(crate) async fn prepare(model: &str) -> Result<Self, String> {
         let ready = worker(json!({"model":model})).await.unwrap_or_default();
         Self::from_ready(ready)
-            .ok_or_else(|| "Offline Dubias preflight failed or unknown model".into())
+            .ok_or_else(|| "离线评分器自检失败或不支持该模型，未发送模型请求".into())
     }
 
     fn from_ready(mut ready: Value) -> Option<Self> {
@@ -399,4 +437,38 @@ pub(crate) fn model_meta(id: &str) -> Option<(String, String)> {
 
 pub(crate) fn known_model(id: &str) -> bool {
     model_meta(id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panel_reply_satisfies_the_round_contract() {
+        let question = |n: u64| json!({"prompt": format!("list {n} numbers"), "expected_count": n});
+        let mut round = Round::from_ready(json!({
+            "code": "ready", "bank": BANK, "candidates": SIZE,
+            "challenges": [question(300), question(301), question(302)],
+        }))
+        .unwrap();
+        let args = round.request("gpt-6.3-astra");
+        let numbers: Vec<String> = (1..=300).map(|n| n.to_string()).collect();
+        let chat = json!({
+            "ok": true, "vm_id": "vm-1", "model": "gpt-6.3-astra", "status": 200,
+            "stop_reason": "completed", "text": numbers.join(","),
+            "debug": {"upstream_model": "gpt-6.3-astra"},
+        });
+        let echoed = args["fingerprint"]["round"].as_str().unwrap();
+        let binding = "a".repeat(64);
+        let reply = sample_reply("vm-1", chat.clone(), echoed, &binding);
+        assert_eq!(round.accept_checked("vm-1", "gpt-6.3-astra", reply), Ok(()));
+        // The next request pins the binding; another credential invalidates the round.
+        let next = round.request("gpt-6.3-astra");
+        assert_eq!(next["fingerprint"]["binding"], json!(binding));
+        let other = sample_reply("vm-1", chat, echoed, &"b".repeat(64));
+        assert_eq!(
+            round.accept_checked("vm-1", "gpt-6.3-astra", other),
+            Err("stale")
+        );
+    }
 }

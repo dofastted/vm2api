@@ -15,7 +15,8 @@ data
 **/*.dek
 docs/images
 test
-tools
+tools/*
+!tools/dubias
 patches
 .local
 local-src

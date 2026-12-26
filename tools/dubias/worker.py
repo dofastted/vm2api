@@ -56,6 +56,8 @@ def isolate():
                  'execve', 'execveat', 'fork', 'vfork', 'clone', 'clone3', 'ptrace',
                  'io_uring_setup', 'process_vm_readv', 'process_vm_writev'):
         number = sec.seccomp_syscall_resolve_name(name.encode('ascii'))
+        if number < 0 and name in ('fork', 'vfork'):
+            continue  # aarch64 has neither; clone and clone3 are denied as well
         require(number >= 0 and sec.seccomp_rule_add(ctx, 0x50000 | errno.EPERM, number, 0) == 0)
     require(sec.seccomp_load(ctx) == 0)
     sec.seccomp_release(ctx)

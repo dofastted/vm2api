@@ -97,7 +97,7 @@ fn is_audio_probe_slot(vm: &Value) -> bool {
     vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
 }
 
-fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
+pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     if !vm2_schedcfg::codex::is_codex_vm(vm) {
         return None;
     }
