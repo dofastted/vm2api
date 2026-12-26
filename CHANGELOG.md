@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.0.273 — 2026-12-26
+
+## 一句话概览
+
+升级 CRAG 推荐版本至 `6.0.47`（全内存零 PTY 单进程 SHM 遥测架构），配套补齐控制面 `crag_shm_inmem_telemetry_v1` 能力识别、加固 `/v1/agent/sessions` 与遥测 v2 拦截，并修复 CRAG 本地冷却调度与 Gemini 强制更新 400 问题。
+
+## 主要更新
+
+- **CRAG 推荐版本升级至 `6.0.47`**：`deploy/payload.json` 与版本目录默认切换至 `payload-2026.12.26-crag-6.0.47`（密钥零轮换，绑定 CC `2.1.354`，`6.0.46` 保留可选），配套实现全内存零 PTY 单进程 SHM 遥测与多租户会话/环境隔离加固。（#5258）
+- **控制面支持零 PTY 单进程 SHM 遥测能力**：`vm2-slot`、`vm2-panel` 与 `vm2-hostports` 对等识别 `crag_shm_inmem_telemetry_v1`（省略人工 600 秒批量间隔覆写并放行客机身份热切换），`APPLY_SCOPES` 新增 `shm_inmem`，并原生兼容单进程 `companion_pid: null` 状态回包。（#5255）
+
+## 问题修复
+
+- **`/v1/agent/sessions` 控制参数加固、递归会话改写与遥测 v2 拦截**：转发 CRAG 前剥离调用方 `permission_mode`、`initialize`、`inbound`/`control_responses`、`clear_after_turn` 等危险控制键；升级 `rewrite_public_agent_session_in_place` 递归改写嵌套 `session_id`/`parent_session_id` 并脱敏 `stderr` 中的内部 UUID/`ks_` 标识（保留 `tool_use.input` 与 `tool_result` 载荷）；扩展 `is_telemetry_path` 同步拦截 `/event_logging/v2/batch`。（#5255）
+- **CRAG 本地冷却不再误伤模型且日志保留归属字段**：修复 CRAG 本地冷却 429 缺失请求日志归属字段的问题，并改为仅停用冷却槽位、不按上游限流处罚模型，同时允许已绑定在本地冷却槽位上的会话直接换槽。（#5242）
+- **Gemini 控制面强制更新不再返回 400**：修复 Gemini 控制面更新路由拒绝 `force` 参数的问题，并稳定强制更新用例的新宿主版本判定。（#5256）
+
+## 配套版本与默认架构
+
+| 组件 | 本版对齐版本 / 状态 |
+|---|---|
+| vm2api | `v2.0.273`（纯 Rust 面板 + 全平台 Rust 业务流，零 Node、零 Go；内置 `python3-numpy` 与离线 Dubias 评分器） |
+| 基础安装包 | `payload-2026.12.26-codex-kernel-0.5.26`（与 `v2.0.272` 一致） |
+| CRAG | `6.0.47`（`payload-2026.12.26-crag-6.0.47`，仅 x86；全内存零 PTY 单进程 SHM 遥测） |
+| CRAGGemini | `0.6.62`（`payload-2026.12.24-gemini-0.6.62`） |
+| Codex 内核 | `0.5.26`（随基础安装包分发） |
+| Claude Code | `2.1.354`（上游最新 `2.1.358`） |
+| AGY | `1.6.0`（`AGY_SUPPORTED` 已对齐） |
+
+## 升级说明
+
+- **平滑重启控制面并按需滚核 CRAG `6.0.47`**：从 `v2.0.272` 升级无数据库迁移，控制面重启后即可拉取并滚动切换 CRAG `6.0.47`（`6.0.46` 仍保留可选）；CRAGGemini、`bin/kin-egress` 与 Google 宿主脚本无需变更。
+- **密钥零轮换**：CRAG `6.0.47` 继续沿用既有签发与载荷密钥，已有槽位许可直接兼容。
+
+**还没有实测的**
+
+- CRAG `6.0.47` 全内存零 PTY 单进程 SHM 遥测（#5258/#5255）、`/v1/agent/sessions` 控制参数剥离与递归改写（#5255）、CRAG 本地冷却直接换槽（#5242）及 Gemini 控制面 `force` 强制更新（#5256）在生产多账号流量下的长期表现尚未在生产环境实跑，目前仅通过自动化单测、离线 4 协议/400/压力矩阵与受控环境实测验证。
+
 ## 2.0.272 — 2026-12-26
 
 ## 一句话概览
