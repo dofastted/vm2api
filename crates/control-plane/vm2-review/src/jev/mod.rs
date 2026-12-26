@@ -14,7 +14,6 @@ pub mod http;
 pub mod scope;
 pub mod strike;
 pub mod usage;
-pub mod usage_pg;
 pub mod verdict;
 
 use vm2_jscompat::string::{JsString, w};

@@ -105,17 +105,6 @@ pub enum RememberOutcome {
     Remembered(ReplayEntry),
 }
 
-impl RememberOutcome {
-    /// The `logBag.upstream_400_replay` value, if any.
-    pub fn log_value(&self) -> Option<String> {
-        match self {
-            RememberOutcome::NotUpstream400 => None,
-            RememberOutcome::Skipped(c) => Some(format!("skipped:{c}")),
-            RememberOutcome::Remembered(e) => Some(format!("remembered:{}", e.category)),
-        }
-    }
-}
-
 /// Insertion-ordered map with Node `Map` semantics (delete + set moves a key to the end).
 #[derive(Default)]
 struct Ordered {
