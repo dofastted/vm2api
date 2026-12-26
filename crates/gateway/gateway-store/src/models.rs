@@ -1,3 +1,4 @@
+use crate::endpoint_proxy::ProxyUnavailable;
 use compact_str::CompactString;
 use scheduler_proto::{NodeKey, PoolBindingMode, PoolId};
 use serde::{Deserialize, Serialize};
@@ -1021,12 +1022,16 @@ impl VmRuntimeRecord {
 pub struct ApiEndpointKeyRecord {
     pub id: CompactString,
     pub api_key: String,
+    /// Resolved exit address; `None` = direct unless `proxy_unavailable` is set.
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
     pub cooldown_until_ms: Option<u64>,
+    /// Set when the bound proxy cannot be used: the key is skipped, never sent directly.
+    #[serde(default)]
+    pub proxy_unavailable: Option<ProxyUnavailable>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

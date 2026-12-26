@@ -1348,3 +1348,115 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
     assert!(api_client.sub_key_cooldown_until("k1").is_some());
     srv.await.unwrap();
 }
+
+/// The only key's proxy was deleted: a clear error, no upstream request, no penalty. With a second
+/// channel in the pool the request moves on, also for a session that lives on the broken one.
+pub(super) async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized() {
+    let ok_body: &[u8] = br#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+    let hits = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let mut urls = Vec::new();
+    let mut servers = Vec::new();
+    for h in &hits {
+        let (url, task) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "application/json")],
+            vec![ok_body],
+            Arc::clone(h),
+        )
+        .await;
+        urls.push(url);
+        servers.push(task);
+    }
+    let endpoint = |idx: usize, gone: bool| {
+        Arc::new(ApiEndpointRecord {
+            id: CompactString::from(format!("ep{}", idx + 1)),
+            node_key: CompactString::from(format!("api_endpoint:ep{}", idx + 1)),
+            base_url: urls[idx].clone(),
+            protocol: CompactString::const_new("anthropic"),
+            enabled: true,
+            api_key_entries: vec![gateway_store::ApiEndpointKeyRecord {
+                id: CompactString::from(format!("k{}", idx + 1)),
+                api_key: "sk-test".to_owned(),
+                proxy_unavailable: gone.then_some(gateway_store::ProxyUnavailable::Deleted),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let run = async |req: &str, engine: &Arc<SchedulerEngine>, eps: Vec<Arc<ApiEndpointRecord>>| {
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({ "failover": { "keep_session_home": true } }),
+            ..Default::default()
+        };
+        for ep in eps {
+            fleet.endpoints.insert(ep.id.to_string(), ep);
+        }
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let client = Arc::new(ApiDirectClient::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::clone(&client),
+            FailoverConfig::default(),
+        );
+        let raw = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}],"metadata":{"user_id":"550e8400-e29b-41d4-a716-446655440999"}}"#,
+        );
+        let headers = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("550e8400-e29b-41d4-a716-446655440999"),
+        )]);
+        let out = runner
+            .execute_unified(sample_unified_ctx(req, raw, headers))
+            .await
+            .expect("an answer, not a scheduling error");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate, got {out:?}");
+        };
+        assert!(client.sub_key_cooldown_until("k1").is_none());
+        resp
+    };
+
+    let engine = engine_with_api_endpoints(&["ep1"]);
+    let resp = run("req-only", &engine, vec![endpoint(0, true)]).await;
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("api_key_proxy_unavailable"), "{body}");
+    assert!(body.contains("代理已删除"), "{body}");
+    assert_eq!(hits[0].load(Ordering::SeqCst), 0);
+    let live = engine.live_snapshot();
+    assert_eq!(live.nodes[0].node_cooldown_until_ms, 0);
+    assert!(!live.nodes[0].restricted);
+    assert_eq!(live.nodes[0].sink_seq, 0);
+
+    // ep1 is preferred and holds the session after the first request.
+    let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
+    let resp = run(
+        "req-home",
+        &engine,
+        vec![endpoint(0, false), endpoint(1, false)],
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+    let resp = run(
+        "req-moved",
+        &engine,
+        vec![endpoint(0, true), endpoint(1, false)],
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+    assert_eq!(hits[1].load(Ordering::SeqCst), 1);
+    for s in servers {
+        s.abort();
+    }
+}

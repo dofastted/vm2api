@@ -244,8 +244,7 @@
    ],
    "web_features": [
     "proxies",
-    "api-endpoints",
-    "anthropic"
+    "api-endpoints"
    ]
   },
   {
