@@ -79,7 +79,7 @@ const FABLE_PRED_SQL: &str =
 const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
 const LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))";
-const HAS_NEGATIVE_PRED: &str = "(COALESCE(u.input_tokens, 0) < 0 OR COALESCE(u.output_tokens, 0) < 0 OR COALESCE(u.cache_read_tokens, 0) < 0 OR COALESCE(u.cache_creation_tokens, 0) < 0 OR COALESCE(u.input_cost, 0) < 0 OR COALESCE(u.output_cost, 0) < 0 OR COALESCE(u.cache_read_cost, 0) < 0 OR COALESCE(u.cache_creation_cost, 0) < 0 OR COALESCE(u.total_cost, 0) < 0)";
+const HAS_NEGATIVE_PRED: &str = "(COALESCE(u.input_tokens, 0) < 0 OR COALESCE(u.output_tokens, 0) < 0 OR COALESCE(u.cache_read_tokens, 0) < 0 OR COALESCE(u.cache_creation_tokens, 0) < 0 OR COALESCE(u.input_cost, 0) < 0 OR COALESCE(u.output_cost, 0) < 0 OR COALESCE(u.cache_read_cost, 0) < 0 OR COALESCE(u.cache_creation_cost, 0) < 0 OR COALESCE(u.actual_cost, 0) < 0)";
 
 fn canonical_usage_vm_id_sql(vm: &str, via: &str) -> String {
     format!(
@@ -448,7 +448,8 @@ async fn aggregate_range<C: GenericClient>(
             COALESCE(SUM(u.output_cost), 0)::double precision AS output_cost,
             COALESCE(SUM(u.cache_read_cost), 0)::double precision AS cache_read_cost,
             COALESCE(SUM(u.cache_creation_cost), 0)::double precision AS cache_creation_cost,
-            COALESCE(SUM(u.total_cost), 0)::double precision AS total_cost,
+            -- Account buckets have only one spend column. Keep the settled amount after log expiry.
+            COALESCE(SUM(u.actual_cost), 0)::double precision AS total_cost,
             NOW()
           FROM base u
           GROUP BY 1, 2, 3, 4, 5
@@ -1203,7 +1204,7 @@ pub async fn totals_from_rollup(d: &UsageDeps) -> Result<Option<Value>, String> 
              COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
              COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
              COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+             COALESCE(SUM(actual_cost), 0)::double precision AS total_cost
       FROM {table}
       WHERE {w}"
         )
@@ -1223,7 +1224,7 @@ pub async fn totals_from_rollup(d: &UsageDeps) -> Result<Option<Value>, String> 
              COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
              COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
              COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+             COALESCE(SUM(actual_cost), 0)::double precision AS total_cost
       FROM usage_logs
       WHERE {w}"
         )

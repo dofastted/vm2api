@@ -21,8 +21,8 @@ pub(super) struct RawKeyPeriodRow {
     cost: f64,
 }
 
-fn round_cost_6(v: f64) -> f64 {
-    (v * 1_000_000.0).round() / 1_000_000.0
+fn round_cost_8(v: f64) -> f64 {
+    (v * 100_000_000.0).round() / 100_000_000.0
 }
 
 pub(super) fn fold_key_period_rows(
@@ -49,7 +49,7 @@ pub(super) fn fold_key_period_rows(
                 + row.output_tokens
                 + row.cache_read_tokens
                 + row.cache_creation_tokens;
-            bucket.cost = round_cost_6(bucket.cost + row.cost);
+            bucket.cost = round_cost_8(bucket.cost + row.cost);
 
             let entry = by_model
                 .entry(row.model.clone())
@@ -66,7 +66,7 @@ pub(super) fn fold_key_period_rows(
                 + row.output_tokens
                 + row.cache_read_tokens
                 + row.cache_creation_tokens;
-            entry.cost = round_cost_6(entry.cost + row.cost);
+            entry.cost = round_cost_8(entry.cost + row.cost);
         }
         let mut models: Vec<KeyUsagePeriodModel> = by_model.into_values().collect();
         models.sort_by(|a, b| {

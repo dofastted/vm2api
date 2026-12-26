@@ -70,8 +70,8 @@ const OPEN_EXTRA = 124
 function cost(row: UsageLogRow): string {
   if (row.costBreakdown?.imageBilling) return imageAmount(row)
   if (isNonBillingEndpoint(row.endpoint)) return '不计费'
-  if (row.costUsd == null) return ''
-  return formatCurrency(row.actualCostUsd ?? row.costUsd, 4)
+  if (row.actualCostUsd == null) return ''
+  return formatCurrency(row.actualCostUsd, 6)
 }
 
 /** 日志里的 Gemini 编号带前缀，虚拟机清单里不带。 */

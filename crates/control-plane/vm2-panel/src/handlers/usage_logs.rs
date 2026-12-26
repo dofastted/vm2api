@@ -796,7 +796,7 @@ pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
 }
 
 fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
-    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
+    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, actual_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
     let (scoped, limit_ph) = if key_scope {
         (
             format!(
@@ -873,7 +873,7 @@ fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
                MIN(created_at) AS first_at,
                COUNT(*) AS requests,
                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
-               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS cost,
                SUM(COALESCE(has_tools, 0)) AS tool_requests,
                MAX(CASE WHEN {cs} IS NULL
                          AND scheduler_session_id NOT LIKE '%:bg:%'
@@ -1166,7 +1166,7 @@ pub async fn overview_data(
                 format!(
                     "
         SELECT COUNT(*) AS requests,
-               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS cost,
                AVG(duration_ms) AS avg_duration_ms
         FROM usage_logs WHERE {}
         ",

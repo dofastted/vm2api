@@ -33,7 +33,7 @@ describe('API key status and quota', () => {
 
   it('shows the USD quota in the quota column', () => {
     expect(keyQuotaLabel(key({ quota_usd: 5, quota_usd_used: 1.5 }))).toBe(
-      '$1.500 / $5.000'
+      '$1.50 / $5.00'
     )
     expect(
       keyQuotaLabel(
@@ -44,7 +44,7 @@ describe('API key status and quota', () => {
           quota_usd_used: 1,
         })
       )
-    ).toBe('40 / 100 次 · $1.000 / $5.000')
+    ).toBe('40 / 100 次 · $1.00 / $5.00')
     expect(keyQuotaLabel(key({ quota_used: 3 }))).toBe('不限 · 已用 3')
   })
 
