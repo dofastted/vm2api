@@ -15,7 +15,6 @@
 
 use crate::fsx::{open_read_nofollow, resolve};
 use crate::package::{DigestCache, VerifiedTree, VerifyOpts, verify_crag_v2_tree};
-use crate::store_updater::is_claude_semver;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -394,6 +393,22 @@ pub fn read_shared_store_crag_symlink(link_path: &Path) -> Option<String> {
         return None;
     }
     Some(format!("versions/{ver}"))
+}
+
+/// `CRAG_CLAUDE_SEMVER_RE`: `^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$`.
+fn is_claude_semver(v: &str) -> bool {
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && pre.is_none_or(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        })
 }
 
 /// Read `<store>/claude/{current,previous}` relative symlink target (`versions/<semver>/claude`).
@@ -1670,23 +1685,6 @@ mod tests {
         );
         let synced2 = sync_shared_store_guest_bins(&store, &[("kin-oauth-auth", &helper)]).unwrap();
         assert!(synced2.is_empty());
-
-        // 6. store_updater::rollback_claude_store works through a symlinked ancestor directory
-        let alias_parent = temp_dir("rollback-alias");
-        let alias_root = alias_parent.join("link");
-        std::os::unix::fs::symlink(&root, &alias_root).unwrap();
-        let rb = crate::store_updater::rollback_claude_store(&alias_root.join("store"), true);
-        assert_eq!(
-            rb["ok"],
-            json!(true),
-            "rollback_claude_store must work through symlinked ancestor: {rb}"
-        );
-        assert_eq!(rb["activeVersion"], json!("2.1.321"));
-        assert_eq!(
-            read_shared_store_claude_symlink(&store.join("claude/current")).as_deref(),
-            Some("versions/2.1.321/claude")
-        );
-        remove_staged(&alias_parent);
 
         remove_staged(&root);
     }
