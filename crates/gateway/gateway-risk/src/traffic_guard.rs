@@ -255,6 +255,7 @@ impl TrafficGuard {
         self.duplicate_windows.clear();
     }
 
+    #[cfg(test)]
     pub fn active_concurrency_for(&self, principal: &RiskPrincipal) -> usize {
         let key = traffic_subject_key(principal);
         self.concurrency
@@ -374,6 +375,7 @@ impl TrafficGuard {
         }
     }
 
+    #[cfg(test)]
     pub fn check_duplicate_at(
         &self,
         principal: &RiskPrincipal,

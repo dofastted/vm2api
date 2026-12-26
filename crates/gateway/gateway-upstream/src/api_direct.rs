@@ -38,7 +38,7 @@ struct PoolKey {
 }
 
 impl PoolKey {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn normalize(proxy_url: Option<&str>, tls_mode: UpstreamTlsMode) -> Self {
         Self::normalize_partitioned(proxy_url, tls_mode, None)
     }
@@ -429,10 +429,12 @@ impl ApiDirectClient {
         &self.spec_registry
     }
 
+    #[cfg(test)]
     pub fn cached_pool_len(&self) -> usize {
         self.clients.len()
     }
 
+    #[cfg(test)]
     pub fn client_for_proxy(
         &self,
         proxy_url: Option<&str>,
