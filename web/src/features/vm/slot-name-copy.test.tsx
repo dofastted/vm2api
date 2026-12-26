@@ -61,7 +61,7 @@ describe('slot name wording', () => {
           {
             ...draft,
             computerSource: 'user_db',
-            computerOs: 'macos',
+            computerOs: 'linux',
             computerDatabase: {
               id: 'shared',
               name: '共享真机数据库',
@@ -69,17 +69,15 @@ describe('slot name wording', () => {
               kinds: ['pc'],
               distribution: { macos: 0, pc: 3 },
             },
-            computerSourceBlocked: '共享真机数据库还没有 macOS 机型模板',
+            computerSourceBlocked: '共享真机数据库还没有 Linux（PC）机型模板',
           } as never
         }
         variant='dialog'
       />
     )
     expect(html).toContain('规格来源')
-    expect(html).toContain(
-      '共享真机数据库：macOS 0 条 · PC 3 条（当前系统可用 0 条）'
-    )
-    expect(html).toContain('共享真机数据库还没有 macOS 机型模板')
+    expect(html).toContain('共享真机数据库：PC（Linux）3 条')
+    expect(html).toContain('共享真机数据库还没有 Linux（PC）机型模板')
     expect(html).toContain('管理共享规格')
   })
 

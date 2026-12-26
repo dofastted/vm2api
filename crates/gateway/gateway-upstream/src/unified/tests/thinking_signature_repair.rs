@@ -440,24 +440,33 @@ async fn signature_repair_retries_without_old_thinking() {
 }
 
 #[tokio::test]
-async fn signature_repair_defaults_to_preserving_when_key_omitted_and_respects_explicit_false() {
+async fn signature_repair_defaults_to_stripping_when_key_omitted_and_respects_explicit_true() {
     let (status, bodies) = run_with_preserve(None, true, false).await;
-    assert_eq!(bodies.len(), 2);
-    assert!(bodies[0].contains("\"signature\"") && bodies[0].contains("PLAN-MARK"));
-    assert!(!has_old_thinking(&bodies[1]), "{}", bodies[1]);
+    assert_eq!(bodies.len(), 1);
+    assert!(!has_old_thinking(&bodies[0]), "{}", bodies[0]);
     assert_eq!(status, 200);
 
-    let (status_off, bodies_off) = run_with_preserve(Some(false), true, false).await;
-    assert_eq!(bodies_off.len(), 1);
-    assert!(!has_old_thinking(&bodies_off[0]), "{}", bodies_off[0]);
-    assert_eq!(status_off, 200);
+    let (status_on, bodies_on) = run_with_preserve(Some(true), true, false).await;
+    assert_eq!(bodies_on.len(), 2);
+    assert!(bodies_on[0].contains("\"signature\"") && bodies_on[0].contains("PLAN-MARK"));
+    assert!(!has_old_thinking(&bodies_on[1]), "{}", bodies_on[1]);
+    assert_eq!(status_on, 200);
 }
 
 #[tokio::test]
 async fn slot_switch_signature_policy_is_independent_across_all_four_combinations() {
-    // 1. Default omitted (`inbound = true, on_switch = false`): primary preserves, switch strips
+    // 1. Default omitted (`inbound = false, on_switch = false`): both primary and backup strip
     //    pre-dispatch so backup succeeds with 200 even with `signature_repair = false`.
     let (status, a, b) = run_failover_switch(None, None, false).await;
+    assert_eq!(status, 200);
+    assert_eq!(a.len(), 1);
+    assert!(!has_old_thinking(&a[0]), "{}", a[0]);
+    assert_eq!(b.len(), 1);
+    assert!(!has_old_thinking(&b[0]), "{}", b[0]);
+
+    // 1b. Explicit (`inbound = true, on_switch = false`): primary preserves, switch strips
+    //     pre-dispatch so backup succeeds with 200 even with `signature_repair = false`.
+    let (status, a, b) = run_failover_switch(Some(true), Some(false), false).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
     assert!(a[0].contains("\"signature\"") && a[0].contains("PLAN-MARK"));

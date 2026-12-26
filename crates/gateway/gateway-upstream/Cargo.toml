@@ -51,4 +51,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+vm2-catalog.workspace = true
 vm2-sched-helpers.workspace = true

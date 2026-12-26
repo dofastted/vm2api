@@ -204,23 +204,6 @@ pub fn sync_slot_identity_timezone_and_preset(
         );
         let _ = write_file_atomic_mode_644(&preset_path, next_raw.as_bytes());
     }
-    // A macOS computer's managed settings also live where Claude Code looks on a Mac
-    // (`/Library/Application Support/ClaudeCode`, mounted read-only from `system/Library`).
-    if Path::new(&jspath::join(&[&comp, "macos_persona.json"])).is_file() {
-        let mac_dir = jspath::join(&[
-            &comp,
-            "system",
-            "Library",
-            "Application Support",
-            "ClaudeCode",
-            "managed-settings.d",
-        ]);
-        let mac_path = jspath::join(&[&mac_dir, "10-slot-preset.json"]);
-        if fs::read(&mac_path).ok().as_deref() != Some(next_raw.as_bytes()) {
-            let _ = super::mkdir_p_755(&mac_dir);
-            let _ = write_file_atomic_mode_644(&mac_path, next_raw.as_bytes());
-        }
-    }
     let zoneinfo = opts
         .zoneinfo_root
         .clone()
@@ -548,36 +531,32 @@ mod runtime_etc_tests {
             );
             let comp = fingerprint_dir(&root_s, &id);
             fs::create_dir_all(&comp).unwrap();
-            fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
             let out = sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
             assert_eq!(out.get("locale"), Some(&JsValue::from(locale)), "{kernel}");
-            for rel in [
-                "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
-                "system/Library/Application Support/ClaudeCode/managed-settings.d/10-slot-preset.json",
-            ] {
-                let raw = fs::read_to_string(jspath::join(&[&comp, rel])).unwrap();
-                let env = jsjson::parse(&raw).unwrap().get("env").cloned().unwrap();
-                assert_eq!(
-                    env.get("LANG"),
-                    Some(&JsValue::from(want)),
-                    "{kernel} {rel}"
-                );
-                assert_eq!(
-                    env.get("LC_ALL"),
-                    Some(&JsValue::from(want)),
-                    "{kernel} {rel}"
-                );
-            }
+            let rel = "system/etc/claude-code/managed-settings.d/10-slot-preset.json";
+            let raw = fs::read_to_string(jspath::join(&[&comp, rel])).unwrap();
+            let env = jsjson::parse(&raw).unwrap().get("env").cloned().unwrap();
+            assert_eq!(
+                env.get("LANG"),
+                Some(&JsValue::from(want)),
+                "{kernel} {rel}"
+            );
+            assert_eq!(
+                env.get("LC_ALL"),
+                Some(&JsValue::from(want)),
+                "{kernel} {rel}"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A macOS computer gets the slot preset under `system/Library/Application Support/
-    /// ClaudeCode` too (mounted as `/Library`); a Linux computer does not.
+    /// 3-OS retirement: the slot preset is written only under `system/etc/claude-code`,
+    /// never mirrored into `system/Library/Application Support/ClaudeCode` even if a
+    /// leftover `macos_persona.json` exists on disk.
     #[test]
-    fn macos_computer_mirrors_the_preset_into_library() {
+    fn slot_preset_writes_only_linux_etc_never_macos_library() {
         let root = std::env::temp_dir().join(format!(
-            "vm2-preset-mac-{}-{}",
+            "vm2-preset-linux-{}-{}",
             std::process::id(),
             crate::util::random_hex(4).unwrap()
         ));
@@ -602,15 +581,12 @@ mod runtime_etc_tests {
             ..PresetOpts::default()
         };
         fs::create_dir_all(&comp).unwrap();
+        fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
         sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
         assert!(Path::new(&etc).is_file());
         assert!(!Path::new(&lib).exists());
-
-        fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
-        sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
-        assert_eq!(fs::read(&lib).unwrap(), fs::read(&etc).unwrap());
         assert!(
-            String::from_utf8(fs::read(&lib).unwrap())
+            String::from_utf8(fs::read(&etc).unwrap())
                 .unwrap()
                 .contains("Asia/Tokyo")
         );

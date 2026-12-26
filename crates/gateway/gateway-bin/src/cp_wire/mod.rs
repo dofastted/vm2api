@@ -69,6 +69,7 @@ pub mod live_cred_cache;
 pub mod maintain;
 pub mod monitors;
 pub mod notify;
+pub mod owner_change;
 pub mod p10live;
 pub mod p6;
 pub mod p6r;

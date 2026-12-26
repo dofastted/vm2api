@@ -70,6 +70,8 @@ pub struct SlotPlane {
     pub allow_tcg: bool,
     pub holds: Arc<Holds>,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    /// Restarts billing when a slot or Gemini environment goes to another tenant.
+    pub owner_changes: Arc<super::owner_change::OwnerChanges>,
     pub refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     /// S2b slot identity (traits reset, create body, package import, start-path preparation).
     pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
@@ -286,16 +288,6 @@ pub async fn flush_lifecycles(
     store.0.flush().await.map(drop).map_err(|e| e.to_string())
 }
 
-/// The account part of a lifecycle key. The gateway auto-opens rows under the usage account id
-/// (bare for Claude, `gemini:sub:` / `gemini:email:` for Gemini), a load reports `claude:<uuid>`
-/// and the bare Gemini id.
-fn bare_credential_key(key: &str) -> &str {
-    ["claude:", "gemini:sub:", "gemini:email:"]
-        .iter()
-        .find_map(|p| key.strip_prefix(p))
-        .unwrap_or(key)
-}
-
 /// The tracker's [`vm2_oauth::lifecycle::ColdLookup`] over PG.
 pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
     Arc::new(move |c| {
@@ -306,7 +298,7 @@ pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
         let row = found
             .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
             .ok()??;
-        let mut row = vm2_oauth::lifecycle::LifecycleRow {
+        Some(vm2_oauth::lifecycle::LifecycleRow {
             lifecycle_id: row.lifecycle_id,
             credential_key: row.credential_key,
             provider: row.provider,
@@ -331,14 +323,7 @@ pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
             last_refreshed_at: row.last_refreshed_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
-        };
-        if row.provider == c.provider
-            && bare_credential_key(&row.credential_key)
-                .eq_ignore_ascii_case(bare_credential_key(&c.credential_key))
-        {
-            row.credential_key = c.credential_key.clone();
-        }
-        Some(row)
+        })
     })
 }
 
@@ -1096,6 +1081,8 @@ pub struct SlotAssembleInputs<'a> {
     pub data_dir: PathBuf,
     pub store: &'a Store,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    /// The gateway's request costs on their way to the lifecycle rows.
+    pub costs: Arc<gateway_store::GatewayObservabilityStore>,
     pub sched: Arc<SchedulerEngine>,
     pub role: Arc<RoleCell>,
     pub on_resync: ResyncCallback,
@@ -1295,6 +1282,16 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         vm2_oauth::lifecycle::LifecycleTracker::new()
             .with_cold_lookup(stored_lifecycle(store.clone())),
     );
+    let owner_changes = Arc::new(super::owner_change::OwnerChanges {
+        store: store.clone(),
+        tracker: tracker.clone(),
+        flusher: FlusherLifecycleStore(i.lifecycle_flusher),
+        costs: i.costs,
+    });
+    let on_owner = owner_changes.clone();
+    vm_store.on_owner_change(Box::new(move |before, after| {
+        on_owner.vm_changed(before, after)
+    }));
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),
@@ -1364,7 +1361,6 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         Arc::new(executor),
     ));
     let _ = runtime.refresh.set(refresh.clone());
-    let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
     let node_egress = match super::refresh_record::NodeEgress::start(
         &cluster,
@@ -1393,6 +1389,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         allow_tcg,
         holds,
         tracker,
+        owner_changes,
         refresh,
         identity,
         reconcile,

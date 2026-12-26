@@ -6,6 +6,7 @@
 
 use crate::cp_wire::gemini_loopback::{InProcessGeminiLoopback, loopback_target};
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::owner_change::owned_by_another;
 use crate::cp_wire::panel::ShopPgUsers;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
@@ -439,6 +440,7 @@ pub struct PgOwners {
     pub store: vm2_store::Store,
     pub gateway_store: Arc<GatewayStore>,
     pub cache: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
+    pub changes: Arc<crate::cp_wire::owner_change::OwnerChanges>,
 }
 
 impl OwnersStore for PgOwners {
@@ -483,6 +485,21 @@ impl OwnersStore for PgOwners {
                 let _ = c.publish(store.cache().as_ref());
             }
         });
+    }
+
+    fn change_owner(&self, env_id: &str, owner: Option<&str>) {
+        let prev = self.get_owner(env_id);
+        self.set_owner(env_id, owner);
+        let next = self.get_owner(env_id);
+        if prev != next {
+            self.changes.apply(&vm2_oauth::lifecycle::OwnerChanged {
+                slot_id: canonical_gemini_slot_id(env_id),
+                provider: "gemini".into(),
+                prev,
+                next,
+                actor: "admin".into(),
+            });
+        }
     }
 }
 
@@ -714,6 +731,7 @@ impl SchedulerView for DispatchSchedulerView {
 pub struct GeminiSlotSync {
     pub store: vm2_store::Store,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    pub owners: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
 }
 
 fn canonical_gemini_slot_id(env_id: &str) -> String {
@@ -723,6 +741,13 @@ fn canonical_gemini_slot_id(env_id: &str) -> String {
     } else {
         format!("gemini:{trimmed}")
     }
+}
+
+fn owner_of<'a>(owners: &'a BTreeMap<String, String>, env_id: &str) -> Option<&'a str> {
+    let id = env_id.trim();
+    owners
+        .get(id.strip_prefix("gemini:").unwrap_or(id))
+        .map(String::as_str)
 }
 
 fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -920,13 +945,14 @@ impl SlotSync for GeminiSlotSync {
                 self.store.slot_identities(),
                 self.store.credential_lifecycles(),
             );
-            let (idents, lifecycles) = tokio::join!(
+            let (idents, lifecycles, changes) = tokio::join!(
                 ident_repo.list_by_ids(&canonical),
                 lifecycle_repo.list_active_by_slots(&canonical),
+                lifecycle_repo.owner_changes_by_slot(&canonical),
             );
-            let (idents, lifecycles) = match (idents, lifecycles) {
-                (Ok(i), Ok(l)) => (i, l),
-                (Err(e), _) | (_, Err(e)) => {
+            let (idents, lifecycles, changes) = match (idents, lifecycles, changes) {
+                (Ok(i), Ok(l), Ok(c)) => (i, l, c),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     tracing::warn!(error = %e, "[gemini] slot batch read failed");
                     return None;
                 }
@@ -934,13 +960,15 @@ impl SlotSync for GeminiSlotSync {
             let mut batch = SlotReadBatch {
                 identities: HashMap::new(),
                 lifecycles: HashMap::new(),
+                billing_restarted: Default::default(),
                 format_lifecycle: |row, now| {
                     vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
                         row, now as f64,
                     )
                 },
-                queries: 2,
+                queries: 3,
             };
+            let owners = self.owners.read().clone();
             for (id, slot_id) in env_ids.iter().zip(&canonical) {
                 // Exact `slot_id` match, as the per-row `get` was (the batch also keys raw ids).
                 if let Some(v) = idents
@@ -950,8 +978,15 @@ impl SlotSync for GeminiSlotSync {
                 {
                     batch.identities.insert(id.clone(), v);
                 }
-                if let Some(v) = lifecycles
-                    .get(slot_id)
+                let row = lifecycles.get(slot_id);
+                let foreign = row.is_some_and(|r| {
+                    owned_by_another(r.owner_user_id.as_deref(), owner_of(&owners, id))
+                });
+                if foreign || changes.contains_key(slot_id) {
+                    batch.billing_restarted.insert(id.clone());
+                }
+                if let Some(v) = row
+                    .filter(|_| !foreign)
                     .and_then(|r| serde_json::to_value(r).ok())
                 {
                     batch.lifecycles.insert(id.clone(), v);
@@ -978,6 +1013,7 @@ impl SlotSync for GeminiSlotSync {
     fn lifecycle_summary(&self, env_id: &str) -> Option<Value> {
         let canonical = canonical_gemini_slot_id(env_id);
         let store = self.store.clone();
+        let owner = owner_of(&self.owners.read(), env_id).map(str::to_owned);
         let now = vm2_jscompat::time::now_millis();
         block_on_cp(async move {
             let row = store
@@ -985,10 +1021,33 @@ impl SlotSync for GeminiSlotSync {
                 .get_active_by_slot(&canonical)
                 .await
                 .ok()??;
+            if owned_by_another(row.owner_user_id.as_deref(), owner.as_deref()) {
+                return None;
+            }
             let raw = serde_json::to_value(row).ok()?;
             vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(&raw, now)
         })
         .flatten()
+    }
+
+    fn billing_restarted(&self, env_id: &str) -> bool {
+        let slot = [canonical_gemini_slot_id(env_id)];
+        let store = self.store.clone();
+        let owner = owner_of(&self.owners.read(), env_id).map(str::to_owned);
+        block_on_cp(async move {
+            let repo = store.credential_lifecycles();
+            // An unanswered question must not show another tenant's spend.
+            let (Ok(changes), Ok(row)) = tokio::join!(
+                repo.owner_changes_by_slot(&slot),
+                repo.get_active_by_slot(&slot[0]),
+            ) else {
+                return true;
+            };
+            !changes.is_empty()
+                || row
+                    .is_some_and(|r| owned_by_another(r.owner_user_id.as_deref(), owner.as_deref()))
+        })
+        .unwrap_or(false)
     }
 
     fn lifecycle_event(&self, event: Value) {
@@ -1192,9 +1251,21 @@ impl EnvCatalog for GeminiEnvCatalog {
                 .map(|c| c.public_id)
                 .collect()
         });
+        // Blocked upstream ids are dropped by the collapse itself.
+        let probed = env
+            .get("call_models")
+            .and_then(Value::as_array)
+            .map_or(raw_models, |_| extract("call_models"));
+        let testable =
+            vm2_catalog::gemini_policy::catalog::collapse_antigravity_models(&probed, &idx)
+                .into_iter()
+                .map(|c| c.public_id)
+                .filter(|id| vm2_catalog::gemini::is_syncable(id))
+                .collect();
         let model_efforts = vm2_catalog::gemini_policy::loopback::env_model_efforts(&policy, env);
         ModelProjection {
             raw_enabled,
+            testable,
             visible,
             call_visible,
             model_efforts,
@@ -1743,6 +1814,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         store: i.store.clone(),
         gateway_store: Arc::clone(&i.gateway_store),
         cache: Arc::clone(&owners_cache),
+        changes: Arc::clone(&i.slots.owner_changes),
     }));
     deps.scheduler = Arc::new(DispatchSchedulerView {
         engine: Arc::clone(&i.engine),
@@ -1752,6 +1824,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.slot_sync = Arc::new(GeminiSlotSync {
         store: i.store.clone(),
         tracker: Arc::clone(&i.slots.tracker),
+        owners: Arc::clone(&owners_cache),
     });
     deps.catalog = Arc::new(GeminiEnvCatalog {
         policy: Arc::clone(&i.policy_store.gemini),
@@ -2897,6 +2970,48 @@ mod tests {
         let restriction = environment_restriction_of(Some(&locked), 2_000);
         assert_eq!(restriction["restriction"]["reason"], "VALIDATION_REQUIRED");
         assert_eq!(restriction["restriction"]["until"], 4000);
+    }
+
+    #[test]
+    fn policy_switch_never_changes_which_models_an_account_is_tested_with() {
+        use vm2_gemini_admin::testchat::{PolicyTestChatModels, TestChatModels};
+        let env = json!({"models": [
+            "gemini-4-neon-low", "gemini-3.8-flash-high", "gemini-9-unseen", "tab_flash",
+        ]});
+        let project = |policy: &vm2_catalog::gemini_policy::policy::ModelPolicy| {
+            GeminiEnvCatalog {
+                policy: Arc::new(vm2_catalog::Live::new(policy.clone())),
+            }
+            .project_models(&env)
+        };
+        let seed = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+        let mut off = seed.clone();
+        off.allow_third_party_models = false;
+        for row in &mut off.rows {
+            row.enabled = false;
+        }
+        let expected = ["gemini-4-neon", "gemini-3.8-flash", "gemini-9-unseen"];
+        assert_eq!(project(&seed).testable, expected);
+        let disabled = project(&off);
+        assert_eq!(disabled.testable, expected);
+        assert!(disabled.visible.is_empty());
+
+        let off = Arc::new(off);
+        let models = PolicyTestChatModels {
+            policy: Arc::new(move || off.clone()),
+        };
+        assert_eq!(
+            models.resolve("gemini-3.8-flash", None, false, &env, &Value::Null),
+            Some(("gemini-3.8-flash".into(), Some("high".into())))
+        );
+        for id in expected {
+            assert!(
+                models
+                    .resolve(id, None, false, &env, &Value::Null)
+                    .is_some(),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]

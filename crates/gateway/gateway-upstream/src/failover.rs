@@ -15,6 +15,8 @@ use crate::quota_headers::{
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
+use gateway_platform::gemini_native::normalize_gemini_model_and_effort;
+use gateway_platform::google_interactions::resolve_google_ai_plan_model;
 use gateway_proto::{CacheTtl, ClaudeCodeSpec, SpecRegistry, SseMode, global_spec_registry};
 use gateway_risk::PreDispatchGate;
 use gateway_store::{
@@ -118,7 +120,7 @@ impl Default for FailoverConfig {
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
             keep_session_home: false,
-            signature_repair: false,
+            signature_repair: true,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
             cancel_drain_timeout_ms: DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
@@ -448,9 +450,14 @@ impl AnthropicSanitizerConfigCache {
     }
 }
 
+/// `true` when the administrator switched off the Gemini model a caller asked for, in any spelling.
+pub type GeminiModelDisabled = dyn Fn(&str) -> bool + Send + Sync;
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
+    /// The panel's model policy. Unset (no control plane) = nothing is switched off.
+    pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -482,6 +489,132 @@ pub struct FailoverRunner {
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
+}
+
+/// The account's kernel refuses longer model names. The switch is not asked about them: reading one
+/// takes it time in proportion to its length.
+const MAX_GOOGLE_MODEL_NAME: usize = 128;
+
+/// Old names the account's kernel turns into another model and the switch does not know, or knows
+/// only without a tier suffix (`nano-banana-3`). Copied from `normalize_known_base_alias` in
+/// `src/models.rs` of `antigravity-cli-proxy`, without the renames the switch reads by itself.
+/// A rename added there has to be added here, or the old name reaches a model that is switched off.
+const KERNEL_RENAMED_MODELS: [(&str, &str); 8] = [
+    ("nano-banana-2", "gemini-3.1-flash-image"),
+    ("nano-banana-3", "gemini-nano-banana-3"),
+    ("nano-banana-3-preview", "gemini-nano-banana-3"),
+    ("claude-4-6-opus", "claude-opus-4-6"),
+    ("claude-4-6-sonnet", "claude-sonnet-4-6"),
+    ("claude-4-5-sonnet", "claude-sonnet-4-5"),
+    ("claude-4-5-haiku", "claude-haiku-4-5"),
+    ("claude-5-5-opus", "claude-opus-5-5"),
+];
+
+/// The model the kernel makes of an old name, and the tier suffix the name carried. Same order as
+/// the kernel's `parse_model_spec`; the caller has taken off what comes before the tier.
+fn kernel_renamed_model(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let lower = name.to_ascii_lowercase();
+    let mut base = lower.strip_prefix("ag-").unwrap_or(&lower).to_owned();
+    // `claude-4.6-opus`. The kernel looks at dots between digits only; no model has one elsewhere.
+    if base.starts_with("claude-") {
+        base = base.replace('.', "-");
+    }
+    let renamed = |base: &str| {
+        KERNEL_RENAMED_MODELS
+            .iter()
+            .find(|(old, _)| *old == base)
+            .map(|(_, new)| *new)
+    };
+    if let Some(model) = renamed(&base) {
+        return Some((model, None));
+    }
+    [
+        "extra-high",
+        "minimal",
+        "medium",
+        "xhigh",
+        "high",
+        "low",
+        "max",
+    ]
+    .into_iter()
+    .find_map(|tier| {
+        let base = base.strip_suffix(tier)?.strip_suffix('-')?;
+        Some((renamed(base)?, Some(tier)))
+    })
+}
+
+/// An old name in parentheses form under the kernel's name for it, parentheses as written. The switch
+/// reads `(auto)` as a tier, which the sender's normalization does not pass on.
+fn renamed_with_parentheses(name: &str) -> Option<String> {
+    fn without_1m(name: &str) -> &str {
+        let name = name.trim();
+        name.strip_suffix("[1m]")
+            .or_else(|| name.strip_suffix("[1M]"))
+            .unwrap_or(name)
+            .trim()
+    }
+    let name = without_1m(name);
+    let (stem, parentheses) = name.split_at(name.rfind('(')?);
+    let stem = without_1m(stem);
+    let stem = stem
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("anti-"))
+        .map_or(stem, |_| &stem[5..]);
+    let (model, _) = kernel_renamed_model(stem)?;
+    Some(format!("{model}{parentheses}"))
+}
+
+/// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
+/// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
+/// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
+fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) -> bool {
+    // All the switch reads of a path. Taken here so that a long path costs it nothing.
+    fn last_segment(name: &str) -> &str {
+        let name = name.trim();
+        name.split('/')
+            .rfind(|part| !part.is_empty())
+            .unwrap_or(name)
+            .trim()
+    }
+    let mut name = model.to_owned();
+    let mut effort: Option<String> = None;
+    for _ in 0..8 {
+        let segment = last_segment(&name);
+        let ask = |name: &str, effort: Option<&str>| match effort {
+            Some(effort) => disabled(&format!("{name}({effort})")),
+            None => disabled(name),
+        };
+        let asked = segment.len() <= MAX_GOOGLE_MODEL_NAME
+            && (ask(segment, effort.as_deref())
+                || kernel_renamed_model(segment)
+                    .is_some_and(|(model, tier)| ask(model, effort.as_deref().or(tier)))
+                || renamed_with_parentheses(segment).is_some_and(|name| disabled(&name)));
+        if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
+            return true;
+        }
+        let (mut next, implied) = normalize_gemini_model_and_effort(&name);
+        // `auto` is no tier of its own: the switch would read it as `medium`.
+        effort = effort.or(implied.filter(|e| e != "auto"));
+        if next == name {
+            // The account's kernel drops these too when the gateway leaves them in place.
+            let lower = name.to_ascii_lowercase();
+            let Some(end) = lower
+                .strip_suffix(')')
+                .and_then(|s| s.rfind('('))
+                .or_else(|| lower.strip_suffix("-latest").map(str::len))
+                .or_else(|| lower.strip_suffix("-thinking").map(str::len))
+            else {
+                return false;
+            };
+            next = name[..end].trim().to_owned();
+        }
+        name = next;
+        if last_segment(&name).len() > MAX_GOOGLE_MODEL_NAME {
+            return false;
+        }
+    }
+    false
 }
 
 impl FailoverRunner {
@@ -538,6 +671,7 @@ impl FailoverRunner {
         ));
         Self {
             live_probe: std::sync::OnceLock::new(),
+            gemini_model_disabled: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
             auth_store,
@@ -1146,6 +1280,28 @@ impl FailoverRunner {
         &self.auth_store
     }
 
+    /// The answer for a Gemini model the administrator switched off, to be given before any Google
+    /// account is picked. The panel's own model tests pass: they decide whether an account can be
+    /// scheduled at all.
+    pub fn gemini_model_disabled_error(
+        &self,
+        model: &str,
+    ) -> Option<gateway_ir::CanonicalStreamError> {
+        let disabled = self.gemini_model_disabled.get()?;
+        if !reaches_disabled_gemini_model(model, disabled.as_ref())
+            || crate::GEMINI_MODEL_TEST.try_with(|_| ()).is_ok()
+        {
+            return None;
+        }
+        Some(gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("model_disabled"),
+            message: format!("Model '{model}' has been disabled by the administrator"),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        })
+    }
+
     pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {
         &self.fleet_store
     }
@@ -1490,20 +1646,20 @@ mod keep_session_home_tests {
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
-        assert!(!base.signature_repair);
+        assert!(base.signature_repair);
         assert_eq!(base.home_slot_busy_retry_ms, 2_000);
         assert_eq!(base.home_slot_busy_max_wait_ms, 0);
 
         let resolved = base.resolve_with_routing(&serde_json::json!({
             "failover": {
                 "keep_session_home": true,
-                "signature_repair": true,
+                "signature_repair": false,
                 "home_slot_busy_retry_ms": 250,
                 "home_slot_busy_max_wait_ms": 4500
             }
         }));
         assert!(resolved.keep_session_home);
-        assert!(resolved.signature_repair);
+        assert!(!resolved.signature_repair);
         assert_eq!(resolved.home_slot_busy_retry_ms, 250);
         assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
     }

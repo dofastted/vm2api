@@ -71,6 +71,9 @@ pub struct ListInputs {
     pub slot_identities: Option<HashMap<String, Value>>,
     /// `lifecycleTracker.prefetchSlotLifecycleSummariesAsync`; `None` = no tracker (field omitted).
     pub lifecycles: Option<HashMap<String, Value>>,
+    /// Slots that changed tenants with their account unchanged: only their current lifecycle
+    /// counts, archived account totals include the previous tenant's spend.
+    pub billing_restarted: std::collections::HashSet<String>,
     /// `dailySessionGate.statusForVm(vm, now)` results by vm id (`None` = no live gate).
     pub daily_sessions: Option<HashMap<String, Value>>,
     /// Kernel watchdog faults (`kernelFaults`) by vm id.
@@ -2347,6 +2350,12 @@ pub fn enrich_vm_with(
     }
     if let Some(h) = &ex.history {
         o.set("credential_history", h.clone());
+    }
+    if i.billing_restarted.contains(&vid) {
+        o.set("billing_restarted", true).set(
+            "lifetime_usage",
+            json!({ "cost": 0, "tokens": 0, "requests": 0 }),
+        );
     }
     if let Some(lc) = &cred_lifecycle {
         if truthy(Some(lc)) {
