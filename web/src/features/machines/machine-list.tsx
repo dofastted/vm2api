@@ -1,19 +1,27 @@
-import { Loader2, Play, Power, X } from 'lucide-react'
+import { useState } from 'react'
+import { ChevronDown, Play, Power } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { CopyChip } from '@/components/copy-chip'
 import { StatusMark } from '@/components/status-mark'
+import { GiB } from '@/features/cluster/model'
+import { adviceOf, type Part } from './guide'
 import { LeftBar } from './meter'
 import {
   bytes,
   cores,
   isBroken,
+  left,
+  lowLevel,
   machineTone,
+  nameOf,
   sourceOf,
   sshCommand,
-  uptime,
+  type Amount,
   type Host,
 } from './model'
+import { Working } from './parts'
+import { at, LOOPBACK, parsePorts } from './ports'
 import type { Machine, MachineJob, MachineKind, MachineUsage } from './queries'
 
 export type Row = {
@@ -21,15 +29,16 @@ export type Row = {
   machine: Machine
   job: MachineJob | undefined
   usage: MachineUsage | null | undefined
-  /** 从外面访问这台宿主机的地址。 */
-  address: string
   /** 列表没能刷新、显示的是旧数据时的原因。 */
   outdated: string | null
 }
 
-// 多出来的宽度按比例分给每一列，不堆在某一列上。
-const COLS =
-  '@4xl/list:grid-cols-[minmax(0,2.4fr)_minmax(0,1.3fr)_minmax(0,1.5fr)_minmax(0,1.5fr)_minmax(0,2.2fr)_auto]'
+export type RowActions = {
+  onOpen: (row: Row, part?: Part) => void
+  onStart: (row: Row) => void
+  onStop: (row: Row) => void
+  onDelete: (row: Row) => void
+}
 
 export function KindTag({ kind }: { kind: MachineKind }) {
   return (
@@ -46,7 +55,7 @@ export function KindTag({ kind }: { kind: MachineKind }) {
 }
 
 /** 一项用量：设了上限显示还剩多少，没设或读不到上限只显示用了多少。 */
-export function UsageCell({
+function UsageCell({
   label,
   limit,
   unread,
@@ -86,10 +95,10 @@ export function UsageCell({
   const sub = !running ? '没在运行' : limit ? `上限 ${format(limit)}` : noLimit
   return (
     <div className='min-w-0'>
-      <p className='text-xs text-muted-foreground @4xl/list:sr-only'>{label}</p>
+      <p className='text-xs text-muted-foreground'>{label}</p>
       <p
         className={cn(
-          'truncate text-sm tabular-nums',
+          'text-sm tabular-nums',
           known ? 'font-medium' : 'text-muted-foreground'
         )}
       >
@@ -99,181 +108,406 @@ export function UsageCell({
         <LeftBar
           amount={{ total: limit, used: used ?? null }}
           color={color}
-          className='mt-1 max-w-40'
+          className='mt-1'
         />
       ) : null}
-      <p className='mt-0.5 truncate text-xs text-muted-foreground tabular-nums'>
-        {sub}
-      </p>
+      <p className='mt-0.5 text-xs text-muted-foreground tabular-nums'>{sub}</p>
     </div>
   )
 }
 
-/** 一台机器的内存。KVM 的剩余只认虚拟机自己报的数。 */
-export function MemoryCell({ row }: { row: Row }) {
+/** 一台机器的 CPU 和内存。KVM 的内存剩余只认虚拟机自己报的数。 */
+export function UsagePair({
+  row,
+  className,
+}: {
+  row: Row
+  className?: string
+}) {
   const { machine: m, usage } = row
   const kvm = m.kind === 'kvm'
   const free = usage?.free
+  const running = m.state === 'running'
   return (
-    <UsageCell
-      label='内存'
-      limit={m.memory}
-      unread={!m.inspected}
-      used={
-        usage === undefined
-          ? undefined
-          : !kvm
-            ? (usage?.memory ?? null)
-            : free != null && m.memory
-              ? m.memory - free
-              : null
-      }
-      onHost={kvm ? usage?.memory : null}
-      running={m.state === 'running'}
-      color='var(--m-mem)'
-      format={bytes}
-    />
-  )
-}
-
-function Ports({ ports }: { ports: string[] | null }) {
-  if (!ports) return <p className='text-sm text-muted-foreground'>读不到</p>
-  if (!ports.length) {
-    return <p className='text-sm text-muted-foreground'>没开端口</p>
-  }
-  return (
-    <ul className='space-y-0.5 text-sm tabular-nums'>
-      {ports.slice(0, 2).map((p) => {
-        const [host, container] = [
-          p.slice(0, p.lastIndexOf(':')),
-          p.slice(p.lastIndexOf(':') + 1),
-        ]
-        return (
-          <li key={p} className='truncate' title={p}>
-            {host}
-            <span className='text-muted-foreground'>
-              {' '}
-              → {container.replace('/tcp', '')}
-            </span>
-          </li>
-        )
-      })}
-      {ports.length > 2 ? (
-        <li className='text-xs text-muted-foreground'>
-          还有 {ports.length - 2} 个
-        </li>
-      ) : null}
-    </ul>
-  )
-}
-
-function MachineRow({
-  row,
-  showHost,
-  onOpen,
-  onStart,
-  onStop,
-}: {
-  row: Row
-  showHost: boolean
-  onOpen: () => void
-  onStart: () => void
-  onStop: () => void
-}) {
-  const { machine: m, job, usage, host } = row
-  const ssh = sshCommand(m, usage, row.address)
-  const name = m.name || m.id.slice(0, 12)
-  // 反复重启的机器也要能关掉。
-  const up = m.state === 'running' || m.state === 'restarting'
-  const busy = job?.status === 'running'
-  const since = uptime(m.started_at)
-  return (
-    <li
+    <div
       className={cn(
-        'relative grid grid-cols-2 gap-x-4 gap-y-3 px-4 py-3.5 transition-colors hover:bg-muted/40 @4xl/list:items-center @4xl/list:gap-x-6',
-        COLS
+        'grid grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] gap-3',
+        className
       )}
     >
-      <div className='col-span-2 min-w-0 pe-24 @4xl/list:col-span-1 @4xl/list:pe-0'>
-        <div className='flex min-w-0 items-center gap-2'>
-          <button
-            type='button'
-            onClick={onOpen}
-            className='truncate rounded-sm text-start text-sm font-semibold outline-none after:absolute after:inset-0 hover:underline focus-visible:ring-2 focus-visible:ring-ring'
-          >
-            {name}
-          </button>
-          <KindTag kind={m.kind} />
-        </div>
-        <p
-          className='mt-0.5 truncate text-xs text-muted-foreground'
-          title={sourceOf(m)}
-        >
-          {sourceOf(m)}
-          {m.disk_gb ? ` · ${m.disk_gb} GB 磁盘` : ''}
-          {showHost ? ` · ${host.name}` : ''}
-        </p>
-      </div>
-
-      <div className='col-span-2 flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 @4xl/list:col-span-1 @4xl/list:block'>
-        {busy ? (
-          <p className='flex items-center gap-1.5 text-sm text-[color:var(--select-fg)]'>
-            <Loader2
-              className='size-3.5 shrink-0 animate-spin motion-reduce:animate-none'
-              aria-hidden='true'
-            />
-            <span className='truncate'>{job.step}</span>
-          </p>
-        ) : (
-          <StatusMark tone={machineTone(m, usage)} className='text-sm' />
-        )}
-        {job?.status === 'failed' ? (
-          <p
-            className='truncate text-xs text-[color:var(--status-bad)]'
-            title={job.error ?? undefined}
-          >
-            上次操作失败，点开看原因
-          </p>
-        ) : job?.notice && !busy ? (
-          <p
-            className='truncate text-xs text-[color:var(--status-caution)]'
-            title={job.notice}
-          >
-            有一条提醒，点开看
-          </p>
-        ) : m.state === 'running' ? (
-          <p className='text-xs text-muted-foreground tabular-nums'>
-            {since === '刚开机' ? since : `已开机 ${since}`}
-          </p>
-        ) : null}
-      </div>
-
       <UsageCell
         label='CPU'
         limit={m.cpus}
         unread={!m.inspected}
         used={usage === undefined ? undefined : (usage?.cpu ?? null)}
-        running={m.state === 'running'}
+        running={running}
         color='var(--m-cpu)'
         format={cores}
       />
-      <MemoryCell row={row} />
+      <UsageCell
+        label='内存'
+        limit={m.memory}
+        unread={!m.inspected}
+        used={
+          usage === undefined
+            ? undefined
+            : !kvm
+              ? (usage?.memory ?? null)
+              : free != null && m.memory
+                ? m.memory - free
+                : null
+        }
+        onHost={kvm ? usage?.memory : null}
+        running={running}
+        color='var(--m-mem)'
+        format={bytes}
+      />
+    </div>
+  )
+}
 
-      <div className='col-span-2 min-w-0 space-y-1 @4xl/list:col-span-1'>
-        <p className='text-xs text-muted-foreground @4xl/list:sr-only'>
-          登录和端口
-        </p>
-        {ssh ? <CopyChip text={ssh} className='z-10' /> : null}
-        {ssh && !m.ports?.length ? null : <Ports ports={m.ports} />}
+const RESOURCE = {
+  cpu: {
+    label: 'CPU',
+    unit: 1,
+    text: '核',
+    color: 'var(--m-cpu)',
+    format: cores,
+  },
+  memory: {
+    label: '内存',
+    unit: GiB,
+    text: 'GB',
+    color: 'var(--m-mem)',
+    format: bytes,
+  },
+  disk: {
+    label: '磁盘',
+    unit: GiB,
+    text: 'GB',
+    color: 'var(--m-disk)',
+    format: bytes,
+  },
+}
+
+/** 宿主机一项资源还剩多少。`plain` 只有数字，用在新建时的「用满以后还剩」。 */
+export function Left({
+  what,
+  amount,
+  plain,
+}: {
+  what: keyof typeof RESOURCE
+  amount: Amount | null
+  plain?: boolean
+}) {
+  const { label, unit, text, color, format } = RESOURCE[what]
+  const n = amount ? left(amount, unit) : null
+  const low = amount ? lowLevel(amount) : null
+  const over = amount?.used != null && amount.used > amount.total
+  return (
+    <div className='min-w-0'>
+      <dt className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+        <span
+          aria-hidden='true'
+          className='size-2 rounded-[3px]'
+          style={{ background: color }}
+        />
+        {plain ? label : what === 'cpu' ? 'CPU 还剩' : `${label}还剩`}
+      </dt>
+      <dd>
+        {plain && over ? (
+          <span className='text-lg font-semibold text-[color:var(--status-bad)]'>
+            不够
+          </span>
+        ) : (
+          <span className='flex items-baseline gap-1 whitespace-nowrap'>
+            <span
+              className={cn(
+                'leading-tight font-semibold tracking-tight tabular-nums',
+                plain ? 'text-2xl' : 'text-[1.625rem] @5xl/content:text-4xl'
+              )}
+              style={{
+                color:
+                  low && !plain
+                    ? `var(--status-${low === 'critical' ? 'bad' : 'caution'})`
+                    : 'var(--m-ink)',
+              }}
+            >
+              {n == null ? '—' : n >= 100 ? Math.floor(n) : n.toFixed(1)}
+            </span>
+            <span
+              className={cn(
+                'text-muted-foreground',
+                plain ? 'text-xs' : 'text-sm'
+              )}
+            >
+              {text}
+            </span>
+          </span>
+        )}
+        {plain ? null : (
+          <>
+            {amount ? (
+              <LeftBar amount={amount} color={color} className='mt-1.5 h-2' />
+            ) : null}
+            <span className='mt-1 block text-xs text-muted-foreground tabular-nums'>
+              {!amount
+                ? '读不到'
+                : amount.used == null
+                  ? `共 ${format(amount.total)}，已用读不到`
+                  : `共 ${format(amount.total)}`}
+            </span>
+          </>
+        )}
+      </dd>
+    </div>
+  )
+}
+
+const GO_TEXT = {
+  logs: '看日志',
+  size: '改大小',
+  delete: '删除',
+  info: '看详情',
+} as const
+
+/** 要处理的机器集中在最上面：一句话说清怎么了，右边就是该点的按钮。 */
+export function Attention({
+  rows,
+  onOpen,
+  onDelete,
+}: { rows: Row[] } & Pick<RowActions, 'onOpen' | 'onDelete'>) {
+  const [all, setAll] = useState(false)
+  const list = rows
+    .flatMap((row) => {
+      const advice = adviceOf(row)
+      return advice ? [{ row, advice }] : []
+    })
+    .sort(
+      (a, b) =>
+        Number(b.advice.level === 'bad') - Number(a.advice.level === 'bad')
+    )
+  if (!list.length) return null
+  // 多于 4 台时先列最要紧的 3 台，免得把下面的剩余量挤出第一屏。
+  const shown = all || list.length <= 4 ? list : list.slice(0, 3)
+  return (
+    <section
+      aria-labelledby='machines-attention'
+      className='rounded-xl border bg-card'
+    >
+      <h2
+        id='machines-attention'
+        className='px-4 pt-3.5 pb-1 text-sm font-semibold'
+      >
+        要处理 {list.length} 台
+      </h2>
+      <ul className='divide-y px-4'>
+        {shown.map(({ row, advice: { level, text, go } }) => (
+          <li
+            key={row.machine.id}
+            className='flex min-w-0 items-center gap-4 py-2.5'
+          >
+            <div className='min-w-0 flex-1 @3xl/content:grid @3xl/content:grid-cols-[minmax(0,14rem)_1fr] @3xl/content:items-baseline @3xl/content:gap-4'>
+              <p className='truncate text-sm font-medium'>
+                {nameOf(row.machine)}{' '}
+                <span className='font-normal text-muted-foreground'>
+                  {row.host.name}
+                </span>
+              </p>
+              <StatusMark
+                tone={{ key: level, cls: level, text, label: text }}
+                className='mt-0.5 min-w-0 shrink items-baseline text-sm break-words whitespace-normal'
+              />
+            </div>
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() =>
+                go === 'delete' ? onDelete(row) : onOpen(row, go)
+              }
+              aria-label={`${GO_TEXT[go]} ${nameOf(row.machine)}`}
+            >
+              {GO_TEXT[go]}
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {shown.length < list.length ? (
+        <Button
+          variant='ghost'
+          size='sm'
+          className='mx-2 mb-2 text-muted-foreground'
+          onClick={() => setAll(true)}
+        >
+          <ChevronDown aria-hidden='true' />
+          再看 {list.length - shown.length} 台
+        </Button>
+      ) : null}
+    </section>
+  )
+}
+
+/** 一台宿主机一块：一边是还剩多少，一边是上面的机器。 */
+export function HostBand({
+  host,
+  rows,
+  loading,
+  error,
+  ...actions
+}: {
+  host: Host
+  rows: Row[]
+  loading: boolean
+  /** 列表读不到的原因；有旧数据时继续显示旧的。 */
+  error: string | null
+} & RowActions) {
+  if (host.blocked && !rows.length) {
+    return (
+      <section
+        id={`jump-${host.id}`}
+        className='rounded-xl border bg-card px-4 py-3 text-sm'
+      >
+        <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1'>
+          <h2 className='font-semibold'>{host.name}</h2>
+          <span className='text-muted-foreground'>{host.address}</span>
+          <span className='min-w-0 break-words text-[color:var(--status-warn)]'>
+            {host.blocked}
+          </span>
+        </div>
+      </section>
+    )
+  }
+  const up = (r: Row) => ['running', 'restarting'].includes(r.machine.state)
+  const sorted = [...rows].sort((a, b) => Number(up(b)) - Number(up(a)))
+  return (
+    <section
+      id={`jump-${host.id}`}
+      aria-label={host.name}
+      className='grid overflow-hidden rounded-xl border border-[var(--m-line)] bg-card @5xl/content:grid-cols-[17rem_minmax(0,1fr)] @7xl/content:grid-cols-[20rem_minmax(0,1fr)]'
+    >
+      <div className='min-w-0 border-b border-[var(--m-line)] bg-[var(--m-host)] p-4 @5xl/content:border-e @5xl/content:border-b-0 @5xl/content:p-5'>
+        <div className='flex min-w-0 items-baseline gap-2'>
+          <h2 className='truncate text-base font-semibold'>{host.name}</h2>
+          <span className='truncate text-xs text-muted-foreground'>
+            {host.address}
+          </span>
+          {loading || (error && !rows.length) ? null : (
+            <span className='ms-auto shrink-0 text-xs text-muted-foreground tabular-nums'>
+              {rows.length} 台
+            </span>
+          )}
+        </div>
+        {host.blocked ? (
+          <p className='mt-2 text-sm break-words text-[color:var(--status-warn)]'>
+            {host.blocked}
+          </p>
+        ) : null}
+        {error ? (
+          <p role='alert' className='mt-2 text-sm break-words text-destructive'>
+            读不到这里的机器：{error}
+            {rows.length ? '。现在显示的是上一次读到的，可能不准。' : ''}
+          </p>
+        ) : null}
+        <dl className='mt-3 grid grid-cols-3 gap-3 @5xl/content:mt-4 @5xl/content:grid-cols-1 @5xl/content:gap-4'>
+          <Left what='cpu' amount={host.cpu} />
+          <Left what='memory' amount={host.memory} />
+          <Left what='disk' amount={host.disk} />
+        </dl>
       </div>
+      {/* 格子之间共用一条线：每格画右边和下边，多出来的一圈被外框裁掉。 */}
+      <ul
+        id={`jump-${host.id}-list`}
+        aria-label={`${host.name}上的机器`}
+        className='-me-px -mb-px grid [grid-template-columns:repeat(auto-fill,minmax(min(100%,17.5rem),1fr))]'
+      >
+        {sorted.map((row) => (
+          <Tile key={row.machine.id} row={row} {...actions} />
+        ))}
+        {rows.length || error ? null : (
+          <li className='p-5 text-sm text-muted-foreground'>
+            {loading ? '正在读取…' : '这里还没有机器。'}
+          </li>
+        )}
+      </ul>
+    </section>
+  )
+}
 
-      <div className='absolute top-3 right-3 z-10 @4xl/list:static'>
+/** 从哪里访问：能登录的给登录命令，否则给第一个端口。 */
+function Access({ row }: { row: Row }) {
+  const { machine: m, usage, host } = row
+  const ssh = sshCommand(m, usage, host.address)
+  const muted = 'min-w-0 text-xs break-all text-muted-foreground'
+  if (ssh) return <CopyChip text={ssh} className='z-10 self-start' />
+  if (!m.ports) return <p className={muted}>端口读不到</p>
+  const more = m.ports.length > 1 ? `，共 ${m.ports.length} 个端口` : ''
+  const [first] = parsePorts(m.ports)
+  if (first) {
+    return (
+      <div className='flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1'>
+        <CopyChip
+          text={at(first.ip || host.address, first.host)}
+          className='z-10'
+        />
+        <span className={muted}>
+          {first.ip === LOOPBACK ? '仅宿主机' : `→ ${first.guest}`}
+          {first.proto === 'udp' ? ' UDP' : ''}
+          {more}
+        </span>
+      </div>
+    )
+  }
+  if (m.ports.length) {
+    return (
+      <p className={muted}>
+        {m.ports[0]}
+        {more}
+      </p>
+    )
+  }
+  return m.kind === 'docker' ? <p className={muted}>没开端口</p> : null
+}
+
+function Tile({
+  row,
+  onOpen,
+  onStart,
+  onStop,
+}: { row: Row } & Omit<RowActions, 'onDelete'>) {
+  const { machine: m, job, usage } = row
+  const name = nameOf(m)
+  // 反复重启的机器也要能关掉。
+  const up = m.state === 'running' || m.state === 'restarting'
+  const busy = job?.status === 'running'
+  const source = `${sourceOf(m)}${m.disk_gb ? ` · ${m.disk_gb} GB` : ''}`
+  return (
+    <li className='relative flex min-w-0 flex-col gap-3 border-e border-b p-4 transition-colors hover:bg-muted/40'>
+      <div className='flex min-w-0 items-start gap-2'>
+        <div className='min-w-0 flex-1'>
+          <button
+            type='button'
+            onClick={() => onOpen(row)}
+            className='block max-w-full truncate rounded-sm text-start text-sm font-semibold outline-none after:absolute after:inset-0 hover:underline focus-visible:ring-2 focus-visible:ring-ring'
+          >
+            {name}
+          </button>
+          <p className='mt-1 flex min-w-0 items-center gap-1.5'>
+            <KindTag kind={m.kind} />
+            <span
+              className='truncate text-xs text-muted-foreground'
+              title={source}
+            >
+              {source}
+            </span>
+          </p>
+        </div>
         {up ? (
           <Button
             size='sm'
             variant='outline'
+            className='z-10'
             disabled={busy}
-            onClick={onStop}
+            onClick={() => onStop(row)}
             aria-label={`关机 ${name}`}
           >
             <Power aria-hidden='true' />
@@ -283,8 +517,9 @@ function MachineRow({
           <Button
             size='sm'
             variant='outline'
+            className='z-10'
             disabled={busy}
-            onClick={onStart}
+            onClick={() => onStart(row)}
             aria-label={`开机 ${name}`}
           >
             <Play aria-hidden='true' />
@@ -292,111 +527,17 @@ function MachineRow({
           </Button>
         )}
       </div>
-    </li>
-  )
-}
-
-/** 正在创建或创建失败的：还没有机器，先占一行。 */
-function CreateRow({
-  job,
-  onDismiss,
-}: {
-  job: MachineJob
-  onDismiss: () => void
-}) {
-  const failed = job.status === 'failed'
-  return (
-    <li className='flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3.5'>
-      <span className='flex min-w-0 items-center gap-2'>
-        <span className='truncate text-sm font-semibold'>{job.name}</span>
-        <KindTag kind={job.kind} />
-      </span>
-      {failed ? (
-        <span className='min-w-0 flex-1 basis-64 text-sm break-words text-[color:var(--status-bad)]'>
-          创建失败：{job.error}
-        </span>
+      {busy ? (
+        <Working>{job.step}</Working>
       ) : (
-        <span className='flex min-w-0 flex-1 basis-64 items-center gap-1.5 text-sm text-[color:var(--select-fg)]'>
-          <Loader2
-            className='size-3.5 shrink-0 animate-spin motion-reduce:animate-none'
-            aria-hidden='true'
-          />
-          <span className='min-w-0 break-words'>{job.step}</span>
-        </span>
+        <StatusMark tone={machineTone(m, usage)} className='text-sm' />
       )}
-      {failed ? (
-        <Button
-          size='sm'
-          variant='ghost'
-          onClick={onDismiss}
-          aria-label={`清掉 ${job.name} 的失败记录`}
-        >
-          <X aria-hidden='true' />
-          清掉
-        </Button>
+      {m.state === 'running' ? (
+        <>
+          <UsagePair row={row} />
+          <Access row={row} />
+        </>
       ) : null}
     </li>
-  )
-}
-
-export function MachineList({
-  rows,
-  creating,
-  showHost,
-  onOpen,
-  onStart,
-  onStop,
-  onDismiss,
-}: {
-  rows: Row[]
-  creating: { host: string; job: MachineJob }[]
-  showHost: boolean
-  onOpen: (row: Row) => void
-  onStart: (row: Row) => void
-  onStop: (row: Row) => void
-  onDismiss: (host: string, job: MachineJob) => void
-}) {
-  return (
-    <div className='@container/list overflow-hidden rounded-xl border bg-card'>
-      <div
-        aria-hidden='true'
-        className={cn(
-          'hidden gap-x-6 border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground @4xl/list:grid',
-          COLS
-        )}
-      >
-        <span>机器</span>
-        <span>状态</span>
-        <span>CPU</span>
-        <span>内存</span>
-        <span>登录和端口</span>
-        <span className='invisible h-0 overflow-hidden'>
-          {/* 占住操作列的宽度，表头才和内容对齐。 */}
-          <Button size='sm' variant='outline' tabIndex={-1}>
-            <Power />
-            关机
-          </Button>
-        </span>
-      </div>
-      <ul aria-label='机器' className='divide-y'>
-        {creating.map(({ host, job }) => (
-          <CreateRow
-            key={job.id}
-            job={job}
-            onDismiss={() => onDismiss(host, job)}
-          />
-        ))}
-        {rows.map((row) => (
-          <MachineRow
-            key={row.machine.id}
-            row={row}
-            showHost={showHost}
-            onOpen={() => onOpen(row)}
-            onStart={() => onStart(row)}
-            onStop={() => onStop(row)}
-          />
-        ))}
-      </ul>
-    </div>
   )
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Loader2, Play, Power, RotateCw, Trash2 } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -10,31 +10,24 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { CopyChip } from '@/components/copy-chip'
 import { StatusMark } from '@/components/status-mark'
-import { KindTag, MemoryCell, UsageCell, type Row } from './machine-list'
+import { adviceOf, guideOf, type Part } from './guide'
+import { KindTag, UsagePair, type Row } from './machine-list'
 import {
-  cores,
   draftOf,
   isBroken,
   machineTone,
+  nameOf,
+  RESTART,
   sizeOf,
   sizeProblem,
   sourceOf,
-  sshCommand,
   uptime,
   type Size,
 } from './model'
+import { Fold, HowTo } from './parts'
 import { machineLogsQueryOptions } from './queries'
 import { SizePicker } from './size-picker'
-
-const RESTART_TEXT: Record<string, string> = {
-  'unless-stopped': '自动重启（在页面上关机后除外）',
-  always: '总是自动重启',
-  'on-failure': '出错时重启',
-  no: '不自动重启',
-}
 
 function Logs({ host, id }: { host: string; id: string }) {
   const logs = useQuery(machineLogsQueryOptions(host, id))
@@ -122,29 +115,8 @@ export function Resize({
   )
 }
 
-/** 一台机器的全部信息和操作。居中弹出。 */
-export function DetailDialog({
-  row,
-  onClose,
-  onPower,
-  onResize,
-  onDelete,
-  onDismiss,
-}: {
-  row: Row
-  onClose: () => void
-  onPower: (action: 'start' | 'stop' | 'restart') => void
-  onResize: (size: Size) => void
-  onDelete: () => void
-  onDismiss: (jobId: string) => void
-}) {
-  const { machine: m, host, job, usage } = row
-  const running = m.state === 'running'
-  const up = running || m.state === 'restarting'
-  const busy = job?.status === 'running'
+function Facts({ row: { machine: m, host } }: { row: Row }) {
   const kvm = m.kind === 'kvm'
-  const broken = isBroken(m)
-  const ssh = sshCommand(m, usage, row.address)
   // 配置没读到时，空值不能说成「没有」。
   const read = (text: string) => (m.inspected ? text : '读不到')
   const facts: [string, string][] = [
@@ -156,10 +128,13 @@ export function DetailDialog({
         ][])
       : []),
     ['宿主机', `${host.name}（${host.address}）`],
-    ['开机时长', running ? uptime(m.started_at) : '没在运行'],
+    ['开机时长', m.state === 'running' ? uptime(m.started_at) : '没在运行'],
     ['创建时间', m.created_at ? new Date(m.created_at).toLocaleString() : '—'],
     ['端口', read(m.ports?.join('、') || '没开端口')],
-    ['重启策略', read(RESTART_TEXT[m.restart ?? ''] ?? '—')],
+    [
+      '重启策略',
+      read(RESTART.find((r) => r.value === m.restart)?.label ?? '—'),
+    ],
     ...(kvm
       ? []
       : ([['启动命令', read(m.command?.join(' ') || '镜像自带的')]] as [
@@ -169,13 +144,60 @@ export function DetailDialog({
     ['容器 ID', m.id.slice(0, 12)],
   ]
   return (
+    <dl className='grid gap-x-6 gap-y-3 sm:grid-cols-2'>
+      {facts.map(([k, v]) => (
+        <div key={k} className='min-w-0'>
+          <dt className='text-xs text-muted-foreground'>{k}</dt>
+          <dd className='mt-0.5 text-sm break-words tabular-nums'>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/** 一台机器的全部信息和操作，居中弹出：左边怎么用和几段能展开的内容，右边用量和操作。 */
+export function DetailDialog({
+  row,
+  part,
+  onClose,
+  onPower,
+  onResize,
+  onDelete,
+  onDismiss,
+}: {
+  row: Row
+  /** 打开时直接展开的那一段。 */
+  part?: Part
+  onClose: () => void
+  onPower: (action: 'start' | 'stop' | 'restart') => void
+  onResize: (size: Size) => void
+  onDelete: () => void
+  onDismiss: (jobId: string) => void
+}) {
+  const { machine: m, host, job, usage } = row
+  const running = m.state === 'running'
+  const up = running || m.state === 'restarting'
+  const busy = job?.status === 'running'
+  const broken = isBroken(m)
+  const show = part ?? (adviceOf(row)?.go === 'logs' ? 'logs' : undefined)
+  const target = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    // 从「看日志」「改大小」点进来的，直接滚到那一段。
+    target.current?.scrollIntoView({ block: 'nearest' })
+  }, [])
+  return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className='machines sm:max-w-2xl'>
+      <DialogContent
+        className='machines outline-none sm:max-w-4xl'
+        onOpenAutoFocus={(e) => {
+          // 默认会停在「重启」上，误按回车就弹确认；停在弹窗本身。
+          e.preventDefault()
+          ;(e.currentTarget as HTMLElement).focus()
+        }}
+      >
         <DialogHeader className='pe-8 text-start'>
           <DialogTitle className='flex min-w-0 flex-wrap items-center gap-2'>
-            <span className='min-w-0 break-all'>
-              {m.name || m.id.slice(0, 12)}
-            </span>
+            <span className='min-w-0 break-all'>{nameOf(m)}</span>
             <KindTag kind={m.kind} />
           </DialogTitle>
           <DialogDescription asChild>
@@ -229,109 +251,88 @@ export function DetailDialog({
           </Alert>
         ) : null}
 
-        <div className='flex flex-wrap gap-2'>
-          {up ? (
-            <>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={busy}
-                onClick={() => onPower('restart')}
-              >
-                <RotateCw aria-hidden='true' />
-                重启
-              </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={busy}
-                onClick={() => onPower('stop')}
-              >
-                <Power aria-hidden='true' />
-                关机
-              </Button>
-            </>
-          ) : broken ? null : (
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={busy}
-              onClick={() => onPower('start')}
-            >
-              <Play aria-hidden='true' />
-              开机
-            </Button>
-          )}
-          <Button
-            size='sm'
-            variant='destructive-outline'
-            className='ms-auto'
-            disabled={busy}
-            onClick={onDelete}
-          >
-            <Trash2 aria-hidden='true' />
-            删除
-          </Button>
-        </div>
-
-        <Tabs defaultValue='info' className='min-w-0'>
-          <TabsList>
-            <TabsTrigger value='info'>信息</TabsTrigger>
-            {broken ? null : (
-              <>
-                <TabsTrigger value='logs'>日志</TabsTrigger>
-                <TabsTrigger value='size'>改大小</TabsTrigger>
-              </>
-            )}
-          </TabsList>
-          <TabsContent value='info' className='space-y-4 pt-2'>
-            {kvm && running ? (
-              <div className='space-y-1.5'>
-                <p className='text-xs text-muted-foreground'>SSH 登录</p>
-                {ssh ? (
-                  <CopyChip text={ssh} className='text-sm' />
-                ) : (
-                  <p className='text-sm text-muted-foreground'>
-                    SSH 有响应后，这里会给出登录命令。
-                  </p>
-                )}
-              </div>
-            ) : null}
-            <div className='grid grid-cols-2 gap-4 rounded-lg border border-[var(--m-line)] bg-[var(--m-host)] p-4'>
-              <UsageCell
-                label='CPU'
-                limit={m.cpus}
-                unread={!m.inspected}
-                used={usage === undefined ? undefined : (usage?.cpu ?? null)}
-                running={running}
-                color='var(--m-cpu)'
-                format={cores}
-              />
-              <MemoryCell row={row} />
-            </div>
-            <dl className='grid gap-x-6 gap-y-3 sm:grid-cols-2'>
-              {facts.map(([k, v]) => (
-                <div key={k} className='min-w-0'>
-                  <dt className='text-xs text-muted-foreground'>{k}</dt>
-                  <dd className='mt-0.5 text-sm break-words tabular-nums'>
-                    {v}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </TabsContent>
-          <TabsContent value='logs' className='pt-2'>
-            <Logs host={host.id} id={m.id} />
-          </TabsContent>
-          <TabsContent value='size' className='pt-2'>
-            <Resize
-              key={`${m.cpus}-${m.memory}-${m.disk_gb}`}
+        <div className='grid min-w-0 gap-6 md:grid-cols-[minmax(0,1fr)_15rem]'>
+          <aside className='min-w-0 space-y-4 md:order-last'>
+            <UsagePair
               row={row}
-              busy={busy}
-              onResize={onResize}
+              className='rounded-lg border border-[var(--m-line)] bg-[var(--m-host)] p-4 md:grid-cols-1'
             />
-          </TabsContent>
-        </Tabs>
+            <div className='flex flex-wrap gap-2 *:flex-1 md:grid'>
+              {up ? (
+                <>
+                  <Button
+                    variant='outline'
+                    disabled={busy}
+                    onClick={() => onPower('restart')}
+                  >
+                    <RotateCw aria-hidden='true' />
+                    重启
+                  </Button>
+                  <Button
+                    variant='outline'
+                    disabled={busy}
+                    onClick={() => onPower('stop')}
+                  >
+                    <Power aria-hidden='true' />
+                    关机
+                  </Button>
+                </>
+              ) : broken ? null : (
+                <Button
+                  variant='outline'
+                  disabled={busy}
+                  onClick={() => onPower('start')}
+                >
+                  <Play aria-hidden='true' />
+                  开机
+                </Button>
+              )}
+              <Button
+                variant='destructive-outline'
+                disabled={busy}
+                onClick={onDelete}
+              >
+                <Trash2 aria-hidden='true' />
+                删除
+              </Button>
+            </div>
+          </aside>
+          <div className='min-w-0 space-y-4'>
+            {running ? (
+              <section className='space-y-4'>
+                <h3 className='text-sm font-semibold'>怎么用</h3>
+                <HowTo guide={guideOf(row)} />
+              </section>
+            ) : null}
+            <div className='divide-y border-y'>
+              {broken ? null : (
+                <>
+                  <div ref={part === 'logs' ? target : null}>
+                    <Fold title='日志' open={show === 'logs'}>
+                      <Logs host={host.id} id={m.id} />
+                    </Fold>
+                  </div>
+                  <div ref={part === 'size' ? target : null}>
+                    <Fold title='改大小' open={show === 'size'}>
+                      <Resize
+                        key={`${m.cpus}-${m.memory}-${m.disk_gb}`}
+                        row={row}
+                        busy={busy}
+                        onResize={onResize}
+                      />
+                    </Fold>
+                  </div>
+                </>
+              )}
+              <Fold
+                title='全部信息'
+                open={show === 'info' || (!running && !show)}
+              >
+                <Facts row={row} />
+              </Fold>
+            </div>
+          </div>
+        </div>
       </DialogContent>
     </Dialog>
   )
