@@ -9,6 +9,7 @@
 //!   `refusal_evidence_logs`, and legacy `<data>/request-logs/YYYY-MM-DD*` files;
 //! - Removes expired / over-budget evidence files and their `evidence_files` rows
 //!   (`routing.evidence`, the settings the panel shows);
+//! - Prunes expired scheduler sticky bindings after a grace period for pending renewals;
 //! - Registers Leader-gated `request-log-retention` job (15 s tick, 10 min interval).
 
 use serde_json::{Map, Value, json};
@@ -1126,6 +1127,18 @@ impl Retention {
         // After the request-log pass, which records the evidence references of active bans (Node
         // order); a failure there does not skip this.
         self.cleanup_evidence().await;
+        // The scheduler flushes renewals every second. Allow a full cleanup interval for retries.
+        let cutoff = self.store.now_ms() - CLEANUP_INTERVAL.as_millis() as i64;
+        match self
+            .store
+            .scheduler_pools()
+            .purge_expired_sticky_bindings(Some(cutoff))
+            .await
+        {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(deleted, "[scheduler] pruned expired sticky bindings"),
+            Err(e) => tracing::warn!(error = %e, "[scheduler] sticky binding cleanup failed"),
+        }
         out
     }
 
@@ -1448,6 +1461,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[tokio::test]
+    async fn pg_cleanup_prunes_expired_stickies_but_skips_pending_renewals() {
+        let Some(fx) = EvidenceFixture::new("stickies").await else {
+            return;
+        };
+        let mut c = fx.store.db().write().await.unwrap();
+        let now = fx.store.now_ms();
+        c.execute(
+            "INSERT INTO scheduler_sticky_bindings
+             (scope_kind, pool_id, model_family, identity_id, node_type, node_id,
+              bound_at_ms, last_seen_ms, expires_at_ms)
+             SELECT 'session', 'p', 'm', id, 'claude_vm', 'v', 1, 1, expires
+             FROM (VALUES ('expired', 1), ('renewing', 1), ('grace', $1::bigint - 1000),
+                          ('live', $1::bigint + 60000)) AS bindings(id, expires)",
+            &[&now],
+        )
+        .await
+        .unwrap();
+        let tx = c.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE scheduler_sticky_bindings SET expires_at_ms = $1 WHERE identity_id = 'renewing'",
+            &[&(now + 60_000)],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), fx.cleanup("{}"))
+            .await
+            .expect("retention must not wait on a scheduler renewal");
+        tx.commit().await.unwrap();
+        let remaining = c
+            .query(
+                "SELECT identity_id FROM scheduler_sticky_bindings ORDER BY identity_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        fx.drop_schema().await;
+        assert_eq!(remaining, ["grace", "live", "renewing"]);
     }
 
     #[tokio::test]
