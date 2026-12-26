@@ -46,7 +46,11 @@ fn vm_is_owned(vms: &VmStore, id: &str, owner: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cp_wire::slots::{FlusherLifecycleStore, flush_lifecycles, stored_lifecycle};
     use std::fs;
+    use vm2_oauth::lifecycle::{
+        CredentialEnded, CredentialLoaded, LifecycleSink as _, LifecycleTracker, TrackerCall,
+    };
     use vm2_store::repos::credential_lifecycles::LifecycleScope;
 
     #[test]
@@ -171,38 +175,69 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn codex_import_ends_the_stored_row_and_later_usage_follows_the_account() {
-        use crate::cp_wire::slots::{FlusherLifecycleStore, flush_lifecycles, stored_lifecycle};
-        use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
-        use vm2_oauth::lifecycle::{
-            CredentialLoaded, LifecycleSink as _, LifecycleTracker, TrackerCall,
-        };
-        let Some(url) = gateway_store::test_pg_url() else {
-            return;
-        };
-        // One connection, temporary tables only. No writes to the test database's schema.
-        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+    /// One connection, temporary tables only. No writes to the test database's schema.
+    async fn codex_store(url: &str) -> (gateway_store::PgPool, vm2_store::Store) {
+        let pool = gateway_store::build_pg_pool(url, 1).unwrap();
         let store = vm2_store::Store::new(
             vm2_store::pool::Db::from_pool(pool.clone()),
             Arc::new(vm2_store::time::SystemClock),
             vm2_store::config::CacheConfig::from_env(),
             vm2_store::secure::SecretBox::new(None),
         );
+        let c = pool.get().await.unwrap();
+        c.batch_execute(
+            "CREATE TEMP TABLE usage_logs(vm_id text, usage_account_id text,
+                final_account_id text, account_id text, created_at text);
+            SET search_path = pg_temp;",
+        )
+        .await
+        .unwrap();
+        for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+            if name.contains("credential_lifecycle") {
+                c.batch_execute(sql).await.unwrap();
+            }
+        }
+        drop(c);
+        (pool, store)
+    }
+
+    fn import(slot: &str) -> TrackerCall {
+        TrackerCall::CredentialLoaded(CredentialLoaded {
+            slot_id: slot.into(),
+            provider: "openai".into(),
+            credential_key: "openai:org".into(),
+            auth_method: "oauth".into(),
+            external_account_id: Some("org".into()),
+            email: Some("me@x.io".into()),
+            owner_user_id: None,
+            load_source: Some("json".into()),
+            actor: Some("admin".into()),
+            slot_code: None,
+            healthy: true,
+        })
+    }
+
+    fn end(slot: &str) -> TrackerCall {
+        TrackerCall::CredentialEnded(CredentialEnded {
+            slot_id: slot.into(),
+            provider: "openai".into(),
+            status: "revoked".into(),
+            reason: "revoked".into(),
+            end_detail: None,
+            actor: "admin".into(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_import_ends_the_stored_row_and_later_usage_follows_the_account() {
+        use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let (pool, store) = codex_store(&url).await;
         {
             let c = pool.get().await.unwrap();
-            c.batch_execute(
-                "CREATE TEMP TABLE usage_logs(vm_id text, usage_account_id text,
-                    final_account_id text, account_id text, created_at text);
-                SET search_path = pg_temp;",
-            )
-            .await
-            .unwrap();
-            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
-                if name.contains("credential_lifecycle") {
-                    c.batch_execute(sql).await.unwrap();
-                }
-            }
             // What a restarted process finds: `same` and `mixed` were opened by a failed attempt
             // (no account), `overlap` still has the row an older version never closed.
             c.batch_execute(
@@ -215,7 +250,10 @@ mod tests {
                     ('swap-auto','openai:old',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
                     ('member-json','openai:org','other@x.io','json','2026-01-01T00:00:00.000Z'),
                     ('overlap-auto','openai:org',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
-                    ('overlap-json','openai:org','me@x.io','json','2026-01-02T00:00:00.000Z')
+                    ('overlap-json','openai:org','me@x.io','json','2026-01-02T00:00:00.000Z'),
+                    ('pair-json','openai:org','other@x.io','json','2026-01-01T00:00:00.000Z'),
+                    ('back-json','openai:org','me@x.io','json','2026-01-01T00:00:00.000Z'),
+                    ('late-json','openai:org','me@x.io','json','2026-01-01T00:00:00.000Z')
                 ) t(id,key,email,source,at);
                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at) VALUES
                     ('same','openai:org','2026-01-03T00:00:00.000Z'),
@@ -226,7 +264,21 @@ mod tests {
             .unwrap();
         }
         let repo = store.credential_lifecycles();
-        let tracker = LifecycleTracker::new().with_cold_lookup(stored_lifecycle(store.clone()));
+        // While the first import of `pair` is reading, a second one finds nothing stored yet and
+        // runs to its end.
+        let tracker = Arc::new_cyclic(|me: &std::sync::Weak<LifecycleTracker>| {
+            let (me, stored) = (me.clone(), stored_lifecycle(store.clone()));
+            let raced = AtomicBool::new(false);
+            LifecycleTracker::new().with_cold_lookup(Arc::new(move |c| {
+                if c.slot_id == "pair" {
+                    if raced.swap(true, Ordering::Relaxed) {
+                        return None;
+                    }
+                    me.upgrade().unwrap().call(import("pair"));
+                }
+                stored(c)
+            }))
+        });
         let flusher =
             FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store.clone()));
         let evidence = std::env::temp_dir().join(format!("lc-{}", uuid::Uuid::new_v4()));
@@ -254,26 +306,29 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let slots = ["same", "mixed", "swap", "member", "overlap", "race"];
+        let slots = [
+            "same", "mixed", "swap", "member", "overlap", "race", "pair", "back", "late",
+        ];
         for slot in slots {
-            tracker.call(TrackerCall::CredentialLoaded(CredentialLoaded {
-                slot_id: slot.into(),
-                provider: "openai".into(),
-                credential_key: "openai:org".into(),
-                auth_method: "oauth".into(),
-                external_account_id: Some("org".into()),
-                email: Some("me@x.io".into()),
-                owner_user_id: None,
-                load_source: Some("json".into()),
-                actor: Some("admin".into()),
-                slot_code: None,
-                healthy: true,
-            }));
+            tracker.call(import(slot));
         }
         // A request between the import and the flush auto-opens a second row.
         spend("race").await;
         flush_lifecycles(&tracker, &flusher).await.unwrap();
         for slot in slots {
+            spend(slot).await;
+        }
+        // `back` ended and a request opened a new row; the end of `late` is not stored yet.
+        tracker.call(end("back"));
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        spend("back").await;
+        tracker.call(end("late"));
+        for slot in ["back", "late"] {
+            tracker.call(import(slot));
+        }
+        assert_ne!(tracker.active("late").unwrap().lifecycle_id, "late-json");
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        for slot in ["back", "late"] {
             spend(slot).await;
         }
 
@@ -291,6 +346,10 @@ mod tests {
             ("swap", vec![("", 2.0)], vec![("swap-auto", 5.0)]),
             ("member", vec![("", 2.0)], vec![("member-json", 5.0)]),
             ("race", vec![("", 2.0)], vec![("", 2.0)]),
+            ("pair", vec![("", 2.0)], vec![("pair-json", 5.0)]),
+            // The slot's ended row stays ended; the row opened after it goes on.
+            ("back", vec![("", 4.0)], vec![("back-json", 7.0)]),
+            ("late", vec![("", 2.0)], vec![("late-json", 7.0)]),
         ] {
             let rows = c
                 .query(
@@ -316,5 +375,69 @@ mod tests {
             assert_eq!(pick(true), active, "{slot}");
             assert_eq!(pick(false), ended, "{slot}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_lifecycle_flush_is_written_by_the_next_one() {
+        use std::time::Duration;
+        use vm2_oauth::lifecycle::{LifecycleRow, LifecycleStore};
+        /// Takes the rows, then hangs on the events.
+        struct Stuck<'a>(&'a FlusherLifecycleStore);
+        #[async_trait::async_trait]
+        impl LifecycleStore for Stuck<'_> {
+            async fn upsert_lifecycles(&self, rows: Vec<LifecycleRow>) -> Result<(), String> {
+                self.0.upsert_lifecycles(rows).await
+            }
+            async fn insert_events(&self, _: Vec<serde_json::Value>) -> Result<(), String> {
+                std::future::pending().await
+            }
+            async fn active_by_slot(&self, _: &str) -> Result<Option<LifecycleRow>, String> {
+                Ok(None)
+            }
+        }
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let (pool, store) = codex_store(&url).await;
+        let tracker = LifecycleTracker::new();
+        let flusher = FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store));
+        let cut = Duration::from_millis(100);
+
+        tracker.call(import("slot"));
+        let id = tracker.active("slot").unwrap().lifecycle_id;
+        // Cancelled between the rows and the events.
+        tokio::time::timeout(cut, tracker.flush(&Stuck(&flusher)))
+            .await
+            .unwrap_err();
+        // Cancelled while the database does not answer: both connections are taken.
+        let c = pool.get().await.unwrap();
+        let other = pool.get().await.unwrap();
+        tokio::time::timeout(cut, flush_lifecycles(&tracker, &flusher))
+            .await
+            .unwrap_err();
+        // The end reported meanwhile is newer than the restored row.
+        tracker.call(end("slot"));
+        // Only `c` has the temporary tables, so the other one does not go back.
+        drop(deadpool_postgres::Object::take(other));
+        drop(c);
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+
+        let c = pool.get().await.unwrap();
+        let rows = c
+            .query(
+                "SELECT l.lifecycle_id, l.status, e.event_type FROM credential_lifecycles l
+                 JOIN credential_lifecycle_events e USING (lifecycle_id) ORDER BY e.event_type",
+                &[],
+            )
+            .await
+            .unwrap();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        assert_eq!(
+            rows,
+            [(&*id, "revoked", "imported"), (&*id, "revoked", "revoked")]
+        );
     }
 }
