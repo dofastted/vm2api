@@ -835,6 +835,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
     };
 
     // 1. Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock (`official_passthrough=false`,
@@ -902,6 +903,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
     };
     let (p_pt, pt_flag, fixed_pt) = resolve_slot_prompt_flags(
         TargetChannel::CcNativeCrag,
@@ -950,6 +952,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
         };
         let (p_g, pt_g, fixed_g) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
@@ -1053,6 +1056,7 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
         },
     );
     assert_eq!(pg_zero.as_deref(), Some("zero"));
@@ -1895,6 +1899,7 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::On,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::Pool,
     };
     let routing_true = json!({

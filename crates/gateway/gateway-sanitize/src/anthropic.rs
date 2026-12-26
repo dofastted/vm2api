@@ -221,16 +221,26 @@ impl AnthropicThinkingSignaturePool {
     }
 
     pub fn is_active_for_slot(&self, ctx: &SlotContext) -> bool {
-        if !self.is_active() {
+        if self.signatures.is_empty() {
             return false;
         }
-        if self.account_ids.is_empty() {
-            return true;
+        match ctx.thinking_signature_replace_override {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                if !self.enabled {
+                    return false;
+                }
+                if self.account_ids.is_empty() {
+                    return true;
+                }
+                self.account_ids.iter().any(|allowed| {
+                    (!ctx.slot_id.is_empty() && allowed.as_str() == ctx.slot_id.as_str())
+                        || (!ctx.account_id.is_empty()
+                            && allowed.as_str() == ctx.account_id.as_str())
+                })
+            }
         }
-        self.account_ids.iter().any(|allowed| {
-            (!ctx.slot_id.is_empty() && allowed.as_str() == ctx.slot_id.as_str())
-                || (!ctx.account_id.is_empty() && allowed.as_str() == ctx.account_id.as_str())
-        })
     }
 }
 

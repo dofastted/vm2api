@@ -5321,3 +5321,118 @@ fn thinking_signature_open_tool_loop_mixed_redacted_and_multistep_pool_behavior(
     assert_eq!(direct_sigs.len(), 1);
     assert!(pool_sigs.contains(&direct_sigs[0]));
 }
+
+#[test]
+fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_inherit() {
+    let pool_sigs = vec!["ZERO_POOL_SIG_A".to_owned(), "ZERO_POOL_SIG_B".to_owned()];
+
+    // Global disabled, but signature library populated:
+    // - override = Some(true) -> active (replaces thinking signatures)
+    // - override = None       -> inactive
+    // - override = Some(false)-> inactive
+    let cfg_global_off = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": false,
+                "signatures": pool_sigs,
+                "account_ids": ["other-slot"]
+            }
+        }
+    }));
+    let mut ctx_on = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+    ctx_on.account_id = CompactString::const_new("acct-zero");
+    ctx_on.thinking_signature_replace_override = Some(true);
+    assert!(cfg_global_off.should_replace_thinking_signatures(&ctx_on));
+
+    let mut ctx_inherit = ctx_on.clone();
+    ctx_inherit.thinking_signature_replace_override = None;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_inherit));
+
+    let mut ctx_off = ctx_on.clone();
+    ctx_off.thinking_signature_replace_override = Some(false);
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_off));
+
+    // Empty fingerprint library must stay inactive even when pool override is Some(true).
+    let cfg_empty = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": { "enabled": false, "signatures": [] }
+        }
+    }));
+    assert!(!cfg_empty.should_replace_thinking_signatures(&ctx_on));
+
+    // Forced-strip retry still takes precedence over pool override = Some(true).
+    let mut ctx_forced_strip = ctx_on.clone();
+    ctx_forced_strip.needs_signature_strip = true;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_forced_strip));
+
+    // Global enabled for all accounts:
+    // - override = Some(false) -> force disabled for this zero-inject pool!
+    // - override = None        -> inherits global enabled = true
+    let cfg_global_on = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs,
+                "account_ids": []
+            }
+        }
+    }));
+    assert!(!cfg_global_on.should_replace_thinking_signatures(&ctx_off));
+    assert!(cfg_global_on.should_replace_thinking_signatures(&ctx_inherit));
+
+    // End-to-end sanitizer check: override=Some(true) replaces inbound signature even when global enabled=false.
+    let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-5-5",
+        false,
+    ));
+    flat.items = vec![
+        FlatItem::user_text(0, "turn 1"),
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "ORIGINAL_ZERO_SIG",
+                )),
+                sealed: None,
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem::user_text(2, "turn 2"),
+    ];
+    flat.after_parse();
+    let mut draft_on = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_on, &ctx_on, &cfg_global_off)
+        .unwrap();
+    let replaced_sig = match &draft_on.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => s.raw_signature.as_str(),
+        other => panic!("expected replaced thinking block, got {other:?}"),
+    };
+    assert!(
+        pool_sigs.iter().any(|s| s == replaced_sig),
+        "zero-inject pool override=On must replace from global signature library, got {replaced_sig}"
+    );
+    assert_ne!(replaced_sig, "ORIGINAL_ZERO_SIG");
+
+    // End-to-end sanitizer check: override=Some(false) keeps original signature even when global enabled=true.
+    let mut cfg_preserve = cfg_global_on.clone();
+    cfg_preserve.preserve_thinking_signatures = true;
+    let mut draft_off = AttemptDraft::from_shared(Arc::new(flat));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off, &ctx_off, &cfg_preserve)
+        .unwrap();
+    let preserved_sig = match &draft_off.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => s.raw_signature.as_str(),
+        other => panic!("expected preserved thinking block, got {other:?}"),
+    };
+    assert_eq!(preserved_sig, "ORIGINAL_ZERO_SIG");
+}
