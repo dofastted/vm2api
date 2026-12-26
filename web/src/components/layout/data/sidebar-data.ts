@@ -1,4 +1,4 @@
-import { canOpenPath, normalizeMeViews } from '@/config/nav'
+import { VIEW_TITLES, canOpenPath, normalizeMeViews } from '@/config/nav'
 import { extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import {
@@ -33,42 +33,46 @@ const ALL_GROUPS: NavGroup[] = [
   {
     title: '监控',
     items: [
-      { title: '总览', url: '/overview', icon: LayoutDashboard },
-      { title: '统计', url: '/statistics', icon: ChartColumn },
-      { title: '日志', url: '/logs', icon: ScrollText },
+      { title: VIEW_TITLES.overview, url: '/overview', icon: LayoutDashboard },
+      { title: VIEW_TITLES.statistics, url: '/statistics', icon: ChartColumn },
+      { title: VIEW_TITLES.logs, url: '/logs', icon: ScrollText },
     ],
   },
   {
     title: '资源',
     items: [
-      { title: '集群', url: '/cluster', icon: Boxes },
-      { title: '机器', url: '/machines', icon: HardDrive },
-      { title: '虚拟机', url: '/vm', icon: Server },
-      { title: '账号生命周期', url: '/lifecycles', icon: History },
-      { title: '导入', url: '/import', icon: Download },
-      { title: '分组池', url: '/pools', icon: Network },
-      { title: '规格', url: '/specs', icon: Cpu },
-      { title: '代理', url: '/proxies', icon: Cable },
-      { title: '订阅 CRAG', url: '/crag-subscription', icon: CreditCard },
+      { title: VIEW_TITLES.cluster, url: '/cluster', icon: Boxes },
+      { title: VIEW_TITLES.machines, url: '/machines', icon: HardDrive },
+      { title: VIEW_TITLES.vm, url: '/vm', icon: Server },
+      { title: VIEW_TITLES.lifecycles, url: '/lifecycles', icon: History },
+      { title: VIEW_TITLES.import, url: '/import', icon: Download },
+      { title: VIEW_TITLES.pools, url: '/pools', icon: Network },
+      { title: VIEW_TITLES.specs, url: '/specs', icon: Cpu },
+      { title: VIEW_TITLES.proxies, url: '/proxies', icon: Cable },
+      {
+        title: VIEW_TITLES['crag-subscription'],
+        url: '/crag-subscription',
+        icon: CreditCard,
+      },
     ],
   },
   {
     title: '协议',
     items: [
-      { title: '模型', url: '/models', icon: Sparkles },
-      { title: '风险审计', url: '/risk', icon: ShieldAlert },
-      { title: 'system提示词', url: '/system', icon: MessageSquareText },
-      { title: 'API', url: '/api', icon: Send },
-      { title: '密钥', url: '/keys', icon: KeyRound },
+      { title: VIEW_TITLES.models, url: '/models', icon: Sparkles },
+      { title: VIEW_TITLES.risk, url: '/risk', icon: ShieldAlert },
+      { title: VIEW_TITLES.system, url: '/system', icon: MessageSquareText },
+      { title: VIEW_TITLES.api, url: '/api', icon: Send },
+      { title: VIEW_TITLES.keys, url: '/keys', icon: KeyRound },
     ],
   },
   {
     title: '系统',
     items: [
-      { title: '设置', url: '/settings', icon: Settings },
-      { title: '插件', url: '/plugins', icon: Puzzle },
-      { title: '内核', url: '/wrap', icon: Layers },
-      { title: '数据库', url: '/database', icon: Database },
+      { title: VIEW_TITLES.settings, url: '/settings', icon: Settings },
+      { title: VIEW_TITLES.plugins, url: '/plugins', icon: Puzzle },
+      { title: VIEW_TITLES.wrap, url: '/wrap', icon: Layers },
+      { title: VIEW_TITLES.database, url: '/database', icon: Database },
     ],
   },
 ]

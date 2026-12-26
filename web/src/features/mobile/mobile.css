@@ -1,4 +1,4 @@
-/* 手机版（768px 以下）的外壳和五个主入口。配色来自 .vm-ed，只随手机版代码下载。 */
+/* 手机版（768px 以下）的外壳和五个主入口。 */
 
 /* ---------- 顶栏和底部导航 ---------- */
 .m-top {
@@ -19,9 +19,8 @@
 .m-top > .title {
   flex: 1;
   min-width: 0;
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: var(--text-lg);
+  font-weight: 600;
   white-space: nowrap;
 }
 .m-top > .back {
@@ -109,8 +108,8 @@
   min-width: 18px;
   padding: 0 4px;
   border-radius: 9px;
-  background: #a11a4c;
-  color: #fff;
+  background: var(--status-bad-bg);
+  color: var(--status-bad);
   font-size: 11px;
   font-style: normal;
   font-weight: 650;
@@ -219,7 +218,7 @@
   font-weight: 650;
 }
 .dark .m-seg [aria-pressed='true'] {
-  background: #3b3832;
+  background: var(--select-surface);
 }
 .m-pfs {
   display: grid;
