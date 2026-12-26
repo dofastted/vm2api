@@ -1,8 +1,6 @@
 import type { PreflightCheck, PreflightCheckId } from '@/types/panel-cluster'
 import { isApiError } from '@/lib/api'
 
-export { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/lib/vm-kind'
-
 export const PREFLIGHT_CHECK_LABEL: Record<PreflightCheckId, string> = {
   ssh: 'SSH',
   docker: 'Docker',

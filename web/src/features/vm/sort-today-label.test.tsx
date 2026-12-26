@@ -162,9 +162,6 @@ vi.mock('@/components/ui/alert-dialog', () => ({
     open?: boolean
     children?: ReactNode
   }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
-  AlertDialogTrigger: ({ children }: { children?: ReactNode }) => (
-    <>{children}</>
-  ),
   AlertDialogContent: ({ children }: { children?: ReactNode }) => (
     <div data-slot='alert-dialog-content'>{children}</div>
   ),
@@ -268,14 +265,6 @@ vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
     ),
     DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
       <div>{children}</div>
-    ),
-    DropdownMenuCheckboxItem: ({
-      children,
-      checked,
-    }: React.ComponentProps<typeof actual.DropdownMenuCheckboxItem>) => (
-      <div role='menuitemcheckbox' aria-checked={checked === true}>
-        {children}
-      </div>
     ),
     DropdownMenuItem: (
       props: React.ComponentProps<typeof actual.DropdownMenuItem>
