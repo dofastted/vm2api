@@ -5,12 +5,12 @@
 //! here execute prior to acquiring any scheduler lease or permit.
 
 use super::{
-    AnthropicSanitizerConfig, Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck,
-    ClaudeAdmissionOutcome, ClientCancelDropState, ClientClass, ClientOrigin, CompactString,
-    Duration, FailoverConfig, FailoverRunner, GatewayError, GeminiToolContinuationEntry,
-    GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig,
-    InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey,
-    NodeType, OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
+    Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck, ClaudeAdmissionOutcome,
+    ClientCancelDropState, ClientClass, ClientOrigin, CompactString, Duration, FailoverConfig,
+    FailoverRunner, GatewayError, GeminiToolContinuationEntry, GeminiTransportOverride,
+    GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig, InboundEndpointKind,
+    InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey, NodeType,
+    OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
     RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
     UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
@@ -1817,11 +1817,6 @@ impl FailoverRunner {
         } = input;
 
         let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
-        let anthropic_sanitizer_cfg =
-            AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
-        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
-        let preserve_thinking_signatures_on_switch =
-            anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -2030,9 +2025,6 @@ impl FailoverRunner {
         Ok(UnifiedLoopPolicy {
             redaction_enabled,
             native_redactor,
-            anthropic_sanitizer_cfg,
-            preserve_thinking_signatures,
-            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -2258,9 +2250,6 @@ pub(super) struct UnifiedLoopPolicyInput<'a> {
 pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) redaction_enabled: bool,
     pub(super) native_redactor: NativeRedactor,
-    pub(super) anthropic_sanitizer_cfg: AnthropicSanitizerConfig,
-    pub(super) preserve_thinking_signatures: bool,
-    pub(super) preserve_thinking_signatures_on_switch: bool,
     pub(super) gemini_waf_cfg: GeminiWafConfig,
     pub(super) official_cc_passthrough_enabled: bool,
     pub(super) global_persona_preset: Option<String>,

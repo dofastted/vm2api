@@ -1319,7 +1319,8 @@ fn build_anthropic_direct_messages(
                             }
                             _ => {}
                         }
-                    } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
+                    } else if let Some(sig) = signature {
+                        let think_text = text.as_deref().unwrap_or("");
                         let require_known_owner =
                             ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
                         let owner_verified = !ctx.slot_switched

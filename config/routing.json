@@ -189,6 +189,10 @@
       "clean_open_source_models": true,
       "sanitize_tools_description": true,
       "custom_rules": []
+    },
+    "thinking_signature_pool": {
+      "enabled": false,
+      "signatures": []
     }
   },
 

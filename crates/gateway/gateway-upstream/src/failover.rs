@@ -28,7 +28,7 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{AcquireResponse, AffinityWhy, ErrorClass, NodeKey, NodeType};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::mpsc;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
@@ -348,6 +348,106 @@ pub type LiveProbe = dyn Fn(
     + Send
     + Sync;
 
+const MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone)]
+struct CachedAnthropicSanitizerEntry {
+    snapshot: Weak<gateway_store::RoutingSnapshot>,
+    config: Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>,
+}
+
+/// Snapshot-keyed cache for parsed [`gateway_sanitize::anthropic::AnthropicSanitizerConfig`].
+///
+/// Keying by [`Weak<gateway_store::RoutingSnapshot>`] guarantees:
+/// - Zero ABA: while a `Weak` remains cached, the underlying `ArcInner` heap allocation cannot be
+///   freed or reused at the same address, and `weak_count >= 1` also blocks in-place `Arc::get_mut`.
+/// - Immediate refresh on reload: newly published `Arc<RoutingSnapshot>` instances always have a
+///   distinct allocation address and immediately parse once while pruning dead `Weak` entries.
+/// - Zero stale payload retention: dropping an old `Arc<RoutingSnapshot>` immediately frees its
+///   `raw: serde_json::Value` without waiting for cache eviction.
+/// - Zero per-request copy: hits only perform a wait-free `ArcSwap::load`, pointer comparison, and
+///   `Arc::clone` of the shared config.
+pub(crate) struct AnthropicSanitizerConfigCache {
+    entries: arc_swap::ArcSwap<Vec<CachedAnthropicSanitizerEntry>>,
+    write_lock: parking_lot::Mutex<()>,
+}
+
+impl Default for AnthropicSanitizerConfigCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnthropicSanitizerConfigCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: arc_swap::ArcSwap::from_pointee(Vec::new()),
+            write_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn get_or_parse(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.get_or_parse_with(
+            routing_snap,
+            gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json,
+        )
+    }
+
+    pub(crate) fn get_or_parse_with<F>(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+        parse: F,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>
+    where
+        F: FnOnce(&serde_json::Value) -> gateway_sanitize::anthropic::AnthropicSanitizerConfig,
+    {
+        let target_ptr = Arc::as_ptr(routing_snap);
+        {
+            let entries = self.entries.load();
+            if let Some(hit) = entries
+                .iter()
+                .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+            {
+                return Arc::clone(&hit.config);
+            }
+        }
+
+        let _guard = self.write_lock.lock();
+        let current = self.entries.load();
+        if let Some(hit) = current
+            .iter()
+            .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+        {
+            return Arc::clone(&hit.config);
+        }
+
+        let parsed = Arc::new(parse(&routing_snap.raw));
+        let mut next: Vec<CachedAnthropicSanitizerEntry> = current
+            .iter()
+            .filter(|entry| entry.snapshot.strong_count() > 0)
+            .cloned()
+            .collect();
+        if next.len() >= MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES {
+            let drop_count = next.len() + 1 - MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES;
+            next.drain(..drop_count);
+        }
+        next.push(CachedAnthropicSanitizerEntry {
+            snapshot: Arc::downgrade(routing_snap),
+            config: Arc::clone(&parsed),
+        });
+        self.entries.store(Arc::new(next));
+        parsed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.entries.load().len()
+    }
+}
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
@@ -366,6 +466,7 @@ pub struct FailoverRunner {
     observability: Option<Arc<dyn SidebandObservabilitySink>>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    anthropic_sanitizer_cache: Arc<AnthropicSanitizerConfigCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
@@ -453,6 +554,7 @@ impl FailoverRunner {
             observability: None,
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            anthropic_sanitizer_cache: Arc::new(AnthropicSanitizerConfigCache::new()),
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
@@ -893,6 +995,18 @@ impl FailoverRunner {
 
     pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
         &self.unfit_cache
+    }
+
+    pub(crate) fn anthropic_sanitizer_config(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.anthropic_sanitizer_cache.get_or_parse(routing_snap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anthropic_sanitizer_cache(&self) -> &Arc<AnthropicSanitizerConfigCache> {
+        &self.anthropic_sanitizer_cache
     }
 
     pub fn sanitizer_prefix_cache(

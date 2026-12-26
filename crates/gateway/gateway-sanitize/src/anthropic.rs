@@ -47,11 +47,11 @@ use gateway_proto::{
     wire_tool_name_with_spec,
 };
 use regex::Regex;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 fn default_true() -> bool {
     true
@@ -108,6 +108,99 @@ const CUSTOM_RULE_MAX_ID_CHARS: usize = 64;
 const CUSTOM_RULE_MAX_LABEL_CHARS: usize = 128;
 const CUSTOM_RULE_MAX_PATTERN_CHARS: usize = 8192;
 const CUSTOM_RULE_MAX_REPLACEMENT_CHARS: usize = 16384;
+pub const THINKING_SIGNATURE_POOL_MAX_ENTRIES: usize = 2048;
+pub const THINKING_SIGNATURE_POOL_MAX_CHARS: usize = 32_768;
+
+pub fn is_valid_thinking_signature_entry(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig.chars().count() <= THINKING_SIGNATURE_POOL_MAX_CHARS
+        && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !sig.chars().any(char::is_whitespace)
+}
+
+fn normalize_thinking_signature_entries(
+    raw: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Arc<[String]> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw {
+        if out.len() >= THINKING_SIGNATURE_POOL_MAX_ENTRIES {
+            break;
+        }
+        let trimmed = entry.as_ref().trim();
+        if !is_valid_thinking_signature_entry(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Arc::from(out)
+}
+
+/// Optional Anthropic thinking-signature replacement pool (`routing.anthropic.thinking_signature_pool`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AnthropicThinkingSignaturePool {
+    pub enabled: bool,
+    pub signatures: Arc<[String]>,
+}
+
+impl AnthropicThinkingSignaturePool {
+    pub fn new(enabled: bool, signatures: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        Self {
+            enabled,
+            signatures: normalize_thinking_signature_entries(signatures),
+        }
+    }
+
+    pub fn from_map(src: &Map<String, Value>) -> Self {
+        let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
+        let signatures = src
+            .get("signatures")
+            .and_then(Value::as_array)
+            .map(|items| {
+                normalize_thinking_signature_entries(items.iter().filter_map(Value::as_str))
+            })
+            .unwrap_or_default();
+        Self {
+            enabled,
+            signatures,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.signatures.is_empty()
+    }
+}
+
+impl Serialize for AnthropicThinkingSignaturePool {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Helper<'a> {
+            enabled: bool,
+            signatures: &'a [String],
+        }
+        Helper {
+            enabled: self.enabled,
+            signatures: &self.signatures,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AnthropicThinkingSignaturePool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Helper {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            signatures: Vec<String>,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        Ok(Self::new(helper.enabled, helper.signatures))
+    }
+}
 
 /// Production configuration for [`AnthropicPreSanitizer`], aligned 1:1 with
 /// `routing.anthropic.brand_sanitizer` (`anthropic-brand-sanitizer.mjs:58-65`).
@@ -144,6 +237,8 @@ pub struct AnthropicSanitizerConfig {
     pub preserve_thinking_signatures: bool,
     #[serde(default)]
     pub preserve_thinking_signatures_on_switch: bool,
+    #[serde(default)]
+    pub thinking_signature_pool: AnthropicThinkingSignaturePool,
 }
 
 impl Default for AnthropicSanitizerConfig {
@@ -159,6 +254,7 @@ impl Default for AnthropicSanitizerConfig {
             preserve_tool_names: false,
             preserve_thinking_signatures: true,
             preserve_thinking_signatures_on_switch: false,
+            thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
 }
@@ -205,7 +301,48 @@ impl AnthropicSanitizerConfig {
             .and_then(|compat| compat.get("tool_name_rewrite"))
             .and_then(Value::as_bool)
             != Some(false);
+        config.thinking_signature_pool = root
+            .get("anthropic")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("thinking_signature_pool"))
+            .and_then(Value::as_object)
+            .or_else(|| {
+                root.get("thinking_signature_pool")
+                    .and_then(Value::as_object)
+            })
+            .map(AnthropicThinkingSignaturePool::from_map)
+            .unwrap_or_default();
         config
+    }
+
+    pub fn is_thinking_signature_replace_active(&self) -> bool {
+        self.thinking_signature_pool.is_active()
+    }
+
+    /// True when inbound Anthropic thinking signatures should be replaced from the pool on `ctx`.
+    /// Respects explicit forced-strip retries (`ctx.needs_signature_strip` on non-switch/non-purified
+    /// turns) so direct callers setting `needs_signature_strip = true` never re-inject pool entries.
+    pub fn should_replace_thinking_signatures(&self, ctx: &SlotContext) -> bool {
+        self.is_thinking_signature_replace_active()
+            && !(ctx.needs_signature_strip && !ctx.slot_switched && !ctx.session_purified)
+    }
+
+    /// Compact policy projection for sanitizer prefix cache digests (avoids serializing a large
+    /// thinking-signature pool on every request; signatures are always re-randomized per request).
+    pub fn prefix_cache_policy_value(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "replacement_mode": self.replacement_mode,
+            "clean_competitor_brands": self.clean_competitor_brands,
+            "clean_open_source_models": self.clean_open_source_models,
+            "sanitize_tools_description": self.sanitize_tools_description,
+            "custom_rules": self.custom_rules,
+            "rewrite_mcp_tools": self.rewrite_mcp_tools,
+            "preserve_tool_names": self.preserve_tool_names,
+            "preserve_thinking_signatures": self.preserve_thinking_signatures,
+            "preserve_thinking_signatures_on_switch": self.preserve_thinking_signatures_on_switch,
+            "thinking_signature_replace_active": self.is_thinking_signature_replace_active(),
+        })
     }
 
     /// Resolves the effective Anthropic thinking-signature policy for this attempt:
@@ -352,6 +489,7 @@ impl AnthropicSanitizerConfig {
             preserve_tool_names: false,
             preserve_thinking_signatures: true,
             preserve_thinking_signatures_on_switch: false,
+            thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
 
@@ -2889,9 +3027,197 @@ fn draft_has_anthropic_thinking_signature(draft: &AttemptDraft) -> bool {
 // Core `AnthropicPreSanitizer` Implementation
 // ============================================================================
 
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn seeded() -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(n);
+        let seed = hasher.finish() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, bound: usize) -> usize {
+        debug_assert!(bound > 0);
+        if bound <= 1 {
+            return 0;
+        }
+        let b = bound as u64;
+        let threshold = b.wrapping_neg() % b;
+        loop {
+            let r = self.next_u64();
+            if r >= threshold {
+                return (r % b) as usize;
+            }
+        }
+    }
+}
+
+struct RandomSignaturePicker<'a> {
+    pool: &'a [String],
+    order: Vec<usize>,
+    cursor: usize,
+    rng: SplitMix64,
+}
+
+impl<'a> RandomSignaturePicker<'a> {
+    fn new(pool: &'a [String]) -> Self {
+        Self {
+            pool,
+            order: Vec::new(),
+            cursor: 0,
+            rng: SplitMix64::seeded(),
+        }
+    }
+
+    fn next(&mut self) -> &'a str {
+        debug_assert!(!self.pool.is_empty());
+        if self.pool.len() == 1 {
+            return self.pool[0].as_str();
+        }
+        if self.cursor >= self.order.len() {
+            self.refill();
+        }
+        let idx = self.order[self.cursor];
+        self.cursor += 1;
+        self.pool[idx].as_str()
+    }
+
+    fn refill(&mut self) {
+        let n = self.pool.len();
+        let prev_last = self.order.last().copied();
+        if self.order.len() != n {
+            self.order = (0..n).collect();
+        }
+        for i in (1..n).rev() {
+            let j = self.rng.gen_range(i + 1);
+            self.order.swap(i, j);
+        }
+        if n >= 2 && self.order.first().copied() == prev_last {
+            let swap_idx = 1 + self.rng.gen_range(n - 1);
+            self.order.swap(0, swap_idx);
+        }
+        self.cursor = 0;
+    }
+}
+
 impl AnthropicPreSanitizer {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Replaces every non-empty Anthropic `thinking.signature` in `draft` with a randomly drawn
+    /// signature from `pool`. Never creates thinking blocks, never adds signatures to unsigned
+    /// thinking blocks, never modifies `redacted_thinking`, and ignores foreign-vendor signatures.
+    pub fn replace_thinking_signatures_in_draft(
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        pool: &AnthropicThinkingSignaturePool,
+    ) -> usize {
+        if !pool.is_active() {
+            return 0;
+        }
+        let replaceable_count = draft
+            .items()
+            .iter()
+            .filter(|it| {
+                matches!(
+                    &it.block,
+                    FlatBlock::Thinking {
+                        signature: Some(sig),
+                        ..
+                    } if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty()
+                )
+            })
+            .count();
+        if replaceable_count == 0 {
+            return 0;
+        }
+        let target_owner = (!ctx.account_id.is_empty()).then(|| ctx.account_id.clone());
+        let pool_len = pool.signatures.len();
+        let mut replaced = 0usize;
+
+        // O(1) zero-allocation fast path when only a single signature needs replacement (or 1-entry pool).
+        if replaceable_count == 1 || pool_len == 1 {
+            let mut rng = SplitMix64::seeded();
+            for item in draft.items_mut().iter_mut() {
+                if let FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } = &mut item.block
+                {
+                    if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                        let pick_idx = if pool_len == 1 {
+                            0
+                        } else {
+                            rng.gen_range(pool_len)
+                        };
+                        sig.raw_signature = pool.signatures[pick_idx].clone();
+                        sig.origin_account_id = target_owner.clone();
+                        replaced += 1;
+                    }
+                }
+            }
+            return replaced;
+        }
+
+        // O(K) distinct-draw fast path for small K against a large pool (avoids O(pool_len) shuffle).
+        if replaceable_count <= 64 && replaceable_count.saturating_mul(4) <= pool_len {
+            let mut rng = SplitMix64::seeded();
+            let mut picked: Vec<usize> = Vec::with_capacity(replaceable_count);
+            for item in draft.items_mut().iter_mut() {
+                if let FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } = &mut item.block
+                {
+                    if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                        let mut idx = rng.gen_range(pool_len);
+                        while picked.contains(&idx) {
+                            idx = rng.gen_range(pool_len);
+                        }
+                        picked.push(idx);
+                        sig.raw_signature = pool.signatures[idx].clone();
+                        sig.origin_account_id = target_owner.clone();
+                        replaced += 1;
+                    }
+                }
+            }
+            return replaced;
+        }
+
+        let mut picker = RandomSignaturePicker::new(&pool.signatures);
+        for item in draft.items_mut().iter_mut() {
+            if let FlatBlock::Thinking {
+                signature: Some(sig),
+                ..
+            } = &mut item.block
+            {
+                if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                    sig.raw_signature = picker.next().to_owned();
+                    sig.origin_account_id = target_owner.clone();
+                    replaced += 1;
+                }
+            }
+        }
+        replaced
     }
 
     /// Runs the full Anthropic slot pre-sanitization pipeline with explicit [`AnthropicSanitizerConfig`].
@@ -2901,11 +3227,40 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         cfg: &AnthropicSanitizerConfig,
     ) -> Result<(), SanitizeError> {
+        self.sanitize_with_config_inner(draft, ctx, cfg, true)
+    }
+
+    /// Runs the full Anthropic slot pre-sanitization pipeline while deferring per-request
+    /// thinking-signature pool replacement to the caller (used by `SanitizerPrefixCache` so
+    /// ephemeral random signatures are never persisted into cached turns and unchanged assistant
+    /// turns remain zero-copy `Passthrough` records).
+    pub fn sanitize_with_config_deferring_signature_replacement(
+        &self,
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        cfg: &AnthropicSanitizerConfig,
+    ) -> Result<(), SanitizeError> {
+        self.sanitize_with_config_inner(draft, ctx, cfg, false)
+    }
+
+    fn sanitize_with_config_inner(
+        &self,
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        cfg: &AnthropicSanitizerConfig,
+        apply_signature_pool: bool,
+    ) -> Result<(), SanitizeError> {
         let sig_policy = cfg.thinking_signature_policy(ctx);
-        self.strip_incompatible_signatures_with_policy(draft, ctx, sig_policy);
+        let replace_active = cfg.should_replace_thinking_signatures(ctx);
+        self.strip_incompatible_signatures_with_options(draft, ctx, sig_policy, replace_active);
+        if apply_signature_pool && replace_active {
+            Self::replace_thinking_signatures_in_draft(draft, ctx, &cfg.thinking_signature_pool);
+        }
         draft.preserve_thinking_signatures = match sig_policy {
             ThinkingSignaturePolicy::PreserveAll => true,
-            ThinkingSignaturePolicy::StripAll => false,
+            ThinkingSignaturePolicy::StripAll => {
+                replace_active && draft_has_anthropic_thinking_signature(draft)
+            }
             ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                 draft_has_anthropic_thinking_signature(draft)
             }
@@ -2990,6 +3345,16 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         policy: ThinkingSignaturePolicy,
     ) {
+        self.strip_incompatible_signatures_with_options(draft, ctx, policy, false);
+    }
+
+    fn strip_incompatible_signatures_with_options(
+        &self,
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        policy: ThinkingSignaturePolicy,
+        preserve_replaced_thinking_sigs: bool,
+    ) {
         let target_acct = ctx.account_id.as_str();
         let is_api_direct = ctx.is_exempt_api_direct();
 
@@ -2998,9 +3363,12 @@ impl AnthropicPreSanitizer {
             || ctx.needs_signature_strip
             || policy == ThinkingSignaturePolicy::StripAll;
 
-        let is_sig_compatible = |sig: &gateway_ir::VendorSignature| -> bool {
+        let is_sig_compatible = |sig: &gateway_ir::VendorSignature, is_thinking: bool| -> bool {
             if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
                 return false;
+            }
+            if is_thinking && preserve_replaced_thinking_sigs {
+                return true;
             }
             match policy {
                 ThinkingSignaturePolicy::PreserveAll => true,
@@ -3042,7 +3410,9 @@ impl AnthropicPreSanitizer {
             FlatBlock::Thinking {
                 signature, sealed, ..
             } => {
-                signature.as_ref().is_some_and(|s| !is_sig_compatible(s))
+                signature
+                    .as_ref()
+                    .is_some_and(|s| !is_sig_compatible(s, true))
                     || sealed.as_ref().is_some_and(|b| !is_sealed_compatible(b))
                     || (signature.is_none() && sealed.is_none())
             }
@@ -3051,7 +3421,7 @@ impl AnthropicPreSanitizer {
             }
             | FlatBlock::ToolCall {
                 signature: Some(s), ..
-            } => !is_sig_compatible(s),
+            } => !is_sig_compatible(s, false),
             _ => false,
         });
 
@@ -3070,7 +3440,8 @@ impl AnthropicPreSanitizer {
                 )
             });
 
-        let mut open_loop_thinking_broken = false;
+        let mut open_loop_stripped_turns: HashSet<u32> = HashSet::new();
+        let mut open_loop_surviving_thinking_turns: HashSet<u32> = HashSet::new();
         let old_items = std::mem::take(draft.items_mut());
         let old_len = old_items.len();
         let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
@@ -3081,7 +3452,10 @@ impl AnthropicPreSanitizer {
                     signature, sealed, ..
                 } => {
                     let mut stripped_here = false;
-                    if signature.as_ref().is_some_and(|s| !is_sig_compatible(s)) {
+                    if signature
+                        .as_ref()
+                        .is_some_and(|s| !is_sig_compatible(s, true))
+                    {
                         *signature = None;
                         stripped_here = true;
                     }
@@ -3090,16 +3464,25 @@ impl AnthropicPreSanitizer {
                         stripped_here = true;
                     }
                     let has_valid_crypto = signature.is_some() || sealed.is_some();
+                    let has_surviving_thinking_crypto = signature.is_some()
+                        || matches!(sealed, Some(SealedBlob::AnthropicRedactedThinking { .. }));
                     if item.role == FlatRole::Assistant
-                        && (stripped_here || !has_valid_crypto)
                         && in_active_tool_loop
                         && idx >= open_loop_start
                     {
-                        open_loop_thinking_broken = true;
+                        if has_surviving_thinking_crypto {
+                            open_loop_surviving_thinking_turns.insert(item.turn_index);
+                        }
+                        if stripped_here || !has_valid_crypto {
+                            open_loop_stripped_turns.insert(item.turn_index);
+                        }
                     }
                 }
                 FlatBlock::Text { signature, .. } | FlatBlock::ToolCall { signature, .. } => {
-                    if signature.as_ref().is_some_and(|s| !is_sig_compatible(s)) {
+                    if signature
+                        .as_ref()
+                        .is_some_and(|s| !is_sig_compatible(s, false))
+                    {
                         *signature = None;
                     }
                 }
@@ -3107,6 +3490,9 @@ impl AnthropicPreSanitizer {
             }
             staged.push((idx, item));
         }
+        let open_loop_thinking_broken = open_loop_stripped_turns
+            .iter()
+            .any(|turn| !open_loop_surviving_thinking_turns.contains(turn));
 
         // Second pass: drop unsigned/unsealed `Thinking` blocks (Anthropic rejects unsigned
         // `thinking` blocks in assistant history), and if `open_loop_thinking_broken` holds,

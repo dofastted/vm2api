@@ -40,6 +40,7 @@ export type SlotId =
   | 'redaction-rules'
   | 'brand-rules'
   | 'waf-rules'
+  | 'thinking-signatures'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -743,12 +744,27 @@ function session(v: VendorId): SettingPage {
               },
             }
           ),
+          S('随机替换思考签名', 'anthropic.thinking_signature_pool.enabled', {
+            read: (raw) => raw === true,
+            hint: '开启后，每次入站 Anthropic 请求携带的思考签名都会从下方思考指纹库随机替换；未携带思考签名的请求不会主动添加。',
+          }),
+          X(
+            '思考指纹库',
+            'anthropic.thinking_signature_pool.signatures',
+            'thinking-signatures',
+            {
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '还没有指纹',
+              hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
             needs: [
               'compatibility.preserve_thinking_signatures',
               'compatibility.preserve_thinking_signatures_on_switch',
+              'anthropic.thinking_signature_pool.enabled',
             ],
-            hint: '保留签名触发上游报错时，清理出错的历史后重试一次。',
+            hint: '保留或随机替换签名触发上游报错时，清理出错的历史后重试一次。',
           }),
         ]),
       g &&

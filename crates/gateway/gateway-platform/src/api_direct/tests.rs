@@ -2569,3 +2569,139 @@ fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_c
     assert_eq!(out_dis.payload.model, "claude-sonnet-5-5");
     assert_eq!(out_dis.payload.context_management, None);
 }
+
+#[test]
+fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_formats() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-4-7",
+        false,
+    ));
+    req.params.thinking = ThinkingMode::Adaptive { display: None };
+    req.items.push(FlatItem::user_text(0, "resume multi-model"));
+    // Opus 4.5 V0 (summarized), Sonnet 4.6 V1-16 (empty ""), Opus 4.7 V1-15 (None), Opus 5 V2 (None),
+    // plus an unsigned block, an empty-signature block, and an empty redacted_thinking block that
+    // must never be emitted on the wire by either AnthropicApiDirectBuilder or CcNativeBuilder.
+    for (text, sig) in [
+        (Some("v0 summary".to_owned()), Some("EvUBGgyfeWS8IC1G_V0")),
+        (Some(String::new()), Some("EoYICosBCBAYAipA_V16_EMPTY")),
+        (None, Some("ErgECokBCA8YAipA_V15_NONE")),
+        (None, Some("CAISrQQKhwEIEBgC_V2_NONE")),
+        (Some("unsigned drop".to_owned()), None),
+        (Some("empty sig drop".to_owned()), Some("")),
+    ] {
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text,
+                signature: sig.map(|s| VendorSignature::new(VendorProto::Anthropic, None, s)),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+    }
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: String::new(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem::assistant_text(1, "answer"));
+    req.items.push(FlatItem::user_text(2, "continue"));
+    req.after_parse();
+
+    let expected = vec![
+        ("v0 summary", "EvUBGgyfeWS8IC1G_V0"),
+        ("", "EoYICosBCBAYAipA_V16_EMPTY"),
+        ("", "ErgECokBCA8YAipA_V15_NONE"),
+        ("", "CAISrQQKhwEIEBgC_V2_NONE"),
+    ];
+
+    let shared_req = Arc::new(req);
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-ant-omitted",
+    );
+    let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_req));
+    draft.preserve_thinking_signatures = true;
+    let built = AnthropicApiDirectBuilder::default()
+        .fill(&draft, &ctx)
+        .unwrap();
+    let wire_blocks = built.payload.messages[1]["content"].as_array().unwrap();
+    let thinking_blocks: Vec<(&str, &str)> = wire_blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .map(|b| {
+            (
+                b.get("thinking").and_then(Value::as_str).unwrap(),
+                b.get("signature").and_then(Value::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        thinking_blocks, expected,
+        "AnthropicApiDirectBuilder must emit omitted empty and None thinking blocks while dropping unsigned/empty-sig blocks"
+    );
+    assert!(
+        !wire_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("redacted_thinking")),
+        "AnthropicApiDirectBuilder must drop empty redacted_thinking blocks"
+    );
+
+    // Verify wire parity on CcNativeBuilder as well.
+    let ctx_cc = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc-omitted");
+    let mut draft_cc = AttemptDraft::from_shared(shared_req);
+    draft_cc.preserve_thinking_signatures = true;
+    let built_cc = crate::cc_native::CcNativeBuilder::new()
+        .fill_with_options(
+            &draft_cc,
+            &ctx_cc,
+            &crate::cc_native::CcNativeBuildOptions::default(),
+        )
+        .unwrap();
+    let cc_asst_blocks = built_cc
+        .payload
+        .messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .unwrap();
+    let cc_thinking_blocks: Vec<(&str, &str)> = cc_asst_blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .map(|b| {
+            (
+                b.get("thinking").and_then(Value::as_str).unwrap(),
+                b.get("signature").and_then(Value::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cc_thinking_blocks, expected,
+        "CcNativeBuilder must match AnthropicApiDirectBuilder parity and drop empty-signature thinking blocks"
+    );
+    assert!(
+        !cc_asst_blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("redacted_thinking")),
+        "CcNativeBuilder must drop empty redacted_thinking blocks"
+    );
+}
