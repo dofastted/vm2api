@@ -40,6 +40,7 @@ export type SlotId =
   | 'redaction-rules'
   | 'brand-rules'
   | 'waf-rules'
+  | 'foreign-session-pools'
   | 'thinking-signatures'
   | 'thinking-signature-accounts'
   | 'probe-models'
@@ -692,6 +693,14 @@ function scheduler(v: VendorId): SettingPage {
 
 /* ---------- 会话 ---------- */
 
+export const FOREIGN_SESSION_PATH =
+  'vendors.anthropic.session.reject_foreign_session'
+export const FOREIGN_SESSION_MODES = [
+  ['off', '关闭'],
+  ['observe', '观察'],
+  ['enforce', '拒绝'],
+] as const
+
 function session(v: VendorId): SettingPage {
   const p = (key: string) => `vendors.${v}.session.${key}`
   const s = (key: string) => `vendors.${v}.scheduler.${key}`
@@ -852,29 +861,32 @@ function session(v: VendorId): SettingPage {
             }),
         ]),
       a &&
-        G(
-          '外来会话',
-          [
-            C(
-              '不是本平台开始的会话',
-              p('reject_foreign_session'),
-              [
-                ['off', '放行'],
-                ['observe', '只记录'],
-                ['enforce', '拒绝'],
-              ],
-              { hint: '拒绝后，用户需要新建会话。' }
-            ),
-            C('会话记录保留', p('foreign_session_retention_days'), [
+        G('外来会话', [
+          C('全局处理策略', FOREIGN_SESSION_PATH, FOREIGN_SESSION_MODES, {
+            say: {
+              off: '不检查、不登记，保留已有的信任记录。首次开启建议先观察。',
+              observe:
+                '放行并标记未验证的历史。查询失败时也放行，原因会单独记录。',
+              enforce:
+                '未验证的历史会被拒绝（400），用户需新建会话或执行 /clear。查询失败时返回 503，可稍后重试。',
+            },
+          }),
+          C(
+            '信任记录保留时间',
+            p('foreign_session_retention_days'),
+            [
               [7, '7 天'],
               [30, '30 天'],
               [90, '90 天'],
               [180, '180 天'],
               [0, '永久'],
-            ]),
-          ],
-          '自定义分组池优先使用池自身设置。'
-        ),
+            ],
+            {
+              hint: '所有分组池共用。从最近一次成功登记或续聊算起，缩短期限可能让旧会话立即过期。',
+            }
+          ),
+          X('分组池策略', '@foreign-session-pools', 'foreign-session-pools'),
+        ]),
       a &&
         G('实例', [
           N(

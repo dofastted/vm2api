@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import { SCHEDULER_POOLS_KEY } from '@/features/pools/queries'
 import { SettingsPage } from './index'
 import {
   backupConfigQueryOptions,
@@ -19,6 +20,7 @@ type Click = {
   run: () => void
 }
 type Dialog = {
+  children?: ReactNode
   open: boolean
   title: ReactNode
   desc: ReactNode
@@ -155,7 +157,7 @@ vi.mock('@/components/page-header', () => ({
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: Dialog) => {
     ui.dialogs.push(props)
-    return null
+    return props.open ? props.children : null
   },
 }))
 
@@ -450,6 +452,118 @@ describe('SettingsPage', () => {
     // 其他厂牌没有的能力不出现。
     expect(render('google-probe')).not.toContain('没有可用账号时直接报错')
   })
+
+  function seedForeignSessionSettings() {
+    const doc = structuredClone(SERVER)
+    Object.assign(doc.vendors.anthropic.session, {
+      reject_foreign_session: 'off',
+      foreign_session_retention_days: 7,
+    })
+    client.setQueryData(routingQueryOptions().queryKey, doc)
+  }
+
+  async function expandForeignSessions() {
+    const collapsed = render('anthropic-session')
+    expect(collapsed).not.toContain('/settings/anthropic-foreign-session')
+    expect(collapsed).not.toContain('分组池策略')
+    button('外来会话3 项').run()
+    await vi.waitFor(() => expect(render()).toContain('判定说明'), {
+      timeout: 3000,
+    })
+    return render()
+  }
+
+  it('edits foreign sessions inside the existing Anthropic session group', async () => {
+    seedForeignSessionSettings()
+    client.setQueryData(SCHEDULER_POOLS_KEY, [
+      {
+        id: 'a',
+        name: 'Claude pool',
+        provider_scope: 'anthropic',
+        enabled: true,
+      },
+      {
+        id: 'b',
+        name: 'Mixed pool',
+        provider_scope: 'mixed',
+        enabled: true,
+        reject_foreign_session: 'observe',
+      },
+      { id: 'c', name: 'API pool', provider_scope: 'api', enabled: true },
+    ])
+    const html = await expandForeignSessions()
+    expect(html).toContain('<h2>Anthropic 会话</h2>')
+    expect(html).toContain('Claude Code')
+    expect(html).toContain('继承全局 · 关闭')
+    expect(html).toContain('本池指定 · 观察')
+    expect(html).not.toContain('API pool')
+    button('拒绝').run()
+    button('30 天').run()
+    const draft = render()
+    expect(draft).toContain('查询失败时返回 503')
+    expect(draft).toContain('继承全局 · 关闭')
+    const saved = await press('保存 Anthropic')
+    expect(saved).toContain('继承全局 · 拒绝')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        {
+          vendors: {
+            anthropic: {
+              session: {
+                reject_foreign_session: 'enforce',
+                foreign_session_retention_days: 30,
+              },
+            },
+          },
+        },
+      ],
+    ])
+    expect(render('openai-session')).not.toContain('外来会话')
+  })
+
+  it.each([
+    ['继承全局', null],
+    ['关闭', 'off'],
+    ['观察', 'observe'],
+    ['拒绝', 'enforce'],
+  ] as const)(
+    'applies pool option %s only after confirmation without saving the global draft',
+    async (label, mode) => {
+      seedForeignSessionSettings()
+      client.setQueryData(SCHEDULER_POOLS_KEY, [
+        {
+          id: 'mixed',
+          name: 'Mixed',
+          provider_scope: 'mixed',
+          enabled: true,
+          reject_foreign_session: mode === null ? 'enforce' : null,
+        },
+      ])
+      await expandForeignSessions()
+      button('观察').run()
+      button('配置 Mixed 的外来会话策略').run()
+      render()
+      // 全局策略和弹窗共用选项文字，只点击弹窗里的按钮。
+      const poolOptions = (ui.clicks as Click[]).slice(
+        (ui.clicks as Click[]).findIndex((item) => item.text === '继承全局')
+      )
+      poolOptions.find((option) => option.text === label)!.run()
+      render()
+      expect(api).not.toHaveBeenCalled()
+      api.mockResolvedValueOnce({
+        pool: { id: 'mixed', reject_foreign_session: mode },
+      })
+      dialog()!.handleConfirm()
+      await vi.waitFor(() =>
+        expect(api).toHaveBeenCalledWith('/api/panel/pools/mixed', {
+          method: 'PATCH',
+          body: JSON.stringify({ reject_foreign_session: mode }),
+        })
+      )
+      expect(bodies()).toEqual([])
+    }
+  )
 
   it('renders and saves both Anthropic thinking signature controls and repair dependency', async () => {
     const server = structuredClone(SERVER) as Record<string, unknown>
