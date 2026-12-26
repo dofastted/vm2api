@@ -113,8 +113,13 @@ fn is_reasoning_extraction_text(lower_text: &[u16]) -> bool {
 }
 
 /// refusal-guard.mjs:389 `isUpstreamRefusal(result, extra = {})`.
+/// Only genuine upstream HTTP 400 responses may be classified as upstream refusals;
+/// HTTP 200 `stop_reason == "refusal"`, 403, and 422 never poison refusal guards or bans.
 pub fn is_upstream_refusal(result: &Value, extra: Option<&Value>) -> bool {
     let r = Some(result);
+    if http_status(result) != 400.0 {
+        return false;
+    }
     let body = get(r, "body");
     if is_upstream_authentication_error(get(r, "status"), body) {
         return false;
@@ -305,8 +310,10 @@ pub fn upstream_risk_reason(result: &Value, phrases: &[JsString]) -> &'static st
     if is_third_party_client_message(&text) {
         return "";
     }
-    let rejection = |n: f64| n == 400.0 || n == 403.0 || n == 422.0;
-    let is_rejection = rejection(status) || rejection(http);
+    let is_rejection = status == 400.0 || http == 400.0;
+    if !is_rejection {
+        return "";
+    }
     let failed = is_rejection || js::is_false(get(r, "ok")) || truthy(error);
     if is_rejection && FLAGGED_SESSION_RE.test(&text) {
         return "upstream:flagged_session";
@@ -492,11 +499,11 @@ static LICENSE_CODE_RE: Re = Re::new(
     "i",
 );
 static AUTH_ACCOUNT_BAN_RE: Re = Re::new(
-    r"\b(?:organization_disabled|account_disabled|account_suspended|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated)|this\s+organization\s+has\s+been\s+disabled)\b",
+    r"\b(?:organization_disabled|account_disabled|account_suspended|account_on_hold|account\s+(?:is\s+|has\s+been\s+)?on\s+hold|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated|placed\s+on\s+hold)|this\s+organization\s+has\s+been\s+disabled)\b",
     "i",
 );
 static ACCOUNT_DISABLED_RE: Re = Re::new(
-    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|deactivated_workspace|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
+    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible|on[_\s-]?hold)|account\s+(?:is\s+|has\s+been\s+)?(?:disabled|suspended|banned|terminated|on\s+hold|placed\s+on\s+hold)|deactivated_workspace|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
     "i",
 );
 const AUTH_CREDENTIAL_CODES: &[&str] = &[
@@ -874,6 +881,20 @@ mod tests {
                 ),
             ),
             (
+                "account_disabled",
+                mk_400(
+                    Some("account_on_hold"),
+                    "Your account is on hold due to a billing or policy review.",
+                ),
+            ),
+            (
+                "account_disabled",
+                mk_400(
+                    Some("invalid_request_error"),
+                    "Account is on hold; please contact support.",
+                ),
+            ),
+            (
                 "auth_credential",
                 mk_400(Some("authentication_error"), "OAuth token has been revoked"),
             ),
@@ -960,6 +981,49 @@ mod tests {
         assert_eq!(v.category, "policy_refusal");
         assert!(v.block_session);
         assert_eq!(v.group, "session_block");
+    }
+
+    #[test]
+    fn account_on_hold_403_classifies_as_auth_ban_suspect() {
+        let payload = Obj::new()
+            .num("status", 403.0)
+            .set(
+                "body",
+                Obj::new()
+                    .set(
+                        "error",
+                        Obj::new()
+                            .str("code", "account_on_hold")
+                            .str("message", "Your account is on hold.")
+                            .done(),
+                    )
+                    .done(),
+            )
+            .done();
+        let classified = classify_upstream_error(&payload, &[]);
+        assert!(is_str(get(Some(&classified), "bucket"), "auth_suspect"));
+        assert!(is_str(
+            get(Some(&classified), "reason"),
+            "upstream:auth_ban_suspect"
+        ));
+
+        let prose_only = Obj::new()
+            .num("status", 403.0)
+            .set(
+                "body",
+                Obj::new()
+                    .set(
+                        "error",
+                        Obj::new()
+                            .str("type", "permission_error")
+                            .str("message", "This account is on hold")
+                            .done(),
+                    )
+                    .done(),
+            )
+            .done();
+        let classified2 = classify_upstream_error(&prose_only, &[]);
+        assert!(is_str(get(Some(&classified2), "bucket"), "auth_suspect"));
     }
 
     #[test]
@@ -1058,5 +1122,63 @@ mod tests {
             ),
             crate::replay400::RememberOutcome::Skipped(_)
         ));
+    }
+
+    #[test]
+    fn non_400_responses_never_classify_as_upstream_refusal_or_risk_reason() {
+        use crate::index::from_json;
+        let http_200_refusal = from_json(&serde_json::json!({
+            "ok": true,
+            "status": 200,
+            "stopReason": "refusal",
+            "body": {
+                "stop_reason": "refusal",
+                "content": []
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_200_refusal, None));
+        assert_eq!(upstream_risk_reason(&http_200_refusal, &[]), "");
+
+        let http_403_policy = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 403,
+            "body": {
+                "error": {
+                    "type": "permission_error",
+                    "message": "Output blocked by content filtering policy"
+                }
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_403_policy, None));
+        assert_eq!(upstream_risk_reason(&http_403_policy, &[]), "");
+
+        let http_422_policy = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 422,
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Unable to respond due to usage policy"
+                }
+            }
+        }));
+        assert!(!is_upstream_refusal(&http_422_policy, None));
+        assert_eq!(upstream_risk_reason(&http_422_policy, &[]), "");
+
+        let genuine_400 = from_json(&serde_json::json!({
+            "ok": false,
+            "status": 400,
+            "body": {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Output blocked by content filtering policy (Usage Policy)"
+                }
+            }
+        }));
+        assert!(is_upstream_refusal(&genuine_400, None));
+        assert_eq!(
+            upstream_risk_reason(&genuine_400, &[]),
+            "upstream:usage_policy"
+        );
     }
 }

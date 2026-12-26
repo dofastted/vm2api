@@ -1,4 +1,4 @@
-import type { PresentationLayout, ResolvedLayout } from './crag-layout'
+import type { PresentationLayout } from './crag-layout'
 
 export type AccessPassPolicy = {
   enabled: boolean
@@ -55,31 +55,21 @@ export type DraftPlan = Omit<CragPlan, 'amount_minor' | 'slot_limit'> & {
   slot_limit: number | 'unlimited' | null
 }
 
-export type PlanOption = {
-  sku: string
-  term: string
-  price: string
-  quota: string
-  name?: string
-  description?: string
-  enabled?: boolean
-  remaining?: number | null
-  renewable?: boolean
-  product?: CragProduct
-  stackable?: boolean
-  /** 已格式化的折合月价；null 表示该套餐不适用（月卡或未定价）。 */
-  monthly?: string | null
+/** 界面上的产品名。接口、错误码和查询参数里的产品标识不变。 */
+export const productNames: Record<CragProduct, string> = {
+  'crag-v2': 'CRAG',
+  craggemini: 'CRAG Gemini',
 }
 
 export const copyDefaults = {
   title: '订阅 CRAG',
-  description: '查看订阅套餐和本人历史订单。付款、交付与激活状态分别确认。',
-  plans_title: '订阅套餐',
-  orders_title: '历史订单',
+  description: '同时跑几个槽，就买几个槽位。',
+  plans_title: '需要几个槽位',
+  orders_title: '订单',
   custom_title: '自定义槽位和时长',
-  unavailable_text: '当前未开放收款。可以选择和比较套餐，暂不能创建订单。',
-  empty_plans_text: '暂无可购买的套餐，仍可查看历史订单。',
-  empty_orders_text: '还没有订阅订单。下单后可以在这里查看支付和激活状态。',
+  unavailable_text: '当前暂停收款。可以先比较套餐，已有订阅不受影响。',
+  empty_plans_text: '暂时没有可购买的套餐，已有订阅不受影响。',
+  empty_orders_text: '还没有订单。付款后，订单和到期时间会出现在这里。',
 }
 export type CopyKey = keyof typeof copyDefaults
 export const copyLabels: Record<CopyKey, string> = {
@@ -92,6 +82,18 @@ export const copyLabels: Record<CopyKey, string> = {
   empty_plans_text: '无套餐提示',
   empty_orders_text: '无历史订单提示',
 }
+/** 目录没有给文案时的缺省值。正式页与画布都从这里取，两边不会各写一份。 */
+export function defaultCopy(key: CopyKey, product: CragProduct): string {
+  if (product === 'craggemini') {
+    if (key === 'title') return '订阅 CRAG Gemini'
+    if (key === 'description') return '接入几个 OAuth 环境，就买几个槽位。'
+  }
+  return copyDefaults[key]
+}
+
+export const paymentLabels = { wxpay: '微信支付', alipay: '支付宝' } as const
+export type PaymentMethod = keyof typeof paymentLabels
+
 export type Presentation = Partial<Record<CopyKey, string>> & {
   layout?: PresentationLayout | null
 }
@@ -126,7 +128,7 @@ export function formatPlanDetails(
     price: amountMinor != null ? yuan(amountMinor) : '未定价',
     quota:
       slotLimit === 'unlimited'
-        ? '额度不限'
+        ? '不限槽位'
         : slotLimit != null
           ? `${slotLimit} 个槽位`
           : '槽位待填写',
@@ -155,17 +157,4 @@ export function monthlyPrice(
 ): string | null {
   if (amountMinor == null || months <= 1) return null
   return yuan(amountMinor / months)
-}
-
-/**
- * 按 layout 门控的折合月价。缺省排版就是显示月价，与 crag-auth 的默认语义一致。
- */
-export function monthlyFor(
-  layout: Pick<ResolvedLayout, 'showMonthlyPrice'>,
-  amountMinor: number | null,
-  term: string | null,
-  months?: number
-): string | null {
-  if (!layout.showMonthlyPrice) return null
-  return monthlyPrice(amountMinor, planMonths(term, months))
 }

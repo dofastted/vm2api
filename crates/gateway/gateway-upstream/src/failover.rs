@@ -28,7 +28,7 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{AcquireResponse, AffinityWhy, ErrorClass, NodeKey, NodeType};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::mpsc;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
@@ -348,9 +348,114 @@ pub type LiveProbe = dyn Fn(
     + Send
     + Sync;
 
+/// Synchronous hook notified whenever a Claude VM observes pre-commit `auth_dead` / ban telemetry,
+/// allowing the control plane to run same-`/24` subnet cascade alerting & protective pausing.
+pub type ClaudeAuthDeadHook = Arc<dyn Fn(&NodeKey, &str) + Send + Sync>;
+
+const MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone)]
+struct CachedAnthropicSanitizerEntry {
+    snapshot: Weak<gateway_store::RoutingSnapshot>,
+    config: Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>,
+}
+
+/// Snapshot-keyed cache for parsed [`gateway_sanitize::anthropic::AnthropicSanitizerConfig`].
+///
+/// Keying by [`Weak<gateway_store::RoutingSnapshot>`] guarantees:
+/// - Zero ABA: while a `Weak` remains cached, the underlying `ArcInner` heap allocation cannot be
+///   freed or reused at the same address, and `weak_count >= 1` also blocks in-place `Arc::get_mut`.
+/// - Immediate refresh on reload: newly published `Arc<RoutingSnapshot>` instances always have a
+///   distinct allocation address and immediately parse once while pruning dead `Weak` entries.
+/// - Zero stale payload retention: dropping an old `Arc<RoutingSnapshot>` immediately frees its
+///   `raw: serde_json::Value` without waiting for cache eviction.
+/// - Zero per-request copy: hits only perform a wait-free `ArcSwap::load`, pointer comparison, and
+///   `Arc::clone` of the shared config.
+pub(crate) struct AnthropicSanitizerConfigCache {
+    entries: arc_swap::ArcSwap<Vec<CachedAnthropicSanitizerEntry>>,
+    write_lock: parking_lot::Mutex<()>,
+}
+
+impl Default for AnthropicSanitizerConfigCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnthropicSanitizerConfigCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: arc_swap::ArcSwap::from_pointee(Vec::new()),
+            write_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn get_or_parse(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.get_or_parse_with(
+            routing_snap,
+            gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json,
+        )
+    }
+
+    pub(crate) fn get_or_parse_with<F>(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+        parse: F,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>
+    where
+        F: FnOnce(&serde_json::Value) -> gateway_sanitize::anthropic::AnthropicSanitizerConfig,
+    {
+        let target_ptr = Arc::as_ptr(routing_snap);
+        {
+            let entries = self.entries.load();
+            if let Some(hit) = entries
+                .iter()
+                .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+            {
+                return Arc::clone(&hit.config);
+            }
+        }
+
+        let _guard = self.write_lock.lock();
+        let current = self.entries.load();
+        if let Some(hit) = current
+            .iter()
+            .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+        {
+            return Arc::clone(&hit.config);
+        }
+
+        let parsed = Arc::new(parse(&routing_snap.raw));
+        let mut next: Vec<CachedAnthropicSanitizerEntry> = current
+            .iter()
+            .filter(|entry| entry.snapshot.strong_count() > 0)
+            .cloned()
+            .collect();
+        if next.len() >= MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES {
+            let drop_count = next.len() + 1 - MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES;
+            next.drain(..drop_count);
+        }
+        next.push(CachedAnthropicSanitizerEntry {
+            snapshot: Arc::downgrade(routing_snap),
+            config: Arc::clone(&parsed),
+        });
+        self.entries.store(Arc::new(next));
+        parsed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.entries.load().len()
+    }
+}
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
+    pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -366,12 +471,14 @@ pub struct FailoverRunner {
     observability: Option<Arc<dyn SidebandObservabilitySink>>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    anthropic_sanitizer_cache: Arc<AnthropicSanitizerConfigCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
+    gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
@@ -437,6 +544,7 @@ impl FailoverRunner {
         ));
         Self {
             live_probe: std::sync::OnceLock::new(),
+            claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
             auth_store,
@@ -453,6 +561,7 @@ impl FailoverRunner {
             observability: None,
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            anthropic_sanitizer_cache: Arc::new(AnthropicSanitizerConfigCache::new()),
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
@@ -464,6 +573,9 @@ impl FailoverRunner {
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
+            ),
+            gemini_system_prefix_affinity: Arc::new(
+                crate::unified::GeminiSystemPrefixAffinityStore::new(),
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
@@ -623,12 +735,20 @@ impl FailoverRunner {
             body_snippet,
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
-        if result.is_some_and(|batch| batch.updated == 0)
-            || !engine
-                .config_snapshot()
-                .codex_grant(&node_key)
-                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
-        {
+        let batch_zero = result.is_some_and(|batch| batch.updated == 0);
+        let grant_mismatch = !engine
+            .config_snapshot()
+            .codex_grant(&node_key)
+            .is_some_and(|g| g.resolve(vm_id, grant).is_some());
+        if batch_zero || grant_mismatch {
+            tracing::warn!(
+                node_key = %node_key,
+                vm_id = %vm_id,
+                http_status = status.as_u16(),
+                batch_updated_zero = batch_zero,
+                codex_grant_mismatch = grant_mismatch,
+                "dropping codex response telemetry due to codex_grant mismatch or zero updated batch"
+            );
             return None;
         }
         if let Some(hook) = hook
@@ -895,6 +1015,18 @@ impl FailoverRunner {
         &self.unfit_cache
     }
 
+    pub(crate) fn anthropic_sanitizer_config(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.anthropic_sanitizer_cache.get_or_parse(routing_snap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anthropic_sanitizer_cache(&self) -> &Arc<AnthropicSanitizerConfigCache> {
+        &self.anthropic_sanitizer_cache
+    }
+
     pub fn sanitizer_prefix_cache(
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
@@ -915,6 +1047,12 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
         &self.gemini_conversation_lineage
+    }
+
+    pub fn gemini_system_prefix_affinity(
+        &self,
+    ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
+        &self.gemini_system_prefix_affinity
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
@@ -1121,11 +1259,11 @@ pub(crate) fn is_zero_execution_slot_busy(
         })
 }
 
-/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+/// Builds the `429 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
 pub(crate) fn build_session_home_slot_busy_payload(
     attempt_count: u32,
 ) -> (StatusCode, HeaderMap, Bytes) {
-    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let status = StatusCode::TOO_MANY_REQUESTS;
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -1138,7 +1276,7 @@ pub(crate) fn build_session_home_slot_busy_payload(
             "error": {
                 "type": "overloaded_error",
                 "code": "pool_overloaded",
-                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "message": crate::unified::CLIENT_POOL_BUSY_MESSAGE,
                 "details": {
                     "reason": "session_home_slot_busy",
                     "attempt_count": attempt_count,
@@ -1429,7 +1567,7 @@ mod keep_session_home_tests {
         ));
 
         let (status, headers, body) = build_session_home_slot_busy_payload(3);
-        assert_eq!(status.as_u16(), 529);
+        assert_eq!(status.as_u16(), 429);
         assert_eq!(
             headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
             Some("1")

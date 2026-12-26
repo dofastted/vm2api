@@ -225,17 +225,19 @@ export function SlidingTabs<T extends string>({
                 : 'text-muted-foreground hover:bg-card/55 hover:text-foreground'
             )}
           >
-            <span className='flex w-full items-center gap-2'>
+            <span className='flex w-full items-center gap-2 max-md:flex-wrap'>
               {item.icon}
               <span className='text-sm font-medium whitespace-nowrap text-foreground'>
                 {item.label}
               </span>
               {item.badge ? (
-                <span className='ml-auto'>{item.badge}</span>
+                <span className='ml-auto whitespace-nowrap max-md:ml-0'>
+                  {item.badge}
+                </span>
               ) : null}
             </span>
             {item.description ? (
-              <span className='line-clamp-1 w-full text-xs text-muted-foreground'>
+              <span className='line-clamp-1 w-full text-xs text-muted-foreground max-md:line-clamp-none'>
                 {item.description}
               </span>
             ) : null}

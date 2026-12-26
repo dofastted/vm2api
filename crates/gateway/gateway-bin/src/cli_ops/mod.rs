@@ -3,11 +3,13 @@
 //! Dispatched at the very top of `main()` before `tracing_subscriber` or `GatewayConfig::from_env()`
 //! so stdout remains pure JSON / CLI output with zero log noise.
 
+pub mod codex_kernel_owner;
 pub mod crag_os_sync;
 mod fetch_installer;
 pub mod fleet_services;
 pub mod migration_guard;
 pub mod node_preflight;
+pub mod official_cc_resident;
 mod panel_client;
 pub mod pull_os;
 pub mod seed_crag;
@@ -36,6 +38,8 @@ pub fn maybe_run_from_args() -> Option<i32> {
         "fleet-services" => fleet_services::run(&rest),
         "update-crag" => update_crag::run(&rest),
         "upgrade-probe" => upgrade_probe::run(&rest),
+        codex_kernel_owner::NAME => codex_kernel_owner::run(&rest),
+        vm2_hostports::official_cc::RESIDENT_SUBCOMMAND => official_cc_resident::run(&rest),
         _ => return None,
     };
     let _ = std::io::stdout().flush();

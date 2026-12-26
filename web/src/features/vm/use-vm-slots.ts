@@ -191,6 +191,8 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
     geminiInventory,
     geminiNeedsMaintenance,
     isAdmin,
+    poolsReady: isAdmin && schedulerPools.data !== undefined,
+    poolsFailed: isAdmin && schedulerPools.isError,
     readOnly,
     /** 不含 Gemini 环境。 */
     vms,

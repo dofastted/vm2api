@@ -18,6 +18,7 @@
 //! Text is handled as UTF-16 code units with JavaScript semantics ([`vm2_jscompat`]), exactly like
 //! the Node implementation, so the ported regular expressions keep their behaviour.
 
+pub mod annotation;
 pub mod budget;
 pub mod cancel;
 pub mod config;

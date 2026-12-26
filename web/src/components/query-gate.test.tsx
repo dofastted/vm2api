@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
@@ -122,6 +122,20 @@ describe('QueryGate skeleton, placeholder, and SWR rules (§4.2, §4.3, §4.5)',
     )
     expect(auth401Html).toContain('缓存数据')
     expect(auth401Html).not.toContain('数据可能已过期')
+  })
+
+  it('keeps the content in the same place when the stale alert comes and goes', () => {
+    const content = <div>打开的抽屉</div>
+    const place = (staleError: unknown) => {
+      const gate = QueryGate({
+        loading: false,
+        error: null,
+        staleError,
+        children: content,
+      }) as ReactElement<{ children: ReactNode[] }>
+      return [gate.type, gate.props.children.indexOf(content)]
+    }
+    expect(place(new Error('upstream timeout'))).toEqual(place(null))
   })
 })
 

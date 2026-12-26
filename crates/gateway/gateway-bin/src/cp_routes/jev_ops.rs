@@ -937,14 +937,7 @@ mod tests {
     use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    use gateway_store::test_pg_url;
 
     #[tokio::test]
     async fn jev_usage_returns_keys_for_empty_and_configured_keys() {

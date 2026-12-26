@@ -6,14 +6,15 @@ use super::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, Duration, FailoverRunner,
     FlatStreamEvent, FlatUsage, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
     GatewayStreamResponse, Gemini429StopLossLogCtx, HEALTH_VIA_CACHE, HeaderMap, HeaderValue,
-    ImageUsageInput, Instant, LastAttemptLogSnapshot, ParsedInbound, PendingAttemptFailure,
-    PersonaHideConfig, PersonaResponseMaskConfig, PoolId, PriceCatalog, PricingChannelContext,
-    ProtoCacheTtl, RawAttemptTelemetry, RenderedClientResponse, RequestAttemptRow,
-    ResolvedRequestLog, RiskPrincipal, StatusCode, TargetChannel, UnifiedExecutionOutcome,
-    UnifiedPricingInput, UnifiedRequestContext, UpstreamRefusalRememberInput, UsageLogRow, Value,
-    WireProtocol, advisor_usage_from_iterations_json, api_key_kind_for_log,
-    build_health_probe_target, build_request_debug_row, codex_overload, compute_model_mismatch,
-    decide_health_probe_intercept, emit_sideband_observability, enqueue_client_cancelled_usage_log,
+    HealthProbeConfig, ImageUsageInput, Instant, LastAttemptLogSnapshot, PROBE_BLOCK_VIA,
+    ParsedInbound, PendingAttemptFailure, PersonaHideConfig, PersonaResponseMaskConfig, PoolId,
+    PriceCatalog, PricingChannelContext, ProtoCacheTtl, RawAttemptTelemetry,
+    RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog, RiskPrincipal, StatusCode,
+    TargetChannel, UnifiedExecutionOutcome, UnifiedPricingInput, UnifiedRequestContext,
+    UpstreamRefusalRememberInput, UsageLogRow, Value, WireProtocol,
+    advisor_usage_from_iterations_json, api_key_kind_for_log, build_health_probe_target,
+    build_request_debug_row, codex_overload, compute_model_mismatch, decide_health_probe_intercept,
+    decide_probe_block_with_cfg, emit_sideband_observability, enqueue_client_cancelled_usage_log,
     extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log, inbound_body_has_tools,
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
@@ -50,6 +51,31 @@ pub(super) struct ExtraBillingUsage {
     pub(super) image: Option<ImageUsageInput>,
     pub(super) image_usage_json: Option<String>,
     pub(super) stop_details_category: Option<String>,
+}
+
+/// Enrich the `usage_logs.intercept` JSON string with upstream `stop_details.category`
+/// (e.g. `frontier_llm`, `cyber`, `bio`, `reasoning_extraction`) when present so monitoring
+/// can separate benign probabilistic `frontier_llm` refusals from true policy refusals.
+pub(super) fn enrich_intercept_stop_category(
+    intercept: Option<String>,
+    stop_category: Option<&str>,
+) -> Option<String> {
+    let cat = stop_category.map(str::trim).filter(|s| !s.is_empty());
+    let Some(cat) = cat else {
+        return intercept;
+    };
+    match intercept {
+        Some(raw) if !raw.trim().is_empty() => {
+            if let Ok(mut val) = serde_json::from_str::<Value>(&raw)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert("stop_category".to_owned(), Value::String(cat.to_owned()));
+                return serde_json::to_string(&val).ok().or(Some(raw));
+            }
+            Some(raw)
+        }
+        _ => Some(serde_json::json!({ "stop_category": cat }).to_string()),
+    }
 }
 
 impl ExtraBillingUsage {
@@ -361,6 +387,55 @@ pub(super) async fn record_usage_and_billing_standalone(
     .await;
 }
 
+fn is_notable_gemini_lineage_telemetry(tel: &Value) -> bool {
+    let Some(obj) = tel.as_object() else {
+        return false;
+    };
+    obj.get("retry_salt").is_some_and(|v| !v.is_null())
+        || obj
+            .get("trailing_tool_ids_isolated")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        || obj
+            .get("continuation_source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "partial_mismatch")
+        || obj
+            .get("lineage_branched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("fresh_branch_cold_seed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("slot_switched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("hop1_state_mismatch_error")
+            .is_some_and(|v| !v.is_null())
+}
+
+fn merge_notable_gemini_lineage_telemetry(
+    existing: Option<String>,
+    diagnostics: &AttemptDiagnostics,
+) -> Option<String> {
+    let Some(tel) = diagnostics.error_details.get("gemini_lineage_telemetry") else {
+        return existing;
+    };
+    if !is_notable_gemini_lineage_telemetry(tel) {
+        return existing;
+    }
+    let mut obj = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_usage_and_billing_impl(
     engine: Option<&scheduler_core::SchedulerEngine>,
@@ -591,10 +666,12 @@ pub(super) async fn record_usage_and_billing_impl(
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
                 error_message: meta.error_message,
-                error_details: meta
-                    .codex_degradation
-                    .as_ref()
-                    .and_then(|obs| obs.merge_into_error_details_json(None)),
+                error_details: merge_notable_gemini_lineage_telemetry(
+                    meta.codex_degradation
+                        .as_ref()
+                        .and_then(|obs| obs.merge_into_error_details_json(None)),
+                    &meta.diagnostics,
+                ),
                 input_tokens: in_tok as i64,
                 output_tokens: out_tok as i64,
                 cache_read_tokens: cache_read as i64,
@@ -652,7 +729,10 @@ pub(super) async fn record_usage_and_billing_impl(
                 ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
-                intercept: meta.intercept,
+                intercept: enrich_intercept_stop_category(
+                    meta.intercept,
+                    extra_billing.stop_details_category.as_deref(),
+                ),
                 ..UsageLogRow::default()
             };
             let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
@@ -797,6 +877,141 @@ impl FailoverRunner {
                 .record_billing_delta_with_stage(delta, staged)
                 .await;
         }
+    }
+
+    /// Hard-rejects disallowed probe requests (e.g. `1+1=` arithmetic probes, tiny `max_tokens`
+    /// single-turn probes, or optionally all standard probes) with HTTP 403 before acquiring any
+    /// scheduler lease or touching an upstream account.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_block_probe(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound: &ParsedInbound,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        hp_cfg: &HealthProbeConfig,
+        official_traffic: Option<bool>,
+        started_at: Instant,
+    ) -> Option<UnifiedExecutionOutcome> {
+        let (hp_proto, _, _, _, _) =
+            build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)?;
+        let raw_json = inbound.raw_json()?;
+        let decision = decide_probe_block_with_cfg(
+            &ctx.headers,
+            raw_json,
+            hp_cfg,
+            hp_proto,
+            official_traffic,
+        )?;
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            api_key_id = %ctx.api_key.id,
+            reason = decision.reason.as_str(),
+            status = decision.status_code,
+            model = %facts.requested_model,
+            max_tokens = decision.max_tokens,
+            text_preview = %decision.text_preview,
+            "hard-blocked probe request before upstream dispatch"
+        );
+        let err = CanonicalStreamError {
+            code: CompactString::const_new("probe_blocked"),
+            message: decision.message.clone(),
+            status: decision.status_code,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let rendered =
+            with_no_retry_header(write_error_as(ctx.endpoint_kind.wire_protocol(), &err));
+        self.record_probe_block_usage_log(
+            ctx,
+            facts,
+            log_cfg,
+            effective_device_id,
+            &decision,
+            started_at,
+            raw_json,
+            &rendered,
+        );
+        Some(UnifiedExecutionOutcome::Immediate(rendered))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_probe_block_usage_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        decision: &gateway_proto::health_probe::ProbeBlockDecision,
+        started_at: Instant,
+        inbound_json: &Value,
+        rendered: &RenderedClientResponse,
+    ) {
+        if log_cfg.is_off() {
+            return;
+        }
+        let now_ms = self.engine().now_ms();
+        let api_key_kind = api_key_kind_for_log(&ctx.api_key);
+        let usage_row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(log_cfg.as_str().to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            status: Some(i32::from(decision.status_code)),
+            upstream_status: None,
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind.to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: group_id_for_log(&ctx.api_key),
+            via: Some(PROBE_BLOCK_VIA.to_owned()),
+            upstream_type: None,
+            final_state: Some("probe_blocked".to_owned()),
+            error_code: Some(decision.reason.as_str().to_owned()),
+            error_message: Some(decision.message.clone()),
+            attempt_count: Some(0),
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            scheduler_session_id: session_id_for_log(facts.session_key.as_deref()),
+            inbound_device_id: session_id_for_log(effective_device_id),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent: ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            ..UsageLogRow::default()
+        };
+        if log_cfg.is_debug() {
+            let resp_cap = DebugResponseCapture::from_bytes(
+                rendered.status.as_u16(),
+                &rendered.headers,
+                &rendered.body,
+                log_cfg.max_debug_body_chars,
+            );
+            self.log_sink().enqueue_debug(build_request_debug_row(
+                &usage_row,
+                DebugRecordInput {
+                    log_cfg,
+                    inbound_headers: &ctx.headers,
+                    inbound_body: Some(inbound_json),
+                    outbound: None,
+                    response: Some(resp_cap),
+                    hop_meta: None,
+                },
+            ));
+        }
+        if let Some(obs) = self.observability() {
+            emit_sideband_observability(obs, &usage_row, now_ms, None);
+        }
+        self.log_sink().enqueue_usage(usage_row);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1339,10 +1554,8 @@ impl FailoverRunner {
         rendered: &RenderedClientResponse,
         pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
+        block_details: Option<&Value>,
     ) {
-        if log_cfg.is_off() {
-            return;
-        }
         let (via, final_state, stop_reason) = match err_code {
             "refusal_guard" => {
                 let state = if is_session_block_refusal_message(err_message) {
@@ -1355,6 +1568,17 @@ impl FailoverRunner {
                     "refusal_guard"
                 };
                 ("refusal-guard", state, Some("refusal"))
+            }
+            "client_protocol_400_guard" => {
+                ("client-protocol-guard", "client_protocol_400_guard", None)
+            }
+            "gemini_429_stop_loss" => {
+                let state = if is_session_block_refusal_message(err_message) {
+                    "gemini_429_stop_loss_session"
+                } else {
+                    "gemini_429_stop_loss"
+                };
+                ("gemini-429-stop-loss", state, None)
             }
             "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
             "session_verification_unavailable" => {
@@ -1378,6 +1602,54 @@ impl FailoverRunner {
             }
             _ => ("pre-dispatch", "rejected", None),
         };
+        let mut details_map = serde_json::Map::new();
+        if let Some(obj) = block_details.and_then(Value::as_object) {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    details_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(sid) = gemini_ban_session_id.filter(|s| s.starts_with("gemfp_")) {
+            details_map.insert("ban_session_id".to_owned(), Value::String(sid.to_owned()));
+        }
+        details_map
+            .entry("blocked_by".to_owned())
+            .or_insert_with(|| Value::String(final_state.to_owned()));
+        details_map
+            .entry("error_code".to_owned())
+            .or_insert_with(|| Value::String(err_code.to_owned()));
+        if let Some(sid) = effective_pre_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details_map
+                .entry("session_id".to_owned())
+                .or_insert_with(|| Value::String(sid.to_owned()));
+        }
+        if let Some(did) = effective_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            details_map
+                .entry("device_id".to_owned())
+                .or_insert_with(|| Value::String(did.to_owned()));
+        }
+        let details_json_str = Value::Object(details_map).to_string();
+        tracing::warn!(
+            target: "gateway_upstream::risk_block",
+            request_id = %ctx.request_id,
+            http_status = rendered.status.as_u16(),
+            error_code = %err_code,
+            via = %via,
+            final_state = %final_state,
+            session_id = ?effective_pre_session_id,
+            device_id = ?effective_device_id,
+            api_key_id = %ctx.api_key.id,
+            block_details = %details_json_str,
+            message = %err_message,
+            "request blocked by pre-dispatch risk guard"
+        );
+        if log_cfg.is_off() {
+            return;
+        }
         let now_ms = self.engine().now_ms();
         let user_agent = ctx
             .headers
@@ -1385,9 +1657,7 @@ impl FailoverRunner {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let reasoning_effort = reasoning_effort_of_inbound(inbound_body_json).map(str::to_owned);
-        let error_details = gemini_ban_session_id
-            .filter(|s| s.starts_with("gemfp_"))
-            .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
+        let error_details = Some(details_json_str);
         let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
             .then(|| "blocked".to_owned());
         let mut row = UsageLogRow {
@@ -1542,6 +1812,7 @@ impl FailoverRunner {
         stop_reason: Option<&'static str>,
         device_trusted: bool,
         platform: &'static str,
+        principal_id: String,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
@@ -1562,6 +1833,7 @@ impl FailoverRunner {
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
+                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
                 .await;
             return;
@@ -1581,6 +1853,7 @@ impl FailoverRunner {
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
+                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
                 .await;
         });
@@ -1658,7 +1931,7 @@ impl FailoverRunner {
 
         let gemini_block_msg = self.pre_dispatch().gemini_429_client_message();
         let err = CanonicalStreamError {
-            code: CompactString::const_new("refusal_guard"),
+            code: CompactString::const_new("gemini_429_stop_loss"),
             message: gemini_block_msg.clone(),
             status: 400,
             retryable: false,
@@ -1670,9 +1943,9 @@ impl FailoverRunner {
             let now_ms = self.engine().now_ms();
             let upstream_status_i32 = i32::from(if http_status == 0 { 429 } else { http_status });
             let final_state = if ban_written {
-                "refusal_session"
+                "gemini_429_stop_loss_session"
             } else {
-                "refusal_guard"
+                "gemini_429_stop_loss"
             };
             let upstream_reason = if is_res_exhausted {
                 GEMINI_429_REFUSAL_REASON
@@ -1702,6 +1975,13 @@ impl FailoverRunner {
                 "ban_session_id".to_owned(),
                 serde_json::json!(principal.session_id.as_deref()),
             );
+            if let Some(val) = log_ctx
+                .diagnostics
+                .error_details
+                .get("gemini_lineage_telemetry")
+            {
+                details_map.insert("gemini_lineage_telemetry".to_owned(), val.clone());
+            }
             insert_gemini_429_flavour_details(
                 &mut details_map,
                 http_status,
@@ -1758,8 +2038,8 @@ impl FailoverRunner {
                 via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
                 upstream_type: upstream_type.clone(),
                 final_state: Some(final_state.to_owned()),
-                stop_reason: Some("refusal".to_owned()),
-                error_code: Some("refusal_guard".to_owned()),
+                stop_reason: None,
+                error_code: Some("gemini_429_stop_loss".to_owned()),
                 error_message: Some(gemini_block_msg),
                 error_details: details_json.clone(),
                 session_id: session_id_for_log(log_ctx.facts.session_key.as_deref()),
@@ -1790,7 +2070,7 @@ impl FailoverRunner {
                 wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
-                error_code: Some("refusal_guard".to_owned()),
+                error_code: Some("gemini_429_stop_loss".to_owned()),
                 upstream_type,
                 error_details_json: details_json,
                 ..log_ctx.diagnostics.row()
@@ -1858,5 +2138,37 @@ impl FailoverRunner {
             Some((deadline, inflight_token)),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod stop_category_tests {
+    use super::enrich_intercept_stop_category;
+
+    #[test]
+    fn enriches_existing_and_missing_intercept_with_stop_category() {
+        assert_eq!(
+            enrich_intercept_stop_category(None, None),
+            None,
+            "absent stop_category keeps None"
+        );
+        assert_eq!(
+            enrich_intercept_stop_category(Some(r#"{"by":"jev"}"#.to_owned()), None),
+            Some(r#"{"by":"jev"}"#.to_owned()),
+            "absent stop_category keeps existing intercept untouched"
+        );
+        let merged = enrich_intercept_stop_category(
+            Some(r#"{"by":"jev","outcome":"pass"}"#.to_owned()),
+            Some("frontier_llm"),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["by"], "jev");
+        assert_eq!(parsed["outcome"], "pass");
+        assert_eq!(parsed["stop_category"], "frontier_llm");
+
+        let fresh = enrich_intercept_stop_category(None, Some("cyber")).unwrap();
+        let parsed_fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(parsed_fresh["stop_category"], "cyber");
     }
 }

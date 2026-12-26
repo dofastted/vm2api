@@ -478,6 +478,7 @@ pub async fn forward_resolved_target(
         }
         return Err(err);
     }
+    let round = resolved.exit.fsm.round();
     let admission = match resolved.exit.fsm.check_admissible(now_ms) {
         Ok(p) => p,
         Err(reason) => {
@@ -627,7 +628,7 @@ pub async fn forward_resolved_target(
             );
             if let Some(kind) = failure_kind_from_error(&err) {
                 half_open_guard.disarm();
-                engine.record_exit_failure(&resolved.exit, kind, &err.to_string());
+                engine.record_admitted_failure(&resolved.exit, Some(round), kind, &err.to_string());
             }
             if let Some(ack) = explicit_ack {
                 ack.send_err(&mut client, &err).await;

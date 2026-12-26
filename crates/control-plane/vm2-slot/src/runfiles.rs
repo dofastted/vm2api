@@ -268,9 +268,10 @@ pub struct CragV2Block {
     /// `Some(listen_vsock_port)` on a custom-erofs KVM slot.
     pub custom_kvm: Option<Option<f64>>,
     pub telemetry_identity: TelemetryIdentity,
-    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1`:
-    /// omit `upload_interval_seconds` from `kernel.json.telemetry` so companion PTY
-    /// native CC keeps its natural ~10s + GrowthBook cadence instead of a 600s batch override.
+    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1` or
+    /// `crag_shm_inmem_telemetry_v1`: omit `upload_interval_seconds` from `kernel.json.telemetry`
+    /// so native CC (companion PTY or single-PID SHM in-memory) keeps its natural ~10s +
+    /// GrowthBook cadence instead of a 600s batch override.
     pub native_tui_telemetry: bool,
 }
 
@@ -728,7 +729,7 @@ pub fn write_run_files(
 mod stage3_telemetry_cadence_tests {
     use super::*;
     use crate::kernel_config::{
-        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, build_native_telemetry,
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, CAP_CRAG_SHM_INMEM_TELEMETRY_V1, build_native_telemetry,
         resolve_crag_native_tui_telemetry_capability, supports_crag_native_tui_telemetry_kernel,
     };
 
@@ -876,5 +877,70 @@ mod stage3_telemetry_cadence_tests {
             resolve_crag_native_tui_telemetry_capability(None, None, &target_empty_then_runtime),
             "empty array and non-array capabilities must fall through to runtime.capabilities"
         );
+    }
+
+    #[test]
+    fn shm_inmem_telemetry_capability_matches_native_tui_cadence_and_precedence() {
+        let caps_shm = JsValue::Array(vec![
+            JsValue::from("prompt_spec_v1"),
+            JsValue::from(CAP_CRAG_SHM_INMEM_TELEMETRY_V1),
+        ]);
+        let caps_legacy = JsValue::Array(vec![JsValue::from("prompt_spec_v1")]);
+        let manifest_shm = JsObject::new().with("capabilities", caps_shm.clone());
+        let manifest_legacy = JsObject::new().with("capabilities", caps_legacy);
+
+        assert!(supports_crag_native_tui_telemetry_kernel(
+            None,
+            Some(&caps_shm)
+        ));
+        assert!(supports_crag_native_tui_telemetry_kernel(
+            Some(&manifest_shm),
+            None
+        ));
+
+        let mut worker_shm = JsObject::new();
+        worker_shm.set("capabilities", caps_shm.clone());
+        let target_shm = JsValue::Object(
+            JsObject::new()
+                .with("capabilities", JsValue::Null)
+                .with("worker_status", JsValue::Object(worker_shm)),
+        );
+
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            Some(&manifest_shm),
+            None,
+            &JsValue::Object(JsObject::new()),
+        ));
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            None,
+            Some(&caps_shm),
+            &JsValue::Object(JsObject::new()),
+        ));
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            None,
+            None,
+            &target_shm,
+        ));
+        assert!(
+            !resolve_crag_native_tui_telemetry_capability(
+                Some(&manifest_legacy),
+                None,
+                &target_shm,
+            ),
+            "authoritative manifest without shm_inmem/native_tui must override stale worker_status"
+        );
+
+        let cfg = build_kernel_config(&sample_kernel_input(
+            resolve_crag_native_tui_telemetry_capability(Some(&manifest_shm), None, &target_shm),
+        ));
+        let tel = cfg
+            .get("telemetry")
+            .and_then(JsValue::as_object)
+            .expect("telemetry object present");
+        assert!(
+            tel.get("upload_interval_seconds").is_none(),
+            "crag_shm_inmem_telemetry_v1 kernel must omit 600s upload_interval_seconds override"
+        );
+        assert_eq!(tel.get("audit_retention_days"), Some(&JsValue::from(7.0)));
     }
 }

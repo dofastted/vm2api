@@ -6,18 +6,20 @@ use gateway_upstream::{
 };
 use std::collections::BTreeMap;
 
-fn valid_image(data: &str) -> Option<&'static str> {
+fn valid_image(data: &str, allow_gif: bool) -> Option<&'static str> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .ok()?;
     if bytes.len() > DEFAULT_MAX_REMOTE_IMAGE_BYTES {
         return None;
     }
-    let mime = super::super::image_params::detect_image_magic_mime(&bytes, false).ok()?;
+    let mime = super::super::image_params::detect_image_magic_mime(&bytes, allow_gif).ok()?;
     validate_image_dimensions(&bytes, DEFAULT_MAX_IMAGE_DIMENSION_PX).ok()?;
     match mime {
         "image/png" if bytes.ends_with(b"IEND\xaeB`\x82") => Some(mime),
         "image/jpeg" if bytes.ends_with(&[0xff, 0xd9]) => Some(mime),
+        // The last block's terminator, then the GIF trailer.
+        "image/gif" if bytes.ends_with(&[0x00, 0x3b]) => Some(mime),
         "image/webp"
             if u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize + 8
                 == bytes.len() =>
@@ -37,7 +39,7 @@ pub(super) fn validate_references(body: &Value) -> Option<()> {
     {
         let url = entry.as_str().or_else(|| entry["image_url"].as_str())?;
         let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
-        if valid_image(data)? != mime {
+        if valid_image(data, false)? != mime {
             return None;
         }
     }
@@ -199,7 +201,7 @@ fn product(row: &Value) -> Option<&str> {
     match (row.get("b64_json"), row.get("url")) {
         (Some(v), None) => {
             let b64 = v.as_str()?;
-            valid_image(b64)?;
+            valid_image(b64, true)?;
             Some(b64)
         }
         (None, Some(v)) => {
@@ -570,7 +572,7 @@ pub(super) async fn stream_fixed(
         });
         bill.outcome = result;
         if result == "success" {
-            lease.commit();
+            lease.commit_images(count);
             lease.release_ok(None, None, None);
         } else if result == "failed" {
             lease.release_failure(
@@ -745,6 +747,44 @@ mod tests {
         assert_eq!(events.slots.len(), 2);
         assert_eq!(events.boundaries, ends);
         assert_eq!(events.usage, Some(usage));
+    }
+
+    #[test]
+    fn complete_gif_is_a_product_but_never_a_reference() {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let gif =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        let model = "gpt-image-2";
+        let json_result =
+            |b64: &str| validate_json(&mut json!({"data":[{"b64_json":b64}]}), model, 1);
+        let sse_result = |b64: &str| {
+            let event = json!({"type":"image_generation.completed","b64_json":b64});
+            ImageEvents::default().push(format!("data: {event}\n\n").as_bytes(), model, 1)
+        };
+        let complete = encode(gif);
+        json_result(&complete).unwrap();
+        sse_result(&complete).unwrap();
+        let truncated = encode(&gif[..gif.len() - 1]);
+        for result in [json_result(&truncated), sse_result(&truncated)] {
+            assert_eq!(result.unwrap_err().reason, "invalid_product");
+        }
+        let reference = json!({"images":[format!("data:image/gif;base64,{complete}")]});
+        assert!(validate_references(&reference).is_none());
+    }
+
+    #[test]
+    fn frame_params_are_limited_to_openai_image_endpoints() {
+        for spec in gateway_ir::IMAGE_MODELS {
+            for (field, max) in [("frame_count", 60), ("frame_duration_ms", 10_000)] {
+                let accepts = |value: u64| {
+                    let body = json!({"model":spec.id,"prompt":"draw",field:value});
+                    ImageRequest::parse(body, spec, "/v1/images/generations").is_ok()
+                };
+                let openai = spec.provider == ImageProvider::Openai;
+                assert_eq!(accepts(max), openai, "{} {field}", spec.id);
+                assert!(!accepts(0) && !accepts(max + 1));
+            }
+        }
     }
 
     #[test]

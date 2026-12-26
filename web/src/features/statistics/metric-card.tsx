@@ -153,7 +153,7 @@ export function BentoMetricCard({
   return (
     <div
       className={cn(
-        'relative overflow-hidden rounded-2xl p-5 md:p-6',
+        'relative overflow-hidden rounded-2xl p-5 max-md:p-3.5 md:p-6',
         'bg-card/60 dark:bg-[rgba(20,20,23,0.5)]',
         'backdrop-blur-lg',
         'border border-border/50 dark:border-white/[0.08]',
@@ -180,14 +180,14 @@ export function BentoMetricCard({
           <div className='flex min-w-0 items-center gap-3'>
             <div
               className={cn(
-                'flex-shrink-0 rounded-lg p-2',
+                'flex-shrink-0 rounded-lg p-2 max-md:hidden',
                 colors.iconBg,
                 'transition-all duration-300 group-hover:scale-105'
               )}
             >
               <Icon className={cn('h-4 w-4', colors.text)} />
             </div>
-            <h2 className='truncate text-sm font-medium text-muted-foreground transition-colors group-hover:text-foreground/80'>
+            <h2 className='truncate text-sm font-medium text-muted-foreground transition-colors group-hover:text-foreground/80 max-md:text-[13px] max-md:whitespace-normal'>
               {title}
             </h2>
           </div>

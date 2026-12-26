@@ -2981,7 +2981,13 @@ pub(crate) async fn recover_degraded_slot(
         Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => return Ok(false),
         Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
     };
-    if !previous.restricted && previous.consecutive_degraded == 0 && previous.status != "degraded" {
+    let legacy_unknown_manual = previous.status == "unknown"
+        && previous.detection_source.as_deref() == Some("manual_recover");
+    if !previous.restricted
+        && previous.consecutive_degraded == 0
+        && previous.status != "degraded"
+        && !legacy_unknown_manual
+    {
         return Ok(false);
     }
     // The VM route already holds the slot lifecycle lock. Use the plugin's conditional
@@ -4824,7 +4830,14 @@ impl SlotCredRuntime for P6Runtime {
         let sup = self.host.supervisor.clone();
         let vm_owned = vm.clone();
         tokio::spawn(async move {
-            let _ = sup.restart(&vm_owned, 15_000, false).await;
+            let res = sup.restart(&vm_owned, 15_000, false).await;
+            if res.get("ok") != Some(&Value::Bool(true)) {
+                tracing::warn!(
+                    vm = %s(&vm_owned, "id"),
+                    result = %res,
+                    "[p6r] reload_kernel_when_idle restart failed"
+                );
+            }
         });
     }
 
@@ -5127,6 +5140,18 @@ impl SlotCredRuntime for P6Runtime {
             .await
     }
 
+    async fn codex_batch_preview(&self, body: &Value) -> Result<Value, CodexCredError> {
+        self.codex_cred.codex_batch_preview(body).await
+    }
+
+    async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
+        let seats = {
+            let ctl = self.proxies_view.0.ctl.lock().await;
+            ctl.pool.pool.open_seats(proxy_id)
+        };
+        Ok(self.codex_cred.batch_capacity(seats))
+    }
+
     async fn codex_exchange_auth_code(
         &self,
         vm: &Value,
@@ -5157,6 +5182,24 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
             .await?;
+        // `vm` is the record before the import, the last place that names the account a row the
+        // gateway auto-opened was counting for.
+        let text = |path: &str| {
+            let v = vm.pointer(path).and_then(Value::as_str).map(str::trim);
+            v.filter(|s| !s.is_empty())
+        };
+        let (slot, email) = (text("/id").unwrap_or_default(), text("/codex/email"));
+        if let Some(account) = text("/codex/chatgpt_account_id").or(email) {
+            let key = gateway_store::canonical_openai_usage_account_id(slot, account);
+            if let Err(error) = self
+                .store
+                .credential_lifecycles()
+                .name_auto_opened_codex(slot, &key, email)
+                .await
+            {
+                tracing::warn!(%error, slot, "[lifecycle] auto-opened row not named");
+            }
+        }
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }

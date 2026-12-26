@@ -151,6 +151,9 @@ pub struct SlotLive {
     /// `TelemetrySource::ControlPlane` fact: the engine ignores it for data-plane-owned node types,
     /// whose ledger the data plane feeds itself, so the two writers never overwrite each other.
     pub daily_sessions_used: Option<u32>,
+    /// Images generated today by this Codex slot's account in the gate's reset zone
+    /// (hydrated from PG `usage_logs`). `None` = omitted (zero diff when off).
+    pub daily_images_used: Option<u32>,
 }
 
 /// What `#resolveClaudeGateInputs` resolved plus the per-slot live gate state.
@@ -487,6 +490,9 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         "openai_degraded_restricted".into(),
                         Value::Bool(restricted_ids.contains(&id)),
                     );
+                }
+                if let (Some(used), Value::Object(m)) = (l.daily_images_used, &mut u) {
+                    m.insert("daily_images_used".into(), json!(used));
                 }
                 out.push(u);
             }

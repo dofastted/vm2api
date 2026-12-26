@@ -158,7 +158,7 @@ pub async fn clear(
     }
 }
 
-async fn clear_locked(
+pub(super) async fn clear_locked(
     cx: &CommitCtx,
     id: &str,
     delegated: bool,
@@ -211,6 +211,7 @@ async fn clear_locked(
     let mut removed: Vec<Value> = Vec::new();
     for f in [
         slot_dir.join("codex-credentials.json"),
+        slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE),
         slot_dir.join("cli-home").join(".codex").join("auth.json"),
         slot_dir
             .join("cli-home")

@@ -131,6 +131,9 @@ pub struct GeminiPanelDeps {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
+    /// The deployment's install directory as this process sees it, to tell whether a Google host
+    /// was ever installed while the maintenance service cannot be reached.
+    pub install_dir: Option<std::path::PathBuf>,
     /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
@@ -181,6 +184,7 @@ impl GeminiPanelDeps {
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
             control_plane_version: None,
+            install_dir: None,
             inventory_swr_ms: None,
             clock,
         }
@@ -290,9 +294,17 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
+    /// Environments with an async post-proxy-bind model discovery already in flight.
+    pub(crate) proxy_discovery_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GeminiPanel {
+    /// Returns whether the live scheduler health verdict for `id` is currently quarantined.
+    pub fn is_env_quarantined(&self, id: &str) -> bool {
+        let rt = self.deps.scheduler.environment_restriction(id);
+        crate::background::is_quarantined_health_verdict(&rt["liveNode"]["health_verdict"])
+    }
+
     /// Returns interrupted model tests for the incoming leader to reschedule.
     pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
         self.test_runs.set_leader(leader)
@@ -312,6 +324,7 @@ impl GeminiPanel {
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
+            proxy_discovery_inflight: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -452,7 +465,7 @@ impl GeminiPanel {
         let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
         let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
         let maint = self.deps.maintenance.clone();
-        let answer = crate::gemini_host::maintenance::handle(
+        let mut answer = crate::gemini_host::maintenance::handle(
             &req.method,
             &req.path,
             body,
@@ -463,6 +476,9 @@ impl GeminiPanel {
             },
         )
         .await;
+        if let Some(dir) = &self.deps.install_dir {
+            crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
+        }
         PanelAnswer::json(answer.status, answer.body)
     }
 

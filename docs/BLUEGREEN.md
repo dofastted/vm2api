@@ -31,7 +31,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 | 5 激活 | 新实例收到 `SIGUSR2`：拿锁、跑后台任务。重叠期间会破坏旧实例在途请求的维护先推迟（重建出口容器/远端 gate、重启槽内核、备份） |
 | 6 切流量 | haproxy 新 `ready`、旧 `drain`（不断已有连接） |
 | 7 排空 | 旧实例收到 `SIGTERM`，在后台跑完剩下的流后退出；正在跑的备份会被中止 |
-| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`）。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
+| 8 收尾 | 旧容器退出后，后台 watcher 删掉它、把 haproxy 里的旧 server 设为 `maint`，给新实例 `SIGHUP`；新实例同步共享二进制、补做推迟的维护（`handover-exclusive`），再把仍跑旧程序（Go，或旧版 Rust）的出口代理逐个换成当前程序（每个断一次连接，程序没变的不动），结果记进 `bluegreen/deploy.log`。watcher 没跑完（被杀、宿主重启）时，新实例发现旧实例走了也会自己收尾（`handover-peer-gone`） |
 
 重叠期间的保证：
 
@@ -87,6 +87,8 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 
 站点自己的额外挂载、环境（补丁、调试开关）放 `bluegreen/override.yml`，存在就叠在最后。`bluegreen/` 下的 `active`、`container`、`deploy.log` 由脚本维护。
 
+`deploy/bluegreen/` 里的脚本和 overlay 跟版本走：镜像部署执行 `install.sh upgrade` 时换成目标版本的（原文件备份为 `.bak`），不要在里面写站点设置。已有的 `haproxy.cfg.example` 不覆盖。
+
 ## 失败与恢复
 
 | 情况 | 脚本做什么 | 你要做什么 |
@@ -120,7 +122,7 @@ docker compose up -d
 - 重叠期间内存约翻倍，长流越多重叠越久。
 - 旧实例退出前，新实例的出口/gate 重建、内核重启、备份都在排队；`BG_DRAIN_MS` 不宜比最长请求长太多。
 - 收尾时（`KIN_AUTO_SYNC_WRAP=1` 且 wrap 有变化）本机槽内核等空闲再重载；集群槽先建好镜像，等新 leader 在该槽上没有请求再重建容器，10 分钟内一直忙的槽留到下次内核同步（`handover-wrap-sync` 的 `failed` 里是 `slot_busy`）。
-- 新镜像改了 `kin-slot-gate` 时，收尾阶段重建节点 gate 会断开新 leader 经该 gate 的连接；gate 没有按连接排空的升级方式。
+- 节点接入跑的是 `kin-proxy`：以后 `kin-proxy` 的内容一变（哪怕改动与节点接入无关），收尾阶段就会重建节点接入，经过它的长连接断一次。节点接入没有按连接排空的升级方式。
 - 带需要停机的新迁移（见下文「新迁移」）不能蓝绿，只能 `--restart`。
 - 首次 `--bootstrap` 会中断一次。
 

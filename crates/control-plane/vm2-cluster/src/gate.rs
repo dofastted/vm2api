@@ -1,5 +1,7 @@
 //! Direct-link gateway deploy on a node (`cluster/direct-link.mjs:200-304`): the
-//! `kin-slot-gate` container that terminates KSG1 streams next to the slots.
+//! `kin-slot-gate` container that terminates KSG1 streams next to the slots. Its program is
+//! `kin-proxy slot-gate` ([`resolve_gate_bin`]); the container, mounts and file names on the
+//! node keep the names of the Go gate, so an older control plane takes the node back.
 //!
 //! [`ensure_node_gate`] (re)creates it when the spec digest changed (binary + config pushed
 //! over SFTP, container recreated from the newest slot image on the node) and reads back the
@@ -8,6 +10,8 @@
 //!
 //! Command sequences, file bytes and Engine requests are Node's (golden `gate.json`).
 
+use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -27,6 +31,70 @@ pub const GATE_MOUNT: &str = "/etc/kin-slot-gate";
 pub const SLOT_IMAGE_PREFIX: &str = "vm2api/kin-slot-";
 pub const CERT_WAIT_TRIES: u32 = 20;
 pub const CERT_WAIT_MS: u64 = 250;
+
+/// The program that becomes a node's gate: the amd64 static `kin-proxy`, run as
+/// `kin-proxy slot-gate`.
+///
+/// A `KIN_CLUSTER_GATE_BIN` path is used as given and must be a `kin-proxy` that has
+/// `slot-gate`; the Go `kin-slot-gate` rejects that argument. A panel upgrade never
+/// rewrites compose files, which may still pin the variable to a default
+/// `kin-slot-gate`: such a value counts as unset. `KIN_EGRESS_BIN` is not consulted,
+/// it may name a custom Go exit program.
+pub fn resolve_gate_bin(env_value: Option<&str>, root: &Path) -> PathBuf {
+    // `bin/kin-proxy` of an arm64 control plane is aarch64; its node copy lives apart.
+    let cluster_dirs = [
+        root.join("cluster-bin-amd64"),
+        PathBuf::from("/opt/vm2api/cluster-bin-amd64"),
+    ];
+    let default_dirs = [
+        root.join("bin"),
+        PathBuf::from("/opt/vm2api/bin"),
+        PathBuf::from("/opt/kin-gateway/bin"),
+    ];
+    if let Some(value) = env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        let old_default = cluster_dirs
+            .iter()
+            .chain(&default_dirs)
+            .any(|dir| Path::new(value) == dir.join("kin-slot-gate"));
+        if !old_default {
+            return PathBuf::from(value);
+        }
+        static IGNORED: Once = Once::new();
+        IGNORED.call_once(|| {
+            tracing::warn!(
+                path = value,
+                "[cluster] KIN_CLUSTER_GATE_BIN is an old default kin-slot-gate; using kin-proxy"
+            );
+        });
+    }
+    let candidates: Vec<PathBuf> = cluster_dirs
+        .iter()
+        .chain(&default_dirs)
+        .map(|dir| dir.join("kin-proxy"))
+        .collect();
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        // Nothing there: name the project's own `bin/` in the error.
+        .unwrap_or_else(|| root.join("bin").join("kin-proxy"))
+}
+
+/// Node gates run on linux/amd64. Checked before anything on the node changes: a program
+/// that cannot run there must not replace a working gate.
+fn require_gate_program(binary: &[u8], path: &str) -> ClusterResult<()> {
+    // ELF, 64-bit, little-endian, `e_machine` 62 (x86-64).
+    if binary.len() >= 64 && binary.starts_with(b"\x7fELF\x02\x01") && binary[18..20] == [62, 0] {
+        return Ok(());
+    }
+    Err(ClusterError::new(
+        500,
+        "gate_binary_invalid",
+        format!(
+            "{path} 不是 linux amd64 程序，节点上的直连网关保持原样；需要 amd64 静态版 kin-proxy"
+        ),
+    ))
+}
 
 /// `gateConfigBody({ host, link })`: `JSON.stringify({...}, null, 2) + '\n'`.
 pub fn gate_config_body(host: &NodeHost, link: &GateLink) -> String {
@@ -66,7 +134,7 @@ pub fn gate_container(
         "Image": image_ref,
         "User": user,
         "Entrypoint": [format!("{GATE_MOUNT}/kin-slot-gate")],
-        "Cmd": ["-config", format!("{GATE_MOUNT}/gate.json")],
+        "Cmd": ["slot-gate", "-config", format!("{GATE_MOUNT}/gate.json")],
         "Labels": { "kin.gate": "1", "kin.gate.cfg": digest, "vm2api.cluster": "1" },
         "HostConfig": {
             "NetworkMode": "host",
@@ -238,6 +306,7 @@ pub async fn ensure_node_gate(
             format!("控制面缺少 {}", env.gate_bin),
         ));
     };
+    require_gate_program(binary, env.gate_bin)?;
     let images = list_images(docker, Duration::from_millis(15_000)).await?;
     let Some(image_ref) = newest_slot_image(&images) else {
         return Err(ClusterError::new(
@@ -373,4 +442,69 @@ pub async fn remove_node_gate(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_program_defaults_to_kin_proxy() {
+        let root = std::env::temp_dir().join(format!("v2c-gate-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cluster-bin-amd64")).unwrap();
+        // amd64 image: only `bin/`.
+        assert_eq!(resolve_gate_bin(None, &root), root.join("bin/kin-proxy"));
+        assert_eq!(
+            resolve_gate_bin(Some(""), &root),
+            root.join("bin/kin-proxy")
+        );
+        // arm64 control plane: `bin/kin-proxy` is aarch64, the node copy lives apart.
+        std::fs::write(root.join("cluster-bin-amd64/kin-proxy"), b"x").unwrap();
+        assert_eq!(
+            resolve_gate_bin(None, &root),
+            root.join("cluster-bin-amd64/kin-proxy")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_old_default_kin_slot_gate_counts_as_unset() {
+        let root = Path::new("/srv/vm2api");
+        let default = resolve_gate_bin(None, root);
+        for old in [
+            "/opt/vm2api/cluster-bin-amd64/kin-slot-gate",
+            "/opt/vm2api/bin/kin-slot-gate",
+            "/opt/kin-gateway/bin/kin-slot-gate",
+            "/srv/vm2api/bin/kin-slot-gate",
+            "/srv/vm2api/cluster-bin-amd64/kin-slot-gate",
+        ] {
+            assert_eq!(resolve_gate_bin(Some(old), root), default, "{old}");
+        }
+        for custom in ["/data/kin-proxy", "/data/kin-slot-gate"] {
+            assert_eq!(resolve_gate_bin(Some(custom), root), Path::new(custom));
+        }
+    }
+
+    #[test]
+    fn gate_container_runs_the_slot_gate_subcommand() {
+        let host = NodeHost {
+            uid: 1000,
+            gid: 1000,
+            home: "/home/u".to_owned(),
+            root: "/home/u/.vm2api".to_owned(),
+            sudo: false,
+            platform: "linux".to_owned(),
+        };
+        let (_, spec) = gate_container(&host, "vm2api/kin-slot-x:1", "{}", "d");
+        assert_eq!(
+            spec["Cmd"],
+            json!(["slot-gate", "-config", "/etc/kin-slot-gate/gate.json"])
+        );
+        // The file on the node keeps its name, so an upgrade overwrites the Go program.
+        assert_eq!(
+            spec["Entrypoint"],
+            json!(["/etc/kin-slot-gate/kin-slot-gate"])
+        );
+    }
 }

@@ -91,7 +91,7 @@ export function VmChip({
       onDragEnd={() => onDragChange('')}
       title={tip}
       className={cn(
-        'group/chip inline-flex h-6 max-w-full min-w-0 items-center gap-1 rounded-md border bg-background text-xs transition-colors',
+        'group/chip inline-flex h-6 max-w-full min-w-0 items-center gap-1 rounded-md border bg-background text-xs transition-colors max-md:h-11 max-md:shrink-0',
         compact ? 'ps-1.5' : 'ps-1',
         onUnbind ? 'pe-0' : 'pe-1.5',
         !disabled &&
@@ -119,7 +119,7 @@ export function VmChip({
           to='/vm/$id'
           params={{ id }}
           draggable={false}
-          className='relative inline-flex h-6 max-w-full min-w-6 flex-1 items-center underline-offset-2 hover:underline pointer-coarse:min-w-11 pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:-translate-y-1/2'
+          className='relative inline-flex h-6 max-w-full min-w-6 flex-1 items-center underline-offset-2 hover:underline max-md:h-11 pointer-coarse:min-w-11 pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:-translate-y-1/2'
         >
           <span className='min-w-0 truncate'>{name}</span>
         </Link>

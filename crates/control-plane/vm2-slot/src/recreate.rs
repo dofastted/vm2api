@@ -955,6 +955,7 @@ mod tests {
             vhost_vsock_usable: false,
             vsock_device: false,
             lxcfs_files: false,
+            sys_dmi_id: false,
             worker_bin: false,
             kernel_bin: false,
             oauth_helper: false,

@@ -1194,6 +1194,8 @@ pub struct PanelInputs<'a> {
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
     pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1637,6 +1639,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let state = match i.extension {
         Some(ext) => state.extension(ext),
         None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
+        None => state,
     }
     .build();
     let _ = scope_slots.state.set(state.clone());
@@ -1768,12 +1774,7 @@ mod quota_tests {
 
     #[tokio::test]
     async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

@@ -408,7 +408,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -486,7 +485,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -536,7 +534,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -591,7 +588,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -614,7 +610,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -639,9 +634,12 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r1.request_id, "req_gem_429_1");
         assert_eq!(r1.status, Some(400));
         assert_eq!(r1.upstream_status, Some(429));
-        assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
+        assert_eq!(r1.error_code.as_deref(), Some("gemini_429_stop_loss"));
         assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
-        assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
+        assert_eq!(
+            r1.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
         assert_eq!(r1.attempt_count, Some(2));
         assert_eq!(r1.via.as_deref(), Some("craggemini"));
         assert_eq!(r1.group_id, Some(9));
@@ -660,10 +658,13 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r2.request_id, "req_gem_429_2");
         assert_eq!(r2.status, Some(400));
         assert_eq!(r2.upstream_status, None);
-        assert_eq!(r2.error_code.as_deref(), Some("refusal_guard"));
+        assert_eq!(r2.error_code.as_deref(), Some("gemini_429_stop_loss"));
         assert_eq!(r2.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
-        assert_eq!(r2.final_state.as_deref(), Some("refusal_session"));
-        assert_eq!(r2.via.as_deref(), Some("refusal-guard"));
+        assert_eq!(
+            r2.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
+        assert_eq!(r2.via.as_deref(), Some("gemini-429-stop-loss"));
         assert_eq!(r2.attempt_count, Some(0));
         assert_eq!(r2.group_id, Some(9));
 
@@ -671,8 +672,11 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         assert_eq!(r3.request_id, "req_gem_shared_1");
         assert_eq!(r3.status, Some(400));
         assert_eq!(r3.upstream_status, Some(429));
-        assert_eq!(r3.error_code.as_deref(), Some("refusal_guard"));
-        assert_eq!(r3.final_state.as_deref(), Some("refusal_session"));
+        assert_eq!(r3.error_code.as_deref(), Some("gemini_429_stop_loss"));
+        assert_eq!(
+            r3.final_state.as_deref(),
+            Some("gemini_429_stop_loss_session")
+        );
 
         assert_eq!(usage_rows.last().unwrap().request_id, "req_claude_shared_2");
         assert_eq!(usage_rows.last().unwrap().stream, Some(0));
@@ -921,7 +925,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
                 api_key: gemini_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -953,7 +956,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -997,7 +999,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1511,7 +1512,6 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1606,12 +1606,12 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 "{name}: must never write 10m ban on a non-failoverable 429"
             );
             let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                panic!("{name}: expected Immediate 429 pool_rate_limited");
+                panic!("{name}: expected Immediate 429 pool_overloaded");
             };
             assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
             assert!(
                 String::from_utf8_lossy(&resp.body)
-                    .contains(crate::unified::CLIENT_POOL_RATE_LIMITED_MESSAGE),
+                    .contains(crate::unified::CLIENT_POOL_BUSY_MESSAGE),
                 "{name}"
             );
             assert_eq!(
@@ -1660,12 +1660,12 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
             assert_eq!(usage_rows[0].upstream_status, Some(429), "{name}");
             assert_eq!(
                 usage_rows[0].error_code.as_deref(),
-                Some("refusal_guard"),
+                Some("gemini_429_stop_loss"),
                 "{name}"
             );
             assert_eq!(
                 usage_rows[0].final_state.as_deref(),
-                Some("refusal_session"),
+                Some("gemini_429_stop_loss_session"),
                 "{name}"
             );
             assert_eq!(
@@ -1881,7 +1881,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2178,7 +2177,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
     // (`system_prompt_mode`, `custom_agent_profile`) of the last dispatched envelope.

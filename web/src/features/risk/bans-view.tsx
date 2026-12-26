@@ -517,7 +517,7 @@ export function RiskBansView({
                     expired && 'opacity-65'
                   )}
                 >
-                  <div className='min-w-0 flex-1 space-y-1'>
+                  <div className='min-w-0 flex-1 space-y-1 max-md:basis-full'>
                     <div className='flex flex-wrap items-center gap-1.5 text-xs'>
                       <span
                         className={cn(

@@ -24,7 +24,6 @@ export function SlotStage({
   batch,
   showSlotCode = true,
   order,
-  peek = false,
   opened,
   onOpen,
   children,
@@ -34,7 +33,6 @@ export function SlotStage({
   batch?: VmBatch
   showSlotCode?: boolean
   order: readonly string[]
-  peek?: boolean
   opened: OpenedSlot | null
   onOpen: (next: OpenedSlot | null) => void
   children: ReactNode
@@ -55,7 +53,6 @@ export function SlotStage({
             vm={slots.find((vm) => vm.id === opened?.id) ?? null}
             section={opened?.section}
             order={order}
-            peek={peek}
             onOpen={onOpen}
             onClose={() => onOpen(null)}
           />

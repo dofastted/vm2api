@@ -25,6 +25,7 @@ use super::builtins::JevBuiltins;
 use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
 pub use super::config::split_key_line;
 use super::config::{JevConfig, POLICY_NOUL_BAND, decision_url, questions_for, questions_value};
+use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
 use super::usage::{
     AttemptUsage, JevUsageSink, UsageRecorder, is_official_typesafe_url, jev_key_fingerprint,
@@ -299,6 +300,8 @@ struct Plan {
     block_if_below: bool,
     require_tool_evidence: bool,
     signal: Option<AbortSignal>,
+    document: JsString,
+    fallback: Option<JevFallbackConfig>,
 }
 
 fn sha256_units(text: &[u16]) -> String {
@@ -767,6 +770,8 @@ impl JevClient {
             block_if_below: config.block_if_below,
             require_tool_evidence: opts.require_tool_evidence,
             signal: opts.signal.clone(),
+            document: document.clone(),
+            fallback: config.fallback.clone().filter(JevFallbackConfig::is_active),
         };
         let state = Arc::clone(&self.state);
         let outcome = if opts.signal.is_some() {
@@ -1033,7 +1038,43 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             None => {}
         }
         if let Some(r) = result {
+            if matches!(r, Shared::Unavailable { aborted: false, .. }) {
+                if let Some(fb) = plan.fallback.as_ref() {
+                    if let Some(v) = run_openai_fallback(
+                        state.transport.as_ref(),
+                        &state.usage,
+                        state.clock.as_ref(),
+                        fb,
+                        &plan.document,
+                        plan.request_id.as_ref(),
+                        plan.observation_only,
+                        plan.signal.as_ref(),
+                    )
+                    .await
+                    {
+                        return Shared::Decided(v);
+                    }
+                }
+            }
             return r;
+        }
+    }
+    if !aborted() {
+        if let Some(fb) = plan.fallback.as_ref() {
+            if let Some(v) = run_openai_fallback(
+                state.transport.as_ref(),
+                &state.usage,
+                state.clock.as_ref(),
+                fb,
+                &plan.document,
+                plan.request_id.as_ref(),
+                plan.observation_only,
+                plan.signal.as_ref(),
+            )
+            .await
+            {
+                return Shared::Decided(v);
+            }
         }
     }
     unavailable(if network {

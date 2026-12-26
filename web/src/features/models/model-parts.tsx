@@ -67,7 +67,10 @@ export function Metric({
     <div className='rounded-lg bg-muted/45 px-2.5 py-2'>
       <div className='text-[11px] text-muted-foreground'>{label}</div>
       <div
-        className={cn('field-count mt-0.5 truncate', strong && 'font-semibold')}
+        className={cn(
+          'field-count mt-0.5 truncate max-md:wrap-anywhere max-md:whitespace-normal',
+          strong && 'font-semibold'
+        )}
       >
         {value}
       </div>

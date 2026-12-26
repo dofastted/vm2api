@@ -7,7 +7,9 @@ import {
   buildTree,
   groupKey,
   parseTreePrefs,
+  poolMembershipStats,
   treeIds,
+  visibleTreeGroup,
 } from './vm-tree-model'
 
 const slot = (id: string, over: Partial<Vm> = {}): Vm => ({
@@ -49,6 +51,13 @@ describe('方格树', () => {
     ])
   })
 
+  it('池数据缺失时不误报未分组，首轮加载后恢复偏好，非管理员不展示池', () => {
+    expect(visibleTreeGroup('pool', true, false)).toBe('platform')
+    expect(visibleTreeGroup('pool', true, true)).toBe('pool')
+    expect(visibleTreeGroup('pool', false, false)).toBe('platform')
+    expect(visibleTreeGroup('node', true, false)).toBe('node')
+  })
+
   it('按厂牌分支时顺序固定', () => {
     const tree = buildTree(
       [VMS[4], VMS[0]],
@@ -56,6 +65,97 @@ describe('方格树', () => {
       false
     )
     expect(tree.map((branch) => branch.label)).toEqual(['Anthropic', 'OpenAI'])
+  })
+
+  it('按池展开后仍按状态分组，多池账号每池显示一次，导航与排序不重复', () => {
+    const a = {
+      id: 'a',
+      name: '池 2',
+      provider_scope: 'mixed',
+      system_prompt_mode: 'official',
+      pool_role: 'standard',
+      enabled: true,
+    } as const
+    const b = { ...a, id: 'b', name: '池 10', enabled: false }
+    const prefs = parseTreePrefs('{"theme":"tree","groupBy":"pool"}')
+    expect(prefs.groupBy).toBe('pool')
+    const slots = [
+      slot('free'),
+      slot('both', { pools: [b, a, a] }),
+      slot('down', { ...off, pools: [a] }),
+      slot('other', { pools: [b] }),
+    ]
+    const tree = buildTree(slots, prefs, true)
+    expect(tree.map(({ label, vms }) => [label, vms.length])).toEqual([
+      ['池 2', 2],
+      ['池 10', 2],
+      ['未分组', 1],
+    ])
+    expect(tree[0].groups.map((g) => g.state)).toEqual([
+      'unavailable',
+      'normal',
+    ])
+    expect(tree[1].hint).toBe('已停用')
+    expect(treeIds(tree)).toEqual(['down', 'both', 'other', 'free'])
+    expect(treeIds(tree, ['pool:a'])).toEqual(['both', 'other', 'free'])
+    expect(treeIds(tree, ['pool:a/normal', 'pool:b/normal'])).toEqual([
+      'down',
+      'free',
+    ])
+    expect(
+      applyTreeMove(tree, prefs, {
+        kind: 'tile',
+        from: 'other',
+        to: 'both',
+        side: 'before',
+      }).order
+    ).toEqual(['down', 'other', 'both', 'free'])
+    expect(buildTree([slots[2]], prefs, false).map((b) => b.key)).toEqual([
+      'pool:a',
+    ])
+  })
+
+  it('成员按账号与池的关系计数，跨三个池只算一个跨池账号，未分组只计入独立账号', () => {
+    const pool = (id: string) =>
+      ({
+        id,
+        name: `池 ${id}`,
+        provider_scope: 'mixed',
+        system_prompt_mode: 'official',
+        pool_role: 'standard',
+        enabled: true,
+      }) as const
+    const a = pool('A'),
+      b = pool('B'),
+      c = pool('C')
+    const tree = buildTree(
+      [
+        slot('shared', { pools: [a, a, b, c] }),
+        slot('single', { pools: [a] }),
+        slot('free'),
+      ],
+      { ...PREFS, groupBy: 'pool' },
+      false
+    )
+    const stats = poolMembershipStats(tree)
+    expect(stats).toMatchObject({ members: 4, unique: 3, shared: 1 })
+    expect(stats.names.get('shared')).toEqual(['池 A', '池 B', '池 C'])
+    // 手机全景保留未命中的方格，但不计入统计。
+    expect(poolMembershipStats(tree, new Set(['shared']))).toMatchObject({
+      members: 3,
+      unique: 1,
+      shared: 1,
+    })
+    expect(poolMembershipStats(tree, new Set(['free']))).toMatchObject({
+      members: 0,
+      unique: 1,
+      shared: 0,
+    })
+    expect(poolMembershipStats(tree, new Set())).toMatchObject({
+      members: 0,
+      unique: 0,
+      shared: 0,
+    })
   })
 
   it('收起的分支和状态组不算在屏幕顺序里', () => {

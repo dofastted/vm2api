@@ -2,7 +2,7 @@
 
 > **产品主路线**见 [技术路线.md](技术路线.md)：Setup Token → Console API、Claude Code 原生 subagent、TCP → Console endpoint、0 提示词注入。
 > 本文只记当前进程怎么挂。公开仓 **只走 rust cli-hop**。Go hop 服务端已删除。
-> **Go 模块边界**：Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 回退代理、`kin-slot-gate` 集群直连门禁）仍在使用；`kin-api-kernel`、`kin-redact` 与 `protofront` 已从主线删除。
+> **模块边界**：仓库已无 Go 模块。OAuth 换票刷新与额度探测在 `kin-gateway` 内完成，集群直连门禁是 `kin-proxy slot-gate`；Go `worker/`、`kin-api-kernel`、`kin-redact` 与 `protofront` 已从主线删除。
 
 控制面与数据面是同一个 Rust 进程 `kin-gateway`（鉴权、协议、人设、调度、面板、推理转发）。Claude 订阅推理经槽内内核发出，控制面**不直连** `api.anthropic.com`，无直连回落，也无 Go hop 回落。
 
@@ -24,7 +24,7 @@ client ──nginx──► kin-gateway :8787
 约束：
 
 - `writeKernelConfig` 写入 `provider: local_cli`（`vm2-slot/src/runfiles.rs`）。
-- Go hop 服务端已删除。`kin-worker` 仅保留 OAuth 换票/刷新与探测等非推理子命令（槽内遥测由 Rust `kin-kernel` 监督的 `cli-node` 承担）。
+- Go hop 服务端已删除。OAuth 换票/刷新与探测由 `kin-gateway` 在进程内完成（槽内遥测由 Rust `kin-kernel` 监督的 `cli-node` 承担）。
 
 ## 面板最终输入契约
 
@@ -130,7 +130,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 
 ## 面板到槽的并发
 
-- `PoolScheduler` 只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](performance/scheduler-admission.md)。
+- `PoolScheduler` 只有一个权威实例。每次执行先原子取得许可；粘性绑定、会话占位和执行许可独立。见 [调度准入](archive/performance/scheduler-admission.md)。
 - 槽内 Claude `kin-kernel` 的 Tokio 线程预算和生效边界见 [Docker CPU 限制](docker-cpu-limits.md)，与账号并发、CLI 子进程和上游模型计算分开。
 
 ## 不要和这两件事搞混
@@ -139,7 +139,7 @@ CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不�
 |---|---|
 | 官方 Claude Code **初装**（wipe → hello → /stats） | **不是**。换票后用槽内 CRAG 包内原生 Claude Code 跑一次（见 [OAUTH.md](OAUTH.md#官方-claude-code-初装)）。推理不跑初装的常驻 CLI。 |
 | kernel `HopClient` / `provider=anthropic_api` | **退役的 rust HTTP hop**。不要再当现网。 |
-| `kin-worker` 凭证客户端 | 换票 / ensure / 额度探测仍由控制面调用，**不**再做 `/v1/messages` hop。 |
+| 控制面进程内 OAuth 客户端 | 换票 / ensure / 额度探测在 `kin-gateway` 内完成，**不**做 `/v1/messages` hop。 |
 
 ## 槽位约束
 
@@ -186,7 +186,7 @@ ABI 2 共享模式下的关键运行契约：
 
 ## Rust 统一平铺归一化网关（`kin-gateway`）
 
-`crates/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](performance/scheduler-admission.md)）：
+`crates/` 工作区提供四协议入站到四类目标渠道的 Rust 统一平铺归一化数据面（协议细节见 [PROTOCOL.md](PROTOCOL.md)，调度准入见 [调度准入](archive/performance/scheduler-admission.md)）：
 
 | Crate | 职责边界 |
 |---|---|

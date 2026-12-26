@@ -309,7 +309,7 @@ export function DockerTab({
         aria-label='Docker 容器列表'
         className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
       >
-        <table className='w-full min-w-[640px] text-sm'>
+        <table className='m-cards w-full min-w-[640px] text-sm'>
           <caption className='sr-only'>Docker 容器列表</caption>
           <thead className='bg-muted/30 text-[11px] text-muted-foreground'>
             <tr>
@@ -353,8 +353,8 @@ export function DockerTab({
                 const busy = isRowBusy(c.id)
                 return (
                   <tr key={c.id} className='border-t border-border/40'>
-                    <td className='px-3 py-1.5'>
-                      <div className='flex items-center gap-1.5 font-medium'>
+                    <td data-m='head' className='px-3 py-1.5'>
+                      <div className='flex items-center gap-1.5 font-medium max-md:flex-wrap'>
                         <span className={c.role === 'egress' ? 'pl-3' : ''}>
                           {c.name}
                         </span>
@@ -368,9 +368,15 @@ export function DockerTab({
                         {absent ? '—' : c.id.slice(0, 12)}
                       </div>
                     </td>
-                    <td className='px-3 py-1.5 text-xs'>{c.image}</td>
-                    <td className='px-3 py-1.5'>
-                      <div className='flex items-center gap-1.5'>
+                    <td
+                      data-m='full'
+                      data-label='镜像'
+                      className='px-3 py-1.5 text-xs'
+                    >
+                      {c.image}
+                    </td>
+                    <td data-m='end' className='px-3 py-1.5'>
+                      <div className='flex items-center gap-1.5 max-md:flex-wrap max-md:justify-end'>
                         <StatusMark
                           tone={
                             STATE_TONE[c.state] || {
@@ -385,10 +391,17 @@ export function DockerTab({
                         </span>
                       </div>
                     </td>
-                    <td className='px-3 py-1.5 font-mono text-[11px]'>
+                    <td
+                      data-m='full'
+                      data-label='端口'
+                      className='px-3 py-1.5 font-mono text-[11px]'
+                    >
                       {c.ports.join(' ') || '—'}
                     </td>
-                    <td className='px-3 py-1.5 text-right whitespace-nowrap'>
+                    <td
+                      data-m='full'
+                      className='px-3 py-1.5 text-right whitespace-nowrap'
+                    >
                       {absent ? (
                         <span className='text-[11px] text-muted-foreground'>
                           无容器

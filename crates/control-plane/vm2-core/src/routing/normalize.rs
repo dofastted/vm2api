@@ -703,7 +703,6 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
         "rewrite_codemode": not_false(prop(src, "rewrite_codemode")),
         "text_data_url_mode": data_url,
         "sanitize_tools_description": not_false(prop(src, "sanitize_tools_description")),
-        "apply_to_google_direct": false,
         "custom_rules": normalize_custom_rules(prop(src, "custom_rules"), "waf-rule-"),
     })
 }
@@ -728,12 +727,81 @@ pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     })
 }
 
+pub const MAX_ANTHROPIC_THINKING_SIGNATURES: usize = 2048;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS: usize = 32_768;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS: usize = 512;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS: usize = 128;
+
+pub fn is_valid_anthropic_thinking_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS
+        && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !sig.chars().any(char::is_whitespace)
+}
+
+pub fn is_valid_anthropic_thinking_signature_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS
+        && !id.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !id.chars().any(char::is_whitespace)
+}
+
+pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
+    let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let enabled = is_true(prop(src, "enabled"));
+    let mut signatures: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "signatures") {
+        for item in items {
+            if signatures.len() >= MAX_ANTHROPIC_THINKING_SIGNATURES {
+                break;
+            }
+            let Some(raw_sig) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_sig.trim();
+            if !is_valid_anthropic_thinking_signature(trimmed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                signatures.push(trimmed.to_owned());
+            }
+        }
+    }
+    let mut account_ids: Vec<String> = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "account_ids") {
+        for item in items {
+            if account_ids.len() >= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+                break;
+            }
+            let Some(raw_id) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_id.trim();
+            if !is_valid_anthropic_thinking_signature_account_id(trimmed) {
+                continue;
+            }
+            if seen_accounts.insert(trimmed.to_owned()) {
+                account_ids.push(trimmed.to_owned());
+            }
+        }
+    }
+    json!({
+        "enabled": enabled,
+        "signatures": signatures,
+        "account_ids": account_ids,
+    })
+}
+
 /// protocol/anthropic-brand-sanitizer.mjs:428 `normalizeAnthropicRouting`.
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
     let bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
     set(&mut out, "brand_sanitizer", bs);
+    let tsp = normalize_anthropic_thinking_signature_pool(prop(src, "thinking_signature_pool"));
+    set(&mut out, "thinking_signature_pool", tsp);
     Value::Object(out)
 }
 

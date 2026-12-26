@@ -1158,7 +1158,7 @@ pub(super) async fn transient_ban_in_switch_enters_recovery_wait_on_single_node_
     release_ok(&eng, &recovered.lease_id);
 }
 
-pub(super) async fn transient_ban_recovery_window_respects_longer_node_cooldown() {
+pub(super) async fn cooldown_beyond_recovery_window_waits_the_configured_queue_time() {
     let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
     eng.bootstrap(BootstrapRequest {
@@ -1171,7 +1171,7 @@ pub(super) async fn transient_ban_recovery_window_respects_longer_node_cooldown(
                 id: CompactString::const_new("p_cd_ban"),
                 unbound_idle_first_window_seconds: 0,
                 queue_max: 4,
-                queue_wait_ms: 15_000,
+                queue_wait_ms: 600,
                 recovery_wait_ms: 30_000,
                 members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
                 ..Default::default()
@@ -1206,17 +1206,49 @@ pub(super) async fn transient_ban_recovery_window_respects_longer_node_cooldown(
         release_err(&eng, &acq.lease_id, ErrorClass::Server5xx, 503, None);
     }
 
-    // With effective recovery bound = max(30s ban, 60s cooldown) > recovery_wait_ms (30s),
-    // acquire must fail immediately instead of stalling 30s in the recovery queue.
+    // The 60s cooldown outlasts both the 30s recovery window and the pool's queue time:
+    // the request still waits the configured queue time before giving up.
     let started = std::time::Instant::now();
     let err = eng
-        .acquire(req("no-wait-60s", "p_cd_ban", "claude-sonnet-4", "s2"))
+        .acquire(req("waits-60s", "p_cd_ban", "claude-sonnet-4", "s2"))
         .await
         .unwrap_err();
     assert!(matches!(err, ScheduleError::PoolExhausted { .. }));
+    let waited = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "must not stall in recovery queue when node cooldown outlasts transient ban: {:?}",
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(10),
+        "must wait the configured queue time: {waited:?}"
+    );
+
+    // A model nothing in the pool serves can never be placed, so it does not queue.
+    let started = std::time::Instant::now();
+    let mut pinned = req("never", "p_cd_ban", "claude-sonnet-4", "s3");
+    pinned.api_key_scope.allowed_models = vec!["claude-opus-4".into()];
+    assert!(eng.acquire(pinned).await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "static exclusion must be rejected right away: {:?}",
         started.elapsed()
     );
+
+    // A node that comes back while the request is queued serves it.
+    let eng = Arc::new(eng);
+    let waiting = {
+        let eng = Arc::clone(&eng);
+        tokio::spawn(async move {
+            eng.acquire(req("served", "p_cd_ban", "claude-sonnet-4", "s4"))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "request must be queued");
+    clock.set(BAN_T0 + 200_000);
+    eng.resolve_transient_ban(&CompactString::const_new("claude_vm:n1"), eng.now_ms());
+    eng.process_due_cooldown_wakeups();
+    let served = waiting
+        .await
+        .unwrap()
+        .expect("queued request must be served");
+    assert_eq!(served.selected_node.node_key, "claude_vm:n1");
+    release_ok(&eng, &served.lease_id);
 }

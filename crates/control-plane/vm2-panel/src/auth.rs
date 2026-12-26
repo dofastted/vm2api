@@ -760,13 +760,7 @@ mod p0_auth_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    }
+    use gateway_store::test_pg_url;
 
     fn url_with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };

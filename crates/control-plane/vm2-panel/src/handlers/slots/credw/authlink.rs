@@ -67,7 +67,7 @@ fn slice240(s: &str) -> String {
     vm2_oauth::js::slice_utf16(s, 240)
 }
 
-fn codex_err_response(e: super::port::CodexCredError) -> Response {
+pub(super) fn codex_err_response(e: super::port::CodexCredError) -> Response {
     if let Some(data) = e.data {
         return json(
             st(e.status),
@@ -191,30 +191,23 @@ pub async fn exchange_code(
     let flavor = first_str(&body, &["flavor", "type"], "");
     let session = first_str(&body, &["session_id", "sessionId"], "");
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
+        let actor = actor_of(&auth);
         return match cx
             .rt
-            .codex_exchange_auth_code(
-                &existing,
-                &session,
-                &code,
-                &proxy_url,
-                &body,
-                &actor_of(&auth),
-            )
+            .codex_exchange_auth_code(&existing, &session, &code, &proxy_url, &body, &actor)
             .await
         {
             Ok(mut data) => {
-                let tag = cx.rt.supplier_tag(&id);
-                if let Some(vm_v) = data.get("vm").cloned() {
-                    if let Some(m) = data.as_object_mut() {
-                        m.insert(
-                            "vm".into(),
-                            super::super::lifecycle::attach_supplier(vm_v, tag.as_ref()),
-                        );
-                        m.entry("proxy_used".to_owned())
-                            .or_insert_with(|| json!(!proxy_url.is_empty()));
-                    }
-                }
+                super::import::finalize_codex_credential_commit(
+                    &cx,
+                    &id,
+                    &existing,
+                    &body,
+                    &proxy_url,
+                    actor,
+                    "codex_oauth".to_owned(),
+                    &mut data,
+                );
                 ok(data)
             }
             Err(e) => codex_err_response(e),

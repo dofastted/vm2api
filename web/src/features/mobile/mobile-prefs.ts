@@ -6,19 +6,10 @@ import { VM_STATES, type VmListState } from '@/features/vm/vm-rack-model'
 import { VM_SORTS } from '@/features/vm/vm-sort-options'
 import type { VmKindFilter, VmSortKey } from '@/features/vm/vm-table'
 
-export const BOARD_METRICS = [
-  ['state', '状态'],
-  ['5h', '5H'],
-  ['7d', '7D'],
-  ['cost', '今日'],
-] as const
-export type BoardMetric = (typeof BOARD_METRICS)[number][0]
-
 /** 手机版虚拟机页的选择。单独存一份，不动电脑版的视图、筛选和列设置。 */
 export type MobileVmPrefs = {
-  view: 'list' | 'board'
-  metric: BoardMetric
-  filter: VmListState | 'all'
+  /** `focus` = 需关注：受限，加上不可用里要人处理的。 */
+  filter: VmListState | 'all' | 'focus'
   platform: VmKindFilter
   sort: VmSortKey
   dir: 'asc' | 'desc'
@@ -28,8 +19,6 @@ export type MobileVmPrefs = {
 }
 
 export const MOBILE_VM_DEFAULTS: MobileVmPrefs = {
-  view: 'list',
-  metric: '7d',
   filter: 'all',
   platform: 'all',
   sort: 'slot',
@@ -40,9 +29,8 @@ export const MOBILE_VM_DEFAULTS: MobileVmPrefs = {
 }
 
 const ALLOWED: { [K in keyof MobileVmPrefs]: (value: unknown) => boolean } = {
-  view: (v) => v === 'list' || v === 'board',
-  metric: (v) => BOARD_METRICS.some(([key]) => key === v),
-  filter: (v) => v === 'all' || Object.keys(VM_STATES).some((k) => k === v),
+  filter: (v) =>
+    v === 'all' || v === 'focus' || Object.keys(VM_STATES).some((k) => k === v),
   platform: (v) => v === 'all' || VM_PLATFORMS.some((k) => k === v),
   sort: (v) => VM_SORTS.some(([key]) => key === v),
   dir: (v) => v === 'asc' || v === 'desc',

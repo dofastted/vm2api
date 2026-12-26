@@ -403,6 +403,7 @@ pub struct NodeMutable {
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
+    pub daily_images_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
     /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
@@ -483,7 +484,13 @@ pub struct NodeMutable {
     pub node_cooldown_until_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
+    pub c_class_backoff_step: u32,
+    pub first_byte_timeout_streak: u32,
     pub consecutive_failures: u32,
+    /// Consecutive `ErrorClass::AuthError` failures with no intervening confirmed HTTP 200.
+    /// At `>= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD` (3), the node is locked out of scheduling
+    /// (`dataplane_locked_unschedulable = true`, `schedulable = false`) instead of cycling cooldowns.
+    pub consecutive_auth_failures: u32,
     /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
@@ -582,6 +589,7 @@ impl Default for NodeMutable {
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
             daily_sessions_used: 0,
+            daily_images_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
             bypass_crag_license_gate: false,
@@ -641,7 +649,10 @@ impl Default for NodeMutable {
             node_cooldown_until_ms: 0,
             node_cooldown_reason: None,
             node_cooldown_step: 0,
+            c_class_backoff_step: 0,
+            first_byte_timeout_streak: 0,
             consecutive_failures: 0,
+            consecutive_auth_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             codex_audio_unsupported_until: HashMap::new(),
@@ -669,6 +680,7 @@ impl NodeMutable {
 
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
+        self.consecutive_auth_failures = 0;
         if self.gemini_health.is_none() {
             self.schedulable = self.gemini_operator_stop.is_none();
             self.unschedulable_reason = self.gemini_operator_stop.clone();
@@ -1147,6 +1159,7 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = true;
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
+                    self.consecutive_auth_failures = 0;
                 }
             }
             if self.dataplane_locked_unschedulable
@@ -1277,6 +1290,12 @@ impl NodeMutable {
                 self.daily_sessions_used = v;
             }
         }
+        if let Some(v) = upd.daily_images_used {
+            if v < self.daily_images_used {
+                became_freer = true;
+            }
+            self.daily_images_used = v;
+        }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
                 became_freer = true;
@@ -1294,7 +1313,18 @@ impl NodeMutable {
                 .temp_unschedulable_reason
                 .as_ref()
                 .and_then(|o| o.as_deref());
+            // A kernel-local park protects itself only while it runs, and yields to a real park.
+            let kernel_park_yields = self.temp_unschedulable_reason.as_deref()
+                == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                && (self
+                    .temp_unschedulable_until_ms
+                    .is_some_and(|until| until <= now_ms)
+                    || matches!(
+                        upd.temp_unschedulable_until_ms,
+                        Some(Some(until)) if until > now_ms
+                    ));
             let existing_is_quota_park = self.temp_unschedulable_until_ms.is_some()
+                && !kernel_park_yields
                 && is_quota_park_reason(self.temp_unschedulable_reason.as_deref());
             !is_quota_park_reason(incoming_reason) && !existing_is_quota_park
         } else {

@@ -1222,6 +1222,19 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     assert!(resp_sse.contains("event: response.completed\n"));
     assert!(!resp_sse.contains("[DONE]"));
 
+    // A GIF product keeps its own MIME label.
+    let gif = json!({ "output_format": "gif", "data": [{ "b64_json": "R0lG" }] });
+    let ImageBridgeRendered::Json(gif_chat) =
+        render_image_model_answer(WireProtocol::OpenAiChat, &gif, "gpt-image-2", false, false)
+            .unwrap()
+    else {
+        panic!("expected chat JSON");
+    };
+    assert_eq!(
+        gif_chat["choices"][0]["message"]["content"],
+        "![image 1](data:image/gif;base64,R0lG)"
+    );
+
     // 5. Empty upstream data -> upstream_invalid_body
     let empty_err = render_image_model_answer(
         WireProtocol::OpenAiChat,
@@ -1863,4 +1876,83 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+}
+
+#[tokio::test]
+async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
+    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(86_400),
+        explain: Box::new(DecisionExplain {
+            excluded: vec![ExcludedEntry {
+                pool_id: "__virtual_codex__".into(),
+                node: "codex_vm:vm-7".into(),
+                reason: ExcludeReason::QuotaExhausted,
+                detail: "7d".to_owned(),
+                transient_ban: None,
+            }],
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "60");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "pool_overloaded");
+    assert_eq!(body["error"]["message"], "号池负载过高，稍后再试");
+    let text = body.to_string();
+    for leaked in ["vm-7", "__virtual_codex__", "details", "no eligible"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
+}
+
+#[test]
+fn codex_op_headers_drop_workspace_metadata_only_when_asked() {
+    let turn = json!({"session_id": "s1", "workspaces": {"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }}});
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_str(&turn.to_string()).unwrap(),
+    );
+    let sent = |strip, scope| {
+        let out = build_sanitized_codex_op_headers(&headers, false, strip, "cvm1", scope);
+        serde_json::from_str::<serde_json::Value>(&out["x-codex-turn-metadata"]).unwrap()
+    };
+    assert_eq!(sent(false, None), turn);
+    assert_eq!(sent(true, None), json!({"session_id": "s1"}));
+
+    // Key isolation rewrites the same header; both settings apply together.
+    let routing = json!({"codex": {"session_isolation_by_key": true}});
+    let scope = gateway_platform::codex_oauth::CodexKeyScope::from_routing(&routing, "key-a");
+    assert_eq!(
+        sent(true, scope),
+        json!({"session_id": scope.unwrap().id("s1")})
+    );
 }

@@ -5,19 +5,19 @@ mod agent_summary;
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
-    CodexKernelOptions, CodexPreSanitizer, CompactString, ConfiguredAnthropicPreSanitizer,
-    DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage,
-    FleetSnapshotStore, GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer,
-    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap,
-    HealthProbeProtocol, InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL,
-    NativeRedactor, NodeKey, NodeType, OfficialCcOriginTier, PersonaHideConfig,
-    PlatformPreSanitizer, PoolId, PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode,
-    PromptPolicySource, ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse,
-    ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine,
-    SessionIdentityInput, SlotContext, SystemDirective, SystemPromptMode, TargetChannel, Value,
-    WireProtocol, compute_policy_digest, compute_segment_digest, is_google_ai_plan_model,
-    is_official_auxiliary_request, is_session_side_call, materialize_cached_segment,
-    normalize_frozen_gemini_preset, parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
+    CodexKernelOptions, CodexPreSanitizer, CompactString, DirectiveOrigin, DirectivePos,
+    DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage, FleetSnapshotStore,
+    GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer, GoogleAiPlanConfig,
+    GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap, HealthProbeProtocol,
+    InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, PersonaHideConfig, PlatformPreSanitizer, PoolId,
+    PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode, PromptPolicySource,
+    ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse, ResolvedPromptPolicy,
+    SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine, SessionIdentityInput, SlotContext,
+    SystemDirective, SystemPromptMode, TargetChannel, Value, WireProtocol, compute_policy_digest,
+    compute_segment_digest, is_google_ai_plan_model, is_official_auxiliary_request,
+    is_session_side_call, materialize_cached_segment, normalize_frozen_gemini_preset,
+    parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
     resolve_scheduler_session_identity_with_model, resolve_upstream_pool,
 };
 
@@ -31,6 +31,13 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_session: bool,
     pub(super) is_auxiliary_or_side_call: bool,
+}
+
+/// Background prompt a verified Claude Code sends by itself; its refusal must not be written back.
+pub(super) fn is_verified_client_background(body: &Value, verified: bool) -> bool {
+    verified
+        && (agent_summary::is_action_summary(body)
+            || gateway_risk::vm2_engine::client_background_template_of_json(body).is_some())
 }
 
 pub(super) fn resolve_unified_scheduler_identity(
@@ -215,54 +222,6 @@ pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
     })
 }
 
-/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EnabledTargetPlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl EnabledTargetPlatforms {
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
-        let oauth_ok = match family {
-            ModelFamily::Claude => self.anthropic,
-            ModelFamily::Openai => self.codex,
-            ModelFamily::Gemini => self.gemini,
-            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
-        };
-        oauth_ok || (has_api_candidate && self.api)
-    }
-
-    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
-    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
-    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
-    /// `api` explicitly covers all three `ApiDirect` protocols.
-    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
-        match channel {
-            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
-            TargetChannel::CodexOAuth => self.codex,
-            TargetChannel::GeminiCrag => self.gemini,
-            TargetChannel::GoogleAiPlan => true,
-            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
-            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
-                self.api || self.codex
-            }
-            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
-        }
-    }
-}
-
 /// Explicit request-level override for Gemini transport selection (standalone access point
 /// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,7 +270,6 @@ pub struct UnifiedRequestContext {
     pub api_key: ApiKeyAuthRecord,
     pub client_ip: Option<CompactString>,
     pub device_id: Option<CompactString>,
-    pub enabled_platforms: EnabledTargetPlatforms,
 }
 
 impl UnifiedRequestContext {
@@ -328,7 +286,7 @@ impl UnifiedRequestContext {
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
-    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    /// An extension handed this request to another node (`KeyScopeOverlay::delegate_to_node`).
     FallbackToNode,
     /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
     Immediate(RenderedClientResponse),
@@ -838,14 +796,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 
@@ -1362,25 +1316,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)
@@ -1471,25 +1408,16 @@ pub(super) fn resolve_risk_session_id(
     if let Some(s) = facts_session.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(CompactString::from(s));
     }
-    [
-        "x-claude-code-session-id",
-        "x-session-id",
-        "x-conversation-id",
-        "x-opencode-session",
-        "x-opencode-session-id",
-        "session-id",
-        "session_id",
-        "thread-id",
-    ]
-    .iter()
-    .find_map(|hdr| {
-        headers
-            .get(*hdr)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-    })
+    gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+        .iter()
+        .find_map(|hdr| {
+            headers
+                .get(*hdr)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+        })
 }
 
 pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {
@@ -2430,20 +2358,30 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
-                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
-                        ":keep-sig"
+                    let signature_tag = match anthropic_cfg.thinking_signature_policy(slot_ctx) {
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
+                            ":keep-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                            ":own-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::StripAll => {
+                            ":strip-sig"
+                        }
+                    };
+                    let replace_tag = if anthropic_cfg.should_replace_thinking_signatures(slot_ctx)
+                    {
+                        ":replace-sig"
                     } else {
-                        ":strip-sig"
+                        ""
                     };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
                 .unwrap_or_default();
-            let pol_digest = serde_json::to_value(anthropic_cfg)
-                .map(|v| compute_policy_digest(&v))
-                .unwrap_or_default();
+            let pol_digest = compute_policy_digest(&anthropic_cfg.prefix_cache_policy_value());
             Some((ch, "anthropic", scoped_key, pol_digest))
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
@@ -2584,13 +2522,38 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         ))
     });
 
+    // Defer ephemeral thinking-signature pool replacement until after prefix-cache staging &
+    // materialization so cached assistant turns stay diff-only `Passthrough` records (never
+    // storing random pool picks or blowing past the 512 KiB override cap) and replacement runs
+    // once per inbound request against the live pool.
+    let defer_anthropic_sig_replace = raw_snapshot.is_some()
+        && matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm
         | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
-            ConfiguredAnthropicPreSanitizer::new(anthropic_cfg.clone())
-                .sanitize(draft, slot_ctx)?;
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
@@ -2721,7 +2684,17 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         prepared.commit_builder.stop_turns();
     }
 
-    Ok(Some((ch, prepared.commit_builder.build())))
+    let commit = prepared.commit_builder.build();
+    drop(cache);
+    if defer_anthropic_sig_replace {
+        gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+            draft,
+            slot_ctx,
+            &anthropic_cfg.thinking_signature_pool,
+        );
+    }
+
+    Ok(Some((ch, commit)))
 }
 
 // ============================================================================

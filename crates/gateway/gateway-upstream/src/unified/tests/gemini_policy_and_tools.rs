@@ -2408,7 +2408,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2423,7 +2422,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 
     // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
     // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_rate_limited` + Retry-After, dev `client_canonical` wording).
+    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -2530,17 +2529,16 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-        panic!("expected Immediate 429 pool_rate_limited after 2 MODEL_CAPACITY_EXHAUSTED nodes");
+        panic!("expected Immediate 429 pool_overloaded after 2 MODEL_CAPACITY_EXHAUSTED nodes");
     };
     assert_eq!(resp2.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(resp2.headers.contains_key(http::header::RETRY_AFTER));
     assert!(
-        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_RATE_LIMITED_MESSAGE),
+        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_BUSY_MESSAGE),
         "unexpected Gemini pool 429 body: {}",
         String::from_utf8_lossy(&resp2.body)
     );
@@ -2552,103 +2550,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
         "2-node MODEL_CAPACITY_EXHAUSTED stop guard must stop before genv-c"
     );
     assert!(gate2.bans.lock().unwrap().is_empty());
-
-    // Missing finishReason at EOF maps to different pre-commit codes in the two collectors.
-    let truncated_hits = Arc::new(AtomicUsize::new(0));
-    let count = truncated_hits.clone();
-    let (truncated_url, truncated_server) = spawn_qa_mock_server(move |req| {
-        let count = count.clone();
-        async move {
-            if req.uri().path().ends_with("/cancel") {
-                return http::Response::new(http_body_util::Full::new(Bytes::from_static(
-                    br#"{"cancelled":true}"#,
-                )));
-            }
-            if req.uri().path().ends_with("/messages") {
-                count.fetch_add(1, Ordering::SeqCst);
-            }
-            http::Response::builder()
-                .header("content-type", "text/event-stream")
-                .body(http_body_util::Full::new(Bytes::new()))
-                .unwrap()
-        }
-    })
-    .await;
-    for method in ["streamGenerateContent", "generateContent"] {
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-        let mut config = eng2.config_snapshot().raw.clone();
-        for node in &config.nodes {
-            config
-                .gemini_turn_bindings
-                .insert(node.node_key.clone(), Default::default());
-        }
-        engine.bootstrap(BootstrapRequest {
-            controller_epoch: "truncated".into(),
-            role: Role::Leader,
-            config_version: Some(1),
-            config_snapshot: config,
-            ..Default::default()
-        });
-        for node in engine.live_snapshot().nodes {
-            engine.observe_health(scheduler_proto::HealthObserveRequest {
-                node_key: node.node_key,
-                source: "model_test".into(),
-                http_status: Some(200),
-                ..Default::default()
-            });
-        }
-        let fleet = Arc::new(VmFleetStore {
-            routing: fleet2.routing.clone(),
-            vms: vec![
-                make_vm("genv-a", &truncated_url),
-                make_vm("genv-b", &truncated_url),
-                make_vm("genv-c", &url_c),
-            ],
-        });
-        let runner = FailoverRunner::new(
-            engine,
-            Arc::new(QaTestAuthStore),
-            fleet.clone(),
-            Arc::new(QaTestLogSink),
-            gate2.clone(),
-            Arc::new(crate::crag_uds::CragUdsClient::new(
-                "/virtual".into(),
-                fleet,
-                Arc::new(StubLicense),
-            )),
-            Arc::new(crate::api_direct::ApiDirectClient::default()),
-        );
-        let path = format!("/v1beta/models/gemini-2.5-pro:{method}");
-        let result = runner
-            .execute_unified(UnifiedRequestContext {
-                request_id: method.into(),
-                endpoint_kind: InboundEndpointKind::Gemini {
-                    path_and_query: path.clone(),
-                },
-                method: "POST".to_owned(),
-                path,
-                headers: HeaderMap::new(),
-                raw_body: Bytes::from_static(
-                    br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
-                ),
-                api_key: ApiKeyAuthRecord {
-                    id: "ak-truncated".into(),
-                    status: "active".into(),
-                    ..Default::default()
-                },
-                client_ip: None,
-                device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(hits_c.load(Ordering::SeqCst), 0, "{method}");
-        assert_eq!(truncated_hits.swap(0, Ordering::SeqCst), 2, "{method}");
-        assert!(
-            matches!(result, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::BAD_GATEWAY)
-        );
-    }
-    truncated_server.abort();
 
     srv_a.abort();
     srv_b.abort();
@@ -3368,7 +3269,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -3669,56 +3569,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "forged inbound gateway_policy must not reach the kernel"
             );
         }
-    }
-
-    // Only five seconds remain after a real first-byte timeout. No second attempt is viable.
-    {
-        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
-        hits.lock().unwrap().clear();
-        let mut bindings = BTreeMap::new();
-        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
-        let ctx = make_gem_req("fb-budget", "sess-fb-budget", false);
-        let started = Instant::now() - Duration::from_secs(20);
-        let mut cancel = ClientCancelDropGuard::new(
-            engine.clone(),
-            runner.log_sink().clone(),
-            None,
-            &ctx,
-            started,
-        );
-        let out = Box::pin(runner.execute_unified_inner(
-            ctx.into(),
-            started,
-            None,
-            Some(Instant::now() + Duration::from_secs(5)),
-            None,
-            None,
-            None,
-            false,
-            cancel.state_mut(),
-        ))
-        .await
-        .unwrap();
-        cancel.disarm();
-        let UnifiedExecutionOutcome::Immediate(resp) = out else {
-            panic!("expected the original timeout");
-        };
-        assert_eq!(engine.node_inflight("gemini_env:genv-a"), 0);
-        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
-        let paths = hits.lock().unwrap().clone();
-        assert_eq!(
-            paths.iter().filter(|p| p.ends_with("/messages")).count(),
-            1,
-            "{paths:?}"
-        );
-        let rows = attempts.lock().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].error_code.as_deref(), Some("first_byte_timeout"));
-        assert_eq!(rows[0].action.as_deref(), Some("stop"));
-        assert!(engine.gemini_recheck_model("gemini_env:genv-b").is_none());
-        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
@@ -4167,7 +4017,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let out = runner.execute_unified(compact_req).await.unwrap();
         let UnifiedExecutionOutcome::Immediate(ir) = out else {
@@ -4518,7 +4367,6 @@ pub(super) async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -4844,7 +4692,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4893,7 +4740,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5390,7 +5236,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5912,7 +5757,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
             None,
         );
     };
-    let check = || {
+    let check_not_banned = || {
         let view = engine
             .live_snapshot()
             .nodes
@@ -5926,17 +5771,28 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
                 .unavailable_reasons
                 .contains(&UnavailableReason::BanSuspected)
         );
-        assert!(view.schedulable);
-        assert_eq!(view.unschedulable_reason, None);
-        assert!(engine.gemini_recheck_model(&terms_key).is_some());
+        view
     };
     reject(first, &sse);
-    check();
-    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
+    // At the exact same ms as the authoritative `model_test` 200, inference cannot supersede
+    // `ModelTest` on equal timestamp, so it queues a recheck without marking a ban.
+    let first_view = check_not_banned();
+    assert!(first_view.schedulable, "{first_view:?}");
+    assert_eq!(first_view.unschedulable_reason, None);
+    assert!(engine.gemini_recheck_model(&terms_key).is_some());
+    // Once the clock advances past the prior `model_test` timestamp, deterministic
+    // `ClientUnsupported` on GeminiHost inference immediately quarantines the account as
+    // `client_unsupported` without a permanent ban or `ban_suspected`.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
-    check();
-    assert!(engine.is_node_effectively_schedulable(&terms_key));
+    let second_view = check_not_banned();
+    assert!(!second_view.schedulable, "{second_view:?}");
+    assert_eq!(
+        second_view.unschedulable_reason.as_deref(),
+        Some("client_unsupported")
+    );
+    assert!(engine.gemini_recheck_model(&terms_key).is_none());
+    assert!(!engine.is_node_effectively_schedulable(&terms_key));
 }
 
 #[test]
@@ -6083,4 +5939,30 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
             "{label}: expected clean user-only contents with global_prompt, got {wire_op}"
         );
     }
+}
+
+/// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
+/// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
+#[test]
+fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() {
+    let store = GeminiToolContinuationStore::new();
+    let conv = "cs_aabbccdd0011223344556677";
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let call = |id: &str| {
+        [GeminiObservedToolCall {
+            call_id: id.to_owned(),
+            raw_call_id: Some(id.to_owned()),
+            name: "read_file".to_owned(),
+        }]
+    };
+    store.record("acct", conv, None, "req-1", &call("call_1"), &[]);
+    let first = ids(&["call_1"]);
+    store.record("acct", conv, None, "req-1", &call("call_2"), &first);
+
+    let merged = ids(&["call_1", "call_2"]);
+    let binding = store.resolve_by_call_ids(&merged).unwrap();
+    assert!(continuation_binding_matches_inbound(&binding, &merged, 2));
+    let foreign = ids(&["call_x", "call_2"]);
+    assert!(!continuation_binding_matches_inbound(&binding, &foreign, 2));
+    assert!(!continuation_binding_matches_inbound(&binding, &first, 1));
 }

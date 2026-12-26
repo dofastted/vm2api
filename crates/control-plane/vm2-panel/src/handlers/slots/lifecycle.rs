@@ -135,6 +135,17 @@ pub(crate) fn no_lifecycle() -> Response {
     )
 }
 
+/// `bindSubscription` of a start or restart: the master key, or a same-origin admin session, may
+/// give a CRAG slot without a license a seat of the host subscription.
+pub(super) fn may_bind_seat(state: &PanelState, auth: &AuthContext, meta: &RequestMeta) -> bool {
+    let identity = auth.identity();
+    auth.is_master_kind()
+        || (!auth.has_api_key_kind()
+            && identity.role == PanelRole::Admin
+            && identity.user.as_deref().is_some_and(|u| !u.is_empty())
+            && meta.same_origin_post(state.config.base_url.as_deref()))
+}
+
 /// `POST /api/panel/vms/:id/start` (panel-routes.mjs:9629-9737).
 pub async fn start(
     State(state): State<PanelState>,
@@ -149,16 +160,9 @@ pub async fn start(
         };
     };
     let id = seg4(&meta.path);
-    let identity = auth.identity();
-    // bindSubscription: master key, or a same-origin admin session.
-    let bind = auth.is_master_kind()
-        || (!auth.has_api_key_kind()
-            && identity.role == PanelRole::Admin
-            && identity.user.as_deref().is_some_and(|u| !u.is_empty())
-            && meta.same_origin_post(state.config.base_url.as_deref()));
     let cmd = SlotCmd::Start {
         by: StartBy::Start,
-        bind_subscription: bind,
+        bind_subscription: may_bind_seat(&state, &auth, &meta),
         actor: actor_of(&auth),
     };
     match lc.execute(&id, cmd).await {

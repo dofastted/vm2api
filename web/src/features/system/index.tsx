@@ -195,18 +195,18 @@ export function SystemPromptPage() {
         />
       }
     >
-      <div className={cn('space-y-5', dirty && 'pb-16')}>
+      <div className={cn('space-y-5', dirty && 'md:pb-16')}>
         <div className='flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-muted/45 px-3.5 py-2 text-xs text-muted-foreground'>
           <Info className='size-3.5 shrink-0 text-primary' aria-hidden />
           {brand === 'anthropic' ? (
             <>
-              <span>
+              <span className='max-md:basis-[calc(100%-22px)]'>
                 全局默认策略，作用于选择「继承全局」的 Anthropic
                 分组池；池级独立策略优先。
               </span>
               <Link
                 to='/pools'
-                className='ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
+                className='m-tap ml-auto inline-flex items-center gap-0.5 font-medium text-primary underline-offset-4 hover:underline'
               >
                 分组池策略
                 <ArrowUpRight className='size-3.5' aria-hidden />

@@ -92,73 +92,7 @@ pub(super) fn sanitize_google_appeal_url(raw: Option<&str>) -> Option<String> {
     None
 }
 
-pub fn is_permission_code(code: &str) -> bool {
-    ["upstream_403", "permission_denied", "permission_error"]
-        .iter()
-        .any(|s| code.eq_ignore_ascii_case(s))
-}
-
-/// Permission errors can describe one model, request option or policy rejection.
-pub fn request_scoped_403(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    [
-        "model",
-        "parameter",
-        "argument",
-        "request body",
-        "payload",
-        "invalid_request",
-        "invalid request",
-        "request is not allowed",
-        "not permitted for this request",
-        "not allowed for this request",
-        "unsupported field",
-        "field is not allowed",
-        "request option",
-        "max_tokens",
-        "tool_choice",
-        "content policy",
-        "content filtering",
-        "usage policy",
-        "safety filter",
-        "模型",
-        "参数",
-        "请求体",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
 impl HttpEvidence {
-    fn auth_403_strike(&self, source: Source, upstream_reason: Option<&str>) -> Option<Signal> {
-        if source != Source::Inference
-            || self.http_status != Some(403)
-            || self.html_or_edge_403
-            || self.wording_only_ban
-            || self.error_code.as_deref() == Some("upstream_403_empty")
-            || ![self.error_code.as_deref(), upstream_reason]
-                .into_iter()
-                .flatten()
-                .any(is_permission_code)
-            || [
-                self.message.as_deref(),
-                upstream_reason,
-                self.error_code.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(request_scoped_403)
-        {
-            return None;
-        }
-        Some(
-            self.decorate(Signal::account(ReasonCode::AuthRejected).with_strikes(
-                crate::CONSECUTIVE_403_STRIKE_THRESHOLD,
-                crate::CONSECUTIVE_403_STRIKE_WINDOW_MS,
-            )),
-        )
-    }
-
     pub(super) fn decorate(&self, mut sig: Signal) -> Signal {
         if self.http_status.is_some_and(|s| s >= 400) && sig.http_status.is_none() {
             sig.http_status = self.http_status;

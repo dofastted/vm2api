@@ -36,6 +36,8 @@ const PAGE_SIZE: i64 = 100;
 pub const ACTIVATION_WINDOW: i64 = 24 * 60 * 60;
 pub const ACTIVATION_LEASE: i64 = 120;
 pub const PAYMENT_WINDOW: i64 = 30 * 60;
+/// Orders one credit-sync tick handles per shop.
+const CREDIT_BATCH: usize = 5;
 pub const CATALOG_FRESH_MS: i64 = 60_000;
 const CATALOG_REVALIDATE_COOLDOWN_MS: i64 = 3_000;
 pub const ACCESS_PASS_FRESH_MS: i64 = 30_000;
@@ -48,10 +50,17 @@ pub trait ShopSubscription: Send + Sync {
     fn purchase_device_id(&self) -> CragResult<String>;
     /// `status({ sync })`.
     fn status(&self) -> BoxFut<'_, CragResult<Value>>;
+    /// Fetch the host's current rights from the Authority and store them here. `Ok` only when
+    /// the Authority answered and this host holds unexpired rights with nothing left pending.
+    fn sync_credit(&self) -> BoxFut<'_, CragResult<()>>;
     fn renewal_proof(&self) -> BoxFut<'_, CragResult<String>>;
     fn pin_order_target<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, CragResult<String>>;
     /// `None` = the subscription has no `listOrderTargets`.
     fn list_order_targets(&self) -> Option<BoxFut<'_, CragResult<Vec<String>>>>;
+    /// The running slots the purchase page shows; `None` = the subscription has no slots here.
+    fn slots_summary(&self) -> Option<BoxFut<'_, CragResult<Value>>> {
+        None
+    }
     fn is_redemption_applied(&self, host_id: &str, digest: &str) -> CragResult<bool>;
     fn redeem_device_order<'a>(
         &'a self,
@@ -178,6 +187,7 @@ pub struct ShopService {
     order_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     expiring: tokio::sync::Mutex<()>,
     processing: tokio::sync::Mutex<()>,
+    crediting: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ShopService {
@@ -226,6 +236,11 @@ fn ok_body(data: Value) -> ShopResponse {
     }
 }
 
+/// The supplier credited the host directly instead of issuing a voucher.
+fn is_direct_credit(order: &Map<String, Value>) -> bool {
+    order.get("direct_credit") == Some(&Value::Bool(true))
+}
+
 fn merge_form(mut v: Value, form: Option<Value>) -> Value {
     if let (Some(o), Some(Value::Object(f))) = (v.as_object_mut(), form) {
         for (k, x) in f {
@@ -256,6 +271,7 @@ impl ShopService {
             order_locks: Mutex::new(HashMap::new()),
             expiring: tokio::sync::Mutex::new(()),
             processing: tokio::sync::Mutex::new(()),
+            crediting: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -760,16 +776,27 @@ impl ShopService {
         Ok(row)
     }
 
-    /// `syncDirectCredit(db, owner, row, order)`.
+    /// `syncDirectCredit(db, owner, row, order)`: the supplier credited the host directly, so the
+    /// order is active once this host holds the credited rights. A failed sync keeps the order not
+    /// active with its reason and the time of the next attempt; until then only `force` (a manual
+    /// retry) tries again.
     async fn sync_direct_credit(
         &self,
-        owner: &str,
         row: OrderRow,
         order: &Map<String, Value>,
+        force: bool,
     ) -> ShopResult<OrderRow> {
-        if order.get("direct_credit") != Some(&Value::Bool(true))
+        if !is_direct_credit(order)
             || order.get("status").and_then(Value::as_str) != Some("fulfilled")
+            || row.activation_vm_id.is_some()
+            || row.activation_phase == "active"
+            || row.is_closed()
         {
+            return Ok(row);
+        }
+        let waiting = row.activation_error_code.is_some()
+            && row.activation_next_at.is_none_or(|t| t > self.now_s());
+        if waiting && !force {
             return Ok(row);
         }
         self.invalidate_access_pass(
@@ -778,18 +805,59 @@ impl ShopService {
                 .and_then(Value::as_str)
                 .filter(|h| !h.is_empty()),
         );
-        let _ = self.sub.status().await;
-        if row.activation_vm_id.is_none() && row.activation_phase != "active" && !row.is_closed() {
-            if let Some(r) = self
-                .repo
-                .mark_direct_credit_active(owner, &row.order_id)
-                .await?
-            {
-                return Ok(r);
+        // Detached: dropping a half-done rights change (client gone, job timeout) would leave the
+        // subscription marked busy.
+        let sub = Arc::clone(&self.sub);
+        let synced = tokio::spawn(async move { sub.sync_credit().await })
+            .await
+            .unwrap_or_else(|_| Err(CragError::unavailable()));
+        let saved = match synced {
+            Ok(()) => {
+                self.repo
+                    .mark_direct_credit_active(&row.owner, &row.order_id)
+                    .await?
             }
-            return Ok(self.repo.find(owner, &row.order_id).await?.unwrap_or(row));
+            Err(e) => {
+                tracing::warn!(target: "crag-shop", order = %row.order_id, code = %e.code, "direct credit not synced");
+                let (code, recovery, request_id) = sanitize_activation_failure(
+                    &e.code,
+                    e.recovery.as_deref(),
+                    e.authority_request_id.as_deref(),
+                );
+                self.fail_credit(
+                    &row,
+                    code.as_deref().unwrap_or("shop_credit_sync_failed"),
+                    recovery.as_deref(),
+                    request_id.as_deref(),
+                )
+                .await?
+            }
+        };
+        match saved {
+            Some(r) => Ok(r),
+            None => Ok(self
+                .repo
+                .find(&row.owner, &row.order_id)
+                .await?
+                .unwrap_or(row)),
         }
-        Ok(row)
+    }
+
+    async fn fail_credit(
+        &self,
+        row: &OrderRow,
+        code: &str,
+        recovery: Option<&str>,
+        request_id: Option<&str>,
+    ) -> ShopResult<Option<OrderRow>> {
+        let now = self.now_s();
+        let deadline = row.activation_deadline.unwrap_or(now + ACTIVATION_WINDOW);
+        let delay = 300i64.min(5 * 2i64.pow(row.activation_attempts.clamp(0, 6) as u32));
+        let next = (now < deadline).then(|| (now + delay).min(deadline));
+        Ok(self
+            .repo
+            .record_credit_failure(row, next, deadline, code, recovery, request_id)
+            .await?)
     }
 
     fn needs_device_reconcile(row: &OrderRow) -> bool {
@@ -1149,6 +1217,13 @@ impl ShopService {
                 .collect();
             return Ok(ok_body(serde_json::json!({ "targets": list })));
         }
+        if route == "slots" {
+            self.require_activation_admin(raw_owner.as_deref())?;
+            let Some(summary) = self.sub.slots_summary() else {
+                return Err(missing_order());
+            };
+            return Ok(ok_body(summary.await.map_err(|e| shop_err(&e))?));
+        }
         if route == "access-pass" {
             let direct = if self.cfg.owner_prefix.is_empty() {
                 self.try_host_id()
@@ -1335,14 +1410,10 @@ impl ShopService {
                 .await;
         }
         if route == "retry-activation" {
-            self.require_activation_admin(raw_owner.as_deref())?;
             if row.activation_vm_id.is_none() {
-                return Err(failure(
-                    409,
-                    "shop_activation_not_pinned",
-                    "This order uses manual activation",
-                ));
+                return self.retry_credit(row).await;
             }
+            self.require_activation_admin(raw_owner.as_deref())?;
             if !self.cfg.activation_enabled {
                 return Err(failure(
                     503,
@@ -1417,10 +1488,7 @@ impl ShopService {
                 row = self.reflect(&owner, &o).await?;
                 remote = Some(o);
             }
-            if let Some(o) = remote
-                .as_ref()
-                .filter(|o| o.get("direct_credit") == Some(&Value::Bool(true)))
-            {
+            if let Some(o) = remote.as_ref().filter(|o| is_direct_credit(o)) {
                 if row.status != "fulfilled" {
                     return Err(failure(
                         409,
@@ -1428,8 +1496,20 @@ impl ShopService {
                         "The CRAG shop order has not been fulfilled",
                     ));
                 }
-                self.sync_direct_credit(&owner, row.clone(), o).await?;
+                let synced = self
+                    .sync_direct_credit(row.clone(), o, route == "apply-renewal")
+                    .await?;
                 if route == "apply-renewal" {
+                    if synced.activation_phase != "active" {
+                        return Err(failure(
+                            503,
+                            synced
+                                .activation_error_code
+                                .as_deref()
+                                .unwrap_or("shop_credit_sync_failed"),
+                            "The renewal was credited, but this host could not sync it yet; it will be retried",
+                        ));
+                    }
                     return Ok(ok_body(self.sub.status().await.map_err(|_| opaque())?));
                 }
                 return Err(failure(
@@ -1483,7 +1563,7 @@ impl ShopService {
                     .filter(|h| !h.is_empty()),
             );
         }
-        let synced = self.sync_direct_credit(&owner, reflected, &order).await?;
+        let synced = self.sync_direct_credit(reflected, &order, false).await?;
         Ok(ok_body(self.project(&synced)))
     }
 
@@ -1629,7 +1709,7 @@ impl ShopService {
         form: Option<Value>,
     ) -> ShopResult<ShopResponse> {
         let reflected = self.reflect(owner, order).await?;
-        let current = self.sync_direct_credit(owner, reflected, order).await?;
+        let current = self.sync_direct_credit(reflected, order, false).await?;
         let form = if current.status == "pending" {
             form
         } else {
@@ -1660,11 +1740,8 @@ impl ShopService {
                 "The CRAG shop order has not been fulfilled",
             ));
         }
-        if let Some(o) = remote
-            .as_ref()
-            .filter(|o| o.get("direct_credit") == Some(&Value::Bool(true)))
-        {
-            let synced = self.sync_direct_credit(owner, current, o).await?;
+        if let Some(o) = remote.as_ref().filter(|o| is_direct_credit(o)) {
+            let synced = self.sync_direct_credit(current, o, true).await?;
             return Ok(ok_body(self.project(&synced)));
         }
         let code = self.supplier.claim(&row.row_ref(), &receipt).await?;
@@ -1761,6 +1838,123 @@ impl ShopService {
             }
         }
         self.repo.expire(&row.order_id, self.now_s()).await?;
+        Ok(())
+    }
+
+    /// `retry-activation` of an unpinned order: a fresh retry window and an immediate check. The
+    /// answer is the order as it stands, synced or not.
+    async fn retry_credit(&self, row: OrderRow) -> ShopResult<ShopResponse> {
+        if row.activation_phase == "active" {
+            return Ok(ok_body(self.project(&row)));
+        }
+        let key = self.receipt_key(true).await?;
+        let receipt = receipt::derive_order_receipt(&key, &row.order_id);
+        let order = self.supplier.status(&row.row_ref(), &receipt).await?;
+        let row = self.reflect(&row.owner, &order).await?;
+        if is_unpaid(&row.status) {
+            return Err(failure(
+                409,
+                "shop_claim_not_ready",
+                "The CRAG shop order has not been fulfilled",
+            ));
+        }
+        if row.status == "fulfilled" && !is_direct_credit(&order) {
+            return Err(failure(
+                409,
+                "shop_activation_not_pinned",
+                "This order uses manual activation",
+            ));
+        }
+        let now = self.now_s();
+        let row = self
+            .repo
+            .rearm_credit(&row, now, now + ACTIVATION_WINDOW)
+            .await?
+            .unwrap_or(row);
+        let synced = self.sync_direct_credit(row, &order, true).await?;
+        Ok(ok_body(self.project(&synced)))
+    }
+
+    /// Follow unpinned orders without anyone looking at the page: payment, then the credit's sync
+    /// onto this host, with retries. Pinned orders are [`Self::poll_activation`]'s.
+    pub async fn poll_credit(&self) -> ShopResult<()> {
+        let Ok(_g) = self.crediting.try_lock() else {
+            return Ok(());
+        };
+        for _ in 0..CREDIT_BATCH {
+            let now = self.now_s();
+            let Some(row) = self
+                .repo
+                .next_credit(&self.cfg.owner_prefix, now, now - ACTIVATION_WINDOW)
+                .await?
+            else {
+                break;
+            };
+            self.check_credit(row).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_credit(&self, row: OrderRow) -> ShopResult<()> {
+        let now = self.now_s();
+        let lease = now + ACTIVATION_LEASE;
+        if self
+            .repo
+            .take_credit_lease(&row, lease, now + ACTIVATION_WINDOW)
+            .await?
+            == 0
+        {
+            return Ok(());
+        }
+        let _lock = self.order_lock(format!("order:{}", row.order_id)).await;
+        let Some(row) = self.repo.find(&row.owner, &row.order_id).await? else {
+            return Ok(());
+        };
+        if row.activation_next_at != Some(lease) || row.is_closed() {
+            return Ok(());
+        }
+        let key = self.receipt_key(true).await?;
+        let receipt = receipt::derive_order_receipt(&key, &row.order_id);
+        let order = match self.supplier.status(&row.row_ref(), &receipt).await {
+            Ok(o) => Some(o),
+            Err(e) => {
+                tracing::debug!(target: "crag-shop", order = %row.order_id, code = %e.code, "order status deferred");
+                None
+            }
+        };
+        let row = match &order {
+            Some(o) => match self.reflect(&row.owner, o).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(target: "crag-shop", order = %row.order_id, code = %e.code, "order reply not applied");
+                    row
+                }
+            },
+            None => row,
+        };
+        if let Some(o) = order.as_ref().filter(|_| row.status == "fulfilled") {
+            if is_direct_credit(o) {
+                self.sync_direct_credit(row, o, true).await?;
+            } else {
+                // A voucher order: the buyer claims the code, nothing left to follow.
+                self.repo.finish_lease(&row.order_id, lease, None).await?;
+            }
+            return Ok(());
+        }
+        let now = self.now_s();
+        let deadline = row.activation_deadline.unwrap_or(0);
+        if now >= deadline && !is_unpaid(&row.status) && row.activation_error_code.is_none() {
+            self.fail_credit(&row, "shop_fulfillment_timeout", None, None)
+                .await?;
+            return Ok(());
+        }
+        let delay = match now - row.reserved_at {
+            ..120 => 5,
+            120..PAYMENT_WINDOW => 20,
+            _ => 300,
+        };
+        let next = (now < deadline).then(|| (now + delay).min(deadline));
+        self.repo.finish_lease(&row.order_id, lease, next).await?;
         Ok(())
     }
 
@@ -2025,6 +2219,9 @@ impl ShopSubscription for crate::subscription::HostSubscription {
     fn status(&self) -> BoxFut<'_, CragResult<Value>> {
         Box::pin(async move { Ok(crate::subscription::HostSubscription::status(self).await) })
     }
+    fn sync_credit(&self) -> BoxFut<'_, CragResult<()>> {
+        Box::pin(crate::subscription::HostSubscription::sync_credit(self))
+    }
     fn renewal_proof(&self) -> BoxFut<'_, CragResult<String>> {
         Box::pin(crate::subscription::HostSubscription::renewal_proof(self))
     }
@@ -2036,6 +2233,11 @@ impl ShopSubscription for crate::subscription::HostSubscription {
     fn list_order_targets(&self) -> Option<BoxFut<'_, CragResult<Vec<String>>>> {
         Some(Box::pin(
             crate::subscription::HostSubscription::list_order_targets(self),
+        ))
+    }
+    fn slots_summary(&self) -> Option<BoxFut<'_, CragResult<Value>>> {
+        Some(Box::pin(
+            crate::subscription::HostSubscription::slots_summary(self),
         ))
     }
     fn is_redemption_applied(&self, host_id: &str, digest: &str) -> CragResult<bool> {

@@ -159,20 +159,11 @@ fn is_integer(x: f64) -> bool {
     x.is_finite() && x.fract() == 0.0
 }
 
-/// The slot count of the running kernel.
-pub fn running_kernel_slots(health: &Value) -> Option<f64> {
-    let live = vm2_slotjobs::health::num(match health.get("capacity") {
-        None | Some(Value::Null) => health.pointer("/memory/native_host/slots"),
-        some => some,
-    });
-    (is_integer(live) && live > 0.0 && vm2_kernelops::health::process_up(health)).then_some(live)
-}
-
 /// `kernelSlotsDiffer(configPath, health, expected)`. `own` leaves out the extra
 /// requests of returning sessions: a kernel started without them is not reloaded,
 /// the scheduler just sends it none until its next start.
 pub fn kernel_slots_differ(config: &JsValue, health: &Value, own: f64, expected: f64) -> bool {
-    if let Some(live) = running_kernel_slots(health) {
+    if let Some(live) = vm2_slotjobs::health::running_slots(Some(health)) {
         return live != own && live != expected;
     }
     let n = js_num(config.get("slots_per_worker"));
@@ -210,14 +201,17 @@ pub fn sync_kernel_slot_count(path: &Path, expected: f64, requested: Option<f64>
     let text = format!("{}\n", jsjson::stringify_pretty(&prev));
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .is_ok()
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(error) = &written {
+        tracing::warn!(path = %path.display(), %error, expected, "could not write the kernel slot count");
+    }
+    written.is_ok()
 }
 
 /// `fs.statSync(p).mtimeMs`.
@@ -257,24 +251,19 @@ fn kernel_vm(root: &Path, vm: &Value) -> Value {
         .unwrap_or_else(|| vm.clone())
 }
 
-/// `wrapSlotCount(currentVm, undefined, kernelCapacityOptions(exec, currentVm, health))`,
+/// `wrapSlotCount(currentVm, routing, kernelCapacityOptions(exec, currentVm, health))`,
 /// without and with the extra requests of returning sessions.
+#[allow(clippy::too_many_arguments)]
 fn expected_slots(
-    host: &dyn InferenceHost,
     root: &Path,
     env: &SlotEnv,
-    vm: &Value,
+    arch: &str,
+    js: &JsValue,
+    routing: &JsValue,
     home: &Path,
     config: &JsValue,
     health: &Value,
 ) -> (f64, f64) {
-    let js = from_serde(vm);
-    // Read the real routing file (same fallback as `kernel_config.rs` writing
-    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
-    // would be ignored here while still shaping the written `slots_per_worker`,
-    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
-    // never fix.
-    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
     let dp = config.get("dataplane").cloned().unwrap_or(JsValue::Null);
     let dp_routing = if dp.truthy() {
         JsValue::Object(jsjson::JsObject::new().with("inference", config.clone()))
@@ -283,7 +272,7 @@ fn expected_slots(
     };
     let crag = config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2")
         || dp.as_str() == Some("crag")
-        || vm2_slot::engine::resolve_kernel_dataplane(&js, &dp_routing) == Some("crag");
+        || vm2_slot::engine::resolve_kernel_dataplane(js, &dp_routing) == Some("crag");
     let caps_health = health
         .get("capabilities")
         .filter(|c| truthy(Some(c)))
@@ -302,10 +291,10 @@ fn expected_slots(
             manifest_caps = if crag {
                 vm2_slot::kernel_config::active_crag_manifest_for_slot(
                     &root.to_string_lossy(),
-                    &js,
+                    js,
                     &home.to_string_lossy(),
                     env,
-                    host.process_arch(),
+                    arch,
                 )
                 .and_then(|m| m.get("capabilities").cloned())
                 .filter(JsValue::truthy)
@@ -318,7 +307,73 @@ fn expected_slots(
             }
         }
     };
-    vm2_slot::capacity::kernel_slot_counts(&js, &routing, &opts, env, crag)
+    vm2_slot::capacity::kernel_slot_counts(js, routing, &opts, env, crag)
+}
+
+/// The kernel.json of a slot, and the slot counts its settings ask for.
+pub(crate) struct KernelSlots {
+    path: PathBuf,
+    config: JsValue,
+    /// Without the extra requests of returning sessions.
+    own: f64,
+    expected: f64,
+    /// `session_slots` of a CRAG kernel.json that holds another count.
+    requested: Option<f64>,
+}
+
+impl KernelSlots {
+    /// `routing` must have the content of the routing file: kernel.json is written from it, and a
+    /// custom `slot_capacity` seen by only one of them is a difference no reload can fix.
+    pub(crate) fn of(
+        root: &Path,
+        env: &SlotEnv,
+        arch: &str,
+        vm: &Value,
+        routing: &JsValue,
+        health: &Value,
+    ) -> Option<Self> {
+        let path = kernel_paths(&KernelExec::new(root, vm)).config_path?;
+        let config = read_kernel_config(Some(&path));
+        let home = root.join("vms").join(sv(vm, "id")).join("cli-home");
+        let js = from_serde(&kernel_vm(root, vm));
+        let (own, expected) = expected_slots(root, env, arch, &js, routing, &home, &config, health);
+        let requested = (js_num(config.get("slots_per_worker")) != expected
+            && config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2"))
+        .then(|| {
+            vm2_slot::kernel_config::requested_crag_session_slots(
+                &js,
+                Some(routing),
+                &JsValue::Null,
+            )
+        });
+        Some(Self {
+            path,
+            config,
+            own,
+            expected,
+            requested,
+        })
+    }
+
+    /// `slots_per_worker` of kernel.json.
+    pub(crate) fn configured(&self) -> Option<f64> {
+        Some(js_num(self.config.get("slots_per_worker"))).filter(|n| n.is_finite())
+    }
+
+    /// The count the settings ask for, when the running kernel has another one.
+    pub(crate) fn mismatch(&self, health: &Value) -> Option<f64> {
+        kernel_slots_differ(&self.config, health, self.own, self.expected).then_some(self.expected)
+    }
+
+    /// The cc dataplane runs cc-node, which dies with its kernel.
+    pub(crate) fn uses_cc_node(&self) -> bool {
+        vm2_slot::engine::normalize_kernel_dataplane(self.config.get("dataplane"), true) == "cc"
+    }
+
+    /// Put the counts into kernel.json, for the next start.
+    pub(crate) fn write(&self) -> bool {
+        sync_kernel_slot_count(&self.path, self.expected, self.requested)
+    }
 }
 
 /// `readRoutingConfigFile(projectRoot)` (`KIN_ROUTING_FILE`, else `config/routing.json` with
@@ -385,27 +440,16 @@ async fn ensure_rust_kernel(
         && vm2_hostports::host::node_id(vm).is_none()
         && wrap_newer_than_kernel(&home, Some(&socket));
     let current = kernel_vm(root, vm);
-    let (own, expected) = expected_slots(host, root, env, &current, &home, &config, &existing);
-    let slot_mismatch =
-        paths.config_path.is_some() && kernel_slots_differ(&config, &existing, own, expected);
-    let requested = if js_num(config.get("slots_per_worker")) != expected
-        && config.get("runtime_variant").and_then(JsValue::as_str) == Some("crag-v2")
-    {
-        routing_file(root, env).map(|r| {
-            vm2_slot::kernel_config::requested_crag_session_slots(
-                &from_serde(&current),
-                Some(&r),
-                &JsValue::Null,
-            )
-        })
-    } else {
-        None
-    };
+    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
+    let slots = KernelSlots::of(root, env, host.process_arch(), vm, &routing, &existing);
+    let slot_mismatch = slots
+        .as_ref()
+        .is_some_and(|slots| slots.mismatch(&existing).is_some());
     let occupied = vm2_slotjobs::health::busy(Some(&existing)) || host.hop_inflight(&current) > 0.0;
     // :1250 a slot-count change never kills live sessions: write the file, reload when idle.
     if slot_mismatch && occupied && !stale_wrap && !prepare && !allow_missing {
-        if let Some(cp) = &paths.config_path {
-            sync_kernel_slot_count(cp, expected, requested);
+        if let Some(slots) = &slots {
+            slots.write();
         }
         host.request_idle_reload(vm);
         let reconcile = host.reconcile(vm).await;
@@ -420,11 +464,11 @@ async fn ensure_rust_kernel(
         let reconcile = host.reconcile(vm).await;
         return json!({ "ok": true, "reason": "already_up", "health": existing, "reconcile": reconcile });
     }
-    let Some(cp) = paths.config_path.clone().filter(|p| p.exists()) else {
+    let Some(slots) = slots.filter(|slots| slots.path.exists()) else {
         return json!({ "ok": false, "reason": "config_missing" });
     };
     // :1309 `launchRustKernel`: slot count first, then the launch.
-    sync_kernel_slot_count(&cp, expected, requested);
+    slots.write();
     let wedged = vm2_kernelops::health::process_up(&existing)
         && !vm2_kernelops::health::reachable(&existing)
         && !occupied;
@@ -437,8 +481,8 @@ async fn ensure_rust_kernel(
         stale_wrap,
         slot_mismatch,
     };
-    let facts = json!({ "expected_slots": expected, "requested_session_slots": requested,
-                        "occupied": occupied });
+    let facts = json!({ "expected_slots": slots.expected,
+                        "requested_session_slots": slots.requested, "occupied": occupied });
     host.launch(vm, o, facts).await
 }
 
@@ -601,8 +645,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
     struct StubCodexInferenceHost {
         codex_calls: AtomicUsize,
+        health: Value,
     }
 
     impl InferenceHost for StubCodexInferenceHost {
@@ -627,7 +673,7 @@ mod tests {
             Box::pin(async {})
         }
         fn health<'a>(&'a self, _vm: &'a Value, _timeout_ms: u64) -> BoxFut<'a, Value> {
-            Box::pin(async { json!({ "ok": false }) })
+            Box::pin(async { self.health.clone() })
         }
         fn hop_inflight(&self, _vm: &Value) -> f64 {
             0.0
@@ -639,13 +685,8 @@ mod tests {
         fn reconcile<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
             Box::pin(async { json!({ "ok": true }) })
         }
-        fn launch<'a>(
-            &'a self,
-            _vm: &'a Value,
-            _o: LaunchOpts,
-            _facts: Value,
-        ) -> BoxFut<'a, Value> {
-            Box::pin(async { json!({ "ok": true }) })
+        fn launch<'a>(&'a self, _vm: &'a Value, _o: LaunchOpts, facts: Value) -> BoxFut<'a, Value> {
+            Box::pin(async move { json!({ "ok": true, "launched": facts }) })
         }
         fn ensure_codex_kernel<'a>(
             &'a self,
@@ -667,9 +708,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_inference_runtime_runs_codex_kernel_on_remote_node_slot() {
-        let host = StubCodexInferenceHost {
-            codex_calls: AtomicUsize::new(0),
-        };
+        let host = StubCodexInferenceHost::default();
         let mut vm = json!({
             "id": "vm-cx-remote-1",
             "platform": "openai",
@@ -693,42 +732,168 @@ mod tests {
         assert_ne!(res["rust"]["reason"], json!("engine_not_rust"));
     }
 
-    #[test]
-    fn expected_slots_reads_the_real_routing_file_for_slot_capacity() {
-        // A custom `routing.slot_capacity.plan` must shape `expected_slots` the same way
-        // it shapes the `slots_per_worker` written into `kernel.json` (kernel_config reads
-        // the real routing file). With the old empty-routing object the two numbers could
-        // diverge and `kernel_slots_differ` would flag a mismatch a reload cannot fix.
-        let dir = std::env::temp_dir().join(format!("kin-expected-slots-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("config")).ok();
-        std::fs::write(
-            dir.join("config/routing.json"),
-            r#"{"slot_capacity": {"plans": {"default": 8}}}"#,
-        )
-        .ok();
-        let env = SlotEnv::empty();
-        let host = StubCodexInferenceHost {
-            codex_calls: AtomicUsize::new(0),
+    /// A CRAG slot in its own directory, with kernel.json written the way the panel writes it.
+    struct SlotDir {
+        root: PathBuf,
+        env: SlotEnv,
+        vm: Value,
+    }
+
+    impl SlotDir {
+        fn new(name: &str, memory: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("kin-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("vms/vm-1/run")).unwrap();
+            let vm = json!({
+                "id": "vm-1",
+                "platform": "anthropic",
+                "dataplane": "crag",
+                "native_multisession": false,
+                "machine": { "memory": memory, "pids_limit": 896 },
+                "claude": { "account_tier": "pro" },
+            });
+            Self {
+                root,
+                env: SlotEnv::empty(),
+                vm,
+            }
+        }
+
+        fn slots(&self, routing: &Value, health: &Value) -> KernelSlots {
+            let routing = from_serde(routing);
+            KernelSlots::of(&self.root, &self.env, "x64", &self.vm, &routing, health).unwrap()
+        }
+
+        fn write_config(&self, routing: &Value) -> JsValue {
+            let root = self.root.to_string_lossy().into_owned();
+            let ctx = vm2_slot::kernel_config::KernelCtx {
+                project_root: &root,
+                env: &self.env,
+                routing_file: None,
+                model_policy_models: None,
+                process_arch: "x64",
+                dev_kvm: false,
+                vhost_vsock_usable: false,
+                crag_claude_version: "",
+                host: Default::default(),
+                privilege: vm2_slot::runfiles::Privilege::current(),
+            };
+            let opts = vm2_slot::kernel_config::KernelOpts {
+                routing: Some(from_serde(routing)),
+                ..Default::default()
+            };
+            let plan = vm2_slot::kernel_config::plan_kernel_config(
+                &ctx,
+                &from_serde(&self.vm),
+                &from_serde(&self.vm),
+                &Default::default(),
+                "",
+                &opts,
+            );
+            let config = JsValue::Object(plan.config);
+            std::fs::write(self.config_path(), jsjson::stringify_pretty(&config)).unwrap();
+            config
+        }
+
+        fn config_path(&self) -> PathBuf {
+            self.root.join("vms/vm-1/run/kernel.json")
+        }
+
+        fn counts(&self) -> [f64; 2] {
+            let config = read_kernel_config(Some(&self.config_path()));
+            ["slots_per_worker", "session_slots"].map(|k| js_num(config.get(k)))
+        }
+    }
+
+    impl Drop for SlotDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn crag_health(capacity: f64) -> Value {
+        json!({"ok": true, "runtime_variant": "crag-v2", "capacity": capacity})
+    }
+
+    #[tokio::test]
+    async fn a_start_sizes_the_kernel_by_the_routing_file() {
+        // The same file kernel.json is written from: counted without its `slot_capacity`, the
+        // kernel would differ from its settings in a way no reload can fix.
+        let slot = SlotDir::new("slots-start", "4g");
+        slot.write_config(&json!({}));
+        std::fs::create_dir_all(slot.root.join("config")).unwrap();
+        let routing = json!({"slot_capacity": {"plans": {"pro": 8}}}).to_string();
+        std::fs::write(slot.root.join("config/routing.json"), routing).unwrap();
+        let ensure = async |health: Value| {
+            let host = StubCodexInferenceHost {
+                health,
+                ..Default::default()
+            };
+            ensure_rust_kernel(&host, &slot.root, &slot.env, &slot.vm, 0, false, false).await
         };
-        // 4g / 896 pids keep `fits` (12) above the plan so the plan is the binding term.
-        let vm = json!({
-            "id": "vm-slots-1",
-            "platform": "anthropic",
-            "machine": { "memory": "4g", "pids_limit": 896 }
-        });
-        let expected = expected_slots(
-            &host,
-            &dir,
-            &env,
-            &vm,
-            Path::new("/nonexistent-home"),
-            &JsValue::object(),
-            &json!({ "ok": true }),
-        );
-        assert_eq!(
-            expected.0, 8.0,
-            "plan from the routing file must be honored"
-        );
-        std::fs::remove_dir_all(&dir).ok();
+        // 8 of the plan and 1 for a returning session.
+        let started = ensure(json!({"ok": false})).await;
+        assert_eq!(started["launched"]["expected_slots"], json!(9.0));
+        assert_eq!(slot.counts()[0], 9.0);
+        let current = ensure(crag_health(9.0)).await;
+        assert_eq!(current["reason"], "already_up");
+        let old = ensure(crag_health(3.0)).await;
+        assert_eq!(old["launched"]["expected_slots"], json!(9.0));
+    }
+
+    #[test]
+    fn a_kernel_started_from_the_written_config_needs_no_reload() {
+        for routing in [
+            json!({}),
+            json!({"slot_capacity": {"plans": {"pro": 8, "default": 8}}}),
+            json!({"slot_capacity": {"per_session_mib": 1024}}),
+        ] {
+            let mut slot = SlotDir::new("slots-written", "4g");
+            for sessions in [1, 3, 9] {
+                slot.vm["policy"] = json!({"sessionSlots": sessions, "sessionSlotsOverride": true});
+                slot.write_config(&routing);
+                let health = crag_health(slot.counts()[0]);
+                assert_eq!(slot.slots(&routing, &health).mismatch(&health), None);
+            }
+        }
+    }
+
+    #[test]
+    fn new_session_seats_ask_for_a_reload_and_reach_kernel_json() {
+        let mut slot = SlotDir::new("slots-change", "4g");
+        slot.write_config(&json!({}));
+        assert_eq!(slot.counts(), [3.0, 3.0]);
+        let running = crag_health(3.0);
+
+        slot.vm["policy"] = json!({"sessionSlots": 6, "sessionSlotsOverride": true});
+        let slots = slot.slots(&json!({}), &running);
+        assert_eq!(slots.mismatch(&running), Some(7.0));
+        // A kernel without the extra requests of returning sessions waits for its next start.
+        assert_eq!(slots.mismatch(&crag_health(6.0)), None);
+        assert!(slots.write());
+        assert_eq!(slot.counts(), [7.0, 7.0]);
+
+        // 1 GiB holds two sessions: CRAG refuses more `session_slots` than `slots_per_worker`.
+        slot.vm["machine"]["memory"] = json!("1g");
+        let slots = slot.slots(&json!({}), &running);
+        assert_eq!(slots.mismatch(&running), Some(2.0));
+        assert!(slots.write());
+        assert_eq!(slot.counts(), [2.0, 2.0]);
+        assert_eq!(slot.slots(&json!({}), &running).configured(), Some(2.0));
+    }
+
+    #[test]
+    fn cc_node_is_recognised_from_kernel_json() {
+        let slot = SlotDir::new("slots-cc", "4g");
+        for (dataplane, cc) in [
+            ("cc", true),
+            ("cc-node", true),
+            ("wrap", false),
+            ("crag", false),
+        ] {
+            let config = json!({"dataplane": dataplane}).to_string();
+            std::fs::write(slot.config_path(), config).unwrap();
+            let slots = slot.slots(&json!({}), &Value::Null);
+            assert_eq!(slots.uses_cc_node(), cc, "{dataplane}");
+        }
     }
 }

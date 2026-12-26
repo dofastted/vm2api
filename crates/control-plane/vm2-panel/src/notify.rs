@@ -89,9 +89,23 @@ pub fn channels_ready(cfg: &Value) -> Value {
         && prop(prop(c, "email"), "to")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-    let telegram = on("telegram")
-        && truthy(prop(prop(c, "telegram"), "bot_token"))
-        && truthy(prop(prop(c, "telegram"), "chat_id"));
+    let tg = prop(c, "telegram");
+    let tg_top_token = truthy(prop(tg, "bot_token"));
+    let tg_top_ready = tg_top_token && truthy(prop(tg, "chat_id"));
+    let tg_routes_ready = prop(tg, "routes")
+        .and_then(Value::as_object)
+        .is_some_and(|routes| {
+            ["ops_alert", "ops_summary", "supplier_notice"]
+                .iter()
+                .any(|rk| {
+                    routes.get(*rk).and_then(Value::as_object).is_some_and(|r| {
+                        let has_chat = truthy(r.get("chat_id"));
+                        let has_token = truthy(r.get("bot_token")) || tg_top_token;
+                        has_chat && has_token
+                    })
+                })
+        });
+    let telegram = on("telegram") && (tg_top_ready || tg_routes_ready);
     let wecom = on("wecom")
         && !wecom_webhook_url(&to_js_string_or_empty(prop(prop(c, "wecom"), "webhook"))).is_empty();
     let feishu =
@@ -205,5 +219,62 @@ impl vm2_review::jev::alert::FailureNotifier for JevAlertNotifier {
                 tracing::warn!(result = %r, "jev failure alert not delivered");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channels_ready;
+    use serde_json::json;
+
+    #[test]
+    fn channels_ready_accepts_routes_only_telegram_with_route_token() {
+        let cfg = json!({
+            "telegram": {
+                "enabled": true,
+                "bot_token": "",
+                "chat_id": "",
+                "routes": {
+                    "ops_alert": { "chat_id": "-100123", "bot_token": "tok-ops" }
+                }
+            }
+        });
+        let ready = channels_ready(&cfg);
+        assert_eq!(ready["telegram"], json!(true));
+        assert_eq!(ready["any"], json!(true));
+    }
+
+    #[test]
+    fn channels_ready_accepts_routes_only_telegram_inheriting_top_level_token() {
+        let cfg = json!({
+            "telegram": {
+                "enabled": true,
+                "bot_token": "tok-default",
+                "chat_id": "",
+                "routes": {
+                    "supplier_notice": { "chat_id": "-100sup" }
+                }
+            }
+        });
+        let ready = channels_ready(&cfg);
+        assert_eq!(ready["telegram"], json!(true));
+        assert_eq!(ready["any"], json!(true));
+    }
+
+    #[test]
+    fn channels_ready_rejects_routes_without_effective_token_or_chat_id() {
+        let cfg = json!({
+            "telegram": {
+                "enabled": true,
+                "bot_token": "",
+                "chat_id": "",
+                "routes": {
+                    "ops_summary": { "chat_id": "-100sum" }
+                }
+            }
+        });
+        let ready = channels_ready(&cfg);
+        assert_eq!(ready["telegram"], json!(false));
+        assert_eq!(ready["any"], json!(false));
     }
 }

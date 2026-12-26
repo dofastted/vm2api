@@ -599,7 +599,7 @@ impl TestRuns {
                                 .filter_map(|code| code.as_str())
                                 .any(|code| {
                                     code.eq_ignore_ascii_case("invalid_grant")
-                                        || code == "oauth_revoked"
+                                        || matches!(code, "oauth_revoked" | "oauth_reauth_required")
                                 })
                     });
                     (
@@ -627,10 +627,17 @@ impl TestRuns {
                         }
                         execute(r.clone(), post, url, headers, body).await;
                     }
+                    // `gemini_oauth_required` is not proof: agy also prints a sign-in
+                    // prompt when its proxy fails, and the host reports that code for it.
                     Ok(res)
                         if matches!(
                             res["error_code"].as_str(),
-                            Some("invalid_grant" | "oauth_revoked")
+                            Some(
+                                "invalid_grant"
+                                    | "oauth_revoked"
+                                    | "oauth_reauth_required"
+                                    | "host_reauth_required"
+                            )
                         ) =>
                     {
                         r.lock().evidence = Some(

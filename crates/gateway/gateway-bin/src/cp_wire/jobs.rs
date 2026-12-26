@@ -15,6 +15,7 @@
 //!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
 //!   `routing.usage_probe`);
+//! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
 //! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
 //! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
 //!   `role.is_overlap()`);
@@ -32,6 +33,7 @@
 
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::inference::KernelSlots;
 use crate::cp_wire::monitors::Monitors;
 use crate::cp_wire::slots::{
     FlusherLifecycleStore, HostEgress, KernelWatchView, SlotPlane, TrackerSink,
@@ -49,8 +51,8 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::lifecycle::{BoxFut, SlotCmd, StartBy, StepError};
 use vm2_slotjobs::world::{
-    BootPort, ContainerPort, ContainerState, EnsureOpts, Ensured, Inspected, KernelPort, NodeHooks,
-    PatchFn, SchedulerHooks, SlotRecords,
+    BootPort, ContainerPort, ContainerState, EnsureOpts, Ensured, HealthError, Inspected,
+    KernelPort, NodeHooks, PatchFn, SchedulerHooks, SlotRecords,
 };
 
 /// Embedded `SchedulerEngine` as the S9 slot loops see it.
@@ -195,16 +197,43 @@ impl UdsKernel {
             token,
         )
     }
+
+    fn slots(&self, vm: &Value, routing: &JsValue, health: &Value) -> Option<KernelSlots> {
+        let root = &self.plane.project_root;
+        KernelSlots::of(root, &self.env, process_arch(), vm, routing, health)
+    }
+
+    /// `launchRustKernel`: the current slot count first, then the start.
+    async fn relaunch(&self, vm: &Value, timeout_ms: u64) -> Value {
+        let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
+        if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
+            slots.write();
+        }
+        self.host.supervisor.restart(vm, timeout_ms, false).await
+    }
 }
 
 impl KernelPort for UdsKernel {
-    fn health<'a>(&'a self, vm: &'a JsObject, timeout_ms: u64) -> BoxFut<'a, Option<Value>> {
+    fn probe<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        timeout_ms: u64,
+    ) -> BoxFut<'a, Result<Value, HealthError>> {
+        use vm2_sched_helpers::dataplane::uds::TransportKind;
+
         Box::pin(async move {
             let (sock, token) = self.socket(vm);
             self.client
                 .health(&sock, token.as_deref(), Duration::from_millis(timeout_ms))
                 .await
-                .ok()
+                .map_err(|e| match e.kind {
+                    TransportKind::FirstByteTimeout | TransportKind::IdleTimeout => {
+                        HealthError::Timeout
+                    }
+                    TransportKind::Connect => HealthError::Connect,
+                    TransportKind::Reset => HealthError::Reset,
+                    TransportKind::TooLarge => HealthError::TooLarge,
+                })
         })
     }
 
@@ -231,7 +260,7 @@ impl KernelPort for UdsKernel {
             } else {
                 30_000
             };
-            let r = self.host.supervisor.restart(&v, timeout, false).await;
+            let r = self.relaunch(&v, timeout).await;
             let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
             Ok(Ensured {
                 ok: r.get("ok") == Some(&Value::Bool(true)),
@@ -245,8 +274,31 @@ impl KernelPort for UdsKernel {
     fn restart<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Value> {
         Box::pin(async move {
             let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            self.host.supervisor.restart(&v, 30_000, false).await
+            self.relaunch(&v, 30_000).await
         })
+    }
+
+    fn slot_mismatch(&self, vm: &JsObject, health: &Value, routing: &JsValue) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        let slots = self.slots(&v, routing, health)?;
+        // A reload that is already queued applies the new count as well.
+        let queued = (self.plane.runtime.idle_reload.get())
+            .is_some_and(|idle| idle.is_pending(v["id"].as_str().unwrap_or_default()));
+        if queued || slots.uses_cc_node() {
+            return None;
+        }
+        slots.mismatch(health)
+    }
+
+    fn configured_slots(&self, vm: &JsObject) -> Option<f64> {
+        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        self.slots(&v, &JsValue::object(), &Value::Null)?
+            .configured()
+    }
+
+    fn hop_inflight(&self, vm_id: &str) -> u32 {
+        let sched = &self.plane.runtime.sched;
+        sched.node_inflight(&format!("claude_vm:{vm_id}"))
     }
 
     /// The supervisor's start control (`starts`): a create / credential import / install boot of
@@ -854,6 +906,33 @@ pub fn register_usage_probe(
     );
 }
 
+/// `siwc-keepalive` (leader, daily): refreshes ChatGPT sign-in credentials that have not rotated for
+/// 7 days, so the 30-day refresh token never lapses on an idle slot.
+pub fn register_siwc_keepalive(
+    runner: &Arc<JobRunner>,
+    codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
+) {
+    runner.register(
+        JobSpec::leader("siwc-keepalive", Duration::from_secs(24 * 3600))
+            .initial_delay(Duration::from_secs(600))
+            .must_finish(),
+        job(move |ctx| {
+            let codex_cred = Arc::clone(&codex_cred);
+            async move {
+                let now_ms = vm2_jscompat::time::now_millis() as i64;
+                let (refreshed, failed) = codex_cred
+                    .siwc_keepalive(now_ms, || ctx.should_stop())
+                    .await;
+                if refreshed + failed == 0 {
+                    return Ok(JobOutcome::Skipped("not_due".into()));
+                }
+                tracing::info!(refreshed, failed, "SIWC keep-alive pass finished");
+                Ok(JobOutcome::Done)
+            }
+        }),
+    );
+}
+
 /// Inputs of [`register`].
 pub struct JobRegisterInputs<'a> {
     pub env: &'a vm2_core::EnvMap,
@@ -870,6 +949,7 @@ pub struct JobRegisterInputs<'a> {
     pub panel_state: &'a vm2_panel::PanelState,
     pub usage_deps: Arc<vm2_panel::usage::UsageDeps>,
     pub usage_plane: Arc<Usage>,
+    pub codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
     pub backup: Arc<vm2_panel::backup::BackupService>,
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub gemini_plane: &'a GeminiPlane,
@@ -1043,12 +1123,16 @@ pub fn register(
         vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
     }
     vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
+    vm2_crag::shop::jobs::register_seat_settlement(runner, Arc::clone(&i.host.subscription));
 
     // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);
 
     // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
+
+    // ChatGPT sign-in keep-alive (Leader-only, daily).
+    register_siwc_keepalive(runner, i.codex_cred);
 
     // Dashboard usage aggregator (Leader-only, 60 s).
     vm2_panel::aggregator::register_job(
@@ -1077,7 +1161,11 @@ pub fn register(
             .timeout(Duration::from_secs(10)),
         job(move |_ctx| {
             let (t, s) = (Arc::clone(&tracker), Arc::clone(&lstore));
-            async move { t.flush(s.as_ref()).await.map(|()| JobOutcome::Done) }
+            async move {
+                crate::cp_wire::slots::flush_lifecycles(&t, &s)
+                    .await
+                    .map(|()| JobOutcome::Done)
+            }
         }),
     );
 

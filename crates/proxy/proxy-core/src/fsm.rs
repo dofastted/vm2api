@@ -4,6 +4,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
+/// Retry pace of a process's only exit while it is failing. Refusing traffic there cannot
+/// move it elsewhere, it only stretches the outage, so one attempt per interval reaches the
+/// upstream and the rest fail closed. TLS verify failures are not retried.
+const SOLE_EXIT_RETRY_MS: u64 = 1_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
@@ -112,11 +117,70 @@ struct FsmInner {
     boot_at_ms: u64,
     changed_at_ms: u64,
     cfg: FsmConfig,
+    /// The routing snapshot holds no other exit.
+    sole_exit: bool,
+    /// Bumped by every success and counted failure; see `record_failure_from`.
+    round: u64,
+    /// Sole exit only: consecutive rounds of boot-grace timeouts. They never touch `state` or
+    /// `consecutive_failures`; from `cooldown_threshold` on they only pace attempts.
+    boot_timeout_rounds: u32,
+    boot_retry_at_ms: u64,
 }
 
 impl FsmInner {
     fn is_active(&self) -> bool {
         !self.policy_blocked && !matches!(self.state, ExitHealthState::ManuallyDisabled)
+    }
+
+    fn pacing_boot_timeouts(&self) -> bool {
+        self.sole_exit && self.boot_timeout_rounds >= self.cfg.cooldown_threshold.max(1)
+    }
+
+    /// `None` unless boot-grace timeouts are pacing a sole exit whose state still admits
+    /// traffic; otherwise whether the caller got the next retry slot.
+    fn claim_boot_retry(&mut self, now_ms: u64) -> Option<bool> {
+        let admitting = matches!(
+            self.state,
+            ExitHealthState::Unknown | ExitHealthState::Healthy | ExitHealthState::Degraded
+        );
+        if !admitting || !self.pacing_boot_timeouts() {
+            return None;
+        }
+        if now_ms < self.boot_retry_at_ms {
+            return Some(false);
+        }
+        self.boot_retry_at_ms = now_ms.saturating_add(SOLE_EXIT_RETRY_MS);
+        Some(true)
+    }
+
+    /// `None` unless this is a sole exit in a penalised state. Otherwise whether the caller
+    /// got the next retry slot: the state becomes `COOLDOWN` with `until_ms` one interval
+    /// ahead, so an attempt that hangs never holds back the one after it.
+    fn claim_sole_retry(&mut self, now_ms: u64) -> Option<bool> {
+        if !self.sole_exit {
+            return None;
+        }
+        let reason = match self.state {
+            ExitHealthState::Cooldown { reason, until_ms } => {
+                // A longer wait is left over from when there were more exits.
+                if now_ms < until_ms && until_ms - now_ms <= SOLE_EXIT_RETRY_MS {
+                    return Some(false);
+                }
+                reason
+            }
+            ExitHealthState::Quarantined { reason } if reason != FailureKind::TlsVerifyFailed => {
+                self.changed_at_ms = now_ms;
+                reason
+            }
+            ExitHealthState::HalfOpen => FailureKind::Transport,
+            _ => return None,
+        };
+        self.state = ExitHealthState::Cooldown {
+            reason,
+            until_ms: now_ms.saturating_add(SOLE_EXIT_RETRY_MS),
+        };
+        self.half_open_probe_in_flight = false;
+        Some(true)
     }
 
     /// A network-class `QUARANTINED` exit that has waited `quarantine_recheck_ms` moves to
@@ -171,12 +235,29 @@ impl ExitFsm {
                 boot_at_ms,
                 changed_at_ms: boot_at_ms,
                 cfg,
+                sole_exit: false,
+                round: 0,
+                boot_timeout_rounds: 0,
+                boot_retry_at_ms: 0,
             }),
         }
     }
 
     pub fn update_config(&self, cfg: FsmConfig) {
         self.inner.lock().cfg = cfg;
+    }
+
+    pub(crate) fn set_sole_exit(&self, sole: bool) {
+        self.inner.lock().sole_exit = sole;
+    }
+
+    pub(crate) fn is_sole_exit(&self) -> bool {
+        self.inner.lock().sole_exit
+    }
+
+    /// Read before admission and handed back to `record_failure_from`.
+    pub(crate) fn round(&self) -> u64 {
+        self.inner.lock().round
     }
 
     /// Returns `(was_active, is_active)` so callers can maintain O(1) active exit counters.
@@ -224,16 +305,45 @@ impl ExitFsm {
     pub fn release_half_open_ticket(&self) {
         let mut inner = self.inner.lock();
         inner.half_open_probe_in_flight = false;
+        // A sole exit's ticket is its retry slot: nothing reached the upstream, hand it back.
+        if inner.sole_exit {
+            inner.boot_retry_at_ms = 0;
+            if let ExitHealthState::Cooldown { reason, .. } = inner.state {
+                inner.state = ExitHealthState::Cooldown {
+                    reason,
+                    until_ms: 0,
+                };
+            }
+        }
     }
 
     /// Check whether this exit may accept new traffic at `now_ms`.
     /// Expired `COOLDOWN` automatically advances to `HALF_OPEN` with single-flight gating:
     /// only **one** trial request/probe proceeds while others receive `Err("half_open_busy")`.
     /// A network-class `QUARANTINED` exit does the same once `quarantine_recheck_ms` has passed.
+    /// A sole exit instead lets one attempt through per `SOLE_EXIT_RETRY_MS`.
     pub fn check_admissible(&self, now_ms: u64) -> Result<AdmissionPermit, &'static str> {
         let mut inner = self.inner.lock();
         if inner.policy_blocked {
             return Err("policy_blocked");
+        }
+        if let Some(claimed) = inner.claim_sole_retry(now_ms) {
+            return if claimed {
+                Ok(AdmissionPermit {
+                    acquired_half_open: true,
+                })
+            } else {
+                Err("cooldown")
+            };
+        }
+        if let Some(claimed) = inner.claim_boot_retry(now_ms) {
+            return if claimed {
+                Ok(AdmissionPermit {
+                    acquired_half_open: true,
+                })
+            } else {
+                Err("cooldown")
+            };
         }
         match inner.state {
             ExitHealthState::ManuallyDisabled => Err("manually_disabled"),
@@ -280,6 +390,24 @@ impl ExitFsm {
     /// single-flight `HALF_OPEN` ticket acquisition.
     pub fn try_claim_active_probe(&self, now_ms: u64, interval_ms: u64) -> ProbeEligibility {
         let mut inner = self.inner.lock();
+        if let Some(claimed) = inner.claim_sole_retry(now_ms) {
+            return if claimed {
+                ProbeEligibility::Proceed {
+                    acquired_half_open: true,
+                }
+            } else {
+                ProbeEligibility::Skip("cooldown")
+            };
+        }
+        if let Some(claimed) = inner.claim_boot_retry(now_ms) {
+            return if claimed {
+                ProbeEligibility::Proceed {
+                    acquired_half_open: true,
+                }
+            } else {
+                ProbeEligibility::Skip("cooldown")
+            };
+        }
         match inner.state {
             ExitHealthState::ManuallyDisabled => {
                 return ProbeEligibility::Skip("manually_disabled");
@@ -333,6 +461,7 @@ impl ExitFsm {
     /// **Invariant**: `MANUALLY_DISABLED` is NEVER resurrected by automatic/passive success.
     /// `QUARANTINED` is only cleared here if `allow_quarantine_recovery` is explicitly true (manual probe);
     /// automatic recovery goes through the timed `HALF_OPEN` trial (`quarantine_recheck_ms`).
+    /// A sole exit also clears a non-TLS quarantine, which only an earlier exit count can leave.
     pub fn record_success(
         &self,
         now_ms: u64,
@@ -342,6 +471,7 @@ impl ExitFsm {
         let prev = inner.state;
         let was_active = inner.is_active();
         inner.half_open_probe_in_flight = false;
+        let sole_exit = inner.sole_exit;
         match prev {
             ExitHealthState::ManuallyDisabled => {
                 // Invariant: automatic/passive/probe success must NEVER resurrect MANUALLY_DISABLED.
@@ -353,7 +483,10 @@ impl ExitFsm {
                     is_active: was_active,
                 };
             }
-            ExitHealthState::Quarantined { .. } if !allow_quarantine_recovery => {
+            ExitHealthState::Quarantined { reason }
+                if !allow_quarantine_recovery
+                    && !(sole_exit && reason != FailureKind::TlsVerifyFailed) =>
+            {
                 return TransitionOutcome {
                     prev,
                     next: prev,
@@ -364,8 +497,11 @@ impl ExitFsm {
             }
             _ => {}
         }
+        inner.round = inner.round.wrapping_add(1);
         inner.consecutive_failures = 0;
         inner.cooldown_step = 0;
+        inner.boot_timeout_rounds = 0;
+        inner.boot_retry_at_ms = 0;
         inner.last_ok_at_ms = Some(now_ms);
         inner.last_error = None;
         inner.state = ExitHealthState::Healthy;
@@ -392,6 +528,20 @@ impl ExitFsm {
         message: &str,
         fleet_suspect: bool,
     ) -> TransitionOutcome {
+        self.record_failure_from(None, now_ms, kind, message, fleet_suspect)
+    }
+
+    /// `record_failure` for an attempt admitted at `round`. On a sole exit it counts only if
+    /// nothing was recorded since: a batch of concurrent failures is one failure, and a late
+    /// one cannot undo a recovery. TLS verify failures always count.
+    pub(crate) fn record_failure_from(
+        &self,
+        round: Option<u64>,
+        now_ms: u64,
+        kind: FailureKind,
+        message: &str,
+        fleet_suspect: bool,
+    ) -> TransitionOutcome {
         let mut inner = self.inner.lock();
         let prev = inner.state;
         let was_active = inner.is_active();
@@ -410,11 +560,8 @@ impl ExitFsm {
             };
         }
 
-        inner.last_error = Some(message.to_owned());
-
-        // `boot_grace_ms` strictly exempts Timeout failures only.
-        let in_boot_grace = now_ms.saturating_sub(inner.boot_at_ms) < inner.cfg.boot_grace_ms;
-        if kind == FailureKind::Timeout && in_boot_grace {
+        let sole_retry = inner.sole_exit && kind != FailureKind::TlsVerifyFailed;
+        if sole_retry && round.is_some_and(|r| r != inner.round) {
             return TransitionOutcome {
                 prev,
                 next: prev,
@@ -424,11 +571,32 @@ impl ExitFsm {
             };
         }
 
+        inner.last_error = Some(message.to_owned());
+
+        // `boot_grace_ms` strictly exempts Timeout failures only.
+        let in_boot_grace = now_ms.saturating_sub(inner.boot_at_ms) < inner.cfg.boot_grace_ms;
+        if kind == FailureKind::Timeout && in_boot_grace {
+            if inner.sole_exit {
+                inner.round = inner.round.wrapping_add(1);
+                inner.boot_timeout_rounds = inner.boot_timeout_rounds.saturating_add(1);
+                inner.boot_retry_at_ms = now_ms.saturating_add(SOLE_EXIT_RETRY_MS);
+            }
+            return TransitionOutcome {
+                prev,
+                next: prev,
+                quarantine_suppressed: false,
+                was_active,
+                is_active: was_active,
+            };
+        }
+
+        inner.round = inner.round.wrapping_add(1);
         inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
 
         let mut quarantine_suppressed = false;
-        let should_quarantine = kind.is_immediate_quarantine()
-            || inner.consecutive_failures >= inner.cfg.quarantine_threshold.max(1);
+        let should_quarantine = !sole_retry
+            && (kind.is_immediate_quarantine()
+                || inner.consecutive_failures >= inner.cfg.quarantine_threshold.max(1));
         let next = if should_quarantine {
             if fleet_suspect && !kind.is_never_fleet_suppressed() {
                 quarantine_suppressed = true;
@@ -443,10 +611,14 @@ impl ExitFsm {
         } else if matches!(prev, ExitHealthState::HalfOpen)
             || inner.consecutive_failures >= inner.cfg.cooldown_threshold.max(1)
         {
-            let until = now_ms.saturating_add(inner.next_cooldown_ms());
+            let wait = if sole_retry {
+                SOLE_EXIT_RETRY_MS
+            } else {
+                inner.next_cooldown_ms()
+            };
             ExitHealthState::Cooldown {
                 reason: kind,
-                until_ms: until,
+                until_ms: now_ms.saturating_add(wait),
             }
         } else if inner.consecutive_failures >= inner.cfg.degraded_threshold.max(1) {
             ExitHealthState::Degraded
@@ -478,6 +650,7 @@ impl ExitFsm {
         inner.last_error = None;
         inner.consecutive_failures = 0;
         inner.cooldown_step = 0;
+        inner.boot_timeout_rounds = 0;
         if prev != inner.state {
             inner.changed_at_ms = now_ms;
         }
@@ -502,6 +675,7 @@ impl ExitFsm {
         inner.last_error = None;
         inner.consecutive_failures = 0;
         inner.cooldown_step = 0;
+        inner.boot_timeout_rounds = 0;
         if prev != inner.state {
             inner.changed_at_ms = now_ms;
         }

@@ -33,7 +33,7 @@ export function VmSeats({
         kind === 'codex'
           ? `GPT 在途请求 ${used}/${max}（并发上限） · 会话占用 ${codexSessionActive}/${codexSessionMax > 0 ? codexSessionMax : '不限'}${queued ? ` · 排队 ${queued}` : ''}`
           : queued
-            ? `${seatTitle(vm)}；排队 ${queued} = 粘住本机、等本机会话占位释放的请求数`
+            ? `${seatTitle(vm)}；排队 ${queued} = 只能等这个账号的请求数`
             : seatTitle(vm)
       }
     >

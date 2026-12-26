@@ -13,6 +13,61 @@ export type OpenAiDegradationSignals = {
   request_specified_top_p?: boolean
   reason?: string | null
   detail?: string | null
+  html?: string | null
+  svg_truncated?: boolean | null
+  manual_verdict?: 'normal' | 'degraded' | 'clear' | null
+  has_svg?: boolean | null
+  sample?: string | null
+  char_count?: number | null
+  duration_ms?: number | null
+  normal_score?: number | null
+  dumbed_score?: number | null
+  hits?: Array<{
+    word: string
+    side: 'normal' | 'dumbed'
+    count: number
+  }> | null
+  inherited_from?: string | null
+  top_model?: string | null
+  top_model_name?: string | null
+  top_display_name?: string | null
+  display_name?: string | null
+  target_model?: string | null
+  valid?: number | null
+  top_model_family?: string | null
+  top_probability?: number | null
+  target_rank?: number | null
+  target_probability?: number | null
+  valid_samples?: number | null
+  candidates?: number | null
+  bank?: string | null
+  method?: string | null
+  code?: string | null
+  confidence?: number | null
+  reported_model?: string | null
+  prediction?: string | null
+  synced_openai_degraded?: boolean | null
+}
+
+export type DubiasFingerprintConfig = {
+  interval_sec: number
+  model: string
+  min_confidence: number
+  concurrency: number
+  sync_manual_suspect: boolean
+}
+
+export type PelicanBicycleConfig = {
+  interval_sec: number
+  model: string
+  reasoning_effort: string
+  prompt: string
+  keywords_dumbed: string[]
+  keywords_normal: string[]
+  sample_paragraphs: number
+  sample_max_chars: number
+  timeout_ms: number
+  concurrency: number
 }
 
 export type ProbeQuestion = {
@@ -108,6 +163,16 @@ export type ClaudeTranslationMode = 'zh-en' | 'en-zh' | 's2t' | 't2s'
 export type ClaudeTranslationStats = {
   /** Current turns rewritten. */
   translated: number
+  /** Reply blocks translated back (the bilingual transcript's response side). */
+  replies?: number
+  /** Reply blocks passed through untranslated (failure, timeout or budget exhausted). */
+  reply_fallbacks?: number
+  /** Requests whose history carried verifiable segments and was projected. */
+  projected?: number
+  /** Token/cost counters of the reply side. */
+  reply_input_tokens?: number
+  reply_output_tokens?: number
+  reply_cost?: number
   /** Translation failed and the original text was sent on. */
   degraded: number
   /** Translation failed and the request was rejected (`on_failure: 'reject'`). */
@@ -156,6 +221,12 @@ export type ClaudeTranslationConfig = {
   timeout_ms: number
   adaptive_prompt: boolean
   split_prompt: boolean
+  /** Also translate Claude's replies back (the bilingual transcript's response side). */
+  translate_replies: boolean
+  /** 仅正常结束且无工具调用时合译整轮正文。 */
+  final_only: boolean
+  /** With a script-only mode, first translate the English reply into Simplified Chinese. */
+  english_fallback: boolean
   prompt_window_ms: number
   reply_reserve_ms: number
   max_retries: number
@@ -210,7 +281,7 @@ export type PluginSlotState = {
   status: OpenAiDegradationStatus
   consecutive_degraded: number
   last_probe_at: string | null
-  last_probe_result: 'normal' | 'degraded' | 'error' | null
+  last_probe_result: 'normal' | 'degraded' | 'inconclusive' | 'error' | null
   last_probe_detail: string | null
   last_error: string | null
   last_error_at: string | null
@@ -231,6 +302,8 @@ export type PluginSlotState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  suspected_recovered?: boolean | null
+  automatic_rest?: boolean | null
 }
 
 export type PluginRunRecord = {
@@ -276,5 +349,15 @@ export type PluginRunSlotResult = {
 export type PluginRunResponse = {
   plugin_id: string
   run: PluginRunRecord
+  results: PluginRunSlotResult[]
+}
+
+export type DubiasRunResponse = {
+  plugin_id: string
+  started?: boolean
+  async?: boolean
+  total?: number
+  concurrency?: number
+  run?: PluginRunRecord
   results: PluginRunSlotResult[]
 }

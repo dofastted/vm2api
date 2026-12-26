@@ -74,7 +74,7 @@ let pkg_exit = package_exit::ControllerPackageExit::new(proxy_service.clone(), A
 let kvm = Arc::new(create_env::LocalKvmProbe::new(Arc::new(create_env::SystemKvmHost { container_name, docker_socket }), host::SlotDocker::Local(local.clone())));
 let create_env = vm2_slot::identity::source::IdentityCreateEnv { identity, host: Arc::new(create_env::HostCreateEnv { kvm: kvm.clone(), routing, crag_supported, wrap: wrap_files.clone(), package: package.clone(), ensure_slot, proxy_row, random }) };
 //    vm2-cluster SystemLocalHost.kvm = || kvm.probe(&routing(), false).to_json()
-let boot_env = node_boot::HostNodeBootEnv { env, project_root, routing, wrap: wrap_files.clone(), package, license, remote_grant: Some(cluster_remote_grant), guest: Some(transport.clone()), publishing: node_license_publishing.clone() /* shared with SlotSubscriptionHost::node_kvm */, worker_bin: node_boot::HostNodeBootEnv::default_worker_bin(&env, &root), egress_bin, egress_go, pool_config, ipv6, allow_tcg, persist_machine, after_credentials, now_ms };
+let boot_env = node_boot::HostNodeBootEnv { env, project_root, routing, wrap: wrap_files.clone(), package, license, remote_grant: Some(cluster_remote_grant), guest: Some(transport.clone()), publishing: node_license_publishing.clone() /* shared with SlotSubscriptionHost::node_kvm */, worker_bin: node_boot::HostNodeBootEnv::default_worker_bin(&env, &root), egress_bin, pool_config, ipv6, allow_tcg, persist_machine, after_credentials, now_ms };
 
 // 5. Kernel execution (S6c)
 let supervisor = Arc::new(kernel::KernelSupervisor::new(root.clone(), env.clone(), docker.clone(), Arc::new(<KernelHooks impl>)));

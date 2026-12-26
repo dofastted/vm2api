@@ -1,6 +1,6 @@
 import type { StatusTone } from '@/types/status'
 import { fmtCountdown, pct } from '@/lib/format'
-import { fablePlanDenied, windowLimited } from '@/lib/vm-status'
+import { fablePlanDenied, requestLimit, windowLimited } from '@/lib/vm-status'
 
 /**
  * Fable 配额子系统的共享状态机。权威参考是 index.html 里的
@@ -261,7 +261,7 @@ export function concInfo(
   tiers?: Record<string, { max_concurrency?: number }>
 ): ConcurrencyInfo {
   const max =
-    num(subject.max_concurrency) ||
+    requestLimit(subject) ||
     defaultConc(tiers, String(subject.account_tier || ''))
   const inf = num(subject.inflight)
   const coolUntil = num(subject.fable_cooldown_until)

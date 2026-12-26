@@ -47,6 +47,8 @@ webpki-roots.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
+# gateway-store: the test database address and pool (`test_pg_url`), as in every crate with a store test.
+gateway-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

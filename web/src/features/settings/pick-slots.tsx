@@ -206,6 +206,93 @@ export function UsageAccounts({
   )
 }
 
+export function ThinkingSignatureAccounts({
+  path,
+  disabled,
+}: {
+  path: string
+  disabled: boolean
+}) {
+  const store = useSettings()
+  const query = useQuery(vmsListQueryOptions())
+  const [custom, setCustom] = useState('')
+  const raw = store.value(path)
+  const selected = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === 'string')
+    : []
+  const id = custom.trim()
+  const valid =
+    id.length > 0 && id.length <= 128 && !/[\s\x00-\x1f\x7f]/.test(id)
+  const known = selected.some((existing) => sameId(existing, id))
+  const add = () => {
+    if (!valid || known || disabled) return
+    store.change(path, [...selected, id])
+    setCustom('')
+  }
+  if (query.isPending) return <SlotLoading />
+  const vms = (query.data?.items ?? []).filter((vm) => !isCodexVm(vm))
+  const items = withSelected(
+    vms.map((vm) => ({
+      id: vm.id,
+      label: vm.name ? `${vm.name} (${vm.id})` : vm.id,
+      note:
+        [vm.email, vm.availability?.text || vm.status]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+    })),
+    selected,
+    '手动添加'
+  )
+  return (
+    <div className='space-y-3'>
+      <p className='set-hint'>
+        不选时对全部 Anthropic
+        账号生效；勾选后仅对选中的账号执行思考签名随机替换。
+      </p>
+      {query.error && !query.data ? (
+        <LoadFailed error={query.error} onRetry={() => void query.refetch()} />
+      ) : null}
+      {items.length ? (
+        <PickList
+          items={items}
+          selected={selected}
+          disabled={disabled}
+          onChange={(next) => store.change(path, next)}
+        />
+      ) : (
+        <p className='set-hint'>
+          当前还没有 Anthropic 账号，可先手动输入账号 ID。
+        </p>
+      )}
+      <div className='flex flex-wrap items-center gap-2'>
+        <input
+          {...NO_AUTOFILL_INPUT_PROPS}
+          className='set-in set-text'
+          aria-label='要添加的账号 ID'
+          placeholder='输入 VM / 账号 ID，如 cf-xxxx'
+          maxLength={128}
+          disabled={disabled}
+          value={custom}
+          onChange={(event) => setCustom(event.target.value)}
+          onKeyDown={(event) => {
+            if (consumeSubmitEnter(event)) add()
+          }}
+        />
+        <Button
+          type='button'
+          variant='outline'
+          disabled={disabled || !valid || known}
+          onClick={add}
+        >
+          <Plus aria-hidden />
+          添加账号
+        </Button>
+        {known ? <span className='set-hint'>已经选了。</span> : null}
+      </div>
+    </div>
+  )
+}
+
 /** 哪些账号有自己的额度设置，去虚拟机页修改。 */
 export function QuotaAccounts() {
   const query = useQuery(vmsListQueryOptions())
@@ -245,7 +332,11 @@ export function QuotaAccounts() {
             </div>
             <span className='set-list-end'>
               {own ? '单独设置' : '用这里的设置'}
-              <Link to='/vm/$id' params={{ id: vm.id }} className='set-link'>
+              <Link
+                to='/vm/$id'
+                params={{ id: vm.id }}
+                className='set-link m-tap'
+              >
                 查看<span className='sr-only'> {vm.name || vm.id}</span>
               </Link>
             </span>

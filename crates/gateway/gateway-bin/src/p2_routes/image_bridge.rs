@@ -350,6 +350,7 @@ fn image_bridge_mime_for_format(format: Option<&str>) -> &'static str {
     match format.unwrap_or("png").trim().to_ascii_lowercase().as_str() {
         "jpeg" | "jpg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         _ => "image/png",
     }
 }
@@ -364,6 +365,9 @@ fn image_bridge_output_format_from_mime(
         }
         if m == "image/webp" {
             return Some("webp".to_owned());
+        }
+        if m == "image/gif" {
+            return Some("gif".to_owned());
         }
         if m == "image/png" {
             return Some("png".to_owned());

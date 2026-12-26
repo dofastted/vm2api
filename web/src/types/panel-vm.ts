@@ -127,6 +127,20 @@ export type AuthScheme = 'x_api_key' | 'authorization_bearer'
  */
 export type OauthFlavor = 'cai' | 'claude_code' | 'setup_token'
 
+/** SIWC 账号的非敏感信息，后端不返回任何 token。 */
+export type VmSiwc = {
+  client_id?: string
+  subject?: string
+  email?: string | null
+  scopes?: string[]
+  /** access token 到期时间（毫秒），约 1 小时，不代表授权失效。 */
+  expires_at?: number | null
+  refreshed_at?: string | null
+  earliest_refresh_at?: number | null
+  /** `reauth_required`：授权已失效；`unavailable`：上次没刷新成，凭证还在。 */
+  refresh_error?: 'reauth_required' | 'unavailable' | null
+}
+
 /** 代理出口节点的地理位置。`checked_at` 有值而 `ip` 为空即检测失败，见 `error`。 */
 export type ProxyGeo = {
   ip?: string | null
@@ -168,6 +182,8 @@ export type VmProxySnap = {
   blocked_reason?: 'ipv6_disabled' | null
   address_family?: 4 | 6 | null
   latency_ms?: number
+  /** `latency_ms` 是谁测的：机器所在节点，还是控制面。 */
+  latency_scope?: 'node' | 'control' | null
   last_error?: string
   last_probe_at?: string
   /** 是否配了账密。账密本身永不出现在列表响应里，见 api-contract.md。 */
@@ -228,10 +244,11 @@ export type OpenAiDegradationState = {
   /** 下一轮定时检测是否会探测该槽位（normal 槽位仅手动测试）。 */
   scheduled_eligible?: boolean
   next_scheduled_probe_at?: string | null
-  /** 连续降智信号达到该次数后置入受限。 */
+  /** 连续降智信号达到该次数后判为降级，按配置限制调度。 */
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  manual_hold?: boolean | null
 }
 
 export type CragLicenseStatus = {
@@ -625,6 +642,8 @@ export type CredentialLifecycleOverviewSummary = {
 }
 
 export type CredentialLifecycleSummary = {
+  /** 部分累计从本凭证加载后保留的请求日志补算，历史清理部分可能未计入。 */
+  usage_source?: 'retained_logs'
   lifecycle_id: string
   credential_key: string
   provider: string
@@ -741,11 +760,13 @@ export type Vm = {
   origin?: string | null
   email?: string
   status?: string
+  /** 用 ChatGPT 登录（SIWC）上号的账号。有它的槽不参与调度，`has_token` 恒为 false。 */
+  siwc?: VmSiwc | null
   has_token?: boolean
   has_refresh?: boolean
   cred_status?: string | { text?: string; key?: string; tone?: string }
   /**
-   * 凭证类型的权威字段（`oauth` / `setup-token` / `official-setup-token` / `apikey`）。
+   * 凭证类型的权威字段（`oauth` / `setup-token` / `official-setup-token` / `apikey` / `siwc`）。
    * gateway 的三个 Vm 序列化函数只产出这一个。
    */
   credential_mode?: string
@@ -956,7 +977,10 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
-  openai_quota_inherited?: Pick<VmQuotaView, 'limit_5h' | 'limit_7d'>
+  openai_quota_inherited?: Pick<
+    VmQuotaView,
+    'limit_5h' | 'limit_7d' | 'daily_image_limit'
+  >
   /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
   daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
@@ -1086,6 +1110,8 @@ export type Vm = {
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number
   held_sessions?: number
+  /** 调度器现在执行的同时请求数上限；内核放不下时低于 `max_concurrency`。 */
+  effective_max_concurrency?: number
   /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
   sticky_overflow?: number
   sticky_overflow_usable?: number
@@ -1096,7 +1122,7 @@ export type Vm = {
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
+  /** 只能等这台 VM 的请求数；别的 VM 也能接的只计入全局排队。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -1120,7 +1146,7 @@ export type Vm = {
   [key: string]: unknown
 }
 
-/** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
+/** 全局排队：各账号池排队请求数之和，与各池排队上限里最大的一个。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
   claude_queue_depth?: number
@@ -1151,7 +1177,13 @@ export type ViewerUsage = {
 }
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
-export type PoolSeatLive = {
+export type PoolSeatLive = Pick<
+  Vm,
+  | 'effective_max_concurrency'
+  | 'sticky_overflow'
+  | 'sticky_overflow_usable'
+  | 'sticky_overflow_limit'
+> & {
   restriction_until_ms?: number
   online_sessions?: number
   held_sessions?: number
@@ -1406,14 +1438,18 @@ export type VmQuotaView = {
   weekly_split: boolean
   /** 每日新建主会话上限；0 = 不限。 */
   daily_session_limit?: number
+  /** OpenAI 槽每日最多生成图片张数；0 = 不限。 */
+  daily_image_limit?: number
 }
 
 export type VmQuotaOverride = Omit<
   Partial<VmQuotaView>,
-  'daily_session_limit'
+  'daily_session_limit' | 'daily_image_limit'
 > & {
   /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
   daily_session_limit?: number | null
+  /** null / 缺省 = 跟随全局；0 = 本槽覆盖不限；正整数 = 本槽每日生图上限。 */
+  daily_image_limit?: number | null
 }
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
@@ -1443,6 +1479,7 @@ export type VmSchedulingInherited = {
 export type OpenAIQuotaPolicy = {
   new_session_ratio?: number
   daily_session_limit?: number
+  daily_image_limit?: number
   limit_5h: number
   limit_7d: number
   max_concurrency: number

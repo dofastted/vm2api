@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { useIsMobile } from '@/hooks/use-mobile'
 
 type Props = {
   series: NotifyEfficiencyPayload['series']
@@ -21,6 +22,7 @@ const LEGEND_ITEMS = [
 ] as const
 
 export default function NotifyEfficiencyChart({ series }: Props) {
+  const isMobile = useIsMobile()
   if (!series.length) {
     return (
       <div className='flex h-[220px] items-center justify-center rounded-md border border-dashed text-xs text-muted-foreground'>
@@ -66,14 +68,20 @@ export default function NotifyEfficiencyChart({ series }: Props) {
             />
             <XAxis
               dataKey='label'
-              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tick={{
+                fontSize: isMobile ? 12 : 11,
+                fill: 'var(--muted-foreground)',
+              }}
               tickLine={false}
               axisLine={false}
               minTickGap={16}
             />
             <YAxis
               allowDecimals={false}
-              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tick={{
+                fontSize: isMobile ? 12 : 11,
+                fill: 'var(--muted-foreground)',
+              }}
               tickLine={false}
               axisLine={false}
             />

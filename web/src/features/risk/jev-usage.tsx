@@ -162,12 +162,12 @@ export function JevUsagePanel({
               >
                 {summary.keys.map((key) => (
                   <tr key={key.number} className='border-b'>
-                    <td className='p-2'>
+                    <td data-m='head' className='p-2'>
                       Key {key.number}
                       <br />
                       <span className='font-mono'>{key.masked_key}</span>
                     </td>
-                    <td className='p-2'>
+                    <td data-m='end' className='p-2'>
                       {key.requests === 0
                         ? '暂无记录'
                         : usageMoney(
@@ -176,7 +176,7 @@ export function JevUsagePanel({
                               : key.estimated_cost_nano_usd
                           )}
                     </td>
-                    <td className='p-2'>
+                    <td data-m='full' data-label='请求状态' className='p-2'>
                       {jevKeyStatusTone(key.status, key).text}
                       {key.last_http_status ? ` · ${key.last_http_status}` : ''}
                       {key.retired &&
@@ -185,13 +185,13 @@ export function JevUsagePanel({
                         ? '（已暂停轮询）'
                         : ''}
                     </td>
-                    <td className='p-2'>
+                    <td data-label='调用 / 成功' className='p-2'>
                       {tokens(key.requests)} / {tokens(key.successful)}
                     </td>
-                    <td className='p-2'>
+                    <td data-label='费用未知' className='p-2'>
                       {tokens(key.unknown_cost_requests)} 次
                     </td>
-                    <td className='p-2'>
+                    <td data-label='最近请求' className='p-2'>
                       {key.last_request_at
                         ? time(key.last_request_at)
                         : '暂无记录'}
@@ -273,18 +273,24 @@ export function JevUsagePanel({
                   className='border-b'
                   title={row.request_id ? `请求 ${row.request_id}` : undefined}
                 >
-                  <td className='p-2 whitespace-nowrap'>
+                  <td data-m='head' className='p-2 whitespace-nowrap'>
                     {time(row.created_at)}
                   </td>
-                  <td className='p-2 font-mono'>
+                  <td
+                    data-m='full'
+                    data-label='Key 脱敏标识'
+                    className='p-2 font-mono'
+                  >
                     {row.key_fingerprint
                       ? keyLabels.has(row.key_fingerprint)
                         ? keyLabels.get(row.key_fingerprint)
                         : '已移除的 Key'
                       : '无密钥'}
                   </td>
-                  <td className='p-2'>{row.model || '未返回'}</td>
-                  <td className='p-2'>
+                  <td data-label='模型' className='p-2'>
+                    {row.model || '未返回'}
+                  </td>
+                  <td data-label='结果' className='p-2'>
                     {row.http_status ?? '网络失败'} ·{' '}
                     {row.outcome === 'max_tokens_exceeded'
                       ? '上下文超限'
@@ -294,10 +300,13 @@ export function JevUsagePanel({
                     <br />
                     {row.duration_ms} ms
                   </td>
-                  <td className='p-2 whitespace-nowrap'>
+                  <td
+                    data-label='输入 / 输出'
+                    className='p-2 whitespace-nowrap'
+                  >
                     {tokens(row.input_tokens)} / {tokens(row.output_tokens)}
                   </td>
-                  <td className='p-2'>
+                  <td data-label='估算 USD' className='p-2'>
                     {usageMoney(row.estimated_cost_nano_usd)}
                   </td>
                 </tr>
@@ -346,7 +355,7 @@ function UsageTable({
       aria-label={ariaLabel}
       className={`${className} focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none`}
     >
-      <table className='w-full min-w-[680px] text-left text-xs'>
+      <table className='m-cards w-full min-w-[680px] text-left text-xs'>
         <caption className='sr-only'>{caption}</caption>
         <thead>
           <tr className='border-b'>

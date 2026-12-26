@@ -240,7 +240,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         </div>
       ) : (
         <div className='rounded-xl border bg-card'>
-          <Table aria-label='绑定 API 密钥列表'>
+          <Table aria-label='绑定 API 密钥列表' className='m-cards'>
             <TableHeader>
               <TableRow>
                 <TableHead>名称</TableHead>
@@ -255,16 +255,22 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
             <TableBody>
               {boundKeys.map((row) => (
                 <TableRow key={row.id}>
-                  <TableCell className='font-medium'>{row.name}</TableCell>
-                  <TableCell className='font-mono text-xs'>
+                  <TableCell data-m='head' className='font-medium'>
+                    {row.name}
+                  </TableCell>
+                  <TableCell
+                    data-m='full'
+                    data-label='Key 前缀'
+                    className='font-mono text-xs'
+                  >
                     {row.masked}
                   </TableCell>
-                  <TableCell>
+                  <TableCell data-label='使用顺序'>
                     <Badge variant={row.isDefault ? 'default' : 'outline'}>
                       {row.isDefault ? '优先使用' : '按默认顺序'}
                     </Badge>
                   </TableCell>
-                  <TableCell>
+                  <TableCell data-label='范围规则'>
                     {!row.item ? (
                       '—'
                     ) : keyScopeView(row.item).kind === 'legacy' ? (
@@ -278,20 +284,23 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                       '新规则'
                     )}
                   </TableCell>
-                  <TableCell>
+                  <TableCell data-m='end'>
                     {row.item ? (
                       <StatusMark tone={keyStatusTone(row.item)} />
                     ) : (
                       <Badge variant='outline'>{row.status}</Badge>
                     )}
                   </TableCell>
-                  <TableCell className='text-xs text-muted-foreground'>
+                  <TableCell
+                    data-label='限制'
+                    className='text-xs text-muted-foreground'
+                  >
                     {row.maxConcurrency
                       ? `${row.maxConcurrency} 并发`
                       : '并发不限'}{' '}
                     · {row.rpm ? `RPM ${row.rpm}` : 'RPM 不限'}
                   </TableCell>
-                  <TableCell className='text-right'>
+                  <TableCell data-m='full' className='text-right'>
                     {allKeys.some(
                       (k) => k.id === row.id && k.key_mode === 'image_only'
                     ) ? (

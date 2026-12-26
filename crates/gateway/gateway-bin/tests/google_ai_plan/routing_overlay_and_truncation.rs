@@ -881,7 +881,7 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         )
         .await
         .unwrap();
-    assert_eq!(hydro_cooled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hydro_cooled.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         interactions_hits.load(Ordering::SeqCst),
         hits_after_hydro_429,
@@ -1129,5 +1129,46 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         );
     }
 
+    // Exercise both writers against the same file, with the panel already loaded.
+    let panel = vm2_panel::routing::RoutingRuntime::load(
+        routing_path.clone(),
+        Arc::new(vm2_panel::routing::NoRoutingHooks),
+    )
+    .unwrap();
+    panel
+        .put(json!({"gemini":{"default_google_search":false}}))
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/panel/gemini/google-ai-plan/config")
+                .header(header::COOKIE, "kin_panel_token=sk-master-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"oauth_client_secret":"synthetic-rotation"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["config"]["oauth_client_secret"],
+        "********"
+    );
+    assert_eq!(
+        fleet.routing().raw["gemini"]["default_google_search"],
+        false
+    );
+    panel
+        .put(json!({"quota":{"exhaustion_guard":true}}))
+        .await
+        .unwrap();
+    fleet.reload_routing_now();
+    let config = gap_client.current_config();
+    assert_eq!(config.oauth_client_secret, "synthetic-rotation");
+    assert_eq!(config.user_agent, "vm2api-ua/3.0");
     let _ = std::fs::remove_dir_all(&dir);
 }

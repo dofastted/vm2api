@@ -269,7 +269,12 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                         "gate_identity":us(m["risk_refusal"],m["risk_identity"]),
                         "gate_refusal":us(m["risk_hard"],m["risk_refusal"]),
                         "gate_hard":us(m["risk_review"],m["risk_hard"]),
-                        "gate_review":us(m["gated"],m["risk_review"]),
+                        // The review runs after the synchronous admission checks
+                        // marked by `gated`, not inside them.
+                        "gate_review":us(
+                            m.get("gate_done").copied().unwrap_or(m["risk_review"]),
+                            m["risk_review"],
+                        ),
                     });
                     times
                         .as_object_mut()
@@ -636,7 +641,7 @@ async fn two_gateways() {
             println!(
                 "DISPATCH {}",
                 json!({"mode":mode,"balanced":balanced,"interval_ms":interval,"pids":[a.id(),b.id()],
-                "live":matches!(env::var("KIN_EXECUTION_MATCH").as_deref(),Ok("live"|"flex"|"last")),
+                "live":matches!(env::var("KIN_EXECUTION_MATCH").as_deref(),Ok("live"|"flex"|"last"|"queue")),
                 "match_mode":env::var("KIN_EXECUTION_MATCH").unwrap_or_else(|_| "off".to_string()),
                 "rows":rows,"drain":drain,"billing":billing(&pg).await,"releases":releases,
                 "holds":holds,"missing":missing})
@@ -696,13 +701,16 @@ async fn live_overflow_before_eof() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=off or last"]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=off, last or queue"]
 async fn last_grant_before_eof() {
     overflow_before_eof(false).await;
 }
 
 async fn overflow_before_eof(peer_notice: bool) {
-    let last = env::var("KIN_EXECUTION_MATCH").as_deref() == Ok("last");
+    let last = matches!(
+        env::var("KIN_EXECUTION_MATCH").as_deref(),
+        Ok("last" | "queue")
+    );
     let pg = TestPg::open("live").await.unwrap();
     let (release, gate) = tokio::sync::watch::channel(false);
     let (sent, mut paths) = tokio::sync::mpsc::channel(3);
@@ -759,7 +767,7 @@ async fn overflow_before_eof(peer_notice: bool) {
         let row: Value =
             serde_json::from_slice(response.headers()["x-test-times"].as_bytes()).unwrap();
         assert_eq!(row["wins"], 1);
-        assert_eq!(row["redirects"], u64::from(peer_notice && i == 2));
+        assert_eq!(row["redirects"], u64::from((peer_notice || last) && i == 2));
         assert_eq!(row["retired"], u64::from(last && i == 1));
         assert_eq!(row["misses"], u64::from(!peer_notice && !last && i == 2));
         if !peer_notice {
@@ -783,6 +791,174 @@ async fn overflow_before_eof(peer_notice: bool) {
     }
     reconcile(&pg, 3, None).await;
     check_drained(&pg, &http, &urls).await;
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    up.abort();
+    pg.cleanup().await;
+}
+
+// Every unit of both endpoints is taken by a stream that ends only on command.
+// Two gateways then queue for them: nothing is dispatched while the board is
+// full, each release serves the oldest waiter wherever it was admitted, and a
+// client that leaves the line neither keeps its place nor its reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=queue"]
+async fn saturated_board_serves_one_line_across_gateways() {
+    let pg = TestPg::open("full").await.unwrap();
+    let gates: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> = Default::default();
+    let (sent, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let open = gates.clone();
+    let app = Router::new().route(
+        "/{*endpoint}",
+        post(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let body = String::from_utf8_lossy(&body);
+            let at = body.find("full-").expect("request label");
+            let id = body[at..at + 6].to_owned();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            assert!(
+                open.lock().insert(id.clone(), tx).is_none(),
+                "{id} dispatched twice"
+            );
+            sent.send((id, uri.path()[1..4].to_owned())).unwrap();
+            async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    gated_sse_body(rx),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    seed_e2e_pg(
+        &pg.pool,
+        KEY,
+        &format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let up = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoints(&pg).await;
+    let dirs = [TempDir::new("full-a"), TempDir::new("full-b")];
+    let ((mut a, x), (mut b, y)) = tokio::join!(
+        launch_with(&pg, &dirs[0], Some("shared")),
+        launch_with(&pg, &dirs[1], Some("shared"))
+    );
+    let urls = [x, y];
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let start = |i: usize| {
+        let req = request(&http, &urls[i % 2], &format!("full-{i}"));
+        tokio::spawn(async move {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let times: Value =
+                serde_json::from_slice(r.headers()["x-test-times"].as_bytes()).unwrap();
+            assert!(r.text().await.unwrap().contains("message_stop"));
+            times
+        })
+    };
+    let mut redis = redis::Client::open(env::var("VM2API_TEST_REDIS_STATE_URL").unwrap())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let line = |ep: usize| format!("{}:{{execution}}:v1:queue:n:api_endpoint:ep{ep}", pg.schema);
+    let mut work = Vec::new();
+    let mut place = HashMap::new();
+    for i in 0..4 {
+        work.push(start(i));
+        let (id, ep) = timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("a free alternative was not used")
+            .unwrap();
+        assert_eq!(id, format!("full-{i}"));
+        place.insert(i, ep);
+    }
+    for ep in ["ep1", "ep2"] {
+        assert_eq!(place.values().filter(|p| *p == ep).count(), 2);
+    }
+    // One at a time, so the order in the line is known: A, B, A, B.
+    for i in 4..8 {
+        work.push(start(i));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut n = [0; 2];
+                for (ep, n) in n.iter_mut().enumerate() {
+                    *n = redis::cmd("ZCARD")
+                        .arg(line(ep + 1))
+                        .query_async::<usize>(&mut redis)
+                        .await
+                        .unwrap();
+                }
+                if n == [i - 3; 2] {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("waiter must join both lines");
+    }
+    sleep(Duration::from_millis(1_200)).await;
+    assert!(arrivals.try_recv().is_err(), "dispatched on a full board");
+    let claims = [
+        metric(&http, &urls[0], "/test-claims").await,
+        metric(&http, &urls[1], "/test-claims").await,
+    ];
+    // 5 leaves the line. Each release is on the gateway that did not admit the
+    // next waiter: 1 (B) serves 4 (A), 3 (B) serves 6 (A), 2 (A) serves 7 (B).
+    let gone = work.remove(5);
+    gone.abort();
+    let _ = gone.await;
+    timeout(Duration::from_secs(5), async {
+        while redis::cmd("ZCARD")
+            .arg(line(1))
+            .query_async::<usize>(&mut redis)
+            .await
+            .unwrap()
+            != 3
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancelled waiter must leave the line");
+    for (ended, next) in [(1, 4), (3, 6), (2, 7)] {
+        let at = Instant::now();
+        gates.lock()[&format!("full-{ended}")].send_replace(true);
+        let (id, ep) = timeout(Duration::from_secs(3), arrivals.recv())
+            .await
+            .expect("no wake after a remote release")
+            .unwrap();
+        eprintln!("release {ended} -> {id} on {ep} in {:?}", at.elapsed());
+        assert_eq!(id, format!("full-{next}"));
+        assert_eq!(ep, place[&ended], "matched the released unit");
+        place.insert(next, ep);
+        assert!(arrivals.try_recv().is_err(), "one release, one grant");
+    }
+    let after = [
+        metric(&http, &urls[0], "/test-claims").await,
+        metric(&http, &urls[1], "/test-claims").await,
+    ];
+    assert_eq!(
+        [after[0] - claims[0], after[1] - claims[1]],
+        [2, 1],
+        "only the waiter whose turn it was may ask the board"
+    );
+    for gate in gates.lock().values() {
+        gate.send_replace(true);
+    }
+    for (i, task) in work.into_iter().enumerate() {
+        let row = task.await.unwrap();
+        assert_eq!(row["wins"], 1);
+        assert_eq!(row["wakes"].as_u64().unwrap() > 0, i >= 4);
+    }
+    reconcile(&pg, 7, None).await;
+    check_drained(&pg, &http, &urls).await;
+    let left: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}:*:queue:[nt]:*", pg.schema))
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(left, Vec::<String>::new());
     a.kill().await.unwrap();
     b.kill().await.unwrap();
     up.abort();
@@ -850,7 +1026,7 @@ async fn held_case(mode: &str, repeat: bool) {
         checkpoint(dir, "state-down").await;
         let failed = start(0, "redis-down").await.unwrap();
         eprintln!("redis down status {}", failed.status());
-        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         checkpoint(dir, "state-up").await;
     }
@@ -994,7 +1170,7 @@ async fn held_case(mode: &str, repeat: bool) {
         assert_eq!(removed, 1);
         let refused = start(1, "lost-epoch").await.unwrap();
         eprintln!("epoch loss status {}", refused.status());
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         let began = Instant::now();
         timeout(Duration::from_secs(3), async {

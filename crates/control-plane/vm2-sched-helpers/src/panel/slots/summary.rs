@@ -658,7 +658,7 @@ pub fn is_codex_vm_val(vm: &Value) -> bool {
 }
 
 /// `codexWindowOverride(vm)` (`src/lib/pool/openai-quota-policy.mjs:121`, #4053):
-/// only `limit_5h` and `limit_7d` in `[0.3, 1.0]`.
+/// `limit_5h` / `limit_7d` in `[0.3, 1.0]` and optional `daily_image_limit` in `0..=100000`.
 pub fn codex_window_override(vm: &Value) -> Option<Value> {
     let raw = path(Some(vm), &["policy", "quota"])
         .filter(|v| v.is_object())
@@ -670,6 +670,13 @@ pub fn codex_window_override(vm: &Value) -> Option<Value> {
                 if f.is_finite() && (0.3..=1.0).contains(&f) {
                     out.insert(key.to_owned(), num(f));
                 }
+            }
+        }
+    }
+    if let Some(Value::Number(n)) = raw.get("daily_image_limit") {
+        if let Some(f) = n.as_f64() {
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=100_000.0).contains(&f) {
+                out.insert("daily_image_limit".to_owned(), num(f));
             }
         }
     }
@@ -721,6 +728,12 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
         .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
     {
         result["daily_session_limit"] = num(value);
+    }
+    if let Some(value) = at(src, "daily_image_limit")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=100000.0).contains(v))
+    {
+        result["daily_image_limit"] = num(value);
     }
     result
 }

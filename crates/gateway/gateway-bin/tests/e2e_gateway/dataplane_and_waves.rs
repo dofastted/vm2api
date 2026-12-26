@@ -40,7 +40,7 @@ use tokio::process::Command;
 use tower::ServiceExt;
 
 #[cfg(unix)]
-pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate() {
+pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs() {
     let Some(pg) = TestPg::open("anthropic_e2e").await else {
         return;
     };
@@ -393,7 +393,7 @@ async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
 }
 
 #[cfg(unix)]
-pub(crate) async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
+pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).unwrap();

@@ -1,0 +1,524 @@
+//! Unknown COMMIT outcomes and two real processes on one hot key. Only the
+//! test-owned loopback relay disconnects. The PG server and the observing pool
+//! stay untouched, so every assertion reads what PG has really committed.
+use super::topology::{barrier, listen, port};
+use super::*;
+use std::sync::atomic::AtomicUsize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    /// COMMIT never reaches PG, which rolls the transaction back.
+    Unsent,
+    /// PG has committed, but the client never sees the reply.
+    Unacknowledged,
+    /// The client sees the reply. Its next use of the connection fails.
+    NextUse,
+}
+
+#[derive(Default)]
+struct Fault {
+    armed: parking_lot::Mutex<Option<(&'static str, Cut)>>,
+    fired: AtomicUsize,
+}
+
+impl Fault {
+    /// One shot, for the first transaction containing exactly this command tag.
+    fn arm(&self, tag: &'static str, cut: Cut) {
+        *self.armed.lock() = Some((tag, cut));
+    }
+
+    fn fire(&self, tags: &[String], cut: Cut) -> bool {
+        let mut armed = self.armed.lock();
+        if !armed.is_some_and(|(tag, at)| at == cut && tags.iter().any(|t| t == tag)) {
+            return false;
+        }
+        *armed = None;
+        self.fired.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    fn fired(&self) -> usize {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+async fn relay(pg: &IsolatedPgSchema) -> (String, Arc<Fault>) {
+    let mut url = url::Url::parse(&pg.url).unwrap();
+    let target = (
+        url.host_str().unwrap().to_owned(),
+        url.port().unwrap_or(5432),
+    );
+    let server = listen().await;
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(port(&server))).unwrap();
+    // Plain frames only: the relay has to read command tags.
+    url.query_pairs_mut().append_pair("sslmode", "disable");
+    let fault = Arc::new(Fault::default());
+    let shared = fault.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = server.accept().await {
+            let (target, fault) = (target.clone(), shared.clone());
+            tokio::spawn(async move {
+                // Resets are expected on the connection which is cut.
+                let _ = forward(client, target, &fault).await;
+            });
+        }
+    });
+    (url.to_string(), fault)
+}
+
+async fn forward(
+    mut client: TcpStream,
+    target: (String, u16),
+    fault: &Fault,
+) -> std::io::Result<()> {
+    let mut server = TcpStream::connect(target).await?;
+    let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
+    let mut frames = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut broken = false;
+    loop {
+        tokio::select! {
+            n = client.read(&mut up) => {
+                let sent = &up[..n?];
+                if sent.is_empty()
+                    || broken
+                    || (sent.ends_with(b"COMMIT\0") && fault.fire(&tags, Cut::Unsent))
+                {
+                    return Ok(());
+                }
+                server.write_all(sent).await?;
+            }
+            n = server.read(&mut down) => {
+                let n = n?;
+                if n == 0 {
+                    return Ok(());
+                }
+                frames.extend_from_slice(&down[..n]);
+                while let Some(head) = frames.get(1..5) {
+                    let len = 1 + u32::from_be_bytes(head.try_into().unwrap()) as usize;
+                    if frames.len() < len {
+                        break;
+                    }
+                    let frame: Vec<u8> = frames.drain(..len).collect();
+                    match frame[0] {
+                        b'C' => {
+                            let tag = String::from_utf8_lossy(&frame[5..len - 1]).into_owned();
+                            if tag == "COMMIT" {
+                                if fault.fire(&tags, Cut::Unacknowledged) {
+                                    return Ok(());
+                                }
+                                broken = fault.fire(&tags, Cut::NextUse);
+                            }
+                            tags.push(tag);
+                        }
+                        b'Z' if frame[5] == b'I' => tags.clear(),
+                        _ => {}
+                    }
+                    client.write_all(&frame).await?;
+                }
+            }
+        }
+    }
+}
+
+fn gateway(url: &str) -> Arc<GatewayAuthStore> {
+    // Same pool size as one gateway in the 5000 RPM acceptance run.
+    GatewayAuthStore::new(
+        StoreDatabase::Postgres(crate::build_pg_pool(url, 4).unwrap()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    )
+}
+
+async fn set_quota(pg: &IsolatedPgSchema, quota: i64) {
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(LOADER_COLUMNS).await.unwrap();
+    // The ledger table is otherwise created by the first settlement.
+    crate::auth::pg::ensure_billing_ops_table_pg(&db, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    db.batch_execute(&format!(
+        "UPDATE api_keys SET quota_requests={quota} WHERE id='k'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// requests, quota used, tokens, applied operations, holds, armed holds.
+async fn ledger(pg: &IsolatedPgSchema) -> [i64; 6] {
+    let row = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT requests,quota_requests_used,tokens_in,
+              (SELECT count(*) FROM billing_applied_ops WHERE api_key_id='k'),
+              (SELECT count(*) FROM request_quota_holds WHERE api_key_id='k'),
+              (SELECT count(DISTINCT scheduler_request_id) FROM request_quota_holds
+                WHERE api_key_id='k' AND dispatch_intent_at IS NOT NULL)
+             FROM api_keys WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    std::array::from_fn(|i| row.get(i))
+}
+
+/// Refunds are asynchronous. Wait for the count, then require it to be exact.
+async fn holds_settle_at(pg: &IsolatedPgSchema, expected: usize) {
+    let expected = expected as i64;
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        while ledger(pg).await[4] != expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let row = ledger(pg).await;
+    assert!(done.is_ok(), "holds never reached {expected}: {row:?}");
+    assert_eq!(row, [0, 0, 0, 0, expected, expected]);
+}
+
+type Reserved = Result<Option<Arc<dyn AuthStore>>, StoreError>;
+
+struct Outcomes {
+    held: Vec<Arc<dyn AuthStore>>,
+    refused: usize,
+    failed: usize,
+}
+
+/// Every caller registers in its lane before the first writer gets a client,
+/// so batch boundaries only depend on the number of callers.
+async fn burst(auth: &Arc<GatewayAuthStore>, label: &str, callers: usize) -> Outcomes {
+    let pool = auth.db.pool();
+    let mut busy = Vec::new();
+    for _ in 0..pool.status().max_size {
+        busy.push(pool.get().await.unwrap());
+    }
+    let ids: Vec<_> = (0..callers).map(|i| format!("{label}-{i}")).collect();
+    let mut calls: Vec<_> = ids
+        .iter()
+        .map(|id| Box::pin(auth.reserve_for_dispatch("k", "same", id, true)))
+        .collect();
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for call in &mut calls {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    drop(busy);
+    let mut out = Outcomes {
+        held: Vec::new(),
+        refused: 0,
+        failed: 0,
+    };
+    for call in calls {
+        let result: Reserved = call.await;
+        match result {
+            Ok(Some(hold)) => out.held.push(hold),
+            Ok(None) => out.refused += 1,
+            Err(_) => out.failed += 1,
+        }
+    }
+    out
+}
+
+/// A caller may only dispatch when PG holds its unit and its own intent. An
+/// unproven batch fails closed and gives every unit back.
+async fn unknown_batch_commit(quota: usize, callers: usize, first: usize, tags: [&'static str; 2]) {
+    let last = quota - first;
+    let over = callers - quota;
+    for (tag, cut, granted, refused, failed) in [
+        (tags[0], Cut::Unsent, first, 0, last + over),
+        (tags[0], Cut::Unacknowledged, quota, over, 0),
+        (tags[1], Cut::Unsent, first, over, last),
+        (tags[1], Cut::Unacknowledged, quota, over, 0),
+    ] {
+        let Some(pg) = fixture().await else { return };
+        set_quota(&pg, quota as i64).await;
+        let (url, fault) = relay(&pg).await;
+        let auth = gateway(&url);
+        fault.arm(tag, cut);
+        let out = burst(&auth, "first", callers).await;
+        assert_eq!(fault.fired(), 1, "{tag} {cut:?}");
+        assert_eq!(
+            (out.held.len(), out.refused, out.failed),
+            (granted, refused, failed),
+            "{tag} {cut:?}"
+        );
+        holds_settle_at(&pg, granted).await;
+        // The remaining units are exact, for this gateway and for a peer.
+        let again = burst(&auth, "again", callers - first).await;
+        assert_eq!(
+            (again.held.len(), again.failed),
+            (quota - granted, 0),
+            "{tag} {cut:?}"
+        );
+        holds_settle_at(&pg, quota).await;
+        let peer = store(&pg);
+        assert!(
+            peer.reserve_request_quota("k", "peer")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop((out, again));
+        holds_settle_at(&pg, 0).await;
+        pg.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_first_batch_commit_never_grants_or_loses_a_unit() {
+    unknown_batch_commit(3, 4, 0, ["INSERT 0 3", "UPDATE 3"]).await;
+}
+
+#[tokio::test]
+async fn unknown_continued_batch_commit_never_grants_or_loses_a_unit() {
+    // 45 callers are one full batch of 32, then 13 callers for 8 units.
+    unknown_batch_commit(40, 45, 32, ["INSERT 0 8", "UPDATE 8"]).await;
+}
+
+fn usage() -> BillingDelta {
+    BillingDelta {
+        api_key_id: "k".into(),
+        requests: 1,
+        tokens_in: 42,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
+    // UPDATE 1 is the terminal journal, DELETE 1 the accounting transaction.
+    for (tag, cut, charged) in [
+        ("UPDATE 1", Cut::Unsent, 0),
+        ("UPDATE 1", Cut::Unacknowledged, 0),
+        ("DELETE 1", Cut::Unsent, 0),
+        ("DELETE 1", Cut::Unacknowledged, 1),
+        ("DELETE 1", Cut::NextUse, 1),
+    ] {
+        let Some(pg) = fixture().await else { return };
+        set_quota(&pg, 1).await;
+        let (url, fault) = relay(&pg).await;
+        let auth = gateway(&url);
+        let peer = store(&pg);
+        let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+        fault.arm(tag, cut);
+        let result = held.record_billing_delta(usage()).await;
+        assert_eq!(fault.fired(), 1, "{tag} {cut:?}");
+        // Only a confirmed accounting commit may report success.
+        assert_eq!(result.is_ok(), cut == Cut::NextUse, "{tag} {cut:?}");
+        // Neither side of an unknown outcome frees the unit.
+        assert!(
+            peer.reserve_request_quota("k", "retry")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let row = ledger(&pg).await;
+        assert_eq!(
+            row[..5],
+            [charged, charged, 42 * charged, charged, 1 - charged],
+            "{tag} {cut:?}"
+        );
+        if cut == Cut::NextUse {
+            // The read was repeated on another client, the bill was not.
+            let hash = auth.key_snapshots.get("k").map(|r| r.key_hash.to_string());
+            assert_eq!(hash.as_deref(), Some("settled"));
+        }
+        pg.pool
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "UPDATE request_quota_holds SET recover_after=now()-interval '1 second'
+                 WHERE terminal_delta IS NOT NULL",
+            )
+            .await
+            .unwrap();
+        // The origin replays its queue while a peer recovers the journal.
+        let (replayed, recovered) = tokio::join!(
+            held.record_billing_delta_with_stage(usage(), true),
+            peer.recover_requests()
+        );
+        replayed.unwrap();
+        recovered.unwrap();
+        assert_eq!(ledger(&pg).await, [1, 1, 42, 1, 0, 0], "{tag} {cut:?}");
+        assert!(auth.pending_overlay.get("k").is_none_or(|m| m.is_empty()));
+        drop(held);
+        assert_eq!(peer.recover_requests().await.unwrap(), 0);
+        assert!(
+            peer.reserve_request_quota("k", "settled")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ledger(&pg).await, [1, 1, 42, 1, 0, 0], "{tag} {cut:?}");
+        pg.cleanup().await;
+    }
+}
+
+const PEER: &str = "VM2_TEST_HOT_KEY_PEER_PORT";
+const TEST: &str =
+    "auth::request_quota_tests::faults::two_processes_share_one_hot_key_to_the_last_unit";
+const QUOTA: i64 = 60;
+const ROUNDS: u8 = 3;
+const CALLERS: u64 = 40;
+
+/// Offers more than the whole quota per round pair: some callers disconnect in
+/// flight, some refund a granted unit, some report their completion twice.
+async fn contend(url: &str, mut peer: TcpStream) -> (i64, i64) {
+    let auth = gateway(url);
+    let (mut settled, mut failed) = (0, 0);
+    for round in 0..ROUNDS {
+        assert_eq!(barrier(&mut peer, round).await, round);
+        let mut calls = tokio::task::JoinSet::new();
+        for i in 0..CALLERS {
+            let auth = auth.clone();
+            calls.spawn(async move {
+                let id = format!("{}-{round}-{i}", std::process::id());
+                let call = auth.reserve_for_dispatch("k", "same", &id, true);
+                let result = if i % 5 == 0 {
+                    match tokio::time::timeout(Duration::from_millis(i % 7), call).await {
+                        Ok(result) => result,
+                        Err(_) => return (0, 0),
+                    }
+                } else {
+                    call.await
+                };
+                let held = match result {
+                    Ok(Some(held)) => held,
+                    Ok(None) => return (0, 0),
+                    Err(_) => return (0, 1),
+                };
+                if i % 5 == 1 {
+                    return (0, 0);
+                }
+                held.record_billing_delta(usage()).await.unwrap();
+                if i % 5 == 2 {
+                    held.record_billing_delta(usage()).await.unwrap();
+                }
+                (1, 0)
+            });
+        }
+        while let Some(done) = calls.join_next().await {
+            let (s, f) = done.unwrap();
+            settled += s;
+            failed += f;
+        }
+    }
+    // A detached reservation owns a client until PG has resolved it. With all
+    // clients here and no row left, nothing of this process is outstanding.
+    loop {
+        let mut all = Vec::new();
+        for _ in 0..auth.db.pool().status().max_size {
+            all.push(auth.db.pool().get().await.unwrap());
+        }
+        let left: i64 = all[0]
+            .query_one(
+                "SELECT count(*) FROM request_quota_holds WHERE owner_id=$1",
+                &[&auth.instance_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        drop(all);
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (settled, failed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_processes_share_one_hot_key_to_the_last_unit() {
+    if let Ok(p) = std::env::var(PEER) {
+        let url = crate::db::test_pg::test_pg_url().unwrap();
+        assert!(url.contains("search_path%3Dt_reqhold_"));
+        let peer = TcpStream::connect(("127.0.0.1", p.parse::<u16>().unwrap()))
+            .await
+            .unwrap();
+        let (settled, failed) = contend(&url, peer).await;
+        println!("\nhot-key settled={settled} failed={failed}");
+        return;
+    }
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, QUOTA).await;
+    let peak = std::sync::atomic::AtomicI64::new(0);
+    let server = listen().await;
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(PEER, port(&server).to_string())
+        .env("VM2API_TEST_PG_URL", &pg.url)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let watch = async {
+        // One statement is one snapshot: used plus held is the spent quota.
+        let db = pg.pool.get().await.unwrap();
+        loop {
+            let spent: i64 = db
+                .query_one(
+                    "SELECT quota_requests_used+(SELECT count(*) FROM request_quota_holds
+                      WHERE api_key_id='k') FROM api_keys WHERE id='k'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(spent <= QUOTA, "overdraft: {spent} of {QUOTA}");
+            peak.fetch_max(spent, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let run = async {
+        let (peer, _) = server.accept().await.unwrap();
+        let own = contend(&pg.url, peer).await;
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("hot-key settled="))
+            .expect("peer report");
+        let (settled, failed) = line.split_once(" failed=").unwrap();
+        (
+            own,
+            (
+                settled.parse::<i64>().unwrap(),
+                failed.parse::<i64>().unwrap(),
+            ),
+        )
+    };
+    let (own, other) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            done = run => done,
+            () = watch => unreachable!(),
+        }
+    })
+    .await
+    .expect("two gateways did not finish");
+    let total = own.0 + other.0;
+    eprintln!("hot key own={own:?} peer={other:?} peak={peak:?} quota={QUOTA}");
+    assert!(own.0 > 0 && other.0 > 0, "both processes must win units");
+    assert_eq!(ledger(&pg).await, [total, total, 42 * total, total, 0, 0]);
+    // Cancelled, refunded and failed callers cost nothing: the rest is there.
+    let auth = store(&pg);
+    let mut rest = Vec::new();
+    while let Some(hold) = auth.reserve_request_quota("k", "rest").await.unwrap() {
+        rest.push(hold);
+        assert!(rest.len() as i64 <= QUOTA);
+    }
+    assert_eq!(total + rest.len() as i64, QUOTA);
+    for hold in &rest {
+        hold.record_billing_delta(usage()).await.unwrap();
+    }
+    assert_eq!(ledger(&pg).await, [QUOTA, QUOTA, 42 * QUOTA, QUOTA, 0, 0]);
+    pg.cleanup().await;
+}

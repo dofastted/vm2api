@@ -1754,19 +1754,16 @@ impl ClusterManager {
         }
     }
 
-    /// `gateBin`: `KIN_CLUSTER_GATE_BIN` or `<cwd>/bin/kin-slot-gate` (Node's constructor
-    /// default); [`Self::set_gate_bin`] overrides it.
+    /// `gateBin`: [`crate::gate::resolve_gate_bin`] of `KIN_CLUSTER_GATE_BIN` and the working
+    /// directory; [`Self::set_gate_bin`] overrides it.
     pub fn gate_bin(&self) -> PathBuf {
         if let Some(p) = self.gate_bin.lock().clone() {
             return p;
         }
-        match std::env::var("KIN_CLUSTER_GATE_BIN") {
-            Ok(v) if !v.is_empty() => PathBuf::from(v),
-            _ => std::env::current_dir()
-                .unwrap_or_default()
-                .join("bin")
-                .join("kin-slot-gate"),
-        }
+        crate::gate::resolve_gate_bin(
+            std::env::var("KIN_CLUSTER_GATE_BIN").ok().as_deref(),
+            &std::env::current_dir().unwrap_or_default(),
+        )
     }
 
     pub fn set_gate_bin(&self, path: PathBuf) {
@@ -1925,7 +1922,7 @@ impl ClusterManager {
     }
 
     /// `refreshGates({ skip })`: re-check every connected node's gate (after a deploy
-    /// refreshed `bin/kin-slot-gate`).
+    /// refreshed the gate program).
     pub async fn refresh_gates(&self, skip: &[String]) {
         if !self.is_leader() {
             return;
@@ -3178,6 +3175,124 @@ mod standby_promotion_tests {
             host_key_sha256: Some("SHA256:test".to_owned()),
             ..Default::default()
         }
+    }
+
+    /// Counts every way of touching a node.
+    #[derive(Default)]
+    struct TouchedSession(std::sync::atomic::AtomicUsize);
+
+    impl TouchedSession {
+        fn touch<T: Send + 'static>(
+            &self,
+        ) -> crate::ssh::session::BoxFut<'_, Result<T, crate::error::SshError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(crate::error::SshError::new("touched")) })
+        }
+    }
+
+    impl SshSession for TouchedSession {
+        fn conn_id(&self) -> u64 {
+            7
+        }
+        fn exec(
+            &self,
+            _: &str,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<crate::ssh::session::ExecChannel, crate::error::SshError>,
+        > {
+            self.touch()
+        }
+        fn streamlocal(
+            &self,
+            _: &str,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            self.touch()
+        }
+        fn direct_tcpip(
+            &self,
+            _: &str,
+            _: u16,
+        ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>> {
+            self.touch()
+        }
+        fn sftp(
+            &self,
+        ) -> crate::ssh::session::BoxFut<
+            '_,
+            Result<Arc<dyn crate::ssh::sftp::Sftp>, crate::error::SshError>,
+        > {
+            self.touch()
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn closed(&self) -> crate::ssh::session::BoxFut<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+        fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn a_gate_program_the_node_cannot_run_leaves_its_container_alone() {
+        let mgr = ClusterManager::new(
+            Arc::new(MemoryRepo::default()),
+            ManagerConfig {
+                socket_dir: short_test_socket_dir("gbin"),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            Arc::new(ToggleHooks {
+                leader: AtomicBool::new(true),
+                overlap: AtomicBool::new(false),
+                slots_by_node: BTreeMap::new(),
+            }),
+        );
+        mgr.set_leader(true);
+        let session = Arc::new(TouchedSession::default());
+        let conn = Conn::new(
+            session.clone(),
+            HostKey {
+                alg: "ssh-ed25519".into(),
+                sha256: String::new(),
+            },
+        );
+        let docker = crate::docker_ssh::node_engine(&conn, "127.0.0.1");
+        let host = crate::node_host::NodeHost {
+            uid: 1000,
+            gid: 1000,
+            home: "/home/u".to_owned(),
+            root: "/home/u/.vm2api".to_owned(),
+            sudo: false,
+            platform: "linux".to_owned(),
+        };
+        let link = GateLink {
+            address: "127.0.0.1".to_owned(),
+            port: 7790,
+            token: "t".repeat(64),
+            cert_sha256: None,
+        };
+        let mut aarch64 = vec![0; 64];
+        aarch64[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        aarch64[18] = 183;
+        for program in [aarch64, b"#!/bin/sh\n".to_vec()] {
+            let env = crate::gate::GateEnv {
+                authority: GateEpoch {
+                    manager: &mgr,
+                    epoch: mgr.activation_epoch.load(Ordering::SeqCst),
+                },
+                binary: Some(&program),
+                gate_bin: "/opt/vm2api/bin/kin-proxy",
+                overlap: false,
+                rng: &crate::remote_fs::OsRng,
+                cert_wait: Duration::ZERO,
+            };
+            let error = crate::gate::ensure_node_gate(&*conn.session, &host, &docker, &link, &env)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "gate_binary_invalid", "{}", error.message);
+            assert!(error.message.contains("/opt/vm2api/bin/kin-proxy"));
+        }
+        assert_eq!(session.0.load(Ordering::SeqCst), 0, "the node was touched");
     }
 
     fn short_test_socket_dir(tag: &str) -> PathBuf {

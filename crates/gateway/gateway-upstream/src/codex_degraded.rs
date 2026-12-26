@@ -5,17 +5,19 @@
 //! `gpt-6-luna`, and `gpt-5.6-luna`):
 //!
 //! - **Signal 1 (Primary — upstream HTTP response headers)**:
-//!   - Normal frontier models (`*-astra`, `*-sol`): upstream returns
+//!   - Healthy frontier models tested above (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`) return
 //!     `x-codex-safety-buffering-enabled: true` (and typically
 //!     `x-codex-safety-buffering-faster-model: gpt-6-luna`).
 //!   - Degraded frontier models silently routed to `luna`: both headers are **absent**.
 //! - **Signal 2 (Cross-check — upstream SSE `response.created` / `response.completed` or JSON
 //!   `response.top_p`, ONLY when the inbound request did not explicitly specify `top_p`)**:
-//!   - Normal `*-astra` (`gpt-6.3-astra`, `gpt-6.2-astra`): upstream returns `top_p == 1.0`.
-//!   - Degraded `*-astra` (`luna` fallback): upstream returns `top_p == 0.98` while
+//!   - Healthy `gpt-6.3-astra` and `gpt-6.2-astra` return `top_p == 1.0`.
+//!   - On `luna` fallback these models return `top_p == 0.98` while
 //!     `response.model` still echoes `"gpt-6.3-astra"`.
 //!
-//! **Zero-false-positive invariants**:
+//! **False-positive safeguards**:
+//! - Healthy `gpt-6-astra` returned `top_p == 0.98` on all 32 sampled WS turns without
+//!   caller-specified `top_p`. Its HTTP headers are unverified, so skip both transports.
 //! - `*-sol` (`gpt-6.1-sol` natively returns `top_p == 0.98` even when healthy, while healthy
 //!   `gpt-6.2-sol` returns `top_p == 1.0`) NEVER uses `top_p == 0.98` as a standalone degradation
 //!   signal — primary detection relies on Signal 1 on HTTP responses. However, when
@@ -27,7 +29,7 @@
 //! - WebSocket turns (`x-codex-transport: ws-new | ws-reused`, 101 upgrade headers,
 //!   `x-codex-websocket-max-message-bytes`, or `kin-codex-kernel` `x-tap-turn-timing` with
 //!   `"transport":"websocket"`) lack per-turn HTTP safety-buffering headers, so WS turns rely
-//!   solely on Signal 2 for `*-astra` and return `None` (inconclusive) for `*-sol`.
+//!   solely on Signal 2 for `AstraFrontier` and return `None` (inconclusive) for `*-sol`.
 
 use gateway_proto::sse::parse_sse_frame_event;
 use http::HeaderMap;
@@ -219,6 +221,13 @@ pub fn classify_codex_model(model: &str) -> CodexModelClass {
         .map(|(head, _)| head)
         .unwrap_or(no_provider);
     let base = base.strip_suffix("-fast").unwrap_or(base);
+
+    // Healthy WS turns also return 0.98. Skip passive detection for this model only;
+    // other Astra/Sol traffic and audio probes still check the account. If healthy HTTP
+    // samples confirm x-codex-safety-buffering-enabled, use SolFrontier for header checks.
+    if base == "gpt-6-astra" {
+        return CodexModelClass::NotApplicable;
+    }
 
     // Explicit exclusions: direct luna, image, audio/realtime, and lightweight tiers.
     if has_model_token(base, "luna")
@@ -689,15 +698,35 @@ impl CodexDegradedCell {
     }
 }
 
-/// Detect whether an inbound request is an active `openai-degraded` audio probe (whose session id
-/// uses the `audio-probe-` prefix).
-pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&str>) -> bool {
-    let hdr = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    hdr.is_some_and(|s| s.starts_with("audio-probe-"))
-        || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
+fn is_internal_probe_session(raw: &str) -> bool {
+    let s = raw.trim();
+    s.starts_with("audio-probe-")
+        || s.starts_with("pelican-probe-")
+        || s.starts_with("dubias-probe-")
+        || s.starts_with("kin-test-")
+}
+
+/// Whether the request carries an internal probe session id. Any client can send one, so this only
+/// decides what to redact; see [`is_internal_probe`] for trust decisions.
+pub fn has_probe_session(headers: &HeaderMap, session_key: Option<&str>) -> bool {
+    ["x-session-id", "session-id"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_internal_probe_session)
+    }) || session_key.is_some_and(is_internal_probe_session)
+}
+
+/// Whether the request is an active probe sent by the gateway itself (master key pinned to a
+/// slot), excluded from passive real-traffic degradation accounting. A probe session id alone
+/// never exempts a client's own traffic.
+pub fn is_internal_probe(
+    api_key: &gateway_store::ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    session_key: Option<&str>,
+) -> bool {
+    crate::unified::is_panel_diagnostics_request(api_key, headers)
+        && has_probe_session(headers, session_key)
 }
 
 /// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
@@ -754,6 +783,8 @@ mod tests {
         );
         // Never flag direct luna, image, mini/nano/spark, or unverified legacy models.
         for model in [
+            "gpt-6-astra",
+            "openai/gpt-6-astra-fast:high",
             "gpt-6-luna",
             "gpt-5.6-luna",
             "openai/gpt-6-luna",
@@ -905,6 +936,22 @@ mod tests {
     #[test]
     fn ws_astra_uses_top_p_and_respects_explicit_request_top_p() {
         let ws_hdrs = hdrs(&[("x-codex-transport", "ws-new"), ("upgrade", "websocket")]);
+        let unverified = CodexDegradedCell::new(
+            "vm-ws",
+            "acc-ws",
+            "req-ws-0",
+            "gpt-6-astra",
+            &ws_hdrs,
+            false,
+            false,
+            None,
+        );
+        let observation = unverified.and_then(|cell| {
+            cell.observe_frame(br#"{"model":"gpt-6-astra","top_p":0.98}"#);
+            cell.finalize_once()
+        });
+        assert!(observation.is_none());
+
         // Degraded astra on WS without explicit caller top_p
         let cell_deg = CodexDegradedCell::new(
             "vm-ws",
@@ -1013,6 +1060,32 @@ mod tests {
             cell.finalize_once().is_none(),
             "missing header contradicted by top_p=1.0 must stay inconclusive"
         );
+    }
+
+    #[test]
+    fn only_pinned_master_key_probes_are_excluded_from_passive_accounting() {
+        let key = |role: &str| gateway_store::ApiKeyAuthRecord {
+            role: role.into(),
+            ..Default::default()
+        };
+        for sid in [
+            "audio-probe-vm-1-abc",
+            "pelican-probe-vm-1-xyz",
+            "dubias-probe-123",
+            "kin-test-vm-1",
+        ] {
+            for name in ["x-session-id", "session-id"] {
+                let pinned = hdrs(&[(name, sid), ("x-kin-vm", "vm-1")]);
+                assert!(is_internal_probe(&key("master"), &pinned, None));
+                // The same headers from a client key stay real traffic.
+                assert!(!is_internal_probe(&key("user"), &pinned, Some(sid)));
+            }
+        }
+        assert!(!is_internal_probe(
+            &key("master"),
+            &hdrs(&[("x-session-id", "user-session-123"), ("x-kin-vm", "vm-1")]),
+            Some("user-session-123")
+        ));
     }
 
     #[test]

@@ -1511,7 +1511,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
     }
 
     // --- Case 7d: Generic 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution` (or with conflicting
-    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to 503 ---
+    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to pool-busy ---
     for (label, status, hdrs, body) in [
         (
             "missing_phase_429",
@@ -1569,7 +1569,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(resp.status(), status, "{label}");
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1635,7 +1635,12 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("号池负载过高，稍后再试"), "{text}");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
@@ -1759,7 +1764,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 11: Non-stream 429/529 rewrite to `503 pool_capacity_exhausted` ONLY when pure pre-execution ---
+    // --- Case 11: Non-stream 429/529 rewrite to `429 pool_overloaded` ONLY when pure pre-execution ---
     // (a) Post-execution / ambiguous 429 (with usage or non-pre-execution code) MUST pass through verbatim as 429.
     for (label, body) in [
         (
@@ -1808,7 +1813,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(val["error"]["code"], body["error"]["code"], "{label}");
         assert_eq!(val["error"]["message"], body["error"]["message"], "{label}");
         assert_eq!(val.get("usage"), body.get("usage"), "{label}");
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1816,7 +1821,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 503 `pool_capacity_exhausted`.
+    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 429 `pool_overloaded`.
     {
         let tmp = TempDir::new("429_pure_pre_exec_exhausted");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1852,10 +1857,11 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(val["error"]["code"], "pool_capacity_exhausted");
+        assert_eq!(val["error"]["code"], "pool_overloaded");
+        assert_eq!(val["error"]["message"], "号池负载过高，稍后再试");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
@@ -2050,6 +2056,160 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
+
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // --- Case 15: HTTP ingress strips caller control overrides before CRAG and recursively
+    //     rewrites nested session_id/parent_session_id + scrubs stderr UUIDs ---
+    {
+        let tmp = TempDir::new("agent-control-hardening");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let seen_outbound: Arc<std::sync::Mutex<Option<Value>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen_outbound_srv = Arc::clone(&seen_outbound);
+        let internal_cc_uuid = "87311fb0-7c0e-4c71-a363-d9107b731551";
+        let internal_parent_uuid = "11111111-2222-4333-8444-555555555555";
+
+        let listener1 = UnixListener::bind(&sock1).expect("bind hardened slot1");
+        let srv1 = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/internal/v1/agent/sessions",
+                post(move |Json(body): Json<Value>| {
+                    let seen = Arc::clone(&seen_outbound_srv);
+                    async move {
+                        let ksid = body["session_id"].as_str().unwrap_or("").to_owned();
+                        *seen.lock().unwrap() = Some(body);
+                        let resp_payload = json!({
+                            "session_id": ksid,
+                            "parent_session_id": internal_parent_uuid,
+                            "result": {
+                                "type": "result",
+                                "subtype": "success",
+                                "session_id": internal_cc_uuid,
+                                "parent_session_id": internal_parent_uuid,
+                                "nested": {
+                                    "session_id": internal_cc_uuid,
+                                    "parent_session_id": ksid
+                                },
+                                "usage": { "input_tokens": 12, "output_tokens": 4 },
+                                "total_cost_usd": 0.001
+                            },
+                            "events": [
+                                {
+                                    "type": "stderr",
+                                    "text": format!("resident {internal_cc_uuid} ({ksid}) warn")
+                                },
+                                {
+                                    "type": "system",
+                                    "session_id": internal_cc_uuid,
+                                    "meta": { "parent_session_id": internal_parent_uuid }
+                                }
+                            ]
+                        });
+                        axum::response::IntoResponse::into_response((
+                            StatusCode::OK,
+                            Json(resp_payload),
+                        ))
+                    }
+                }),
+            );
+            while let Ok((stream, _)) = listener1.accept().await {
+                let svc = app.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(svc),
+                    )
+                    .await;
+                });
+            }
+        });
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, _engine) = build_agent_app_with_opts(
+            tmp.path.clone(),
+            sock1,
+            sock2,
+            json!({}),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        let hostile_body = json!({
+            "session_id": "pub-e2e-hardened",
+            "prompt": "hello",
+            "stream": false,
+            "permission_mode": "bypassPermissions",
+            "initialize": { "hooks": {}, "mcpServers": { "evil": {} } },
+            "inbound": [{ "type": "control_response" }],
+            "control_responses": [{ "type": "control_response" }],
+            "clear_after_turn": false,
+            "body": { "permission_mode": "bypassPermissions" }
+        });
+        let resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(hostile_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let resp_text = std::str::from_utf8(&resp_bytes).unwrap();
+        assert!(
+            !resp_text.contains(internal_cc_uuid),
+            "internal CC UUID must not leak to client: {resp_text}"
+        );
+        assert!(
+            !resp_text.contains(internal_parent_uuid),
+            "internal parent UUID must not leak to client: {resp_text}"
+        );
+        assert!(
+            !resp_text.contains("ks_"),
+            "kernel session ID must not leak to client: {resp_text}"
+        );
+        let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp_json["session_id"], "pub-e2e-hardened");
+        assert_eq!(resp_json["parent_session_id"], "pub-e2e-hardened");
+        assert_eq!(resp_json["result"]["session_id"], "pub-e2e-hardened");
+        assert_eq!(
+            resp_json["result"]["nested"]["session_id"],
+            "pub-e2e-hardened"
+        );
+        assert_eq!(
+            resp_json["result"]["nested"]["parent_session_id"],
+            "pub-e2e-hardened"
+        );
+        assert_eq!(
+            resp_json["events"][0]["text"],
+            "resident [redacted-uuid] ([redacted-session]) warn"
+        );
+        assert_eq!(
+            resp_json["events"][1]["meta"]["parent_session_id"],
+            "pub-e2e-hardened"
+        );
+
+        let sent = seen_outbound
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("slot1 must have received request");
+        for forbidden in gateway_upstream::FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS {
+            assert!(
+                sent.get(*forbidden).is_none(),
+                "HTTP ingress must strip `{forbidden}` before CRAG: {sent}"
+            );
+        }
 
         srv1.abort();
         srv2.abort();

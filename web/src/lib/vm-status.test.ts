@@ -1631,4 +1631,26 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(seatTitle(uncappedCodex)).toContain('会话占用 2/不限')
     expect(seatTitle(uncappedCodex)).toContain('请求中 3/4')
   })
+  it('calls a session that only has queued requests 排队中', () => {
+    const waiting = {
+      index: 1,
+      session_id: 'root',
+      state: 'occupied',
+      inflight: 0,
+      subagents_queued: 2,
+    }
+    const claude: Vm = {
+      id: 'c',
+      seats_used: 0,
+      seats_max: 2,
+      seat_sessions: [waiting],
+    }
+    const codex: Vm = {
+      id: 'x',
+      platform: 'openai',
+      sessions: { active: 0, max: 2, items: [waiting] },
+    }
+    expect(seatTitle(claude)).toContain('#1 root 排队中')
+    expect(seatTitle(codex)).toContain('#1 root 排队中')
+  })
 })

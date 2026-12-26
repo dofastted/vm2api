@@ -12,13 +12,13 @@
 //! Deliberate difference (WKUP/CRAGFIX 12-12, vm2-slot DIFFERENCES D22): the
 //! stage no longer carries `kin-worker`. Node still links it
 //! (vm-runtime.mjs:1464), but nothing inside a local slot runs it any more:
-//! OAuth refresh / usage / profile run on the control plane's own `bin/kin-worker`
-//! (Panel SSOT, 11-28), the in-slot `kin-worker telemetry` was retired 10-29 and
-//! is only ever killed (`RETIRE_LEGACY_TELEMETRY`), vm2d runs `kin-oauth-auth`
-//! on the controller only, and the guest's kin-guest-setup / units never name
-//! it. A leftover `kin-worker` entry is removed ([`RETIRED_GUEST_BINS`]). The
-//! control plane's own `kin-worker` (`KIN_PANEL_WORKER_BIN`, `bin/kin-worker`) is
-//! untouched; a Node rollback links it back on its next control start.
+//! OAuth refresh / usage / profile run inside `kin-gateway`, the in-slot
+//! `kin-worker telemetry` was retired 10-29 and is only ever killed
+//! (`RETIRE_LEGACY_TELEMETRY`), vm2d runs `kin-oauth-auth` on the controller
+//! only, and the guest's kin-guest-setup / units never name it. A leftover
+//! `kin-worker` entry is removed ([`RETIRED_GUEST_BINS`]). Images no longer
+//! ship `kin-worker`; a rollback to an older release brings its own and links
+//! it back on its next control start.
 
 use std::fs;
 use std::io::Read as _;

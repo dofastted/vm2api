@@ -32,10 +32,15 @@ def run(machine, probe_body):
 
 class ProbeTests(unittest.TestCase):
     def test_working_handler_is_silent(self):
-        result = run("aarch64", "#!/bin/sh\nexit 2\n")
+        # The probe prints the arguments it was given: the entrypoint discards that output, so it
+        # goes through a file.
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Path(tmp) / "args"
+            result = run("aarch64", f'#!/bin/sh\necho "$@" > "{args}"\necho kin-proxy 0.0.0\n')
+            self.assertEqual(args.read_text(), "--version\n")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, "")
-        self.assertIn("reached", result.stdout)
+        self.assertEqual(result.stdout, "reached\n")
 
     def test_unexecutable_binary_warns_and_continues(self):
         for body in ("#!/no/such/interpreter\n", "\x7fELF not really\n"):

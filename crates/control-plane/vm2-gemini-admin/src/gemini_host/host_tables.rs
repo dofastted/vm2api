@@ -210,6 +210,11 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         409,
         "这条代理的 Gemini 席位已满，请换一条有空位的代理",
     ),
+    (
+        "gemini_proxy_slash24_conflict",
+        409,
+        "该代理所在的 /24 网段已被其他活跃 Gemini 账号占用，请更换不同网段的代理",
+    ),
     ("gemini_run_not_found", 404, "测试会话不存在或已过期"),
     (
         "gemini_loopback_unavailable",

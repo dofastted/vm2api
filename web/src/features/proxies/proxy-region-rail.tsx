@@ -234,7 +234,7 @@ function RegionButton({
           : within
             ? 'text-foreground'
             : 'text-muted-foreground hover:text-foreground',
-        empty && !on && 'opacity-50'
+        empty && !on && 'opacity-50 max-md:opacity-100'
       )}
     >
       <span

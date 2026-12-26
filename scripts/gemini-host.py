@@ -6127,13 +6127,15 @@ class NativeSession(NativeAgy):
         return str(self.native_dir / "kernel.sock")
 
     def is_alive(self):
+        # Health probes run without host.lock, so close() can clear these mid-check.
+        egress, native_tui = self.egress, self.native_tui
         egress_relay = getattr(self, "egress_relay", None)
         return (
-            self.egress is not None
-            and self.egress.poll() is None
+            egress is not None
+            and egress.poll() is None
             and (egress_relay is None or egress_relay.poll() is None)
-            and self.native_tui is not None
-            and self.native_tui.poll() is None
+            and native_tui is not None
+            and native_tui.poll() is None
         )
 
     def health(self, timeout=0.5):
@@ -6915,7 +6917,8 @@ class CragDaemonShard:
             raise
 
     def is_alive(self):
-        return self.process is not None and self.process.poll() is None
+        process = self.process
+        return process is not None and process.poll() is None
 
     def health(self, timeout=0.5):
         if not self.is_alive():
@@ -9066,12 +9069,17 @@ class Host:
             private_json(self.state_file, snapshot)
             self._flushed_save_seq = seq
 
-    def save(self, environments=None):
-        # Synchronous writers hold host.lock and share the refresh write order.
-        self._flush_saved_state(
-            self._next_save_seq_locked(),
-            self.environments if environments is None else environments,
-        )
+    def save(self):
+        self._write_state_locked(self.environments)
+
+    def _write_state_locked(self, contents):
+        # Every state_file writer takes a sequence number, or a snapshot still waiting
+        # in _flush_saved_state could replace this newer state on disk.
+        seq = getattr(self, "_save_seq", 0) + 1
+        self._save_seq = seq
+        with self._save_sync_state():
+            private_json(self.state_file, contents)
+            self._flushed_save_seq = seq
 
     def network(self, action, network, lock):
         argv = ["bash", str(ROOT / "scripts/gemini-host-egress.sh"), action, *network]
@@ -10835,7 +10843,7 @@ class Host:
             updated
         ):
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
-        self.save({**self.environments, env["id"]: updated})
+        self._write_state_locked({**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
         # Keep the object identity used by live workers. Admission must see
         # either version, never the empty mapping between these two operations.
@@ -11914,14 +11922,18 @@ class Host:
 
     def _probe_due_workers_unlocked(self, deadline=None):
         """Probe due shard/session health RPCs outside host.lock so slow worker
-        status checks do not stall list/get/refresh or cleanup lock acquisition."""
+        status checks do not stall list/get/refresh or cleanup lock acquisition.
+
+        A dead worker is still closed under host.lock, before its replacement is
+        scheduled: both use the same slot network and profile, and delete/close()
+        must never miss a worker that is already untracked but still running."""
         now_mono = time.monotonic()
         with self.lock:
             candidates = []
             for is_shard, group in ((True, self.daemon_shards), (False, self.native_sessions)):
                 for identifier, session in group.items():
                     if is_shard:
-                        if any(self.active_infers.get(key) for key in session.members):
+                        if any(self.active_infers.get(key) for key in list(session.members)):
                             continue
                     else:
                         if self.active_infers.get(identifier):
@@ -11945,14 +11957,12 @@ class Host:
                 status = session.health(timeout=0.5)
             finally:
                 log_slow_cleanup(stage, started)
-            to_close = None
-            close_stage = "shard_close" if is_shard else "session_close"
             with self.lock:
                 group = self.daemon_shards if is_shard else self.native_sessions
                 if group.get(identifier) is not session:
                     continue
                 if is_shard:
-                    if any(self.active_infers.get(key) for key in session.members):
+                    if any(self.active_infers.get(key) for key in list(session.members)):
                         continue
                     if (
                         isinstance(status, dict)
@@ -11961,7 +11971,11 @@ class Host:
                     ):
                         self._clear_shard_fault(identifier)
                     if session.is_severely_unhealthy():
-                        to_close = self.daemon_shards.pop(identifier, None)
+                        started_close = time.monotonic()
+                        try:
+                            self._stop_shard(identifier)
+                        finally:
+                            log_slow_cleanup("shard_close", started_close)
                         self._record_shard_fault(identifier)
                 else:
                     if self.active_infers.get(identifier):
@@ -11978,30 +11992,31 @@ class Host:
                     if session.is_severely_unhealthy():
                         diag_code = session_diagnostic(session)
                         ever_ready = bool(getattr(session, "_ever_ready", False))
-                        to_close = self.native_sessions.pop(identifier, None)
+                        started_close = time.monotonic()
+                        try:
+                            self.stop_native_session(identifier)
+                        finally:
+                            log_slow_cleanup("session_close", started_close)
                         if not ever_ready or diag_code is not None:
                             self._record_warm_failure_locked(identifier)
                         if diag_code is None:
                             self._schedule_warm_locked(identifier)
-            if to_close is not None:
-                started_close = time.monotonic()
-                try:
-                    to_close.close()
-                finally:
-                    log_slow_cleanup(close_stage, started_close)
 
     def cleanup(self):
         with self.lock:
             self._cleanup_locked()
 
-    def _cleanup_locked(self, steps=None, deadline=None, *, probe_live=True):
+    def _cleanup_locked(self, steps=None, deadline=None, *, probe=True, probe_live=None):
+        effective_probe = probe if probe_live is None else probe_live
         if steps is None:
-            steps = self._cleanup_steps_locked(probe_live)
+            steps = self._cleanup_steps_locked(probe=effective_probe)
         for _ in steps:
             if deadline is not None and time.monotonic() >= deadline:
                 return steps
 
-    def _cleanup_steps_locked(self, probe_live):
+    def _cleanup_steps_locked(self, *, probe=True):
+        # probe=False: _probe_due_workers_unlocked owns the health RPCs. A worker it did
+        # not reach stays due for its next pass instead of being probed under the lock.
         def timed(stage, fn, *args, **kwargs):
             started = time.monotonic()
             try:
@@ -12024,7 +12039,7 @@ class Host:
                 if any(self.active_infers.get(key) for key in session.members):
                     continue
                 if session.is_alive():
-                    if not probe_live or now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
+                    if not probe or now_mono - last_probe < NATIVE_HEALTH_POLL_INTERVAL:
                         continue
                     status = timed("shard_health", session.health, timeout=0.5)
                     if (isinstance(status, dict) and status.get("ready") is True
@@ -12047,7 +12062,7 @@ class Host:
                     self._record_warm_failure_locked(identifier)
                 self._schedule_warm_locked(identifier)
                 continue
-            if probe_live and now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
+            if probe and now_mono - last_probe >= NATIVE_HEALTH_POLL_INTERVAL:
                 status = timed("session_health", session.health, timeout=0.5)
                 if (
                     isinstance(status, dict)
@@ -13220,9 +13235,8 @@ class Host:
                 existing_session is not None
                 and session_diagnostic(existing_session) is not None
             )
-            poisoned_to_close = None
             if session_poisoned and not self.running(env["id"]):
-                poisoned_to_close = self.native_sessions.pop(env["id"], None)
+                self.stop_native_session(env["id"])
                 self._schedule_warm_locked(env["id"], force=True)
             if token_refreshed:
                 self._clear_token_refresh_backoff_locked(env["id"])
@@ -13235,8 +13249,6 @@ class Host:
                     )
             view_snap = self._view_snapshot_locked(env)
         self._flush_saved_state(*save_req)
-        if poisoned_to_close is not None:
-            poisoned_to_close.close()
         view = self._finish_view_unlocked(view_snap)
         if token_refreshed:
             view["token_refreshed"] = True
@@ -14135,6 +14147,8 @@ class Host:
                 "environments": [
                     self._finish_view_unlocked(snap, allow_license_swr=True)
                     for snap in snapshots
+                    # Deleted since the snapshot: a license check would recreate its directory.
+                    if snap["env"]["id"] in self.environments
                 ],
             }
         elif operation == "get":
@@ -14153,7 +14167,7 @@ class Host:
         with self.lock:
             # These operations can stop a worker before changing auth_state. Writers
             # are serialized here, so only the affected environment needs a fence.
-            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+            if operation not in ("delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
                 return self._locked_request(operation, body)
             with self._get_admission_lock():
                 self._admission_change = body.get("id")
@@ -14755,14 +14769,14 @@ class Host:
         if not isinstance(identifier, str) or identifier not in self.environments:
             raise Failure(404)
         env = self.environments[identifier]
-        if operation in ("logout", "delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
+        if operation in ("delete", "disable", "license-clear", "authorize-rt", "proxy-bind") and (
             identifier in self._onboarding_active()
         ):
             raise Failure(409, "gemini_operation_busy")
         # The account helper may rotate a token directly in the profile. Fence
         # same-slot profile changes until it exits, without stalling other slots.
         if identifier in getattr(self, "_account_refreshing", ()) and operation in (
-            "logout", "delete", "disable", "authorize-rt", "onboarding-reset",
+            "delete", "disable", "authorize-rt", "onboarding-reset",
             "fingerprint-reset", "terminal-start", "models",
         ):
             raise Failure(409, "gemini_operation_busy")
@@ -14844,30 +14858,6 @@ class Host:
             return self.terminal_request(operation, env, body)
         if operation in ("onboarding-get", "onboarding-reset"):
             return self.onboarding_request(operation, body)
-        if operation == "logout":
-            if env.get("auth_method", "oauth") != "oauth":
-                raise Failure(409)
-            self.cancel_infer(identifier)
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            self._remove_account_from_shard(identifier)
-            self._clear_runtime_proxy(identifier)
-            self.stop_terminal(identifier)
-            self.recover_network(self.directory / identifier, env["slot"])
-            if env.get("profile"):
-                profile = self.directory / identifier / env.pop("profile")
-                try:
-                    shutil.rmtree(profile)
-                except FileNotFoundError:
-                    pass
-            self._clear_token_refresh_backoff_locked(identifier)
-            env.pop("account", None)
-            env.pop("call_models", None)
-            if env["auth_state"] != "disabled":
-                env["auth_state"] = "reauth_required"
-            self.touch_environment(env)
-            self.save()
-            return {}
         if operation in ("delete", "disable"):
             self.cancel_infer(identifier)
             self.stop_run(identifier)
@@ -16041,7 +16031,6 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "disable",
                 "enable",
                 "delete",
-                "logout",
                 "terminal-start",
                 "terminal-io",
                 "terminal-stop",
@@ -16285,6 +16274,7 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     cleanup_thread = None
+    cleanup_failure = []
     try:
         with ThreadingUnixStreamServer(str(args.socket), ControlHandler) as server:
             bound = socket_identity(args.socket)
@@ -16304,24 +16294,29 @@ def main():
 
             def _cleanup_loop():
                 cleanup_steps = None
-                while not stop_event.wait(0.25):
-                    try:
+                try:
+                    while not stop_event.wait(0.25):
                         host._probe_due_workers_unlocked(time.monotonic() + 0.5)
                         now_mono = time.monotonic()
                         acquired = host.lock.acquire(timeout=0.25)
                         try:
                             log_slow_cleanup("lock_wait", now_mono)
-                            if acquired:
-                                # Over-budget health probes belong to the next unlocked slice.
+                            # host.close() may have run while this waited for the lock;
+                            # another slice would warm workers nobody closes.
+                            if acquired and not stop_event.is_set():
                                 cleanup_steps = host._cleanup_locked(
-                                    cleanup_steps, now_mono + 0.25, probe_live=False
+                                    cleanup_steps, now_mono + 0.25, probe=False
                                 )
                         finally:
                             if acquired:
                                 host.lock.release()
                             log_slow_cleanup("slice", now_mono)
-                    except Exception as exc:
-                        print(f"Gemini host cleanup error={exc}", file=sys.stderr)
+                except BaseException as error:
+                    # Hand it to the main thread: the service must exit and restart,
+                    # not keep serving with cleanup broken.
+                    print(f"Gemini host cleanup error={error}", file=sys.stderr)
+                    cleanup_failure.append(error)
+                    shutdown()
 
             cleanup_thread = threading.Thread(
                 target=_cleanup_loop, name="gemini-host-cleanup", daemon=True
@@ -16329,6 +16324,8 @@ def main():
             cleanup_thread.start()
             while not stop:
                 server.handle_request()
+            if cleanup_failure:
+                raise cleanup_failure[0]
     finally:
         stop_event.set()
         if cleanup_thread is not None:

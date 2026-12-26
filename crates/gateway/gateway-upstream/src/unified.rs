@@ -4,8 +4,7 @@
 //! `Gemini`) across all 4 target node types (`ClaudeVm`, `CodexVm`, `GeminiEnv`, `ApiEndpoint`):
 //!
 //! 1. **Step 1**: `InboundParser::extract_facts` (zero full-history allocation, bounded 8KB tail)
-//!    -> Fail-Closed model/pool routing -> Platform cutover check (`FallbackToNode` when target
-//!    platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS`) -> `PreDispatchGate` (with live
+//!    -> Fail-Closed model/pool routing -> `PreDispatchGate` (with live
 //!    `RemoteHttpJevClassifier`, zero slot hold) -> Token-counting endpoints short-circuit.
 //! 2. **Step 2 & Failover Loop**: `SchedulerEngine::acquire` / `switch` with RAII `LeaseGuard` ->
 //!    post-acquire `SlotContext` assembly (C1 `slot_switched` / `fixed_official` / `redaction` /
@@ -197,8 +196,9 @@ use gateway_platform::google_interactions::{
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
 use gateway_proto::health_probe::{
-    HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
-    render_health_probe_http_response, render_health_probe_ws_frames,
+    HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, PROBE_BLOCK_VIA,
+    decide_health_probe_intercept, decide_probe_block_with_cfg, render_health_probe_http_response,
+    render_health_probe_ws_frames,
 };
 use gateway_proto::sse::{SseEventData, Utf8SseFrameDecoder, parse_sse_frame_event};
 use gateway_proto::wire::anthropic::{
@@ -241,7 +241,7 @@ use gateway_risk::{
     is_session_block_refusal_message,
 };
 use gateway_sanitize::PlatformPreSanitizer;
-use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
+use gateway_sanitize::anthropic::AnthropicSanitizerConfig;
 use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
@@ -273,9 +273,6 @@ use billing_and_logging::{
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
     target_channel_via,
 };
-#[cfg(test)]
-pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
-pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
     Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
@@ -285,16 +282,22 @@ use failure_and_retry::{
     has_untried_backup_candidate, insert_gemini_429_flavour_details,
     is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
-    is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry, quota_guard_rejection, release_active_lease_with_failure,
-    render_pending_terminal_response, render_wire_error_response,
-    resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
-    selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
+    is_unsatisfiable_schema_400, merge_gemini_lineage_telemetry_for_error,
+    observe_sse_billing_frame, pending_from_pre_commit_sse_error,
+    push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
+    release_active_lease_with_failure, render_pending_terminal_response,
+    render_wire_error_response, resolve_unified_pre_commit_failure, scheduler_attempt_timings,
+    scheduler_wait_ms, selection_notes, should_repair_thinking_signature, truncate_utf8,
+    with_no_retry_header,
+};
+pub use failure_and_retry::{
+    CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
+    summarize_schedule_error,
 };
 #[cfg(test)]
 use failure_and_retry::{
-    CLIENT_POOL_UNAVAILABLE_MESSAGE, emit_unified_pre_commit_attempt,
-    is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
+    emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
+    push_pre_commit_auth_dead_telemetry, resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
@@ -308,8 +311,8 @@ pub use lifecycle::{
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
-    EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
-    UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
+    GeminiTransportOverride, UnifiedExecutionOutcome, UnifiedRequestContext,
+    apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
     is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
@@ -319,12 +322,13 @@ use request_prep::{
     apply_pool_prompt_policy_to_draft, build_health_probe_target, draft_has_video,
     eager_tool_streaming_enabled, effective_api_direct_cache_ttl, effective_target_model_family,
     estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
-    gemini_attempt_is_zero_mode, inbound_body_has_tools, pool_chain_supports_model_family,
-    populate_acp_extra_fields, proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
-    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
-    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
-    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
-    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
+    gemini_attempt_is_zero_mode, inbound_body_has_tools, is_verified_client_background,
+    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
+    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
+    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
+    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
+    third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -338,50 +342,62 @@ use response_stream::{
     GenericStreamMaskState, MAX_UPSTREAM_JSON_BYTES, UnifiedRawStream,
     collect_full_response_from_upstream, encode_stream_events, flush_stream_tail,
     hold_until_first_stream_commit_with_cancel, new_upstream_sse_framer,
-    sse_frame_is_substantive_progress, valid_utf8_prefix_len,
+    prepare_stream_terminal_frame, sse_frame_is_substantive_progress, valid_utf8_prefix_len,
 };
 #[cfg(test)]
 use response_stream::{decode_upstream_json_events, hold_until_first_stream_commit};
 #[cfg(test)]
 pub(crate) use session_stores::compute_gemini_items_lineage_digest;
+#[cfg(test)]
+pub(crate) use session_stores::derive_branched_gemini_conversation_id;
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
-    GeminiToolContinuationEntry, GeminiToolContinuationStore, PreviousResponseStore,
-    ResponseMetadata,
+    GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
+    PreviousResponseStore, ResponseMetadata,
 };
 pub(crate) use session_stores::{
-    DraftToolHistoryValidation, GeminiLineageInflightGuard,
+    DraftToolHistoryValidation, GeminiLineageInflightGuard, isolate_trailing_branch_tool_call_ids,
     validate_gemini_tool_history_strictly_paired,
 };
 use session_stores::{
     GeminiTurnLogAction, append_collected_blocks_to_items, build_unified_outbound_epoch,
     clear_gemini_continuation_ids, collect_response_custom_call_ids,
-    collect_response_namespaced_tools, continuation_binding_matches_inbound,
+    collect_response_namespaced_tools, commit_gemini_tool_continuation,
+    continuation_binding_matches_inbound, evaluate_gemini_tool_continuation,
     extract_trailing_tool_result_call_ids, finalize_gemini_tool_continuation,
     lookup_session_last_message_id, normalize_frozen_gemini_preset, record_session_last_message_id,
-    resolve_stable_outbound_epoch_generation, response_history_directives,
+    resolve_stable_outbound_epoch_generation, response_history_directives, short_hash_12,
 };
 
-fn is_craggemini_stateful_tool_mismatch_400(
+fn classify_craggemini_stateful_tool_mismatch_400(
     status: u16,
     code: Option<&str>,
     message: &str,
     raw_error_json: Option<&str>,
-) -> bool {
+) -> Option<&'static str> {
     if status != 400 {
-        return false;
+        return None;
     }
-    let contains_phrase = |raw: &str| {
+    let classify_str = |raw: &str| -> Option<&'static str> {
         let lower = raw.to_ascii_lowercase();
-        lower.contains("unmatched_tool_result")
-            || lower.contains("no matching call in this conversation")
-            || lower.contains("no matching pending tool")
-            || lower.contains("a tool batch requires exactly one result for each tool_use id")
+        if lower.contains("tool results do not belong to the requested conversation") {
+            Some("tool_results_wrong_conversation")
+        } else if lower.contains("unmatched_tool_result") {
+            Some("unmatched_tool_result")
+        } else if lower.contains("no matching call in this conversation") {
+            Some("no_matching_call_in_conversation")
+        } else if lower.contains("no matching pending tool") {
+            Some("no_matching_pending_tool")
+        } else if lower.contains("a tool batch requires exactly one result for each tool_use id") {
+            Some("tool_batch_count_mismatch")
+        } else {
+            None
+        }
     };
-    code.is_some_and(contains_phrase)
-        || contains_phrase(message)
-        || raw_error_json.is_some_and(contains_phrase)
+    classify_str(message)
+        .or_else(|| code.and_then(classify_str))
+        .or_else(|| raw_error_json.and_then(classify_str))
 }
 
 pub use gateway_proto::convert::InboundEndpointKind;
@@ -392,6 +408,49 @@ use gateway_proto::convert::{
 };
 
 pub use crate::craggemini_client::GEMINI_FIRST_BYTE_TIMEOUT_CODE;
+
+/// Honors the documented `x-kin-queue: off` header (PROTOCOL.md) by skipping the
+/// pool-wide wait queue and home busy-wait. Same-session FIFO serialization is
+/// enforced independently in `SchedulerEngine::acquire` and is unaffected.
+pub(super) fn header_disables_pool_queue(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-kin-queue")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| {
+            raw.eq_ignore_ascii_case("off")
+                || raw == "0"
+                || raw.eq_ignore_ascii_case("false")
+                || raw.eq_ignore_ascii_case("none")
+        })
+}
+
+#[cfg(test)]
+mod kin_queue_header_tests {
+    use super::header_disables_pool_queue;
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn recognizes_x_kin_queue_disable_values() {
+        for raw in ["off", "OFF", " Off ", "0", "false", "FALSE", "none"] {
+            let mut h = HeaderMap::new();
+            h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
+            assert!(
+                header_disables_pool_queue(&h),
+                "expected disabled for {raw:?}"
+            );
+        }
+        for raw in ["on", "1", "true", ""] {
+            let mut h = HeaderMap::new();
+            h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
+            assert!(
+                !header_disables_pool_queue(&h),
+                "expected enabled for {raw:?}"
+            );
+        }
+        assert!(!header_disables_pool_queue(&HeaderMap::new()));
+    }
+}
 
 fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcome {
     UnifiedExecutionOutcome::Immediate(write_error_as(
@@ -584,10 +643,12 @@ impl FailoverRunner {
             trailing_tool_result_count,
             has_trailing_tool_results,
             direct_continuation_binding,
+            conflicting_continuation_binding,
             gemini_prefix_seed,
             gemini_owner_scope_str,
             gemini_ban_model,
             gemini_ban_session_id,
+            gemini_system_prefix_key,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -675,6 +736,11 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        let exempt_refusal_writeback = is_auto_mode_classifier
+            || is_verified_client_background(
+                inbound_body_json,
+                facts.client_origin.is_verified_official_cc(),
+            );
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         // Lives until this function returns; streaming tasks keep it through `inflight_token`.
@@ -700,8 +766,6 @@ impl FailoverRunner {
         let pre_dispatch::UnifiedLoopPolicy {
             redaction_enabled,
             native_redactor,
-            mut anthropic_sanitizer_cfg,
-            preserve_thinking_signatures,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -821,6 +885,12 @@ impl FailoverRunner {
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let mut shared_flat_direction: Option<&'static str> = None;
+        // The response side of `claude-translation`, set when the rewritten request promised
+        // a bilingual transcript: the stream task and the non-streaming finaliser append each
+        // block's Chinese segment through it.
+        let mut reply_translation: Option<
+            std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+        > = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && codex_slot_pin.is_none()
@@ -839,27 +909,6 @@ impl FailoverRunner {
         let mut queue_recovered = false;
         let mut gemini_model_capacity_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_truncated_nodes_hit: HashSet<NodeKey> = HashSet::new();
-        // The streaming collector distinguishes socket loss from EOF without a terminal frame.
-        // The buffered collector reports both as upstream_truncated.
-        let mut stop_on_gemini_truncation =
-            |channel, code: &str, key: &NodeKey, diagnostics: &mut AttemptDiagnostics| {
-                if channel != TargetChannel::GeminiCrag
-                    || !matches!(
-                        code,
-                        "upstream_truncated"
-                            | "upstream_truncated_empty"
-                            | "upstream_precommit_disconnect"
-                    )
-                {
-                    return false;
-                }
-                gemini_truncated_nodes_hit.insert(key.clone());
-                diagnostics.error_details.insert(
-                    "truncated_nodes_hit".to_owned(),
-                    Value::from(gemini_truncated_nodes_hit.len()),
-                );
-                gemini_truncated_nodes_hit.len() >= 2
-            };
         // Retry only needs the prior destination. Do not duplicate the entire
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
@@ -935,6 +984,7 @@ impl FailoverRunner {
             has_trailing_tool_results,
             deadline,
         };
+        let no_pool_queue_header = header_disables_pool_queue(&ctx.headers);
         let build_acq_req = |acq_req_ctx: &attempt_prep::AcquireRequestBuildCtx<'_>,
                              attempt_no: u32,
                              excluded: Vec<NodeKey>,
@@ -1038,7 +1088,7 @@ impl FailoverRunner {
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
-                    queue_recovered,
+                    queue_recovered || no_pool_queue_header,
                 );
                 let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
                 match prev_guard
@@ -1103,7 +1153,7 @@ impl FailoverRunner {
                     hard_exclude_nodes.clone(),
                     transient_tried_nodes.clone(),
                     &attempt_model_gated_nodes,
-                    false,
+                    no_pool_queue_header,
                 );
                 let allowed_keys = acq_req.api_key_scope.allowed_node_keys.clone();
                 let keep_home_eligible = eff_cfg.keep_session_home
@@ -1269,12 +1319,6 @@ impl FailoverRunner {
                     )
                 };
             let mut target_channel = initial_target_channel;
-            // If the selected target channel belongs to a platform not enabled in
-            // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
-            if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
-                drop(active_lease);
-                return Ok(UnifiedExecutionOutcome::FallbackToNode);
-            }
             if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
                 && target_channel != TargetChannel::GeminiCrag
             {
@@ -1391,6 +1435,7 @@ impl FailoverRunner {
                         message,
                         intercept,
                         labels,
+                        block_details,
                     } => {
                         self.record_pre_dispatch_block_log(
                             &ctx,
@@ -1411,6 +1456,7 @@ impl FailoverRunner {
                                 total_hops as i32,
                                 labels.as_ref(),
                             )),
+                            block_details.as_ref(),
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
@@ -1570,6 +1616,7 @@ impl FailoverRunner {
                             &rendered,
                             Some(r#"{"kind":"block","by":"foreign_session"}"#),
                             Some((&logged_vm_id, &account_id, total_hops as i32, None)),
+                            None,
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
@@ -1668,6 +1715,17 @@ impl FailoverRunner {
                 shared_flat_direction = direction;
             }
             if shared_flat_opt.is_none() {
+                let mut reply_injection: Option<
+                    std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>,
+                > = None;
+                // The reply side of the plugin outlives this call (the stream task holds
+                // the handle), so the slot's data boundary crosses in an owned form: a
+                // cloned redactor behind an `Arc`.
+                let reply_filter = redaction_enabled.then(|| {
+                    let redactor = native_redactor.clone();
+                    std::sync::Arc::new(move |text: &str| redactor.would_redact(text))
+                        as std::sync::Arc<dyn for<'a> Fn(&'a str) -> bool + Send + Sync>
+                });
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
@@ -1679,10 +1737,35 @@ impl FailoverRunner {
                         translation_scope,
                         &native_redactor,
                         redaction_enabled,
+                        &mut reply_injection,
+                        reply_filter,
                     )
                     .await
                 {
-                    Ok(parsed) => shared_flat_opt = Some(parsed),
+                    Ok(parsed) => {
+                        // 标题、分类器等旁路请求和结构化输出由程序解析，插入展示段会破坏结果；
+                        // 压缩摘要会作为用户消息回来，那里不剥展示段。
+                        let program_read = is_auto_mode_classifier
+                            || is_auxiliary_or_side_call
+                            || ctx
+                                .headers
+                                .get("x-claude-code-request-class")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|class| {
+                                    ["compaction", "auxiliary", "classifier"]
+                                        .iter()
+                                        .any(|c| class.trim().eq_ignore_ascii_case(c))
+                                })
+                            || parsed
+                                .params
+                                .response_format
+                                .as_ref()
+                                .is_some_and(|format| {
+                                    format.get("type").and_then(Value::as_str) != Some("text")
+                                });
+                        reply_translation = reply_injection.filter(|_| !program_read);
+                        shared_flat_opt = Some(parsed);
+                    }
                     Err(attempt_prep::Step2NormalizeAbort::ParseError(e)) => {
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_wire_error_response(inbound_proto, &e),
@@ -1796,6 +1879,9 @@ impl FailoverRunner {
             let mut codex_401_refreshed = false;
             let mut gemini_compact_trim_pass = 0u8;
             let mut gemini_state_mismatch_retry_salt: Option<u8> = None;
+            let mut hop1_account_hash: Option<String> = None;
+            let mut hop1_routed_conv_hash: Option<String> = None;
+            let mut hop1_state_mismatch_error: Option<&'static str> = None;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut thinking_sig_retried = false;
@@ -1828,24 +1914,6 @@ impl FailoverRunner {
                         m.attempt_count = total_hops as u32;
                     });
                 }
-                let retry_budget_exhausted = || {
-                    target_channel == TargetChannel::GeminiCrag
-                        && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
-                            started_at.elapsed().as_millis() as u64,
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_millis() as u64,
-                        )
-                };
-                // Resolve the real failure as terminal before logging a switch or taking
-                // another lease. This deadline only governs retries, never the first dispatch.
-                let retry_deadline = || {
-                    if retry_budget_exhausted() {
-                        Instant::now()
-                    } else {
-                        deadline
-                    }
-                };
                 let mut diagnostics = selection.clone();
                 let mut make_attempt_log = |diagnostics: &AttemptDiagnostics,
                                             upstream_status: Option<i32>,
@@ -1881,8 +1949,32 @@ impl FailoverRunner {
                     self.sticky_rejected_betas_for(account_id.as_str());
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
-                anthropic_sanitizer_cfg.preserve_thinking_signatures =
-                    preserve_thinking_signatures && !thinking_sig_retried;
+                let is_anthropic_target = matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag
+                        | TargetChannel::CcNativeShm
+                        | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                );
+                let cached_anthropic_sanitizer_cfg =
+                    is_anthropic_target.then(|| self.anthropic_sanitizer_config(&routing_snap));
+                static DEFAULT_ANTHROPIC_SANITIZER_CFG: std::sync::LazyLock<
+                    AnthropicSanitizerConfig,
+                > = std::sync::LazyLock::new(AnthropicSanitizerConfig::default);
+                let attempt_anthropic_sanitizer_cfg: std::borrow::Cow<
+                    '_,
+                    AnthropicSanitizerConfig,
+                > = match cached_anthropic_sanitizer_cfg.as_deref() {
+                    Some(cfg) if thinking_sig_retried => {
+                        let mut stripped = cfg.clone();
+                        stripped.preserve_thinking_signatures = false;
+                        stripped.preserve_thinking_signatures_on_switch = false;
+                        stripped.thinking_signature_pool =
+                            gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
+                        std::borrow::Cow::Owned(stripped)
+                    }
+                    Some(cfg) => std::borrow::Cow::Borrowed(cfg),
+                    None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
+                };
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,
@@ -1963,7 +2055,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -2015,6 +2107,11 @@ impl FailoverRunner {
                     attempt_routed_gemini_conv_id,
                     attempt_gemini_lineage_lease,
                     attempt_draft_tool_validation,
+                    gemini_continuation_source,
+                    gemini_lineage_branched,
+                    gemini_fresh_branch_cold_seed,
+                    gemini_trailing_tool_ids_isolated,
+                    gemini_conflicting_conv_id,
                     resolved_cache_ttl,
                 } = match self
                     .prepare_attempt_draft(
@@ -2061,12 +2158,13 @@ impl FailoverRunner {
                             gemini_owner_scope_str: &gemini_owner_scope_str,
                             effective_pre_session_id: &effective_pre_session_id,
                             direct_continuation_binding: &direct_continuation_binding,
+                            conflicting_continuation_binding: &conflicting_continuation_binding,
                             continuation_call_ids: &continuation_call_ids,
                             trailing_tool_result_count,
                             has_trailing_tool_results,
                             turn_binding_is_api_key: turn_binding
                                 .is_some_and(|entry| entry.api_key),
-                            anthropic_sanitizer_cfg: &anthropic_sanitizer_cfg,
+                            anthropic_sanitizer_cfg: attempt_anthropic_sanitizer_cfg.as_ref(),
                             gemini_waf_cfg: &gemini_waf_cfg,
                             native_redactor: &native_redactor,
                         },
@@ -2100,69 +2198,91 @@ impl FailoverRunner {
                     }
                     break 'attempts;
                 }
-                // A switch or prompt preparation can consume the remaining budget. Abort
-                // the unused lease without reporting a transport failure against this node.
-                if total_hops > 1 && retry_budget_exhausted() {
-                    if let Some((guard, _)) = active_lease.take() {
-                        let _ = guard.release_aborted(Some("gemini_retry_budget_exhausted".into()));
-                    }
-                    if hop_in_slot == 1 && last_attempt_failure.is_some() {
-                        break 'attempts;
-                    }
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &CanonicalStreamError {
-                            code: CompactString::const_new("gateway_timeout"),
-                            message: format!(
-                                "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
-                            ),
-                            status: 504,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        },
-                    )));
+                if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                    let lineage_tel = serde_json::json!({
+                        "base_conv_hash": attempt_base_gemini_conv_id.as_deref().map(short_hash_12),
+                        "routed_conv_hash": attempt_routed_gemini_conv_id.as_deref().map(short_hash_12),
+                        "conflicting_conv_hash": gemini_conflicting_conv_id.as_deref().map(short_hash_12),
+                        "continuation_source": gemini_continuation_source,
+                        "lineage_branched": gemini_lineage_branched,
+                        "fresh_branch_cold_seed": gemini_fresh_branch_cold_seed,
+                        "trailing_tool_ids_isolated": gemini_trailing_tool_ids_isolated,
+                        "retry_salt": gemini_state_mismatch_retry_salt,
+                        "slot_switched": sticky_switched,
+                        "session_purified": session_purified,
+                        "sticky_generation": acquired.sticky_generation,
+                        "reset_generation": acquired.reset_generation,
+                        "stable_epoch_generation": stable_epoch_generation,
+                        "tool_validation": attempt_draft_tool_validation.as_str(),
+                        "trailing_tool_result_count": trailing_tool_result_count,
+                        "hop1_account_hash": hop1_account_hash.as_deref(),
+                        "hop1_routed_conv_hash": hop1_routed_conv_hash.as_deref(),
+                        "hop1_state_mismatch_error": hop1_state_mismatch_error,
+                    });
+                    diagnostics
+                        .error_details
+                        .insert("gemini_lineage_telemetry".to_owned(), lineage_tel);
                 }
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 // Handoff is an attempt, before HTTP serialization, I/O and upstream headers.
                 tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
                     ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
                     node = %node.node_key, lease = %acquired.lease_id);
-                let dispatched = match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    self.dispatch_built_attempt_with_sub_key(
-                        &mut diagnostics.hop_request_id,
-                        &ctx,
-                        &parsed_inbound,
-                        &draft,
-                        &slot_ctx,
-                        vm_rec.as_deref(),
-                        codex_response_owner,
-                        ep_rec.as_deref(),
-                        chosen_sub_key.as_ref(),
-                        &eff_cfg,
-                        &routing_snap.raw,
-                        effective_pre_session_id.as_deref(),
-                        acquired.stood_in,
-                        stable_epoch_generation,
-                        log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
-                        resolved_cache_ttl,
-                        &acquired.prompt_policy,
-                        turn_binding,
-                        turn_session.as_deref(),
-                        Some(deadline),
-                        Some(&mut inflight_guard),
-                    ),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(UpstreamStreamError::new(
+                let retry_budget_exhausted = target_channel == TargetChannel::GeminiCrag
+                    && total_hops > 1
+                    && crate::gemini_timeout_scope::gemini_retry_budget_insufficient(
+                        started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64,
+                    );
+                let dispatched = if retry_budget_exhausted {
+                    Err(UpstreamStreamError::new(
                         crate::error::UpstreamTransportKind::Timeout,
                         format!(
-                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
+                            "upstream pre-commit deadline ({eff_deadline_ms}ms) insufficient for Gemini retry"
                         ),
                     )
-                    .into()),
+                    .into())
+                } else {
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        self.dispatch_built_attempt_with_sub_key(
+                            &mut diagnostics.hop_request_id,
+                            &ctx,
+                            &parsed_inbound,
+                            &draft,
+                            &slot_ctx,
+                            vm_rec.as_deref(),
+                            codex_response_owner,
+                            ep_rec.as_deref(),
+                            chosen_sub_key.as_ref(),
+                            &eff_cfg,
+                            &routing_snap.raw,
+                            effective_pre_session_id.as_deref(),
+                            acquired.stood_in,
+                            stable_epoch_generation,
+                            log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
+                            resolved_cache_ttl,
+                            &acquired.prompt_policy,
+                            turn_binding,
+                            turn_session.as_deref(),
+                            Some(deadline),
+                            Some(&mut inflight_guard),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Timeout,
+                            format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
+                            ),
+                        )
+                        .into()),
+                    }
                 };
 
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
@@ -2281,7 +2401,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    retry_deadline(),
+                                    deadline,
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -2513,25 +2633,30 @@ impl FailoverRunner {
                             }
                             let err_msg = e.to_string();
                             let err_lower = err_msg.to_ascii_lowercase();
-                            let (code, error_class) = if err_lower.contains("runtime_queue_full")
+                            let (code, error_class, status) = if err_lower
+                                .contains("runtime_queue_full")
                                 || err_lower.contains("slot_busy")
                                 || err_lower.contains("runtime_queue_timeout")
                             {
                                 (
                                     CompactString::const_new("runtime_queue_full"),
                                     ErrorClass::KernelBusy,
+                                    503,
                                 )
-                            } else if err_lower.contains("timed out")
+                            } else if e.is_timeout()
+                                || err_lower.contains("timed out")
                                 || err_lower.contains("timeout")
                             {
                                 (
                                     CompactString::const_new("upstream_timeout"),
                                     ErrorClass::Timeout,
+                                    504,
                                 )
                             } else {
                                 (
                                     CompactString::const_new("upstream_transport_error"),
                                     ErrorClass::Transport,
+                                    502,
                                 )
                             };
                             let pending = PendingAttemptFailure {
@@ -2539,7 +2664,7 @@ impl FailoverRunner {
                                 canonical: CanonicalStreamError {
                                     code,
                                     message: err_msg,
-                                    status: 502,
+                                    status,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 },
@@ -2573,7 +2698,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -2773,7 +2898,8 @@ impl FailoverRunner {
                                 .get("response")
                                 .and_then(|r| r.get("top_p"))
                                 .is_some_and(|v| !v.is_null());
-                        let is_audio_probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                        let is_audio_probe = crate::codex_degraded::is_internal_probe(
+                            &ctx.api_key,
                             &ctx.headers,
                             facts.session_key.as_deref(),
                         );
@@ -2906,8 +3032,16 @@ impl FailoverRunner {
                     let mut cc_error = None;
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
+                    let mut local_cooldown_sec = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                        ) && up_status == StatusCode::TOO_MANY_REQUESTS
+                        {
+                            local_cooldown_sec = failure_and_retry::crag_local_cooldown_sec(&body);
+                        }
                         crag_local_validation = crag_messages_400
                             && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
@@ -3215,7 +3349,7 @@ impl FailoverRunner {
                         && gemini_state_mismatch_retry_salt.is_none()
                         && attempt_base_gemini_conv_id.is_some()
                         && attempt_draft_tool_validation.is_self_consistent()
-                        && is_craggemini_stateful_tool_mismatch_400(
+                        && let Some(mismatch_tag) = classify_craggemini_stateful_tool_mismatch_400(
                             up_status.as_u16(),
                             None,
                             &err_text,
@@ -3225,17 +3359,29 @@ impl FailoverRunner {
                         if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
                             let conflicted_cid =
                                 attempt_routed_gemini_conv_id.as_deref().unwrap_or(base_cid);
+                            hop1_routed_conv_hash = Some(short_hash_12(conflicted_cid));
                             self.gemini_conversation_lineage().mark_conv_conflicted(
                                 slot_ctx.account_id.as_str(),
                                 base_cid,
                                 conflicted_cid,
                             );
                         }
+                        hop1_account_hash = Some(short_hash_12(slot_ctx.account_id.as_str()));
+                        hop1_state_mismatch_error = Some(mismatch_tag);
                         gemini_state_mismatch_retry_salt = Some(1);
                         tracing::warn!(
                             request_id = %ctx.request_id,
                             env_id = %node.node_id,
                             status = up_status.as_u16(),
+                            hop1_mismatch = mismatch_tag,
+                            continuation_source = gemini_continuation_source,
+                            lineage_branched = gemini_lineage_branched,
+                            trailing_tool_ids_isolated = gemini_trailing_tool_ids_isolated,
+                            slot_switched = sticky_switched,
+                            session_purified = session_purified,
+                            sticky_generation = acquired.sticky_generation,
+                            reset_generation = acquired.reset_generation,
+                            routed_conv_hash = hop1_routed_conv_hash.as_deref().unwrap_or(""),
                             "craggemini returned stateful tool mismatch 400 for self-consistent draft; retrying once on same slot with isolated branch conversation_id"
                         );
                         continue;
@@ -3571,45 +3717,44 @@ impl FailoverRunner {
                         canonical.retryable = true;
                     }
                     let raw_upstream_error_message = canonical.message.clone();
-                    let gem_error_details = (is_gemini_channel
-                        && !log_cfg.is_off()
-                        && up_status == StatusCode::TOO_MANY_REQUESTS)
-                        .then(|| {
-                            gemini_429_flavour_details_json(
-                                &mut diagnostics.error_details,
-                                up_status.as_u16(),
-                                Some(class.reason.as_str()),
-                                &err_text,
-                            )
-                        })
-                        .flatten();
-                    let failure_snapshot = || LastAttemptLogSnapshot {
-                        upstream_error_message: Some(raw_upstream_error_message),
-                        error_details: gem_error_details.clone(),
-                        ..make_post_dispatch_log_snap(
-                            Some(up_status.as_u16() as i32),
-                            extract_upstream_error_type(&err_text),
-                            class.refusal,
+                    let gem_error_details = if is_gemini_channel && !log_cfg.is_off() {
+                        let flavour = (up_status == StatusCode::TOO_MANY_REQUESTS)
+                            .then(|| {
+                                gemini_429_flavour_details_json(
+                                    &mut diagnostics.error_details,
+                                    up_status.as_u16(),
+                                    Some(class.reason.as_str()),
+                                    &err_text,
+                                )
+                            })
+                            .flatten();
+                        merge_gemini_lineage_telemetry_for_error(
+                            &diagnostics.error_details,
+                            flavour,
                         )
+                    } else {
+                        None
                     };
+                    let mut refusal_block_details: Option<String> = None;
 
-                    // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
-                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`),
-                    // and replace client-facing copy with the localized 400/refusal explanation.
+                    // Persist genuine upstream HTTP 400 policy refusals & blockable 400 session
+                    // cooldowns back into the Risk DB (`refusal_device_blocks` /
+                    // `refusal_session_blocks`), and replace client-facing copy with the localized
+                    // 400/refusal explanation. Non-400 statuses never ban sessions/devices.
                     let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
                         && matches!(
                             canonical.code.as_str(),
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
                     let mut replaced_with_400_copy = false;
-                    if matches!(up_status.as_u16(), 400 | 403 | 422)
+                    if up_status.as_u16() == 400
                         && !image_blocked
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !audio_unsupported
                         && !crag_local_validation
                         && !skip_gap_refusal
-                        && !is_auto_mode_classifier
+                        && !exempt_refusal_writeback
                         && let Some(risk_platform) = risk_platform
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -3630,12 +3775,13 @@ impl FailoverRunner {
                         let risk_400_code_override = (target_channel == TargetChannel::GeminiCrag
                             && !is_gemini_compact
                             && attempt_draft_tool_validation.is_self_consistent()
-                            && is_craggemini_stateful_tool_mismatch_400(
+                            && classify_craggemini_stateful_tool_mismatch_400(
                                 up_status.as_u16(),
                                 Some(canonical.code.as_str()),
                                 &err_text,
                                 None,
-                            ))
+                            )
+                            .is_some())
                         .then_some("state_reference_invalid");
                         let effective_risk_code =
                             risk_400_code_override.unwrap_or(canonical.code.as_str());
@@ -3684,9 +3830,11 @@ impl FailoverRunner {
                                         );
                                     }
                                 }
-                                let allow_device_ban = verdict.reason
-                                    != "upstream:reasoning_extraction"
-                                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
+                                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
+                                    None,
+                                    Some(verdict.reason.as_str()),
+                                    recorded_ban.ban().map(|b| b.scope.as_str()),
+                                );
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -3697,6 +3845,10 @@ impl FailoverRunner {
                                     None,
                                     ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
                                     risk_platform,
+                                    gateway_store::canonical_principal_id(
+                                        &RiskPrincipal::for_api_key(&ctx.api_key, None, None, None),
+                                    )
+                                    .to_string(),
                                     deadline,
                                     inflight_token.clone(),
                                 )
@@ -3734,23 +3886,62 @@ impl FailoverRunner {
                                             session_blocked,
                                             device_blocked,
                                         );
-                                    canonical.code = CompactString::const_new("refusal_guard");
-                                    canonical.message = gateway_risk::refusal_copy_for_protocol(
+                                    let final_msg = gateway_risk::refusal_copy_for_protocol(
                                         client_msg,
                                         inbound_proto.as_str(),
                                         &facts.requested_model,
                                     );
+                                    canonical.code =
+                                        CompactString::const_new(if verdict.is_policy_refusal {
+                                            "refusal_guard"
+                                        } else {
+                                            "client_protocol_400_guard"
+                                        });
+                                    canonical.message = if final_msg.trim().is_empty() {
+                                        "Request blocked by the refusal guard.".to_owned()
+                                    } else {
+                                        final_msg
+                                    };
                                     canonical.status = 400;
-                                    if verdict.is_policy_refusal {
-                                        // Never failover/retry a policy refusal (incl. Reasoning Extraction)
-                                        // onto another account.
-                                        canonical.retryable = false;
-                                    }
+                                    canonical.retryable = false;
                                     replaced_with_400_copy = true;
+                                    let ban_scope = if device_blocked {
+                                        "device"
+                                    } else if session_blocked {
+                                        "session"
+                                    } else {
+                                        "upstream"
+                                    };
+                                    let ban_key = recorded_ban.ban().map(|b| b.key.as_str());
+                                    refusal_block_details = Some(
+                                        json!({
+                                            "blocked_by": ban_scope,
+                                            "ban_scope": ban_scope,
+                                            "ban_key": ban_key,
+                                            "ban_reason": verdict.reason,
+                                            "category": verdict.category,
+                                            "is_policy_refusal": verdict.is_policy_refusal,
+                                            "upstream_status": 400,
+                                            "expires_at_ms": expires_at_ms,
+                                        })
+                                        .to_string(),
+                                    );
                                 }
                             }
                         }
                     }
+
+                    let failure_snapshot = || LastAttemptLogSnapshot {
+                        upstream_error_message: Some(raw_upstream_error_message),
+                        error_details: refusal_block_details
+                            .clone()
+                            .or_else(|| gem_error_details.clone()),
+                        ..make_post_dispatch_log_snap(
+                            Some(up_status.as_u16() as i32),
+                            extract_upstream_error_type(&err_text),
+                            class.refusal,
+                        )
+                    };
 
                     let non_2xx_quota_headers = if target_channel == TargetChannel::CodexOAuth {
                         codex_quota
@@ -3773,25 +3964,14 @@ impl FailoverRunner {
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
-                        } else if up_status == StatusCode::FORBIDDEN
-                            && matches!(
-                                target_channel,
-                                TargetChannel::CcNativeCrag
-                                    | TargetChannel::CcNativeShm
-                                    | TargetChannel::GoogleAiPlan
-                            )
-                            && class.error_class == ErrorClass::AuthError
-                            && matches!(
-                                class.reason.as_str(),
-                                "auth_dead" | "google_ai_plan_ineligible"
-                            )
-                            && !crate::quota_headers::is_proxy_edge_403(
-                                &err_text.to_ascii_lowercase(),
-                            )
-                        {
-                            crate::quota_headers::permission_403_code(&err_text)
                         } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
+                        } else if local_cooldown_sec.is_some() {
+                            Some(scheduler_core::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE.into())
+                        } else if class.reason.as_str()
+                            == scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+                        {
+                            Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
                                 scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()
@@ -3799,7 +3979,7 @@ impl FailoverRunner {
                         },
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
-                        retry_after_sec: class.retry_after_sec,
+                        retry_after_sec: local_cooldown_sec.or(class.retry_after_sec),
                         quota_headers: non_2xx_quota_headers,
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| fable_cooldown_scope(class.reason.as_str())),
@@ -3851,7 +4031,7 @@ impl FailoverRunner {
                         has_backup_candidate,
                         &mut account_model_unsupported_nodes,
                         started_at,
-                        retry_deadline(),
+                        deadline,
                         &eff_cfg,
                         &mut home_same_account_retries,
                         &mut active_lease,
@@ -4018,6 +4198,7 @@ impl FailoverRunner {
                     // without lossy round-tripping through `FlatResultCollector`.
                     let native_anthropic_nonstream_eligible = inbound_proto
                         == WireProtocol::Anthropic
+                        && reply_translation.is_none()
                         && matches!(
                             target_channel,
                             TargetChannel::CcNativeCrag
@@ -4094,6 +4275,7 @@ impl FailoverRunner {
                                     .finalize_native_anthropic_non_stream_response(
                                         native,
                                         cancel_state,
+                                        reply_translation.as_ref(),
                                         non_stream_finalize::NativeAnthropicFinalizeArgs {
                                             ctx: &ctx,
                                             parsed_inbound: &parsed_inbound,
@@ -4105,7 +4287,7 @@ impl FailoverRunner {
                                             target_channel,
                                             is_official_aux,
                                             risk_platform: risk_platform
-                                                .filter(|_| !is_auto_mode_classifier),
+                                                .filter(|_| !exempt_refusal_writeback),
                                             attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                             effective_pre_session_id: &effective_pre_session_id,
                                             effective_client_session_id:
@@ -4155,11 +4337,12 @@ impl FailoverRunner {
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                 );
-                                push_pre_commit_auth_dead_telemetry(
+                                push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
                                     Some(hop_started_ms),
+                                    self.claude_auth_dead_hook.get(),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4183,7 +4366,7 @@ impl FailoverRunner {
                                     has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
-                                    retry_deadline(),
+                                    deadline,
                                     &eff_cfg,
                                     &mut home_same_account_retries,
                                     &mut active_lease,
@@ -4293,6 +4476,14 @@ impl FailoverRunner {
                                 }
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
+                            if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                                self.gemini_system_prefix_affinity().record(
+                                    ctx.api_key.id.as_str(),
+                                    canon_model.as_str(),
+                                    sys_fp.as_str(),
+                                    session_id.as_str(),
+                                );
+                            }
                             let rendered = self
                                 .finalize_collected_non_stream_response(
                                     collected,
@@ -4300,6 +4491,7 @@ impl FailoverRunner {
                                     extra_billing,
                                     &mut decoder,
                                     cancel_state,
+                                    reply_translation.as_ref(),
                                     non_stream_finalize::CollectedNonStreamFinalizeArgs {
                                         ctx: &ctx,
                                         response_metadata: response_metadata(target_channel),
@@ -4316,7 +4508,7 @@ impl FailoverRunner {
                                         is_ephemeral_probe,
                                         is_gemini_compact,
                                         risk_platform: risk_platform
-                                            .filter(|_| !is_auto_mode_classifier),
+                                            .filter(|_| !exempt_refusal_writeback),
                                         session_id: &session_id,
                                         attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                         effective_pre_session_id: &effective_pre_session_id,
@@ -4373,28 +4565,42 @@ impl FailoverRunner {
                                 && gemini_state_mismatch_retry_salt.is_none()
                                 && attempt_base_gemini_conv_id.is_some()
                                 && attempt_draft_tool_validation.is_self_consistent()
-                                && is_craggemini_stateful_tool_mismatch_400(
-                                    err.status,
-                                    Some(err.code.as_str()),
-                                    &err.message,
-                                    decoder.gemini_last_error_json(),
-                                )
+                                && let Some(mismatch_tag) =
+                                    classify_craggemini_stateful_tool_mismatch_400(
+                                        err.status,
+                                        Some(err.code.as_str()),
+                                        &err.message,
+                                        decoder.gemini_last_error_json(),
+                                    )
                             {
                                 if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
                                     let conflicted_cid = attempt_routed_gemini_conv_id
                                         .as_deref()
                                         .unwrap_or(base_cid);
+                                    hop1_routed_conv_hash = Some(short_hash_12(conflicted_cid));
                                     self.gemini_conversation_lineage().mark_conv_conflicted(
                                         slot_ctx.account_id.as_str(),
                                         base_cid,
                                         conflicted_cid,
                                     );
                                 }
+                                hop1_account_hash =
+                                    Some(short_hash_12(slot_ctx.account_id.as_str()));
+                                hop1_state_mismatch_error = Some(mismatch_tag);
                                 gemini_state_mismatch_retry_salt = Some(1);
                                 tracing::warn!(
                                     request_id = %ctx.request_id,
                                     env_id = %node.node_id,
                                     status = err.status,
+                                    hop1_mismatch = mismatch_tag,
+                                    continuation_source = gemini_continuation_source,
+                                    lineage_branched = gemini_lineage_branched,
+                                    trailing_tool_ids_isolated = gemini_trailing_tool_ids_isolated,
+                                    slot_switched = sticky_switched,
+                                    session_purified = session_purified,
+                                    sticky_generation = acquired.sticky_generation,
+                                    reset_generation = acquired.reset_generation,
+                                    routed_conv_hash = hop1_routed_conv_hash.as_deref().unwrap_or(""),
                                     "craggemini non-stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
                                 );
                                 continue;
@@ -4469,12 +4675,23 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = stop_on_gemini_truncation(
-                                target_channel,
-                                err.code.as_str(),
-                                &node.node_key,
-                                &mut diagnostics,
-                            );
+                            let mut force_non_retryable = false;
+                            if target_channel == TargetChannel::GeminiCrag
+                                && err.code.as_str() == "upstream_truncated"
+                            {
+                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
+                                diagnostics.error_details.insert(
+                                    "truncated_message".to_owned(),
+                                    Value::String(truncate_utf8(&err.message, 512)),
+                                );
+                                diagnostics.error_details.insert(
+                                    "truncated_nodes_hit".to_owned(),
+                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
+                                );
+                                if gemini_truncated_nodes_hit.len() >= 2 {
+                                    force_non_retryable = true;
+                                }
+                            }
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -4496,24 +4713,32 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 up_stream.abort_gemini_turn_for_failover().await;
                             }
-                            let gem_nonstream_details = (matches!(
+                            let gem_nonstream_details = if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::GoogleAiPlan
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
                             ) && !log_cfg.is_off()
-                                && err.status == 429)
-                                .then(|| {
-                                    gemini_429_flavour_details_json(
-                                        &mut diagnostics.error_details,
-                                        err.status,
-                                        Some(err.code.as_str()),
-                                        decoder
-                                            .gemini_last_error_json()
-                                            .unwrap_or(err.message.as_str()),
-                                    )
-                                })
-                                .flatten();
+                            {
+                                let flavour = (err.status == 429)
+                                    .then(|| {
+                                        gemini_429_flavour_details_json(
+                                            &mut diagnostics.error_details,
+                                            err.status,
+                                            Some(err.code.as_str()),
+                                            decoder
+                                                .gemini_last_error_json()
+                                                .unwrap_or(err.message.as_str()),
+                                        )
+                                    })
+                                    .flatten();
+                                merge_gemini_lineage_telemetry_for_error(
+                                    &diagnostics.error_details,
+                                    flavour,
+                                )
+                            } else {
+                                None
+                            };
                             let mut pending = if let Some(failure) = image_failure {
                                 failure
                             } else if matches!(
@@ -4548,11 +4773,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4578,7 +4804,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4655,6 +4881,7 @@ impl FailoverRunner {
                         processor,
                     }) = response_stream::try_build_raw_sse_processor(
                         response_stream::RawSseFastPathInput {
+                            reply_translation: reply_translation.is_some(),
                             inbound_proto,
                             upstream_is_sse,
                             target_channel,
@@ -4846,6 +5073,8 @@ impl FailoverRunner {
                                                 ErrorClass::RateLimit429
                                                 | ErrorClass::QuotaExhausted => 429,
                                                 ErrorClass::Overloaded529 => 529,
+                                                ErrorClass::Timeout => 504,
+                                                ErrorClass::KernelBusy => 503,
                                                 _ => 502,
                                             },
                                         });
@@ -4923,11 +5152,12 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4951,7 +5181,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -4995,17 +5225,23 @@ impl FailoverRunner {
 
                         if let Some(stream_err) = pre_commit_err {
                             cancel_state.reset_attempt_observed_billing();
+                            let error_class = stream_err.kind.as_error_class();
+                            let status = match error_class {
+                                ErrorClass::Timeout => 504,
+                                ErrorClass::KernelBusy => 503,
+                                _ => 502,
+                            };
                             let canonical = CanonicalStreamError {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
-                                status: 502,
+                                status,
                                 retryable: true,
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
                                 scheduler_signature: None,
                                 canonical,
-                                error_class: stream_err.kind.as_error_class(),
+                                error_class,
                                 retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
@@ -5040,7 +5276,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -5106,6 +5342,14 @@ impl FailoverRunner {
                             ticket.commit(self.auth_store().as_ref()).await;
                         }
                         let _ = lease_guard.commit();
+                        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                            self.gemini_system_prefix_affinity().record(
+                                ctx.api_key.id.as_str(),
+                                canon_model.as_str(),
+                                sys_fp.as_str(),
+                                session_id.as_str(),
+                            );
+                        }
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
                         let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
@@ -5242,7 +5486,7 @@ impl FailoverRunner {
                                 quota_hdrs,
                                 pending_read,
                                 raw_persona_hide,
-                                risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                                risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                                 pre_dispatch,
                                 risk_principal,
                                 inbound_json,
@@ -5307,28 +5551,42 @@ impl FailoverRunner {
                                 && gemini_state_mismatch_retry_salt.is_none()
                                 && attempt_base_gemini_conv_id.is_some()
                                 && attempt_draft_tool_validation.is_self_consistent()
-                                && is_craggemini_stateful_tool_mismatch_400(
-                                    err.status,
-                                    Some(err.code.as_str()),
-                                    &err.message,
-                                    decoder.gemini_last_error_json(),
-                                )
+                                && let Some(mismatch_tag) =
+                                    classify_craggemini_stateful_tool_mismatch_400(
+                                        err.status,
+                                        Some(err.code.as_str()),
+                                        &err.message,
+                                        decoder.gemini_last_error_json(),
+                                    )
                             {
                                 if let Some(base_cid) = attempt_base_gemini_conv_id.as_deref() {
                                     let conflicted_cid = attempt_routed_gemini_conv_id
                                         .as_deref()
                                         .unwrap_or(base_cid);
+                                    hop1_routed_conv_hash = Some(short_hash_12(conflicted_cid));
                                     self.gemini_conversation_lineage().mark_conv_conflicted(
                                         slot_ctx.account_id.as_str(),
                                         base_cid,
                                         conflicted_cid,
                                     );
                                 }
+                                hop1_account_hash =
+                                    Some(short_hash_12(slot_ctx.account_id.as_str()));
+                                hop1_state_mismatch_error = Some(mismatch_tag);
                                 gemini_state_mismatch_retry_salt = Some(1);
                                 tracing::warn!(
                                     request_id = %ctx.request_id,
                                     env_id = %node.node_id,
                                     status = err.status,
+                                    hop1_mismatch = mismatch_tag,
+                                    continuation_source = gemini_continuation_source,
+                                    lineage_branched = gemini_lineage_branched,
+                                    trailing_tool_ids_isolated = gemini_trailing_tool_ids_isolated,
+                                    slot_switched = sticky_switched,
+                                    session_purified = session_purified,
+                                    sticky_generation = acquired.sticky_generation,
+                                    reset_generation = acquired.reset_generation,
+                                    routed_conv_hash = hop1_routed_conv_hash.as_deref().unwrap_or(""),
                                     "craggemini pre-commit stream returned stateful tool mismatch 400; retrying once on same slot with isolated branch conversation_id"
                                 );
                                 continue;
@@ -5403,12 +5661,23 @@ impl FailoverRunner {
                                     ));
                                 }
                             }
-                            let mut force_non_retryable = stop_on_gemini_truncation(
-                                target_channel,
-                                err.code.as_str(),
-                                &node.node_key,
-                                &mut diagnostics,
-                            );
+                            let mut force_non_retryable = false;
+                            if target_channel == TargetChannel::GeminiCrag
+                                && err.code.as_str() == "upstream_truncated"
+                            {
+                                gemini_truncated_nodes_hit.insert(node.node_key.clone());
+                                diagnostics.error_details.insert(
+                                    "truncated_message".to_owned(),
+                                    Value::String(truncate_utf8(&err.message, 512)),
+                                );
+                                diagnostics.error_details.insert(
+                                    "truncated_nodes_hit".to_owned(),
+                                    Value::from(gemini_truncated_nodes_hit.len() as u64),
+                                );
+                                if gemini_truncated_nodes_hit.len() >= 2 {
+                                    force_non_retryable = true;
+                                }
+                            }
                             if target_channel == TargetChannel::GeminiCrag
                                 && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
@@ -5430,24 +5699,32 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 up_stream.abort_gemini_turn_for_failover().await;
                             }
-                            let gem_stream_details = (matches!(
+                            let gem_stream_details = if matches!(
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::GoogleAiPlan
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
                             ) && !log_cfg.is_off()
-                                && err.status == 429)
-                                .then(|| {
-                                    gemini_429_flavour_details_json(
-                                        &mut diagnostics.error_details,
-                                        err.status,
-                                        Some(err.code.as_str()),
-                                        decoder
-                                            .gemini_last_error_json()
-                                            .unwrap_or(err.message.as_str()),
-                                    )
-                                })
-                                .flatten();
+                            {
+                                let flavour = (err.status == 429)
+                                    .then(|| {
+                                        gemini_429_flavour_details_json(
+                                            &mut diagnostics.error_details,
+                                            err.status,
+                                            Some(err.code.as_str()),
+                                            decoder
+                                                .gemini_last_error_json()
+                                                .unwrap_or(err.message.as_str()),
+                                        )
+                                    })
+                                    .flatten();
+                                merge_gemini_lineage_telemetry_for_error(
+                                    &diagnostics.error_details,
+                                    flavour,
+                                )
+                            } else {
+                                None
+                            };
                             // Only a decoded error frame is upstream evidence. A disconnect
                             // or an incomplete stream has no HTTP verdict for the account.
                             if host_model_test
@@ -5505,11 +5782,12 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
+                            push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
                                 Some(hop_started_ms),
+                                self.claude_auth_dead_hook.get(),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5535,7 +5813,7 @@ impl FailoverRunner {
                                 has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
-                                retry_deadline(),
+                                deadline,
                                 &eff_cfg,
                                 &mut home_same_account_retries,
                                 &mut active_lease,
@@ -5597,6 +5875,14 @@ impl FailoverRunner {
                         ticket.commit(self.auth_store().as_ref()).await;
                     }
                     let _ = lease_guard.commit();
+                    if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+                        self.gemini_system_prefix_affinity().record(
+                            ctx.api_key.id.as_str(),
+                            canon_model.as_str(),
+                            sys_fp.as_str(),
+                            session_id.as_str(),
+                        );
+                    }
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");
@@ -5782,6 +6068,7 @@ impl FailoverRunner {
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
+                            reply_injection: reply_translation.take(),
                             stream_inflight,
                             up_stream,
                             inflight_guard,
@@ -5848,7 +6135,7 @@ impl FailoverRunner {
                             history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
-                            risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                            risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                             pre_dispatch,
                             risk_principal,
                             inbound_json,

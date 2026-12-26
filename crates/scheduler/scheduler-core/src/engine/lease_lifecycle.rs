@@ -168,6 +168,7 @@ impl SchedulerEngine {
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
+            daily_image_account_key: slot.daily_image_account_key,
             account_key: slot.account_key,
             is_ephemeral_probe: req.is_ephemeral_probe,
             is_probe_one: slot.is_probe_one,
@@ -304,12 +305,32 @@ impl SchedulerEngine {
     /// bindings, committing daily session reservation, updating O(1) recent-session cache,
     /// and clearing Sink/failures.
     pub fn commit(&self, req: CommitRequest) -> CommitResponse {
-        self.commit_with_hook(req, || {})
+        self.commit_with_hook_and_images(req, None, || {})
     }
 
+    /// Commit a lease while explicitly specifying the actual generated image count
+    /// (`Some(0)` releases the pending image reservation without charging the daily budget).
+    pub fn commit_with_images(
+        &self,
+        lease_id: scheduler_proto::LeaseId,
+        committed_images: Option<u32>,
+    ) -> CommitResponse {
+        self.commit_with_hook_and_images(CommitRequest { lease_id }, committed_images, || {})
+    }
+
+    #[cfg(test)]
     pub(super) fn commit_with_hook(
         &self,
         req: CommitRequest,
+        before_publish: impl FnOnce(),
+    ) -> CommitResponse {
+        self.commit_with_hook_and_images(req, None, before_publish)
+    }
+
+    fn commit_with_hook_and_images(
+        &self,
+        req: CommitRequest,
+        committed_images: Option<u32>,
         before_publish: impl FnOnce(),
     ) -> CommitResponse {
         let now = self.now_ms();
@@ -344,7 +365,10 @@ impl SchedulerEngine {
         }
 
         before_publish();
-        // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
+        // Record first-byte commit on the node without resetting `consecutive_failures`,
+        // `node_cooldown_step`, `sink_seq`, or `last_success_at_ms`; full healthy recovery is
+        // deferred until `release(ReleaseOutcome::Ok)` so half-dead nodes that emit a first byte
+        // and then drop mid-stream cannot stay stuck at step 0 forever.
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
             cleared_cooldown = health::record_healthy_recovery(
@@ -354,7 +378,7 @@ impl SchedulerEngine {
                 lease_snapshot.quota_group.as_deref(),
                 lease_snapshot.is_probe_one,
                 Some(&lease_snapshot.lease_id),
-                Some(&lease_snapshot.lease_id),
+                None,
                 &rt,
                 &self.delta_ring,
                 now,
@@ -362,9 +386,6 @@ impl SchedulerEngine {
         }
         if cleared_cooldown {
             self.try_handoff_for_node(&lease_snapshot.node_key);
-        }
-        if lease_snapshot.is_probe_one {
-            self.clear_pool_probe_timestamp(&lease_snapshot.resolved_pool_id);
         }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 
@@ -394,6 +415,22 @@ impl SchedulerEngine {
                     self.delta_ring.record_daily_session_creation(dto);
                 }
             }
+        }
+
+        if let Some(acc_key) = lease_snapshot.daily_image_account_key.as_ref() {
+            let tz = snap
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
+                .unwrap_or("UTC");
+            self.daily_image_ledger.commit(
+                acc_key,
+                &lease_snapshot.lease_id,
+                committed_images,
+                tz,
+                now,
+            );
         }
 
         if !lease_snapshot.is_ephemeral_probe
@@ -730,6 +767,9 @@ impl SchedulerEngine {
             if let Some(acc_key) = lease.daily_account_key.as_deref() {
                 self.daily_ledger.rollback(acc_key, &lease.lease_id);
             }
+            if let Some(acc_key) = lease.daily_image_account_key.as_deref() {
+                self.daily_image_ledger.rollback(acc_key, &lease.lease_id);
+            }
         }
 
         // Record failed probe timestamp before clearing `probe_in_flight` so concurrent
@@ -806,6 +846,9 @@ impl SchedulerEngine {
             if let Some(acc_key) = lease.daily_account_key.as_deref() {
                 self.daily_ledger.rollback(acc_key, &lease.lease_id);
             }
+            if let Some(acc_key) = lease.daily_image_account_key.as_deref() {
+                self.daily_image_ledger.rollback(acc_key, &lease.lease_id);
+            }
         }
 
         // Step 1: Health / sticky attribution BEFORE triggering handoff so any newly applied
@@ -838,8 +881,15 @@ impl SchedulerEngine {
                     .mode_for_node_type(lease.node_type);
                 let _guard = self.health_tracker.lock_codex(&lease.node_key);
                 if self.uses_gemini_model_test(&lease.node_key) {
-                    self.health_tracker
-                        .reset_host_403_strikes(&lease.node_key, now);
+                    // Reset consecutive non-edge 403 strike counter on GeminiHost without
+                    // validating an untested account.
+                    let _ = self.health_tracker.observe_inference_success(
+                        lease.node_type,
+                        &lease.node_key,
+                        &snap.raw,
+                        &self.delta_ring,
+                        now,
+                    );
                 } else if mode != CredentialHealthMode::Off
                     && self
                         .health_tracker
@@ -890,7 +940,12 @@ impl SchedulerEngine {
                 .is_some_and(|f| self.is_stale_rotation_credential_rejection(&lease, f, now));
             let node_fault = outcome == ReleaseOutcome::Error
                 && !stale_rotation_401
-                && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
+                && failure.is_some_and(|f| {
+                    // A slot that is only parked or in C-class soft backoff keeps its sticky pins.
+                    !health::is_request_scoped_failure(lease.node_type, f)
+                        && !health::is_c_class_soft_backoff_failure(lease.node_type, f)
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
+                });
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -908,11 +963,15 @@ impl SchedulerEngine {
                     let failure_snap = self.config.load();
                     let verdict =
                         self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
+                    let is_c_class_soft =
+                        health::is_c_class_soft_backoff_failure(lease.node_type, f);
                     // R7: only failures attributed to the node count against its quality
-                    // (request faults and cross-node poison requests do not).
+                    // (request faults, C-class soft backoff, and cross-node poison requests do not).
                     if matches!(verdict, FailureVerdict::Recorded)
                         && !stale_rotation_401
                         && !health::is_request_scoped_failure(lease.node_type, f)
+                        && !is_c_class_soft
+                        && !health::is_kernel_local_cooldown(lease.node_type, f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }

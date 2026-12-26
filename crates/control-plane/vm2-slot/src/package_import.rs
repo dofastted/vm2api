@@ -103,7 +103,24 @@ fn truthy(v: Option<&JsValue>) -> bool {
 // ---------------------------------------------------------------------------
 // sub2apiAccountToOauth
 
+fn explicit_import_source(candidates: &[Option<&JsValue>]) -> Option<String> {
+    for c in candidates {
+        let Some(v) = c else { continue };
+        if !v.truthy() {
+            continue;
+        }
+        let raw = v.to_js_string();
+        let s = js_trim(&raw);
+        if !s.is_empty() {
+            return Some(s.chars().take(64).collect());
+        }
+    }
+    None
+}
+
 /// `sub2apiAccountToOauth(doc, existing)` for the package credential.
+/// Preserves an explicit `load_source` / `source` when provided, falling back to
+/// `"sub2api-account-export"` only when no explicit source is present.
 pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     // unwrapClaudeDoc
     let (root, pkg_account): (JsObject, Option<JsObject>) =
@@ -186,6 +203,19 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     ])
     .filter(|v| v.truthy())
     .cloned();
+    let source = explicit_import_source(&[
+        cred.get("load_source"),
+        cred.get("source"),
+        account.get("load_source"),
+        account.get("source"),
+        extra.get("load_source"),
+        extra.get("source"),
+        meta.get("load_source"),
+        meta.get("source"),
+        root.get("load_source"),
+        root.get("source"),
+    ])
+    .unwrap_or_else(|| "sub2api-account-export".to_string());
     let mut input = cred.clone();
     input.set("email", email.unwrap_or(JsValue::Null));
     input.set("account_uuid", acct.unwrap_or(JsValue::Null));
@@ -196,7 +226,7 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     if let Some(r) = rlt {
         input.set("rate_limit_tier", r);
     }
-    input.set("source", "sub2api-account-export");
+    input.set("source", source.as_str());
     let n = obj_from_serde(
         &normalize_oauth(&to_serde(&JsValue::Object(input)), now_ms)
             .as_object()
@@ -249,7 +279,7 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     out.set("type", mode);
     out.set("mode", mode);
     out.set("scopes", JsValue::Array(scopes));
-    out.set("source", "sub2api-account-export");
+    out.set("source", source.as_str());
     let scheme_raw = or(&[
         extra.get("anthropic_apikey_auth_scheme"),
         extra.get("auth_scheme"),
@@ -664,7 +694,7 @@ fn parse_quota(raw: Option<&JsValue>) -> Result<JsValue, PkgError> {
         let kind = match k {
             "limit_5h" | "limit_7d" => "ratio",
             "block_on_5h" | "block_on_7d" | "weekly_split" => "bool",
-            "daily_session_limit" => "int",
+            "daily_session_limit" | "daily_image_limit" => "int",
             _ => {
                 return Err(fail(
                     "invalid_package",
@@ -2817,6 +2847,19 @@ impl PackageCommit<'_> {
         } else {
             None
         };
+        // Under the slot lock: a sign-in that was finishing while this import waited counts too.
+        if !create
+            && let Ok(Some(target)) = self.store.read(&id)
+            && crate::siwc::holds_credential(&slot_dir, &target)
+        {
+            return Err(PkgError {
+                status: 409,
+                ..fail(
+                    "siwc_credential_present",
+                    "该槽已用 SIWC 上号，请先清除凭证",
+                )
+            });
+        }
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
@@ -4080,6 +4123,79 @@ mod codex_credential_writer_tests {
         (out, cred_path, record, creds)
     }
 
+    /// Signs the slot in while the import waits for the slot lock.
+    struct SignInDuringLock(Option<PathBuf>);
+    impl PackageCredentials for SignInDuringLock {
+        fn lock_codex(&self, _: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
+            if let Some(file) = &self.0 {
+                fs::write(file, "{}").unwrap();
+            }
+            Ok(None)
+        }
+        fn write(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &serde_json::Value,
+            _: &WriteOptions,
+            _: bool,
+        ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+            unreachable!("the import is refused first")
+        }
+    }
+
+    /// `NoExit` and the credential writer panic when touched: the refusal comes before any effect.
+    #[test]
+    fn a_package_never_replaces_a_slot_signed_in_with_chatgpt() {
+        for during_lock in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "vm2-slot-pkg-siwc-{}",
+                crate::lifecycle::power::uuid_v4()
+            ));
+            let root_str = root.to_string_lossy().to_string();
+            let slot_dir = root.join("vms").join("vm-c-01");
+            fs::create_dir_all(&slot_dir).unwrap();
+            let store = crate::vm_file::VmStore::new(
+                root_str.clone(),
+                std::sync::Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            );
+            let mut codex = JsObject::new();
+            if !during_lock {
+                codex.set("siwc", JsObject::new().with("subject", "user-1"));
+            }
+            let record = JsObject::new()
+                .with("id", "vm-c-01")
+                .with("platform", "openai")
+                .with("codex", codex);
+            store.write("vm-c-01", &record).unwrap();
+            let before = store.read("vm-c-01").unwrap();
+            let source = JsObject::new()
+                .with("id", "vm-c-09")
+                .with("platform", "openai");
+            let pkg = crate::package::build_vm_package(&source, None, None, None, None, 0);
+            let mut spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
+            spec.credential = Some(codex_cred());
+            let file = slot_dir.join(crate::siwc::CREDENTIAL_FILE);
+            let err = PackageCommit {
+                project_root: &root_str,
+                store: &store,
+                exit: &NoExit,
+                identity: &NoIdentity,
+                credentials: &SignInDuringLock(during_lock.then_some(file)),
+                now_ms: 1_700_000_000_000,
+            }
+            .commit(&spec, Some("vm-c-01"), &CommitOpts::default(), &|_| true)
+            .expect_err("refused");
+            assert_eq!(
+                (err.status, err.code.as_str()),
+                (409, "siwc_credential_present")
+            );
+            assert_eq!(store.read("vm-c-01").unwrap(), before);
+            assert!(!slot_dir.join("codex-credentials.json").exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     #[test]
     fn package_starts_new_codex_generation() {
         for shared in [true, false] {
@@ -4761,5 +4877,43 @@ mod computer_system_import_tests {
         assert!(!out.unwrap().vm.contains_key("computer_source"));
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn sub2api_account_to_oauth_preserves_explicit_source_and_falls_back() {
+        let mut cred = JsObject::new();
+        cred.set("access_token", "sk-ant-oat01-explicit");
+        cred.set("refresh_token", "sk-ant-ort01-explicit");
+        cred.set("source", "afo-second-link");
+        let mut doc = JsObject::new();
+        doc.set("credentials", JsValue::Object(cred));
+        let out = sub2api_account_to_oauth(&doc, 1_700_000_000_000);
+        assert_eq!(
+            out.get("source").and_then(JsValue::as_str),
+            Some("afo-second-link")
+        );
+
+        let mut cred_ls = JsObject::new();
+        cred_ls.set("access_token", "sk-ant-oat01-ls");
+        cred_ls.set("refresh_token", "sk-ant-ort01-ls");
+        cred_ls.set("load_source", "afo-second-token");
+        let mut doc_ls = JsObject::new();
+        doc_ls.set("credentials", JsValue::Object(cred_ls));
+        let out_ls = sub2api_account_to_oauth(&doc_ls, 1_700_000_000_000);
+        assert_eq!(
+            out_ls.get("source").and_then(JsValue::as_str),
+            Some("afo-second-token")
+        );
+
+        let mut cred_def = JsObject::new();
+        cred_def.set("access_token", "sk-ant-oat01-def");
+        cred_def.set("refresh_token", "sk-ant-ort01-def");
+        let mut doc_def = JsObject::new();
+        doc_def.set("credentials", JsValue::Object(cred_def));
+        let out_def = sub2api_account_to_oauth(&doc_def, 1_700_000_000_000);
+        assert_eq!(
+            out_def.get("source").and_then(JsValue::as_str),
+            Some("sub2api-account-export")
+        );
     }
 }

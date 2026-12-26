@@ -371,7 +371,7 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                 <p className='text-xs text-muted-foreground'>无入围候选节点</p>
               ) : (
                 <div className='rounded-lg border'>
-                  <Table>
+                  <Table className='m-cards'>
                     <TableCaption className='sr-only'>
                       模拟决策入围排序列表
                     </TableCaption>
@@ -394,10 +394,16 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                           key={row.node_key}
                           className={cn(row.selected && 'bg-primary/5')}
                         >
-                          <TableCell className='font-mono text-xs'>
+                          <TableCell
+                            data-label='名次'
+                            className='font-mono text-xs'
+                          >
                             {idx + 1}
                           </TableCell>
-                          <TableCell className='font-mono text-xs'>
+                          <TableCell
+                            data-m='head'
+                            className='font-mono text-xs'
+                          >
                             {row.name || row.node_key}
                             {row.selected ? (
                               <Badge
@@ -408,16 +414,19 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                               </Badge>
                             ) : null}
                           </TableCell>
-                          <TableCell className='text-xs'>
+                          <TableCell data-m='end' className='text-xs'>
                             {row.member_role || 'active'}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='有效等级'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             T{row.effective_weight_tier ?? '—'}
                             {row.sub_weight != null
                               ? ` · W${row.sub_weight}`
                               : ''}
                           </TableCell>
-                          <TableCell className='text-xs'>
+                          <TableCell data-label='健康子桶' className='text-xs'>
                             {row.restricted
                               ? `受限（${
                                   row.restrict_reasons?.length
@@ -434,13 +443,19 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                                     ? '429 下沉'
                                     : '—'}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='并发 / 负载'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {row.inflight ?? 0}/{row.max_concurrency ?? '—'}
                             {row.load_ratio_bps != null
                               ? ` (${(row.load_ratio_bps / 100).toFixed(0)}%)`
                               : ''}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='429 Sink'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {row.sink_seq || 0}
                           </TableCell>
                         </TableRow>
@@ -562,7 +577,7 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
         ) : null}
 
         {events.length === 0 ? (
-          <div className='flex items-center justify-center gap-2 rounded-lg border border-dashed py-8 text-xs text-muted-foreground'>
+          <div className='flex items-center justify-center gap-2 rounded-lg border border-dashed py-8 text-xs text-muted-foreground max-md:flex-wrap max-md:px-4'>
             <Activity className='size-4 opacity-50' />
             等待 <code className='font-mono'>
               /api/panel/scheduler/events
@@ -576,7 +591,7 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
             aria-label='实时路由决策流'
             className='max-h-80 overflow-y-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
           >
-            <Table>
+            <Table className='m-cards'>
               <TableCaption className='sr-only'>
                 实时路由决策流事件
               </TableCaption>
@@ -599,10 +614,13 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                   const ts = ev.ts ? new Date(ev.ts).toLocaleTimeString() : '—'
                   return (
                     <TableRow key={ev.cursor || ev.id || `${idx}`}>
-                      <TableCell className='font-mono text-[11px] text-muted-foreground tabular-nums'>
+                      <TableCell
+                        data-m='head'
+                        className='font-mono text-[11px] text-muted-foreground tabular-nums'
+                      >
                         {ts}
                       </TableCell>
-                      <TableCell>
+                      <TableCell data-m='end'>
                         <Badge
                           variant='outline'
                           className='font-mono text-[10px]'
@@ -610,7 +628,11 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                           {ev.type || 'route'}
                         </Badge>
                       </TableCell>
-                      <TableCell className='font-mono text-xs'>
+                      <TableCell
+                        data-m='full'
+                        data-label='节点 / 模型'
+                        className='font-mono text-xs'
+                      >
                         {ev.node_key || '—'}
                         {ev.model ? (
                           <span className='ml-1.5 text-muted-foreground'>
@@ -618,10 +640,18 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                           </span>
                         ) : null}
                       </TableCell>
-                      <TableCell className='text-xs'>
+                      <TableCell
+                        data-label='粘性 / 结果'
+                        data-half
+                        className='text-xs'
+                      >
                         {aff ? aff.label : ev.outcome || ev.message || '—'}
                       </TableCell>
-                      <TableCell className='text-right font-mono text-xs tabular-nums'>
+                      <TableCell
+                        data-label='排队耗时'
+                        data-half
+                        className='text-right font-mono text-xs tabular-nums'
+                      >
                         {ev.wait_ms != null ? `${ev.wait_ms}ms` : '—'}
                       </TableCell>
                     </TableRow>

@@ -61,6 +61,13 @@ fn init_logging(args: &DaemonArgs) {
 
 #[tokio::main]
 async fn main() {
+    // A separate mode with its own `-config`: dispatch before the proxy's parser and logging.
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "slot-gate") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(proxy_daemon::slot_gate::run(&rest).await);
+    }
+
     let args = match DaemonArgs::parse_from_env_args() {
         Ok(CliAction::PrintVersion) => {
             println!("{}", version_text());

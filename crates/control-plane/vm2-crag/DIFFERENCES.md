@@ -90,7 +90,7 @@ against itself).
 and Docker answering a named 404 or "exited with restart=no" (`inventory.rs`, vm2-panel `p8/wiring.rs`), so an
 unreachable dockerd never counts. Audit 12-12 (待拍板 b) flagged that the literal iron rule says "only after a confirmed
 destroy"; decided 12-12: keep Node's behaviour, do not change. A reclaimed slot gets a seat again on its next start
-(or `slot_limit_reached` when none is free).
+(or `slot_limit_reached` when none is free). Superseded in part by C-17: the seat no longer waits for that other slot.
 
 **C-15 (CRAGFIX 12-12, Node behaviour restored) An admitted start re-enters its own admission.**
 `vm/slot-runtime-admission.mjs:14-29` `withCragRuntimeAdmission` keeps an AsyncLocalStorage
@@ -127,6 +127,24 @@ The projection queue releases its pending count when a caller is cancelled.
 `status()` lists `kvm_sync_pending: [{ vm_id, state, code }]`
 (shown on the subscription page), and the per-slot `crag-license` answer carries `guest_sync`
 beside the unchanged host-side license. Tests: `shop::jobs::tests` (4), `kvm::tests` step 7.
+
+**C-17 (owner's decision, 2026-12) Seats follow the slots without anyone opening the panel.** Node
+kept the seat of a stopped slot until another start needed it, bound seats only on a start, and
+marked a direct-credit order active even when fetching the rights failed. Rust (`subscription/seats.rs`,
+`shop` credit sync):
+- a CRAG slot stopped through the panel gives its H2 seat back at once (`release_stopped_seat`,
+  after the record says `stopped` and the stop is confirmed; starts are held off meanwhile). The
+  15 s job `crag_subscription_seats` does the same for slots stopped otherwise, and finishes a
+  release the Authority did not answer. `private/released-seats.json` lists these slots: they held a
+  seat, so any start of them may take a free one again;
+- new or renewed rights go to running CRAG slots without a valid license, longest running first.
+  A `cli-node` slot is never bound, released or switched;
+- the kernel switch away from CRAG stops a running slot before it releases the seat
+  (it failed with `crag_subscription_stop_unconfirmed` before);
+- an unpinned direct-credit order is followed by the 3 s job `crag_shop_credit_sync` and is active
+  only after `sync_credit` stored the Authority's answer. The order does not say which revision
+  credited it, so an answer without the new purchase cannot be told apart.
+Tests: `subscription::seats::tests`, `shop::jobs::tests`, vm2-slot `slot_maintain`.
 
 ## Not ported here (where it lives instead)
 - Cluster (`node_id`) slots: `publishClusterSubscription` (cluster/crag-subscription-files.mjs),

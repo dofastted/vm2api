@@ -21,6 +21,16 @@ export type DraftMessage = {
   theme: 'light' | 'dark'
   edit: boolean
   seq?: number
+  /** 父页能处理的扩展消息。旧编辑器不带这个字段，此时不显示对应控件。 */
+  caps?: string[]
+}
+
+/** 画布声明的能力，也是判断父页能力时用的键。 */
+export const previewCaps = ['layout-1', 'reorder-1', 'product-1'] as const
+export type PreviewCap = (typeof previewCaps)[number]
+
+export function parentSupports(message: DraftMessage, cap: PreviewCap) {
+  return message.caps?.includes(cap) === true
 }
 
 export type PreviewEdit =
@@ -36,12 +46,20 @@ export type PreviewEdit =
       field: 'name' | 'description'
       value: string
     }
-  // 推荐角标文案走 edit 通道而不是 layout 通道：父页的 crag-preview:layout
-  // 只认 plan_columns / orders_position / featured_sku，其余 key 一律丢弃，
-  // featured_label 在它的 crag-preview:edit 分支里以 target:'layout' 处理，
-  // 且父页未设推荐位时会拒收。画布目前不做列数/密度/位置/推荐位控件，
-  // 所以没有往 crag-preview:layout 发消息的路径。
+  // 角标文案走 edit 通道：父页的 crag-preview:layout 只认下面 PreviewLayout 的三个键，
+  // featured_label 由它的 crag-preview:edit 分支按 target:'layout' 处理。
   | { target: 'layout'; key: 'featured_label'; value: string }
+
+export type PreviewLayout =
+  | { key: 'plan_columns'; value: 1 | 2 | 3 }
+  | { key: 'orders_position'; value: 'below' | 'side' }
+  | { key: 'featured_sku'; value: string | null }
+
+/** before 为 null 表示移到最后一个上架套餐之后。 */
+export type PreviewReorder = { sku: string; before: string | null }
+
+export type PreviewFocus =
+  { sku: string; field?: 'price' } | { target: 'layout' }
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -154,7 +172,13 @@ export function parseDraftMessage(data: unknown): DraftMessage | null {
       data.product !== 'craggemini') ||
     typeof data.edit !== 'boolean' ||
     (data.seq !== undefined && !integer(data.seq)) ||
-    (data.selected != null && !text(data.selected, 128))
+    (data.selected != null && !text(data.selected, 128)) ||
+    (data.caps !== undefined &&
+      !(
+        Array.isArray(data.caps) &&
+        data.caps.length <= 32 &&
+        data.caps.every((cap) => text(cap, 64))
+      ))
   )
     return null
   return data as DraftMessage

@@ -166,6 +166,12 @@ pub trait SlotRuntime: Send + Sync {
     /// subscription (delete, traits reset) so its H2 seat is reclaimed after a
     /// confirmed destroy; keep-mode reset passes none.
     fn destroy<'a>(&'a self, vm: &'a JsObject, reclaim_seat: bool) -> BoxFut<'a, Destroy>;
+    /// The slot was stopped on request and is recorded `stopped`: give its CRAG host-subscription
+    /// seat back. A failure is left to the subscription's own pass; the stop stands.
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        let _ = vm;
+        Box::pin(async {})
+    }
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis>;
     /// `seedFreshCliHome(projectRoot, vm, runtimeOptions)`: seed files and the
     /// resolved kernel payload of a rebuilt home.

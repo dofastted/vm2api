@@ -5,6 +5,7 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
+  ACCOUNT_KEYS,
   GEMINI_CONFIG_KEY,
   GOOGLE_AI_PLAN_STATUS_KEY,
   backupConfigQueryOptions,
@@ -150,8 +151,11 @@ export function useSettingsSave({
     }
     for (const path of paths) {
       const kind = requestKind(path)
-      if (kind !== 'routing' && kind !== 'capacity')
-        keys.push(...OWN_KEYS[kind])
+      keys.push(
+        ...(kind === 'routing' || kind === 'capacity'
+          ? ACCOUNT_KEYS
+          : OWN_KEYS[kind])
+      )
     }
     return Promise.all(
       keys.map((queryKey) => qc.invalidateQueries({ queryKey }))

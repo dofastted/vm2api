@@ -68,7 +68,7 @@ export function HealthDonut({
         y={47}
         textAnchor='middle'
         dominantBaseline='central'
-        className='fill-muted-foreground'
+        className='fill-muted-foreground max-md:text-[9.5px]!'
         style={{ fontSize: 8.5 }}
       >
         {label}
@@ -130,7 +130,7 @@ export function HealthLegend({ buckets }: { buckets: HealthBuckets }) {
           key={s.key}
           className={cn(
             'flex items-center gap-1.5 text-[11.5px] text-muted-foreground',
-            buckets[s.key] === 0 && 'opacity-40'
+            buckets[s.key] === 0 && 'opacity-40 max-md:opacity-100'
           )}
         >
           <span

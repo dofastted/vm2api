@@ -47,7 +47,6 @@ async fn run_inbound_gate(
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -348,7 +347,6 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
             api_key: managed_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -380,7 +378,6 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
         api_key: master_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let ct_master = runner
         .execute_unified(count_request("req_ct_master"))
@@ -427,7 +424,6 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
             api_key: master_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -467,7 +463,6 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
             api_key: master_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -616,7 +611,6 @@ fn count_tokens_request(id: &str) -> UnifiedRequestContext {
         api_key: managed_key,
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 

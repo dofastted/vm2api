@@ -29,6 +29,13 @@ pub struct IndexedSnapshot {
 }
 
 impl IndexedSnapshot {
+    /// Time zone whose midnight resets the daily gates.
+    pub(crate) fn daily_reset_timezone(&self) -> &str {
+        self.raw.anthropic_quota.as_ref().map_or("UTC", |q| {
+            q.quota.daily_session_gate.reset_timezone.as_str()
+        })
+    }
+
     pub fn from_config(raw: ConfigSnapshot) -> Self {
         let empty = DashMap::new();
         Self::from_config_with_nodes(raw, &empty)

@@ -392,6 +392,16 @@ pub trait RiskDataStore: Send + Sync {
         Ok(false)
     }
 
+    /// Delete a `refusal_session_blocks` row associated with a false-positive refusal.
+    async fn remove_refusal_session_block(&self, _session_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Delete a `policy_device_cooldowns` row associated with a false-positive refusal.
+    async fn remove_policy_device_cooldown(&self, _device_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     /// Whether an unexpired `refusal_guards` row exists under `fingerprint`. A store that cannot
     /// tell answers yes, so that nothing of someone else's gets deleted.
     async fn has_live_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {

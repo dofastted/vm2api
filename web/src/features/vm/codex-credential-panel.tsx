@@ -13,12 +13,14 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { SiwcPanel } from '@/features/vm/siwc-panel'
 
-type CodexImportMode = 'oauth' | 'json'
+type CodexImportMode = 'oauth' | 'json' | 'siwc'
 
 const MODES: { id: CodexImportMode; label: string }[] = [
   { id: 'oauth', label: 'OAuth' },
   { id: 'json', label: '账号文件' },
+  { id: 'siwc', label: 'SIWC' },
 ]
 
 type Link = {
@@ -99,7 +101,9 @@ export function CodexCredentialPanel({
 }) {
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
-  const [mode, setMode] = useState<CodexImportMode>('oauth')
+  const [picked, setMode] = useState<CodexImportMode>('oauth')
+  // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
+  const mode = vm.siwc ? 'siwc' : picked
   const [text, setText] = useState('')
   const [code, setCode] = useState('')
   const [link, setLink] = useState<Link>(EMPTY_LINK)
@@ -241,12 +245,20 @@ export function CodexCredentialPanel({
 
   return (
     <div className='space-y-3'>
-      <Hint>
-        对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
-        sessionKey、Setup Token 或 Console Key。一槽一号。
-      </Hint>
-      <Seg value={mode} onChange={setMode} disabled={busy} />
-      {mode === 'oauth' ? (
+      {vm.siwc ? (
+        <Hint>换用 OAuth 或账号文件前，请先清除凭证。</Hint>
+      ) : (
+        <>
+          <Hint>
+            对齐 Codex Desktop：OAuth 授权或账号文件（auth.json）。不要用 Claude
+            sessionKey、Setup Token 或 Console Key。一槽一号。
+          </Hint>
+          <Seg value={mode} onChange={setMode} disabled={busy} />
+        </>
+      )}
+      {mode === 'siwc' ? (
+        <SiwcPanel vm={vm} onCommitted={onCommitted} />
+      ) : mode === 'oauth' ? (
         linkReady ? (
           <div className='space-y-2'>
             <div className='flex flex-wrap items-center gap-2'>

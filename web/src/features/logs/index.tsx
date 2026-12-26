@@ -626,6 +626,7 @@ export function LogsPage() {
           type='button'
           size='sm'
           variant='outline'
+          className='max-md:min-h-11'
           onClick={() => void stats.refetch()}
         >
           重试

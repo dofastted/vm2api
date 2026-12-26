@@ -16,9 +16,12 @@
 //! plane's own `/v1/messages` entry with the master key, pinned to the slot).
 
 pub mod cron;
+pub mod dubias_fingerprint;
+pub mod dubias_scorer;
 pub mod health_probe;
 pub mod js;
 pub mod openai_degraded;
+pub mod pelican_bicycle;
 pub mod test_chat;
 pub mod test_schedule;
 pub mod warmup;

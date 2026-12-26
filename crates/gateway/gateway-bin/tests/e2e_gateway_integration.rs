@@ -2,14 +2,15 @@ mod e2e_gateway;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate() {
-    e2e_gateway::dataplane_and_waves::wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate().await;
+async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs() {
+    e2e_gateway::dataplane_and_waves::wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
+        .await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn real_kin_gateway_binary_uds_and_bluegreen_signals() {
-    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_uds_and_bluegreen_signals().await;
+async fn real_kin_gateway_binary_bluegreen_signals() {
+    e2e_gateway::dataplane_and_waves::real_kin_gateway_binary_bluegreen_signals().await;
 }
 
 #[cfg(unix)]
@@ -196,6 +197,12 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
 #[tokio::test]
 async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_relay_e2e() {
     e2e_gateway::ws_and_realtime::codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_relay_e2e().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_media_rows_charges_and_request_holds_e2e() {
+    e2e_gateway::ws_and_realtime::codex_media_rows_charges_and_request_holds_e2e().await;
 }
 
 #[cfg(unix)]

@@ -252,9 +252,8 @@ pub struct HostNodeBootEnv {
     pub remote_grant: Option<RemoteGrantFn>,
     /// Node guest licence publication, shared with admission and resync.
     pub node_kvm: Arc<NodeKvmLicensePublisher>,
-    /// `resolveEgressBin({ cluster: true })` (Go `kin-egress` or `kin-proxy`).
+    /// `resolveEgressBin({ cluster: true })` (`kin-proxy` or a custom program).
     pub egress_bin: PathBuf,
-    pub egress_go: bool,
     pub pool_config: Option<vm2_slot::jscompat_local::json::JsObject>,
     pub ipv6: bool,
     pub allow_tcg: bool,
@@ -382,9 +381,6 @@ impl NodeBootEnv for HostNodeBootEnv {
     /// never deletes, the mount is read-only and nothing executes it.
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)> {
         vec![("kin-egress".into(), std::fs::read(&self.egress_bin).ok())]
-    }
-    fn egress_engine_go(&self) -> bool {
-        self.egress_go
     }
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         self.pool_config.clone()
@@ -710,7 +706,6 @@ mod tests {
             remote_grant: None,
             node_kvm,
             egress_bin: root.join("bin/kin-egress"),
-            egress_go: false,
             pool_config: None,
             ipv6: false,
             allow_tcg: false,

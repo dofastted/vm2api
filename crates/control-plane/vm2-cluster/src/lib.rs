@@ -67,8 +67,8 @@
 //!   `jobs.job(..)`; node edit's busy check → `jobs.build_running(id)`. On a node link turning
 //!   `ready` (`ManagerHooks::link_state`) spawn `Warmer::warm(&ManagerWarmHost { .. }, id,
 //!   &catalog_kernels())`.
-//! - Direct gateway: `mgr.set_gate_bin(path)` (`KIN_CLUSTER_GATE_BIN` / `<project>/bin` /
-//!   `<project>/image-bin`); `ManagerHooks::handover_overlap` = `isOverlap()`; at
+//! - Direct gateway: the program is [`gate::resolve_gate_bin`] (`mgr.set_gate_bin(path)`
+//!   overrides it); `ManagerHooks::handover_overlap` = `isOverlap()`; at
 //!   `markExclusive` call `mgr.run_deferred_gates()`; after a deploy `mgr.refresh_gates(&[])`.
 //! - Node edit (P7): `PATCH /cluster/nodes/:id` → `mgr.update(id, body)`; `POST
 //!   …/probe-update` → `mgr.probe_update(id, body)`; `ManagerHooks::vm_records_on_node` and

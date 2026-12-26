@@ -247,7 +247,7 @@ export function ModelDisplayWithRedirect({
               data-codex-degraded='true'
               className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-800 dark:text-amber-300'
             >
-              降级
+              降级信号
             </Badge>
           </TooltipButton>
         ) : null}

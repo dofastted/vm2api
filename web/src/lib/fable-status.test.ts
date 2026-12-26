@@ -55,6 +55,13 @@ describe('Fable quota readings', () => {
       fable_max: 4,
     })
     expect(info).toMatchObject({ inf: 7, max: 12, title: '账号 7/12' })
+    expect(
+      concInfo({
+        inflight: 7,
+        max_concurrency: 12,
+        effective_max_concurrency: 10,
+      })
+    ).toMatchObject({ inf: 7, max: 10, title: '账号 7/10' })
   })
 
   it('shows 无额度 instead of 未探测 while upstream wants usage credits', () => {

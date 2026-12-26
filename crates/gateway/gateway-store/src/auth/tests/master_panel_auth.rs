@@ -163,7 +163,7 @@ async fn master_key_and_panel_session_auth_parity() {
             .is_none()
     );
 
-    // 3) Full async authenticate_api_key against live PG (when TEST_PG_URL is set)
+    // 3) Full async authenticate_api_key against live PG (when VM2API_TEST_PG_URL is set)
     if pg.is_some() {
         let panel_admin = auth
             .authenticate_api_key(admin_tok)

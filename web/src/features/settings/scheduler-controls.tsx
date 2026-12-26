@@ -75,6 +75,7 @@ export function FamilyLimitSelect({
   label,
   value,
   min,
+  max = 20,
   emptyText,
   onChange,
   disabled,
@@ -83,10 +84,28 @@ export function FamilyLimitSelect({
   label: string
   value: number | null
   min: 0 | 1
+  max?: number
   emptyText?: string
   onChange: (value: number | null) => void
   disabled?: boolean
 }) {
+  // 范围大时下拉太长，改成直接填数字。
+  if (max > 20) {
+    return (
+      <DraftIntInput
+        id={id}
+        className='w-28'
+        aria-label={label}
+        value={value ?? min}
+        min={min}
+        max={max}
+        fallback={value ?? min}
+        commitOnType
+        disabled={disabled}
+        onCommit={onChange}
+      />
+    )
+  }
   return (
     <select
       id={id}
@@ -99,7 +118,7 @@ export function FamilyLimitSelect({
       }
     >
       {emptyText && <option value=''>{emptyText}</option>}
-      {Array.from({ length: 21 - min }, (_, i) => i + min).map((n) => (
+      {Array.from({ length: max + 1 - min }, (_, i) => i + min).map((n) => (
         <option key={n} value={n}>
           {n}
         </option>

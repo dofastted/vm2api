@@ -9,6 +9,7 @@ pub mod cache;
 pub mod client;
 pub mod config;
 pub mod errors;
+pub mod fallback;
 pub mod health;
 pub mod http;
 pub mod scope;

@@ -5,20 +5,19 @@
 提交前只格式化本次修改的文件。例如，在仓库根目录处理本次涉及的 Node / JSON 文件：
 
 ```bash
-npx biome format --write package.json scripts/run-isolated-tests.mjs
-npx biome format package.json scripts/run-isolated-tests.mjs
+npx biome format --write package.json tools/test/run-isolated-tests.mjs
+npx biome format package.json tools/test/run-isolated-tests.mjs
 ```
 
-前端文件在 `web/` 下使用项目 Prettier 配置，例如 `pnpm -C web exec prettier --write package.json`；检查时把 `--write` 换成 `--check`。Go 文件使用 `gofmt -w`，显式列出本次修改的 `.go` 文件。保持已有文件编码，不擅自将非 UTF-8 文件转码；新增文件使用 UTF-8（无 BOM）。
+前端文件在 `web/` 下使用项目 Prettier 配置，例如 `pnpm -C web exec prettier --write package.json`；检查时把 `--write` 换成 `--check`。保持已有文件编码，不擅自将非 UTF-8 文件转码；新增文件使用 UTF-8（无 BOM）。
 
-`npm run format` / `npm run format:check` 是原有全仓工具，只有明确需要全仓处理时才使用。`format` 会依次：Biome 写 `test/`、`scripts/*.mjs` 等配置范围 → `gofmt -w worker` → Prettier 写 `web/`（`worker/` 为保留基础设施）。
+`npm run format` / `npm run format:check` 是原有全仓工具，只有明确需要全仓处理时才使用。`format` 会依次：Biome 写 `test/`、`scripts/*.mjs`、`tools/**/*.mjs` 等配置范围 → Prettier 写 `web/`。
 
 ## 谁格式化哪一块
 
 | 路径                                                                            | 工具         | 配置                                                                                           | 手动全量 CI（`full=true`）                |
 | ------------------------------------------------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `test/` `scripts/**/*.mjs`                                                     | Biome 2.5.11 | [`biome.json`](../biome.json)：2 空格、行宽 120、单引号、按需分号、LF                          | `ci`：`npx biome format`                  |
-| `worker/`（基建）                                                               | gofmt        | 语言默认                                                                                       | `ci`：`gofmt -l worker`                   |
+| `test/` `scripts/**/*.mjs` `tools/**/*.mjs`                                    | Biome 2.5.11 | [`biome.json`](../biome.json)：2 空格、行宽 120、单引号、按需分号、LF                          | `ci`：`npx biome format`                  |
 | `web/`                                              | Prettier 3   | [`web/.prettierrc`](../web/.prettierrc)：行宽 80、无分号、LF、import 排序、Tailwind class 排序 | `ci`：`pnpm -C web format:check`          |
 
 Biome **不**包含 `web/`。不要对 Node 源码跑 Prettier，也不要对 `web/` 跑 Biome。

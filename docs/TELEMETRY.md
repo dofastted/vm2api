@@ -8,7 +8,7 @@ existing VMs out.
 Linux Docker and KVM use the existing resident cli-node, supervised by the Rust
 kernel, as the sole upstream sender. macOS native slots report `unsupported`.
 There is no Go telemetry service, watchdog, activity-touch file, or fallback.
-Go remains the credential refresh owner and retains its non-telemetry duties.
+`kin-gateway` owns credential refresh; the repository has no Go module.
 
 ## Ownership and authentication
 
@@ -47,7 +47,7 @@ persistence; generation changes invalidate pending ACKs. The endpoint rejects
 unknown fields, identity, tokens, free-text errors and arbitrary settings.
 
 Initial login and reauthorization remain provisional until the returned grant
-is actually installed. They cannot borrow an old account's token. Go refresh
+is actually installed. They cannot borrow an old account's token. Gateway refresh
 notifications surround actual refresh work below cache/lock checks; cache hits
 and waiters produce no synthetic attempt. Observer failure is secondary to the
 OAuth result and never requests RT replay. Successful import API responses may
@@ -213,10 +213,10 @@ Bootstrap status uses `telemetry_published`, `telemetry_applied`, and
 obsolete Go-only inventory command is removed; alignment uses the native
 publication action rather than broad process kills or automatic enablement.
 
-A rollout requires matching control plane, Go OAuth worker, Rust kernel and cli-node payloads.
-The worker must emit actual OAuth-attempt notifications. Old native
+A rollout requires matching control plane, Rust kernel and cli-node payloads.
+The control plane must emit actual OAuth-attempt notifications. Old native
 binaries without the capability fail readiness explicitly; there is no shim or
-Go restart fallback. Source/build verification is not payload publication or
+process restart fallback. Source/build verification is not payload publication or
 production deployment. Use the private local build instructions before any
 separately authorized rollout, preserve VM storage/identity/credentials, and do
 not replace unrelated working-tree changes.
@@ -293,13 +293,16 @@ publication remain separate verification boundaries.
 - **Legacy slot preservation & traits rotation**:
   Pre-existing slots with a legacy `fingerprint.device_id` / Linux identity are
   never lazily overwritten on the request hot path unless explicitly opted in
-  (`machine_profile_opt_in: true` or `machine_profile_mode: "3os"`). Newly
-  created Claude slots opt in automatically, and `traits` rebuilds rotate
-  `profile_generation` + `profile_reseed_nonce` + persisted `slot_epoch`.
-- **One-way OS/Git persona rewrite (default OFF)**:
-  Reversible path/tool-ID/session-ID/commit-SHA isolation runs automatically on
-  slots with an active `machine_profile`, while one-way OS/Git persona text
-  rewriting (`Platform:`, `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`,
-  `user.email=`, `# userEmail`) is OFF by default and requires explicit opt-in
-  (`KIN_SLOT_PERSONA_REWRITE=1`, `routing.slot_persona_rewrite: true`, or
-  `vm.machine_profile.persona_rewrite: true`).
+  (`machine_profile_opt_in: true`, `machine_profile_mode: "3os"`, or
+  `KIN_SLOT_MACHINE_3OS=1`). Newly created Claude slots opt in automatically,
+  and `traits` rebuilds rotate `profile_generation` + `profile_reseed_nonce` +
+  persisted `slot_epoch`.
+- **Reversible isolation & persona presets**:
+  Reversible path/tool-ID/session-ID/Git commit-SHA isolation and scoped
+  system-context `# userEmail` scrubbing run in `gateway-sanitize` according to
+  each slot's `machine_profile` and effective `persona_preset` (`official`,
+  `official_full`, `zero`, or `custom`, configured via
+  `routing.compatibility.persona_preset` or per-slot `persona_preset`). Note:
+  the legacy Node-era opt-in flags `KIN_SLOT_PERSONA_REWRITE`,
+  `routing.slot_persona_rewrite`, and `vm.machine_profile.persona_rewrite` are
+  no longer present in the Rust control plane or gateway.

@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   FEATURED_LABEL_MAX,
-  commerceColumnClass,
   densityClass,
   normalizeLayout,
-  pickerColumnClass,
+  planColumnClass,
 } from './crag-layout'
 
 const defaults = {
@@ -130,31 +129,25 @@ describe('normalizeLayout featured_label 长度', () => {
 })
 
 describe('排版类名表', () => {
-  it('plan_columns=2 的输出等于各处现有硬编码值，保证默认排版不变', () => {
-    expect(pickerColumnClass[2]).toBe('lg:grid-cols-2')
-    expect(commerceColumnClass[2]).toBe('sm:grid-cols-2')
-  })
-
   it('单列不带任何 grid-cols 前缀，窄屏恒单列', () => {
-    expect(pickerColumnClass[1]).toBe('')
-    expect(commerceColumnClass[1]).toBe('')
+    expect(planColumnClass[1]).toBe('')
+    for (const value of Object.values(planColumnClass))
+      expect(value).not.toMatch(/(^| )grid-cols-/)
   })
 
-  it('3 列在 xl 才放开，lg/sm 仍是 2 列', () => {
-    expect(pickerColumnClass[3]).toContain('xl:grid-cols-3')
-    expect(pickerColumnClass[3]).toContain('lg:grid-cols-2')
-    expect(commerceColumnClass[3]).toContain('xl:grid-cols-3')
-    expect(commerceColumnClass[3]).toContain('sm:grid-cols-2')
+  it('3 列在 xl 才放开，sm 仍是 2 列', () => {
+    expect(planColumnClass[2]).toBe('sm:grid-cols-2')
+    expect(planColumnClass[3]).toBe('sm:grid-cols-2 xl:grid-cols-3')
   })
 
   it('类名是静态字面量，不含模板插值残留', () => {
-    for (const table of [pickerColumnClass, commerceColumnClass])
-      for (const value of Object.values(table)) expect(value).not.toContain('$')
+    for (const value of Object.values(planColumnClass))
+      expect(value).not.toContain('$')
   })
 
   it('compact 比 regular 更紧凑', () => {
-    expect(densityClass.regular.card).toBe('p-4')
-    expect(densityClass.compact.card).toBe('p-3')
-    expect(densityClass.regular).not.toEqual(densityClass.compact)
+    expect(densityClass.regular.card).toContain('min-h-[4.5rem]')
+    expect(densityClass.compact.card).toContain('min-h-14')
+    expect(densityClass.regular.grid).not.toBe(densityClass.compact.grid)
   })
 })

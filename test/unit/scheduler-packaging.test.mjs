@@ -36,7 +36,8 @@ test('the entrypoint removes retired binaries from the shared bin and nothing el
   const bin = path.join(project, 'bin')
   fs.mkdirSync(bin)
   const retired = ['kin-api-kernel', 'kin-redact', 'kin-scheduler'].flatMap((name) => [name, `${name}.new`])
-  // Still in use, or a name a wildcard would wrongly catch.
+  // Still in use, left for a previous release that may still run or be rolled back to (kin-worker,
+  // kin-slot-gate), or a name a wildcard would wrongly catch.
   const kept = ['kin-egress', 'kin-worker', 'kin-slot-gate', 'kin-redact.bak', 'kin-scheduler-custom']
   for (const name of [...retired, ...kept]) fs.writeFileSync(path.join(bin, name), name)
   fs.writeFileSync(path.join(bin, 'kin-kernel'), '#!/bin/sh\n', { mode: 0o755 })
