@@ -1,6 +1,9 @@
 use serde::Deserialize;
 
-use crate::{Channel, Observation, Platform, ReasonCode, ReasonCode::*, Scope, Signal, Source};
+use crate::{
+    CONSECUTIVE_403_STRIKE_THRESHOLD, CONSECUTIVE_403_STRIKE_WINDOW_MS, Channel, Observation,
+    Platform, ReasonCode, ReasonCode::*, Scope, Signal, Source,
+};
 
 use super::{HttpEvidence, Origin};
 
@@ -25,29 +28,20 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.channel.platform() != Platform::Gemini {
         return origin.observation(vec![]);
     }
-    if origin.source == Source::Inference {
-        let signal = http
-            .auth_403_strike(origin.source, raw.upstream_reason.as_deref())
-            .or_else(|| http.positive(origin.source));
-        return origin.observation(signal.into_iter().collect());
-    }
     let reason = raw
         .upstream_reason
         .as_deref()
         .or(http.error_code.as_deref());
-    let revoked = [raw.upstream_reason.as_deref(), http.error_code.as_deref()]
+    let revoked_cause = [raw.upstream_reason.as_deref(), http.error_code.as_deref()]
         .into_iter()
         .flatten()
-        .any(|code| code.eq_ignore_ascii_case("invalid_grant") || code == "oauth_revoked");
-    if origin.source == Source::Refresh && (revoked || reason == Some("host_reauth_required")) {
-        let cause = if revoked {
-            "invalid_grant"
-        } else {
-            "host_reauth_required"
-        };
-        return origin.observation(vec![
-            http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
-        ]);
+        .find_map(revoked_auth_cause);
+    if origin.source == Source::Refresh {
+        if let Some(cause) = revoked_cause {
+            return origin.observation(vec![
+                http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
+            ]);
+        }
     }
     if origin.source == Source::Refresh
         && http.error_code.as_deref() == Some("gemini_proxy_unavailable")
@@ -67,6 +61,50 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         && http.error_code.as_deref() == Some("gemini_proxy_restored")
     {
         return origin.observation(vec![Signal::account(PathRestored)]);
+    }
+    let host_action_url = |code: ReasonCode| match code {
+        VerifyAccount => super::sanitize_google_validation_url(raw.validation_url.as_deref()),
+        AccountBanned | AccountIneligible | LocationUnsupported => {
+            super::sanitize_google_appeal_url(
+                raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
+            )
+        }
+        _ => None,
+    };
+    let deterministic_ab = || {
+        [
+            raw.upstream_reason.as_deref(),
+            http.error_code.as_deref(),
+            raw.eligibility.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(eligibility)
+    };
+    if origin.source == Source::Inference {
+        if http.path_failure().is_some() {
+            return origin.observation(vec![]);
+        }
+        if let Some(cause) = revoked_cause {
+            return origin.observation(vec![
+                http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
+            ]);
+        }
+        if let Some(code) = deterministic_ab() {
+            let sig = http.decorate(Signal::account(code).with_action_url(host_action_url(code)));
+            return origin.observation(vec![sig]);
+        }
+        if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
+            let sig = http.decorate(Signal::account(AuthRejected).with_strikes(
+                CONSECUTIVE_403_STRIKE_THRESHOLD,
+                CONSECUTIVE_403_STRIKE_WINDOW_MS,
+            ));
+            return origin.observation(vec![sig]);
+        }
+        if let Some(pos) = http.positive(origin.source) {
+            return origin.observation(vec![pos]);
+        }
+        return origin.observation(vec![]);
     }
     if origin.source != Source::ModelTest {
         return origin.observation(vec![]);
@@ -92,18 +130,32 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         }
         return origin.observation(signals);
     }
-    if revoked {
+    if let Some(cause) = revoked_cause {
         return origin.observation(vec![tested(
-            Signal::account(Reauth).with_message(Some("invalid_grant".into())),
+            Signal::account(Reauth).with_message(Some(cause.into())),
         )]);
+    }
+    if let Some(code) = deterministic_ab() {
+        let sig = tested(
+            http.decorate(Signal::account(code).with_action_url(host_action_url(code))),
+        );
+        return origin.observation(vec![Signal::account(PathRestored), sig]);
     }
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
+    }
+    if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
+        let sig = tested(http.decorate(Signal::account(AuthRejected).with_strikes(
+            CONSECUTIVE_403_STRIKE_THRESHOLD,
+            CONSECUTIVE_403_STRIKE_WINDOW_MS,
+        )));
+        return origin.observation(vec![Signal::account(PathRestored), sig]);
     }
     let Some(status @ 400..=599) = status else {
         return origin.observation(vec![http.decorate(Signal::account(Transport))]);
     };
     let delay = match status {
+        401 => 300_000,
         403 => 3_600_000,
         503 | 529 => 30_000,
         _ => 60_000,
@@ -132,6 +184,50 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .with_message(Some(reason))
         .with_action_url(url);
     origin.observation(vec![Signal::account(PathRestored), tested(failure)])
+}
+
+// Auth failure markers emitted when OAuth refresh or credential verification
+// definitively failed and operator re-authorization is required (excluding
+// transient local `oauth_refresh_failed` errors).
+fn revoked_auth_cause(code: &str) -> Option<&'static str> {
+    if code.eq_ignore_ascii_case("invalid_grant") || code == "oauth_revoked" {
+        Some("invalid_grant")
+    } else if code.eq_ignore_ascii_case("unauthenticated") {
+        Some("unauthenticated")
+    } else if code == "oauth_reauth_required" {
+        Some("oauth_reauth_required")
+    } else if code == "gemini_oauth_required" {
+        Some("gemini_oauth_required")
+    } else if code == "gemini_auth_failed" {
+        Some("gemini_auth_failed")
+    } else if code == "host_reauth_required" {
+        Some("host_reauth_required")
+    } else if code == "upstream_auth" {
+        Some("upstream_auth")
+    } else if code == "token_revoked" {
+        Some("token_revoked")
+    } else if code == "reauth_required" || code == "gemini_account_reauth_required" {
+        Some("reauth_required")
+    } else if code == "auth_dead" {
+        Some("auth_dead")
+    } else {
+        None
+    }
+}
+
+fn is_non_edge_upstream_403(http: &HttpEvidence, upstream_reason: Option<&str>) -> bool {
+    if http.http_status != Some(403) || http.html_or_edge_403 || http.wording_only_ban {
+        return false;
+    }
+    [http.error_code.as_deref(), upstream_reason]
+        .into_iter()
+        .flatten()
+        .any(|code| {
+            matches!(
+                code.to_ascii_lowercase().as_str(),
+                "upstream_403" | "permission_denied" | "permission_error"
+            )
+        })
 }
 
 // Standalone Google AI Plan credentials have no host model-test route.
@@ -230,7 +326,14 @@ fn observe_standalone(origin: Origin, raw: &Evidence) -> Observation {
     };
     let mut signals: Vec<_> = credential
         .map(|code| http.decorate(Signal::account(code).with_action_url(action_url)))
-        .or_else(|| http.auth_403_strike(origin.source, raw.upstream_reason.as_deref()))
+        .or_else(|| {
+            is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()).then(|| {
+                http.decorate(Signal::account(AuthRejected).with_strikes(
+                    CONSECUTIVE_403_STRIKE_THRESHOLD,
+                    CONSECUTIVE_403_STRIKE_WINDOW_MS,
+                ))
+            })
+        })
         .or_else(|| http.positive(origin.source))
         .into_iter()
         .collect();

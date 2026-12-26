@@ -55,6 +55,16 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// The pool-busy `429` in `proto`'s error envelope.
+pub(crate) fn pool_busy_response(proto: WireProtocol, retry_after_sec: u64) -> Response {
+    let canonical = gateway_upstream::pool_busy_canonical();
+    let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
+    if let Ok(val) = HeaderValue::from_str(&retry_after_sec.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 /// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
 /// These 504s return before `UnifiedRequestContext` exists, so no usage/attempt row is written
 /// for them; without this log an operator cannot tell whether a request arrived or where it stalled.
@@ -711,6 +721,7 @@ async fn handle_unified_http_inner(
                 user_agent: keepalive_user_agent,
                 pool_binding_mode,
                 is_explicit_gap,
+                panel_diagnostics,
             };
             let finish = move |res: Result<
                 Result<UnifiedExecutionOutcome, GatewayError>,
@@ -771,8 +782,13 @@ async fn handle_unified_http_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
-            let (canonical, retry_after) =
-                unified_error_canonical(dp, pool_binding_mode, is_explicit_gap, e);
+            let (canonical, retry_after) = unified_error_canonical(
+                dp,
+                pool_binding_mode,
+                is_explicit_gap,
+                panel_diagnostics,
+                e,
+            );
             let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             if let Some(sec) = retry_after {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
@@ -789,6 +805,7 @@ fn unified_error_canonical(
     dp: &GatewayDataPlane,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
     err: GatewayError,
 ) -> (CanonicalStreamError, Option<u64>) {
     match err {
@@ -807,6 +824,20 @@ fn unified_error_canonical(
             None,
         ),
         GatewayError::Schedule(sched_err) => {
+            // Panel diagnostics keep the raw scheduler error. A strict Google AI Plan pool keeps
+            // its configuration hint below.
+            if !panel_diagnostics
+                && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                && !(is_explicit_gap
+                    && crate::google_ai_plan_routes::strict_pool_google_ai_plan_exhausted_hint(
+                        dp,
+                        pool_binding_mode,
+                        &sched_err,
+                    )
+                    .is_some())
+            {
+                return (gateway_upstream::pool_busy_canonical(), Some(sec));
+            }
             let is_model_unsupported = matches!(
                 &sched_err,
                 scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
@@ -824,7 +855,7 @@ fn unified_error_canonical(
             let (status, code_str, retryable) = if is_model_unsupported {
                 (404, "model_not_found", false)
             } else if is_queue_full {
-                (503, "pool_capacity_exhausted", true)
+                (429, "pool_queue_full", true)
             } else {
                 let st = sched_err.http_status_code();
                 (st, sched_err.code().as_str(), st == 429 || st >= 500)
@@ -863,18 +894,43 @@ fn unified_error_canonical(
             },
             None,
         ),
+        other => (gateway_error_to_canonical(other), None),
+    }
+}
+
+/// Pure status/code mapping for non-scheduler `GatewayError` variants so timeouts return 504,
+/// store/queue saturation returns 503, and genuine upstream transport errors remain 502.
+pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamError {
+    match err {
+        GatewayError::UpstreamTimeout(msg) => {
+            warn!(error = %msg, "unified dataplane upstream timeout");
+            CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: msg,
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
+        GatewayError::Store(store_err) => {
+            warn!(error = %store_err, "unified dataplane store unavailable");
+            CanonicalStreamError {
+                code: CompactString::const_new("service_unavailable"),
+                message: store_err.to_string(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
         e => {
             warn!(error = %e, "unified dataplane execution error");
-            (
-                CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: e.to_string(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                },
-                None,
-            )
+            CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
         }
     }
 }
@@ -887,6 +943,7 @@ struct PreCommitErrorCtx {
     user_agent: String,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
 }
 
 impl PreCommitErrorCtx {
@@ -945,6 +1002,7 @@ impl PreCommitErrorCtx {
                     &self.dp,
                     self.pool_binding_mode,
                     self.is_explicit_gap,
+                    self.panel_diagnostics,
                     e,
                 );
                 self.sse_error(canonical)
@@ -1099,4 +1157,32 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::gateway_error_to_canonical;
+    use gateway_upstream::GatewayError;
+
+    #[test]
+    fn gateway_error_to_canonical_splits_504_503_502() {
+        let timeout_err =
+            gateway_error_to_canonical(GatewayError::UpstreamTimeout("first-byte timeout".into()));
+        assert_eq!(timeout_err.status, 504);
+        assert_eq!(timeout_err.code.as_str(), "gateway_timeout");
+        assert!(timeout_err.retryable);
+
+        let store_err = gateway_error_to_canonical(GatewayError::Store(
+            gateway_store::StoreError::Database("pool saturated".into()),
+        ));
+        assert_eq!(store_err.status, 503);
+        assert_eq!(store_err.code.as_str(), "service_unavailable");
+        assert!(store_err.retryable);
+
+        let transport_err =
+            gateway_error_to_canonical(GatewayError::Upstream("connection reset".into()));
+        assert_eq!(transport_err.status, 502);
+        assert_eq!(transport_err.code.as_str(), "upstream_error");
+        assert!(transport_err.retryable);
+    }
 }

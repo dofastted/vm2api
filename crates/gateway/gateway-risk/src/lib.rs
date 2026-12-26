@@ -1,3 +1,4 @@
+pub mod afo_policy;
 pub mod auto_backfill;
 pub mod canary_corpus;
 pub mod crag_license;
@@ -10,6 +11,7 @@ pub mod text_prepare;
 pub mod traffic_guard;
 pub mod vm2_engine;
 
+pub use afo_policy::*;
 pub use auto_backfill::*;
 pub use canary_corpus::*;
 pub use crag_license::*;

@@ -14,6 +14,7 @@ pub fn scheduler<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
 pub const PROBE_FIELDS: &[&str] = &[
     "cache_default",
     "match",
+    "block",
     "cache_models",
     "cache_model",
     "intercept_unofficial",

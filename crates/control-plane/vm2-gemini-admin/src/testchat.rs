@@ -599,7 +599,12 @@ impl TestRuns {
                                 .filter_map(|code| code.as_str())
                                 .any(|code| {
                                     code.eq_ignore_ascii_case("invalid_grant")
-                                        || code == "oauth_revoked"
+                                        || matches!(
+                                            code,
+                                            "oauth_revoked"
+                                                | "oauth_reauth_required"
+                                                | "gemini_oauth_required"
+                                        )
                                 })
                     });
                     (
@@ -630,7 +635,13 @@ impl TestRuns {
                     Ok(res)
                         if matches!(
                             res["error_code"].as_str(),
-                            Some("invalid_grant" | "oauth_revoked")
+                            Some(
+                                "invalid_grant"
+                                    | "oauth_revoked"
+                                    | "oauth_reauth_required"
+                                    | "gemini_oauth_required"
+                                    | "host_reauth_required"
+                            )
                         ) =>
                     {
                         r.lock().evidence = Some(

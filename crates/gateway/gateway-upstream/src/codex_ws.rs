@@ -1527,14 +1527,14 @@ impl CodexDirectWsHttpTransport {
                         return Err(GatewayError::Upstream("codex http sse cancelled".to_owned()));
                     }
                     res = timeout(first_byte_timeout, send_fut) => {
-                        res.map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                        res.map_err(|_| GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned()))?
                            .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?
                     }
                 }
             }
             None => timeout(first_byte_timeout, send_fut)
                 .await
-                .map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                .map_err(|_| GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned()))?
                 .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?,
         };
 
@@ -1625,7 +1625,7 @@ impl CodexDirectWsHttpTransport {
 
         let resp = timeout(first_byte_timeout, req.send())
             .await
-            .map_err(|_| GatewayError::Upstream("codex images first-byte timeout".to_owned()))?
+            .map_err(|_| GatewayError::UpstreamTimeout("codex images first-byte timeout".to_owned()))?
             .map_err(|e| GatewayError::Upstream(format!("codex images send: {e}")))?;
 
         let status = resp.status();

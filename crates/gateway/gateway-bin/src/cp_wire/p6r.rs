@@ -4824,7 +4824,14 @@ impl SlotCredRuntime for P6Runtime {
         let sup = self.host.supervisor.clone();
         let vm_owned = vm.clone();
         tokio::spawn(async move {
-            let _ = sup.restart(&vm_owned, 15_000, false).await;
+            let res = sup.restart(&vm_owned, 15_000, false).await;
+            if res.get("ok") != Some(&Value::Bool(true)) {
+                tracing::warn!(
+                    vm = %s(&vm_owned, "id"),
+                    result = %res,
+                    "[p6r] reload_kernel_when_idle restart failed"
+                );
+            }
         });
     }
 

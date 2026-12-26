@@ -20,6 +20,7 @@ compact_str.workspace = true
 dashmap.workspace = true
 ed25519-dalek.workspace = true
 gateway-ir.workspace = true
+gateway-proto.workspace = true
 gateway-store.workspace = true
 hex.workspace = true
 hkdf.workspace = true

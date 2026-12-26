@@ -49,6 +49,7 @@ use internal_meta::{
     handle_internal_gateway_stats, handle_internal_spec_reload, handle_leader_health,
     handle_v1_meta, reject_overloaded, restore_in_progress_429_response,
 };
+pub(crate) use unified_http::pool_busy_response;
 // Not `#[cfg(test)]`: the IPC manifest test reads this file only up to the first such line.
 #[cfg_attr(not(test), expect(unused_imports, reason = "used by the crate tests"))]
 pub(crate) use unified_http::mark_unstamped;

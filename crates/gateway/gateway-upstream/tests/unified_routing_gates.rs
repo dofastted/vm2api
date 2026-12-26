@@ -735,6 +735,110 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
 }
 
 #[tokio::test]
+async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_logs_audit() {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
+        "logging": { "mode": "summary" }
+    })));
+    let sink = Arc::new(RecordingLogSink::default());
+    let (_engine, runner) = build_runner_with_log_sink(Arc::clone(&fleet), sink.clone());
+
+    // 1. `1+1=` with `max_tokens: 4` on Anthropic Messages -> HTTP 403 + x-vm2api-no-retry + audit log
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"user","content":"1+1="}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = out else {
+        panic!("expected immediate 403 probe block response");
+    };
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp.headers
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let body_str = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body_str.contains("Probe requests are not allowed"),
+        "unexpected error body: {body_str}"
+    );
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Some(403));
+        assert_eq!(rows[0].via.as_deref(), Some("probe-block"));
+        assert_eq!(rows[0].final_state.as_deref(), Some("probe_blocked"));
+        assert_eq!(rows[0].error_code.as_deref(), Some("probe_arithmetic"));
+    }
+
+    // 2. Non-arithmetic short prompt with `max_tokens: 4` on OpenAI Chat -> HTTP 403 (`probe_tiny_max_tokens`)
+    let out_oai = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-2"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"user","content":"say ok"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp_oai) = out_oai else {
+        panic!("expected immediate 403 tiny max_tokens probe block response");
+    };
+    assert_eq!(resp_oai.status, StatusCode::FORBIDDEN);
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].error_code.as_deref(), Some("probe_tiny_max_tokens"));
+    }
+
+    // 3. Spoofed `x-kin-health-real: 1` header + OpenAI Chat inline system message cannot bypass 403.
+    let mut spoofed_headers = HeaderMap::new();
+    spoofed_headers.insert("x-kin-health-real", HeaderValue::from_static("1"));
+    let out_spoof = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-3"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: spoofed_headers,
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":4,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"1+1="}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp_spoof) = out_spoof else {
+        panic!("expected immediate 403 even with spoofed x-kin-health-real + system message");
+    };
+    assert_eq!(resp_spoof.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn global_cache_default_serves_all_platforms_and_custom_models_before_gates_while_preserving_key_authz()
  {
     let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
@@ -1252,9 +1356,10 @@ mod pre_first_frame_failure_exits {
         let (eng_unavail, _, out_unavail, _) =
             run_one_gemini_sse("genv_unavail", addr_503_unavail, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_unavail) = out_unavail else {
-            panic!("expected pre-commit Immediate 503 on SSE UNAVAILABLE frame");
+            panic!("expected pre-commit Immediate 429 on SSE UNAVAILABLE frame");
         };
-        assert_eq!(resp_unavail.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_unavail.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(String::from_utf8_lossy(&resp_unavail.body).contains("号池负载过高，稍后再试"));
         assert_eq!(eng_unavail.health().active_leases, 0);
         let (cd_unavail, _, perm_unavail, _) =
             eng_unavail.node_health_snapshot("gemini_env:genv_unavail");
@@ -1270,9 +1375,9 @@ mod pre_first_frame_failure_exits {
         );
         let (eng_cap, _, out_cap, _) = run_one_gemini_sse("genv_cap", addr_503_cap, true).await;
         let UnifiedExecutionOutcome::Immediate(resp_cap) = out_cap else {
-            panic!("expected pre-commit Immediate 503 on SSE MODEL_CAPACITY_EXHAUSTED frame");
+            panic!("expected pre-commit Immediate 429 on SSE MODEL_CAPACITY_EXHAUSTED frame");
         };
-        assert_eq!(resp_cap.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_cap.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(eng_cap.health().active_leases, 0);
         let (cd_cap, _, perm_cap, _) = eng_cap.node_health_snapshot("gemini_env:genv_cap");
         assert_eq!(
@@ -2248,9 +2353,10 @@ mod pre_first_frame_failure_exits {
             let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
             let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
             let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
-                panic!("expected persistent single-slot overload to terminate with 503");
+                panic!("expected persistent single-slot overload to terminate with 429");
             };
-            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(String::from_utf8_lossy(&resp.body).contains("号池负载过高，稍后再试"));
             assert_eq!(hits.load(Ordering::SeqCst), 3);
             let rows = sink.attempts.lock().unwrap();
             assert_eq!(rows.len(), 3, "{rows:?}");

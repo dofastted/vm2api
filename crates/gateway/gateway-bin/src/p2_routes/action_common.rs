@@ -7,6 +7,7 @@ use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
     extract_client_ip, extract_device_id, flatten_headers_lowercase, localized_error_response,
+    pool_busy_response,
 };
 use axum::Json;
 use axum::extract::Request;
@@ -764,6 +765,11 @@ fn standard_action_scope(
 }
 
 pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
+    let (summary, details_json) = summarize_schedule_error(&err);
+    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&err) {
+        tracing::warn!(error_code = err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+        return pool_busy_response(WireProtocol::OpenAiResponses, sec);
+    }
     let is_model_unsupported = matches!(
         &err,
         ScheduleError::PoolExhausted { explain, .. }
@@ -774,16 +780,11 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
                     .iter()
                     .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
     );
-    let is_queue_full = matches!(&err, ScheduleError::PoolQueueFull { .. });
     let (status, code_str) = if is_model_unsupported {
         (404, "model_not_found".to_owned())
-    } else if is_queue_full {
-        (503, "pool_capacity_exhausted".to_owned())
     } else {
-        let (orig_code, _) = summarize_schedule_error(&err);
-        (err.http_status_code(), orig_code)
+        (err.http_status_code(), summary)
     };
-    let (_, details_json) = summarize_schedule_error(&err);
     let body = json!({
         "error": {
             "type": if status == 403 { "permission_error" } else if status == 429 { "rate_limit_error" } else if status >= 500 { "api_error" } else { "invalid_request_error" },
@@ -797,8 +798,7 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
         Json(body),
     )
         .into_response();
-    let retry_after = err.retry_after_sec().or_else(|| is_queue_full.then_some(1));
-    if let Some(sec) = retry_after {
+    if let Some(sec) = err.retry_after_sec() {
         if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, hv);
         }
@@ -994,7 +994,24 @@ pub(super) fn desensitize_action_terminal_outcome(
     payload: &mut Value,
     panel_diagnostics: bool,
 ) -> StatusCode {
-    if panel_diagnostics || !matches!(status.as_u16(), 429 | 529) {
+    if panel_diagnostics {
+        return status;
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            upstream_status = 401,
+            "desensitizing exhausted upstream 401 to 503 pool_unavailable on action route"
+        );
+        *payload = json!({
+            "error": {
+                "type": "api_error",
+                "code": "pool_unavailable",
+                "message": "Upstream account pool is temporarily unavailable; please retry shortly.",
+            }
+        });
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if !matches!(status.as_u16(), 429 | 529) {
         return status;
     }
     let ra = parse_retry_after_header(headers).unwrap_or(5).max(1);
@@ -1003,12 +1020,12 @@ pub(super) fn desensitize_action_terminal_outcome(
     }
     *payload = json!({
         "error": {
-            "type": "api_error",
-            "code": "pool_capacity_exhausted",
-            "message": "All candidate upstream capacity is currently saturated; please retry shortly.",
+            "type": "rate_limit_error",
+            "code": "pool_overloaded",
+            "message": gateway_upstream::CLIENT_POOL_BUSY_MESSAGE,
         }
     });
-    StatusCode::SERVICE_UNAVAILABLE
+    StatusCode::TOO_MANY_REQUESTS
 }
 
 pub(super) fn prepare_redacted_action_body(
@@ -1466,4 +1483,39 @@ pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Dur
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         max_attempts,
     )
+}
+
+#[cfg(test)]
+mod action_desensitize_tests {
+    use super::*;
+
+    #[test]
+    fn desensitize_action_terminal_outcome_maps_401_to_503_pool_unavailable() {
+        let mut headers = HeaderMap::new();
+        let mut payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut payload,
+            false,
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            payload.pointer("/error/code").and_then(Value::as_str),
+            Some("pool_unavailable")
+        );
+
+        let mut diag_payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let diag_status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut diag_payload,
+            true,
+        );
+        assert_eq!(diag_status, StatusCode::UNAUTHORIZED);
+    }
 }

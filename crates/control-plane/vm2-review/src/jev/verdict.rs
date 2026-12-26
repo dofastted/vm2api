@@ -226,10 +226,14 @@ impl Verdict {
         }
     }
 
-    /// `{ ...cached, reason: 'replay' }`.
+    /// `{ ...cached, reason: 'replay' }` (preserving `fallback_replay` for DeepSeek backup hits).
     pub fn replay(&self) -> Self {
         let mut v = self.clone();
-        v.fields.set("reason", s("replay"));
+        let is_fb = matches!(v.fields.get("fallback"), Some(Value::Bool(true)));
+        v.fields.set(
+            "reason",
+            s(if is_fb { "fallback_replay" } else { "replay" }),
+        );
         v
     }
 

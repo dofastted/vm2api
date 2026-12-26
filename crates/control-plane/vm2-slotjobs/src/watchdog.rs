@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -47,15 +48,16 @@ use crate::common::{
 };
 use crate::health;
 use crate::world::{
-    BootPort, ContainerPort, ContainerState, CragGate, EnsureOpts, KernelPort, NodeHooks,
-    SchedulerHooks, SlotRecords,
+    BootPort, ContainerPort, ContainerState, CragGate, EnsureOpts, HealthError, KernelPort,
+    NodeHooks, SchedulerHooks, SlotRecords,
 };
 
+const LOCAL_SLOT_HEALTH_TIMEOUT_MS: u64 = 800;
 /// `NODE_SLOT_HEALTH_TIMEOUT_MS`.
 pub const NODE_SLOT_HEALTH_TIMEOUT_MS: u64 = 8000;
 /// `STALE_RUNTIME_LOCK_MS`.
 pub const STALE_RUNTIME_LOCK_MS: i64 = 10 * 60_000;
-/// `NODE_SLOT_FAILURES_BEFORE_RESTART`.
+/// Also used for inconclusive local probes.
 pub const NODE_SLOT_FAILURES_BEFORE_RESTART: u32 = 3;
 /// `TIMEOUT_FAULT_PREFIX` (pool/failover-runner.mjs:116).
 pub const TIMEOUT_FAULT_PREFIX: &str = "consecutive_timeouts:";
@@ -179,11 +181,45 @@ struct Budget {
     next_at: i64,
 }
 
+impl Budget {
+    fn initial(cfg: &WatchdogConfig, at: i64) -> Self {
+        Self {
+            attempts: Vec::new(),
+            next_at: at + cfg.restart_backoff_sec[0] as i64 * 1000,
+        }
+    }
+}
+
 #[derive(Default)]
 struct WdState {
     restarts: HashMap<String, Budget>,
     fault_retry_at: HashMap<String, i64>,
-    node_probe_failures: HashMap<String, u32>,
+    probe_failures: HashMap<String, u32>,
+}
+
+impl WdState {
+    /// Return the current failure count only while waiting for another probe.
+    fn defer_probe(
+        &mut self,
+        id: &str,
+        node: bool,
+        probe: &Result<Value, HealthError>,
+    ) -> Option<u32> {
+        let uncertain = if node {
+            let cur = probe.as_ref().ok();
+            !health::process_up(cur)
+                && cur.and_then(|h| h.get("healthy")) != Some(&Value::Bool(false))
+        } else {
+            matches!(probe, Err(HealthError::Timeout))
+        };
+        if !uncertain {
+            self.probe_failures.remove(id);
+            return None;
+        }
+        let failures = self.probe_failures.entry(id.to_owned()).or_default();
+        *failures = failures.saturating_add(1);
+        (*failures < NODE_SLOT_FAILURES_BEFORE_RESTART).then_some(*failures)
+    }
 }
 
 pub struct WatchdogDeps {
@@ -228,14 +264,14 @@ impl KernelWatchdog {
         let mut st = self.st.lock();
         st.restarts.remove(vm_id);
         st.fault_retry_at.remove(vm_id);
-        st.node_probe_failures.remove(vm_id);
+        st.probe_failures.remove(vm_id);
         drop(st);
         self.d.scheduler.timeout_reset(vm_id);
         faulted
     }
 
     /// `watchdog.trackedIds()` (`C2` reconciler): every slot ID with holds, faults, restart
-    /// budget, fault-retry schedule, or node-probe failure state.
+    /// budget, fault-retry schedule, or probe failure state.
     pub fn tracked_ids(&self) -> Vec<String> {
         let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         ids.extend(self.d.holds.tracked_ids());
@@ -243,19 +279,19 @@ impl KernelWatchdog {
         let st = self.st.lock();
         ids.extend(st.restarts.keys().cloned());
         ids.extend(st.fault_retry_at.keys().cloned());
-        ids.extend(st.node_probe_failures.keys().cloned());
+        ids.extend(st.probe_failures.keys().cloned());
         ids.into_iter().collect()
     }
 
     /// `watchdog.forget(id)` (`C2` reconciler repair): drop all in-process watchdog state for a
-    /// removed slot (holds, faults, restart budget, fault retry timers, node probe failures).
+    /// removed slot (holds, faults, restart budget, fault retry timers, probe failures).
     pub fn forget(&self, vm_id: &str) -> bool {
         let h = self.d.holds.forget(vm_id);
         let f = self.d.faults.delete(vm_id);
         let mut st = self.st.lock();
         let r = st.restarts.remove(vm_id).is_some();
         let fr = st.fault_retry_at.remove(vm_id).is_some();
-        let np = st.node_probe_failures.remove(vm_id).is_some();
+        let np = st.probe_failures.remove(vm_id).is_some();
         drop(st);
         h || f || r || fr || np
     }
@@ -291,12 +327,11 @@ impl KernelWatchdog {
             st.fault_retry_at.insert(id, at + retry_ms);
             return true;
         }
-        let first = cfg.restart_backoff_sec[0] as i64 * 1000;
         let window = cfg.restart_window_sec as i64 * 1000;
-        let state = st.restarts.entry(id.clone()).or_insert_with(|| Budget {
-            attempts: Vec::new(),
-            next_at: at + first,
-        });
+        let state = st
+            .restarts
+            .entry(id.clone())
+            .or_insert_with(|| Budget::initial(cfg, at));
         state.attempts.retain(|t| at - t < window);
         if at < state.next_at {
             return false;
@@ -457,30 +492,37 @@ impl KernelWatchdog {
             }
             return self.revive_down(cfg, vm, observed).await;
         }
-        let timeout = if node.is_some() {
-            NODE_SLOT_HEALTH_TIMEOUT_MS
+        let current = if node.is_some() {
+            self.d.kernel.probe(vm, NODE_SLOT_HEALTH_TIMEOUT_MS).await
         } else {
-            800
+            // The UDS client's own timers bound individual reads and allow 10 s for connect.
+            tokio::time::timeout(
+                Duration::from_millis(LOCAL_SLOT_HEALTH_TIMEOUT_MS),
+                self.d.kernel.probe(vm, LOCAL_SLOT_HEALTH_TIMEOUT_MS),
+            )
+            .await
+            .unwrap_or(Err(HealthError::Timeout))
         };
-        let current = self.d.kernel.health(vm, timeout).await;
         self.d.log.log(format!("health {id}"));
-        let cur = current.as_ref();
+        let cur = current.as_ref().ok();
         if self.d.holds.is_held(&id) {
             return;
         }
         {
             let mut st = self.st.lock();
-            if node.is_some()
-                && !health::process_up(cur)
-                && cur.and_then(|h| h.get("healthy")) != Some(&Value::Bool(false))
-            {
-                let f = st.node_probe_failures.entry(id.clone()).or_insert(0);
-                *f += 1;
-                if *f < NODE_SLOT_FAILURES_BEFORE_RESTART {
-                    return;
+            if let Some(failures) = st.defer_probe(&id, node.is_some(), &current) {
+                if node.is_none() {
+                    // Count the existing initial back-off from the first missed probe.
+                    st.restarts
+                        .entry(id.clone())
+                        .or_insert_with(|| Budget::initial(cfg, self.now()));
+                    drop(st);
+                    tracing::warn!(
+                        vm = %id, failures, timeout_ms = LOCAL_SLOT_HEALTH_TIMEOUT_MS,
+                        "kernel-watchdog health probe timed out; deferring recovery"
+                    );
                 }
-            } else {
-                st.node_probe_failures.remove(&id);
+                return;
             }
         }
         if self.d.kernel.uses_cc_node(vm) && health::process_up(cur) {
@@ -516,6 +558,14 @@ impl KernelWatchdog {
                 "principal_identity_drift (locked={} expected={expected})",
                 health::locked_principal(cur)
             )
+        } else if let Err(error) = current {
+            match error {
+                HealthError::Timeout => "kernel health probe timed out",
+                HealthError::Connect => "kernel health socket connection failed",
+                HealthError::Reset => "kernel health connection reset",
+                HealthError::TooLarge => "kernel health response too large",
+            }
+            .into()
         } else {
             health::unhealthy_reason(cur)
         };
@@ -690,7 +740,7 @@ impl KernelWatchdog {
             health_timeout_ms: Some(if node {
                 NODE_SLOT_HEALTH_TIMEOUT_MS
             } else {
-                800
+                LOCAL_SLOT_HEALTH_TIMEOUT_MS
             }),
             force,
         };
@@ -704,7 +754,7 @@ impl KernelWatchdog {
         let at = self.now();
         if matches!(result.reason.as_deref(), Some("already_up" | "busy")) {
             let mut st = self.st.lock();
-            st.node_probe_failures.remove(&id);
+            st.probe_failures.remove(&id);
             if let Some(b) = st.restarts.get_mut(&id) {
                 b.next_at = at + cfg.interval_sec as i64 * 1000;
             }
@@ -819,5 +869,34 @@ impl KernelWatchdog {
             let _g = self.d.holds.begin_check(&id);
             self.check_vm(&cfg, &vm, &routing).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_timeout_requires_three_consecutive_probes() {
+        let mut state = WdState::default();
+        let timeout = Err(HealthError::Timeout);
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(1));
+        let busy = Ok(json!({"ok": true, "healthy": true, "ready_slots": 0, "active": 20}));
+        assert_eq!(state.defer_probe("vm", false, &busy), None);
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(1));
+        assert_eq!(state.defer_probe("vm", false, &timeout), Some(2));
+        assert_eq!(state.defer_probe("vm", false, &timeout), None);
+    }
+
+    #[test]
+    fn local_connect_failure_and_explicit_unhealthy_skip_confirmation() {
+        let mut state = WdState::default();
+        let connect = Err(HealthError::Connect);
+        let unhealthy = Ok(json!({"healthy": false}));
+        assert_eq!(state.defer_probe("vm", false, &connect), None);
+        assert_eq!(state.defer_probe("vm", false, &unhealthy), None);
+        assert_eq!(state.defer_probe("node", true, &connect), Some(1));
+        assert_eq!(state.defer_probe("node", true, &unhealthy), None);
     }
 }

@@ -1084,7 +1084,13 @@ impl SlotSync for GeminiSlotSync {
             "markSlotInactive" => {
                 let store = self.store.clone();
                 tokio::spawn(async move {
-                    let _ = store.slot_identities().mark_inactive(&slot_id, None).await;
+                    if let Err(e) = store.slot_identities().mark_inactive(&slot_id, None).await {
+                        tracing::warn!(
+                            slot_id = %slot_id,
+                            error = %e,
+                            "[gemini] mark_inactive failed"
+                        );
+                    }
                 });
             }
             _ => {
@@ -1221,8 +1227,21 @@ impl PoolMembership for GeminiPoolMembership {
         let store = self.0.clone();
         let id = env_id.to_owned();
         tokio::spawn(async move {
-            let _ = store.vm_pools().remove_vm(&id).await;
-            let _ = store.vm_pools().remove_vm(&format!("gemini:{id}")).await;
+            if let Err(e) = store.vm_pools().remove_vm(&id).await {
+                tracing::warn!(
+                    env_id = %id,
+                    error = %e,
+                    "[gemini] vm_pools.remove_vm failed"
+                );
+            }
+            let prefixed = format!("gemini:{id}");
+            if let Err(e) = store.vm_pools().remove_vm(&prefixed).await {
+                tracing::warn!(
+                    env_id = %prefixed,
+                    error = %e,
+                    "[gemini] vm_pools.remove_vm failed"
+                );
+            }
         });
     }
 }

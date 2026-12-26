@@ -1328,6 +1328,10 @@ enum MatchedRoute {
         sanitizer: Option<BodySanitizer>,
         projector: Option<ResponseProjector>,
     },
+    DelegateAnyScope {
+        any_of_scopes: &'static [&'static str],
+        panel_path: String,
+    },
 }
 
 /// The routes the dispatcher serves: the core table, then those an extension adds under it.
@@ -1363,7 +1367,7 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
         return Some(MatchedRoute::Ping);
     }
 
-    // 1. Overview / Dashboard
+    // 1. Overview / Dashboard & read-only Analytics
     if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
         return Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
@@ -1372,6 +1376,12 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             unwrap_item: false,
             sanitizer: None,
             projector: Some(ResponseProjector::Overview),
+        });
+    }
+    if *method == HttpMethod::GET && sub == "/analytics/pool-mortality" {
+        return Some(MatchedRoute::DelegateAnyScope {
+            any_of_scopes: &["overview:read", "analytics:read"],
+            panel_path: "/api/panel/analytics/pool-mortality".to_owned(),
         });
     }
 
@@ -3546,6 +3556,41 @@ impl IntegrationRuntime {
                     &req_headers,
                     self.public_base_url.as_deref(),
                 )
+            }
+            MatchedRoute::DelegateAnyScope {
+                any_of_scopes,
+                panel_path,
+            } => {
+                if !any_of_scopes.iter().any(|scope| token.has_scope(scope)) {
+                    let mut extra = Map::new();
+                    extra.insert("required_any_scope".into(), json!(any_of_scopes));
+                    return err_response(
+                        StatusCode::FORBIDDEN,
+                        "scope_denied",
+                        &format!(
+                            "Integration token lacks any required scope ({})",
+                            any_of_scopes.join(" | ")
+                        ),
+                        Some(extra),
+                        &req_headers,
+                        self.public_base_url.as_deref(),
+                    );
+                }
+                let (status, body) = self
+                    .run_delegated(
+                        &method,
+                        &panel_path,
+                        query.as_deref(),
+                        host_header.as_deref(),
+                        req_headers.get(header::IF_MATCH),
+                        &token.id,
+                        token.permissions(),
+                        Bytes::new(),
+                        None,
+                        false,
+                    )
+                    .await;
+                json_response(status, &body, &req_headers, self.public_base_url.as_deref())
             }
             MatchedRoute::Delegate {
                 scopes,

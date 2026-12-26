@@ -147,6 +147,12 @@ pub struct FsmConfig {
     /// and restarts the wait; a passing one returns the exit to `HEALTHY`.
     /// Auth (407) and TLS-verify quarantines never recover on their own.
     /// `0` keeps quarantine sticky until a manual probe or manual enable.
+    ///
+    /// When the process has only one exit, `quarantine_*` and `cooldown_base_ms` /
+    /// `cooldown_max_ms` do not apply (TLS verify still quarantines): from
+    /// `cooldown_threshold` on, one attempt per second is let through, 407 included.
+    /// Timeouts inside `boot_grace_ms` still leave the state and failure count alone, but the
+    /// same number of consecutive rounds of them paces attempts the same way.
     pub quarantine_recheck_ms: u64,
     /// Sliding window (ms) for Fleet Circuit Breaker.
     pub fleet_window_ms: u64,

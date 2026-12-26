@@ -270,6 +270,10 @@ pub fn audit_pool_member_subnets(
     conflicts
 }
 
+/// Default minimum distinct A-class banned accounts within 24h on the same `/24` before
+/// auto-pausing surviving peers.
+pub const SUBNET_CASCADE_DEFAULT_MIN_BANS: usize = 2;
+
 /// Same-`/24` cascade risk alert emitted when a live VM hits real-time `auth_dead`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubnetCascadeAlert {
@@ -312,6 +316,25 @@ pub fn build_subnet_cascade_alert(
         auto_paused: auto_pause,
         mark_pending_rebind: auto_pause,
     })
+}
+
+/// Policy-gated wrapper over [`build_subnet_cascade_alert`]: only sets `auto_paused = true` when
+/// `distinct_bans_24h >= min_bans_in_24h` (typically 2), `dry_run` is false, and the platform
+/// `FleetBreaker` has not tripped.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_subnet_cascade_alert(
+    dead_vm_id: &str,
+    dead_proxy_id: Option<&str>,
+    dead_subnet: &str,
+    live_peers: &[(String, String)],
+    distinct_bans_24h: usize,
+    min_bans_in_24h: usize,
+    dry_run: bool,
+    fleet_breaker_tripped: bool,
+) -> Option<SubnetCascadeAlert> {
+    let threshold = min_bans_in_24h.max(1);
+    let auto_pause = !dry_run && !fleet_breaker_tripped && distinct_bans_24h >= threshold;
+    build_subnet_cascade_alert(dead_vm_id, dead_proxy_id, dead_subnet, live_peers, auto_pause)
 }
 
 /// Guard outcome when switching a legacy `official_full` account to `zero` / `zero_inject`.
@@ -543,6 +566,59 @@ mod tests {
         assert!(
             build_subnet_cascade_alert("cf-safe", None, "198.18.0.0/24", &peers, false).is_none()
         );
+
+        // Policy-gated evaluation: requires >=2 bans in 24h, not dry_run, and FleetBreaker clear.
+        let single_ban = evaluate_subnet_cascade_alert(
+            "cf-0001",
+            Some("px-a1"),
+            "192.0.2.0/24",
+            &peers,
+            1,
+            SUBNET_CASCADE_DEFAULT_MIN_BANS,
+            false,
+            false,
+        )
+        .expect("single ban still emits alert");
+        assert!(!single_ban.auto_paused);
+
+        let breaker_suppressed = evaluate_subnet_cascade_alert(
+            "cf-0001",
+            Some("px-a1"),
+            "192.0.2.0/24",
+            &peers,
+            2,
+            SUBNET_CASCADE_DEFAULT_MIN_BANS,
+            false,
+            true,
+        )
+        .expect("breaker-suppressed alert still emitted");
+        assert!(!breaker_suppressed.auto_paused);
+
+        let dry_run_alert = evaluate_subnet_cascade_alert(
+            "cf-0001",
+            Some("px-a1"),
+            "192.0.2.0/24",
+            &peers,
+            2,
+            SUBNET_CASCADE_DEFAULT_MIN_BANS,
+            true,
+            false,
+        )
+        .expect("dry_run alert still emitted");
+        assert!(!dry_run_alert.auto_paused);
+
+        let enforced = evaluate_subnet_cascade_alert(
+            "cf-0001",
+            Some("px-a1"),
+            "192.0.2.0/24",
+            &peers,
+            2,
+            SUBNET_CASCADE_DEFAULT_MIN_BANS,
+            false,
+            false,
+        )
+        .expect("enforced alert emitted");
+        assert!(enforced.auto_paused);
     }
 
     #[test]

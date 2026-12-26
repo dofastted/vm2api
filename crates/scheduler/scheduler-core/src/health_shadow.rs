@@ -39,6 +39,7 @@ pub struct ObserveOutcome {
     pub verdict: Option<Verdict>,
     pub breaker_tripped: bool,
     pub accepted: usize,
+    pub quarantine_suppressed: bool,
 }
 
 #[derive(Default)]
@@ -247,26 +248,27 @@ impl CredentialHealthTracker {
         key: &NodeKey,
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         now_ms: u64,
-    ) -> Option<Verdict> {
+    ) -> (Option<Verdict>, bool) {
         let Some(binding) = binding else {
-            if self.gemini_generations.remove(key).is_some() {
+            let changed = self.gemini_generations.remove(key).is_some();
+            if changed {
                 self.states.remove(key);
             }
-            return None;
+            return (None, changed);
         };
         let generation = binding.credential_generation.clone();
-        if self
+        let generation_changed = self
             .gemini_generations
             .insert(key.clone(), generation.clone())
-            != Some(generation)
-        {
+            != Some(generation);
+        if generation_changed {
             self.states.remove(key);
         }
         let state = self
             .states
             .entry(key.clone())
             .or_insert_with(|| HealthState::new(Channel::GeminiHost));
-        Some(verdict(&state, now_ms))
+        (Some(verdict(&state, now_ms)), generation_changed)
     }
 
     pub(crate) fn uses_gemini_model_test(&self, key: &str) -> bool {
@@ -345,6 +347,14 @@ impl CredentialHealthTracker {
         Value::Object(map)
     }
 
+    pub fn is_breaker_tripped(&self, platform: Platform, now_ms: u64) -> bool {
+        self.breaker
+            .lock()
+            .snapshot(now_ms)
+            .get(&platform)
+            .is_some_and(|s| s.tripped)
+    }
+
     pub fn shadow_report(
         &self,
         policy: &CredentialHealthPolicy,
@@ -410,6 +420,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let scope = quota_group
@@ -477,6 +488,7 @@ impl CredentialHealthTracker {
                         | "invalid_grant"
                         | "account_banned"
                         | "organization_disabled"
+                        | "account_on_hold"
                         | "tos_violation"
                         | "account_suspended"
                         | "gemini_account_suspended",
@@ -647,12 +659,6 @@ impl CredentialHealthTracker {
         outcome
     }
 
-    pub(crate) fn reset_host_403_strikes(&self, key: &NodeKey, now: u64) {
-        if let Some(mut state) = self.states.get_mut(key) {
-            state.reset_403_strikes(now);
-        }
-    }
-
     pub fn observe_inference_success(
         &self,
         node_type: NodeType,
@@ -666,6 +672,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -691,6 +698,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -966,20 +974,19 @@ impl CredentialHealthTracker {
             });
         let tr = apply(prev, observation, now_ms);
         let accepted = tr.events.len().max(usize::from(confirmed));
-        let permission_lock = tr.state.requires_403_reauth()
-            && tr
-                .events
-                .iter()
-                .any(|ev| ev.evidence.code == ReasonCode::Reauth);
-        let entered_quarantine = permission_lock
-            || tr.events.iter().any(|ev| {
-                matches!(
-                    ev.evidence.code,
-                    ReasonCode::AccountBanned
-                        | ReasonCode::CredentialRevoked
-                        | ReasonCode::BanSuspected
-                )
-            });
+        let entered_quarantine = tr.events.iter().any(|ev| {
+            matches!(
+                ev.evidence.code,
+                ReasonCode::AccountBanned
+                    | ReasonCode::CredentialRevoked
+                    | ReasonCode::BanSuspected
+                    | ReasonCode::Reauth
+                    | ReasonCode::VerifyAccount
+                    | ReasonCode::LocationUnsupported
+                    | ReasonCode::ClientUnsupported
+                    | ReasonCode::AccountIneligible
+            )
+        });
         let total_nodes = cfg
             .nodes
             .iter()
@@ -990,22 +997,12 @@ impl CredentialHealthTracker {
             let mut b = self.breaker.lock();
             if entered_quarantine {
                 b.record_incident(platform, node_key.as_str(), now_ms, total_nodes)
-                    || permission_lock
-                        && cfg.pools.iter().filter(|p| p.enabled).any(|p| {
-                            let members = p
-                                .members
-                                .iter()
-                                .filter(|m| m.enabled && m.node_type == node_type)
-                                .map(|m| m.node_key.as_str());
-                            b.protect_pool(platform, node_key.as_str(), members, now_ms)
-                        })
             } else {
                 b.is_tripped(platform)
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if (channel == Channel::GeminiHost && permission_lock
-            || channel != Channel::GeminiHost && mode == CredentialHealthMode::Enforce)
+        if (mode == CredentialHealthMode::Enforce || channel == Channel::GeminiHost)
             && entered_quarantine
             && breaker_tripped
         {
@@ -1014,6 +1011,7 @@ impl CredentialHealthTracker {
                 verdict: self.verdict_for(node_key.as_str(), now_ms),
                 breaker_tripped: true,
                 accepted: 0,
+                quarantine_suppressed: true,
             };
         }
         let v = verdict(&tr.state, now_ms);
@@ -1048,6 +1046,7 @@ impl CredentialHealthTracker {
             verdict: Some(v),
             breaker_tripped,
             accepted,
+            quarantine_suppressed: false,
         }
     }
 
@@ -1259,9 +1258,7 @@ fn slot_to_dto(
         observed_at_ms: slot.observed_at_ms,
         until_ms: slot.until_ms,
         confirm_deadline_ms: slot.confirm_deadline_ms,
-        history_json: if node_type == NodeType::GeminiEnv
-            || (slot.code == ReasonCode::Reauth && slot.http_status == Some(403))
-        {
+        history_json: if node_type == NodeType::GeminiEnv {
             serde_json::json!({"credential_generation":generation,"last_test":slot.last_test,"history":slot.history,"message":slot.message,"action_url":slot.action_url,"http_status":slot.http_status}).to_string()
         } else {
             serde_json::to_string(&slot.history).unwrap_or_else(|_| "[]".to_owned())
@@ -1607,58 +1604,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_permission_403_requires_reauth_after_restart_until_unrest() {
-        let clock = Arc::new(ManualClock::new(10_000));
-        let boot = || {
-            setup_engine(
-                clock.clone(),
-                CredentialHealthPolicy::default(),
-                vec![test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic)],
-            )
-        };
-        let engine = boot();
-        for i in 0..3 {
-            assert!(engine.live_snapshot().nodes[0].schedulable);
-            let acq = engine
-                .acquire(acq_req(&format!("denied-{i}")))
-                .await
-                .unwrap();
-            engine.release(ReleaseRequest {
-                lease_id: acq.lease_id,
-                outcome: ReleaseOutcome::Error,
-                http_status: Some(403),
-                error_class: Some(ErrorClass::AuthError),
-                error_signature: Some("permission_error".into()),
-                error_message: Some("Forbidden".into()),
-                ..Default::default()
-            });
-            clock.advance_ms(90_000);
-        }
-        assert!(!engine.live_snapshot().nodes[0].schedulable);
-        let batch = engine.drain_persistence(DrainRequest::default()).unwrap();
-        let restored = boot();
-        restored.hydrate_credential_health_states(&batch.credential_health_upserts);
-        assert_eq!(
-            restored.live_snapshot().nodes[0]
-                .unschedulable_reason
-                .as_deref(),
-            Some("reauth_required")
-        );
-        restored.unrest(UnrestRequest {
-            node_key: "claude_vm:vm1".into(),
-            ..Default::default()
-        });
-        assert!(restored.live_snapshot().nodes[0].schedulable);
-        assert!(
-            !restored
-                .drain_persistence(DrainRequest::default())
-                .unwrap()
-                .credential_health_deletes
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
     async fn enforce_mode_post_quarantine_ok_clears_and_fleet_breaker_halts_quarantine() {
         let clock = Arc::new(ManualClock::new(10_000));
         let nodes = (0..6)
@@ -1907,7 +1852,14 @@ mod tests {
             }
         }
 
-        // A business failure is not a model-test observation.
+        // Deterministic A/B business failure on GeminiHost IS accepted; generic 500 is not.
+        let req_500 = HealthObserveRequest {
+            node_key: "gemini_env:g1".into(),
+            source: "inference".into(),
+            http_status: Some(500),
+            ..Default::default()
+        };
+        assert_eq!(engine.observe_health(req_500).accepted, 0);
         let req = HealthObserveRequest {
             node_key: "gemini_env:g1".into(),
             source: "inference".into(),
@@ -1915,7 +1867,7 @@ mod tests {
             upstream_reason: Some("VALIDATION_REQUIRED".into()),
             ..Default::default()
         };
-        assert_eq!(engine.observe_health(req).accepted, 0);
+        assert_eq!(engine.observe_health(req).accepted, 1);
 
         // 4. Claude Fable 7d_oi 429 records scoped capacity cooldown
         let cl_acq = engine.acquire(acq_req("cl-fable")).await.unwrap();
@@ -2155,7 +2107,7 @@ mod tests {
         assert!(!node.schedulable);
         assert_eq!(
             node.unschedulable_reason.as_deref(),
-            Some("VALIDATION_REQUIRED")
+            Some("verification_required")
         );
 
         let mut acq = acq_req("verify-lock");
@@ -2199,7 +2151,7 @@ mod tests {
         assert!(!node2.schedulable);
         assert_eq!(
             node2.unschedulable_reason.as_deref(),
-            Some("VALIDATION_REQUIRED")
+            Some("verification_required")
         );
         assert!(engine2.acquire(acq).await.is_err());
     }

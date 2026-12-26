@@ -176,8 +176,8 @@ async fn execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_rec
 }
 
 #[tokio::test]
-async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches() {
-    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches().await;
+async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches() {
+    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches().await;
 }
 
 #[tokio::test]

@@ -348,9 +348,14 @@ pub type LiveProbe = dyn Fn(
     + Send
     + Sync;
 
+/// Synchronous hook notified whenever a Claude VM observes pre-commit `auth_dead` / ban telemetry,
+/// allowing the control plane to run same-`/24` subnet cascade alerting & protective pausing.
+pub type ClaudeAuthDeadHook = Arc<dyn Fn(&NodeKey, &str) + Send + Sync>;
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
+    pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -372,6 +377,7 @@ pub struct FailoverRunner {
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
+    gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
@@ -437,6 +443,7 @@ impl FailoverRunner {
         ));
         Self {
             live_probe: std::sync::OnceLock::new(),
+            claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
             auth_store,
@@ -464,6 +471,9 @@ impl FailoverRunner {
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
+            ),
+            gemini_system_prefix_affinity: Arc::new(
+                crate::unified::GeminiSystemPrefixAffinityStore::new(),
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
@@ -623,12 +633,20 @@ impl FailoverRunner {
             body_snippet,
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
-        if result.is_some_and(|batch| batch.updated == 0)
-            || !engine
-                .config_snapshot()
-                .codex_grant(&node_key)
-                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
-        {
+        let batch_zero = result.is_some_and(|batch| batch.updated == 0);
+        let grant_mismatch = !engine
+            .config_snapshot()
+            .codex_grant(&node_key)
+            .is_some_and(|g| g.resolve(vm_id, grant).is_some());
+        if batch_zero || grant_mismatch {
+            tracing::warn!(
+                node_key = %node_key,
+                vm_id = %vm_id,
+                http_status = status.as_u16(),
+                batch_updated_zero = batch_zero,
+                codex_grant_mismatch = grant_mismatch,
+                "dropping codex response telemetry due to codex_grant mismatch or zero updated batch"
+            );
             return None;
         }
         if let Some(hook) = hook
@@ -917,6 +935,12 @@ impl FailoverRunner {
         &self.gemini_conversation_lineage
     }
 
+    pub fn gemini_system_prefix_affinity(
+        &self,
+    ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
+        &self.gemini_system_prefix_affinity
+    }
+
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
         &self.gemini_session_presets
     }
@@ -1121,11 +1145,11 @@ pub(crate) fn is_zero_execution_slot_busy(
         })
 }
 
-/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+/// Builds the `429 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
 pub(crate) fn build_session_home_slot_busy_payload(
     attempt_count: u32,
 ) -> (StatusCode, HeaderMap, Bytes) {
-    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let status = StatusCode::TOO_MANY_REQUESTS;
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -1138,7 +1162,7 @@ pub(crate) fn build_session_home_slot_busy_payload(
             "error": {
                 "type": "overloaded_error",
                 "code": "pool_overloaded",
-                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "message": crate::unified::CLIENT_POOL_BUSY_MESSAGE,
                 "details": {
                     "reason": "session_home_slot_busy",
                     "attempt_count": attempt_count,
@@ -1429,7 +1453,7 @@ mod keep_session_home_tests {
         ));
 
         let (status, headers, body) = build_session_home_slot_busy_payload(3);
-        assert_eq!(status.as_u16(), 529);
+        assert_eq!(status.as_u16(), 429);
         assert_eq!(
             headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
             Some("1")

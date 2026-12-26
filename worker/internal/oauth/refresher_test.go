@@ -342,3 +342,124 @@ func TestEnsureForcedCallerJoiningUnforcedCachedFlightForcesRefresh(t *testing.T
 		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
 	}
 }
+
+func TestParseRetryAfterAndBounds(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	if got := parseRetryAfter("", now); got != 0 {
+		t.Fatalf("empty Retry-After = %v, want 0", got)
+	}
+	if got := parseRetryAfter("0", now); got != 0 {
+		t.Fatalf("zero Retry-After = %v, want 0", got)
+	}
+	if got := parseRetryAfter("-5", now); got != 0 {
+		t.Fatalf("negative Retry-After = %v, want 0", got)
+	}
+	if got := parseRetryAfter("7", now); got != 7*time.Second {
+		t.Fatalf("delta-seconds Retry-After = %v, want 7s", got)
+	}
+	if got := parseRetryAfter("120", now); got != maxRetryAfter {
+		t.Fatalf("capped delta-seconds Retry-After = %v, want %v", got, maxRetryAfter)
+	}
+
+	futureDate := now.Add(12 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(futureDate, now); got != 12*time.Second {
+		t.Fatalf("HTTP-date Retry-After = %v, want 12s", got)
+	}
+	farFuture := now.Add(5 * time.Minute).Format(http.TimeFormat)
+	if got := parseRetryAfter(farFuture, now); got != maxRetryAfter {
+		t.Fatalf("capped HTTP-date Retry-After = %v, want %v", got, maxRetryAfter)
+	}
+	pastDate := now.Add(-10 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(pastDate, now); got != 0 {
+		t.Fatalf("past HTTP-date Retry-After = %v, want 0", got)
+	}
+	if got := retryDelay(1, 45*time.Second); got != maxRetryAfter {
+		t.Fatalf("retryDelay cap = %v, want %v", got, maxRetryAfter)
+	}
+}
+
+func TestEnsureHonorsRetryAfterOn429And503(t *testing.T) {
+	var calls atomic.Int32
+	var callTimes []time.Time
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		n := calls.Add(1)
+		mu.Lock()
+		callTimes = append(callTimes, time.Now())
+		mu.Unlock()
+		if n == 1 {
+			writer.Header().Set("Retry-After", "1")
+			writer.WriteHeader(http.StatusTooManyRequests)
+			_, _ = writer.Write([]byte(`{"error":"rate_limit_error","error_description":"slow down"}`))
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"access_token":"access-after-429","refresh_token":"refresh-after-429","expires_in":28800}`))
+	}))
+	defer upstream.Close()
+
+	store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := store.Save(credential.Credential{
+		AccessToken:  "access-old",
+		RefreshToken: "refresh-old",
+		ExpiresAt:    time.Now().Add(-time.Minute).UnixMilli(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &Refresher{
+		Store:    store,
+		Client:   upstream.Client(),
+		TokenURL: upstream.URL,
+		MaxTries: 2,
+	}
+	res, err := refresher.Ensure(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Ensure failed after 429 Retry-After: %v", err)
+	}
+	if !res.Refreshed || res.Credential.AccessToken != "access-after-429" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+	mu.Lock()
+	elapsed := callTimes[1].Sub(callTimes[0])
+	mu.Unlock()
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("retry happened too quickly (%v), Retry-After=1s was not honored", elapsed)
+	}
+}
+
+func TestEnsureRetryAfterRespectsContextCancel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Retry-After", "20")
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = writer.Write([]byte(`{"error":"overloaded","error_description":"try later"}`))
+	}))
+	defer upstream.Close()
+
+	store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := store.Save(credential.Credential{
+		AccessToken:  "access-old",
+		RefreshToken: "refresh-old",
+		ExpiresAt:    time.Now().Add(-time.Minute).UnixMilli(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &Refresher{
+		Store:    store,
+		Client:   upstream.Client(),
+		TokenURL: upstream.URL,
+		MaxTries: 2,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := refresher.Ensure(ctx, true); err == nil {
+		t.Fatal("expected context deadline exceeded while waiting on Retry-After")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("context cancel did not interrupt Retry-After wait promptly (%v)", time.Since(start))
+	}
+}

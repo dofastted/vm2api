@@ -79,6 +79,7 @@ pub async fn probe_exit(
 
     let do_tls = force_tls || exit.tls_probe_required.load(Ordering::Relaxed);
     engine.metrics.probes_run.fetch_add(1, Ordering::Relaxed);
+    let round = exit.fsm.round();
 
     let res: Result<(), ProxyError> = tokio::time::timeout(timeout, async {
         let tunnel = exit
@@ -120,7 +121,7 @@ pub async fn probe_exit(
             }
             let kind = failure_kind_from_error(&e).unwrap_or(FailureKind::Transport);
             let msg = e.to_string();
-            engine.record_exit_failure(exit, kind, &msg);
+            engine.record_admitted_failure(exit, Some(round), kind, &msg);
             (false, Some(msg))
         }
     };

@@ -1511,7 +1511,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
     }
 
     // --- Case 7d: Generic 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution` (or with conflicting
-    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to 503 ---
+    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to pool-busy ---
     for (label, status, hdrs, body) in [
         (
             "missing_phase_429",
@@ -1569,7 +1569,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(resp.status(), status, "{label}");
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1635,7 +1635,12 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("号池负载过高，稍后再试"), "{text}");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
@@ -1759,7 +1764,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 11: Non-stream 429/529 rewrite to `503 pool_capacity_exhausted` ONLY when pure pre-execution ---
+    // --- Case 11: Non-stream 429/529 rewrite to `429 pool_overloaded` ONLY when pure pre-execution ---
     // (a) Post-execution / ambiguous 429 (with usage or non-pre-execution code) MUST pass through verbatim as 429.
     for (label, body) in [
         (
@@ -1808,7 +1813,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(val["error"]["code"], body["error"]["code"], "{label}");
         assert_eq!(val["error"]["message"], body["error"]["message"], "{label}");
         assert_eq!(val.get("usage"), body.get("usage"), "{label}");
-        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_ne!(val["error"]["code"], "pool_overloaded", "{label}");
         assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
         assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
         assert_eq!(engine.health().active_leases, 0, "{label}");
@@ -1816,7 +1821,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 503 `pool_capacity_exhausted`.
+    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 429 `pool_overloaded`.
     {
         let tmp = TempDir::new("429_pure_pre_exec_exhausted");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1852,10 +1857,11 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         let raw = resp.into_body().collect().await.unwrap().to_bytes();
         let val: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(val["error"]["code"], "pool_capacity_exhausted");
+        assert_eq!(val["error"]["code"], "pool_overloaded");
+        assert_eq!(val["error"]["message"], "号池负载过高，稍后再试");
         assert_eq!(s1.load(Ordering::SeqCst), 1);
         assert_eq!(s2.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);

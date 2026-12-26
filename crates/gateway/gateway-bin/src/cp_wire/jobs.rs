@@ -49,8 +49,8 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::lifecycle::{BoxFut, SlotCmd, StartBy, StepError};
 use vm2_slotjobs::world::{
-    BootPort, ContainerPort, ContainerState, EnsureOpts, Ensured, Inspected, KernelPort, NodeHooks,
-    PatchFn, SchedulerHooks, SlotRecords,
+    BootPort, ContainerPort, ContainerState, EnsureOpts, Ensured, HealthError, Inspected,
+    KernelPort, NodeHooks, PatchFn, SchedulerHooks, SlotRecords,
 };
 
 /// Embedded `SchedulerEngine` as the S9 slot loops see it.
@@ -198,13 +198,26 @@ impl UdsKernel {
 }
 
 impl KernelPort for UdsKernel {
-    fn health<'a>(&'a self, vm: &'a JsObject, timeout_ms: u64) -> BoxFut<'a, Option<Value>> {
+    fn probe<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        timeout_ms: u64,
+    ) -> BoxFut<'a, Result<Value, HealthError>> {
+        use vm2_sched_helpers::dataplane::uds::TransportKind;
+
         Box::pin(async move {
             let (sock, token) = self.socket(vm);
             self.client
                 .health(&sock, token.as_deref(), Duration::from_millis(timeout_ms))
                 .await
-                .ok()
+                .map_err(|e| match e.kind {
+                    TransportKind::FirstByteTimeout | TransportKind::IdleTimeout => {
+                        HealthError::Timeout
+                    }
+                    TransportKind::Connect => HealthError::Connect,
+                    TransportKind::Reset => HealthError::Reset,
+                    TransportKind::TooLarge => HealthError::TooLarge,
+                })
         })
     }
 

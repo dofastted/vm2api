@@ -2682,9 +2682,7 @@ class Maintenance:
             egress = relative == "bin/kin-egress"
             mode = 0o755 if egress else 0o644
             if egress:
-                if self.egress_matches(current):
-                    mode = stat.S_IMODE(require_root(current, stat.S_ISREG).st_mode)
-                    copy_file(current, previous / relative, mode, pin=self.egress_pin)
+                self.save_egress(current)
                 self.prepare_egress(target / relative, current)
                 continue
             if exists(current):
@@ -2712,6 +2710,26 @@ class Maintenance:
                     else self.bundle / relative
                 )
             copy_file(source, target / relative, mode)
+
+    def save_egress(self, current):
+        """Keep the running egress and its digest for this transaction's restore."""
+        try:
+            info = require_root(current, stat.S_ISREG)
+        except (OSError, ValueError):
+            return
+        if not 0 < info.st_size <= MAX_MEMBER:
+            return
+        before = self.transaction / "before"
+        # An older daemon finishing this job pin-checks runtime/, so an off-pin
+        # copy there would leave the job pending for good.
+        saved = before / (
+            "runtime/bin/kin-egress"
+            if self.egress_matches(current)
+            else "egress-previous"
+        )
+        copy_file(current, saved, stat.S_IMODE(info.st_mode))
+        record = {"size": saved.stat().st_size, "sha256": file_sha256(saved)}
+        atomic_file(before / "egress.json", json.dumps(record).encode())
 
     def egress_matches(self, path):
         try:
@@ -3131,9 +3149,20 @@ class Maintenance:
         for relative in RUNTIME_FILES:
             target = self.runtime / relative
             source = tree / "runtime" / relative
+            pin = None
+            if relative == "bin/kin-egress":
+                pin = self.egress_pin
+                # Only a restore has a record: it admits exactly the replaced
+                # program, even after this daemon's release pin has moved on.
+                record = read_optional(tree / "egress.json", 4096)
+                if record is not None:
+                    pin = parse_json(record)
+                    if not valid_pin(pin):
+                        raise fail("journal_invalid")
+                    if exists(tree / "egress-previous"):
+                        source = tree / "egress-previous"
             if exists(source):
                 mode = stat.S_IMODE(require_root(source, stat.S_ISREG).st_mode)
-                pin = self.egress_pin if relative == "bin/kin-egress" else None
                 copy_file(source, target, mode, pin=pin)
             elif exists(target):
                 require_root(target, stat.S_ISREG)
@@ -3187,6 +3216,12 @@ class Maintenance:
                 if exists(after):
                     shutil.rmtree(after)
                     fsync_dir(self.transaction)
+                # An off-pin copy and the record only serve this job's restore.
+                for name in ("egress-previous", "egress.json"):
+                    saved = self.transaction / "before" / name
+                    if exists(saved):
+                        saved.unlink()
+                        fsync_dir(saved.parent)
                 if exists(self.backup):
                     exchange(self.transaction, self.backup)
                 else:
