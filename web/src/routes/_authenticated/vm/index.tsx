@@ -20,6 +20,15 @@ const MobileVmPage = lazy(() =>
 function VmListRoute() {
   const { platform } = vmRoute.useSearch()
   const navigate = vmRoute.useNavigate()
+  const onPlatformChange = (
+    next?: VmPlatform,
+    options?: { replace?: boolean }
+  ) =>
+    void navigate({
+      search: { platform: next },
+      replace: options?.replace,
+      resetScroll: false,
+    })
   if (useIsMobile()) {
     return (
       <Suspense
@@ -29,23 +38,11 @@ function VmListRoute() {
           </div>
         }
       >
-        <MobileVmPage platform={platform} />
+        <MobileVmPage platform={platform} onPlatformChange={onPlatformChange} />
       </Suspense>
     )
   }
-  return (
-    <VmListPage
-      platform={platform}
-      onPlatformChange={(next, options) =>
-        void navigate({
-          search: { platform: next },
-          // 每次切换记一条历史，后退、前进能逐步还原；只有纠正网址时才替换。
-          replace: options?.replace,
-          resetScroll: false,
-        })
-      }
-    />
-  )
+  return <VmListPage platform={platform} onPlatformChange={onPlatformChange} />
 }
 
 export const Route = createFileRoute('/_authenticated/vm/')({

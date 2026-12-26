@@ -2267,6 +2267,7 @@ impl ClusterManager {
         self.drop_slot_relays_locked(vm_id, &guard);
     }
 
+    #[cfg(test)]
     pub fn has_slot_relays(&self, vm_id: &str) -> bool {
         self.slot_relays.lock().contains_key(vm_id)
     }

@@ -105,7 +105,7 @@ mod tests {
         opts.usage = retained.clone();
         for (lifecycle, expected) in [
             (
-                json!({"credential_key": "gemini:credential", "total_cost": 3, "total_tokens": 30, "requests": 5}),
+                json!({"credential_key": "gemini:credential", "total_cost": 6, "actual_cost": 3, "total_tokens": 30, "requests": 5}),
                 json!({"cost": 3, "tokens": 30, "requests": 5}),
             ),
             (
@@ -997,7 +997,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let usage_totals = |row: &Value| {
         serde_json::json!({
-            "cost": number(num_or0(row.get("total_cost"))),
+            "cost": number(num_or0(row.get("actual_cost").or_else(|| row.get("total_cost")))),
             "tokens": number(num_or0(row.get("total_tokens"))),
             "requests": number(num_or0(row.get("requests"))),
         })

@@ -709,14 +709,16 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api-endpoints` | `{ items[], presets[] }`。`items` 为脱敏视图（key 掩码）；`presets` 为内置 kind 模板 |
-| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（池内代理 id）：写入每条 `api_key_entries[].proxy_id` 并解析为 `proxy_url`；忽略客户端自填的裸 `proxy_url` 时仍可通过 `proxy_id` 绑定。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
-| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 同时写该 key 的 `proxy_id`/`proxy_url`；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
+| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（代理页里的 id），作为没写 `proxy_id` 的 `api_key_entries[]` 的默认值；某条写了空 `proxy_id` 表示这把直连。走法见下方「上游密钥的代理」。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
+| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 改该 key 的代理，空串为直连（`proxy_id`、`proxy_url` 一起清空）；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
 | DELETE | `/api-endpoints/:id` | 删除 endpoint |
 | POST | `/api-endpoints/:id/keys` | `{ api_key, proxy_id?, … }` 增 key |
-| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`） |
+| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`，空串为直连） |
 | DELETE | `/api-endpoints/:id/keys/:keyId` | 删 key |
-| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。`proxy_id` 优先于行内 `proxy_url`；body 显式带 `proxy_id`（含空串）时按 id 解析，否则用已存 key 的 `proxy_url` |
+| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。body 带了 `proxy_id` 或 `proxy_url`（含空串）就按 body 的走，都没带时用已存 key 的代理 |
 | POST | `/api-endpoints/:id/fetch-models` | 对已保存 endpoint 拉上游 `/v1/models`（可选 `key_id` 指定条目，`apply: false` 只返回不合并） |
+
+上游密钥的代理（真实请求、测试、拉模型都按这条走）：有 `proxy_id` 用代理页里现在的地址，`px-local*` 是直连；没有 `proxy_id` 但有 `proxy_url` 就走这个地址；都没有就直连。绑定的代理被删除或人工停用时，这把密钥不可用，不会改成直连；探测标成 `dead` 的仍照常试。渠道里所有密钥都因此不可用时，调用方收到 `503 api_key_proxy_unavailable`，不向上游发请求，也不记冷却。
 
 列表/详情里每条 key 含 `proxy_id`（池 id，持久化）与 `proxy_url`（解析后的转发地址，不回显账密）。
 

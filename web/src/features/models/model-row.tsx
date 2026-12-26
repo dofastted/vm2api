@@ -26,7 +26,14 @@ import {
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
-import { EditorRow, Fact, Metric, Panel } from './model-parts'
+import {
+  EditorRow,
+  Fact,
+  Metric,
+  Panel,
+  PriceFactsPanel,
+  PriceSummary,
+} from './model-parts'
 import { PresetDiff } from './model-preset'
 import {
   OpenaiCapabilityFacts,
@@ -34,6 +41,7 @@ import {
   OpenaiPriceFacts,
 } from './openai-model-parts'
 import {
+  type ExtendedPolicyPrice,
   type ModelEntry,
   type ModelParams,
   type ModelPlatform,
@@ -52,21 +60,15 @@ import {
   sortGeminiEfforts,
   thinkingPolicyLabel,
 } from './policy'
-import {
-  fmtBaseRates,
-  fmtOpenaiRates,
-  fmtPerM,
-  priceSourceLabel,
-  priceSourceVariant,
-  tiersSummary,
-} from './price-display'
 
 type Props = {
   model: ModelEntry
   preset?: Omit<ModelEntry, 'id'>
   live: boolean
   pol: ModelPolicy
-  pricing?: PolicyPrice | null
+  pricing?: ExtendedPolicyPrice | PolicyPrice | null
+  /** Optional gateway mappings pointing to this model (used by OpenAI cards). */
+  mappings?: string[]
   open: boolean
   platform: ModelPlatform
   onToggleOpen: () => void
@@ -82,6 +84,7 @@ export function ModelRow({
   live,
   pol,
   pricing,
+  mappings,
   open,
   platform,
   onToggleOpen,
@@ -109,6 +112,8 @@ export function ModelRow({
   const displayName = model.display_name || model.id
   const price = pricing?.effective ?? null
   const priceSource = pricing?.source ?? null
+  const oauthMultiplier =
+    pricing && 'oauth_multiplier' in pricing ? pricing.oauth_multiplier : null
   // GPT rows show upstream catalog facts; Google rows show Gemini default thinking effort & slot scope.
   const claude = platform === 'anthropic'
   const openai = platform === 'openai'
@@ -116,6 +121,12 @@ export function ModelRow({
   const facts = openai ? catalogFacts(model) : null
   const fast =
     !openai || /-fast$/i.test(model.id) ? null : fastAliasState(model)
+  const cardAliases = openai
+    ? [
+        ...(fast?.enabled && fast.available ? [fast.alias] : []),
+        ...(mappings || []),
+      ]
+    : model.aliases || []
   const googleSupportedEfforts = google ? geminiSupportedEfforts(model) : []
   const googleSupportsEffort = google && geminiSupportsEffort(model)
   const googleDefaultEffort = google ? geminiDefaultEffort(model) : ''
@@ -149,137 +160,122 @@ export function ModelRow({
     >
       <div
         className={cn(
-          'group rounded-xl border border-border/70 bg-card p-3 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md motion-reduce:transition-none motion-reduce:hover:translate-y-0',
+          'group flex h-full flex-col gap-3 rounded-xl border border-border/70 bg-card p-3.5 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md motion-reduce:transition-none motion-reduce:hover:translate-y-0',
           !on && 'opacity-65'
         )}
       >
-        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]'>
-          <div className='min-w-0 space-y-3'>
-            <div className='flex items-start gap-3'>
-              <div className='mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg bg-muted/70 ring-1 ring-border/60'>
-                <ModelVendorIcon modelId={model.id} className='size-5' />
-              </div>
-              <div className='min-w-0 flex-1'>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <h3 className='truncate text-base font-semibold tracking-tight'>
-                    {displayName}
-                  </h3>
-                  <Badge variant={live ? 'default' : 'secondary'}>
-                    {live ? '对外' : '隐藏'}
-                  </Badge>
-                  {google &&
-                  (model.id.startsWith('anti-') ||
-                    model.id.startsWith('ag-')) ? (
-                    <Badge variant='outline'>Antigravity 3P</Badge>
-                  ) : null}
-                  {on ? null : <Badge variant='outline'>停用</Badge>}
-                </div>
-                <p className='mt-1 truncate font-mono text-[11px] text-muted-foreground'>
-                  {model.id}
-                </p>
-                <div className='mt-1.5 flex flex-wrap items-center gap-1.5'>
-                  <span className='font-mono text-xs tabular-nums'>
-                    {openai ? fmtOpenaiRates(price) : fmtBaseRates(price)}
-                  </span>
-                  <span className='text-[10px] text-muted-foreground'>
-                    每 1M
-                  </span>
-                  <Badge variant={priceSourceVariant(priceSource)}>
-                    {priceSourceLabel(priceSource)}
-                  </Badge>
-                </div>
-              </div>
+        <div className='flex items-start gap-3'>
+          <div className='mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg bg-muted/70 ring-1 ring-border/60'>
+            <ModelVendorIcon modelId={model.id} className='size-5' />
+          </div>
+          <div className='min-w-0 flex-1'>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <h3 className='truncate text-base font-semibold tracking-tight'>
+                {displayName}
+              </h3>
+              <Badge variant={live ? 'default' : 'secondary'}>
+                {live ? '对外' : '隐藏'}
+              </Badge>
+              {google &&
+              (model.id.startsWith('anti-') || model.id.startsWith('ag-')) ? (
+                <Badge variant='outline'>Antigravity 3P</Badge>
+              ) : null}
+              {on ? null : <Badge variant='outline'>停用</Badge>}
             </div>
+            <p className='mt-0.5 truncate font-mono text-[11px] text-muted-foreground'>
+              {model.id}
+            </p>
+          </div>
+          <Label
+            htmlFor={`${uid}-card-enabled`}
+            className='flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-border/60 bg-background/70 px-2 py-1 text-xs font-normal text-muted-foreground pointer-coarse:min-h-11'
+          >
+            <Checkbox
+              id={`${uid}-card-enabled`}
+              checked={on}
+              onCheckedChange={(value) => onToggleEnabled(value === true)}
+              aria-label={`启用 ${displayName}`}
+            />
+            <span>启用</span>
+          </Label>
+        </div>
 
-            {facts ? (
-              <OpenaiCardMetrics facts={facts} />
-            ) : google ? (
-              <div className='grid gap-2 text-xs max-md:grid-cols-2 sm:grid-cols-4'>
-                <Metric label='上下文' value={win.text} strong />
-                <Metric label='输出上限' value={formatK(googleMaxTokensCap)} />
-                <Metric
-                  label='支持思考等级'
-                  value={
-                    googleSupportedEfforts.length
-                      ? googleSupportedEfforts.join(' / ')
-                      : '不支持'
-                  }
-                />
-                <Metric label='缺省 effort' value={googleDefaultEffortLabel} />
-              </div>
-            ) : (
-              <div className='grid gap-2 text-xs max-md:grid-cols-2 sm:grid-cols-3'>
-                <Metric
-                  label='上下文'
-                  value={win.native1m ? `${win.text} 能力` : win.text}
-                  strong
-                />
-                <Metric
-                  label='输出上限'
-                  value={`${formatK(params.max_tokens_cap ?? 64000)}`}
-                />
-                <Metric label='Thinking' value={thinkingPolicyLabel(model)} />
-                <Metric
-                  label='缺省 effort'
-                  value={
-                    caps.supports_effort
-                      ? params.default_effort === 'off'
-                        ? '不补'
-                        : params.default_effort || 'high'
-                      : '上游不接受'
-                  }
-                />
-              </div>
-            )}
+        <PriceSummary
+          price={price}
+          source={priceSource}
+          oauthMultiplier={oauthMultiplier}
+        />
 
-            {claude || google ? (
-              <div className='flex flex-wrap gap-1.5'>
-                {(model.aliases || []).slice(0, 4).map((alias) => (
-                  <Badge key={alias} variant='outline' className='font-mono'>
-                    {alias}
-                  </Badge>
-                ))}
-                {(model.aliases || []).length > 4 ? (
-                  <Badge variant='secondary'>
-                    +{(model.aliases || []).length - 4}
-                  </Badge>
-                ) : null}
-                {!(model.aliases || []).length ? (
-                  <span className='text-xs text-muted-foreground'>
-                    未设置别名
-                  </span>
-                ) : null}
-              </div>
+        {facts ? (
+          <OpenaiCardMetrics facts={facts} />
+        ) : google ? (
+          <div className='grid grid-cols-2 gap-2 text-xs'>
+            <Metric label='上下文' value={win.text} strong />
+            <Metric label='输出上限' value={formatK(googleMaxTokensCap)} />
+            <Metric label='缺省 effort' value={googleDefaultEffortLabel} />
+            <Metric
+              label='支持思考等级'
+              value={
+                googleSupportedEfforts.length
+                  ? googleSupportedEfforts.join(' / ')
+                  : '不支持'
+              }
+            />
+          </div>
+        ) : (
+          <div className='grid grid-cols-2 gap-2 text-xs'>
+            <Metric
+              label='上下文'
+              value={win.native1m ? `${win.text} 能力` : win.text}
+              strong
+            />
+            <Metric
+              label='输出上限'
+              value={`${formatK(params.max_tokens_cap ?? 64000)}`}
+            />
+            <Metric
+              label='缺省 effort'
+              value={
+                caps.supports_effort
+                  ? params.default_effort === 'off'
+                    ? '不补'
+                    : params.default_effort || 'high'
+                  : '上游不接受'
+              }
+            />
+            <Metric label='思考策略' value={thinkingPolicyLabel(model)} />
+          </div>
+        )}
+
+        <div className='mt-auto flex items-center justify-between gap-2 border-t border-border/50 pt-2.5'>
+          <div className='flex min-w-0 flex-wrap gap-1'>
+            {cardAliases.slice(0, 3).map((alias) => (
+              <Badge key={alias} variant='outline' className='font-mono'>
+                {alias}
+              </Badge>
+            ))}
+            {cardAliases.length > 3 ? (
+              <Badge variant='secondary'>+{cardAliases.length - 3}</Badge>
+            ) : null}
+            {!cardAliases.length ? (
+              <span className='text-xs text-muted-foreground'>
+                {openai ? '未设置映射' : '未设置别名'}
+              </span>
             ) : null}
           </div>
-
-          <div className='flex items-center justify-between gap-3 sm:w-32 sm:flex-col sm:items-end'>
-            <Label
-              htmlFor={`${uid}-card-enabled`}
-              className='flex min-h-6 cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2 py-1.5 text-xs font-normal text-muted-foreground pointer-coarse:min-h-11'
+          <DialogTrigger asChild>
+            <Button
+              ref={configBtnRef}
+              type='button'
+              size='sm'
+              variant='outline'
+              className='shrink-0 gap-1.5'
+              aria-label={`配置 ${displayName}`}
             >
-              <Checkbox
-                id={`${uid}-card-enabled`}
-                checked={on}
-                onCheckedChange={(value) => onToggleEnabled(value === true)}
-                aria-label={`启用 ${displayName}`}
-              />
-              <span>启用</span>
-            </Label>
-            <DialogTrigger asChild>
-              <Button
-                ref={configBtnRef}
-                type='button'
-                size='sm'
-                variant='outline'
-                className='gap-1.5'
-                aria-label={`配置 ${displayName}`}
-              >
-                <SlidersHorizontal className='size-3.5' aria-hidden='true' />
-                配置
-              </Button>
-            </DialogTrigger>
-          </div>
+              <SlidersHorizontal className='size-3.5' aria-hidden='true' />
+              配置
+            </Button>
+          </DialogTrigger>
         </div>
       </div>
 
@@ -675,36 +671,19 @@ export function ModelRow({
               icon={<BadgeDollarSign className='size-4' />}
               compact
             >
-              {claude ? (
-                <>
-                  <Fact label='来源' value={priceSourceLabel(priceSource)} />
-                  <Fact
-                    label='input / output / cache read'
-                    value={`${fmtBaseRates(price)} / 1M`}
-                    mono
-                  />
-                  {price ? (
-                    <Fact
-                      label='cache 5m / 1h'
-                      value={`${fmtPerM(price.cache_5m)} / ${fmtPerM(price.cache_1h)}`}
-                      mono
-                    />
-                  ) : null}
-                </>
-              ) : google ? (
-                <>
-                  <Fact label='来源' value={priceSourceLabel(priceSource)} />
-                  <Fact
-                    label='input / output / cache read'
-                    value={`${fmtBaseRates(price)} / 1M`}
-                    mono
-                  />
-                  {price ? (
-                    <Fact label='长上下文' value={tiersSummary(price)} />
-                  ) : null}
-                </>
+              {openai ? (
+                <OpenaiPriceFacts
+                  price={price}
+                  source={priceSource}
+                  oauthMultiplier={oauthMultiplier}
+                />
               ) : (
-                <OpenaiPriceFacts price={price} source={priceSource} />
+                <PriceFactsPanel
+                  price={price}
+                  source={priceSource}
+                  platform={claude ? 'anthropic' : 'google'}
+                  oauthMultiplier={oauthMultiplier}
+                />
               )}
             </Panel>
 
@@ -723,7 +702,7 @@ export function ModelRow({
                         : '不支持'
                     }
                   />
-                  <Fact label='缺省思考等级' value={googleDefaultEffortLabel} />
+                  <Fact label='缺省 effort' value={googleDefaultEffortLabel} />
                   <Fact
                     label='目录状态'
                     value={live ? '对外可见' : '未进入目录'}
@@ -735,7 +714,21 @@ export function ModelRow({
                     label='上下文'
                     value={win.native1m ? `${win.text} 能力` : win.text}
                   />
-                  <Fact label='Thinking' value={thinkingPolicyLabel(model)} />
+                  <Fact
+                    label='输出上限'
+                    value={formatK(params.max_tokens_cap ?? 64000)}
+                  />
+                  <Fact label='思考策略' value={thinkingPolicyLabel(model)} />
+                  <Fact
+                    label='缺省 effort'
+                    value={
+                      caps.supports_effort
+                        ? params.default_effort === 'off'
+                          ? '不补'
+                          : params.default_effort || 'high'
+                        : '上游不接受'
+                    }
+                  />
                   <Fact
                     label='目录状态'
                     value={live ? '对外可见' : '未进入目录'}

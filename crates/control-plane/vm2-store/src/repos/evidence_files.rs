@@ -10,9 +10,6 @@ use crate::jscompat_local::{to_number, truthy};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio_postgres::types::ToSql;
-
-pub const KIND_REFUSAL: &str = "refusal";
-pub const KIND_AUTH_EVENT: &str = "auth_event";
 pub const KIND_SESSION_SNAPSHOT: &str = "session_snapshot";
 
 const COLUMNS: &[&str] = &[
@@ -48,13 +45,6 @@ fn decode(row: &tokio_postgres::Row) -> Map<String, Value> {
     }
     m.insert("hold".into(), Value::Bool(hold));
     m
-}
-
-/// `isPinnedRow(row, nowIso)`.
-pub fn is_pinned_row(row: &Map<String, Value>, now_iso: &str) -> bool {
-    row.get("pinned_until")
-        .filter(|v| truthy(v))
-        .is_some_and(|v| crate::jscompat_local::to_js_string(v).as_str() > now_iso)
 }
 
 /// `listAsync` filter.
@@ -152,43 +142,6 @@ impl EvidenceFilesRepo {
             .next())
     }
 
-    pub async fn list_by_request_id(&self, request_id: &str) -> Result<Vec<Map<String, Value>>> {
-        self.rows(
-            "SELECT * FROM evidence_files WHERE request_id = $1 ORDER BY created_at ASC",
-            &[&request_id],
-        )
-        .await
-    }
-
-    /// `findReplaceableSnapshotAsync(sessionKey, nowIso)`.
-    pub async fn find_replaceable_snapshot(
-        &self,
-        session_key: &str,
-        now_iso: &str,
-    ) -> Result<Option<Map<String, Value>>> {
-        Ok(self
-            .rows(
-                "SELECT * FROM evidence_files WHERE session_key = $1 AND kind = $2 AND hold = 0 \
-                 AND (pinned_until IS NULL OR pinned_until <= $3) ORDER BY created_at DESC LIMIT 1",
-                &[&session_key, &KIND_SESSION_SNAPSHOT, &now_iso],
-            )
-            .await?
-            .into_iter()
-            .next())
-    }
-
-    /// `holdSessionSnapshotsAsync(sessionKey)`.
-    pub async fn hold_session_snapshots(&self, session_key: &str) -> Result<Committed<u64>> {
-        if session_key.is_empty() {
-            return Ok(Committed::new(0, super::Invalidation::none()));
-        }
-        self.exec(
-            "UPDATE evidence_files SET hold = 1 WHERE session_key = $1 AND kind = $2 AND hold = 0",
-            &[&session_key, &KIND_SESSION_SNAPSHOT],
-        )
-        .await
-    }
-
     pub async fn delete_if_unpinned(
         &self,
         evidence_id: &str,
@@ -196,18 +149,6 @@ impl EvidenceFilesRepo {
     ) -> Result<Committed<u64>> {
         self.exec(
             "DELETE FROM evidence_files WHERE evidence_id = $1 AND (pinned_until IS NULL OR pinned_until <= $2)",
-            &[&evidence_id, &now_iso],
-        )
-        .await
-    }
-
-    pub async fn delete_if_replaceable(
-        &self,
-        evidence_id: &str,
-        now_iso: &str,
-    ) -> Result<Committed<u64>> {
-        self.exec(
-            "DELETE FROM evidence_files WHERE evidence_id = $1 AND hold = 0 AND (pinned_until IS NULL OR pinned_until <= $2)",
             &[&evidence_id, &now_iso],
         )
         .await

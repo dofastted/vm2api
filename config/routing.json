@@ -194,7 +194,8 @@
     },
     "thinking_signature_pool": {
       "enabled": false,
-      "signatures": []
+      "signatures": [],
+      "account_ids": []
     }
   },
 

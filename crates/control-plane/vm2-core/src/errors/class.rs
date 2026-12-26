@@ -216,8 +216,8 @@ const SLA_OK_EXTRA: &[&str] = &[
     "pool_wait_queue_full",
     "pool_queue_timeout",
     "pool_overload_cooldown",
-    // Codex media: the MCP server answered, but the tool refused what it was asked to do.
-    "mcp_error",
+    // Codex media: the tool ran and refused what it was asked to do. `mcp_error` stays out: the
+    // kernel turns every upstream JSON-RPC error into one code, real outages included.
     "mcp_tool_error",
 ];
 
@@ -818,7 +818,7 @@ mod tests {
     fn a_media_tool_refusing_its_arguments_is_an_error_but_not_an_outage() {
         let sla_ok = sla_ok_error_codes();
         for (code, ok) in [
-            ("mcp_error", true),
+            ("mcp_error", false),
             ("mcp_tool_error", true),
             ("upstream_invalid_body", false),
             ("upstream_error", false),

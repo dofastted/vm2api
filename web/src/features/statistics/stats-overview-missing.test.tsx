@@ -30,11 +30,16 @@ describe('statistics overview missing wording', () => {
     expect(session).toContain('>—<')
     expect(session).not.toContain('>RPM<')
 
-    state.data = { activeSessions: 0, rpm: 0, todayRequests: 0, todayCost: 0 }
+    state.data = {
+      activeSessions: 0,
+      rpm: 0,
+      todayRequests: 0,
+      todayActualCost: 0,
+    }
     const zero = renderToStaticMarkup(<StatisticsPage />)
     expect(card(zero, '活跃 Session')).toContain('>0<')
     expect(card(zero, '活跃 Session')).toContain('>RPM<')
     expect(card(zero, '今日请求')).toContain('>0<')
-    expect(card(zero, '今日消费 · 官方价')).toContain('$0.00')
+    expect(card(zero, '今日实扣')).toContain('$0.00')
   })
 })

@@ -27,15 +27,17 @@ use gateway_store::{
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedCostBreakdown, UnifiedPricingInput,
+    ImageUsageInput, LeaseGuard, UnifiedCostBreakdown, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
     emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
     group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
+use scheduler_core::admission::image_free_plan;
+use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
-    PoolBindingMode, ScheduleError,
+    AcquireRequest, AcquireResponse, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport,
+    ModelFamily, NodeKey, PoolBindingMode, ScheduleError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -838,6 +840,28 @@ pub(super) fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
 }
 
+/// Whether a Codex slot is on the free plan. `None` while no source names its plan yet.
+pub(crate) fn codex_free_plan(
+    config: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    vm: &VmRuntimeRecord,
+) -> Option<bool> {
+    if image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm) {
+        return Some(true);
+    }
+    [node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
+        .then(|| {
+            config.get_node_rt(&node.node_key).is_some_and(|runtime| {
+                let live = runtime.inner.lock();
+                live.plan_tier_live_authoritative
+                    && image_free_plan(live.plan_tier_override.as_deref())
+            })
+        })
+}
+
 pub(crate) async fn resolve_codex_env_generation(
     dp: &GatewayDataPlane,
     vm: &VmRuntimeRecord,
@@ -1345,19 +1369,6 @@ pub(crate) async fn record_action_billing_and_log(
         error_message,
     } = spec;
     let now_ms = current_time_ms();
-    let image_usage = if is_images && status < 300 {
-        usage_json.map(|u| ImageUsageInput::from_usage_json(u, Some(up_model.to_owned()), true))
-    } else {
-        None
-    };
-    let pricing_in = UnifiedPricingInput {
-        image: image_usage,
-        channel: PricingChannelContext {
-            via: Some(via.to_owned()),
-            auth_method: Some("oauth".to_owned()),
-        },
-        ..Default::default()
-    };
     let cost = if let Some(billing) = media {
         Some(media_cost(
             billing,
@@ -1365,13 +1376,31 @@ pub(crate) async fn record_action_billing_and_log(
             status,
             api_key.rate_multiplier,
         ))
-    } else if is_images && status < 300 && usage_json.is_some() {
-        Some(dp.price_catalog.calculate_cost(
-            up_model,
-            &pricing_in,
-            api_key.rate_multiplier,
-            now_ms as i64,
-        ))
+    } else if is_images
+        && status < 300
+        && let Some(usage) = usage_json
+    {
+        let at = now_ms as i64;
+        Some(
+            dp.price_catalog
+                .standard_image_cost(api_key, up_model, usage, at)
+                .unwrap_or_else(|| {
+                    // Non-registry aliases and custom prices still use the catalog resolver.
+                    dp.price_catalog.calculate_cost(
+                        up_model,
+                        &UnifiedPricingInput {
+                            image: Some(ImageUsageInput::from_usage_json(
+                                usage,
+                                Some(up_model.to_owned()),
+                                true,
+                            )),
+                            ..Default::default()
+                        },
+                        api_key.rate_multiplier,
+                        at,
+                    )
+                }),
+        )
     } else {
         None
     };

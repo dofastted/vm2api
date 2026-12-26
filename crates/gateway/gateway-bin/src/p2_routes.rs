@@ -21,7 +21,7 @@ mod user_usage;
 
 pub(crate) use action_common::{
     ActionAcquireSpec, ActionBillingLogSpec, MediaBilling, action_timeouts_for_codex,
-    build_action_acquire_request, codex_account_ref, codex_billing_account_id,
+    build_action_acquire_request, codex_account_ref, codex_billing_account_id, codex_free_plan,
     read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
     schedule_error_to_response,
 };
@@ -45,8 +45,6 @@ use codex_ops::{
     execute_codex_account_op_with_failover,
 };
 
-#[cfg(test)]
-use image_bridge::render_image_model_stream_error;
 use image_bridge::{
     ImageBridgeRendered, images_request_from_turn, map_remote_image_materialize_error,
     materialize_images_request_body, render_image_model_answer,

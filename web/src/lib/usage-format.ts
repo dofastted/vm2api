@@ -4,6 +4,9 @@
  * 日志页、统计页共用；面板只结算美元。
  */
 
+// 与 VM、密钥统计和总览的自然日边界一致。
+export const BILLING_TIME_ZONE = 'Asia/Shanghai'
+
 const TOKEN_FORMAT: Intl.NumberFormatOptions = {
   minimumFractionDigits: 0,
   maximumFractionDigits: 2,
@@ -19,15 +22,28 @@ export function formatTokenAmount(n: number | null | undefined): string {
   return `${(n / 1_000_000).toLocaleString(undefined, TOKEN_FORMAT)}M`
 }
 
-/** `$` + 固定小数位（en-US 千分位）；空值按 0 计，与 hub 一致。 */
+const SUB_CENT = new Intl.NumberFormat('en-US', {
+  minimumSignificantDigits: 2,
+  maximumSignificantDigits: 3,
+})
+
+/** 汇总按美分展示。小额保留有效数字，单笔日志和明细可指定精度。 */
 export function formatCurrency(
   v: number | null | undefined,
   digits = 2
 ): string {
   const value = v != null && Number.isFinite(v) ? v : 0
+  const abs = Math.abs(value)
+  if (digits === 2 && abs >= 0.000001 && abs < 0.01) {
+    const rounded = SUB_CENT.format(value)
+    // 进位到整分时统一显示 $0.01。
+    if (Math.abs(Number(rounded)) < 0.01) return `$${rounded}`
+  }
+  // 低于百万分之一美元时直接展示完整结算精度，避免日志也显示为零。
+  const precision = abs > 0 && abs < 0.000001 ? 8 : digits
   return `$${value.toLocaleString('en-US', {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
+    minimumFractionDigits: precision,
+    maximumFractionDigits: precision,
   })}`
 }
 

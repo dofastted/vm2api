@@ -385,11 +385,19 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
     fn resolve(&self, id: &str) -> Option<Value> {
         let now = vm2_jscompat::time::now_millis() as i64;
         let r = self.prices.resolve_panel_price(id, now)?;
+        let oauth_multiplier = gateway_upstream::pricing::channel_billing_multiplier(
+            &r.id,
+            &PricingChannelContext {
+                auth_method: Some("oauth".into()),
+                via: None,
+            },
+        );
         Some(json!({
             "id": r.id,
             "platform": r.platform.as_str(),
             "source": r.source,
             "version": r.version,
+            "oauth_multiplier": oauth_multiplier,
             "price": serde_json::to_value(&r.price).unwrap_or(Value::Null),
         }))
     }
@@ -1112,6 +1120,9 @@ mod tests {
     #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
+            let carbon = panel.resolve("gemini-4-carbon-high").unwrap();
+            assert_eq!(carbon["oauth_multiplier"], 3.0);
+            assert_eq!(panel.resolve("gpt-5.4").unwrap()["oauth_multiplier"], 1.0);
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
             for key in ["fake-model", "openai/FAKE", "*/*"] {
                 assert!(panel.set_override(key, &price).is_err(), "{key}");

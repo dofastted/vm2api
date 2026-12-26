@@ -37,7 +37,13 @@ import { VmSummary } from './vm-summary'
 const STATES = Object.keys(VM_STATES) as VmListState[]
 
 /** 手机版虚拟机页：上面是整体情况，下面一行一台。选择存在手机自己的偏好里。 */
-export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
+export function MobileVmPage({
+  platform,
+  onPlatformChange,
+}: {
+  platform?: VmPlatform
+  onPlatformChange: (platform: VmPlatform | undefined) => void
+}) {
   const data = useVmSlots()
   const { me, vmsQ, gemini, isAdmin, readOnly, slots, loaded } = data
   const [prefs, patch] = useMobileVmPrefs()
@@ -110,6 +116,10 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const { selection, clear: clearSelection } = batch
   // 换了筛选就是换了一批目标，已选要清掉，免得误伤看不见的槽位。
   const changeRange = (next: Parameters<typeof patch>[0]) => {
+    // 外部链接带了平台时也要更新网址，否则刷新会用旧平台覆盖手机偏好。
+    if (platform && next.platform && next.platform !== platform) {
+      onPlatformChange(next.platform === 'all' ? undefined : next.platform)
+    }
     patch(next)
     clearSelection()
   }
@@ -205,9 +215,11 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
               autoComplete='off'
               data-1p-ignore
               data-lpignore='true'
-              aria-label='搜索虚拟机'
+              aria-label='搜索槽位'
               placeholder={
-                readOnly ? '编号、邮箱、名称' : '编号、邮箱、供应商、代理'
+                readOnly
+                  ? '搜索编号、邮箱、名称'
+                  : '搜索编号、邮箱、供应商、代理'
               }
               onChange={(e) => setQ(e.target.value)}
             />

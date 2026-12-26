@@ -507,34 +507,6 @@ impl VmPoolsRepo {
         Ok(committed_if(n, n > 0, &["vm_pool_members"]))
     }
 
-    /// `pruneUnknown(knownIds)`: drop memberships of slots outside `known`. Gemini account members
-    /// are left alone (the sync Node path did this; the Node PG path deleted them too — see
-    /// DIFFERENCES.md #14). Returned ids are distinct, in deletion order.
-    pub async fn prune_unknown(&self, known: &[String]) -> Result<Committed<Vec<String>>> {
-        let mut uniq: Vec<String> = Vec::new();
-        for k in known {
-            if !uniq.contains(k) {
-                uniq.push(k.clone());
-            }
-        }
-        let c = self.store.db().write().await?;
-        let rows = c
-            .query(
-                "DELETE FROM vm_pool_members WHERE NOT (vm_id = ANY($1::text[])) AND vm_id !~ '^gemini-[0-9a-f]{24}$' RETURNING vm_id",
-                &[&uniq],
-            )
-            .await?;
-        let mut stale: Vec<String> = Vec::new();
-        for r in &rows {
-            let v: String = r.get(0);
-            if !stale.contains(&v) {
-                stale.push(v);
-            }
-        }
-        let changed = !stale.is_empty();
-        Ok(committed_if(stale, changed, &["vm_pool_members"]))
-    }
-
     /// `setEnabledAsync`.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<Option<VmPoolRecord>> {
         let now = self.store.now_iso();

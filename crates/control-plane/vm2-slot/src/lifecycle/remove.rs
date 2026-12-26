@@ -46,9 +46,7 @@ use crate::trash::{SLOT_SUBDIR, TrashError, TrashReason};
 use crate::util::iso_from_ms;
 use crate::vm_file::{Patch, is_valid_vm_id};
 
-use super::{
-    Done, SlotLifecycle, StartOpts, StepError, normalize_owner_id, pending_auto_stop, vm_email,
-};
+use super::{Done, SlotLifecycle, StartOpts, StepError, pending_auto_stop};
 
 /// `KEEP_HOME` (vm-recreate.mjs:44).
 pub const KEEP_HOME: [&str; 16] = [
@@ -1518,11 +1516,6 @@ fn strip_credential_email(home: &Path) {
         let mode = if prev_mode == 0 { 0o444 } else { prev_mode };
         let _ = fs::set_permissions(&file, fs::Permissions::from_mode(mode));
     }
-}
-
-/// Unused-key guard for `normalize_owner_id` / `vm_email` (re-exported for patch/create).
-pub fn owner_and_email(vm: &JsObject) -> (JsValue, JsValue) {
-    (normalize_owner_id(vm.get("owner_user_id")), vm_email(vm))
 }
 
 #[cfg(test)]

@@ -722,6 +722,12 @@ async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
 }
 
 #[tokio::test]
+async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized() {
+    failover_lifecycle::api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized()
+        .await;
+}
+
+#[tokio::test]
 async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
     failover_lifecycle::failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint().await;
 }

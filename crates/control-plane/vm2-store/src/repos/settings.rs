@@ -216,20 +216,4 @@ impl SettingsRepo {
             .await?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
-
-    /// Warm the L1 cache with every row (`warmCacheAsync`); returns the number of keys.
-    pub async fn warm_cache(&self) -> Result<usize> {
-        let c = self.store.db().heavy().await?;
-        let rows = c.query("SELECT key, value FROM settings", &[]).await?;
-        let mut n = 0;
-        for r in rows {
-            let key: String = r.get(0);
-            self.store
-                .caches()
-                .settings
-                .put(&key, &parse_value(r.get::<_, Option<&str>>(1)));
-            n += 1;
-        }
-        Ok(n)
-    }
 }

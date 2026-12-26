@@ -210,7 +210,7 @@ CRAG 声明 `provider_managed_tools_v1` 且支持对应工具时使用独立的 
 
 - `routing.compatibility.preserve_thinking_signatures`（默认 `true`）：Anthropic 账号与 API 直连的正常入站请求策略。开启（不剥离）时保留入站 Anthropic 原签名和 `redacted_thinking`；关闭（剥离）时剥离历史 `thinking.signature` 和 `redacted_thinking`，不发送无签名的思考块。不同厂商的签名始终剥离。
 - `routing.compatibility.preserve_thinking_signatures_on_switch`（默认 `false`）：Anthropic 切换槽位/账号时的独立策略。关闭（默认，剥离）时，在切槽/故障切换当轮剥离历史思考签名与 `redacted_thinking`；切槽后的同槽后续轮次继续剥离旧槽及未知归属签名，同时在 `preserve_thinking_signatures` 为 `true` 时保留已登记属于当前新槽的签名以维持工具循环思考连续性（若两者均关闭则全部剥离）。开启（不剥离）时，切槽及后续轮次也保留 Anthropic 原签名与 `redacted_thinking`。
-- `routing.anthropic.thinking_signature_pool`（默认 `{"enabled": false, "signatures": []}`）：Anthropic 入站思考签名随机替换开关与思考指纹库（最多 2048 条，单条最长 32768 字符，自动去重）。开启且指纹库非空时，每一次入站 Anthropic 请求（含多轮前缀复用与切槽）中已携带的非空 `thinking.signature` 都会从指纹库随机抽取替换（一条对话含多个签名时分别随机替换）；未携带思考签名的请求（如首条请求）或无签名的思考块不会主动添加指纹，`redacted_thinking` 与异厂商签名不参与替换，模型新返回的签名保持原样。指纹库为空时自动回退到上述保留/剥离策略；若开启了 `signature_repair` 且替换后的签名触发上游 `400 Invalid signature in thinking`，重试一次时会临时关闭替换并剥离全部历史签名。
+- `routing.anthropic.thinking_signature_pool`（默认 `{"enabled": false, "signatures": [], "account_ids": []}`）：Anthropic 入站思考签名随机替换开关、思考指纹库（最多 2048 条，单条最长 32768 字符，自动去重）与可选生效账号白名单（`account_ids`，最多 512 个 VM/槽位或账号 ID；留空对全部 Anthropic 账号生效，非空时仅对命中 `slot_id` 或 `account_id` 的账号执行替换）。开启且指纹库非空时，每一次命中范围的入站 Anthropic 请求（含多轮前缀复用与切槽）中已携带的非空 `thinking.signature` 都会从指纹库随机抽取替换（一条对话含多个签名时分别随机替换）；未携带思考签名的请求（如首条请求）或无签名的思考块不会主动添加指纹，`redacted_thinking` 与异厂商签名不参与替换，模型新返回的签名保持原样。指纹库为空或账号未命中白名单时自动回退到上述保留/剥离策略；若开启了 `signature_repair` 且替换后的签名触发上游 `400 Invalid signature in thinking`，重试一次时会临时关闭替换并剥离全部历史签名。
 - `routing.compatibility.craggemini_preserve_thought_signatures`（默认 `false`）：Google 账号清洗链路，详见下文「Google 思考签名」。
 
 `routing.failover.signature_repair`（`vendors.anthropic.scheduler.signature_repair`，设置 → Anthropic → 会话 → 签名报错时自动修复）是独立的错误恢复开关，默认关闭。开启后，当本次请求保留了思考签名（正常入站保留或切槽保留）且上游返回 `400 Invalid signature in thinking` 时，在同一槽位强制剥离全部历史签名重试一次，最终结果取决于重试。已全量剥离的请求不会重复修复。`cli-node` 自身行为不受该面板开关改变。
@@ -294,6 +294,10 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 - **Codex 内核 ABI 2 `/files` 与 `/realtime` 桥接**：
   - UDS 客户端在派发前探测 `/internal/v1/describe` 能力（`files_upload` / `realtime_calls`），缺失能力明确返回 `501` 而不静默降级；ABI 1 走 `/internal/v1/codex/{files,realtime/calls}`，ABI 2 共享模式走 `/internal/v1/accounts/{ref}/{files,realtime/calls}` 并透传 `x-kin-account-ref` / `x-kin-env-generation` / `x-kin-binding-generation`（仅 `409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时单次刷新代次重试）。
   - Realtime Sideband 在独立 UDS HTTP/1.1 连接上完成 WebSocket Upgrade 并双向透传帧；`call_id` 归属表采用 1 小时有界 TTL + 单调登记序号防陈旧挂断误删复用的 `call_id`，`sideband` 与 `hangup` 均强制比对 `api_key_id` 防止跨租户劫持或挂断。
+- **Codex 内核 ABI 2 视频与 Sound 账号操作**：
+  - 视频走 `video_create` / `video_confirm`（`video_files_v1`）和 `video_mcp`（`video_mcp_v1`）；Sound 走 `sound_create` / `sound_mcp`（`sound_mcp_v1`，内核 0.5.26 起），确认上传沿用 `video_confirm`。缺哪个能力就只让哪一类返回 `501`。
+  - 每次操作都带 `binding_generation`。操作已有文件或任务时用登记的值，内核返回 `409 account_binding_changed` 时网关改回 `404`，不改发新账号。
+  - `sound.generate_audio` 与 `sound.extend_audio` 只派发一次。仅当内核明确表示请求未发往上游（`x-kin-upstream-sent: 0` 的代次不符或账号未注册）时，才在同一账号上重新提交。
 - **Gemini 出站**：
   - 音视频 MIME 归一后发 `inlineData`（base64）或 `fileData`（远程 URI / `file_id`），并带上 `videoMetadata` / `mediaResolution`。
   - CRAGGemini 通道不接受 `videoMetadata` / `mediaResolution` 与外链 `fileData`：这两个键不下发，远程引用改成一段文字标注 `[Attached <mime> by reference (not fetched by this channel): <url>]`，不静默丢弃。音视频 `inlineData` 原样下发，但当前 CRAGGemini 仅放行图片 `inlineData`，会返回 400。

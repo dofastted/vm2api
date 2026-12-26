@@ -272,11 +272,6 @@
     "rust"
    ]
   },
-  "thinking_signature_owners": {
-   "writers": [
-    "rust"
-   ]
-  },
   "usage_dashboard_aggregation_watermark": {
    "writers": [
     "rust"

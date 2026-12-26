@@ -1031,7 +1031,6 @@ impl ControlPlaneRuntime {
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
-            http_client: http_direct.clone(),
             pg_notify_active,
         });
 
@@ -1510,7 +1509,7 @@ impl ControlPlaneRuntime {
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
         self.cluster.demote(false).await;
-        let _ = self.quota_flusher.flush().await;
+        crate::cp_wire::jobs::flush_quota_on_demote(&self.quota_flusher).await;
         let _ = crate::cp_wire::slots::flush_lifecycles(
             &self.slots.tracker,
             &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),

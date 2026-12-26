@@ -1,11 +1,16 @@
-import { canOpenPath, canonicalPath, normalizeMeViews } from '@/config/nav'
+import {
+  VIEW_TITLES,
+  canOpenPath,
+  canonicalPath,
+  normalizeMeViews,
+} from '@/config/nav'
 
 /** 底部导航的五个入口。图标在导航组件里配，这里只管去哪和叫什么。 */
 export const MOBILE_TABS = [
   { to: '/todo', title: '待办' },
-  { to: '/vm', title: '虚拟机' },
-  { to: '/logs', title: '日志' },
-  { to: '/keys', title: '密钥' },
+  { to: '/vm', title: VIEW_TITLES.vm },
+  { to: '/logs', title: VIEW_TITLES.logs },
+  { to: '/keys', title: VIEW_TITLES.keys },
   { to: '/more', title: '更多' },
 ] as const
 export type MobileTab = (typeof MOBILE_TABS)[number]

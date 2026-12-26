@@ -23,6 +23,7 @@ use axum::Extension;
 use axum::body::Body;
 use axum::response::Response;
 use axum::routing::{MethodRouter, delete, get, patch, post};
+use gateway_store::{KeyEgress, ProxyDirectory, ProxyUnavailable};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -336,7 +337,7 @@ pub fn public_endpoint_view(ep: &ApiEndpointRecord, reveal: bool) -> Value {
         .map(|k| {
             json!({
                 "id": k.id,
-                "proxy_url": k.proxy_url,
+                "proxy_url": redact_proxy_url(&k.proxy_url),
                 "proxy_id": k.proxy_id,
                 "disabled": k.disabled,
                 "cooldown_until": k.cooldown_until,
@@ -383,7 +384,7 @@ pub fn public_endpoint_view(ep: &ApiEndpointRecord, reveal: bool) -> Value {
     })
 }
 
-fn validate_proxy_url(raw: &str) -> Result<String, (StatusCode, &'static str, &'static str)> {
+fn validate_proxy_url(raw: &str) -> Result<String, ProxyError> {
     let val = raw.trim();
     if val.is_empty() {
         return Ok(String::new());
@@ -408,92 +409,99 @@ fn validate_proxy_url(raw: &str) -> Result<String, (StatusCode, &'static str, &'
     Ok(val.to_owned())
 }
 
-async fn resolve_console_proxy_url(
-    cp: &CpRoutesState,
-    proxy_id: Option<&str>,
-) -> Result<String, (StatusCode, &'static str, &'static str)> {
-    let id = proxy_id.unwrap_or("").trim();
-    if id.is_empty() {
-        return Ok(String::new());
+/// Proxy address without its account and password.
+fn redact_proxy_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://").map_or(("", raw), |(s, r)| (s, r));
+    // An unescaped `/` in a password must not end the search early: cut at the last `@` first.
+    let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let host = host.split(['/', '?', '#']).next().unwrap_or("");
+    if scheme.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{scheme}://{host}")
     }
-    let proxies = cp.vm2_store.proxies().load_all().await.map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "proxy_lookup_failed",
-            "代理查询失败",
-        )
-    })?;
-    let found = proxies.into_iter().find(|p| {
-        p.get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|pid| pid == id)
-    });
-    let Some(proxy) = found else {
-        return Err((
+}
+
+pub(crate) type ProxyError = (StatusCode, &'static str, &'static str);
+
+/// Address a key's request goes through, empty for direct: the rule real requests follow.
+pub(crate) async fn channel_proxy_url(
+    store: &vm2_store::Store,
+    proxy_id: &str,
+    proxy_url: &str,
+) -> Result<String, ProxyError> {
+    let db = store.db().store_database();
+    let proxies = ProxyDirectory::load(&db, std::iter::once(proxy_id))
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "channel proxy lookup failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "proxy_lookup_failed",
+                "代理查询失败，请稍后再试",
+            )
+        })?;
+    match proxies.egress(proxy_id, proxy_url) {
+        KeyEgress::Direct => Ok(String::new()),
+        KeyEgress::Proxy(url) => validate_proxy_url(&url),
+        KeyEgress::Unavailable(why) => Err((
             StatusCode::BAD_REQUEST,
-            "proxy_not_found",
-            "所选代理不存在或没有可转发地址",
-        ));
+            match why {
+                ProxyUnavailable::Deleted => "proxy_not_found",
+                ProxyUnavailable::Disabled => "proxy_disabled",
+                ProxyUnavailable::InvalidAddress => "invalid_proxy_url",
+            },
+            why.message(),
+        )),
+    }
+}
+
+/// (`proxy_id`, `proxy_url`) a key write asks for; `None` leaves the stored value alone. The two
+/// are always written together, so an old address cannot outlive the proxy it came from.
+async fn key_proxy_from_body(
+    store: &vm2_store::Store,
+    body: &Value,
+) -> Result<(Option<String>, Option<String>), ProxyError> {
+    let text = |k: &str| {
+        body.get(k)
+            .map(|v| v.as_str().unwrap_or("").trim().to_owned())
     };
-    let direct_url = proxy
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let url = match direct_url {
-        Some(u) => u,
-        None => {
-            let host = proxy
-                .get("host")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or((
-                    StatusCode::BAD_REQUEST,
-                    "proxy_not_found",
-                    "所选代理不存在或没有可转发地址",
-                ))?;
-            let port = proxy
-                .get("port")
-                .and_then(|v| {
-                    v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .ok_or((
-                    StatusCode::BAD_REQUEST,
-                    "proxy_not_found",
-                    "所选代理不存在或没有可转发地址",
-                ))?;
-            let scheme = proxy
-                .get("scheme")
-                .or_else(|| proxy.get("type"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("socks5h");
-            let user = proxy
-                .get("username")
-                .or_else(|| proxy.get("user"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let pass = proxy
-                .get("password")
-                .or_else(|| proxy.get("pass"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !user.is_empty() {
-                let eu: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
-                let ep: String = url::form_urlencoded::byte_serialize(pass.as_bytes()).collect();
-                format!("{scheme}://{eu}:{ep}@{host}:{port}")
-            } else {
-                format!("{scheme}://{host}:{port}")
-            }
+    match (text("proxy_id"), text("proxy_url")) {
+        (Some(id), _) if !id.is_empty() => {
+            let url = channel_proxy_url(store, &id, "").await?;
+            Ok((Some(id), Some(url)))
         }
-    };
-    validate_proxy_url(&url)
+        (None, None) => Ok((None, None)),
+        (_, url) => Ok((
+            Some(String::new()),
+            Some(validate_proxy_url(&url.unwrap_or_default())?),
+        )),
+    }
+}
+
+fn proxy_error_response((status, code, message): ProxyError) -> Response {
+    panel_json(
+        status,
+        &json!({ "ok": false, "error": { "message": message, "code": code } }),
+    )
+}
+
+/// Client for a channel request. Direct ignores `HTTP_PROXY`, like the gateway does.
+pub(crate) fn channel_http_client(
+    proxy_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    if !proxy_url.is_empty() {
+        return CpRoutesState::build_http_client_with_proxy(Some(proxy_url), timeout)
+            .map_err(|_| "代理地址无效".to_owned());
+    }
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))
 }
 
 fn build_upstream_auth_headers(
@@ -655,6 +663,15 @@ fn parse_upstream_models(payload: &Value, protocol: &str) -> Vec<Value> {
     out
 }
 
+/// Some upstreams repeat the key in their error; it must not reach the panel or the logs.
+fn hide_key(text: String, key: &str) -> String {
+    if key.len() >= 8 && text.contains(key) {
+        text.replace(key, "••••")
+    } else {
+        text
+    }
+}
+
 struct FetchModelsError {
     status: u16,
     code: String,
@@ -662,10 +679,9 @@ struct FetchModelsError {
 }
 
 async fn fetch_upstream_models(
-    cp: &CpRoutesState,
     preset: ResolvedPreset,
     api_key: &str,
-    proxy_url: Option<&str>,
+    proxy_url: &str,
     headers: &Map<String, Value>,
     auth_scheme: Option<&str>,
 ) -> Result<Value, FetchModelsError> {
@@ -684,9 +700,8 @@ async fn fetch_upstream_models(
             message: "base_url must be http(s)".into(),
         });
     }
-    let client = cp
-        .build_http_client(proxy_url, FETCH_MODELS_TIMEOUT)
-        .map_err(|e| FetchModelsError {
+    let client =
+        channel_http_client(proxy_url, FETCH_MODELS_TIMEOUT).map_err(|e| FetchModelsError {
             status: 400,
             code: "invalid_proxy_url".into(),
             message: e,
@@ -719,7 +734,7 @@ async fn fetch_upstream_models(
                     message: e.to_string().chars().take(300).collect(),
                 })?;
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
+            let text = hide_key(resp.text().await.unwrap_or_default(), key);
             let payload: Option<Value> = serde_json::from_str(&text).ok();
             let is_obj = payload.as_ref().is_some_and(Value::is_object);
             if page == 0 && (!is_obj || status == 404 || status == 405) {
@@ -784,7 +799,7 @@ async fn fetch_upstream_models(
                 message: e.to_string().chars().take(300).collect(),
             })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = hide_key(resp.text().await.unwrap_or_default(), key);
         let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status >= 400 {
             let msg = payload
@@ -920,16 +935,19 @@ struct SavedKeyInfo {
     auth_scheme: String,
 }
 
-async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<SavedKeyInfo> {
+async fn find_saved_endpoint_key(
+    cp: &CpRoutesState,
+    key_id: &str,
+) -> vm2_store::error::Result<Option<SavedKeyInfo>> {
     let kid = key_id.trim();
     if kid.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let eps = cp.vm2_store.api_endpoints().list_hydrated().await.ok()?;
+    let eps = cp.vm2_store.api_endpoints().list_hydrated().await?;
     for ep in eps {
         for k in &ep.api_key_entries {
             if k.id == kid {
-                return Some(SavedKeyInfo {
+                return Ok(Some(SavedKeyInfo {
                     api_key: k.api_key.clone(),
                     proxy_id: k.proxy_id.clone(),
                     proxy_url: k.proxy_url.clone(),
@@ -937,11 +955,11 @@ async fn find_saved_endpoint_key(cp: &CpRoutesState, key_id: &str) -> Option<Sav
                     protocol: ep.protocol.clone(),
                     headers: ep.headers.clone(),
                     auth_scheme: endpoint_auth_scheme(&ep).to_owned(),
-                });
+                }));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -991,11 +1009,64 @@ fn attach_endpoint_supplier(mut view: Value, tag: Option<Value>) -> Value {
     view
 }
 
+fn available_key<'a>(ep: &'a ApiEndpointRecord, now: &str) -> Option<&'a ApiEndpointKeyRecord> {
+    ep.api_key_entries.iter().find(|key| {
+        !key.disabled
+            && (ep.disable_cooling
+                || key
+                    .cooldown_until
+                    .as_deref()
+                    .is_none_or(|until| until <= now))
+    })
+}
+
+// Only send the channel and model fields needed by /models. Credentials, headers,
+// upstream URLs and supplier information do not belong in this view.
+fn model_view(ep: &ApiEndpointRecord, now: &str, resolve: impl Fn(&str) -> Option<Value>) -> Value {
+    let models: Vec<Value> = ep
+        .models
+        .iter()
+        .map(|m| {
+            let price = resolve(&m.name).or_else(|| {
+                let requested = gateway_upstream::api_endpoint_model_id(&ep.prefix, &m.alias);
+                if requested.is_empty() || requested == m.name {
+                    return None;
+                }
+                resolve(&requested)
+            });
+            let pricing = price.map(|hit| {
+                json!({
+                    "id": hit["id"], "platform": hit["platform"], "source": hit["source"],
+                    "effective": hit["price"],
+                })
+            });
+            json!({"name":m.name, "alias":m.alias, "pricing":pricing})
+        })
+        .collect();
+    json!({"id":ep.id, "name":ep.name, "protocol":ep.protocol, "prefix":ep.prefix,
+        "disabled":ep.disabled, "available": !ep.disabled && available_key(ep, now).is_some(), "models":models})
+}
+
 /// `GET /api/panel/api-endpoints` (live PG rows + `API_ENDPOINT_PRESETS`)
 async fn list_endpoints(
+    axum::extract::State(state): axum::extract::State<PanelState>,
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
+    let prices = if url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
+        .any(|(k, v)| k == "view" && v == "models")
+    {
+        let Some(pc) = state.p10.as_ref().and_then(|d| d.prices.as_deref()) else {
+            return panel_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({"ok":false,"error":{"code":"price_catalog_unavailable"}}),
+            );
+        };
+        Some(pc)
+    } else {
+        None
+    };
+    let now = CpRoutesState::now_iso();
     let filter_owner = url::form_urlencoded::parse(meta.search.trim_start_matches('?').as_bytes())
         .find(|(k, _)| k == "owner_user_id")
         .map(|(_, v)| v.trim().to_owned())
@@ -1033,6 +1104,9 @@ async fn list_endpoints(
             {
                 return None;
             }
+            if let Some(pc) = prices {
+                return Some(model_view(ep, &now, |id| pc.resolve(id)));
+            }
             Some(attach_endpoint_supplier(
                 public_endpoint_view(ep, false),
                 tag,
@@ -1053,7 +1127,16 @@ async fn list_endpoints(
 async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
     let body = read_json_body_or_empty(body, 8192).await;
     let saved = match body.get("key_id").and_then(Value::as_str) {
-        Some(kid) => find_saved_endpoint_key(&cp, kid).await,
+        Some(kid) => match find_saved_endpoint_key(&cp, kid).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!(error = %e, "load api endpoint key failed");
+                return panel_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": { "message": "failed to load endpoints", "code": "endpoint_lookup_failed" } }),
+                );
+            }
+        },
         None => None,
     };
     let preset = match resolve_request_preset(
@@ -1065,28 +1148,15 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
         Ok(preset) => preset,
         Err(response) => return response,
     };
-    let has_proxy_id = body.as_object().is_some_and(|o| o.contains_key("proxy_id"));
-    let proxy_url = if has_proxy_id {
-        match resolve_console_proxy_url(&cp, body.get("proxy_id").and_then(Value::as_str)).await {
-            Ok(u) => u,
-            Err((status, code, msg)) => {
-                return panel_json(
-                    status,
-                    &json!({ "ok": false, "error": { "message": msg, "code": code } }),
-                );
-            }
-        }
-    } else {
-        saved
-            .as_ref()
-            .map(|s| s.proxy_url.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                body.get("proxy_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default()
+    // Proxy fields in the request describe an unsaved choice; without them the saved key's apply.
+    let field = |k: &str| body.get(k).map(|v| v.as_str().unwrap_or(""));
+    let (proxy_id, custom_url) = match (field("proxy_id"), field("proxy_url"), &saved) {
+        (None, None, Some(k)) => (k.proxy_id.as_str(), k.proxy_url.as_str()),
+        (id, url, _) => (id.unwrap_or(""), url.unwrap_or("")),
+    };
+    let proxy_url = match channel_proxy_url(&cp.vm2_store, proxy_id, custom_url).await {
+        Ok(url) => url,
+        Err(e) => return proxy_error_response(e),
     };
     let headers = body
         .get("headers")
@@ -1106,16 +1176,7 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
         .and_then(Value::as_str)
         .or_else(|| saved.as_ref().map(|s| s.auth_scheme.as_str()));
 
-    match fetch_upstream_models(
-        &cp,
-        preset,
-        api_key,
-        (!proxy_url.is_empty()).then_some(proxy_url.as_str()),
-        &headers,
-        auth_scheme,
-    )
-    .await
-    {
+    match fetch_upstream_models(preset, api_key, &proxy_url, &headers, auth_scheme).await {
         Ok(mut res) => {
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("ok".into(), json!(true));
@@ -1143,23 +1204,50 @@ async fn create_endpoint(
     body: Body,
 ) -> Response {
     let body = read_json_body_or_empty(body, 1 << 20).await;
-    let proxy_url = if let Some(pid) = body
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    let (channel_proxy_id, channel_proxy_url) =
+        match key_proxy_from_body(&cp.vm2_store, &body).await {
+            Ok((id, url)) => (id.unwrap_or_default(), url.unwrap_or_default()),
+            Err(e) => return proxy_error_response(e),
+        };
+    // Every key is checked before anything is written.
+    let mut new_keys = Vec::new();
+    for entry in body
+        .get("api_key_entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
     {
-        match resolve_console_proxy_url(&cp, Some(pid)).await {
-            Ok(u) => u,
-            Err((status, code, msg)) => {
-                return panel_json(
-                    status,
-                    &json!({ "ok": false, "error": { "message": msg, "code": code } }),
-                );
-            }
+        let api_key = entry
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if api_key.len() < 4 {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "message": "api_key too short", "code": "key_too_short" } }),
+            );
         }
-    } else {
-        String::new()
-    };
+        // A key that does not mention a proxy takes the channel's; an empty one means direct.
+        let (proxy_id, proxy_url) = match key_proxy_from_body(&cp.vm2_store, entry).await {
+            Ok((Some(id), Some(url))) => (id, url),
+            Ok(_) => (channel_proxy_id.clone(), channel_proxy_url.clone()),
+            Err(e) => return proxy_error_response(e),
+        };
+        new_keys.push(ApiEndpointKeyRecord {
+            id: nid("ek_"),
+            endpoint_id: String::new(),
+            api_key: api_key.to_owned(),
+            proxy_url,
+            proxy_id,
+            disabled: entry
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cooldown_until: None,
+            created_at: CpRoutesState::now_iso(),
+        });
+    }
 
     if let Some(rv) = body.get("risk_review_enabled") {
         if !rv.is_boolean() {
@@ -1273,51 +1361,17 @@ async fn create_endpoint(
         }
     }
 
-    let body_proxy_id = body
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if let Some(keys_arr) = body.get("api_key_entries").and_then(Value::as_array) {
-        for entry in keys_arr {
-            let api_key = entry
-                .get("api_key")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if api_key.len() < 4 {
-                return panel_json(
-                    StatusCode::BAD_REQUEST,
-                    &json!({ "ok": false, "error": { "message": "api_key too short", "code": "key_too_short" } }),
-                );
-            }
-            let entry_proxy_url = entry
-                .get("proxy_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&proxy_url);
-            let entry_proxy_id = entry
-                .get("proxy_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(body_proxy_id);
-            let krec = ApiEndpointKeyRecord {
-                id: nid("ek_"),
-                endpoint_id: ep_id.clone(),
-                api_key: api_key.to_owned(),
-                proxy_url: entry_proxy_url.to_owned(),
-                proxy_id: entry_proxy_id.to_owned(),
-                disabled: entry
-                    .get("disabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                cooldown_until: None,
-                created_at: CpRoutesState::now_iso(),
-            };
-            if let Ok(c) = repo.insert_key(&krec).await {
+    for mut key in new_keys {
+        key.endpoint_id = ep_id.clone();
+        match repo.insert_key(&key).await {
+            Ok(c) => {
                 c.publish(cp.vm2_store.cache().as_ref());
+            }
+            Err(e) => {
+                return panel_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "ok": false, "error": { "message": e.to_string(), "code": "key_create_failed" } }),
+                );
             }
         }
     }
@@ -1348,22 +1402,9 @@ async fn update_endpoint(
 ) -> Response {
     let id = meta.path.rsplit('/').next().unwrap_or("").to_owned();
     let body = read_json_body_or_empty(body, 1 << 20).await;
-    let proxy_url = if let Some(pid) = body
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        match resolve_console_proxy_url(&cp, Some(pid)).await {
-            Ok(u) => u,
-            Err((status, code, msg)) => {
-                return panel_json(
-                    status,
-                    &json!({ "ok": false, "error": { "message": msg, "code": code } }),
-                );
-            }
-        }
-    } else {
-        String::new()
+    let (key_proxy_id, key_proxy_url) = match key_proxy_from_body(&cp.vm2_store, &body).await {
+        Ok(v) => v,
+        Err(e) => return proxy_error_response(e),
     };
 
     let repo = cp.vm2_store.api_endpoints();
@@ -1495,17 +1536,11 @@ async fn update_endpoint(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let has_proxy_id = body.as_object().is_some_and(|o| o.contains_key("proxy_id"));
-    let pid_clean = body
-        .get("proxy_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
     if !key_id.is_empty() {
         let patch = ApiEndpointKeyPatch {
             api_key: (!api_key.is_empty()).then(|| api_key.to_owned()),
-            proxy_url: has_proxy_id.then(|| proxy_url.clone()),
-            proxy_id: has_proxy_id.then(|| pid_clean.to_owned()),
+            proxy_url: key_proxy_url,
+            proxy_id: key_proxy_id,
             disabled: None,
             cooldown_until: None,
         };
@@ -1515,8 +1550,8 @@ async fn update_endpoint(
             id: nid("ek_"),
             endpoint_id: id.clone(),
             api_key: api_key.to_owned(),
-            proxy_url,
-            proxy_id: pid_clean.to_owned(),
+            proxy_url: key_proxy_url.unwrap_or_default(),
+            proxy_id: key_proxy_id.unwrap_or_default(),
             disabled: false,
             cooldown_until: None,
             created_at: CpRoutesState::now_iso(),
@@ -1592,11 +1627,14 @@ async fn fetch_models_for_endpoint(
         );
     };
 
+    let proxy_url = match channel_proxy_url(&cp.vm2_store, &key.proxy_id, &key.proxy_url).await {
+        Ok(url) => url,
+        Err(e) => return proxy_error_response(e),
+    };
     let fetched_res = match fetch_upstream_models(
-        &cp,
         resolve_preset(Some(&ep.kind), Some(&ep.protocol), Some(&ep.base_url), None),
         &key.api_key,
-        (!key.proxy_url.is_empty()).then_some(key.proxy_url.as_str()),
+        &proxy_url,
         &ep.headers,
         None,
     )
@@ -1636,8 +1674,11 @@ async fn fetch_models_for_endpoint(
             && current.kind == ep.kind
             && current.protocol == ep.protocol
             && current.headers == ep.headers
-            && current_key
-                .is_some_and(|ck| ck.api_key == key.api_key && ck.proxy_url == key.proxy_url);
+            && current_key.is_some_and(|ck| {
+                ck.api_key == key.api_key
+                    && ck.proxy_id == key.proxy_id
+                    && ck.proxy_url == key.proxy_url
+            });
         if !unchanged {
             return panel_json(
                 StatusCode::CONFLICT,
@@ -1696,22 +1737,16 @@ async fn add_endpoint_key(
             &json!({ "ok": false, "error": { "message": "api_key too short", "code": "key_too_short" } }),
         );
     }
+    let (proxy_id, proxy_url) = match key_proxy_from_body(&cp.vm2_store, &body).await {
+        Ok(v) => v,
+        Err(e) => return proxy_error_response(e),
+    };
     let key_rec = ApiEndpointKeyRecord {
         id: nid("ek_"),
         endpoint_id: id.clone(),
         api_key: api_key.to_owned(),
-        proxy_url: body
-            .get("proxy_url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned(),
-        proxy_id: body
-            .get("proxy_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned(),
+        proxy_url: proxy_url.unwrap_or_default(),
+        proxy_id: proxy_id.unwrap_or_default(),
         disabled: body
             .get("disabled")
             .and_then(Value::as_bool)
@@ -1786,19 +1821,17 @@ async fn update_endpoint_key(
     let kid = meta.path.rsplit('/').next().unwrap_or("").to_owned();
     let body = read_json_body_or_empty(body, 8192).await;
     let obj = body.as_object();
+    let (proxy_id, proxy_url) = match key_proxy_from_body(&cp.vm2_store, &body).await {
+        Ok(v) => v,
+        Err(e) => return proxy_error_response(e),
+    };
     let patch = ApiEndpointKeyPatch {
         api_key: body
             .get("api_key")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        proxy_url: body
-            .get("proxy_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        proxy_id: body
-            .get("proxy_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        proxy_url,
+        proxy_id,
         disabled: body.get("disabled").and_then(Value::as_bool),
         cooldown_until: if obj.is_some_and(|o| o.contains_key("cooldown_until")) {
             Some(
@@ -1945,19 +1978,7 @@ fn pick_scheduled_endpoint(
             continue;
         };
         matched_model = true;
-        let key = ep.api_key_entries.iter().find(|k| {
-            if k.disabled {
-                return false;
-            }
-            if ep.disable_cooling {
-                return true;
-            }
-            !matches!(
-                k.cooldown_until.as_deref(),
-                Some(until) if until > now_iso.as_str()
-            )
-        });
-        if let Some(k) = key {
+        if let Some(k) = available_key(ep, &now_iso) {
             return Ok((ep.clone(), k.clone(), upstream_model));
         }
     }
@@ -2041,15 +2062,12 @@ struct ConsoleReq {
     headers: reqwest::header::HeaderMap,
     body: Value,
     proxy_url: String,
+    api_key: String,
     meta: Map<String, Value>,
 }
 
-async fn send_console_request(cp: &CpRoutesState, req: ConsoleReq) -> Result<Value, ConsoleError> {
-    let client = cp
-        .build_http_client(
-            (!req.proxy_url.is_empty()).then_some(req.proxy_url.as_str()),
-            CONSOLE_TIMEOUT,
-        )
+async fn send_console_request(req: ConsoleReq) -> Result<Value, ConsoleError> {
+    let client = channel_http_client(&req.proxy_url, CONSOLE_TIMEOUT)
         .map_err(|e| ConsoleError::new(502, "api_kernel_transport", e))?;
 
     let send_one = |url: String| {
@@ -2057,6 +2075,7 @@ async fn send_console_request(cp: &CpRoutesState, req: ConsoleReq) -> Result<Val
         let hdrs = req.headers.clone();
         let payload = req.body.clone();
         let meta = req.meta.clone();
+        let api_key = req.api_key.clone();
         async move {
             let resp = c
                 .post(&url)
@@ -2072,7 +2091,7 @@ async fn send_console_request(cp: &CpRoutesState, req: ConsoleReq) -> Result<Val
                     )
                 })?;
             let status = resp.status().as_u16();
-            let raw_text = resp.text().await.unwrap_or_default();
+            let raw_text = hide_key(resp.text().await.unwrap_or_default(), &api_key);
             let parsed = serde_json::from_str::<Value>(&raw_text).ok();
             let is_json = parsed
                 .as_ref()
@@ -2294,6 +2313,7 @@ fn build_console_request(
         headers,
         body,
         proxy_url,
+        api_key: api_key.to_owned(),
         meta,
     })
 }
@@ -2344,7 +2364,8 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
             .await
             .map_err(|_| ConsoleError::new(503, "scheduler_unavailable", "API 调度不可用"))?;
         let (ep, key, upstream_model) = pick_scheduled_endpoint(&endpoints, req_model)?;
-        let proxy_url = validate_proxy_url(&key.proxy_url)
+        let proxy_url = channel_proxy_url(&cp.vm2_store, &key.proxy_id, &key.proxy_url)
+            .await
             .map_err(|(st, code, msg)| ConsoleError::new(st.as_u16(), code, msg))?;
         let req = build_console_request(
             true,
@@ -2362,7 +2383,7 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
             Some(&ep.name),
             Some(&key.id),
         )?;
-        return send_console_request(cp, req).await;
+        return send_console_request(req).await;
     }
 
     let extra_headers = validate_custom_headers(input.get("headers"))?;
@@ -2382,6 +2403,7 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
         label: String,
         api_key: String,
         proxy_id: String,
+        proxy_url: String,
         base_url: String,
         auth_scheme: String,
         protocol: String,
@@ -2394,7 +2416,9 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
             .and_then(|o| o.get("key_id").or_else(|| o.get("keyId")))
             .and_then(Value::as_str)
         {
-            Some(kid) => find_saved_endpoint_key(cp, kid).await,
+            Some(kid) => find_saved_endpoint_key(cp, kid)
+                .await
+                .map_err(|_| ConsoleError::new(503, "endpoint_lookup_failed", "读取密钥失败"))?,
             None => None,
         };
         let api_key = match item {
@@ -2439,10 +2463,18 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
             .map(|s| s.protocol.as_str())
             .or_else(|| input.get("protocol").and_then(Value::as_str))
             .unwrap_or("anthropic");
+        // An explicit proxy choice in the request replaces the saved one, address included.
+        let names_proxy =
+            src_obj.is_some_and(|o| o.contains_key("proxy_id") || o.contains_key("proxyId"));
         keys.push(DirectKeyItem {
             row: row_idx,
             label,
             api_key,
+            proxy_url: saved
+                .as_ref()
+                .filter(|_| !names_proxy)
+                .map(|s| s.proxy_url.clone())
+                .unwrap_or_default(),
             proxy_id: pick_field(
                 "proxy_id",
                 "proxyId",
@@ -2508,7 +2540,7 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
 
     let mut items = Vec::with_capacity(selected.len());
     for k in selected {
-        let proxy_res = resolve_console_proxy_url(cp, Some(&k.proxy_id)).await;
+        let proxy_res = channel_proxy_url(&cp.vm2_store, &k.proxy_id, &k.proxy_url).await;
         let run_res = match proxy_res {
             Ok(proxy_url) => {
                 match build_console_request(
@@ -2527,7 +2559,7 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
                     None,
                     None,
                 ) {
-                    Ok(req) => send_console_request(cp, req).await,
+                    Ok(req) => send_console_request(req).await,
                     Err(e) => Err(e),
                 }
             }
@@ -2555,7 +2587,7 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
                     "status": st,
                     "text": "",
                     "error": e.message.chars().take(300).collect::<String>(),
-                    "proxy": !k.proxy_id.is_empty(),
+                    "proxy": !k.proxy_id.is_empty() || !k.proxy_url.is_empty(),
                     "key_id": Value::Null,
                 }));
             }
@@ -2638,6 +2670,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn channel_key_view_hides_proxy_credentials() {
+        for (raw, want) in [
+            ("http://u:p@h:1", "http://h:1"),
+            ("socks5://u:p/w@h:1/x?y", "socks5://h:1"),
+            ("u:p@h:1", "h:1"),
+            ("http://h:1", "http://h:1"),
+            ("", ""),
+        ] {
+            assert_eq!(redact_proxy_url(raw), want);
+        }
+        let echoed = "Incorrect API key provided: sk-fake-12345".to_owned();
+        assert_eq!(
+            hide_key(echoed, "sk-fake-12345"),
+            "Incorrect API key provided: ••••"
+        );
+    }
+
     /// Create, read, update and an update that leaves the field alone, over a migrated schema.
     #[tokio::test]
     async fn max_concurrency_round_trips_through_the_store_and_public_view() {
@@ -2677,6 +2727,119 @@ mod tests {
             .collect();
         assert!(caps.contains(&("renamed".into(), 9)), "{caps:?}");
         assert!(caps.contains(&("old".into(), 20)), "{caps:?}");
+        cleanup.await;
+    }
+
+    /// Panel tests and model fetches must reach the same verdict as real requests.
+    #[tokio::test]
+    async fn key_proxy_writes_and_lookups_follow_the_request_rule() {
+        let Some(url) = test_pg_url() else { return };
+        let (store, pool, cleanup) = dispatch_store(&url, "ep_key_proxy").await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO proxies (id, protocol, host, port, username, password, status, enabled, deleted_at) VALUES
+                    ('px-a', 'http', '10.0.0.1', 8001, 'user', 'secret', 'dead', 1, NULL),
+                    ('px-off', 'http', '10.0.0.2', 8002, NULL, NULL, 'healthy', 0, NULL),
+                    ('px-soft', 'http', '10.0.0.3', 8003, NULL, NULL, 'healthy', 1, '2026-12-01T00:00:00Z'),
+                    ('px-local', 'local', 'local', 0, NULL, NULL, 'healthy', 1, NULL)
+                 ON CONFLICT (id) DO NOTHING;
+                 INSERT INTO api_endpoints (id, name, base_url) VALUES ('ep_1', 'one', 'http://a.test');
+                 INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, proxy_id, created_at)
+                 VALUES ('ek_1', 'ep_1', 'sk-fake-1', 'http://user:secret@10.0.0.9:9', 'px-a', '01');",
+            )
+            .await
+            .unwrap();
+
+        let a = "http://user:secret@10.0.0.1:8001";
+        for (id, custom, want) in [
+            ("px-a", "http://10.0.0.9:9", Ok(a)),
+            ("px-local", "", Ok("")),
+            ("", "http://10.0.0.9:9", Ok("http://10.0.0.9:9")),
+            ("", "", Ok("")),
+            ("px-off", "", Err("proxy_disabled")),
+            ("px-soft", "", Err("proxy_not_found")),
+            ("px-gone", "http://10.0.0.9:9", Err("proxy_not_found")),
+        ] {
+            let got = channel_proxy_url(&store, id, custom).await;
+            let got = got
+                .as_deref()
+                .map(|u| u.trim_end_matches('/'))
+                .map_err(|e| e.1);
+            assert_eq!(got, want, "{id:?} {custom:?}");
+        }
+
+        let some = |id: &str, url: &str| (Some(id.to_owned()), Some(url.to_owned()));
+        for (body, want) in [
+            (json!({ "disabled": true }), (None, None)),
+            (
+                json!({ "proxy_id": "px-a" }),
+                some("px-a", &format!("{a}/")),
+            ),
+            (json!({ "proxy_id": "" }), some("", "")),
+            (json!({ "proxy_id": null }), some("", "")),
+            (json!({ "proxy_url": "http://h:1" }), some("", "http://h:1")),
+        ] {
+            let got = key_proxy_from_body(&store, &body).await.unwrap();
+            assert_eq!(got, want, "{body}");
+        }
+        assert!(
+            key_proxy_from_body(&store, &json!({ "proxy_id": "px-gone" }))
+                .await
+                .is_err()
+        );
+
+        let mut ep = store
+            .api_endpoints()
+            .get_hydrated("ep_1")
+            .await
+            .unwrap()
+            .unwrap();
+        let view = public_endpoint_view(&ep, true);
+        assert_eq!(view["api_key_entries"][0]["proxy_url"], "http://10.0.0.9:9");
+        ep.models = parse_models_input(
+            &ep.id,
+            &[
+                json!({"name":"custom", "alias":"deepseek-chat"}),
+                json!({"name":"unknown"}),
+            ],
+        );
+        let prices = gateway_upstream::PriceCatalog::new();
+        prices.update_from_settings_json(
+            Some(&json!({"openai/deepseek-chat":{"input":1,"output":2,"cache_read":0.1}})),
+            None,
+        );
+        let models = |ep: &ApiEndpointRecord| {
+            model_view(ep, "2026-12-26T00:00:00Z", |id| {
+                let hit = prices.resolve_price(id, 0)?;
+                Some(
+                    json!({"id":hit.id, "platform":hit.platform, "source":hit.source, "price":hit.price}),
+                )
+            })
+        };
+        let result = models(&ep);
+        assert_eq!(result["available"], true);
+        assert_eq!(result["models"][0]["pricing"]["effective"]["output"], 2.0);
+        assert_eq!(result["models"][0]["pricing"]["source"], "override");
+        assert!(result["models"][1]["pricing"].is_null());
+        ep.prefix = "relay".into();
+        let prefixed = models(&ep);
+        assert_eq!(
+            prefixed["models"][0]["pricing"],
+            result["models"][0]["pricing"]
+        );
+        assert_eq!(prefixed["models"][0]["pricing"]["id"], "deepseek-chat");
+        assert!(prefixed["models"][1]["pricing"].is_null());
+        for key in ["api_key_entries", "headers", "base_url", "supplier"] {
+            assert!(result.get(key).is_none());
+        }
+        ep.api_key_entries[0].cooldown_until = Some("2026-12-27T00:00:00Z".into());
+        assert_eq!(models(&ep)["available"], false);
+        ep.disable_cooling = true;
+        assert_eq!(models(&ep)["available"], true);
+        ep.disabled = true;
+        assert_eq!(models(&ep)["available"], false);
         cleanup.await;
     }
 }

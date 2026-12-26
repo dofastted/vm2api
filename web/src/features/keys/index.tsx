@@ -1,4 +1,11 @@
-import { lazy, Suspense, useRef, useState, type ComponentType } from 'react'
+import {
+  lazy,
+  Suspense,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ApiKeyItem } from '@/types/panel-keys'
@@ -9,12 +16,13 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
-import { fmtNum } from '@/lib/format'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { sessionToken } from '@/lib/session'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -59,6 +67,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SCHEDULER_POOLS_KEY } from '@/features/pools/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { quotaLevel } from '@/features/vm/vm-brief-model'
 import {
   keyExpiryText,
   keyIsDead,
@@ -94,8 +103,8 @@ type Editor = {
   name: string
 }
 
-export type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
-export const SCOPE_FILTERS: [ScopeFilter, string][] = [
+type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
+const SCOPE_FILTERS: [ScopeFilter, string][] = [
   ['any', '所有范围'],
   ['all', '全部可用'],
   ['scoped', '指定范围'],
@@ -595,23 +604,24 @@ export function KeysPage({
     </>
   )
 
+  const view: KeysView = {
+    loading: q.isLoading,
+    error: q.error,
+    onRetry: () => void q.refetch(),
+    isAdmin,
+    total: keys.length,
+    shown,
+    search,
+    onSearch: setSearch,
+    filter,
+    onFilter: setFilter,
+    onCreate: (image = false) => openEditor({ image }),
+    actionsFor,
+  }
   if (View) {
     return (
       <>
-        <View
-          loading={q.isLoading}
-          error={q.error}
-          onRetry={() => void q.refetch()}
-          isAdmin={isAdmin}
-          total={keys.length}
-          shown={shown}
-          search={search}
-          onSearch={setSearch}
-          filter={filter}
-          onFilter={setFilter}
-          onCreate={(image = false) => openEditor({ image })}
-          actionsFor={actionsFor}
-        />
+        <View {...view} />
         {dialogs}
       </>
     )
@@ -620,7 +630,7 @@ export function KeysPage({
   return (
     <PageHeader
       title={VIEW_TITLES.keys}
-      description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
+      description={KEYS_DESCRIPTION}
       extra={
         <>
           {isAdmin ? (
@@ -639,87 +649,174 @@ export function KeysPage({
         </>
       }
     >
-      <QueryGate
-        loading={q.isLoading}
-        error={q.error}
-        onRetry={() => void q.refetch()}
-        skeleton={<TableSkeleton rows={8} columns={6} />}
-      >
-        {keys.length === 0 ? (
-          <EmptyState
-            reason='还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'
-            actionLabel='创建密钥'
-            onAction={() => openEditor()}
-          />
-        ) : (
-          <>
-            <div className='mb-3 flex gap-2'>
+      <KeyResults view={view}>
+        <div className='overflow-hidden rounded-xl border bg-card'>
+          <Table aria-label='API 密钥列表'>
+            <TableHeader>
+              <TableRow>
+                <TableHead className='ps-3'>名称</TableHead>
+                <TableHead>能用什么</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>额度</TableHead>
+                <TableHead>有效期</TableHead>
+                <TableHead className='text-right'>
+                  <span className='sr-only'>操作</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {shown.map((k) => (
+                <KeyRow
+                  key={k.id}
+                  item={k}
+                  isAdmin={isAdmin}
+                  {...actionsFor(k)}
+                />
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </KeyResults>
+      {dialogs}
+    </PageHeader>
+  )
+}
+
+export const KEYS_DESCRIPTION =
+  '客户端使用 sk-vm- 密钥，勿将主控密钥写入环境变量。'
+
+export function KeyResults({
+  view,
+  mobile,
+  children,
+}: {
+  view: KeysView
+  mobile?: boolean
+  children: ReactNode
+}) {
+  const {
+    loading,
+    error,
+    onRetry,
+    total,
+    shown,
+    search,
+    onSearch,
+    filter,
+    onFilter,
+    onCreate,
+  } = view
+  return (
+    <QueryGate
+      loading={loading}
+      error={error}
+      onRetry={onRetry}
+      skeleton={<TableSkeleton rows={8} columns={mobile ? 1 : 6} />}
+    >
+      {total ? (
+        <search aria-label='筛选密钥' className={mobile ? 'm-stick' : 'mb-3'}>
+          <div className='flex gap-2'>
+            <label className='relative flex min-w-0 flex-1 items-center md:max-w-70'>
+              <Search
+                aria-hidden
+                className='pointer-events-none absolute start-3 size-4 text-muted-foreground'
+              />
               <Input
                 type='search'
                 aria-label='搜索密钥'
                 placeholder='搜索名称'
-                className='min-w-0 flex-1 sm:max-w-70'
+                className='ps-9 max-md:h-11'
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => onSearch(e.target.value)}
               />
-              <Select
-                value={filter}
-                onValueChange={(v) => setFilter(v as ScopeFilter)}
+            </label>
+            <Select
+              value={filter}
+              onValueChange={(v) => onFilter(v as ScopeFilter)}
+            >
+              <SelectTrigger
+                aria-label='按可用范围筛选'
+                className='max-md:data-[size=default]:h-11 md:w-32'
               >
-                <SelectTrigger aria-label='按可用范围筛选' className='w-32'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SCOPE_FILTERS.map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {shown.length === 0 ? (
-              <EmptyState
-                reason='没有符合条件的密钥。'
-                actionLabel='清除筛选条件'
-                onAction={() => {
-                  setSearch('')
-                  setFilter('any')
-                }}
-              />
-            ) : (
-              <div className='md:overflow-hidden md:rounded-xl md:border md:bg-card'>
-                <Table aria-label='API 密钥列表' className='max-md:block'>
-                  <TableHeader className='max-md:hidden'>
-                    <TableRow>
-                      <TableHead className='ps-3'>名称</TableHead>
-                      <TableHead>能用什么</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>额度</TableHead>
-                      <TableHead>有效期</TableHead>
-                      <TableHead className='text-right'>
-                        <span className='sr-only'>操作</span>
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody className='max-md:block max-md:space-y-2.5'>
-                    {shown.map((k) => (
-                      <KeyRow
-                        key={k.id}
-                        item={k}
-                        isAdmin={isAdmin}
-                        {...actionsFor(k)}
-                      />
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            )}
-          </>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SCOPE_FILTERS.map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </search>
+      ) : null}
+      {shown.length ? (
+        children
+      ) : total ? (
+        <EmptyState
+          reason='没有符合条件的密钥。'
+          actionLabel='清除筛选条件'
+          onAction={() => {
+            onSearch('')
+            onFilter('any')
+          }}
+        />
+      ) : (
+        <EmptyState
+          reason='还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'
+          actionLabel='创建密钥'
+          onAction={() => onCreate()}
+        />
+      )}
+    </QueryGate>
+  )
+}
+
+/** 两端都以剩余量画条，避免额度用完反而显示满格。 */
+export function KeyQuota({ item }: { item: ApiKeyItem }) {
+  const used = keyQuotaPct(item)
+  if (used == null)
+    return (
+      <span className='text-xs text-muted-foreground'>
+        {keyQuotaLabel(item)}
+      </span>
+    )
+  const left = 100 - used
+  const level = quotaLevel(left)
+  const requests = Number(item.quota_requests || 0)
+  const usd = Number(item.quota_usd || 0)
+  const parts = [
+    usd ? fmtUsd(Math.max(0, usd - Number(item.quota_usd_used || 0)), 2) : null,
+    requests
+      ? `${fmtNum(Math.max(0, requests - Number(item.quota_used || 0)))} 次`
+      : null,
+  ].filter(Boolean)
+  return (
+    <span className='flex flex-wrap items-center gap-2 text-[13px] tabular-nums'>
+      <Progress
+        value={left}
+        aria-label={`${item.name || item.id} 剩余额度`}
+        className='min-w-12 flex-1 bg-[var(--track)]'
+        indicatorClassName={
+          level === 'out'
+            ? 'bg-[var(--status-bad-solid)]'
+            : level === 'low'
+              ? 'bg-[var(--status-warn-solid)]'
+              : 'bg-[var(--status-ok-solid)]'
+        }
+      />
+      <b
+        className={cn(
+          'font-semibold',
+          level === 'out'
+            ? 'text-[var(--status-bad)]'
+            : level === 'low' && 'text-[var(--status-warn)]'
         )}
-      </QueryGate>
-      {dialogs}
-    </PageHeader>
+      >
+        剩 {parts.join('、')}
+      </b>
+    </span>
   )
 }
 
@@ -753,31 +850,19 @@ function KeyRow({
   const moreRef = useRef<HTMLButtonElement>(null)
   const active = item.status !== 'disabled'
   const expiry = keyExpiryText(item)
-  const pct = keyQuotaPct(item)
   const conc = Number(item.max_concurrency || 0)
   const rpm = Number(item.rpm || 0)
   const models = keyModelsText(item)
   const keyLabel = item.name || item.id
-  const cell = 'max-md:block max-md:p-0'
   return (
-    <TableRow
-      className={cn(
-        'max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-3 max-md:gap-y-2.5 max-md:rounded-xl max-md:border! max-md:bg-card max-md:p-3.5',
-        keyIsDead(item) && 'bg-destructive/10 max-md:bg-destructive/10'
-      )}
-    >
-      <TableCell className={cn(cell, 'whitespace-normal md:ps-3')}>
+    <TableRow className={cn(keyIsDead(item) && 'bg-muted/50')}>
+      <TableCell className='ps-3 whitespace-normal'>
         <div className='font-medium break-words'>{item.name || 'default'}</div>
         <code className='font-mono text-xs text-muted-foreground'>
           {maskApiKeyItem(item)}
         </code>
       </TableCell>
-      <TableCell
-        className={cn(
-          cell,
-          'whitespace-normal max-md:order-1 max-md:col-span-2'
-        )}
-      >
+      <TableCell className='whitespace-normal'>
         <ScopeTags item={item} isAdmin={isAdmin} />
         <div
           className='mt-1 text-xs text-muted-foreground'
@@ -792,17 +877,13 @@ function KeyRow({
             .join(' · ')}
         </div>
       </TableCell>
-      <TableCell className={cn(cell, 'max-md:text-end')}>
+      <TableCell>
         <StatusMark tone={keyStatusTone(item)} />
       </TableCell>
-      <TableCell className={cn(cell, 'min-w-32 max-md:order-2')}>
-        <div className='text-xs tabular-nums'>{keyQuotaLabel(item)}</div>
-        {pct != null ? (
-          <Progress
-            value={pct}
-            aria-label={`${keyLabel} 额度使用率`}
-            className='mt-1 h-1.5'
-          />
+      <TableCell className='min-w-40'>
+        <KeyQuota item={item} />
+        {item.quota_requests || item.quota_usd ? (
+          <div className='text-xs tabular-nums'>已用 {keyQuotaLabel(item)}</div>
         ) : null}
         <div className='mt-0.5 text-xs text-muted-foreground tabular-nums'>
           {fmtNum(item.requests || 0)} 请求
@@ -810,20 +891,11 @@ function KeyRow({
         </div>
       </TableCell>
       <TableCell
-        className={cn(
-          cell,
-          'text-xs max-md:order-2 max-md:text-end',
-          expiry.expired && 'text-destructive'
-        )}
+        className={cn('text-xs', expiry.expired && 'text-destructive')}
       >
         {expiry.text}
       </TableCell>
-      <TableCell
-        className={cn(
-          cell,
-          'text-right max-md:order-3 max-md:col-span-2 max-md:border-t max-md:pt-2'
-        )}
-      >
+      <TableCell className='text-right'>
         <div className='inline-flex items-center justify-end gap-1'>
           {item.revealable ? (
             <Button

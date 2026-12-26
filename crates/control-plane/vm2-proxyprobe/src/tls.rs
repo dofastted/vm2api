@@ -116,12 +116,6 @@ impl Trust {
         Self::default()
     }
 
-    pub fn with_ca_pem(pem: Vec<u8>) -> Self {
-        Self {
-            extra_ca_pem: Some(Arc::new(pem)),
-        }
-    }
-
     /// The client config (cached per extra CA).
     pub fn config(&self) -> Arc<rustls::ClientConfig> {
         static SYSTEM: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -308,8 +302,3 @@ pub fn altname_message(expected: &str, presented: &[String]) -> String {
         )
     }
 }
-
-/// A self-signed leaf (the only certificate presented, not trusted) is `DEPTH_ZERO_SELF_SIGNED_CERT`
-/// in OpenSSL; rustls reports both it and an unknown chain as `UnknownIssuer`. The two classify the
-/// same way in every consumer (`tls_cert_invalid` / `tls_error`), so the distinction is cosmetic.
-pub const SELF_SIGNED_NOTE: &str = "UnknownIssuer covers DEPTH_ZERO_SELF_SIGNED_CERT";

@@ -2626,7 +2626,11 @@ fn merge_reset_watermarks(
     merged
 }
 
-fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+pub(crate) fn is_local_direct_proxy(
+    proxy_id: &str,
+    protocol: Option<&str>,
+    host: Option<&str>,
+) -> bool {
     let pid = proxy_id.trim();
     if pid.eq_ignore_ascii_case("px-local")
         || pid
@@ -2645,7 +2649,7 @@ fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&s
         .is_some_and(|h| h.eq_ignore_ascii_case("local"))
 }
 
-fn assemble_proxy_url(
+pub(crate) fn assemble_proxy_url(
     protocol: Option<String>,
     host: Option<String>,
     port: Option<i32>,

@@ -49,6 +49,7 @@ pub(super) struct CompiledWafCustomRule {
     replacement: String,
 }
 
+#[cfg(test)]
 pub(super) fn apply_step_b_with_config(
     draft: &mut AttemptDraft,
     ctx: &SlotContext,

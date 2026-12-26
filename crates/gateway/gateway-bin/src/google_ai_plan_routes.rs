@@ -723,6 +723,7 @@ async fn handle_native_interactions_inner(
         true,
         req_deadline,
         format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {

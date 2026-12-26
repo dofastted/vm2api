@@ -344,6 +344,7 @@ function AdminDefaults() {
       <QueryGate
         loading={routing.isLoading}
         error={routing.error}
+        onRetry={() => void routing.refetch()}
         skeleton={<SectionSkeleton titleWidth='w-24' rows={10} />}
       >
         <div className='grid max-w-6xl items-start gap-x-12 gap-y-8 lg:grid-cols-[minmax(0,1fr)_20rem]'>
@@ -828,6 +829,7 @@ export function SpecsPage() {
       <QueryGate
         loading={me.isLoading}
         error={me.error}
+        onRetry={() => void me.refetch()}
         skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
       >
         <div className='space-y-8'>

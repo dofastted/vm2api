@@ -203,7 +203,7 @@ pub fn sort_lifecycle_rows(rows: &mut [Value], sort: Option<&str>) {
                 _ => {}
             }
         } else if s == "total_cost_desc" {
-            let d = non_neg_num(b.get("total_cost")) - non_neg_num(a.get("total_cost"));
+            let d = non_neg_num(b.get("actual_cost")) - non_neg_num(a.get("actual_cost"));
             if d != 0.0 {
                 return if d > 0.0 {
                     Ordering::Greater

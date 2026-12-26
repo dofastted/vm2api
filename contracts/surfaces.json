@@ -64,7 +64,6 @@
     "request_attempts",
     "request_log_debug",
     "sticky_sessions",
-    "thinking_signature_owners",
     "usage_logs"
    ],
    "rust_crates": [
@@ -244,8 +243,7 @@
    ],
    "web_features": [
     "proxies",
-    "api-endpoints",
-    "anthropic"
+    "api-endpoints"
    ]
   },
   {

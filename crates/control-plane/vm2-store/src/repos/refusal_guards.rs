@@ -63,7 +63,6 @@ pub struct GuardMatch {
 
 struct Snapshot {
     loaded_at: i64,
-    revision: u64,
     by_fp: HashMap<String, (GuardRecord, Option<i64>)>,
     signatures: Vec<(String, Vec<u32>, Option<i64>)>,
 }
@@ -72,7 +71,6 @@ struct Snapshot {
 #[derive(Default)]
 pub struct GuardSnapshotCell {
     snap: Mutex<Option<Arc<Mutex<Snapshot>>>>,
-    revision: std::sync::atomic::AtomicU64,
 }
 
 impl GuardSnapshotCell {
@@ -141,26 +139,13 @@ impl RefusalGuardsRepo {
             }
             by_fp.insert(rec.fingerprint.clone(), (rec, exp));
         }
-        let revision = self
-            .cell()
-            .revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
         let snap = Arc::new(Mutex::new(Snapshot {
             loaded_at: now,
-            revision,
             by_fp,
             signatures,
         }));
         *self.cell().snap.lock() = Some(snap.clone());
         Ok(snap)
-    }
-
-    /// Snapshot revision (increments on each reload).
-    pub async fn snapshot_revision(&self) -> Result<u64> {
-        let s = self.snapshot(self.store.now_ms()).await?;
-        let r = s.lock().revision;
-        Ok(r)
     }
 
     /// Exact fingerprint lookup from the snapshot; an expired hit is deleted.
@@ -326,18 +311,6 @@ impl RefusalGuardsRepo {
             .get(&fp)
             .await?
             .map(|record| GuardMatch { record, score }))
-    }
-
-    /// `nearest` with the encoded signature string.
-    pub async fn nearest_encoded(
-        &self,
-        signature: &str,
-        threshold: Option<f64>,
-    ) -> Result<Option<GuardMatch>> {
-        match decode_signature(Some(signature)) {
-            Some(sig) => self.nearest(&sig, threshold).await,
-            None => Ok(None),
-        }
     }
 
     pub async fn list(&self, limit: Option<i64>) -> Result<Vec<GuardRecord>> {

@@ -19,7 +19,7 @@
 
 use crate::docker_api::{DockerApi, DockerError, UpdateRequest};
 use crate::interfaces::Destroyed;
-use crate::jscompat_local::json::{JsObject, JsValue};
+use crate::jscompat_local::json::JsValue;
 use crate::kind::{is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::naming::{InspectInfo, container_name};
 use crate::state::{STOP_GRACE_DOCKER_SECS, STOP_GRACE_KVM_SECS};
@@ -161,22 +161,6 @@ pub async fn destroy_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<Destroy
             "container still present after rm".into(),
         )),
     }
-}
-
-/// The record patch after a confirmed teardown (`{ pid: null, ip: null, stopped: true, removed: true }`).
-pub fn mark_runtime_removed(vm: &mut JsValue) {
-    let JsValue::Object(o) = vm else {
-        return;
-    };
-    let Some(JsValue::Object(runtime)) = o.get("runtime") else {
-        return;
-    };
-    let mut r: JsObject = runtime.clone();
-    r.set("pid", JsValue::Null);
-    r.set("ip", JsValue::Null);
-    r.set("stopped", true);
-    r.set("removed", true);
-    o.set("runtime", r);
 }
 
 /// Delete: the bin entry is prepared first (a bin on another filesystem refuses before the

@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { catalogFacts, fastAliasState } from './policy'
+import {
+  apiModelStatus,
+  catalogFacts,
+  fastAliasState,
+  filterModels,
+  flattenApiModels,
+} from './policy'
+import {
+  fmtBaseRates,
+  fmtCacheWrite,
+  fmtOauthMultiplier,
+} from './price-display'
 
 describe('catalogFacts', () => {
   it('reports 未同步 instead of seed constants', () => {
@@ -81,6 +92,98 @@ describe('fastAliasState', () => {
       enabled: true,
       available: true,
       reason: '',
+    })
+  })
+})
+
+describe('unified model filtering and pricing helpers', () => {
+  it('filters by effective live ids when onlyLive is enabled', () => {
+    const models = [{ id: 'm1' }, { id: 'm2' }]
+    const effective = new Set(['m2'])
+    expect(
+      filterModels(models, {}, '', 'all', 'all', false, effective).map(
+        (m) => m.id
+      )
+    ).toEqual(['m1', 'm2'])
+    expect(
+      filterModels(models, {}, '', 'all', 'all', true, effective).map(
+        (m) => m.id
+      )
+    ).toEqual(['m2'])
+  })
+
+  it('uses unified input / output / cache_read order and formats OAuth multipliers', () => {
+    const price = {
+      input: 2,
+      output: 12,
+      cache_read: 0.2,
+      cache_5m: 2.5,
+      cache_1h: 4,
+    }
+    expect(fmtBaseRates(price)).toBe('$2.00 / $12.00 / $0.200')
+    expect(fmtOauthMultiplier(3)).toBe('×3')
+    expect(fmtOauthMultiplier(1.5)).toBe('×1.5')
+    expect(fmtOauthMultiplier(1)).toBeNull()
+    expect(fmtOauthMultiplier(null)).toBeNull()
+    expect(fmtOauthMultiplier(0)).toBeNull()
+    expect(fmtCacheWrite(price, 'anthropic')).toBe('$2.50 / $4.00')
+    expect(fmtCacheWrite(price, 'openai')).toBe('$2.50')
+    expect(
+      fmtCacheWrite({ ...price, cache_5m: 0, cache_1h: 0 }, 'google')
+    ).toBe('不适用')
+  })
+
+  it('handles both new ?view=models fields and legacy API channel payloads', () => {
+    const rows = flattenApiModels([
+      {
+        id: 'ep-new',
+        name: 'DeepSeek',
+        protocol: 'openai',
+        prefix: 'ds',
+        disabled: false,
+        available: true,
+        models: [
+          { name: 'deepseek-chat', alias: 'ds-chat', pricing: null },
+          { name: 'deepseek-reasoner', alias: '', pricing: null },
+        ],
+      },
+      {
+        id: 'ep-legacy',
+        protocol: 'anthropic',
+        disabled: false,
+        models: [{ name: 'claude-3-7-sonnet', alias: 'my-claude' }],
+      },
+      {
+        id: 'ep-down',
+        protocol: 'openai',
+        disabled: true,
+        available: false,
+        models: [{ name: 'qwen-max' }],
+      },
+    ])
+    expect(rows.map((r) => r.publicId)).toEqual([
+      'ds/ds-chat',
+      'ds/deepseek-reasoner',
+      'my-claude',
+      'qwen-max',
+    ])
+    expect(rows[0].alias).toBe('ds-chat')
+    expect(rows[0].name).toBe('deepseek-chat')
+    expect(rows[1].alias).toBe('deepseek-reasoner')
+    expect(apiModelStatus(rows[0])).toEqual({
+      label: '对外',
+      live: true,
+      variant: 'default',
+    })
+    expect(apiModelStatus(rows[2])).toEqual({
+      label: '未上报',
+      live: false,
+      variant: 'secondary',
+    })
+    expect(apiModelStatus(rows[3])).toEqual({
+      label: '停用',
+      live: false,
+      variant: 'outline',
     })
   })
 })

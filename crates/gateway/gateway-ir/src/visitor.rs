@@ -109,6 +109,7 @@ impl TextVisitorScope {
         }
     }
 
+    #[cfg(test)]
     /// Scope restricted to `Leading` directives and items before the first `Assistant` turn
     /// (KV-Cache prefix-frozen System track).
     pub fn leading_only() -> Self {
@@ -126,6 +127,7 @@ impl TextVisitorScope {
         }
     }
 
+    #[cfg(test)]
     /// Scope restricted solely to `tools[].description` (never touches `name` or `input_schema`).
     pub fn tools_only() -> Self {
         Self {

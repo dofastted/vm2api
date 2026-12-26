@@ -41,6 +41,7 @@ export type SlotId =
   | 'brand-rules'
   | 'waf-rules'
   | 'thinking-signatures'
+  | 'thinking-signature-accounts'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -758,6 +759,17 @@ function session(v: VendorId): SettingPage {
               hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
             }
           ),
+          X(
+            '生效账号',
+            'anthropic.thinking_signature_pool.account_ids',
+            'thinking-signature-accounts',
+            {
+              needs: 'anthropic.thinking_signature_pool.enabled',
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '全部账号',
+              hint: '不选时对全部 Anthropic 账号生效；勾选后仅对指定账号执行思考签名随机替换。',
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
             needs: [
               'compatibility.preserve_thinking_signatures',
@@ -1128,7 +1140,7 @@ const ACCESS_OPENAI: SettingPage = {
       }),
       S('Sound', 'codex.media.sound', {
         ...byCodex,
-        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+        hint: '生成和续写音频，只用付费账号，会消耗账号额度。关闭后不能再调用。',
       }),
       mediaPrice(
         '看视频单价',
@@ -1142,7 +1154,12 @@ const ACCESS_OPENAI: SettingPage = {
         'live',
         '每接通一次算一次，与通话时长无关。'
       ),
-      mediaPrice('Sound 生成单价', 'sound_generate', 'sound'),
+      mediaPrice(
+        'Sound 生成单价',
+        'sound_generate',
+        'sound',
+        '每成功一次算一次，与时长无关。查询结果不收费。'
+      ),
       mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],

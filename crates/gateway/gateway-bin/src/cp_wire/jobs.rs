@@ -1172,21 +1172,7 @@ pub fn register(
     // Account quota write-behind (`account-quota-flusher`, 1 s, Leader): drains the rows the
     // account book queued (passive header windows #4016, official probes, tier / limit edits)
     // into PG `accounts`. Without it they only reached PG at shutdown or demote.
-    let quota_flusher = i.quota_flusher;
-    runner.register(
-        JobSpec::leader("account-quota-flusher", Duration::from_secs(1))
-            .initial_delay(Duration::from_secs(1))
-            .timeout(Duration::from_secs(30)),
-        job(move |_ctx| {
-            let f = quota_flusher.clone();
-            async move {
-                f.flush()
-                    .await
-                    .map(|_| JobOutcome::Done)
-                    .map_err(|e| e.to_string())
-            }
-        }),
-    );
+    register_quota_flusher(runner, i.quota_flusher);
 
     // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread). Then drop
     // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
@@ -1240,4 +1226,226 @@ pub fn register(
     );
 
     out
+}
+
+const QUOTA_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+fn register_quota_flusher(
+    runner: &Arc<JobRunner>,
+    quota_flusher: vm2_store::flushers::QuotaFlusher,
+) {
+    runner.register(
+        JobSpec::leader("account-quota-flusher", QUOTA_FLUSH_INTERVAL)
+            .initial_delay(QUOTA_FLUSH_INTERVAL)
+            .timeout(Duration::from_secs(30)),
+        job(move |_ctx| {
+            let f = quota_flusher.clone();
+            async move {
+                f.flush()
+                    .await
+                    .map(|_| JobOutcome::Done)
+                    .map_err(|e| e.to_string())
+            }
+        }),
+    );
+}
+
+/// A blocked PG write must not consume the handover release deadline. Give the final
+/// drain one tick; if it is still blocked the old process keeps the batch for shutdown.
+pub(crate) async fn flush_quota_on_demote(flusher: &vm2_store::flushers::QuotaFlusher) {
+    match tokio::time::timeout(QUOTA_FLUSH_INTERVAL, flusher.flush()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "quota flush failed during demotion"),
+        Err(_) => tracing::warn!("quota flush timed out during demotion"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_jobs::TriggerResult;
+    use vm2_store::flushers::QuotaFlusher;
+    use vm2_store::repos::accounts::{AllocationInput, WindowUpdate};
+
+    async fn with_quota_store(test: impl AsyncFnOnce(vm2_store::Store)) {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("quota_{}", uuid::Uuid::new_v4().simple());
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 2).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await
+                .unwrap();
+            c.batch_execute(vm2_store::migrations::EMBEDDED_MIGRATIONS[0].1)
+                .await
+                .unwrap();
+        }
+        test(store).await;
+        let c = pool.get().await.unwrap();
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+
+    fn snapshot(f: &QuotaFlusher, id: &str, status: &str) {
+        f.account(
+            serde_json::from_value(serde_json::json!({
+                "account_id": id, "unified": {"5h": {"status": status}}
+            }))
+            .unwrap(),
+        );
+        f.window(WindowUpdate {
+            account_id: id.into(),
+            session_window_status: Some(status.into()),
+            ..Default::default()
+        });
+    }
+
+    async fn blocked_writer(c: &deadpool_postgres::Object, table: &str) -> i32 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = c
+                    .query_opt(
+                        "SELECT pid FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                        &[&table],
+                    )
+                    .await
+                    .unwrap();
+                if let Some(row) = waiting {
+                    break row.get(0);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("quota writer did not reach PG")
+    }
+
+    async fn cancel_quota_flush(demote: bool) {
+        with_quota_store(async |store| {
+            let f = QuotaFlusher::new(store.clone());
+            snapshot(&f, "a", "active");
+            snapshot(&f, "b", "active");
+            f.allocation("a", AllocationInput::default());
+            let role = RoleCell::new(vm2_core::role::Role::Leader);
+            let runner = JobRunner::new(tokio::runtime::Handle::current(), role.subscribe(), Duration::ZERO);
+            register_quota_flusher(&runner, f.clone());
+            let c = store.db().write().await.unwrap();
+            c.batch_execute("BEGIN; LOCK TABLE accounts IN SHARE MODE").await.unwrap();
+            let jobs = runner.clone();
+            let run = tokio::spawn(async move { jobs.trigger("account-quota-flusher").await });
+            let pid = blocked_writer(&c, "accounts").await;
+            if demote {
+                snapshot(&f, "b", "blocked");
+                role.stop_leader_jobs();
+                assert_eq!(runner.cancel_leader_runs(), ["account-quota-flusher"]);
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(31)).await;
+                tokio::time::resume();
+            }
+            let reason = if demote { "cancelled" } else { "timeout" };
+            assert_eq!(run.await.unwrap(), TriggerResult::Ran(Err(reason.into())));
+            // Dropping a tokio-postgres future alone does not stop a statement on the server.
+            // Fail the blocked statement before releasing the lock and fence it on its connection.
+            c.query_one("SELECT pg_cancel_backend($1)", &[&pid]).await.unwrap();
+            store.db().hot().await.unwrap().simple_query("SELECT 1").await.unwrap();
+            let row = c.query_one(
+                "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM account_allocations)",
+                &[],
+            ).await.unwrap();
+            assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+            assert_eq!(f.pending(), (2, 2, 1));
+            if demote {
+                tokio::time::timeout(Duration::from_secs(2), flush_quota_on_demote(&f))
+                    .await.expect("blocked quota write delayed handover");
+                assert_eq!(f.pending(), (2, 2, 1));
+            }
+            c.batch_execute("ROLLBACK").await.unwrap();
+            assert_eq!(f.flush().await.unwrap(), (2, 2, 1));
+            assert_eq!(f.pending(), (0, 0, 0));
+            let status = if demote { "blocked" } else { "active" };
+            for (id, expected) in [("a", "active"), ("b", status)] {
+                let row = c.query_one(
+                    "SELECT extra::jsonb #>> '{unified,5h,status}', session_window_status
+                     FROM accounts WHERE id = $1",
+                    &[&id],
+                ).await.unwrap();
+                assert_eq!(row.get::<_, &str>(0), expected);
+                assert_eq!(row.get::<_, &str>(1), expected);
+            }
+            assert_eq!(store.accounts().allocation_count("a").await.unwrap(), 1);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_timeout_restores_batch() {
+        cancel_quota_flush(false).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_demotion_preserves_newer_snapshot() {
+        cancel_quota_flush(true).await;
+    }
+
+    #[tokio::test]
+    async fn quota_flush_cancelled_after_commit_keeps_distinct_samples_once() {
+        with_quota_store(async |store| {
+            let f = QuotaFlusher::new(store.clone());
+            let sample = AllocationInput {
+                at: Some("2026-01-01T00:00:00.000Z".into()),
+                ..Default::default()
+            };
+            f.allocation("a", sample.clone());
+            let c = store.db().write().await.unwrap();
+            // Stop the server inside COMMIT, then let it commit without polling the caller again.
+            c.batch_execute(
+                "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN LOCK TABLE account_runtime IN ACCESS SHARE MODE; RETURN NEW; END $$;
+                CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON account_allocations
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()",
+            )
+            .await
+            .unwrap();
+            c.batch_execute("BEGIN; LOCK TABLE account_runtime IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let mut flush = Box::pin(f.flush());
+            tokio::select! {
+                result = &mut flush => panic!("expected a blocked commit, got {result:?}"),
+                _ = blocked_writer(&c, "account_runtime") => {}
+            }
+            c.batch_execute("ROLLBACK").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !c
+                    .query_one("SELECT EXISTS (SELECT FROM account_allocations)", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("commit was not visible");
+            drop(flush);
+            assert_eq!(f.pending(), (0, 0, 1));
+            f.allocation("a", sample);
+            f.flush().await.unwrap();
+            assert_eq!(store.accounts().allocation_count("a").await.unwrap(), 2);
+        })
+        .await;
+    }
 }

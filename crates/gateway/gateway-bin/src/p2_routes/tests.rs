@@ -1245,20 +1245,6 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     )
     .unwrap_err();
     assert_eq!(empty_err.code, "upstream_invalid_body");
-
-    // 6. Stream errors
-    let chat_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiChat,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(chat_err_sse.starts_with("data: ") && chat_err_sse.contains("\"code\":\"boom\""));
-    let resp_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiResponses,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(
-        resp_err_sse.starts_with("event: error\n") && resp_err_sse.contains("\"code\":\"boom\"")
-    );
 }
 
 #[tokio::test]
