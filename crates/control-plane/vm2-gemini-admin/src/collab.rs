@@ -81,6 +81,9 @@ pub struct ModelProjection {
     pub visible: Vec<String>,
     /// `visibleCallModels` (`None` when the host sent no `call_models` array).
     pub call_visible: Option<Vec<String>>,
+    /// Every probed model of the environment, switched off or not. Model tests pick from it: they
+    /// decide whether the account can be scheduled, which the policy switch must not change.
+    pub testable: Vec<String>,
     /// `{ ...callModelEfforts, ...modelEfforts }`.
     pub model_efforts: Map<String, Value>,
 }

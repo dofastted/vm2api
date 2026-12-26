@@ -9,7 +9,7 @@
 //! `isDefaultSupportedGeminiModel` (:369), `isSyncableGeminiCatalogId` (:382),
 //! `syncGeminiIdsIntoPolicy` (:1467). The id helpers are vm2-gemini's ports.
 
-use crate::gemini_policy::catalog::is_gemini_catalog_model_enabled;
+use crate::gemini_policy::catalog::{collapse_antigravity_models, is_gemini_catalog_model_enabled};
 use crate::gemini_policy::jsre::LazyJsRegex;
 use crate::gemini_policy::model_ids::{
     abstract_google_model_id, bare_model_id, is_antigravity_claude_base, is_blocked_upstream_id,
@@ -1380,6 +1380,84 @@ pub fn sync_ids(
     )
 }
 
+/// The policy laid over what the accounts were probed to offer.
+pub struct ProbedCatalog {
+    /// The policy plus an enabled row for every probed model it has no row for. Never persisted.
+    pub policy: Value,
+    /// Policy ids each account offers, switched off ones included, in input order.
+    pub accounts: Vec<Vec<String>>,
+}
+
+impl ProbedCatalog {
+    /// [`list_models`] limited to what at least one account offers.
+    pub fn list_models(&self) -> Value {
+        let mut rows = list_models(&self.policy);
+        if let Some(rows) = rows.as_array_mut() {
+            rows.retain(|m| self.accounts.iter().flatten().any(|id| m["id"] == **id));
+        }
+        rows
+    }
+}
+
+/// Lay the raw probed models of each account over `policy`: tiers collapse to one id, an existing
+/// row wins as it is, and a model without a row is treated as switched on. `None` when no account
+/// has a usable model, so the caller can fall back to the policy alone.
+pub fn probed_catalog(policy: &Value, accounts: &[Vec<String>]) -> Option<ProbedCatalog> {
+    let snap = ModelPolicy::from_json(policy);
+    let row_of = |public_id: &str| snap.find_row(public_id).map(|r| r.id.clone());
+    // Most accounts were probed to the same list, so work per distinct list.
+    let mut lists: Vec<(&Vec<String>, Vec<String>)> = Vec::new();
+    let mut new: Vec<SyncItem> = Vec::new();
+    for raw in accounts {
+        if lists.iter().any(|(seen, _)| *seen == raw) {
+            continue;
+        }
+        let mut ids: Vec<String> = Vec::new();
+        for m in collapse_antigravity_models(raw, &Vec::new()) {
+            if !is_syncable(&m.public_id) {
+                continue;
+            }
+            let id = row_of(&m.public_id).unwrap_or_else(|| {
+                new.push(json!({
+                    "id": m.public_id,
+                    "supported_efforts": m.supported_efforts,
+                    "default_enabled": true,
+                }));
+                canonical_gemini_policy_id(&m.public_id)
+            });
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        lists.push((raw, ids));
+    }
+    if lists.iter().all(|(_, ids)| ids.is_empty()) {
+        return None;
+    }
+    let mut merged = policy.clone();
+    let now = policy["updated_at"].as_str().unwrap_or_default();
+    if let (Some(synced), _) = sync_ids(policy, &new, &|_| None, &|_| None, "", now) {
+        for (id, row) in obj(synced.get("models")) {
+            if row_of(&id).is_none() {
+                merged["models"][id] = row;
+            }
+        }
+    }
+    Some(ProbedCatalog {
+        policy: merged,
+        accounts: accounts
+            .iter()
+            .map(|raw| {
+                lists
+                    .iter()
+                    .find(|(seen, _)| *seen == raw)
+                    .map(|(_, ids)| ids.clone())
+                    .unwrap_or_default()
+            })
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,6 +1485,67 @@ mod tests {
         stored["source"] = json!("panel");
         stored["models"].as_object_mut().unwrap().remove(id);
         assert!(load(Some(&stored), now).0["models"].get(id).is_none());
+    }
+
+    #[test]
+    fn probed_models_merge_across_accounts_minus_the_switched_off_ones() {
+        let (mut policy, _) = load(None, "2026-12-26T00:00:00Z");
+        policy["models"]["gemini-3.8-flash"]["enabled"] = json!(false);
+        policy["models"]["gemini-3.1-pro"]["display_name"] = json!("My Pro");
+        let raw = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let accounts = [
+            raw(&[
+                "gemini-3.1-pro-low",
+                "gemini-3.1-pro-high",
+                "gemini-3.8-flash-high",
+            ]),
+            raw(&[
+                "claude-opus-5-5-low",
+                "claude-opus-5-5-high",
+                "gemini-3.1-pro-low",
+                "gemini-2.5-flash",
+                "tab_flash_lite_preview",
+            ]),
+        ];
+        let ids = |v: &Value| -> std::collections::BTreeSet<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let probed = probed_catalog(&policy, &accounts).unwrap();
+        // One id per model, new ones included, unprobed and switched off ones gone.
+        assert_eq!(
+            ids(&probed.list_models()),
+            ["anti-claude-opus-5-5", "gemini-3.1-pro"]
+                .map(str::to_owned)
+                .into()
+        );
+        assert_eq!(probed.accounts[0], ["gemini-3.1-pro", "gemini-3.8-flash"]);
+        assert_eq!(
+            probed.accounts[1],
+            ["anti-claude-opus-5-5", "gemini-3.1-pro", "gemini-2.5-flash"]
+        );
+        // The admin's rows stay as they are; the new model gets an editable row.
+        for id in ["gemini-3.1-pro", "gemini-3.8-flash", "gemini-2.5-flash"] {
+            assert_eq!(probed.policy["models"][id], policy["models"][id], "{id}");
+        }
+        let new = &probed.policy["models"]["anti-claude-opus-5-5"];
+        assert_eq!(new["enabled"], true);
+        assert_eq!(
+            new["capabilities"]["supported_efforts"],
+            json!(["low", "high"])
+        );
+
+        policy["allow_third_party_models"] = json!(false);
+        assert_eq!(
+            ids(&probed_catalog(&policy, &accounts).unwrap().list_models()),
+            ["gemini-3.1-pro".to_owned()].into()
+        );
+        // No probe data: nothing to lay over the policy.
+        assert!(probed_catalog(&policy, &[]).is_none());
+        assert!(probed_catalog(&policy, &[raw(&["tab_flash_lite_preview"])]).is_none());
     }
 
     #[test]

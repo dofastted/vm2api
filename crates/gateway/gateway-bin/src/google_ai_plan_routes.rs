@@ -485,6 +485,9 @@ pub async fn handle_standalone_models(
         };
 
     let model_available_for_scope = |model_id: &str| -> bool {
+        if dp.failover.gemini_model_disabled_error(model_id).is_some() {
+            return false;
+        }
         match &constrained_nodes {
             None => true,
             Some(nodes) => nodes.iter().any(|node| {
@@ -812,6 +815,24 @@ async fn handle_native_interactions_inner(
             403,
             "model_not_allowed",
             format!("API key does not have access to model '{}'", spec.id),
+        );
+    }
+    if let Some(err) = dp.failover.gemini_model_disabled_error(spec.id) {
+        if let Some(reservation) = rpm_reservation {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reservation,
+                req_deadline,
+            )
+            .await;
+        }
+        return localized_error_response(
+            WireProtocol::Gemini,
+            err.status,
+            "model_disabled",
+            err.message,
         );
     }
 

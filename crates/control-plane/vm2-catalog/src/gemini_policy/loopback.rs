@@ -183,7 +183,8 @@ pub fn env_model_efforts(policy: &ModelPolicy, raw_env: &Value) -> Map<String, V
 }
 
 /// The test-chat model resolution (routes.mjs:6318-6362): `(publicId, resolvedEffort)`, `None` =
-/// `gemini_model_unavailable` (no raw models, unresolvable, or disabled by the policy).
+/// `gemini_model_unavailable` (no raw models or unresolvable). The policy switch does not count:
+/// the test decides whether the account can be scheduled, for the models still switched on too.
 pub fn resolve_test_chat_model(
     policy: &ModelPolicy,
     model: &str,
@@ -214,6 +215,14 @@ pub fn resolve_test_chat_model(
                             .filter_map(Value::as_str)
                             .map(str::to_owned)
                             .collect()
+                    })
+                    .or_else(|| {
+                        // The efforts above only cover models that are switched on.
+                        collapse_antigravity_models(&raw_models, &idx)
+                            .into_iter()
+                            .find(|m| m.public_id == canonical)
+                            .map(|m| m.supported_efforts)
+                            .filter(|t| !t.is_empty())
                     });
                 policy.default_effort(&canonical, tiers.as_deref())
             }
@@ -237,8 +246,7 @@ pub fn resolve_test_chat_model(
             alias_map: &alias,
         },
     )?;
-    let enabled = is_gemini_model_enabled(policy, &r.upstream_model, Some(&r.resolved_effort));
-    enabled.then_some((r.public_id, r.resolved_effort))
+    Some((r.public_id, r.resolved_effort))
 }
 
 static NON_CHAT_RE: LazyJsRegex = js_re!(

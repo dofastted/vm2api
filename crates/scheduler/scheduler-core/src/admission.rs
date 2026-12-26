@@ -2747,7 +2747,7 @@ pub fn request_matches_static_node(
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
 
 #[inline]
-fn tenant_owner_mismatch(
+pub fn tenant_owner_mismatch(
     req_owner: Option<&str>,
     strict_tenant_only: bool,
     node_owner: Option<&str>,

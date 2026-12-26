@@ -28,10 +28,13 @@ use super::{
     keep_pin_on_model_gate_enabled, pool_chain_supports_model_family, quota_group_for_model,
     quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
     render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
-    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
-    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
-    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
-    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
+    request_prep::AnthropicPromptRisk,
+    request_prep::{api_endpoint_matches_request, pool_chain_gemini_backends},
+    resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
+    resolve_gemini_transport_override, resolve_google_ai_plan_model,
+    resolve_legacy_allowed_node_keys_for_request, resolve_pinned_node_key, resolve_request_log,
+    resolve_unified_scheduler_identity, session_affinity_first_enabled, warmup_mock_message,
+    with_no_retry_header, write_error_as,
 };
 
 pub(super) struct PreDispatchIngressState {
@@ -42,6 +45,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) panel_diagnostics: bool,
     pub(super) codex_mapped_model: Option<String>,
     pub(super) model_family: ModelFamily,
+    pub(super) exclude_gemini_accounts: bool,
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) gap_client: Option<Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
     pub(super) gap_config: GoogleAiPlanConfig,
@@ -403,6 +407,7 @@ impl FailoverRunner {
                 UnifiedExecutionOutcome::FallbackToNode,
             ));
         }
+        let mut resource_nodes: Vec<NodeKey> = Vec::new();
         if ctx.api_key.has_resource_scope() {
             let snapshot = self.engine().config_snapshot();
             let mut routes = ctx.api_key.resource_routes(
@@ -427,6 +432,7 @@ impl FailoverRunner {
                 ));
             };
             origin_pool_id = first.pool_id.clone();
+            resource_nodes = routes.into_iter().flat_map(|r| r.node_keys).collect();
         }
 
         // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
@@ -638,6 +644,33 @@ impl FailoverRunner {
             return Ok(PreDispatchIngressOutcome::ShortCircuit(
                 super::previous_response_not_found(inbound_proto),
             ));
+        }
+
+        // A Gemini model switched off in the panel never reaches a Google account. API endpoints
+        // are not covered by that switch, so a key that can reach one keeps the model there.
+        let mut exclude_gemini_accounts = false;
+        if matches!(model_family, ModelFamily::Gemini | ModelFamily::Other)
+            && key_cat != "api"
+            && !prefer_virtual_api_pool
+            && let Some(err) = self.gemini_model_disabled_error(effective_routing_model)
+        {
+            let (accounts, others) = self.gemini_backends(
+                ctx,
+                inbound_proto,
+                model_family,
+                effective_routing_model,
+                &origin_pool_id,
+                &resource_nodes,
+                panel_diagnostics,
+            );
+            let others = others
+                && gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly);
+            if !others && (accounts || model_family == ModelFamily::Gemini) {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+            exclude_gemini_accounts = true;
         }
 
         // A disabled legacy converter must reject even a probe-shaped prompt.
@@ -1438,6 +1471,7 @@ impl FailoverRunner {
                 panel_diagnostics,
                 codex_mapped_model,
                 model_family,
+                exclude_gemini_accounts,
                 gemini_transport_override,
                 gap_client,
                 gap_config,
@@ -1467,6 +1501,77 @@ impl FailoverRunner {
                 gemini_ban_session_id,
             },
         )))
+    }
+
+    /// `(Google accounts, anything else)` this Gemini request could be scheduled on.
+    #[allow(clippy::too_many_arguments)]
+    fn gemini_backends(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+        model: &str,
+        origin_pool_id: &PoolId,
+        resource_nodes: &[NodeKey],
+        panel_diagnostics: bool,
+    ) -> (bool, bool) {
+        let fleet = self.fleet_store().as_ref();
+        let snap = self.engine().config_snapshot();
+        let serves = |key: &NodeKey| {
+            snap.get_node(key).is_some_and(|node| {
+                node.enabled
+                    && match node.node_type {
+                        NodeType::ApiEndpoint => {
+                            fleet.get_api_endpoint(&node.node_id).is_none_or(|ep| {
+                                api_endpoint_matches_request(
+                                    &ep,
+                                    model_family,
+                                    Some(inbound_proto),
+                                    Some(model),
+                                )
+                            })
+                        }
+                        _ => model_family == ModelFamily::Other,
+                    }
+            })
+        };
+        let is_account = |key: &NodeKey| key.starts_with("gemini_env:");
+        if panel_diagnostics
+            && let Some(pin) = resolve_pinned_node_key(&ctx.headers, model_family, fleet)
+        {
+            return (is_account(&pin), !is_account(&pin));
+        }
+        if ctx.api_key.has_resource_scope() {
+            return (
+                resource_nodes.iter().any(is_account),
+                resource_nodes.iter().any(|k| !is_account(k) && serves(k)),
+            );
+        }
+        let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+            ctx.api_key.resolve_scheduler_pool_scope(origin_pool_id);
+        // Same rule as the acquire request: a pool-bound key is authorized by its pool alone.
+        let allowed = if panel_diagnostics
+            || pool_binding_mode == PoolBindingMode::StrictPool
+            || !allowed_pool_ids.is_empty()
+        {
+            Vec::new()
+        } else {
+            resolve_legacy_allowed_node_keys_for_request(
+                &ctx.api_key,
+                model_family,
+                Some(inbound_proto),
+                Some(model),
+                fleet,
+            )
+        };
+        let scope = scheduler_proto::ApiKeyScope {
+            api_key_id: ctx.api_key.id.clone(),
+            pool_binding_mode,
+            default_pool_id,
+            allowed_pool_ids,
+            ..Default::default()
+        };
+        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, &serves)
     }
 
     pub(super) fn render_local_count_tokens(

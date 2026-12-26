@@ -1447,6 +1447,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
+        engine: i.engine.clone(),
+        fleet: i.gateway_store.clone(),
     }));
     p10.accounts = Arc::new(ProcessAccountQuota {
         rt: i.p6r.clone(),

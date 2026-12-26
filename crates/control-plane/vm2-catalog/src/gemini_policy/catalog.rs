@@ -767,38 +767,66 @@ static NON_CHAT_RE: LazyJsRegex = js_re!(
     "i"
 );
 
-/// `isGeminiModelEnabled(policy, modelId, { effort })` (gemini-model-policy.mjs:1232).
-pub fn is_gemini_model_enabled(policy: &ModelPolicy, model_id: &str, effort: Option<&str>) -> bool {
-    let bare = bare_model_id(model_id);
+/// The policy switch that covers `model_id`, whatever spelling the caller used (alias, `anti-` /
+/// `ag-` prefix, `models/` path, `-high` / `(high)` tier). `None` = the policy has no switch for it.
+pub fn gemini_model_switch(
+    policy: &ModelPolicy,
+    model_id: &str,
+    effort: Option<&str>,
+) -> Option<bool> {
+    // Twice, so `x[1m](high)` loses both markers like `x(high)[1m]` does.
+    let mut bare = bare_model_id(&bare_model_id(model_id));
+    if let Some(rest) = bare.to_lowercase().strip_prefix("antigravity-") {
+        bare = format!("ag-{rest}");
+    }
     if bare.is_empty() || is_blocked_upstream_id(&bare) {
-        return false;
+        return None;
     }
     let canonical = resolve_canonical_model_id(policy, &bare);
     if canonical.provider != "google" && !policy.allow_third_party_models {
-        return false;
+        return Some(false);
     }
     let first = if canonical.canonical_id.is_empty() {
         canonical.base_id.as_str()
     } else {
         canonical.canonical_id.as_str()
     };
-    let row = policy
+    let lower = bare.to_lowercase();
+    let (row, tier) = match policy
         .find_row(first)
-        .or_else(|| policy.find_row(&canonical.base_id));
-    if let Some(row) = row {
-        let tier = canonical
-            .implied_effort
-            .unwrap_or_else(|| normalize_gemini_effort_token(effort.unwrap_or("")));
-        let ov = (!tier.is_empty())
-            .then(|| row.effort_overrides.iter().find(|(e, _, _)| e == tier))
-            .flatten();
-        return match ov {
-            Some((_, enabled, _)) => *enabled,
-            None => row.enabled,
-        };
+        .or_else(|| policy.find_row(&canonical.base_id))
+    {
+        Some(row) => (
+            row,
+            canonical
+                .implied_effort
+                .unwrap_or_else(|| normalize_gemini_effort_token(effort.unwrap_or(""))),
+        ),
+        // The alias of one tier. `alias_map` only carries the enabled ones.
+        None => policy.rows.iter().find_map(|r| {
+            r.effort_overrides
+                .iter()
+                .find(|(_, _, aliases)| aliases.iter().any(|a| js::trim(a).to_lowercase() == lower))
+                .map(|(e, _, _)| (r, normalize_gemini_effort_token(e)))
+        })?,
+    };
+    let ov = (!tier.is_empty())
+        .then(|| row.effort_overrides.iter().find(|(e, _, _)| e == tier))
+        .flatten();
+    Some(ov.map_or(row.enabled, |(_, enabled, _)| *enabled))
+}
+
+/// `isGeminiModelEnabled(policy, modelId, { effort })` (gemini-model-policy.mjs:1232).
+pub fn is_gemini_model_enabled(policy: &ModelPolicy, model_id: &str, effort: Option<&str>) -> bool {
+    let bare = bare_model_id(model_id);
+    if bare.is_empty() || is_blocked_upstream_id(&bare) {
+        return false;
+    }
+    if let Some(enabled) = gemini_model_switch(policy, model_id, effort) {
+        return enabled;
     }
     let lower = bare.to_lowercase();
-    if canonical.provider == "google"
+    if resolve_canonical_model_id(policy, &bare).provider == "google"
         || is_gemini_series_id(&bare)
         || lower == "gemini-3.1-flash-image"
         || lower == "nano-banana-2"

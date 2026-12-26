@@ -116,6 +116,9 @@ fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<Strin
             let models = c.policy_models(p);
             o.insert("models".into(), models.clone());
             o.insert("effective".into(), models);
+            if let Some(ids) = c.available_models(p) {
+                o.insert("available".into(), json!(ids));
+            }
             o.insert("platform".into(), json!("google"));
         }
         Platform::Anthropic => {

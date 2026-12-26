@@ -131,6 +131,8 @@ export type PolicyPayload = {
   presets?: ModelPolicy['models']
   models?: ModelEntry[]
   effective?: { id: string }[]
+  /** Google：当前账号探测到的模型 id（含已关闭的）；没有探测数据时不返回。 */
+  available?: string[]
   image_tools?: ImageToolModel[]
   synced?: number
 }

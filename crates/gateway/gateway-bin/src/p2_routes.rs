@@ -65,7 +65,6 @@ pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
 pub(crate) use images::handle_image_model_bridge;
 pub use images::{handle_images, prepare_image_acquire};
 
-pub(crate) use models_catalog::image_models_response;
 use models_catalog::resolve_pool_for_models_or_usage;
 pub use models_catalog::{ModelsEndpointRoute, handle_models_route, parse_models_route};
 #[cfg(test)]
@@ -73,6 +72,7 @@ use models_catalog::{
     build_api_endpoints_catalog, build_gpt_public_and_image_models, default_gpt_seed_models,
     model_ids_for_api_endpoint,
 };
+pub(crate) use models_catalog::{image_models_response, probed_gemini_accounts};
 
 pub(crate) use self_service::percent_decode;
 pub use self_service::{

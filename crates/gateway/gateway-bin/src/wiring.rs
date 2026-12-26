@@ -1087,6 +1087,7 @@ trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
+    fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn load_codex_daily_images_used(
         &self,
@@ -1112,6 +1113,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
         self.store.runtime_view.set_scope_accounts(accounts);
+    }
+
+    fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.store.runtime_view.set_gemini_models(models);
     }
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -2235,8 +2240,37 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
+    /// Hand the probed models of every Google account to the model list. While the host cannot be
+    /// read the last answer stays, so the list does not shrink with it.
+    fn publish_gemini_models(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        let models = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            if gathered
+                .input
+                .gemini_prefs
+                .get(id)
+                .and_then(|p| p.get("schedulable"))
+                == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            let models: Vec<String> = env
+                .get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            (!models.is_empty()).then(|| (format!("gemini_env:{id}"), Arc::new(models)))
+        });
+        self.inner.data_port.set_gemini_models(models.collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
+        self.publish_gemini_models(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff {
             let current = self.inner.engine.config_snapshot();

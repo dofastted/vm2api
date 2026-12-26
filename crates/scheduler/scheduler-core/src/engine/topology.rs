@@ -322,6 +322,21 @@ impl SchedulerEngine {
             && st.effective_crag_license_ok()
     }
 
+    /// The health verdict has let this Google account in: its credential works, even while a
+    /// quota or a cooldown holds it back right now. Unlike [`Self::is_node_effectively_schedulable`]
+    /// it does not flip with short limits. Accounts without a verdict count as working.
+    pub fn is_gemini_account_verified(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st
+                .gemini_health
+                .as_ref()
+                .is_none_or(|h| matches!(h.status, "available" | "restricted"))
+    }
+
     fn sync_overlay_runtime_flags(
         &self,
         bypass_crag_license_nodes: &HashSet<NodeKey>,

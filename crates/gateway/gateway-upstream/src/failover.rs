@@ -448,9 +448,14 @@ impl AnthropicSanitizerConfigCache {
     }
 }
 
+/// `true` when the administrator switched off the Gemini model a caller asked for, in any spelling.
+pub type GeminiModelDisabled = dyn Fn(&str) -> bool + Send + Sync;
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
+    /// The panel's model policy. Unset (no control plane) = nothing is switched off.
+    pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -538,6 +543,7 @@ impl FailoverRunner {
         ));
         Self {
             live_probe: std::sync::OnceLock::new(),
+            gemini_model_disabled: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
             auth_store,
@@ -1144,6 +1150,26 @@ impl FailoverRunner {
 
     pub fn auth_store(&self) -> &Arc<dyn AuthStore> {
         &self.auth_store
+    }
+
+    /// The answer for a Gemini model the administrator switched off, to be given before any Google
+    /// account is picked. The panel's own model tests pass: they decide whether an account can be
+    /// scheduled at all.
+    pub fn gemini_model_disabled_error(
+        &self,
+        model: &str,
+    ) -> Option<gateway_ir::CanonicalStreamError> {
+        let disabled = self.gemini_model_disabled.get()?;
+        if !disabled(model) || crate::GEMINI_MODEL_TEST.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        Some(gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("model_disabled"),
+            message: format!("Model '{model}' has been disabled by the administrator"),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        })
     }
 
     pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {

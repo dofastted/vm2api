@@ -1492,7 +1492,10 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
     }
 
-    struct StubFleet;
+    #[derive(Default)]
+    struct StubFleet {
+        gemini_probed: std::sync::atomic::AtomicBool,
+    }
     impl FleetSnapshotStore for StubFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
             Arc::new(RoutingSnapshot::default())
@@ -1511,6 +1514,17 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
         fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
             Err(StoreError::NotFound("unused".to_owned()))
+        }
+        fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+            if !self.gemini_probed.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let ids: &[&str] = match node_key {
+                "gemini_env:a" => &["gemini-3.1-pro-low", "gemini-3.1-pro-high"],
+                "gemini_env:b" => &["claude-opus-5-5-high", "gemini-2.5-flash"],
+                _ => return None,
+            };
+            Some(Arc::new(ids.iter().map(|id| (*id).to_owned()).collect()))
         }
     }
 
@@ -1613,6 +1627,31 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         ..PoolConfig::default()
     };
 
+    let gemini = |id: &str| {
+        let key = format!("gemini_env:{id}");
+        make_node(&key, NodeType::GeminiEnv, id, Provider::Google, None)
+    };
+    let gemini_pool = |pool: &'static str, envs: &[&str]| PoolConfig {
+        id: CompactString::const_new(pool),
+        enabled: true,
+        provider_scope: ProviderScope::Google,
+        members: envs
+            .iter()
+            .map(|id| PoolMemberConfig {
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::from(*id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 0,
+            })
+            .collect(),
+        ..PoolConfig::default()
+    };
+
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-models-scope"),
@@ -1620,8 +1659,12 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            nodes: vec![codex_pro, codex_free, claude_vm],
-            pools: vec![pool_openai],
+            nodes: vec![codex_pro, codex_free, claude_vm, gemini("a"), gemini("b")],
+            pools: vec![
+                pool_openai,
+                gemini_pool("__virtual_gemini__", &["a", "b"]),
+                gemini_pool("pool_gem_a", &["a"]),
+            ],
             ..Default::default()
         },
         active_sticky_bindings: vec![],
@@ -1693,8 +1736,34 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         },
     );
 
+    keys.insert(
+        "k_gem".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "gemini" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_gem_a".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_a"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_gem_a")],
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "gemini",
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_gem_a"
+            })),
+            ..Default::default()
+        },
+    );
+
     let auth: Arc<dyn AuthStore> = Arc::new(StubAuth { keys });
-    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+    let stub_fleet = Arc::new(StubFleet::default());
+    let fleet: Arc<dyn FleetSnapshotStore> = stub_fleet.clone();
     let log: Arc<dyn LogSink> = Arc::new(StubLog);
     let crag = Arc::new(CragUdsClient::new(
         std::env::temp_dir(),
@@ -1863,6 +1932,43 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+
+    // 6. Gemini models come from what the key's own accounts were probed to offer, minus the ones
+    // switched off by the policy. Without probe data the policy list stands in.
+    let list = |key: &'static str, route: ModelsEndpointRoute| {
+        let call = &call;
+        async move {
+            let (st, v) = call(key, route).await;
+            assert_eq!(st, StatusCode::OK);
+            let (rows, field) = match v["data"].as_array() {
+                Some(rows) => (rows, "id"),
+                None => (v["models"].as_array().unwrap(), "name"),
+            };
+            rows.iter()
+                .map(|m| m[field].as_str().unwrap().replace("models/", ""))
+                .collect::<std::collections::BTreeSet<_>>()
+        }
+    };
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    let v1 = || ModelsEndpointRoute::ListOpenAi { v1: true };
+    for key in ["k_gem", "k_gem_a"] {
+        let fallback = list(key, v1()).await;
+        assert!(fallback.contains("gemini-4-neon"), "{key}: {fallback:?}");
+        assert!(
+            !fallback.contains("gemini-2.5-flash"),
+            "{key}: {fallback:?}"
+        );
+    }
+    stub_fleet
+        .gemini_probed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for route in [v1(), ModelsEndpointRoute::ListGeminiV1Beta] {
+        assert_eq!(
+            list("k_gem", route).await,
+            set(&["anti-claude-opus-5-5", "gemini-3.1-pro"])
+        );
+        assert_eq!(list("k_gem_a", route).await, set(&["gemini-3.1-pro"]));
+    }
 }
 
 #[tokio::test]

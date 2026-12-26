@@ -112,6 +112,8 @@ struct RuntimeViewInner {
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
     /// Risk scope views by node key, replaced whole by every topology sync.
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
+    /// Probed models of the Google accounts by node key, replaced whole by a topology sync.
+    gemini_models: ArcSwap<HashMap<String, Arc<Vec<String>>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -193,6 +195,7 @@ impl RuntimeViewStore {
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
             scope_accounts: ArcSwap::default(),
+            gemini_models: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -540,6 +543,11 @@ impl RuntimeViewStore {
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));
     }
+
+    /// Publish the probed models of every Google account, keyed by node key.
+    pub fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.inner.gemini_models.store(Arc::new(models));
+    }
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
@@ -608,6 +616,10 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
         self.inner.scope_accounts.load().get(node_key).cloned()
+    }
+
+    fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+        self.inner.gemini_models.load().get(node_key).cloned()
     }
 }
 
