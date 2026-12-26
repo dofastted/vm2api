@@ -1,10 +1,12 @@
-//! Direct video upload control plane and the restricted video MCP endpoint (Codex kernel ABI 2).
+//! Direct upload control plane and the restricted MCP endpoint for video and Sound (Codex kernel
+//! ABI 2). What only concerns Sound is in `codex_sound`.
 //!
-//! The client uploads straight to the signed upstream URL, so video bytes never reach the
+//! The client uploads straight to the signed upstream URL, so media bytes never reach the
 //! gateway. Only `file_id` ownership is kept (see `CodexFileOwnershipRegistry`): confirming a
 //! file or calling a tool must come from the key that created it and runs on the same account.
 
 use super::codex_media::{MediaCall, MediaOperation, json_rpc_failure};
+use super::codex_sound::{self, SoundCharge};
 use super::inference_extra::{
     check_codex_key_scope, collect_non_codex_vm_exclusions, header_trimmed,
     map_codex_feature_error, read_bounded_decompressed_body,
@@ -15,9 +17,9 @@ use crate::p2_routes::{
     codex_account_ref, resolve_codex_env_generation, schedule_error_to_response,
 };
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    GatewayDataPlane, GatewayHttpState, PaidWork, acquire_key_and_user_conc_or_429,
     authenticate_and_gate_quota_bounded, localized_error_response, resolve_request_id,
-    rollback_rpm_bounded, stamp_dataplane_response,
+    rollback_rpm_bounded, stamp_dataplane_response, used_up_refusal,
 };
 use axum::Json;
 use axum::body::Body;
@@ -29,8 +31,9 @@ use gateway_ir::WireProtocol;
 use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
-    CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult, CodexFileOwnership,
-    CodexKernelFeatureError, CodexVideoFile, LeaseGuard, body_is_account_binding_changed,
+    CODEX_CAP_SOUND_MCP, CODEX_CAP_VIDEO_FILES, CODEX_CAP_VIDEO_MCP, CodexFileLookupResult,
+    CodexFileOwnership, CodexKernelFeatureError, CodexMediaKind, CodexVideoFile, LeaseGuard,
+    body_is_account_binding_changed,
 };
 use scheduler_proto::{
     ErrorClass, ExcludeReason, FailureReport, ModelFamily, NodeKey, ReleaseOutcome, ScheduleError,
@@ -72,7 +75,7 @@ pub(crate) fn parse_codex_video_path(path: &str) -> Option<CodexVideoRoute> {
 }
 
 /// The kernel interpolates the ID into an upstream path, so only a single plain segment is valid.
-fn valid_file_id(id: &str) -> bool {
+pub(super) fn valid_file_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && !matches!(id, "." | "..")
@@ -81,11 +84,11 @@ fn valid_file_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn reject(status: u16, code: &'static str, message: impl Into<String>) -> Response {
+pub(super) fn reject(status: u16, code: &'static str, message: impl Into<String>) -> Response {
     localized_error_response(WireProtocol::OpenAiResponses, status, code, message)
 }
 
-fn invalid(message: &'static str) -> Response {
+pub(super) fn invalid(message: impl Into<String>) -> Response {
     reject(400, "invalid_request_error", message)
 }
 
@@ -94,6 +97,14 @@ pub(super) fn video_disabled() -> Response {
         403,
         "codex_video_disabled",
         "Codex video is disabled by the administrator",
+    )
+}
+
+fn sound_disabled() -> Response {
+    reject(
+        403,
+        "codex_sound_disabled",
+        "Codex Sound is disabled by the administrator",
     )
 }
 
@@ -106,7 +117,7 @@ fn unavailable() -> Response {
     )
 }
 
-fn registry_unavailable() -> Response {
+pub(super) fn registry_unavailable() -> Response {
     reject(
         503,
         "file_registry_unavailable",
@@ -114,7 +125,7 @@ fn registry_unavailable() -> Response {
     )
 }
 
-fn url_hash(url: &str) -> String {
+pub(super) fn url_hash(url: &str) -> String {
     Sha256::digest(url.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -196,16 +207,14 @@ async fn handle_inner(
     if routing.raw["codex"]["enabled"] == false {
         return Err(reject(400, "codex_disabled", "Codex routing is disabled"));
     }
-    // Confirming only finishes an upload that was created while video was still on.
-    if !matches!(route, CodexVideoRoute::Confirm(_)) && !CodexMedia::of(&routing.raw["codex"]).video
-    {
-        return Err(video_disabled());
-    }
+    let media = CodexMedia::of(&routing.raw["codex"]);
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms = cfg.total_retry_deadline_ms.max(1);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
 
-    // Authenticate and admit before reading the body.
+    // Authenticate and admit before reading the body. Which tool is called, and so whether a
+    // used-up key may still collect its audio with it, only shows afterwards.
+    let paid_work = (media.sound && route == CodexVideoRoute::Mcp).then_some(PaidWork::Unread);
     let (api_key, rpm) = authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
@@ -215,7 +224,8 @@ async fn handle_inner(
         WireProtocol::OpenAiResponses,
         true,
         deadline,
-        format!("Codex video pre-commit deadline ({deadline_ms}ms) exceeded"),
+        format!("Codex media pre-commit deadline ({deadline_ms}ms) exceeded"),
+        paid_work,
     )
     .await?;
     let admitted = match check_codex_key_scope(&api_key, None, DEFAULT_MODEL) {
@@ -245,11 +255,36 @@ async fn handle_inner(
         return Err(invalid("Request body must be a JSON object"));
     }
 
+    let kind = requested_kind(&route, &body, media);
+    let mut refusal = None;
+    if paid_work.is_some() && !codex_sound::collects_paid_task(&body) {
+        refusal = used_up_refusal(&api_key, WireProtocol::OpenAiResponses);
+    }
+    // Confirming only finishes an upload that was created while its switch was still on.
+    if refusal.is_none() && !matches!(route, CodexVideoRoute::Confirm(_)) {
+        refusal = match kind {
+            CodexMediaKind::Video if !media.video => Some(video_disabled()),
+            CodexMediaKind::Sound if !media.sound => Some(sound_disabled()),
+            _ => None,
+        };
+    }
+    if let Some(resp) = refusal {
+        if let Some(rpm) = rpm {
+            rollback_rpm_bounded(dp, &state.handover, api_key.id.as_str(), rpm, deadline).await;
+        }
+        return Err(resp);
+    }
+
     let mut session = None;
     let mut model = default_model;
     let mut billing = MediaBilling::LogOnly;
     // File this request works on, plus the hash of the `download_url` it presents.
     let mut file = None;
+    let mut task = None;
+    let list_both = route == CodexVideoRoute::Mcp
+        && media.video
+        && media.sound
+        && body["method"] == "tools/list";
     let name = match &route {
         CodexVideoRoute::Create => {
             if let Some(m) = body["codex_model"].as_str() {
@@ -280,6 +315,20 @@ async fn handle_inner(
                 return Ok(resp);
             }
             let name = match body["method"].as_str() {
+                Some("tools/call") if kind == CodexMediaKind::Sound => {
+                    let call = codex_sound::parse_call(&body)?;
+                    let prices = CodexMediaPrices::of(&routing.raw["codex"]);
+                    if let Some(charge) = call.charge {
+                        let (key, price) = match charge {
+                            SoundCharge::Generate => ("sound_generate", prices.sound_generate),
+                            SoundCharge::Extend => ("sound_extend", prices.sound_extend),
+                        };
+                        billing = MediaBilling::PerCall { key, price };
+                    }
+                    file = call.file.map(|(id, hash)| (id, Some(hash)));
+                    task = call.task;
+                    call.name
+                }
                 Some("tools/call") => {
                     file = Some(tool_call_file(&body)?);
                     if body["params"]["name"] == VIDEO_VIEW {
@@ -292,9 +341,18 @@ async fn handle_inner(
                         "video_understanding.get_metadata"
                     }
                 }
-                Some("initialize") => "video_understanding.initialize",
-                Some("tools/list") => "video_understanding.tools_list",
-                _ => "video_understanding.other",
+                Some("initialize") => match kind {
+                    CodexMediaKind::Video => "video_understanding.initialize",
+                    CodexMediaKind::Sound => "sound.initialize",
+                },
+                Some("tools/list") => match kind {
+                    CodexMediaKind::Video => "video_understanding.tools_list",
+                    CodexMediaKind::Sound => "sound.tools_list",
+                },
+                _ => match kind {
+                    CodexMediaKind::Video => "video_understanding.other",
+                    CodexMediaKind::Sound => "sound.other",
+                },
             };
             if let Some(scope) =
                 CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
@@ -306,9 +364,10 @@ async fn handle_inner(
         }
     };
 
+    let (protocol, via) = channel(kind);
     let operation = MediaOperation {
-        protocol: "openai.video",
-        via: "codex-video",
+        protocol,
+        via,
         name: name.to_owned(),
         billing,
     };
@@ -325,65 +384,130 @@ async fn handle_inner(
     let resp = call
         .run(move |call| {
             Box::pin(async move {
+                let mut kind = kind;
                 let file = match file {
                     Some((id, hash)) => {
-                        Some(usable_file(&call.dp, &call.api_key, &route, id, hash).await?)
+                        Some(usable_file(&call.dp, &call.api_key, &route, kind, id, hash).await?)
                     }
                     None => None,
                 };
-                if let Some((_, _, video)) = &file {
+                if let Some((_, _, stored)) = &file {
                     model =
-                        check_codex_key_scope(&call.api_key, Some(&video.model), DEFAULT_MODEL)?;
+                        check_codex_key_scope(&call.api_key, Some(&stored.model), DEFAULT_MODEL)?;
+                    kind = stored.kind;
+                    let (protocol, via) = channel(kind);
+                    call.set_channel(protocol, via);
+                }
+                let task = match task {
+                    Some(id) => Some(codex_sound::owned_task(&call.dp, &call.api_key, &id).await?),
+                    None => None,
+                };
+                if let (Some((_, file, _)), Some(task)) = (&file, &task)
+                    && (file.node_key != task.node_key
+                        || file.account_id != task.account_id
+                        || file.binding_generation != task.binding_generation)
+                {
+                    return Err(codex_sound::task_unavailable());
                 }
                 call.reserve(&handover, rpm).await?;
-                serve(call, route, &body, model, session, file).await
+                if list_both {
+                    return codex_sound::list_all_tools(call, &body, &model).await;
+                }
+                let mut operation = Operation::mcp(kind, &model, &body);
+                match (&route, kind) {
+                    (CodexVideoRoute::Create, CodexMediaKind::Video) => {
+                        (operation.op, operation.capability) =
+                            ("video_create", CODEX_CAP_VIDEO_FILES);
+                    }
+                    (CodexVideoRoute::Create, CodexMediaKind::Sound) => {
+                        (operation.op, operation.capability) =
+                            ("sound_create", CODEX_CAP_SOUND_MCP);
+                    }
+                    (CodexVideoRoute::Confirm(_), _) => {
+                        (operation.op, operation.capability) =
+                            ("video_confirm", CODEX_CAP_VIDEO_FILES);
+                        operation.gone = unavailable;
+                    }
+                    (CodexVideoRoute::Mcp, _) if task.is_some() => {
+                        operation.gone = codex_sound::task_unavailable;
+                    }
+                    (CodexVideoRoute::Mcp, _) => {}
+                }
+                operation.owner = task.as_ref().or(file.as_ref().map(|(_, owner, _)| owner));
+                operation.session = session;
+                operation.once = kind == CodexMediaKind::Sound
+                    && matches!(billing, MediaBilling::PerCall { .. });
+                serve(call, &route, operation, file.clone()).await
             })
         })
         .await;
     Ok(resp)
 }
 
+/// Log protocol and channel of each kind.
+fn channel(kind: CodexMediaKind) -> (&'static str, &'static str) {
+    match kind {
+        CodexMediaKind::Video => ("openai.video", "codex-video"),
+        CodexMediaKind::Sound => ("openai.sound", "codex-sound"),
+    }
+}
+
+/// What a request is for. A confirmation only learns that from the stored file, and discovery is
+/// answered by video unless only Sound is on.
+fn requested_kind(route: &CodexVideoRoute, body: &Value, media: CodexMedia) -> CodexMediaKind {
+    let sound = match route {
+        CodexVideoRoute::Create => body["codex_connector_id"] == codex_sound::CONNECTOR,
+        CodexVideoRoute::Confirm(_) => false,
+        CodexVideoRoute::Mcp if body["method"] == "tools/call" => codex_sound::is_sound_tool(body),
+        CodexVideoRoute::Mcp => media.sound && !media.video,
+    };
+    if sound {
+        CodexMediaKind::Sound
+    } else {
+        CodexMediaKind::Video
+    }
+}
+
 type OwnedFile = (String, CodexFileOwnership, CodexVideoFile);
 
-/// A tool only takes a confirmed file, presented with the `download_url` it was confirmed with.
+/// A tool only takes a confirmed file of its own kind, presented with the `download_url` it was
+/// confirmed with.
 async fn usable_file(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     route: &CodexVideoRoute,
+    kind: CodexMediaKind,
     id: String,
     hash: Option<String>,
 ) -> Result<OwnedFile, Response> {
-    let owned = owned_file(dp, api_key, id).await?;
-    let known = &owned.2.download_hash;
+    let gone = gone(kind);
+    let owned = owned_file(dp, api_key, id).await?.ok_or_else(gone)?;
+    let stored = &owned.2;
+    let known = &stored.download_hash;
     if *route == CodexVideoRoute::Mcp
-        && (known.is_none() || hash.is_some_and(|h| Some(&h) != known.as_ref()))
+        && (stored.kind != kind
+            || known.is_none()
+            || hash.is_some_and(|h| Some(&h) != known.as_ref()))
     {
-        return Err(unavailable());
+        return Err(gone());
     }
     Ok(owned)
 }
 
+fn gone(kind: CodexMediaKind) -> fn() -> Response {
+    match kind {
+        CodexMediaKind::Video => unavailable,
+        CodexMediaKind::Sound => codex_sound::file_unavailable,
+    }
+}
+
 async fn serve(
     call: &mut MediaCall,
-    route: CodexVideoRoute,
-    body: &Value,
-    model: String,
-    session: Option<CompactString>,
+    route: &CodexVideoRoute,
+    operation: Operation<'_>,
     file: Option<OwnedFile>,
 ) -> Result<Response, Response> {
-    let (op, capability) = match route {
-        CodexVideoRoute::Create => ("video_create", CODEX_CAP_VIDEO_FILES),
-        CodexVideoRoute::Confirm(_) => ("video_confirm", CODEX_CAP_VIDEO_FILES),
-        CodexVideoRoute::Mcp => ("video_mcp", CODEX_CAP_VIDEO_MCP),
-    };
-    let operation = Operation {
-        op,
-        capability,
-        model: &model,
-        body,
-        owner: file.as_ref().map(|(_, owner, _)| owner),
-        session,
-    };
+    let (kind, model, once) = (operation.kind, operation.model, operation.once);
     let done = dispatch(call, operation).await?;
 
     match route {
@@ -393,19 +517,12 @@ async fn serve(
                 .as_str()
                 .filter(|id| valid_file_id(id))
                 .ok_or_else(bad_reply)?;
-            let owner = CodexFileOwnership {
-                api_key_id: call.api_key.id.clone(),
-                node_key: done.vm.node_key.clone(),
-                node_id: done.vm.vm_id.clone(),
-                account_ref: codex_account_ref(&done.vm).into(),
-                account_id: done.vm.account_id.clone(),
-                env_generation: done.env_generation,
-                binding_generation: Some(done.binding_generation),
-                video: Some(CodexVideoFile {
-                    model: model.into(),
-                    download_hash: None,
-                }),
-            };
+            let mut owner = done.ownership(&call.api_key);
+            owner.video = Some(CodexVideoFile {
+                kind,
+                model: model.into(),
+                download_hash: None,
+            });
             save(&call.dp, id, owner).await?;
         }
         CodexVideoRoute::Confirm(_) => {
@@ -419,20 +536,21 @@ async fn serve(
                 save(&call.dp, &id, owner).await?;
             }
         }
-        CodexVideoRoute::Mcp => call.failure = json_rpc_failure(&done.body),
+        CodexVideoRoute::Mcp => {
+            call.failure = json_rpc_failure(&done.body);
+            if once && call.failure.is_none() {
+                codex_sound::settle(call, &done).await?;
+            }
+        }
     }
-    Ok((
-        [(header::CONTENT_TYPE, "application/json")],
-        Body::from(done.body),
-    )
-        .into_response())
+    Ok(json_reply(done.body))
 }
 
-fn bad_reply() -> Response {
+pub(super) fn bad_reply() -> Response {
     reject(
         502,
         "upstream_invalid_body",
-        "Codex video upstream returned an invalid reply",
+        "Codex media upstream returned an invalid reply",
     )
 }
 
@@ -440,7 +558,19 @@ fn parse_reply(raw: &[u8]) -> Result<Value, Response> {
     serde_json::from_slice(raw).map_err(|_| bad_reply())
 }
 
-async fn save(dp: &GatewayDataPlane, id: &str, owner: CodexFileOwnership) -> Result<(), Response> {
+pub(super) fn json_reply(body: bytes::Bytes) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from(body),
+    )
+        .into_response()
+}
+
+pub(super) async fn save(
+    dp: &GatewayDataPlane,
+    id: &str,
+    owner: CodexFileOwnership,
+) -> Result<(), Response> {
     dp.failover
         .codex_file_registry()
         .record(id, owner)
@@ -452,7 +582,7 @@ async fn owned_file(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     id: String,
-) -> Result<OwnedFile, Response> {
+) -> Result<Option<OwnedFile>, Response> {
     let found = dp
         .failover
         .codex_file_registry()
@@ -460,30 +590,58 @@ async fn owned_file(
         .await
         .map_err(|_| registry_unavailable())?;
     let CodexFileLookupResult::Owned(owner) = found else {
-        return Err(unavailable());
+        return Ok(None);
     };
-    let video = owner.video.clone().ok_or_else(unavailable)?;
-    Ok((id, owner, video))
+    Ok(owner.video.clone().map(|stored| (id, owner, stored)))
 }
 
-struct Operation<'a> {
+pub(super) struct Operation<'a> {
+    kind: CodexMediaKind,
     op: &'static str,
     capability: &'static str,
     model: &'a str,
     body: &'a Value,
-    /// Set for operations on an existing file, which only its own account can serve.
+    /// Set for operations on an existing file or task, which only its own account can serve.
     owner: Option<&'a CodexFileOwnership>,
+    /// The answer when `owner` is no longer on its slot.
+    gone: fn() -> Response,
     session: Option<CompactString>,
+    /// Never sent twice, whatever becomes of the first try: the upstream may already be working
+    /// on it, and a second one would use the account's allowance again.
+    once: bool,
 }
 
-struct Done {
-    body: bytes::Bytes,
-    vm: VmRuntimeRecord,
-    env_generation: u64,
-    binding_generation: u64,
+impl<'a> Operation<'a> {
+    pub(super) fn mcp(kind: CodexMediaKind, model: &'a str, body: &'a Value) -> Self {
+        let (op, capability) = match kind {
+            CodexMediaKind::Video => ("video_mcp", CODEX_CAP_VIDEO_MCP),
+            CodexMediaKind::Sound => ("sound_mcp", CODEX_CAP_SOUND_MCP),
+        };
+        Self {
+            kind,
+            op,
+            capability,
+            model,
+            body,
+            owner: None,
+            gone: gone(kind),
+            session: None,
+            once: false,
+        }
+    }
 }
 
-async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done, Response> {
+pub(super) struct Done {
+    pub(super) body: bytes::Bytes,
+    pub(super) vm: VmRuntimeRecord,
+    pub(super) env_generation: u64,
+    pub(super) binding_generation: u64,
+}
+
+pub(super) async fn dispatch(
+    call: &mut MediaCall,
+    operation: Operation<'_>,
+) -> Result<Done, Response> {
     let dp = &call.dp.clone();
     let (req_id, deadline) = (&call.req_id.clone(), call.deadline);
     let (first_byte, idle, attempts) = action_timeouts_for_codex(dp);
@@ -499,14 +657,20 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
             .collect(),
         None => collect_non_codex_vm_exclusions(dp),
     };
-    let attempts = if operation.owner.is_some() {
+    if operation.kind == CodexMediaKind::Sound {
+        excluded.extend(codex_sound::unpaid_nodes(dp));
+    }
+    let attempts = if operation.owner.is_some() || operation.once {
         1
     } else {
         attempts
     };
     let mut last: Option<Response> = None;
 
+    // Leases are keyed by request and attempt number, and listing both kinds dispatches twice.
+    let earlier = call.attempts;
     for attempt in 1..=attempts {
+        let attempt_no = earlier + attempt;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             break;
@@ -519,9 +683,9 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                 image_route: None,
                 request_id: req_id.clone(),
                 codex_body: None,
-                attempt_no: attempt as u32,
+                attempt_no: attempt_no as u32,
                 model_family: ModelFamily::Openai,
-                protocol: "openai.video",
+                protocol: channel(operation.kind).0,
                 model: operation.model,
                 default_pool: "__virtual_codex__",
                 jev_downgrade_pool_id: None,
@@ -549,9 +713,12 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     owner = operation.owner.map(|owner| owner.node_key.as_str()),
                     error = %err,
                     accounts = %refused_accounts(&err),
-                    "codex video got no account"
+                    "codex media got no account"
                 );
                 // Prefer the upstream answer over "no more accounts".
+                if last.is_none() && operation.kind == CodexMediaKind::Sound {
+                    last = codex_sound::no_paid_account(&err, &excluded);
+                }
                 return Err(last.unwrap_or_else(|| schedule_error_to_response(err)));
             }
         };
@@ -573,8 +740,8 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
         if operation.owner.is_some_and(|owner| {
             owner.node_key != node.node_key || owner.account_id != vm.account_id
         }) {
-            guard.release_aborted(Some("video_file_unavailable".into()));
-            return Err(unavailable());
+            guard.release_aborted(Some("media_owner_gone".into()));
+            return Err((operation.gone)());
         }
         call.tried(&vm);
         let env_generation = resolve_codex_env_generation(dp, &vm).await;
@@ -590,7 +757,7 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     operation.capability,
                     env_generation,
                     operation.owner.and_then(|owner| owner.binding_generation),
-                    &format!("{req_id}-a{attempt}"),
+                    &format!("{req_id}-a{attempt_no}"),
                     operation.body,
                     first_byte.min(left),
                     idle.min(left),
@@ -612,7 +779,7 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
             Ok(Ok((status, _, body, _)))
                 if status.is_success() && body.len() >= MAX_RESPONSE_BYTES =>
             {
-                guard.release_aborted(Some("video_reply_too_large".into()));
+                guard.release_aborted(Some("media_reply_too_large".into()));
                 return Err(bad_reply());
             }
             Ok(Ok((status, _, body, binding_generation))) if status.is_success() => {
@@ -633,17 +800,17 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     attempt,
                     node = %node.node_key,
                     status = status.as_u16(),
-                    "codex video rejected upstream"
+                    "codex media rejected upstream"
                 );
                 // The slot was re-bound to another login, which does not hold this file.
                 if operation.owner.is_some()
                     && status == StatusCode::CONFLICT
                     && body_is_account_binding_changed(&body)
                 {
-                    guard.release_aborted(Some("video_file_unavailable".into()));
-                    return Err(unavailable());
+                    guard.release_aborted(Some("media_owner_gone".into()));
+                    return Err((operation.gone)());
                 }
-                // Many accounts simply lack video access. Only a rejected login says something
+                // Many accounts simply lack video or Sound access. Only a rejected login says something
                 // about the account itself; anything else must neither cool it down for text
                 // turns nor count as a success that clears its recorded failures.
                 if status == StatusCode::UNAUTHORIZED {
@@ -657,9 +824,9 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                         None,
                     );
                 } else {
-                    guard.release_aborted(Some("video_request_failed".into()));
+                    guard.release_aborted(Some("media_request_failed".into()));
                 }
-                last = Some(upstream_rejection(status, &up_headers));
+                last = Some(upstream_rejection(operation.kind, status, &up_headers));
                 if !matches!(status.as_u16(), 401 | 402 | 403 | 429 | 500..=599) {
                     break;
                 }
@@ -674,9 +841,9 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     attempt,
                     node = %node.node_key,
                     error = %err,
-                    "codex video not accepted by the kernel"
+                    "codex media not accepted by the kernel"
                 );
-                guard.release_aborted(Some("video_unsupported".into()));
+                guard.release_aborted(Some("media_unsupported".into()));
                 return Err(map_codex_feature_error(err));
             }
             Ok(Err(err)) => {
@@ -686,9 +853,9 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     attempt,
                     node = %node.node_key,
                     error = %err,
-                    "codex video kernel call failed"
+                    "codex media kernel call failed"
                 );
-                guard.release_aborted(Some("video_transport_failed".into()));
+                guard.release_aborted(Some("media_transport_failed".into()));
                 last = Some(map_codex_feature_error(err));
             }
             Err(_) => {
@@ -697,15 +864,15 @@ async fn dispatch(call: &mut MediaCall, operation: Operation<'_>) -> Result<Done
                     op = operation.op,
                     attempt,
                     node = %node.node_key,
-                    "codex video deadline exceeded"
+                    "codex media deadline exceeded"
                 );
-                guard.release_aborted(Some("video_deadline_exceeded".into()));
+                guard.release_aborted(Some("media_deadline_exceeded".into()));
                 break;
             }
         }
         excluded.push(node.node_key.clone());
     }
-    Err(last.unwrap_or_else(|| reject(504, "worker_timeout", "Codex video deadline exceeded")))
+    Err(last.unwrap_or_else(|| reject(504, "worker_timeout", "Codex media deadline exceeded")))
 }
 
 /// Why the accounts this operation could use were refused: full ones stay in `order`, the rest are
@@ -740,18 +907,29 @@ fn refused_accounts(err: &ScheduleError) -> String {
 }
 
 /// Upstream error bodies may describe the account, so only the status and retry hint pass through.
-fn upstream_rejection(status: StatusCode, headers: &HeaderMap) -> Response {
+fn upstream_rejection(kind: CodexMediaKind, status: StatusCode, headers: &HeaderMap) -> Response {
     // A rejected upstream login is not the caller's credential problem.
     let public = if status == StatusCode::UNAUTHORIZED {
         502
     } else {
         status.as_u16()
     };
-    let mut resp = reject(
-        public,
-        "video_request_failed",
-        format!("Codex video upstream rejected the request (HTTP {status})"),
-    );
+    let (code, message) = match kind {
+        CodexMediaKind::Video => (
+            "video_request_failed",
+            format!("Codex video upstream rejected the request (HTTP {status})"),
+        ),
+        CodexMediaKind::Sound if status == StatusCode::BAD_REQUEST => (
+            "sound_request_failed",
+            "Codex Sound refused the arguments; a voice_id must come from sound.list_voices"
+                .to_owned(),
+        ),
+        CodexMediaKind::Sound => (
+            "sound_request_failed",
+            format!("Codex Sound upstream rejected the request (HTTP {status})"),
+        ),
+    };
+    let mut resp = reject(public, code, message);
     if let Some(value) = headers
         .get(header::RETRY_AFTER)
         .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())

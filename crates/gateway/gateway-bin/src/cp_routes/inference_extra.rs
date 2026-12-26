@@ -1946,6 +1946,7 @@ async fn handle_codex_files_upload_inner(
         true,
         action_deadline,
         format!("Codex files pre-commit deadline ({deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -2231,6 +2232,7 @@ async fn upload_codex_file(
                                     env_generation: outcome.env_generation,
                                     binding_generation: outcome.binding_generation,
                                     video: None,
+                                    sound_task: None,
                                 },
                             );
                             if saved.await.is_err() {
@@ -2407,6 +2409,7 @@ async fn handle_codex_realtime_create_inner(
         true,
         action_deadline,
         format!("Codex realtime pre-commit deadline ({deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {

@@ -146,6 +146,8 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_CAP_VIDEO_FILES: &str = "video_files_v1";
 pub const CODEX_CAP_VIDEO_MCP: &str = "video_mcp_v1";
+/// Covers both `sound_mcp` and `sound_create`.
+pub const CODEX_CAP_SOUND_MCP: &str = "sound_mcp_v1";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
 pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
 pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
@@ -321,17 +323,39 @@ pub struct CodexFileOwnership {
     /// `env_generation` it only changes when the slot switches accounts, and the kernel sees
     /// that before the fleet snapshot does.
     pub binding_generation: Option<u64>,
-    /// Present only for files created through the direct video upload route.
+    /// Present only for files created through the direct video and Sound upload route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<CodexVideoFile>,
+    /// Present only when the record stands for a Sound task instead of a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_task: Option<CodexSoundTask>,
 }
 
-/// Video upload state. The signed URLs and the video itself are never stored.
+/// Which tools a directly uploaded file is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexMediaKind {
+    /// Also every record written before Sound existed.
+    #[default]
+    Video,
+    Sound,
+}
+
+/// Direct upload state. The signed URLs and the file itself are never stored.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexVideoFile {
+    #[serde(default)]
+    pub kind: CodexMediaKind,
     pub model: CompactString,
     /// SHA-256 of the confirmed `download_url`; `None` until the upload is confirmed.
     pub download_hash: Option<String>,
+}
+
+/// A generate or extend task the key may poll or retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexSoundTask {
+    /// The key has paid for this task, so a retry that returns it again is free.
+    pub charged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2441,7 +2465,7 @@ impl CodexUdsClient {
         }
     }
 
-    /// [`Self::dispatch_account_op`] for the video operations, which older kernels lack.
+    /// [`Self::dispatch_account_op`] for the video and Sound operations, which older kernels lack.
     /// Runs on the login `binding_generation` names, or on the slot's current one, and returns
     /// the binding it used.
     #[allow(clippy::too_many_arguments)]
@@ -2465,7 +2489,7 @@ impl CodexUdsClient {
         if !target.is_shared {
             return Err(CodexKernelFeatureError::UnsupportedCapability {
                 capability,
-                detail: "video operations require the shared kernel".to_owned(),
+                detail: "video and Sound operations require the shared kernel".to_owned(),
             });
         }
         let binding = match binding_generation {

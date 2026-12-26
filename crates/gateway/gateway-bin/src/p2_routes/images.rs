@@ -334,6 +334,7 @@ async fn handle_images_inner(
         true,
         action_deadline,
         format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {

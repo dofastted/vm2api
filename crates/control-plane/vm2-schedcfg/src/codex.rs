@@ -1389,11 +1389,13 @@ pub fn codex_quota_details(vm: &Value, acct: Option<&Value>) -> CodexQuota {
     }
 }
 
-/// `vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null`.
+/// The first plan the VM record names. A fresh login only carries `codex.chatgpt_plan_type`
+/// until its first usage refresh.
 pub fn codex_plan_tier(vm: &Value) -> Value {
     let v = Some(vm);
     [
         path(v, &["codex", "plan_type"]),
+        path(v, &["codex", "chatgpt_plan_type"]),
         prop(v, "plan_type"),
         prop(v, "chatgpt_plan_type"),
         prop(v, "account_tier"),
@@ -1990,6 +1992,23 @@ pub fn codex_telemetry_update(
 mod codex_credits_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_fresh_login_has_a_plan_before_its_first_usage_refresh() {
+        for (codex, plan) in [
+            (
+                json!({"plan_type": null, "chatgpt_plan_type": "plus"}),
+                json!("plus"),
+            ),
+            (
+                json!({"plan_type": "pro", "chatgpt_plan_type": "plus"}),
+                json!("pro"),
+            ),
+            (json!({}), Value::Null),
+        ] {
+            assert_eq!(codex_plan_tier(&json!({ "codex": codex })), plan);
+        }
+    }
 
     #[test]
     fn extract_codex_credits_status_enforces_ttl_and_omits_when_absent() {

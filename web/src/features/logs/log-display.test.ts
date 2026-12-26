@@ -786,6 +786,7 @@ describe('in-flight log helpers and stable row key', () => {
     expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
     expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')
     expect(viaLabel('codex-video')).toBe('Codex 视频 (codex-video)')
+    expect(viaLabel('codex-sound')).toBe('Codex 声音 (codex-sound)')
     expect(viaLabel('crag-gemini')).toContain('CRAGGemini')
 
     const validated = validateLogsSearch({ q: '  rate_limit  ' })

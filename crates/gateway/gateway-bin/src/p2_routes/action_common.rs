@@ -33,9 +33,11 @@ use gateway_upstream::{
     group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
+use scheduler_core::admission::image_free_plan;
+use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
-    PoolBindingMode, ScheduleError,
+    AcquireRequest, AcquireResponse, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport,
+    ModelFamily, NodeKey, PoolBindingMode, ScheduleError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -836,6 +838,28 @@ pub(super) fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
     vm.plan_tier
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
+}
+
+/// Whether a Codex slot is on the free plan. `None` while no source names its plan yet.
+pub(crate) fn codex_free_plan(
+    config: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    vm: &VmRuntimeRecord,
+) -> Option<bool> {
+    if image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm) {
+        return Some(true);
+    }
+    [node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
+        .then(|| {
+            config.get_node_rt(&node.node_key).is_some_and(|runtime| {
+                let live = runtime.inner.lock();
+                live.plan_tier_live_authoritative
+                    && image_free_plan(live.plan_tier_override.as_deref())
+            })
+        })
 }
 
 pub(crate) async fn resolve_codex_env_generation(
