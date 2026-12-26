@@ -527,7 +527,7 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
 
     // 3) A CRAG local-gate 429 gets the same client reply and the same scheduler cooldown as the
     //    plain upstream 429 above; only the attempt log keeps the gate's fields.
-    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink = Arc::new(super::support::CaptureLogSink::new());
     let runner_logged = FailoverRunner::new(
         Arc::clone(&engine),
         Arc::new(QaTestAuthStore),
