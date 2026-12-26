@@ -1894,6 +1894,16 @@ impl SchedulerPoolsRepo {
             .collect())
     }
 
+    pub async fn purge_expired_sticky_bindings(&self, now_ms: Option<i64>) -> Result<u64> {
+        let now = now_ms.unwrap_or_else(|| self.store.now_ms());
+        let c = self.store.db().write().await?;
+        Ok(c.execute(
+            "DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= $1",
+            &[&now],
+        )
+        .await?)
+    }
+
     // ------------------------------------------------------------------ node penalties
 
     pub async fn list_active_node_penalties(
