@@ -25,7 +25,6 @@ use crate::usage::{
 /// Current Max model first; the previous ids are only fallbacks when this one is missing.
 pub const FABLE_TIER_MODELS: [&str; 3] = ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"];
 pub const FABLE_PROBE_MODEL: &str = FABLE_TIER_MODELS[0];
-pub const OAUTH_USAGE_PATH: &str = "/api/oauth/usage";
 /// Passive sampling from Messages response headers (no `GET /api/oauth/usage`).
 pub const PASSIVE_HEADER_SOURCE: &str = "messages-headers";
 

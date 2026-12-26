@@ -34,8 +34,3 @@ impl OauthStore for NoStore {
         Ok(Some(Box::new(NoGuard)))
     }
 }
-
-/// The advisory lock key text (hashed by PG's `hashtext`).
-pub fn refresh_lock_name(slot_id: &str) -> String {
-    format!("vm2api:oauth_refresh:{slot_id}")
-}

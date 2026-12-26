@@ -13,7 +13,7 @@
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// Marker extension: the body is a JSON document produced by [`json`] (eligible for compression).
 #[derive(Clone, Copy, Debug)]
@@ -50,11 +50,6 @@ pub fn ok(data: Value) -> Value {
     json!({ "ok": true, "data": data })
 }
 
-/// `panel.ok(data, meta)`.
-pub fn ok_with_meta(data: Value, meta: Value) -> Value {
-    json!({ "ok": true, "data": data, "meta": meta })
-}
-
 /// `makeError({ type, code, message })` body.
 pub fn make_error_body(kind: &str, code: &str, message: &str) -> Value {
     json!({ "error": { "type": kind, "code": code, "message": message } })
@@ -63,11 +58,6 @@ pub fn make_error_body(kind: &str, code: &str, message: &str) -> Value {
 /// `{ ok: false, error: { code, message } }`.
 pub fn fail_body(code: &str, message: &str) -> Value {
     json!({ "ok": false, "error": { "code": code, "message": message } })
-}
-
-/// `{ ok: false, error: { ...fields } }` with arbitrary error fields (in the given order).
-pub fn fail_body_with(fields: Map<String, Value>) -> Value {
-    json!({ "ok": false, "error": Value::Object(fields) })
 }
 
 /// The panel 404 at the end of the `/api/panel` block (`panel-routes.mjs:12141`).
@@ -125,11 +115,6 @@ impl ApiError {
             body,
             headers: Vec::new(),
         }
-    }
-
-    pub fn with_header(mut self, name: header::HeaderName, value: HeaderValue) -> Self {
-        self.headers.push((name, value));
-        self
     }
 
     /// `makeError({ type, code, message, status })`.

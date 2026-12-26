@@ -14,8 +14,6 @@ use vm2_core::jscompat_local::value::{to_js_string, to_number, truthy};
 use vm2_jscompat::regexp::Re;
 
 pub const FABLE_CREDITS_DENY_MS: f64 = 6.0 * 60.0 * 60_000.0;
-/// Minimum post-inference settle age before an unconfirmed active query crosses the low-reading guard.
-pub const ACTIVE_CALIBRATION_SETTLE_MS: f64 = 5.0 * 60_000.0;
 const MAX_APPLIED_RESET_OPS: usize = 32;
 
 static ORG_DISABLED: [Re; 5] = [

@@ -211,6 +211,7 @@ impl RoutingRuntime {
         self.log.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn clear_apply_log(&self) {
         self.log.lock().clear();
     }

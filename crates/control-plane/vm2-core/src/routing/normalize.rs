@@ -911,9 +911,6 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
-
-/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
-pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
 /// `routing.vm.default_computer_os` when absent or invalid.
 pub const DEFAULT_COMPUTER_OS: &str = "macos";
 

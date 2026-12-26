@@ -184,11 +184,6 @@ impl Value {
     pub fn get_array(&self, key: &str) -> Option<&Vec<Value>> {
         self.get(key).and_then(Value::as_array)
     }
-
-    /// `value[key] != null` (present and not null).
-    pub fn has_value(&self, key: &str) -> bool {
-        self.get(key).is_some_and(|v| !v.is_nullish())
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

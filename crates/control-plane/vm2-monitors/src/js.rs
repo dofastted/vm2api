@@ -59,11 +59,6 @@ pub fn lower_trim(v: Option<&Value>, fallback: &str) -> String {
     trim(&s).to_lowercase()
 }
 
-/// `Date.parse(String(x))` as Node calls it on an unknown value (`NaN` → `None`).
-pub fn date_parse_any(v: Option<&Value>) -> Option<f64> {
-    date_parse(&string(v))
-}
-
 /// `new Date(ms).toISOString()` (a finite, in-range `ms`).
 pub fn iso_ms(ms: i64) -> String {
     vm2_slot::util::iso_from_ms(ms)
