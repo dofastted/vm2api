@@ -205,7 +205,7 @@ function CatalogTable({
               <TableHead scope='col' className='md:w-[17%]'>
                 ID
               </TableHead>
-              <TableHead scope='col' className='md:w-[13%]'>
+              <TableHead scope='col' className='md:w-[11%]'>
                 名称
               </TableHead>
               <TableHead scope='col' className='text-end md:w-[8%]'>
@@ -217,7 +217,7 @@ function CatalogTable({
               <TableHead scope='col' className='text-end md:w-[8%]'>
                 缓存读
               </TableHead>
-              <TableHead scope='col' className='text-end md:w-[11%]'>
+              <TableHead scope='col' className='text-end md:w-[13%]'>
                 缓存写入
               </TableHead>
               <TableHead scope='col' className='md:w-[7%]'>
@@ -248,10 +248,13 @@ function CatalogTable({
                   ) || '—'
               return (
                 <TableRow key={`${row.platform}/${row.id}`}>
-                  <TableCell data-m='head' className='font-mono text-xs'>
+                  <TableCell
+                    data-m='head'
+                    className='font-mono text-xs break-words whitespace-normal'
+                  >
                     {row.id}
                     {price?.image ? (
-                      <div className='mt-1 text-muted-foreground'>
+                      <div className='mt-1 leading-snug break-words whitespace-normal text-muted-foreground'>
                         图像 token {fmtImageRates(price)}/1M
                         {price.per_call?.image_output != null ||
                         price.per_call?.image_request != null
@@ -274,7 +277,7 @@ function CatalogTable({
                   <TableCell
                     data-m='more'
                     data-label='缓存写入'
-                    className='text-end font-mono text-xs tabular-nums'
+                    className='text-end font-mono text-xs whitespace-normal tabular-nums'
                   >
                     {fmtCacheWrite(price, row.platform)}
                   </TableCell>
@@ -316,6 +319,14 @@ function CatalogTable({
                   </TableCell>
                   <TableCell data-m='end'>
                     <div className='flex flex-wrap items-center gap-1'>
+                      {multLabel !== '—' ? (
+                        <Badge
+                          variant='outline'
+                          className='font-mono tabular-nums md:hidden'
+                        >
+                          订阅账号 {multLabel}
+                        </Badge>
+                      ) : null}
                       <Badge variant={priceSourceVariant(row.source)}>
                         {priceSourceLabel(row.source)}
                       </Badge>
