@@ -374,24 +374,44 @@ export async function createCaller(
   }
 }
 
-/** 把渠道加进一个已有的池；成员先取最新的再改，不覆盖别人刚加的。 */
-export async function joinPool(poolId: string, epId: string) {
-  const pool = await getSchedulerPool(poolId, undefined, true)
+/**
+ * 加进这个渠道后的池成员；已经在里面就返回 null。
+ * 删渠道时后端不清池成员，而保存时每个 id 都要存在，所以顺手去掉已删的渠道。
+ */
+export function membersWith(
+  pool: SchedulerPool,
+  epId: string,
+  channels: ApiEndpoint[]
+) {
   const members = toMemberInputs(pool.members ?? [])
   if (members.some((m) => m.node_type === 'api_endpoint' && m.node_id === epId))
-    return
-  await replacePoolMembers(poolId, [
-    ...members,
+    return null
+  const known = new Set(channels.map((c) => c.id))
+  const live = members.filter(
+    (m) => m.node_type !== 'api_endpoint' || known.has(m.node_id)
+  )
+  return [
+    ...live,
     {
-      node_type: 'api_endpoint',
+      node_type: 'api_endpoint' as const,
       node_id: epId,
       enabled: true,
-      member_role: 'active',
+      member_role: 'active' as const,
       weight_tier_override: null,
       sub_weight_override: null,
-      member_order: members.length,
+      member_order: live.length,
     },
+  ]
+}
+
+/** 把渠道加进一个已有的池；成员和渠道先取最新的再改，不覆盖别人刚加的。 */
+export async function joinPool(poolId: string, epId: string) {
+  const [pool, listed] = await Promise.all([
+    getSchedulerPool(poolId, undefined, true),
+    api<ApiEndpointsPayload>(ROOT),
   ])
+  const members = membersWith(pool, epId, listed.items ?? [])
+  if (members) await replacePoolMembers(poolId, members)
 }
 
 export async function revealCaller(id: string): Promise<string> {

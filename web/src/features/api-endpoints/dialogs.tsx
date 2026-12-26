@@ -29,7 +29,7 @@ import {
   selectableProxies,
   type TestResult,
 } from './channel-model'
-import { FAILS } from './failures'
+import { FAILS, sentence } from './failures'
 import {
   ClientConfigBox,
   Field,
@@ -121,7 +121,7 @@ export function AddKeysDialog({
     const rest = parsed.list.slice(added)
     setText(rest.join('\n'))
     setError(
-      `加到第 ${added + 1} 把时失败：${failureOf(failed).raw}。${
+      `加到第 ${added + 1} 把时失败：${sentence(failureOf(failed).raw)}${
         added ? `前 ${added} 把已经加上，` : ''
       }框里是还没加的 ${rest.length} 把，可以接着加。`
     )

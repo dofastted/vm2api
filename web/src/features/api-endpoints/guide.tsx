@@ -51,7 +51,7 @@ import {
   PROTOCOLS,
   selectableProxies,
 } from './channel-model'
-import { type Failure, type FailKind, FAILS } from './failures'
+import { type Failure, type FailKind, FAILS, sentence } from './failures'
 import {
   ClientConfigBox,
   FailureNote,
@@ -521,7 +521,7 @@ export function ChannelGuide({
         setCallerError(
           join
             ? `没加上：${failureOf(error).raw}`
-            : `没生成：${failureOf(error).raw}。再点一次会接着做，不会多建分组池。`
+            : `没生成：${sentence(failureOf(error).raw)}再点一次会接着做，不会多建分组池。`
         )
     } finally {
       void qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY })

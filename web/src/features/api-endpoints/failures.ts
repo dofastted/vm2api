@@ -153,6 +153,10 @@ export function classifyFailure(input: {
   return done('other')
 }
 
+/** 后端的话有的带句号有的不带，后面还要接着写时补齐，不重复。 */
+export const sentence = (text: string) =>
+  /[。.！!？?]$/.test(text) ? text : `${text}。`
+
 /** 日常页写在出错那一行：先说原因，再说下一步。 */
 export function rowReason(
   kind: FailKind,

@@ -15,11 +15,12 @@ import {
   selectableProxies,
   type StatusContext,
 } from './channel-model'
-import { classifyFailure, rowReason } from './failures'
+import { classifyFailure, rowReason, sentence } from './failures'
 import {
   addKeys,
   type CallerSteps,
   createCaller,
+  membersWith,
   createChannelBody,
   runLimited,
   waitForPanel,
@@ -185,6 +186,12 @@ it('行里的原因不重复「上游返回」', () => {
   expect(rowReason('other', { raw: 'boom' })).toBe('返回的是：boom')
 })
 
+it('接在别的话前面时只有一个句号', () => {
+  expect(sentence('等几秒再试。')).toBe('等几秒再试。')
+  expect(sentence('Bad key.')).toBe('Bad key.')
+  expect(sentence('upstream 500')).toBe('upstream 500。')
+})
+
 describe('分几步做的请求', () => {
   it('面板自己限速时等一下再发，不算上游的问题；别的错误马上报', async () => {
     const limited = new ApiError('Gateway rate limit exceeded.', 429, {
@@ -247,6 +254,29 @@ describe('分几步做的请求', () => {
       expires_in_days: 30,
       allowed_pool_ids: ['p1'],
     })
+  })
+
+  it('加进已有的池时，去掉池里已经删掉的渠道，其他成员不动', () => {
+    const member = (node_type: string, node_id: string) => ({
+      node_type,
+      node_id,
+      enabled: true,
+    })
+    const pool = {
+      id: 'p1',
+      members: [
+        member('claude_vm', 'vm-01'),
+        member('api_endpoint', 'ep_gone'),
+        member('api_endpoint', 'ep_old'),
+      ],
+    } as unknown as SchedulerPool
+    const live = [{ id: 'ep_old' }, { id: 'ep_new' }] as ApiEndpoint[]
+    expect(membersWith(pool, 'ep_new', live)?.map((m) => m.node_id)).toEqual([
+      'vm-01',
+      'ep_old',
+      'ep_new',
+    ])
+    expect(membersWith(pool, 'ep_old', live)).toBeNull()
   })
 
   it('最多同时跑三个', async () => {
