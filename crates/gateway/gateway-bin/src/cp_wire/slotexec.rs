@@ -40,10 +40,6 @@ use vm2_slot::lifecycle::{
 /// 503 of a step whose owner has not been attached yet (startup race only).
 pub const SLOT_RUNTIME_UNWIRED: &str = crate::cp_wire::slots::SLOT_RUNTIME_UNWIRED;
 
-fn now_ms() -> i64 {
-    vm2_jscompat::time::now_millis() as i64
-}
-
 fn val(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
@@ -1172,11 +1168,6 @@ impl SlotRuntime for EngineSlotRuntime {
             .map(|_| ())
             .map_err(|e| StepError::new(400, "invalid_machine", &e.to_string()))
     }
-}
-
-#[allow(dead_code)]
-fn _now() -> i64 {
-    now_ms()
 }
 
 /// `vmNodeId(vm) !== null` (placement.mjs:55: any truthy `node_id`, numbers and blank strings
