@@ -2130,13 +2130,31 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn purge_expired_sticky_bindings(&self, now_ms: Option<i64>) -> Result<u64> {
+        const BATCH: i64 = 512;
+        const MAX_BATCHES: usize = 32;
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= $1",
-            &[&now],
-        )
-        .await?)
+        let mut total = 0;
+        // Commit each batch separately. Skip renewals and competing cleaners, and use
+        // the locked rows' ctids only within the statement that selected them.
+        for _ in 0..MAX_BATCHES {
+            let deleted = c
+                .execute(
+                    "DELETE FROM scheduler_sticky_bindings
+                     WHERE ctid = ANY (ARRAY(
+                         SELECT ctid FROM scheduler_sticky_bindings
+                         WHERE expires_at_ms <= $1
+                         ORDER BY expires_at_ms LIMIT $2 FOR UPDATE SKIP LOCKED
+                     ))",
+                    &[&now, &BATCH],
+                )
+                .await?;
+            total += deleted;
+            if deleted < BATCH as u64 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     // ------------------------------------------------------------------ node penalties
