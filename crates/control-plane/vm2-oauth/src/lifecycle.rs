@@ -35,6 +35,9 @@ pub const TERMINAL_STATUSES: [&str; 7] = [
     "swapped", "revoked", "banned", "unloaded", "disabled", "deleted", "migrated",
 ];
 
+/// `end_reason` / `event_type` of a lifecycle that ended because the slot went to another tenant.
+pub const OWNER_CHANGED: &str = "owner_changed";
+
 fn clean(v: Option<&str>) -> Option<String> {
     v.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -177,6 +180,17 @@ pub struct CredentialLoaded {
     pub healthy: bool,
 }
 
+/// [`LifecycleTracker::owner_changed`] input: the slot moved from `prev` to `next` (`None` = the
+/// platform pool). The caller compared the two; `provider` is only used while no row is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnerChanged {
+    pub slot_id: String,
+    pub provider: String,
+    pub prev: Option<String>,
+    pub next: Option<String>,
+    pub actor: String,
+}
+
 /// One call into the tracker, as the OAuth code asks for it.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,8 +249,7 @@ impl Drop for Unsent<'_> {
     }
 }
 
-/// The stored active row of the slot a credential is loaded into, already matched to it: the row
-/// carries the load's `credential_key` when both name the same account.
+/// The stored active row of the slot a credential is loaded into.
 pub type ColdLookup = Arc<dyn Fn(&CredentialLoaded) -> Option<LifecycleRow> + Send + Sync>;
 
 /// In-memory active index + write-behind buffers (flushed by the owner's periodic task).
@@ -244,6 +257,9 @@ pub struct LifecycleTracker {
     state: Mutex<State>,
     now_iso: Arc<dyn Fn() -> String + Send + Sync>,
     cold: Option<ColdLookup>,
+    /// One hand-over to the store at a time: two of them could deliver a row's end before its
+    /// older, still active version.
+    flushing: tokio::sync::Mutex<()>,
 }
 
 impl Default for LifecycleTracker {
@@ -258,6 +274,7 @@ impl LifecycleTracker {
             state: Mutex::new(State::default()),
             now_iso: Arc::new(|| js::iso_from_ms(js::now_ms())),
             cold: None,
+            flushing: Default::default(),
         }
     }
 
@@ -273,6 +290,7 @@ impl LifecycleTracker {
             state: Mutex::new(State::default()),
             now_iso: clock,
             cold: None,
+            flushing: Default::default(),
         }
     }
 
@@ -322,6 +340,7 @@ impl LifecycleTracker {
 
     /// Hands the buffered rows and events to the store. Cancel safe: see [`Unsent`].
     pub async fn flush(&self, store: &dyn LifecycleStore) -> Result<(), String> {
+        let _flushing = self.flushing.lock().await;
         let mut unsent = {
             let mut st = self.state.lock();
             Unsent {
@@ -341,22 +360,36 @@ impl LifecycleTracker {
         Ok(())
     }
 
+    /// The account part of a lifecycle key. The gateway auto-opens rows under the usage account id
+    /// (bare for Claude, `gemini:sub:` / `gemini:email:` for Gemini), a load reports
+    /// `claude:<uuid>` and the bare Gemini id.
+    fn bare_credential_key(key: &str) -> &str {
+        ["claude:", "gemini:sub:", "gemini:email:"]
+            .iter()
+            .find_map(|p| key.strip_prefix(p))
+            .unwrap_or(key)
+    }
+
     /// Same account: the lifecycle continues. A Business organization's members share one Codex
     /// `chatgpt_account_id`, so two different known emails are two accounts.
     fn same_account(row: &LifecycleRow, c: &CredentialLoaded) -> bool {
         let other_member = c.provider == "openai"
             && matches!((&row.email, &c.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
-        row.credential_key == c.credential_key && !other_member
+        let same_key = row.credential_key == c.credential_key
+            || (row.provider == c.provider
+                && Self::bare_credential_key(&row.credential_key)
+                    .eq_ignore_ascii_case(Self::bare_credential_key(&c.credential_key)));
+        same_key && !other_member
     }
 
-    fn loaded(&self, c: CredentialLoaded) {
+    /// The state with the slot's stored active row taken in, when this process never saw it.
+    fn state_with_stored(&self, c: &CredentialLoaded) -> std::sync::MutexGuard<'_, State> {
         let unseen = !self.state.lock().active.contains_key(&c.slot_id);
         let stored = self
             .cold
             .as_ref()
             .filter(|_| unseen)
-            .and_then(|cold| cold(&c));
-        let at = (self.now_iso)();
+            .and_then(|cold| cold(c));
         let mut st = self.state.lock();
         // The read ran without the lock: another load may have filled the slot meanwhile, and the
         // row itself may have ended here with the end not stored yet.
@@ -366,9 +399,121 @@ impl LifecycleTracker {
         {
             st.active.insert(c.slot_id.clone(), row);
         }
+        st
+    }
+
+    /// The slot went to another tenant with its account unchanged: the current lifecycle ends
+    /// under `prev`, a new one starts from zero under `next`. Returns the ended row's id.
+    fn hand_over(st: &mut State, c: &OwnerChanged, at: &str) -> Option<String> {
+        let ended = st.active.remove(&c.slot_id).map(|mut prev| {
+            let healthy = prev.active_since.is_some();
+            Self::settle(&mut prev, at);
+            prev.owner_user_id = prev.owner_user_id.or_else(|| c.prev.clone());
+            let next = LifecycleRow {
+                lifecycle_id: uuid::Uuid::new_v4().to_string(),
+                owner_user_id: c.next.clone(),
+                load_source: Some(OWNER_CHANGED.into()),
+                end_detail: None,
+                actor: Some(c.actor.clone()),
+                loaded_at: at.to_owned(),
+                active_since: healthy.then(|| at.to_owned()),
+                active_ms: 0,
+                refresh_count: 0,
+                refresh_fail_count: 0,
+                created_at: at.to_owned(),
+                updated_at: at.to_owned(),
+                ..prev.clone()
+            };
+            prev.status = "swapped".into();
+            prev.last_state = "swapped".into();
+            prev.ended_at = Some(at.to_owned());
+            prev.end_reason = Some(OWNER_CHANGED.into());
+            prev.actor = Some(c.actor.clone());
+            prev.updated_at = at.to_owned();
+            st.ended.insert(prev.lifecycle_id.clone());
+            st.dirty.push(prev.clone());
+            st.dirty.push(next.clone());
+            st.active.insert(c.slot_id.clone(), next);
+            prev
+        });
+        // Written without a row too: the account may have older, already ended spend that the new
+        // tenant must not be shown. It belongs to the previous tenant and names nobody else.
+        let ev = LifecycleEvent {
+            slot_id: c.slot_id.clone(),
+            provider: ended
+                .as_ref()
+                .map_or_else(|| c.provider.clone(), |r| r.provider.clone()),
+            slot_code: ended
+                .as_ref()
+                .and_then(|r| r.slot_code.clone())
+                .map(Value::String),
+            email: ended
+                .as_ref()
+                .and_then(|r| r.email.clone())
+                .map(Value::String),
+            owner_user_id: c.prev.clone().map(Value::String),
+            event_type: OWNER_CHANGED.into(),
+            reason: Some(OWNER_CHANGED.into()),
+            detail: None,
+            actor: c.actor.clone(),
+            meta: Value::Null,
+            idempotency_key: String::new(),
+        };
+        Self::push_event(
+            st,
+            &ev,
+            ended.as_ref().map(|r| r.lifecycle_id.as_str()),
+            ended.as_ref().map(|r| r.credential_key.as_str()),
+            at,
+        );
+        ended.map(|r| r.lifecycle_id)
+    }
+
+    /// See [`OwnerChanged`]. Returns when it happened and the lifecycle it ended, if there was one.
+    pub fn owner_changed(&self, c: &OwnerChanged) -> (String, Option<String>) {
+        let mut st = self.state_with_stored(&CredentialLoaded {
+            slot_id: c.slot_id.clone(),
+            provider: c.provider.clone(),
+            credential_key: String::new(),
+            auth_method: String::new(),
+            external_account_id: None,
+            email: None,
+            owner_user_id: None,
+            load_source: None,
+            actor: None,
+            slot_code: None,
+            healthy: false,
+        });
+        let at = (self.now_iso)();
+        let ended = Self::hand_over(&mut st, c, &at);
+        (at, ended)
+    }
+
+    fn loaded(&self, c: CredentialLoaded) {
+        let mut st = self.state_with_stored(&c);
+        let at = (self.now_iso)();
+        // The slot changed tenants without this tracker hearing of it. A row that never had an
+        // owner is only filled in below, and a load that names none says nothing about it.
+        let missed = st
+            .active
+            .get(&c.slot_id)
+            .filter(|row| Self::same_account(row, &c))
+            .and_then(|row| row.owner_user_id.clone())
+            .filter(|prev| c.owner_user_id.as_ref().is_some_and(|next| next != prev));
+        if let Some(prev) = missed {
+            let change = OwnerChanged {
+                slot_id: c.slot_id.clone(),
+                provider: c.provider.clone(),
+                prev: Some(prev),
+                next: c.owner_user_id.clone(),
+                actor: c.actor.clone().unwrap_or_else(|| "system".into()),
+            };
+            Self::hand_over(&mut st, &change, &at);
+        }
         if let Some(existing) = st.active.get_mut(&c.slot_id)
             && Self::same_account(existing, &c)
         {
+            existing.credential_key = c.credential_key.clone();
             let mut changed = false;
             let mut set = |field: &mut Option<String>, v: &Option<String>| {
                 if let Some(v) = v

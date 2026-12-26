@@ -205,17 +205,19 @@ const SAMPLE_EVENTS: CredentialLifecycleEvent[] = [
 ]
 
 describe('lifecycle labels and single-slot panel', () => {
-  it('maps banned status, terminal death reasons, and all 15 event types in Chinese', () => {
+  it('maps banned status, terminal death reasons, and all 16 event types in Chinese', () => {
     expect(lifecycleStatusMeta('banned').label).toBe('已封禁')
     expect(lifecycleStatusMeta('banned').cls).toContain('--status-bad')
     expect(lifecycleEndReasonLabel('organization_disabled')).toBe('组织已停用')
     expect(lifecycleEndReasonLabel('account_tos_disabled')).toBe('违反条款封禁')
     expect(lifecycleEndReasonLabel('permanent_ban')).toBe('永久封禁')
+    expect(lifecycleEndReasonLabel('owner_changed')).toBe('换租户，重新计费')
+    expect(lifecycleLoadSourceLabel('owner_changed')).toBe('换租户，重新计费')
     expect(lifecycleEndReasonLabel('oauth_no_refresh')).toBe('无刷新令牌')
     expect(lifecycleEndReasonLabel('gemini_reimport_account_changed')).toBe(
       '重导换号'
     )
-    expect(EVENT_TYPE_FILTER_OPTIONS).toHaveLength(15)
+    expect(EVENT_TYPE_FILTER_OPTIONS).toHaveLength(16)
     for (const type of EVENT_TYPE_FILTER_OPTIONS) {
       const meta = lifecycleEventTypeMeta(type)
       expect(meta.label).not.toBe(type)

@@ -377,6 +377,271 @@ mod tests {
         }
     }
 
+    /// Every slot starts with $5 of tenant `a` (or of the platform pool) that only the database
+    /// knows, as after a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_tenant_starts_from_zero_and_the_old_spend_stays_with_the_previous_one() {
+        use crate::cp_wire::owner_change::OwnerChanges;
+        use crate::cp_wire::panelwb::slot_lifecycles;
+        use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
+        use serde_json::{Value, json};
+        use vm2_slot::vm_file::Patch;
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let (pool, store) = codex_store(&url).await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "CREATE TEMP TABLE vms(id text, owner_user_id text);
+                CREATE TEMP TABLE gemini_environment_owners(env_id text, owner_user_id text, created_at text);
+                INSERT INTO vms VALUES ('pool','b'),('kept','b');
+                INSERT INTO gemini_environment_owners VALUES ('missed','b','');
+                INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,owner_user_id,load_source,
+                     total_cost,last_state,loaded_at,created_at,updated_at)
+                SELECT slot||'-old',key,provider,slot,email,owner,source,5,'ok',at,at,at FROM (VALUES
+                    ('sold','openai:org','openai','me@x.io','a','json'),
+                    ('pool','openai:slot:pool','openai',NULL,NULL,'traffic_auto_open'),
+                    ('claude','ACC','anthropic',NULL,'a','traffic_auto_open'),
+                    ('back','openai:org','openai','me@x.io','a','json'),
+                    ('kept','openai:org','openai','me@x.io',NULL,'json'),
+                    ('missed','openai:org','openai','me@x.io','a','json'),
+                    ('load','openai:org','openai','me@x.io','a','json'),
+                    ('gemini:missed','gemini:sub:1','gemini','me@x.io','a','json')
+                ) t(slot,key,provider,email,owner,source),
+                (VALUES ('2026-01-01T00:00:00.000Z')) d(at);",
+            )
+            .await
+            .unwrap();
+
+        let root = std::env::temp_dir().join(format!("lc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let vms = VmStore::new(
+            root.to_string_lossy(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        for (slot, owner) in [
+            ("sold", json!("a")),
+            ("pool", Value::Null),
+            ("claude", json!("a")),
+            ("back", json!("a")),
+            ("kept", json!("b")),
+            // Changed tenants before anything ended its lifecycle.
+            ("missed", json!("b")),
+            // Its account's spend ended with an earlier lifecycle.
+            ("empty", json!("a")),
+        ] {
+            let mut vm = json!({
+                "id": slot, "owner_user_id": owner, "created_at": "2026-01-01T00:00:00.000Z",
+            });
+            if slot != "claude" {
+                vm["platform"] = json!("openai");
+                vm["codex"] = json!({ "chatgpt_account_id": "org", "email": "me@x.io" });
+            }
+            fs::write(root.join(format!("vms/{slot}.json")), vm.to_string()).unwrap();
+        }
+
+        let process =
+            || Arc::new(LifecycleTracker::new().with_cold_lookup(stored_lifecycle(store.clone())));
+        let flusher = vm2_store::flushers::LifecycleFlusher::new(store.clone());
+        let gateway = gateway_store::GatewayObservabilityStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            None,
+            root.join("evidence"),
+        );
+        let changes = Arc::new(OwnerChanges {
+            store: store.clone(),
+            tracker: process(),
+            flusher: FlusherLifecycleStore(flusher.clone()),
+            costs: gateway.clone(),
+        });
+        let on_owner = changes.clone();
+        vms.on_owner_change(Box::new(move |a, b| on_owner.vm_changed(a, b)));
+        let spend = |slot: &str, owner: Option<&str>, cost: f64, duration_ms: i64| {
+            let provider = match slot {
+                "claude" => "anthropic",
+                "gemini:missed" => "gemini",
+                _ => "openai",
+            };
+            gateway.record_lifecycle_delta(CredentialLifecycleDelta {
+                slot_id: slot.into(),
+                provider: provider.into(),
+                credential_key: Some("openai:org".into()),
+                owner_user_id: owner.map(str::to_owned),
+                is_success: true,
+                http_status: 200,
+                total_cost: cost,
+                duration_ms,
+                timestamp_iso: vm2_oauth::js::iso_from_ms(vm2_oauth::js::now_ms()),
+                ..Default::default()
+            });
+        };
+        let assign = |slot: &str, owner: Option<&str>| {
+            let owner = owner.map_or(JsValue::Null, JsValue::from);
+            vms.patch(slot, |r| {
+                r.set("owner_user_id", owner);
+                Patch::Mutated
+            })
+            .unwrap()
+            .unwrap();
+        };
+        // The database speaks milliseconds.
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+
+        for slot in ["sold", "pool", "claude", "kept"] {
+            // Not written yet when the slot is reassigned.
+            spend(slot, None, 1.0, 0);
+        }
+        tick();
+        assign("sold", Some("b"));
+        assign("pool", Some("b"));
+        assign("claude", None);
+        assign("kept", Some("b"));
+        assign("empty", Some("b"));
+        assign("back", Some("b"));
+        tick();
+        assign("back", Some("a"));
+        changes
+            .reconcile(
+                &vm2_slot::vm_file::scan_vm_records(&vms.vms_dir())
+                    .0
+                    .into_iter()
+                    .map(|(_, vm)| vm)
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        tick();
+        for slot in ["sold", "pool", "claude"] {
+            // Still running when the slot was reassigned.
+            spend(slot, Some("b"), 1.0, 600_000);
+        }
+        spend("empty", Some("b"), 1.0, 600_000);
+        // The next tenant's requests; the scheduler does not know them yet.
+        for slot in [
+            "sold",
+            "pool",
+            "claude",
+            "back",
+            "kept",
+            "missed",
+            "gemini:missed",
+            "empty",
+        ] {
+            spend(slot, Some("a"), 2.0, 0);
+        }
+        gateway.flush().await.unwrap();
+
+        // The same account again, then a restart and once more.
+        let reimport = |tracker: &LifecycleTracker| {
+            for (slot, owner) in [
+                ("sold", Some("b")),
+                ("pool", Some("b")),
+                ("claude", None),
+                ("back", Some("a")),
+                ("kept", Some("b")),
+                ("missed", Some("b")),
+                // Only the import tells that this one changed tenants.
+                ("load", Some("b")),
+            ] {
+                let TrackerCall::CredentialLoaded(mut c) = import(slot) else {
+                    unreachable!()
+                };
+                c.owner_user_id = owner.map(str::to_owned);
+                if slot == "claude" {
+                    c.provider = "anthropic".into();
+                    c.credential_key = "claude:acc".into();
+                }
+                tracker.call(TrackerCall::CredentialLoaded(c));
+            }
+        };
+        reimport(&changes.tracker);
+        flush_lifecycles(&changes.tracker, &changes.flusher)
+            .await
+            .unwrap();
+        let restarted = process();
+        reimport(&restarted);
+        flush_lifecycles(&restarted, &changes.flusher)
+            .await
+            .unwrap();
+        for slot in ["sold", "pool", "claude", "back", "kept", "missed", "load"] {
+            spend(slot, None, 1.0, 0);
+        }
+        gateway.flush().await.unwrap();
+        store
+            .credential_lifecycles()
+            .backfill_missing_owner_user_ids()
+            .await
+            .unwrap();
+
+        let c = pool.get().await.unwrap();
+        for (slot, active, ended) in [
+            ("sold", (Some("b"), 3.0), vec![(Some("a"), 7.0)]),
+            ("pool", (Some("b"), 3.0), vec![(None, 7.0)]),
+            ("claude", (None, 3.0), vec![(Some("a"), 7.0)]),
+            (
+                "back",
+                (Some("a"), 3.0),
+                vec![(Some("a"), 5.0), (Some("b"), 0.0)],
+            ),
+            ("missed", (Some("b"), 3.0), vec![(Some("a"), 5.0)]),
+            ("load", (Some("b"), 1.0), vec![(Some("a"), 5.0)]),
+            ("gemini:missed", (Some("b"), 2.0), vec![(Some("a"), 5.0)]),
+            ("empty", (Some("b"), 2.0), vec![(Some("a"), 1.0)]),
+            // Assigned the owner it already had, then named by an import: nothing changed.
+            ("kept", (Some("b"), 9.0), vec![]),
+        ] {
+            let rows = c
+                .query(
+                    "SELECT status,owner_user_id,total_cost,end_reason FROM credential_lifecycles
+                     WHERE slot_id=$1 ORDER BY loaded_at",
+                    &[&slot],
+                )
+                .await
+                .unwrap();
+            let pick = |want_active: bool| {
+                rows.iter()
+                    .filter(|r| (r.get::<_, &str>(0) == "active") == want_active)
+                    .map(|r| {
+                        let reason = (!want_active).then_some("owner_changed");
+                        assert_eq!(r.get::<_, Option<&str>>(3), reason, "{slot}");
+                        (r.get::<_, Option<&str>>(1), r.get::<_, f64>(2))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(pick(true), [active], "{slot}");
+            assert_eq!(pick(false), ended, "{slot}");
+        }
+        // What tells the panel not to fall back to the account's archived total.
+        drop(c);
+        let records: Vec<Value> = ["sold", "back", "empty", "kept", "reused"]
+            .map(|slot| {
+                let id = if slot == "reused" { "missed" } else { slot };
+                let created = if slot == "reused" {
+                    "2099-01-01T00:00:00.000Z"
+                } else {
+                    ""
+                };
+                json!({ "id": id, "created_at": created,
+                        "owner_user_id": if slot == "back" { "a" } else { "b" } })
+            })
+            .into();
+        let (shown, restarted) = slot_lifecycles(&store, &records).await.unwrap();
+        let mut restarted: Vec<_> = restarted.into_iter().collect();
+        restarted.sort();
+        assert_eq!(restarted, ["back", "empty", "sold"]);
+        assert_eq!(shown["sold"]["total_cost"], json!(3));
+        // A lifecycle of somebody else is not shown at all.
+        let (shown, restarted) =
+            slot_lifecycles(&store, &[json!({ "id": "kept", "owner_user_id": "c" })])
+                .await
+                .unwrap();
+        assert_eq!(shown["kept"], Value::Null);
+        assert!(restarted.contains("kept"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_lifecycle_flush_is_written_by_the_next_one() {
         use std::time::Duration;
