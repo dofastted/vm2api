@@ -775,7 +775,7 @@ pub fn assert_exit_change_allowed(
 }
 
 /// `bindVmProxy(projectRoot, id, proxyInfo)`'s record mutation: the `proxy`
-/// object (`id, host, port, scheme, url, username, password`) and
+/// object (connection fields and egress policy) and
 /// `proxy_cli_enabled = hasBoundExit(proxy)`.
 pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
     let value = match proxy {
@@ -814,6 +814,12 @@ pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
                     Some(v) => v.clone(),
                 },
             );
+            // Boot builds the helper from vm.proxy, while a live edit uses the pool row.
+            for flag in ["domain_forward", "dns_disable_svcb_https"] {
+                if p.get(flag) == Some(&JsValue::Bool(true)) {
+                    o.set(flag, true);
+                }
+            }
             JsValue::Object(o)
         }
         None => JsValue::Null,
