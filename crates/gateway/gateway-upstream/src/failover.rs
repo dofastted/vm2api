@@ -15,6 +15,8 @@ use crate::quota_headers::{
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
+use gateway_platform::gemini_native::normalize_gemini_model_and_effort;
+use gateway_platform::google_interactions::resolve_google_ai_plan_model;
 use gateway_proto::{CacheTtl, ClaudeCodeSpec, SpecRegistry, SseMode, global_spec_registry};
 use gateway_risk::PreDispatchGate;
 use gateway_store::{
@@ -487,6 +489,45 @@ pub struct FailoverRunner {
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
+}
+
+/// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
+/// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
+/// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
+fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) -> bool {
+    let mut name = model.to_owned();
+    let mut effort: Option<String> = None;
+    for _ in 0..8 {
+        let asked = match &effort {
+            Some(effort) => disabled(&format!("{name}({effort})")),
+            None => disabled(&name),
+        };
+        if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
+            return true;
+        }
+        let (mut next, implied) = normalize_gemini_model_and_effort(&name);
+        // `auto` is no tier of its own: the switch would read it as `medium`.
+        effort = effort.or(implied.filter(|e| e != "auto"));
+        if next == name {
+            // The account's kernel drops these too when the gateway leaves them in place.
+            let lower = name.to_ascii_lowercase();
+            let Some(end) = lower
+                .strip_suffix(')')
+                .and_then(|s| s.rfind('('))
+                .or_else(|| lower.strip_suffix("-latest").map(str::len))
+                .or_else(|| lower.strip_suffix("-thinking").map(str::len))
+            else {
+                return false;
+            };
+            next = name[..end].trim().to_owned();
+        }
+        name = next;
+        // No sender's upstream takes a longer name.
+        if name.len() > 128 {
+            return false;
+        }
+    }
+    false
 }
 
 impl FailoverRunner {
@@ -1160,7 +1201,9 @@ impl FailoverRunner {
         model: &str,
     ) -> Option<gateway_ir::CanonicalStreamError> {
         let disabled = self.gemini_model_disabled.get()?;
-        if !disabled(model) || crate::GEMINI_MODEL_TEST.try_with(|_| ()).is_ok() {
+        if !reaches_disabled_gemini_model(model, disabled.as_ref())
+            || crate::GEMINI_MODEL_TEST.try_with(|_| ()).is_ok()
+        {
             return None;
         }
         Some(gateway_ir::CanonicalStreamError {

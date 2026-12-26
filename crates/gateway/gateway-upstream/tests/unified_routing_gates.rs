@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use compact_str::CompactString;
-use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+use gateway_risk::{
+    CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate, PreDispatchDecision,
+    PreDispatchGate, PreDispatchInput, RiskError,
+};
 use gateway_store::{
     ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DrainStats,
     FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
@@ -1035,13 +1038,41 @@ mod pre_first_frame_failure_exits {
     }
 
     fn make_runner(engine: Arc<SchedulerEngine>, fleet: TestFleet) -> FailoverRunner {
+        make_runner_with_gate(engine, fleet, Arc::new(NoopPreDispatchGate))
+    }
+
+    /// Risk review that downgrades to the model named in the request's `x-test-downgrade` header.
+    struct HeaderDowngradeGate;
+
+    #[async_trait]
+    impl PreDispatchGate for HeaderDowngradeGate {
+        async fn evaluate(
+            &self,
+            input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(match input.headers.get("x-test-downgrade") {
+                Some(model) => PreDispatchDecision::Downgrade {
+                    pool_id: None,
+                    model: Some(CompactString::from(model.as_str())),
+                    reason: CompactString::const_new("jev:model"),
+                },
+                None => PreDispatchDecision::Allow,
+            })
+        }
+    }
+
+    fn make_runner_with_gate(
+        engine: Arc<SchedulerEngine>,
+        fleet: TestFleet,
+        gate: Arc<dyn PreDispatchGate>,
+    ) -> FailoverRunner {
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
         FailoverRunner::new(
             engine,
             Arc::new(NoopAuthStore),
             Arc::clone(&fleet_arc),
             Arc::new(NoopLogSink) as Arc<dyn LogSink>,
-            Arc::new(NoopPreDispatchGate),
+            gate,
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/nonexistent-uds"),
                 fleet_arc,
@@ -4537,7 +4568,8 @@ mod pre_first_frame_failure_exits {
                 ..Default::default()
             }),
         );
-        let runner = make_runner(Arc::clone(&engine), fleet);
+        let runner =
+            make_runner_with_gate(Arc::clone(&engine), fleet, Arc::new(HeaderDowngradeGate));
         let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
         for row in &mut policy.rows {
             if row.id == "gemini-3.8-flash" {
@@ -4624,6 +4656,10 @@ mod pre_first_frame_failure_exits {
             "gemini-3.8-flash(high)",
             "gemini-3.8-flash[1m]",
             "gemini-3.8-flash[1m](high)",
+            "gemini-3.8-flash(-1)",
+            "gemini-3.8-flash(bogus)",
+            "gemini-3.8-flash()",
+            "gemini-3.8-flash(-1)[1m]",
             "models/gemini-3.8-flash",
             "google/gemini-3.8-flash",
             "ag-gemini-3.8-flash",
@@ -4690,35 +4726,34 @@ mod pre_first_frame_failure_exits {
                 })),
                 ..key.clone()
             };
-            // (pool, model, status, reply, Google account used)
-            for (pool, model, status, reply, google) in [
-                ("pool_policy", "gemini-3.1-pro", 200, "OK", true),
-                (
-                    "pool_policy",
-                    "gemini-3.8-flash",
-                    200,
-                    "FROM_ENDPOINT",
-                    false,
-                ),
-                ("pool_accounts", "gemini-3.1-pro", 200, "OK", true),
-                (
-                    "pool_accounts",
-                    "gemini-3.8-flash",
-                    400,
-                    "disabled by the administrator",
-                    false,
-                ),
+            let (on, off) = ("gemini-3.1-pro", "gemini-3.8-flash");
+            let (endpoint, blocked) = ("FROM_ENDPOINT", "disabled by the administrator");
+            // (pool, model, risk downgrade, status, reply, Google account used)
+            for (pool, model, downgrade, status, reply, google) in [
+                ("pool_policy", on, None, 200, "OK", true),
+                ("pool_policy", off, None, 200, endpoint, false),
+                ("pool_accounts", on, None, 200, "OK", true),
+                ("pool_accounts", off, None, 400, blocked, false),
+                ("pool_policy", on, Some(off), 200, endpoint, false),
+                ("pool_policy", off, Some(on), 200, "OK", true),
+                ("pool_accounts", on, Some(off), 0, "PoolExhausted", false),
             ] {
-                for ctx in gemini_policy_requests(model, false, &bound(pool)) {
+                for mut ctx in gemini_policy_requests(model, false, &bound(pool)) {
+                    if let Some(to) = downgrade {
+                        ctx.headers.insert("x-test-downgrade", to.parse().unwrap());
+                    }
                     let before = calls();
-                    let entry = format!("{category} {pool} {model} {}", ctx.path);
-                    let UnifiedExecutionOutcome::Immediate(resp) =
-                        runner.execute_unified(ctx).await.unwrap()
-                    else {
-                        panic!("{entry}: expected a buffered reply");
+                    let entry = format!("{category} {pool} {model}->{downgrade:?} {}", ctx.path);
+                    let (code, body) = match runner.execute_unified(ctx).await {
+                        Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
+                            resp.status.as_u16(),
+                            String::from_utf8_lossy(&resp.body).into_owned(),
+                        ),
+                        Ok(_) => panic!("{entry}: expected a buffered reply"),
+                        // No account left to schedule.
+                        Err(e) => (0, format!("{e:?}")),
                     };
-                    let body = String::from_utf8_lossy(&resp.body);
-                    assert_eq!(resp.status.as_u16(), status, "{entry}: {body}");
+                    assert_eq!(code, status, "{entry}: {body}");
                     assert!(body.contains(reply), "{entry}: {body}");
                     assert_eq!(calls() - before, usize::from(google), "{entry}");
                 }

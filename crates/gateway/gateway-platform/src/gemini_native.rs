@@ -1709,7 +1709,9 @@ pub(crate) fn is_gemini_helium_model(lower_model: &str) -> bool {
         || lower_model.starts_with("gemini-4-helium-")
 }
 
-pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
+/// The model name a request for `raw` leaves the gateway with, and the thinking effort its spelling
+/// asks for.
+pub fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim();
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = s[7..].trim();

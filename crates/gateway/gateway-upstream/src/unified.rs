@@ -1378,6 +1378,14 @@ impl FailoverRunner {
                             sched_model = model;
                             acq_req_ctx.sched_model = model;
                         }
+                        // The switch was asked about the original model and pool only.
+                        acq_req_ctx.exclude_gemini_accounts =
+                            matches!(model_family, ModelFamily::Gemini | ModelFamily::Other)
+                                && self
+                                    .gemini_model_disabled_error(
+                                        target.model.as_deref().unwrap_or(effective_routing_model),
+                                    )
+                                    .is_some();
                         home_node_key = None;
                         // The reviewed account was never used: the reselection is this attempt.
                         attempt_idx -= 1;
