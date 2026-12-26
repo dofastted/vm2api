@@ -36,7 +36,7 @@ use crate::mode;
 use crate::revocation::{self, DeadSlotReapConfig, REFRESH_SKEW_MS};
 use crate::serial::{KeyedSerializer, SlotSerial};
 use crate::store::{NoStore, OauthStore};
-use crate::worker::{EgressView, WorkerCall, WorkerExecutor, WorkerOp, WorkerTarget};
+use crate::worker::{EgressView, WorkerCall, WorkerExecutor, WorkerOp};
 
 /// `Date.now()` source.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -54,16 +54,6 @@ pub struct SlotRef {
     /// `<project>/vms/<id>/cli-home`.
     pub home_dir: PathBuf,
     pub egress: EgressView,
-}
-
-impl SlotRef {
-    fn target(&self) -> WorkerTarget {
-        WorkerTarget {
-            vm_id: self.vm_id.clone(),
-            home_dir: Some(self.home_dir.clone()),
-            egress: self.egress.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -502,7 +492,7 @@ impl LockedCtx {
             let res = self
                 .executor
                 .run_read_only(
-                    &slot.target(),
+                    slot,
                     WorkerOp::Profile,
                     &WorkerCall {
                         timeout_ms: Some(5_000),
@@ -616,7 +606,7 @@ impl LockedCtx {
         let worker_timeout_ms = self.bounded_worker_timeout_ms(opts.timeout_ms);
         let result = self
             .executor
-            .run_refresh_guarded(&slot.target(), force, worker_timeout_ms)
+            .run_refresh_guarded(slot, force, worker_timeout_ms)
             .await;
         let body = result.get("body").cloned().unwrap_or_else(|| json!({}));
         let ok = truthy(result.get("ok"));
@@ -938,7 +928,7 @@ impl RefreshCoordinator {
                 .await;
             return r.raw.unwrap_or(r.mapped);
         }
-        if op != WorkerOp::GuardProbe && auto_refresh {
+        if auto_refresh {
             if let Err(e) = credfile::assert_safe_slot_credential_paths(&slot.home_dir) {
                 return crate::worker::failure(&e.code, Some(&e.message));
             }
@@ -972,7 +962,7 @@ impl RefreshCoordinator {
                 }
             }
         }
-        self.executor.run_read_only(&slot.target(), op, call).await
+        self.executor.run_read_only(slot, op, call).await
     }
 
     /// `refreshWorkerCredentialForVm` (server.mjs:1408): ensure, then write the verdict onto vm.json through the
