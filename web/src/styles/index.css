@@ -282,21 +282,6 @@
   animation: save-bar-in var(--motion-slow) var(--ease-out-expo) both;
 }
 
-/* 代理槽位绑定图：已绑槽位自底向上「落座」。这是代理页唯一的入场动效，列间
-   错峰由组件按列序写 animation-delay；只动 transform，不触发布局。 */
-@keyframes seat-rise {
-  from {
-    transform: scaleY(0);
-  }
-  to {
-    transform: scaleY(1);
-  }
-}
-.animate-seat-rise {
-  transform-origin: bottom;
-  animation: seat-rise var(--motion-slow) var(--ease-out-expo) both;
-}
-
 /* Star 提示的剩余时间条：时长由组件用 animation-duration 写入，和自动隐藏计时同源。 */
 @keyframes countdown-shrink {
   from {
@@ -369,9 +354,6 @@
     transform: translateY(0);
   }
 }
-.animate-logs-live-enter {
-  animation: logs-live-enter var(--motion-live-enter) var(--ease-out-expo) both;
-}
 
 @keyframes logs-live-flash {
   from {
@@ -408,12 +390,10 @@
   /* 保留「出现」这个状态事实，去掉位移。opacity 直达终值。 */
   .animate-settings-pane-in,
   .animate-save-bar-in,
-  .animate-seat-rise,
   .animate-countdown-shrink,
   .animate-prompt-pane-in,
   .animate-prompt-layer-in,
-  .animate-prompt-json-in,
-  .animate-logs-live-enter {
+  .animate-prompt-json-in {
     animation: none;
   }
   .prompt-sliding-thumb,
