@@ -9,6 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { AUTO_REVIEW_DEFAULT } from './model-mapping'
 import { ModelMappingCard } from './model-mapping-card'
+import { PriceSummary } from './model-parts'
 import { ModelRow } from './model-row'
 import { PriceOverrideDialog } from './price-override-dialog'
 import { DiffMark } from './pricing-tab'
@@ -332,5 +333,97 @@ describe('model context window wording', () => {
       uiMock.enabled = false
       uiMock.values = []
     }
+  })
+
+  it('shows unified price labels, OAuth multiplier badge, and single unpriced badge', () => {
+    const geminiHtml = renderToStaticMarkup(
+      <ModelRow
+        model={{
+          id: 'gemini-4-carbon',
+          display_name: 'Gemini 4 Carbon',
+          capabilities: {
+            context_window: 1_000_000,
+            supported_efforts: ['low', 'medium', 'high'],
+          },
+        }}
+        live
+        pol={{ defaults: {} }}
+        pricing={{
+          id: 'gemini-4-carbon',
+          source: 'builtin',
+          oauth_multiplier: 3,
+          effective: {
+            input: 2,
+            output: 12,
+            cache_read: 0.2,
+            cache_5m: 0,
+            cache_1h: 0,
+          },
+        }}
+        open={false}
+        platform='google'
+        onToggleOpen={() => {}}
+        onToggleEnabled={() => {}}
+        onModel={() => {}}
+        onParam={() => {}}
+        onPass1m={() => {}}
+      />
+    )
+    expect(geminiHtml).toContain('输入')
+    expect(geminiHtml).toContain('输出')
+    expect(geminiHtml).toContain('缓存读')
+    expect(geminiHtml).toContain('订阅账号 ×3')
+    expect(geminiHtml).toContain('内置')
+
+    const openaiHtml = renderToStaticMarkup(
+      <ModelRow
+        model={{
+          id: 'gpt-5.4',
+          display_name: 'GPT-5.4',
+          catalog: {
+            context_window: 272_000,
+            default_reasoning_level: 'medium',
+            service_tiers: [{ id: 'priority', name: 'fast' }],
+          },
+        }}
+        live
+        mappings={['my-alias']}
+        pol={{ defaults: {} }}
+        pricing={null}
+        open={false}
+        platform='openai'
+        onToggleOpen={() => {}}
+        onToggleEnabled={() => {}}
+        onModel={() => {}}
+        onParam={() => {}}
+        onPass1m={() => {}}
+      />
+    )
+    expect(openaiHtml).toContain('输出上限')
+    expect(openaiHtml).toContain('不适用')
+    expect(openaiHtml).toContain('缺省 effort')
+    expect(openaiHtml).toContain('my-alias')
+
+    const unpricedSummaryHtml = renderToStaticMarkup(
+      <PriceSummary price={null} source={null} />
+    )
+    expect(unpricedSummaryHtml.match(/未定价/g)?.length).toBe(1)
+
+    const apiPriceHtml = renderToStaticMarkup(
+      <PriceSummary
+        price={{
+          input: 1,
+          output: 2,
+          cache_read: 0.1,
+          cache_5m: 0,
+          cache_1h: 0,
+        }}
+        source='models.dev'
+        oauthMultiplier={3}
+        apiDirect
+      />
+    )
+    expect(apiPriceHtml).not.toContain('订阅账号')
+    expect(apiPriceHtml).not.toContain('倍率 ×3')
   })
 })

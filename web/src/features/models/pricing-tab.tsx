@@ -31,19 +31,22 @@ import { QueryGate } from '@/components/query-gate'
 import { CardMore } from '@/features/mobile/card-more'
 import {
   fmtBaseRates,
+  fmtCacheWrite,
   fmtImageRates,
+  fmtOauthMultiplier,
   fmtPerM,
   modeKeys,
-  openaiServiceModes,
   priceSourceLabel,
   priceSourceVariant,
   tiersSummary,
 } from '@/features/models/price-display'
 import {
+  apiModelsViewQueryOptions,
   invalidatePricing,
   pricingQueryOptions,
 } from '@/features/models/queries'
 import { type ModelsDevSyncResult, modelsDevSyncOutcome } from './page-messages'
+import { type ExtendedPolicyPrice, flattenApiModels } from './policy'
 
 const PriceOverrideDialog = lazy(() =>
   import('./price-override-dialog').then((m) => ({
@@ -133,109 +136,103 @@ function RateCell({
 function CatalogTable({
   title,
   rows,
-  openai = false,
-  google = false,
+  policyPrices,
+  apiDirect = false,
+  error,
+  onRetry,
   onEdit,
 }: {
   title: string
   rows: PricingEntry[]
-  /** OpenAI terms: cached input, one cache-write rate, service tiers, image tokens. */
-  openai?: boolean
-  /** Google Gemini terms: input / output / cache read + long-context tiers. */
-  google?: boolean
-  onEdit: (entry: PricingEntry) => void
+  policyPrices?: Record<string, ExtendedPolicyPrice | null | undefined>
+  apiDirect?: boolean
+  error?: Error | null
+  onRetry?: () => void
+  onEdit?: (entry: PricingEntry) => void
 }) {
   const switchId = useId()
-  const [inPolicyOnly, setInPolicyOnly] = useState(true)
-  const visible = inPolicyOnly ? rows.filter((r) => r.in_policy) : rows
+  const [inPolicyOnly, setInPolicyOnly] = useState(!apiDirect)
+  const visible =
+    !apiDirect && inPolicyOnly ? rows.filter((r) => r.in_policy) : rows
   return (
     <section className='space-y-3 rounded-2xl border border-border/70 bg-card p-4 shadow-sm'>
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div>
           <h3 className='text-lg font-semibold tracking-tight'>{title}</h3>
           <p className='text-xs text-muted-foreground'>
-            {inPolicyOnly
-              ? `策略内 ${visible.length} / 目录 ${rows.length}`
-              : `全部 ${visible.length}`}
+            {apiDirect
+              ? `全部 ${visible.length}（API 直连不乘订阅账号倍率）`
+              : inPolicyOnly
+                ? `策略内 ${visible.length} / 目录 ${rows.length}`
+                : `全部 ${visible.length}`}
           </p>
         </div>
-        <div className='flex items-center gap-2'>
-          <Switch
-            id={switchId}
-            checked={inPolicyOnly}
-            onCheckedChange={setInPolicyOnly}
-          />
-          <Label
-            htmlFor={switchId}
-            className='min-h-6 cursor-pointer text-sm font-normal pointer-coarse:min-h-11'
-          >
-            仅策略内
-          </Label>
-        </div>
+        {!apiDirect ? (
+          <div className='flex items-center gap-2'>
+            <Switch
+              id={switchId}
+              checked={inPolicyOnly}
+              onCheckedChange={setInPolicyOnly}
+            />
+            <Label
+              htmlFor={switchId}
+              className='min-h-6 cursor-pointer text-sm font-normal pointer-coarse:min-h-11'
+            >
+              仅策略内
+            </Label>
+          </div>
+        ) : null}
       </div>
-      {visible.length === 0 ? (
+      {error ? (
+        <div
+          role='status'
+          className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color:var(--status-caution)]/40 bg-[color:var(--status-caution)]/10 px-3 py-2 text-sm text-foreground'
+        >
+          <span>渠道价格加载失败：{error.message}</span>
+          {onRetry ? (
+            <Button size='sm' variant='outline' onClick={onRetry}>
+              重试
+            </Button>
+          ) : null}
+        </div>
+      ) : visible.length === 0 ? (
         <EmptyState reason='没有符合筛选的模型。' />
       ) : (
-        <Table density='compact' className='m-cards'>
+        <Table density='compact' className='m-cards md:table-fixed'>
           <caption className='sr-only'>{title} 模型计价表</caption>
           <TableHeader>
             <TableRow>
-              <TableHead scope='col'>id</TableHead>
-              <TableHead scope='col'>名称</TableHead>
-              {openai ? (
-                <>
-                  <TableHead scope='col' className='text-end'>
-                    input
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    cached input
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    output
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    cache write
-                  </TableHead>
-                  <TableHead scope='col'>长上下文</TableHead>
-                  <TableHead scope='col'>服务档位</TableHead>
-                  <TableHead scope='col'>图像 token</TableHead>
-                </>
-              ) : google ? (
-                <>
-                  <TableHead scope='col' className='text-end'>
-                    input
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    output
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    cache read
-                  </TableHead>
-                  <TableHead scope='col'>长上下文</TableHead>
-                </>
-              ) : (
-                <>
-                  <TableHead scope='col' className='text-end'>
-                    input
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    output
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    cache read
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    5m write
-                  </TableHead>
-                  <TableHead scope='col' className='text-end'>
-                    1h write
-                  </TableHead>
-                  <TableHead scope='col'>档位</TableHead>
-                  <TableHead scope='col'>modes</TableHead>
-                </>
-              )}
-              <TableHead scope='col'>来源</TableHead>
-              <TableHead scope='col'>
+              <TableHead scope='col' className='md:w-[17%]'>
+                ID
+              </TableHead>
+              <TableHead scope='col' className='md:w-[13%]'>
+                名称
+              </TableHead>
+              <TableHead scope='col' className='text-end md:w-[8%]'>
+                输入
+              </TableHead>
+              <TableHead scope='col' className='text-end md:w-[8%]'>
+                输出
+              </TableHead>
+              <TableHead scope='col' className='text-end md:w-[8%]'>
+                缓存读
+              </TableHead>
+              <TableHead scope='col' className='text-end md:w-[11%]'>
+                缓存写入
+              </TableHead>
+              <TableHead scope='col' className='md:w-[7%]'>
+                长上下文
+              </TableHead>
+              <TableHead scope='col' className='md:w-[7%]'>
+                档位
+              </TableHead>
+              <TableHead scope='col' className='text-end md:w-[6%]'>
+                倍率
+              </TableHead>
+              <TableHead scope='col' className='md:w-[9%]'>
+                来源
+              </TableHead>
+              <TableHead scope='col' className='md:w-[6%]'>
                 <span className='sr-only'>操作</span>
               </TableHead>
             </TableRow>
@@ -243,17 +240,25 @@ function CatalogTable({
           <TableBody>
             {visible.map((row) => {
               const price = row.effective
+              const modes = modeKeys(price)
+              const multLabel = apiDirect
+                ? '—'
+                : fmtOauthMultiplier(
+                    policyPrices?.[row.id]?.oauth_multiplier
+                  ) || '—'
               return (
                 <TableRow key={`${row.platform}/${row.id}`}>
                   <TableCell data-m='head' className='font-mono text-xs'>
                     {row.id}
-                    {price?.image && (
+                    {price?.image ? (
                       <div className='mt-1 text-muted-foreground'>
-                        每张 ${price.per_call?.image_output ?? '—'} · 每次 $
-                        {price.per_call?.image_request ?? '—'} · 图片输出 $
-                        {price.image.output}/百万
+                        图像 token {fmtImageRates(price)}/1M
+                        {price.per_call?.image_output != null ||
+                        price.per_call?.image_request != null
+                          ? ` · 每张 $${price.per_call?.image_output ?? '—'} · 每次 $${price.per_call?.image_request ?? '—'}`
+                          : ''}
                       </div>
-                    )}
+                    ) : null}
                   </TableCell>
                   <TableCell
                     data-m='more'
@@ -263,93 +268,52 @@ function CatalogTable({
                   >
                     {row.name || '—'}
                   </TableCell>
-                  {openai ? (
-                    <>
-                      <RateCell label='input' value={price?.input} />
-                      <RateCell
-                        label='cached input'
-                        value={price?.cache_read}
-                      />
-                      <RateCell label='output' value={price?.output} />
-                      <RateCell label='cache write' value={price?.cache_5m} />
-                      <TableCell
-                        data-m='more'
-                        data-label='长上下文'
-                        data-full
-                        className='text-xs'
-                      >
-                        {tiersSummary(price)}
-                      </TableCell>
-                      <TableCell
-                        data-m='more'
-                        data-label='服务档位'
-                        className='font-mono text-xs'
-                      >
-                        {openaiServiceModes(price).join(' / ') || '—'}
-                      </TableCell>
-                      <TableCell
-                        data-m='more'
-                        data-label='图像 token'
-                        data-full
-                        className='font-mono text-xs tabular-nums'
-                      >
-                        {fmtImageRates(price)}
-                      </TableCell>
-                    </>
-                  ) : google ? (
-                    <>
-                      <RateCell label='input' value={price?.input} />
-                      <RateCell label='output' value={price?.output} />
-                      <RateCell label='cache read' value={price?.cache_read} />
-                      <TableCell
-                        data-m='more'
-                        data-label='长上下文'
-                        data-full
-                        className='text-xs'
-                      >
-                        {tiersSummary(price)}
-                      </TableCell>
-                    </>
-                  ) : (
-                    <>
-                      <RateCell label='input' value={price?.input} />
-                      <RateCell label='output' value={price?.output} />
-                      <RateCell label='cache read' value={price?.cache_read} />
-                      <RateCell label='5m write' value={price?.cache_5m} />
-                      <RateCell label='1h write' value={price?.cache_1h} />
-                      <TableCell
-                        data-m='more'
-                        data-label='档位'
-                        data-full
-                        className='text-xs'
-                      >
-                        {tiersSummary(price)}
-                      </TableCell>
-                      <TableCell data-m='more' data-label='modes' data-full>
-                        <div className='flex flex-wrap gap-1'>
-                          {modeKeys(price).map((mode) => (
-                            <Badge
-                              key={mode}
-                              variant='outline'
-                              className='font-mono'
-                              title={
-                                row.mode_sources[mode]
-                                  ? `${mode} · ${priceSourceLabel(row.mode_sources[mode])}`
-                                  : mode
-                              }
-                            >
-                              {mode}
-                            </Badge>
-                          ))}
-                          {modeKeys(price).length === 0 ? (
-                            <span className='text-xs text-muted-foreground'>
-                              —
-                            </span>
-                          ) : null}
-                        </div>
-                      </TableCell>
-                    </>
-                  )}
+                  <RateCell label='输入' value={price?.input} />
+                  <RateCell label='输出' value={price?.output} />
+                  <RateCell label='缓存读' value={price?.cache_read} />
+                  <TableCell
+                    data-m='more'
+                    data-label='缓存写入'
+                    className='text-end font-mono text-xs tabular-nums'
+                  >
+                    {fmtCacheWrite(price, row.platform)}
+                  </TableCell>
+                  <TableCell
+                    data-m='more'
+                    data-label='长上下文'
+                    data-full
+                    className='text-xs'
+                  >
+                    {tiersSummary(price)}
+                  </TableCell>
+                  <TableCell data-m='more' data-label='档位' data-full>
+                    <div className='flex flex-wrap gap-1'>
+                      {modes.map((mode) => (
+                        <Badge
+                          key={mode}
+                          variant='outline'
+                          className='font-mono'
+                          title={
+                            row.mode_sources[mode]
+                              ? `${mode} · ${priceSourceLabel(row.mode_sources[mode])}`
+                              : mode
+                          }
+                        >
+                          {mode}
+                        </Badge>
+                      ))}
+                      {modes.length === 0 ? (
+                        <span className='text-xs text-muted-foreground'>—</span>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                  <TableCell
+                    data-m='more'
+                    data-label='倍率'
+                    className='text-end font-mono text-xs tabular-nums'
+                  >
+                    {multLabel}
+                  </TableCell>
                   <TableCell data-m='end'>
                     <div className='flex flex-wrap items-center gap-1'>
                       <Badge variant={priceSourceVariant(row.source)}>
@@ -359,28 +323,32 @@ function CatalogTable({
                     </div>
                   </TableCell>
                   <TableCell data-m='more' data-full>
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='ghost'
-                      aria-label={`覆盖 ${row.id} 价格`}
-                      onClick={() => onEdit(row)}
-                    >
-                      <svg
-                        viewBox='0 0 24 24'
-                        fill='none'
-                        stroke='currentColor'
-                        strokeWidth='2'
-                        strokeLinecap='round'
-                        strokeLinejoin='round'
-                        className='size-3.5'
-                        aria-hidden='true'
+                    {onEdit ? (
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='ghost'
+                        aria-label={`覆盖 ${row.id} 价格`}
+                        onClick={() => onEdit(row)}
                       >
-                        <path d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' />
-                        <path d='m15 5 4 4' />
-                      </svg>
-                      覆盖
-                    </Button>
+                        <svg
+                          viewBox='0 0 24 24'
+                          fill='none'
+                          stroke='currentColor'
+                          strokeWidth='2'
+                          strokeLinecap='round'
+                          strokeLinejoin='round'
+                          className='size-3.5'
+                          aria-hidden='true'
+                        >
+                          <path d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' />
+                          <path d='m15 5 4 4' />
+                        </svg>
+                        覆盖
+                      </Button>
+                    ) : (
+                      <span className='text-xs text-muted-foreground'>—</span>
+                    )}
                   </TableCell>
                   <CardMore label={row.id} />
                 </TableRow>
@@ -396,6 +364,7 @@ function CatalogTable({
 export function PricingTab() {
   const qc = useQueryClient()
   const q = useQuery(pricingQueryOptions())
+  const apiViewQ = useQuery(apiModelsViewQueryOptions())
   const [edit, setEdit] = useState<PricingEntry | null>(null)
   const [repriceOpen, setRepriceOpen] = useState(false)
 
@@ -422,6 +391,41 @@ export function PricingTab() {
       google: models.filter((m) => m.platform === 'google'),
     }
   }, [q.data?.models])
+
+  const apiPricingRows = useMemo<PricingEntry[]>(() => {
+    const seen = new Set<string>()
+    const out: PricingEntry[] = []
+    for (const row of flattenApiModels(apiViewQ.data?.items)) {
+      const p = row.pricing
+      const key = `${row.protocol}/${row.publicId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const plat =
+        p?.platform === 'anthropic' || p?.platform === 'google'
+          ? p.platform
+          : 'openai'
+      out.push({
+        platform: plat,
+        id: row.publicId,
+        name: row.channelName,
+        context: null,
+        effective: p?.effective ?? null,
+        source: p?.source ?? null,
+        version: null,
+        mode_sources: {},
+        builtin: null,
+        models_dev: null,
+        override: null,
+        override_key: null,
+        diff: false,
+        in_policy: true,
+      })
+    }
+    return out
+  }, [apiViewQ.data?.items])
+
+  const policyPrices = q.data?.policy as
+    Record<string, ExtendedPolicyPrice | null | undefined> | undefined
 
   const modelsDev = q.data?.models_dev
   const md = modelsDev ? modelsDevCopy(modelsDev) : null
@@ -495,19 +499,27 @@ export function PricingTab() {
         <CatalogTable
           title='Anthropic'
           rows={grouped.anthropic}
+          policyPrices={policyPrices}
           onEdit={setEdit}
         />
         <CatalogTable
           title='OpenAI'
           rows={grouped.openai}
-          openai
+          policyPrices={policyPrices}
           onEdit={setEdit}
         />
         <CatalogTable
           title='Google'
           rows={grouped.google}
-          google
+          policyPrices={policyPrices}
           onEdit={setEdit}
+        />
+        <CatalogTable
+          title='API 渠道'
+          rows={apiPricingRows}
+          apiDirect
+          error={apiViewQ.error}
+          onRetry={() => void apiViewQ.refetch()}
         />
       </div>
 
