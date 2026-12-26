@@ -31,11 +31,6 @@ impl PolicyMode {
             PolicyMode::Enforce => "enforce",
         }
     }
-
-    /// `isPolicyRolloutActive(mode)`.
-    pub fn rollout_active(self) -> bool {
-        matches!(self, PolicyMode::Shadow | PolicyMode::Enforce)
-    }
 }
 
 /// policy-rollout.mjs `resolvePolicyMode(cfg, env)`: `env` is `VM2_POLICY_MODE` (`None` = unset),

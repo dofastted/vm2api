@@ -22,8 +22,6 @@ pub const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
 /// `ErrorType.POLICY`.
 pub const ERROR_TYPE_POLICY: &str = "policy_blocked";
-/// `ErrorType.INVALID_REQUEST`.
-pub const ERROR_TYPE_INVALID_REQUEST: &str = "invalid_request_error";
 /// `ErrorCode.REFUSAL_GUARD`.
 pub const ERROR_CODE_REFUSAL_GUARD: &str = "refusal_guard";
 
@@ -253,21 +251,6 @@ impl Disposition {
             o = o.str("strike_exempt", s);
         }
         o.done()
-    }
-
-    /// The input that reproduces this disposition (`normalizeWireDisposition` of its own output).
-    pub fn as_input(&self) -> DispositionInput {
-        DispositionInput {
-            action: Some(self.action.to_string()),
-            is_new: self.new,
-            device_id: self.device_id.clone(),
-            expires_at: self.expires_at.clone(),
-            source_request_id: self.source_request_id.clone(),
-            strike_count: self.strike_count.map(|n| n as f64),
-            fingerprint: self.fingerprint.clone(),
-            basis: self.basis.map(str::to_string),
-            strike_exempt: self.strike_exempt.map(str::to_string),
-        }
     }
 }
 
