@@ -4660,6 +4660,8 @@ mod pre_first_frame_failure_exits {
             "gemini-3.8-flash(bogus)",
             "gemini-3.8-flash()",
             "gemini-3.8-flash(-1)[1m]",
+            // The sender drops the parentheses, however long their content is.
+            &format!("gemini-3.8-flash({})", "x".repeat(4096)),
             "models/gemini-3.8-flash",
             "google/gemini-3.8-flash",
             "ag-gemini-3.8-flash",

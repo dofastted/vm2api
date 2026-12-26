@@ -491,17 +491,31 @@ pub struct FailoverRunner {
     config: FailoverConfig,
 }
 
+/// The account's kernel refuses longer model names. The switch is not asked about them: reading one
+/// takes it time in proportion to its length.
+const MAX_GOOGLE_MODEL_NAME: usize = 128;
+
 /// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
 /// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
 /// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
 fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) -> bool {
+    // All the switch reads of a path. Taken here so that a long path costs it nothing.
+    fn last_segment(name: &str) -> &str {
+        let name = name.trim();
+        name.split('/')
+            .rfind(|part| !part.is_empty())
+            .unwrap_or(name)
+            .trim()
+    }
     let mut name = model.to_owned();
     let mut effort: Option<String> = None;
     for _ in 0..8 {
-        let asked = match &effort {
-            Some(effort) => disabled(&format!("{name}({effort})")),
-            None => disabled(&name),
-        };
+        let segment = last_segment(&name);
+        let asked = segment.len() <= MAX_GOOGLE_MODEL_NAME
+            && match &effort {
+                Some(effort) => disabled(&format!("{segment}({effort})")),
+                None => disabled(segment),
+            };
         if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
             return true;
         }
@@ -522,8 +536,7 @@ fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) ->
             next = name[..end].trim().to_owned();
         }
         name = next;
-        // No sender's upstream takes a longer name.
-        if name.len() > 128 {
+        if last_segment(&name).len() > MAX_GOOGLE_MODEL_NAME {
             return false;
         }
     }
