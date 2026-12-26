@@ -363,14 +363,59 @@ struct LifecycleState {
     event_keys: std::collections::HashSet<String>,
 }
 
+/// A batch being written. Unless the write succeeded, dropping it (error, timeout or abort)
+/// restores it like `restoreFailedBatch`: pending structural rows win, deltas are added back,
+/// events prepended. A write cut off during its commit may have landed; rows and events are then
+/// written again without effect, only deltas would count twice.
+struct LifecycleBatch<'a> {
+    st: &'a Mutex<LifecycleState>,
+    structural: Vec<Lifecycle>,
+    deltas: Vec<LifecycleDelta>,
+    events: Vec<LifecycleEvent>,
+    written: bool,
+}
+
+impl Drop for LifecycleBatch<'_> {
+    fn drop(&mut self) {
+        if self.written {
+            return;
+        }
+        let mut st = self.st.lock();
+        for s in self.structural.drain(..) {
+            st.structural.entry(s.lifecycle_id.clone()).or_insert(s);
+        }
+        for d in self.deltas.drain(..) {
+            match st.deltas.get_mut(&d.lifecycle_id) {
+                Some(cur) => cur.absorb(&d),
+                None => {
+                    st.deltas.insert(d.lifecycle_id.clone(), d);
+                }
+            }
+        }
+        let mut restored = Vec::new();
+        for e in self.events.drain(..) {
+            if let Some(k) = &e.idempotency_key {
+                if !st.event_keys.insert(k.clone()) {
+                    continue;
+                }
+            }
+            restored.push(e);
+        }
+        restored.append(&mut st.events);
+        st.events = restored;
+    }
+}
+
 /// Credential-lifecycle write-back (`credential-lifecycle-tracker.mjs` flush): structural rows
 /// (latest wins), additive deltas (merged per lifecycle) and events (deduplicated by
-/// idempotency key) written in one transaction every 2.5 s; restored on failure exactly like
-/// `restoreFailedBatch` (pending structural rows win, deltas are added back, events prepended).
+/// idempotency key) written in one transaction every 2.5 s; an unwritten batch is restored
+/// ([`LifecycleBatch`]).
 #[derive(Clone)]
 pub struct LifecycleFlusher {
     store: Store,
     st: Arc<Mutex<LifecycleState>>,
+    /// One flush at a time: a batch restored late must not replace what a newer flush wrote.
+    flushing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LifecycleFlusher {
@@ -378,6 +423,7 @@ impl LifecycleFlusher {
         Self {
             store,
             st: Arc::default(),
+            flushing: Arc::default(),
         }
     }
 
@@ -416,53 +462,31 @@ impl LifecycleFlusher {
         (st.structural.len(), st.deltas.len(), st.events.len())
     }
 
-    /// One flush; returns `(structural, deltas, events inserted)`.
+    /// One flush; returns `(structural, deltas, events inserted)`. Cancel safe: an unwritten
+    /// batch goes back to the buffer.
     pub async fn flush(&self) -> Result<(usize, usize, u64)> {
-        let (structural, deltas, events) = {
+        let _flushing = self.flushing.lock().await;
+        let mut batch = {
             let mut st = self.st.lock();
             if st.structural.is_empty() && st.deltas.is_empty() && st.events.is_empty() {
                 return Ok((0, 0, 0));
             }
-            let s: Vec<Lifecycle> = std::mem::take(&mut st.structural).into_values().collect();
-            let d: Vec<LifecycleDelta> = std::mem::take(&mut st.deltas).into_values().collect();
-            let e: Vec<LifecycleEvent> = std::mem::take(&mut st.events);
             st.event_keys.clear();
-            (s, d, e)
+            LifecycleBatch {
+                st: &self.st,
+                structural: std::mem::take(&mut st.structural).into_values().collect(),
+                deltas: std::mem::take(&mut st.deltas).into_values().collect(),
+                events: std::mem::take(&mut st.events),
+                written: false,
+            }
         };
-        match self
+        let c = self
             .store
             .credential_lifecycles()
-            .flush_batch(&structural, &deltas, &events)
-            .await
-        {
-            Ok(c) => Ok(c.publish(self.store.cache().as_ref())),
-            Err(err) => {
-                let mut st = self.st.lock();
-                for s in structural {
-                    st.structural.entry(s.lifecycle_id.clone()).or_insert(s);
-                }
-                for d in deltas {
-                    match st.deltas.get_mut(&d.lifecycle_id) {
-                        Some(cur) => cur.absorb(&d),
-                        None => {
-                            st.deltas.insert(d.lifecycle_id.clone(), d);
-                        }
-                    }
-                }
-                let mut restored = Vec::new();
-                for e in events {
-                    if let Some(k) = &e.idempotency_key {
-                        if !st.event_keys.insert(k.clone()) {
-                            continue;
-                        }
-                    }
-                    restored.push(e);
-                }
-                restored.append(&mut st.events);
-                st.events = restored;
-                Err(err)
-            }
-        }
+            .flush_batch(&batch.structural, &batch.deltas, &batch.events)
+            .await?;
+        batch.written = true;
+        Ok(c.publish(self.store.cache().as_ref()))
     }
 
     pub fn spawn(&self, every: Duration) -> (JoinHandle<()>, watch::Sender<bool>) {
