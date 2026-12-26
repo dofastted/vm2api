@@ -500,17 +500,6 @@ impl InstallRegistry {
         v.sort_by_key(|(t, _)| *t);
         v.into_iter().map(|(_, x)| x).collect()
     }
-
-    /// `hasKernelInstallSafetyHold(projectRoot, id, watchdog)`.
-    pub fn has_safety_hold(&self, id: &str) -> bool {
-        self.safety.lock().contains_key(id)
-    }
-
-    /// `releaseKernelInstallSafetyHold` (the explicit start after an unsafe stop): drops the
-    /// safety owner and returns it so the caller releases the watchdog hold.
-    pub fn take_safety_hold(&self, id: &str) -> Option<String> {
-        self.safety.lock().remove(id)
-    }
 }
 
 /// `baseFor(root, kernel)` resolved.

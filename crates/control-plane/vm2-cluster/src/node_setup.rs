@@ -70,9 +70,6 @@ pub const NODE_CLAUDE_SETUP_PY: &str = concat!(
 pub const NODE_SETUP_RECHECK_MS: i64 = 10 * 60_000;
 /// `NODE_SETUP_INTERVAL_MS` (cli-node guard: every 60 s).
 pub const NODE_SETUP_INTERVAL_MS: i64 = 60_000;
-/// The supervisor's exec budget (`{ timeoutMs: 8000 }`).
-pub const NODE_SETUP_TIMEOUT_MS: u64 = 8000;
-
 fn str_field(v: Option<&JsValue>) -> Option<&str> {
     v.and_then(JsValue::as_str).filter(|s| !s.is_empty())
 }
