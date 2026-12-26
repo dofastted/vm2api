@@ -22,11 +22,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use vm2_crag::fetch::{Fetch, FetchError, FetchRequest, FetchResponse};
 use vm2_crag::release_kernel::{
-    CC_NODE_RELEASE_ASSET, CLI_NODE_RELEASE_ASSET, CRAG_AMD64_ASSET, CRAG_ARM64_ASSET,
-    CRAG_V2_RELEASE_ASSET, GITHUB_REPO, KERNEL_CRAG_RELEASE_ASSET, KERNEL_RELEASE_ASSET,
-    MAX_CLI_NODE_DOWNLOAD_BYTES, MAX_CRAG_V2_DOWNLOAD_BYTES, MAX_KERNEL_DOWNLOAD_BYTES,
-    github_api_headers, is_allowed_kernel_url, is_crag_archive, normalize_tag,
-    parse_crag_payload_tag, select_release_asset,
+    CC_NODE_RELEASE_ASSET, CLI_NODE_RELEASE_ASSET, CRAG_AMD64_ASSET, CRAG_ARM64_ASSET, GITHUB_REPO,
+    KERNEL_CRAG_RELEASE_ASSET, KERNEL_RELEASE_ASSET, MAX_CLI_NODE_DOWNLOAD_BYTES,
+    MAX_CRAG_V2_DOWNLOAD_BYTES, MAX_KERNEL_DOWNLOAD_BYTES, github_api_headers,
+    is_allowed_kernel_url, is_crag_archive, normalize_tag, parse_crag_payload_tag,
+    select_release_asset,
 };
 
 const META_TIMEOUT: Duration = Duration::from_millis(8000);
@@ -657,12 +657,6 @@ fn claude_dir(name: &str) -> bool {
 
 fn tar_invalid(message: &str) -> Coded {
     coded("crag_v2_archive_invalid", message)
-}
-
-/// `PackageTar`: the bounded ustar reader (no links, extensions, devices, duplicates, unknown
-/// members, setuid bits; ≤64 members, ≤768 MiB expanded).
-pub fn extract_crag_tar(tar: &[u8], root: &Path) -> R<()> {
-    extract_crag_tar_for_asset(tar, root, CRAG_V2_RELEASE_ASSET)
 }
 
 fn extract_crag_tar_for_asset(tar: &[u8], root: &Path, asset: &str) -> R<()> {

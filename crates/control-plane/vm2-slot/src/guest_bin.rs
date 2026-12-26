@@ -1,6 +1,4 @@
-//! `data/run/slot-guest-bin/` (compat point 12) — port of
-//! `ensureSlotGuestBinDir` (`vm/vm-runtime.mjs:1420-1469`) and
-//! `slotGuestBinMountArgs` (:1480-1501).
+//! Staging binaries in `data/run/slot-guest-bin/` (compat point 12).
 //!
 //! The directory is bind-mounted read-only into every slot (Docker
 //! `/usr/local/bin`, KVM runner `/opt/kin-guest/usr/local/bin`). Binaries are
@@ -9,16 +7,8 @@
 //! mount would pin the old inode. Identical files (same inode, or same size and
 //! SHA-256) are left alone; a missing source removes nothing but its own entry.
 //!
-//! Deliberate difference (WKUP/CRAGFIX 12-12, vm2-slot DIFFERENCES D22): the
-//! stage no longer carries `kin-worker`. Node still links it
-//! (vm-runtime.mjs:1464), but nothing inside a local slot runs it any more:
-//! OAuth refresh / usage / profile run inside `kin-gateway`, the in-slot
-//! `kin-worker telemetry` was retired 10-29 and is only ever killed
-//! (`RETIRE_LEGACY_TELEMETRY`), vm2d runs `kin-oauth-auth` on the controller
-//! only, and the guest's kin-guest-setup / units never name it. A leftover
-//! `kin-worker` entry is removed ([`RETIRED_GUEST_BINS`]). Images no longer
-//! ship `kin-worker`; a rollback to an older release brings its own and links
-//! it back on its next control start.
+//! OAuth runs inside `kin-gateway`. Remove only the staged copy of the retired
+//! `kin-worker` on upgrade. Older images restage their own binary on rollback.
 
 use std::fs;
 use std::io::Read as _;
@@ -28,9 +18,6 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::jscompat_local::path as jspath;
-
-/// Names inside the staging directory.
-pub const GUEST_BINS: [&str; 2] = ["kin-kernel", "kin-oauth-auth"];
 
 /// Entries an older control plane staged that no slot uses any more; removed from the stage
 /// (only these names, only regular files or symlinks — never a directory, never anything else).
@@ -126,8 +113,8 @@ pub fn ensure_slot_guest_bin_dir(
     Ok(dir)
 }
 
-/// Remove [`RETIRED_GUEST_BINS`] from an existing stage (vm2d runs it once at start, the analogue
-/// of Node's `refreshSlotGuestBinDir` on control start). A missing stage is left missing.
+/// Remove [`RETIRED_GUEST_BINS`] at gateway startup and when staging binaries.
+/// A missing stage is left missing.
 /// Returns the names removed.
 pub fn prune_retired_guest_bins(dir: &str) -> std::io::Result<Vec<&'static str>> {
     let mut removed = Vec::new();
@@ -146,9 +133,4 @@ pub fn prune_retired_guest_bins(dir: &str) -> std::io::Result<Vec<&'static str>>
         }
     }
     Ok(removed)
-}
-
-/// `-v <host stage>:<guestBinDir>:ro`.
-pub fn guest_bin_mount_args(host_stage_dir: &str, guest_bin_dir: &str) -> Vec<String> {
-    vec!["-v".into(), format!("{host_stage_dir}:{guest_bin_dir}:ro")]
 }

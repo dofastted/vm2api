@@ -1192,7 +1192,6 @@ pub struct PanelInputs<'a> {
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
-    pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
 }
 
@@ -1438,7 +1437,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         gemini_host: gemini_inventory,
         kernel_sync: ksync.clone(),
         on_change: i.on_resync.clone(),
-        http_client: i.http_client.clone(),
     });
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),

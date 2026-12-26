@@ -1,7 +1,7 @@
 //! Judge usage telemetry (jev-usage.mjs): one row per HTTP attempt, no body, key, URL or provider
 //! error text. [`normalize_jev_usage`] builds the `jev_usage_events` row exactly like
-//! `normalizeJevUsage`; [`JevUsageSink`] is where rows go (the store layer persists them, see
-//! [`super::usage_pg`]); [`MemoryUsageSink`] keeps rows and Node's totals in memory for tests.
+//! `normalizeJevUsage`. The gateway persists rows through `vm2_gate::usage_sink::StoreUsageSink`.
+//! [`MemoryUsageSink`] keeps rows and totals in memory for tests.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

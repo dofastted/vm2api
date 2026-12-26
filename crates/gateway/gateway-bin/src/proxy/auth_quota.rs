@@ -14,6 +14,7 @@ use gateway_store::{
     ApiKeyAuthRecord, AuthStore, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
     QuotaCheckVerdict, RpmCheckResult, RpmReservation, StoreError, check_api_key_quota,
 };
+use gateway_upstream::CodexRealtimeLookupResult;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -356,9 +357,79 @@ pub(crate) async fn authenticate_and_peek_quota(
         None,
         operation,
         None,
+        None,
     )
     .await
     .map(|(rec, _, _)| rec)
+}
+
+/// Admits a request that steers the open Live call `call_id`. The call was paid for when it
+/// started, so its own key may still join it and hang up after that used up the quota. Every other
+/// check stays, and so does the quota for any call this key did not start.
+pub(crate) async fn authenticate_call_control(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    call_id: &str,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        false,
+        None,
+        None,
+        KeyOperation::Other,
+        None,
+        Some(PaidWork::Call(call_id)),
+    )
+    .await
+    .map(|(rec, _, _)| rec)
+}
+
+/// What a key that used up its quota may still be let in for.
+#[derive(Clone, Copy)]
+pub(crate) enum PaidWork<'a> {
+    /// Steering this Live call, if the key started it.
+    Call(&'a str),
+    /// Only the body tells. The caller must ask [`used_up_refusal`] once it has read that.
+    Unread,
+}
+
+/// The refusal [`PaidWork::Unread`] put off.
+pub(crate) fn used_up_refusal(api_key: &ApiKeyAuthRecord, proto: WireProtocol) -> Option<Response> {
+    let now_ms = current_time_ms();
+    quota_refusal(proto, check_api_key_quota(api_key, now_ms), now_ms)
+}
+
+/// The quota verdict on a key that is let in for work it already paid for. A used-up key is
+/// reported as such before its expiry is looked at, so that is checked here.
+fn paid_work_verdict(
+    api_key: &ApiKeyAuthRecord,
+    verdict: QuotaCheckVerdict,
+    now_ms: u64,
+) -> QuotaCheckVerdict {
+    match verdict {
+        QuotaCheckVerdict::RequestsQuotaExhausted { .. }
+        | QuotaCheckVerdict::UsdQuotaExhausted { .. }
+        | QuotaCheckVerdict::WindowExceeded { .. } => {
+            if api_key.is_expired(now_ms) {
+                QuotaCheckVerdict::Expired {
+                    expires_at: api_key
+                        .effective_expires_at()
+                        .unwrap_or_default()
+                        .to_owned(),
+                }
+            } else {
+                QuotaCheckVerdict::Allowed
+            }
+        }
+        other => other,
+    }
 }
 
 pub(crate) async fn rollback_rpm_bounded(
@@ -446,6 +517,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         None,
         KeyOperation::Other,
         None,
+        None,
     )
     .await
     .map(|(key, rpm, _)| (key, rpm))
@@ -462,6 +534,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
     consume_rpm: bool,
     deadline: tokio::time::Instant,
     timeout_msg: String,
+    paid_work: Option<PaidWork<'_>>,
 ) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
     authenticate_and_gate_quota_inner(
         dp,
@@ -474,9 +547,53 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         None,
         KeyOperation::Other,
         None,
+        paid_work,
     )
     .await
     .map(|(key, rpm, _)| (key, rpm))
+}
+
+/// `None` when the key may go on.
+fn quota_refusal(proto: WireProtocol, verdict: QuotaCheckVerdict, now_ms: u64) -> Option<Response> {
+    let (status, code, message) = match verdict {
+        QuotaCheckVerdict::Allowed => return None,
+        QuotaCheckVerdict::StatusDisabled { status } => (
+            403,
+            "api_key_disabled",
+            format!("API key status is {status}"),
+        ),
+        QuotaCheckVerdict::Expired { expires_at } => (
+            403,
+            "api_key_expired",
+            format!("API key expired at {expires_at}"),
+        ),
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => (
+            429,
+            "api_key_quota_exhausted",
+            format!("API key request quota exhausted ({used}/{limit})"),
+        ),
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            (429, "quota_exhausted", "API key quota exhausted".to_owned())
+        }
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Some(resp);
+        }
+    };
+    Some(localized_error_response(proto, status, code, message))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +608,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
     ingress: Option<&str>,
+    paid_work: Option<PaidWork<'_>>,
 ) -> Result<
     (
         ApiKeyAuthRecord,
@@ -614,57 +732,23 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     }
 
     let now_ms = current_time_ms();
-    match check_api_key_quota(&api_key, now_ms) {
-        QuotaCheckVerdict::Allowed => {}
-        QuotaCheckVerdict::StatusDisabled { status } => {
-            return Err(localized_error_response(
-                proto,
-                403,
-                "api_key_disabled",
-                format!("API key status is {status}"),
-            ));
+    let mut verdict = check_api_key_quota(&api_key, now_ms);
+    if verdict != QuotaCheckVerdict::Allowed
+        && let Some(work) = paid_work
+        && match work {
+            PaidWork::Call(call_id) => matches!(
+                dp.failover
+                    .codex_realtime_registry()
+                    .lookup_checked(call_id, &api_key.id),
+                CodexRealtimeLookupResult::Owned(_)
+            ),
+            PaidWork::Unread => true,
         }
-        QuotaCheckVerdict::Expired { expires_at } => {
-            return Err(localized_error_response(
-                proto,
-                403,
-                "api_key_expired",
-                format!("API key expired at {expires_at}"),
-            ));
-        }
-        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
-            return Err(localized_error_response(
-                proto,
-                429,
-                "api_key_quota_exhausted",
-                format!("API key request quota exhausted ({used}/{limit})"),
-            ));
-        }
-        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
-            return Err(localized_error_response(
-                proto,
-                429,
-                "quota_exhausted",
-                "API key quota exhausted",
-            ));
-        }
-        QuotaCheckVerdict::WindowExceeded {
-            window,
-            reset_at_ms,
-            ..
-        } => {
-            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
-            let mut resp = localized_error_response(
-                proto,
-                429,
-                "rate_limit_exceeded",
-                format!("API key {window} spend limit exceeded"),
-            );
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
-            }
-            return Err(resp);
-        }
+    {
+        verdict = paid_work_verdict(&api_key, verdict, now_ms);
+    }
+    if let Some(resp) = quota_refusal(proto, verdict, now_ms) {
+        return Err(resp);
     }
 
     if let Some(request_id) = ingress {

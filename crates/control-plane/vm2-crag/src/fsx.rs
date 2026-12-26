@@ -132,11 +132,6 @@ pub fn decode_utf8_fatal(bytes: &[u8]) -> Option<String> {
     Some(s.strip_prefix('\u{feff}').unwrap_or(s).to_string())
 }
 
-/// Same, keeping the BOM (`ignoreBOM: true`).
-pub fn decode_utf8_fatal_keep_bom(bytes: &[u8]) -> Option<String> {
-    std::str::from_utf8(bytes).ok().map(str::to_string)
-}
-
 /// `sync(dir)`: open the directory without following a symlink and fsync it.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     let f = std::fs::OpenOptions::new()

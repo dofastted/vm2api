@@ -350,6 +350,7 @@ fn image_bridge_mime_for_format(format: Option<&str>) -> &'static str {
     match format.unwrap_or("png").trim().to_ascii_lowercase().as_str() {
         "jpeg" | "jpg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         _ => "image/png",
     }
 }
@@ -364,6 +365,9 @@ fn image_bridge_output_format_from_mime(
         }
         if m == "image/webp" {
             return Some("webp".to_owned());
+        }
+        if m == "image/gif" {
+            return Some("gif".to_owned());
         }
         if m == "image/png" {
             return Some("png".to_owned());
@@ -664,35 +668,4 @@ pub(crate) fn render_image_model_answer(
     m.insert("response".to_owned(), response);
     emit("response.completed", m);
     Ok(ImageBridgeRendered::Sse(sse))
-}
-
-/// 1:1 port of `imageModelStreamError` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
-#[allow(dead_code)]
-pub(crate) fn render_image_model_stream_error(proto: WireProtocol, payload: &Value) -> String {
-    let err = payload.get("error").and_then(Value::as_object);
-    let err_type = err
-        .and_then(|e| e.get("type"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("api_error");
-    let code = err
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("upstream_error");
-    let message = err
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Image generation failed");
-    if proto == WireProtocol::OpenAiChat {
-        return format!(
-            "data: {}\n\n",
-            json!({ "error": { "type": err_type, "code": code, "message": message } })
-        );
-    }
-    format!(
-        "event: error\ndata: {}\n\n",
-        json!({ "type": "error", "code": code, "message": message, "param": null })
-    )
 }

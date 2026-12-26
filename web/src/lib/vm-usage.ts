@@ -251,7 +251,7 @@ export function vmWeekOutcome(
   }
 }
 
-/** 5h / 7d 窗口的官方调用费用合计。用量行有字段时优先，否则用槽位快照。 */
+/** 5h / 7d 窗口的实扣合计。用量行有字段时优先，否则用槽位快照。 */
 export function vmWindowCosts(
   vm: Vm,
   accounts?: UsageAccountRow[]
@@ -280,7 +280,9 @@ function hasLifecycleUsage(
 ): boolean {
   if (!lc) return false
   return (
-    num(lc.requests) > 0 || num(lc.total_cost) > 0 || num(lc.total_tokens) > 0
+    num(lc.requests) > 0 ||
+    num(lc.actual_cost ?? lc.total_cost) > 0 ||
+    num(lc.total_tokens) > 0
   )
 }
 
@@ -291,7 +293,10 @@ function shouldUseLifecycleTotals(vm: Vm): boolean {
 
 export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
   if (shouldUseLifecycleTotals(vm)) {
-    return num(vm.credential_lifecycle?.total_cost)
+    return num(
+      vm.credential_lifecycle?.actual_cost ??
+        vm.credential_lifecycle?.total_cost
+    )
   }
   if (vm.lifetime_usage) return num(vm.lifetime_usage.cost)
   return Math.max(
@@ -371,6 +376,9 @@ export function credentialLifecycleTooltip(
 ): string {
   if (!lc) return '凭证累计'
   const parts: string[] = ['凭证全生命周期统计']
+  if (lc.usage_source === 'retained_logs') {
+    parts.push('含保留日志补算，已清理的历史可能未计入')
+  }
   if (lc.loaded_at) parts.push(`加载于 ${fmtExpiresAt(lc.loaded_at)}`)
   if (lc.active_ms != null && lc.active_ms >= 0) {
     parts.push(`活跃 ${formatLifecycleDuration(lc.active_ms)}`)
@@ -384,14 +392,14 @@ export function credentialLifecycleTooltip(
     parts.push('0 请求')
   }
   parts.push(`${fmtNum(num(lc.total_tokens))} tok`)
-  parts.push(fmtUsd(num(lc.total_cost), 2))
+  parts.push(fmtUsd(num(lc.actual_cost ?? lc.total_cost), 2))
   return parts.join(' · ')
 }
 
 export function vmLifetimeCostTooltip(vm: Vm): string {
   return vm.credential_lifecycle
     ? credentialLifecycleTooltip(vm.credential_lifecycle)
-    : '单凭证全生命周期总消耗（按官方 API 列表价估算）'
+    : '单凭证全生命周期累计实扣'
 }
 
 export type VmLedgerRow = {
@@ -442,7 +450,7 @@ export const ESTIMATE_STATUS_ZH: Record<WindowEstimate['status'], string> = {
   unpriced: '窗口内有未定价请求',
 }
 
-const ESTIMATE_CAVEAT = '按官方价估算；账号在网关外使用会偏低'
+const ESTIMATE_CAVEAT = '按网关实扣估算，未计入网关外用量'
 
 export function estimateTooltip(
   est: WindowEstimate | null | undefined
@@ -502,7 +510,7 @@ export function fmtWindowSpan(start: string, end: string): string {
   return `${day(a)} ${clock(a)} – ${tail}`
 }
 
-/** 上个窗口一行说明：起止 · 官方价花费 · 请求数。 */
+/** 上个窗口一行说明：起止 · 实扣 · 请求数。 */
 export function closedWindowHint(w: VmClosedWindow): string {
   return [
     fmtWindowSpan(w.start, w.end),

@@ -180,13 +180,14 @@ export const POOLS_BACKEND_NOT_READY =
   '分组池后端未就绪（/api/panel/pools 返回 404）'
 
 export async function listSchedulerPools(
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  refresh = false
 ): Promise<SchedulerPool[]> {
   try {
     const res = await api<
       | { pools?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
       | Record<string, unknown>[]
-    >('/api/panel/pools', { signal })
+    >(`/api/panel/pools${refresh ? '?refresh=1' : ''}`, { signal })
     const rawList = Array.isArray(res) ? res : (res?.pools ?? res?.items ?? [])
     return rawList.map(normalizePool)
   } catch (err) {

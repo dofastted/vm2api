@@ -25,14 +25,12 @@ use std::time::Duration;
 pub use gateway_store::cache::PG_NOTIFY_CHANNEL as NOTIFY_CHANNEL;
 
 // Node logical key prefixes (src/lib/cache/entity-cache.mjs, api-key-cache.mjs, index.mjs).
-pub const ENTITY_PREFIX: &str = "entity:";
 pub const USER_PREFIX: &str = "entity:user:";
 pub const USER_ID_PREFIX: &str = "entity:user:id:";
 pub const USER_NAME_PREFIX: &str = "entity:user:name:";
 pub const GROUP_PREFIX: &str = "entity:group:";
 pub const GROUP_RATE_PREFIX: &str = "entity:group:rate:";
 pub const SETTING_PREFIX: &str = "entity:setting:";
-pub const POOL_PREFIX: &str = "entity:pool:";
 /// Rust-only: `vm_pools.claude_client_policy` (Node read it uncached on every request).
 pub const POOL_POLICY_PREFIX: &str = "entity:pool:client_policy:";
 pub const APIKEY_PREFIX: &str = "apikey:";
@@ -47,6 +45,11 @@ pub const USER_TTL_MS: i64 = 15_000;
 pub const GROUP_TTL_MS: i64 = 30_000;
 pub const POOL_TTL_MS: i64 = 15_000;
 pub const API_KEY_NEG_TTL_MS: i64 = 30_000;
+
+/// Usage a Codex lifecycle misses on its own row. New usage counts on the row itself, so a stale
+/// entry only delays the recovered part.
+pub const LIFECYCLE_RECOVERY_PREFIX: &str = "lifecycle:recovery:";
+pub const LIFECYCLE_RECOVERY_TTL_MS: i64 = 60_000;
 
 /// `_applyJitter(ttl, 0, true)`: ±10 %, never below 500 ms.
 pub fn apply_jitter(ttl_ms: i64) -> i64 {
@@ -531,31 +534,6 @@ impl vm2_core::InvalidationSink for CacheHub {
             keys: inv.keys.clone(),
             prefixes: inv.prefixes.clone(),
         });
-    }
-}
-
-impl CacheHub {
-    /// Start the NOTIFY bridge: publish local invalidations through the shared pool and listen on
-    /// one dedicated LISTEN connection to `database_url` (gateway-store listener: heartbeat,
-    /// backoff, full purge on reconnect). Send `true` on the returned channel to stop listening.
-    pub fn start_notify_bridge(
-        self: &Arc<Self>,
-        db: &crate::pool::Db,
-        database_url: String,
-    ) -> (
-        tokio::task::JoinHandle<()>,
-        tokio::sync::watch::Sender<bool>,
-    ) {
-        *self.publish_to.write() = Some(db.pool(crate::pool::PoolRole::Write).clone());
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle =
-            gateway_store::cache::spawn_pg_notify_listener(database_url, self.gw.clone(), rx);
-        (handle, tx)
-    }
-
-    /// Stop publishing to peers (the listener is stopped through its watch channel).
-    pub fn stop_publishing(&self) {
-        *self.publish_to.write() = None;
     }
 }
 

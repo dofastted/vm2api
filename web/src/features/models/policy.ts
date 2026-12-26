@@ -1,4 +1,5 @@
 export type ModelPlatform = 'anthropic' | 'openai' | 'google'
+export type CatalogTab = ModelPlatform | 'api'
 export type Pass1mMode = 'true' | 'false' | 'inherit'
 export type BetaFilter = 'all' | 'pass' | 'strip' | 'inherit'
 export type CatalogMode =
@@ -135,6 +136,121 @@ export type PolicyPayload = {
   available?: string[]
   image_tools?: ImageToolModel[]
   synced?: number
+}
+
+/** Extended pricing map entry carrying optional OAuth multiplier from billing-models. */
+export type ExtendedPolicyPrice = {
+  id: string
+  source: import('@/types/panel-pricing').PriceSource
+  effective: import('@/types/panel-pricing').Price
+  oauth_multiplier?: number | null
+}
+
+/** API channel model row from `GET /api/panel/api-endpoints?view=models`. */
+export type ApiModelPricing = {
+  id: string
+  platform: string
+  source: import('@/types/panel-pricing').PriceSource
+  effective: import('@/types/panel-pricing').Price
+}
+
+export type ApiModelViewEntry = {
+  name: string
+  alias?: string
+  pricing?: ApiModelPricing | null
+}
+
+export type ApiChannelView = {
+  id: string
+  name?: string
+  protocol?: string
+  prefix?: string
+  disabled?: boolean
+  /** Returned by `?view=models`: enabled + at least one usable non-cooling key. */
+  available?: boolean
+  models?: ApiModelViewEntry[]
+}
+
+export type ApiChannelsViewPayload = {
+  items?: ApiChannelView[]
+}
+
+export type FlattenedApiModel = {
+  key: string
+  channelId: string
+  channelName: string
+  protocol: string
+  prefix: string
+  channelDisabled: boolean
+  available?: boolean
+  name: string
+  publicId: string
+  alias: string
+  pricing: ApiModelPricing | null
+}
+
+const API_PROTOCOL_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+}
+
+export function protocolLabel(protocol: string | undefined): string {
+  const key = String(protocol || '').toLowerCase()
+  return API_PROTOCOL_LABELS[key] || protocol || '自定义'
+}
+
+export function flattenApiModels(
+  items: ApiChannelView[] | undefined
+): FlattenedApiModel[] {
+  const out: FlattenedApiModel[] = []
+  for (const ch of items || []) {
+    const channelId = ch.id || ''
+    const channelName = ch.name?.trim() || channelId || '未命名渠道'
+    const protocol = String(ch.protocol || 'openai').toLowerCase()
+    const prefix = String(ch.prefix || '').trim()
+    const channelDisabled = Boolean(ch.disabled)
+    const available =
+      typeof ch.available === 'boolean' ? ch.available : undefined
+    for (const m of ch.models || []) {
+      const name = String(m.name || '').trim()
+      if (!name) continue
+      const alias = String(m.alias || '').trim() || name
+      const publicId = prefix ? `${prefix}/${alias}` : alias
+      out.push({
+        key: `${channelId}::${alias}::${name}`,
+        channelId,
+        channelName,
+        protocol,
+        prefix,
+        channelDisabled,
+        available,
+        name,
+        publicId,
+        alias,
+        pricing: m.pricing ?? null,
+      })
+    }
+  }
+  return out
+}
+
+/** Use backend `available` directly; do not infer availability when absent. */
+export function apiModelStatus(row: FlattenedApiModel): {
+  label: string
+  live: boolean
+  variant: 'default' | 'secondary' | 'outline'
+} {
+  if (row.channelDisabled) {
+    return { label: '停用', live: false, variant: 'outline' }
+  }
+  if (row.available === true) {
+    return { label: '对外', live: true, variant: 'default' }
+  }
+  if (row.available === false) {
+    return { label: '不可用', live: false, variant: 'secondary' }
+  }
+  return { label: '未上报', live: false, variant: 'secondary' }
 }
 
 const DEFAULT_WHITELIST = ['claude-sonnet-5', 'claude-sonnet-5-*']
@@ -286,10 +402,13 @@ export function filterModels(
   pol: ModelPolicy,
   q: string,
   family: string,
-  beta: BetaFilter
+  beta: BetaFilter,
+  onlyLive = false,
+  effectiveIds?: Set<string>
 ): ModelEntry[] {
   const needle = q.trim().toLowerCase()
   return all.filter((m) => {
+    if (onlyLive && effectiveIds && !effectiveIds.has(m.id)) return false
     if (family !== 'all' && String(m.family || '').toLowerCase() !== family) {
       return false
     }
@@ -312,14 +431,12 @@ export function familyOptions(all: ModelEntry[]): string[] {
 
 export function policyStats(
   all: ModelEntry[],
-  pol: ModelPolicy,
   effectiveIds: Set<string>
-): { configured: number; enabled: number; live: number; pass1m: number } {
+): { configured: number; enabled: number; live: number } {
   return {
     configured: all.length,
     enabled: all.filter((m) => m.enabled !== false).length,
     live: effectiveIds.size,
-    pass1m: all.filter((m) => passContext1mEffective(m, pol)).length,
   }
 }
 

@@ -4678,7 +4678,10 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         routing: json!({
             "codex": {
                 "upstream_transport": "http",
-                "client_features": { "enabled": true }
+                "client_features": { "enabled": true },
+                // Both off in the first variant and both on in the second.
+                "workspace_privacy": { "enabled": truncate_first },
+                "session_isolation_by_key": truncate_first
             }
         }),
         vms: vec![gateway_store::VmRuntimeRecord {
@@ -4714,6 +4717,11 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         Arc::new(crate::api_direct::ApiDirectClient::default()),
     )));
 
+    let workspaces = json!({"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }});
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
         "x-openai-internal-codex-responses-lite",
@@ -4728,9 +4736,11 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     );
     hdrs.insert(
         "x-codex-turn-metadata",
-        format!(r#"{{"installation_id":"{down_uuid}","cwd":"/中文路径"}}"#)
-            .parse()
-            .unwrap(),
+        format!(
+            r#"{{"installation_id":"{down_uuid}","session_id":"caller-session","cwd":"/\u4e2d\u6587","workspaces":{workspaces}}}"#
+        )
+        .parse()
+        .unwrap(),
     );
 
     let req_body = serde_json::to_vec(&json!({
@@ -4743,6 +4753,9 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
         "parallel_tool_calls": true,
         "client_metadata": {
             "x-codex-installation-id": down_uuid,
+            "x-codex-turn-metadata": json!({
+                "session_id": "caller-session", "workspaces": workspaces
+            }).to_string(),
             "x-openai-subagent": "review"
         },
         "input": [
@@ -4866,6 +4879,30 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     assert!(tm_hdr.is_ascii());
     assert!(tm_hdr.contains(slot_uuid));
     assert!(!tm_hdr.contains(down_uuid));
+    // `codex.workspace_privacy` and `codex.session_isolation_by_key` on the real wire, on every
+    // attempt. The checks above show the body is still the native one with both switched on.
+    let scoped = gateway_platform::codex_oauth::CodexKeyScope::from_routing(
+        &json!({"codex": {"session_isolation_by_key": true}}),
+        "ak-astra",
+    )
+    .unwrap()
+    .id("caller-session");
+    for (body, headers) in caps.iter().take(if truncate_first { 2 } else { 1 }) {
+        let nested = body["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap();
+        for turn in [nested, headers["x-codex-turn-metadata"].as_str()] {
+            let turn: Value = serde_json::from_str(turn).unwrap();
+            assert_eq!(turn["installation_id"], slot_uuid);
+            if truncate_first {
+                assert!(turn.get("workspaces").is_none(), "{turn}");
+                assert_eq!(turn["session_id"], scoped);
+            } else {
+                assert_eq!(turn["session_id"], "caller-session");
+                assert_eq!(turn["workspaces"], workspaces);
+            }
+        }
+    }
 
     srv.abort();
 }

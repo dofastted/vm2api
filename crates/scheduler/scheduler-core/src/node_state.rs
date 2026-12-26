@@ -1279,7 +1279,18 @@ impl NodeMutable {
                 .temp_unschedulable_reason
                 .as_ref()
                 .and_then(|o| o.as_deref());
+            // A kernel-local park protects itself only while it runs, and yields to a real park.
+            let kernel_park_yields = self.temp_unschedulable_reason.as_deref()
+                == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                && (self
+                    .temp_unschedulable_until_ms
+                    .is_some_and(|until| until <= now_ms)
+                    || matches!(
+                        upd.temp_unschedulable_until_ms,
+                        Some(Some(until)) if until > now_ms
+                    ));
             let existing_is_quota_park = self.temp_unschedulable_until_ms.is_some()
+                && !kernel_park_yields
                 && is_quota_park_reason(self.temp_unschedulable_reason.as_deref());
             !is_quota_park_reason(incoming_reason) && !existing_is_quota_park
         } else {

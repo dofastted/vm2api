@@ -92,6 +92,7 @@ export function ImportPage() {
             <QueryGate
               loading={dash.isLoading}
               error={dash.error}
+              onRetry={() => void dash.refetch()}
               skeleton={
                 <SectionSkeleton
                   titleWidth='w-28'

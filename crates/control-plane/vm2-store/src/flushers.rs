@@ -13,7 +13,7 @@
 
 use crate::Store;
 use crate::error::Result;
-use crate::repos::accounts::{ALLOC_TRIM_EVERY, AllocationInput, WindowUpdate};
+use crate::repos::accounts::{ALLOC_TRIM_EVERY, AllocationInput, PendingAllocation, WindowUpdate};
 use crate::repos::credential_lifecycles::{Lifecycle, LifecycleDelta, LifecycleEvent};
 use crate::repos::jev_usage::{JevTotals, JevUsageEvent};
 use crate::time::shanghai_usage_day;
@@ -55,8 +55,36 @@ where
 struct QuotaState {
     accounts: BTreeMap<String, Map<String, Value>>,
     windows: BTreeMap<String, WindowUpdate>,
-    allocs: VecDeque<(String, AllocationInput)>,
+    allocs: VecDeque<PendingAllocation>,
     insert_counts: HashMap<String, u32>,
+}
+
+/// A timeout or leader change can drop the write future without returning a PG error.
+struct QuotaBatch<'a> {
+    st: &'a Mutex<QuotaState>,
+    accounts: BTreeMap<String, Map<String, Value>>,
+    windows: BTreeMap<String, WindowUpdate>,
+    allocs: Vec<PendingAllocation>,
+    written: bool,
+}
+
+impl Drop for QuotaBatch<'_> {
+    fn drop(&mut self) {
+        if self.written {
+            return;
+        }
+        let mut st = self.st.lock();
+        for (id, a) in std::mem::take(&mut self.accounts) {
+            st.accounts.entry(id).or_insert(a);
+        }
+        for (id, w) in std::mem::take(&mut self.windows) {
+            st.windows.entry(id).or_insert(w);
+        }
+        let room = MAX_PENDING_ALLOCS.saturating_sub(st.allocs.len());
+        for a in self.allocs.drain(..).rev().take(room) {
+            st.allocs.push_front(a);
+        }
+    }
 }
 
 /// Quota write-back for `accounts` / `account_allocations` (`AccountQuota.flushQuota`): the
@@ -66,6 +94,8 @@ struct QuotaState {
 pub struct QuotaFlusher {
     store: Store,
     st: Arc<Mutex<QuotaState>>,
+    /// A final drain must see the cancelled job's batch before taking newer rows.
+    flushing: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// `MAX_PENDING_ALLOCS` (account-quota.mjs:88).
@@ -76,6 +106,7 @@ impl QuotaFlusher {
         Self {
             store,
             st: Arc::default(),
+            flushing: Arc::default(),
         }
     }
 
@@ -97,7 +128,11 @@ impl QuotaFlusher {
         if st.allocs.len() >= MAX_PENDING_ALLOCS {
             st.allocs.pop_front();
         }
-        st.allocs.push_back((account_id.to_string(), alloc));
+        st.allocs.push_back(PendingAllocation {
+            account_id: account_id.to_string(),
+            sample: alloc,
+            id: None,
+        });
     }
 
     pub fn pending(&self) -> (usize, usize, usize) {
@@ -107,23 +142,24 @@ impl QuotaFlusher {
 
     /// `flushQuota()`: up to 16 rounds; on failure the batch is restored (newer entries win).
     pub async fn flush(&self) -> Result<(usize, usize, usize)> {
+        let _flushing = self.flushing.lock().await;
         let repo = self.store.accounts();
         let mut totals = (0, 0, 0);
         for _ in 0..16 {
-            let (accounts, windows, allocs, trim) = {
+            let mut trim = Vec::new();
+            let mut counts = HashMap::new();
+            let mut batch = {
                 let mut st = self.st.lock();
                 if st.accounts.is_empty() && st.windows.is_empty() && st.allocs.is_empty() {
                     break;
                 }
-                let accounts: Vec<(String, Map<String, Value>)> =
-                    std::mem::take(&mut st.accounts).into_iter().collect();
-                let windows: Vec<(String, WindowUpdate)> =
-                    std::mem::take(&mut st.windows).into_iter().collect();
                 let n = st.allocs.len().min(500);
-                let allocs: Vec<(String, AllocationInput)> = st.allocs.drain(..n).collect();
-                let mut trim: Vec<String> = Vec::new();
-                for (id, _) in &allocs {
-                    let c = st.insert_counts.entry(id.clone()).or_insert(0);
+                let allocs: Vec<_> = st.allocs.drain(..n).collect();
+                for a in &allocs {
+                    let id = &a.account_id;
+                    let c = counts
+                        .entry(id.clone())
+                        .or_insert_with(|| st.insert_counts.get(id).copied().unwrap_or(0));
                     *c += 1;
                     if *c >= ALLOC_TRIM_EVERY {
                         *c = 0;
@@ -132,36 +168,21 @@ impl QuotaFlusher {
                         }
                     }
                 }
-                (accounts, windows, allocs, trim)
+                QuotaBatch {
+                    st: &self.st,
+                    accounts: std::mem::take(&mut st.accounts),
+                    windows: std::mem::take(&mut st.windows),
+                    allocs,
+                    written: false,
+                }
             };
-            let acc_rows: Vec<Map<String, Value>> =
-                accounts.iter().map(|(_, a)| a.clone()).collect();
-            let win_rows: Vec<WindowUpdate> = windows.iter().map(|(_, w)| w.clone()).collect();
-            match repo
-                .apply_quota_batch(&acc_rows, &win_rows, &allocs, &trim)
-                .await
-            {
-                Ok(()) => {
-                    totals.0 += acc_rows.len();
-                    totals.1 += win_rows.len();
-                    totals.2 += allocs.len();
-                }
-                Err(e) => {
-                    let mut st = self.st.lock();
-                    for (id, a) in accounts {
-                        st.accounts.entry(id).or_insert(a);
-                    }
-                    for (id, w) in windows {
-                        st.windows.entry(id).or_insert(w);
-                    }
-                    let room = MAX_PENDING_ALLOCS.saturating_sub(st.allocs.len());
-                    let skip = allocs.len().saturating_sub(room);
-                    for a in allocs.into_iter().skip(skip).rev() {
-                        st.allocs.push_front(a);
-                    }
-                    return Err(e);
-                }
-            }
+            repo.apply_quota_batch(&batch.accounts, &batch.windows, &mut batch.allocs, &trim)
+                .await?;
+            batch.written = true;
+            self.st.lock().insert_counts.extend(counts);
+            totals.0 += batch.accounts.len();
+            totals.1 += batch.windows.len();
+            totals.2 += batch.allocs.len();
         }
         Ok(totals)
     }
@@ -363,14 +384,59 @@ struct LifecycleState {
     event_keys: std::collections::HashSet<String>,
 }
 
+/// A batch being written. Unless the write succeeded, dropping it (error, timeout or abort)
+/// restores it like `restoreFailedBatch`: pending structural rows win, deltas are added back,
+/// events prepended. A write cut off during its commit may have landed; rows and events are then
+/// written again without effect, only deltas would count twice.
+struct LifecycleBatch<'a> {
+    st: &'a Mutex<LifecycleState>,
+    structural: Vec<Lifecycle>,
+    deltas: Vec<LifecycleDelta>,
+    events: Vec<LifecycleEvent>,
+    written: bool,
+}
+
+impl Drop for LifecycleBatch<'_> {
+    fn drop(&mut self) {
+        if self.written {
+            return;
+        }
+        let mut st = self.st.lock();
+        for s in self.structural.drain(..) {
+            st.structural.entry(s.lifecycle_id.clone()).or_insert(s);
+        }
+        for d in self.deltas.drain(..) {
+            match st.deltas.get_mut(&d.lifecycle_id) {
+                Some(cur) => cur.absorb(&d),
+                None => {
+                    st.deltas.insert(d.lifecycle_id.clone(), d);
+                }
+            }
+        }
+        let mut restored = Vec::new();
+        for e in self.events.drain(..) {
+            if let Some(k) = &e.idempotency_key {
+                if !st.event_keys.insert(k.clone()) {
+                    continue;
+                }
+            }
+            restored.push(e);
+        }
+        restored.append(&mut st.events);
+        st.events = restored;
+    }
+}
+
 /// Credential-lifecycle write-back (`credential-lifecycle-tracker.mjs` flush): structural rows
 /// (latest wins), additive deltas (merged per lifecycle) and events (deduplicated by
-/// idempotency key) written in one transaction every 2.5 s; restored on failure exactly like
-/// `restoreFailedBatch` (pending structural rows win, deltas are added back, events prepended).
+/// idempotency key) written in one transaction every 2.5 s; an unwritten batch is restored
+/// ([`LifecycleBatch`]).
 #[derive(Clone)]
 pub struct LifecycleFlusher {
     store: Store,
     st: Arc<Mutex<LifecycleState>>,
+    /// One flush at a time: a batch restored late must not replace what a newer flush wrote.
+    flushing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LifecycleFlusher {
@@ -378,6 +444,7 @@ impl LifecycleFlusher {
         Self {
             store,
             st: Arc::default(),
+            flushing: Arc::default(),
         }
     }
 
@@ -416,53 +483,31 @@ impl LifecycleFlusher {
         (st.structural.len(), st.deltas.len(), st.events.len())
     }
 
-    /// One flush; returns `(structural, deltas, events inserted)`.
+    /// One flush; returns `(structural, deltas, events inserted)`. Cancel safe: an unwritten
+    /// batch goes back to the buffer.
     pub async fn flush(&self) -> Result<(usize, usize, u64)> {
-        let (structural, deltas, events) = {
+        let _flushing = self.flushing.lock().await;
+        let mut batch = {
             let mut st = self.st.lock();
             if st.structural.is_empty() && st.deltas.is_empty() && st.events.is_empty() {
                 return Ok((0, 0, 0));
             }
-            let s: Vec<Lifecycle> = std::mem::take(&mut st.structural).into_values().collect();
-            let d: Vec<LifecycleDelta> = std::mem::take(&mut st.deltas).into_values().collect();
-            let e: Vec<LifecycleEvent> = std::mem::take(&mut st.events);
             st.event_keys.clear();
-            (s, d, e)
+            LifecycleBatch {
+                st: &self.st,
+                structural: std::mem::take(&mut st.structural).into_values().collect(),
+                deltas: std::mem::take(&mut st.deltas).into_values().collect(),
+                events: std::mem::take(&mut st.events),
+                written: false,
+            }
         };
-        match self
+        let c = self
             .store
             .credential_lifecycles()
-            .flush_batch(&structural, &deltas, &events)
-            .await
-        {
-            Ok(c) => Ok(c.publish(self.store.cache().as_ref())),
-            Err(err) => {
-                let mut st = self.st.lock();
-                for s in structural {
-                    st.structural.entry(s.lifecycle_id.clone()).or_insert(s);
-                }
-                for d in deltas {
-                    match st.deltas.get_mut(&d.lifecycle_id) {
-                        Some(cur) => cur.absorb(&d),
-                        None => {
-                            st.deltas.insert(d.lifecycle_id.clone(), d);
-                        }
-                    }
-                }
-                let mut restored = Vec::new();
-                for e in events {
-                    if let Some(k) = &e.idempotency_key {
-                        if !st.event_keys.insert(k.clone()) {
-                            continue;
-                        }
-                    }
-                    restored.push(e);
-                }
-                restored.append(&mut st.events);
-                st.events = restored;
-                Err(err)
-            }
-        }
+            .flush_batch(&batch.structural, &batch.deltas, &batch.events)
+            .await?;
+        batch.written = true;
+        Ok(c.publish(self.store.cache().as_ref()))
     }
 
     pub fn spawn(&self, every: Duration) -> (JoinHandle<()>, watch::Sender<bool>) {

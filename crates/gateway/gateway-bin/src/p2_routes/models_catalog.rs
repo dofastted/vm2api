@@ -919,7 +919,7 @@ pub(super) fn model_ids_for_api_endpoint(
             }
         }
         if !prefix.is_empty() {
-            let pref = format!("{prefix}/{alias}");
+            let pref = gateway_upstream::api_endpoint_model_id(prefix, alias);
             let k = pref.to_ascii_lowercase();
             if seen.insert(k) {
                 ids.push(pref);

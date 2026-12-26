@@ -282,6 +282,32 @@ describe('SettingsPage', () => {
     expect(saved).not.toContain('有未保存的改动')
   })
 
+  it('saves the workspace privacy switch for OpenAI only and shows it back', async () => {
+    const name = '清理工作区元数据'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      codex: { workspace_privacy: { enabled: false } },
+    })
+    const before = render('openai-telemetry')
+    expect(before).toContain(`data-switch="${name}" data-on="false"`)
+    expect(before).toContain(
+      '仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。'
+    )
+    ui.switches.get(name)!(true)
+    render()
+    const saved = await press('保存 OpenAI')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        { codex: { workspace_privacy: { enabled: true } } },
+      ],
+    ])
+    expect(saved).toContain(`data-switch="${name}" data-on="true"`)
+    for (const tab of ['anthropic-telemetry', 'google-telemetry']) {
+      expect(render(tab)).not.toContain(name)
+    }
+  })
+
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
     render('openai-scheduler')
     expect(ui.leave?.('/overview')).toBe(false)
@@ -491,6 +517,7 @@ describe('SettingsPage', () => {
       thinking_signature_pool: {
         enabled: false,
         signatures: ['EpMCCos_POOL_1', 'EvUCCos_POOL_2'],
+        account_ids: ['cf-pro-1'],
       },
     }
     client.setQueryData(routingQueryOptions().queryKey, server)
@@ -499,6 +526,8 @@ describe('SettingsPage', () => {
     expect(initial).toContain('随机替换思考签名')
     expect(initial).toContain('思考指纹库')
     expect(initial).toContain('2 条')
+    expect(initial).toContain('生效账号')
+    expect(initial).toContain('1 个')
 
     ui.switches.get('随机替换思考签名')?.(true)
     const dirty = render()

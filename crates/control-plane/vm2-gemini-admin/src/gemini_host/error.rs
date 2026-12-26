@@ -83,10 +83,6 @@ impl GeminiError {
         }
     }
 
-    pub fn is_abort(&self) -> bool {
-        self.code == "ABORT_ERR" && self.name == Some("AbortError")
-    }
-
     /// The Node property bag (`errView` in the golden recorder).
     pub fn to_view(&self) -> Value {
         let mut m = Map::new();
@@ -166,50 +162,6 @@ impl GeminiError {
             m.insert("details".into(), v.clone());
         }
         Value::Object(m)
-    }
-}
-
-impl GeminiError {
-    /// The inverse of [`GeminiError::to_view`] for a plain property bag (golden inputs, failures
-    /// rebuilt from a host / kernel error body). Unknown keys are ignored; `name` and
-    /// `rawSocketCode` are not read.
-    pub fn from_view(v: &Value) -> Self {
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        let i = |k: &str| {
-            v.get(k)
-                .and_then(Value::as_f64)
-                .filter(|x| x.is_finite() && x.fract() == 0.0)
-                .map(|x| x as i64)
-        };
-        let b = |k: &str| v.get(k).and_then(Value::as_bool);
-        Self {
-            name: None,
-            status: i("status").and_then(|x| u16::try_from(x).ok()),
-            code: s("code").unwrap_or_default(),
-            message: s("message").unwrap_or_default(),
-            stage: s("stage"),
-            detail: s("detail"),
-            raw_socket_code: None,
-            upstream_status: i("upstreamStatus"),
-            worker_code: s("workerCode"),
-            upstream_reason: s("upstreamReason"),
-            upstream_grpc_status: s("upstreamGrpcStatus"),
-            upstream_model: s("upstreamModel"),
-            upstream_code: s("upstreamCode"),
-            cooldown_fast_fail: b("cooldownFastFail") == Some(true),
-            retry_after_ms: i("retryAfterMs"),
-            retry_after: i("retryAfter"),
-            validation_url: s("validationUrl"),
-            appeal_url: s("appealUrl"),
-            retryable: b("retryable"),
-            failoverable: b("failoverable"),
-            trip_circuit: b("tripCircuit"),
-            local_error: b("localError") == Some(true),
-            bridge_disconnected: b("bridgeDisconnected") == Some(true),
-            proxy_edge_forbidden: b("proxyEdgeForbidden") == Some(true),
-            content_rejected: b("contentRejected") == Some(true),
-            details: v.get("details").filter(|d| !d.is_null()).cloned(),
-        }
     }
 }
 

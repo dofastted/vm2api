@@ -1,0 +1,24 @@
+{
+  "source": "https://github.com/Ikaleio/dubias",
+  "revision": "567fb2bf8c381a30f5871a7311babc1530cb7492",
+  "hashes": {
+    "shared/challenge-browser.js": "9abc720ff3f93294e54a466c25472cbc9ca1d3b7e0b23d806e92b81339377e80",
+    "shared/detector-codec.ts": "dc81fc16d94e7d4e34918142338bc810e07f42e0ddea32d5e229dced254addbb",
+    "shared/fingerprint-core.js": "8ae793cc6b566169393b15c9ba092238c8405b39f797a1e553c2cb08cdc614a9",
+    "shared/positional.ts": "e2c72c352ac3c1120ff23891ec40fff9a652973345badb29a9ce389de9cfc28a",
+    "shared/rerank.ts": "bd3285af02a6697f8b963a2b97f77106b6f9f65e937fbd289b5cab433e52dbee",
+    "shared/rerank-wasm.ts": "502c1fc127da068330b809bf1080483a8899ff691d0390a842b630b272bf9841",
+    "shared/shared-detector.ts": "87660d4e33da017e0dbdf51274ef86128885ab672819542b684cc720d6a0ed98",
+    "shared/types.ts": "6223ac98e8009cb5357108bf378cce6a0df2075feb2853149bca4c151a454e14",
+    "LICENSE": "238afb57e498990742f84b9ce6167b4e256ac06104a9938ce953bc41c14bea51",
+    "data/unified_bank.json": "1968cc40427d4f6b437c7630975fe60e58eb010bd53ae15e325bf34eaaae7899",
+    "data/shared_detector.bin": "3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82",
+    "sdk/conformance/analyze.json": "4b57e92bc81c729d19425ae1e177fbeb959f44cfef25b079c867aefe32a549d3",
+    "sdk/conformance/parse.json": "f859ad05ad70ea3f1aca73910365e207226a98137ae1f7f269b83b656cdf3b7a"
+  },
+  "bank": "2026-12-22T07:32:45.044Z",
+  "raw_bytes": 13127708,
+  "gzip_bytes": 8173155,
+  "gzip_sha256": "b593a6d57843c72a9a84932f25e2911ad6881a747a95732dbe5f9ef552b9b924",
+  "models": 89
+}

@@ -698,15 +698,35 @@ impl CodexDegradedCell {
     }
 }
 
-/// Detect whether an inbound request is an active `openai-degraded` audio probe (whose session id
-/// uses the `audio-probe-` prefix).
-pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&str>) -> bool {
-    let hdr = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    hdr.is_some_and(|s| s.starts_with("audio-probe-"))
-        || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
+fn is_internal_probe_session(raw: &str) -> bool {
+    let s = raw.trim();
+    s.starts_with("audio-probe-")
+        || s.starts_with("pelican-probe-")
+        || s.starts_with("dubias-probe-")
+        || s.starts_with("kin-test-")
+}
+
+/// Whether the request carries an internal probe session id. Any client can send one, so this only
+/// decides what to redact; see [`is_internal_probe`] for trust decisions.
+pub fn has_probe_session(headers: &HeaderMap, session_key: Option<&str>) -> bool {
+    ["x-session-id", "session-id"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_internal_probe_session)
+    }) || session_key.is_some_and(is_internal_probe_session)
+}
+
+/// Whether the request is an active probe sent by the gateway itself (master key pinned to a
+/// slot), excluded from passive real-traffic degradation accounting. A probe session id alone
+/// never exempts a client's own traffic.
+pub fn is_internal_probe(
+    api_key: &gateway_store::ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    session_key: Option<&str>,
+) -> bool {
+    crate::unified::is_panel_diagnostics_request(api_key, headers)
+        && has_probe_session(headers, session_key)
 }
 
 /// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
@@ -1040,6 +1060,32 @@ mod tests {
             cell.finalize_once().is_none(),
             "missing header contradicted by top_p=1.0 must stay inconclusive"
         );
+    }
+
+    #[test]
+    fn only_pinned_master_key_probes_are_excluded_from_passive_accounting() {
+        let key = |role: &str| gateway_store::ApiKeyAuthRecord {
+            role: role.into(),
+            ..Default::default()
+        };
+        for sid in [
+            "audio-probe-vm-1-abc",
+            "pelican-probe-vm-1-xyz",
+            "dubias-probe-123",
+            "kin-test-vm-1",
+        ] {
+            for name in ["x-session-id", "session-id"] {
+                let pinned = hdrs(&[(name, sid), ("x-kin-vm", "vm-1")]);
+                assert!(is_internal_probe(&key("master"), &pinned, None));
+                // The same headers from a client key stay real traffic.
+                assert!(!is_internal_probe(&key("user"), &pinned, Some(sid)));
+            }
+        }
+        assert!(!is_internal_probe(
+            &key("master"),
+            &hdrs(&[("x-session-id", "user-session-123"), ("x-kin-vm", "vm-1")]),
+            Some("user-session-123")
+        ));
     }
 
     #[test]

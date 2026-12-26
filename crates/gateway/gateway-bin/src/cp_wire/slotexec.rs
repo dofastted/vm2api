@@ -40,10 +40,6 @@ use vm2_slot::lifecycle::{
 /// 503 of a step whose owner has not been attached yet (startup race only).
 pub const SLOT_RUNTIME_UNWIRED: &str = crate::cp_wire::slots::SLOT_RUNTIME_UNWIRED;
 
-fn now_ms() -> i64 {
-    vm2_jscompat::time::now_millis() as i64
-}
-
 fn val(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
@@ -222,9 +218,7 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         lxcfs_files: ["cpuinfo", "meminfo", "stat", "uptime"]
             .iter()
             .all(|f| exists(&format!("{}/{f}", concat!("/var/lib", "/lxcfs/proc")))),
-        // vm2-slot D22: `kin-worker` is not staged for local slots any more, so it does not make
-        // the guest-bin mount on its own (Node: `fs.existsSync(WORKER_BIN)`).
-        worker_bin: false,
+        sys_dmi_id: Path::new(vm2_slot::spec::SYS_DMI_ID).is_dir(),
         kernel_bin: !kernel_bin.is_empty() && exists(&kernel_bin),
         oauth_helper: project_root.join("bin/kin-oauth-auth").exists(),
     }
@@ -1174,11 +1168,6 @@ impl SlotRuntime for EngineSlotRuntime {
             .map(|_| ())
             .map_err(|e| StepError::new(400, "invalid_machine", &e.to_string()))
     }
-}
-
-#[allow(dead_code)]
-fn _now() -> i64 {
-    now_ms()
 }
 
 /// `vmNodeId(vm) !== null` (placement.mjs:55: any truthy `node_id`, numbers and blank strings

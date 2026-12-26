@@ -15,10 +15,22 @@ describe('API module guide', () => {
     const html = renderToStaticMarkup(<WelcomeModuleGuide views={null} />)
 
     expect(html).toContain('href="/api"')
-    expect(html).toContain('配置 Anthropic 与 OpenAI 的上游 API 渠道。')
-    expect(html).toContain('客户端密钥本身在密钥页。')
+    expect(html).toContain('用自己的 API Key 接 Anthropic、OpenAI 和 Gemini。')
+    expect(html).toContain('调用密钥本身在密钥页管理。')
     expect(html).not.toContain('href="/anthropic"')
     expect(html).not.toContain('直接调用 Anthropic Messages')
+  })
+
+  it('explains the machines page and only links it when the user can open it', () => {
+    const html = renderToStaticMarkup(<WelcomeModuleGuide views={null} />)
+    expect(html).toContain('href="/machines"')
+    expect(html).toContain('自己用的 Docker 容器和 KVM 虚拟机')
+
+    const limited = renderToStaticMarkup(
+      <WelcomeModuleGuide views={['cluster']} />
+    )
+    expect(limited).toContain('href="/cluster"')
+    expect(limited).not.toContain('href="/machines"')
   })
 
   it('renders accessible Radix Tabs with tabpanel and external copy button in ApiDemo and WelcomeClientSnippets', () => {

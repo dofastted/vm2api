@@ -326,18 +326,8 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
     wired
 }
 
-#[tokio::test]
-async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
-    use vm2_panel::{
-        config::{Env, PanelConfig},
-        p7,
-        state::PanelStateBuilder,
-        store::{MemorySessions, MemorySettings, MemoryUsers},
-    };
+async fn migrated_store(pg: &TestPg) -> vm2_store::Store {
     use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
-    let Some(pg) = TestPg::open("image_pools").await else {
-        return;
-    };
     apply_migrations(
         &gateway_store::StoreConfig {
             database_url: Some(pg.url.clone()),
@@ -351,7 +341,7 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     )
     .await
     .unwrap();
-    let store = vm2_store::Store::new(
+    vm2_store::Store::new(
         vm2_store::pool::Db::from_pool(pg.pool.clone()),
         Arc::new(vm2_store::time::SystemClock),
         vm2_store::config::CacheConfig {
@@ -359,7 +349,400 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
             ..vm2_store::config::CacheConfig::from_env()
         },
         vm2_store::secure::SecretBox::new(None),
+    )
+}
+
+/// Price provider usage, then replay settlement through the real PG writers and panel reads.
+/// Media uses the settled fixtures from the separate per-operation route tests.
+#[tokio::test]
+async fn settled_spend_matches_key_logs_slots_and_rollups() {
+    use gateway_store::{
+        ApiKeyAuthRecord, AuthStore, BillingDelta, CredentialLifecycleDelta, KeyUsagePeriodSpec,
+        LogSink, SidebandObservabilitySink, UsageLogRow,
+    };
+    use gateway_upstream::{PriceCatalog, UnifiedPricingInput};
+    use vm2_panel::{
+        aggregator,
+        billing_stats::{BillingStats, shanghai_day_start_iso},
+        handlers::{request_logs, statistics, usage_logs},
+        slot_usage,
+        usage::UsageDeps,
+        usage_stats::UsageStats,
+    };
+    let Some(pg) = TestPg::open("settled_spend").await else {
+        return;
+    };
+    let store = migrated_store(&pg).await;
+    let tmp = TempDir::new("settled-spend");
+    let mut wired = image_runtime(&pg, &tmp).await;
+    wired.stop_background_jobs();
+    let now = store.now_ms();
+    let deps = Arc::new(UsageDeps::new(store.clone()));
+    let stats = UsageStats::new(store.clone());
+    let catalog = PriceCatalog::new();
+    catalog.update_from_settings_json(
+        Some(&json!({"openai/deepseek-chat":{"input":1,"output":2,"cache_read":0.1}})),
+        None,
     );
+    let key = ApiKeyAuthRecord {
+        rate_multiplier: 1.5,
+        ..Default::default()
+    };
+    let today = shanghai_day_start_iso(now);
+    let mut expected_today = 0.0;
+    let mut expected = 0.0;
+    for (model, via, status, stream, usage, want) in [
+        (
+            "claude-sonnet-4-6",
+            "crag-uds",
+            200,
+            false,
+            json!({
+                "input_tokens":800000, "output_tokens":20000, "cache_read_input_tokens":100000,
+                "cache_creation_input_tokens":72000, "cache_creation":{"ephemeral_5m_input_tokens":72000},
+                "server_tool_use":{"web_search_requests":2}
+            }),
+            4.53,
+        ),
+        (
+            "gpt-5.4",
+            "codex-uds",
+            499,
+            true,
+            json!({
+                "input_tokens":1028,"output_tokens":10,"input_tokens_details":{"cached_tokens":112},
+                "service_tier":"flex"
+            }),
+            0.00185184,
+        ),
+        (
+            "gemini-4-carbon",
+            "craggemini",
+            200,
+            true,
+            json!({"input_tokens":200000,"output_tokens":10000}),
+            4.5,
+        ),
+        (
+            "gemini-3.1-flash-image",
+            "gemini-images",
+            200,
+            false,
+            json!({"promptTokenCount":20,"candidatesTokenCount":80,"totalTokenCount":100,
+                   "candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":80}]}),
+            0.007215,
+        ),
+        (
+            "video_understanding",
+            "codex-video",
+            200,
+            false,
+            Value::Null,
+            0.03,
+        ),
+        (
+            "sound.generate_audio",
+            "codex-sound",
+            200,
+            false,
+            Value::Null,
+            0.21,
+        ),
+        (
+            "deepseek-chat",
+            "api-direct",
+            200,
+            false,
+            json!({"prompt_tokens":400000,"completion_tokens":50000}),
+            0.75,
+        ),
+        ("failed", "api-direct", 502, false, Value::Null, 0.0),
+    ] {
+        let mut input = UnifiedPricingInput::from_wire_usage_json(&usage);
+        input.channel.via = Some(via.into());
+        let (base, charged) = match via {
+            "codex-video" => (0.02, 0.03),
+            "codex-sound" => (0.14, 0.21),
+            _ if status >= 500 => (0.0, 0.0),
+            _ => {
+                let cost = if via == "gemini-images" {
+                    catalog
+                        .standard_image_cost(&key, model, &usage, now)
+                        .unwrap()
+                } else {
+                    catalog.calculate_cost(model, &input, key.rate_multiplier, now)
+                };
+                assert!(cost.known, "{model}");
+                (cost.total_cost, cost.actual_cost)
+            }
+        };
+        assert_eq!(charged, want, "{model}");
+        pg.pool
+            .get()
+            .await
+            .unwrap()
+            .execute("INSERT INTO api_keys(id,key) VALUES($1,$1)", &[&model])
+            .await
+            .unwrap();
+        let row = UsageLogRow {
+            id: model.into(),
+            request_id: model.into(),
+            model: Some(model.into()),
+            via: Some(via.into()),
+            status: Some(status),
+            stream: Some(i32::from(stream)),
+            created_at: vm2_store::jscompat_local::iso_from_ms(
+                now - if stream { 7_200_000 } else { 1 },
+            ),
+            api_key_id: Some(model.into()),
+            vm_id: Some(model.into()),
+            account_id: Some(format!("acct-{model}")),
+            input_tokens: input.input_tokens as i64,
+            output_tokens: input.output_tokens as i64,
+            cache_read_tokens: input.cache_read_tokens as i64,
+            cache_creation_tokens: Some(input.cache_creation_tokens as i64),
+            cache_creation_5m_tokens: input.cache_creation_5m_tokens as i64,
+            service_tier: input.service_tier,
+            rate_multiplier: Some(key.rate_multiplier),
+            total_cost: Some(base),
+            actual_cost: Some(charged),
+            ..Default::default()
+        };
+        if row.created_at >= today {
+            expected_today += charged;
+        }
+        wired
+            .store
+            .observability
+            .record_lifecycle_delta(CredentialLifecycleDelta::from_usage_log(&row).unwrap());
+        wired.store.logs.enqueue_usage(row);
+        if charged > 0.0 {
+            wired
+                .store
+                .auth
+                .record_billing_delta(BillingDelta {
+                    api_key_id: model.into(),
+                    requests: 1,
+                    cost_usd: charged,
+                    now_ms: now as u64,
+                    force_sync_flush: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        expected += charged;
+    }
+    wired
+        .store
+        .logs
+        .drain(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    wired.store.observability.flush().await.unwrap();
+    wired.store.auth.drain_billing().await.unwrap();
+    let check = |place: &str, got: f64, want: f64| {
+        assert!((got - want).abs() < 1e-9, "{place}: {got} vs {want}")
+    };
+    let rows = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT k.id, k.quota_used, u.actual_cost, l.actual_cost AS lifecycle_cost, u.total_cost FROM api_keys k
+         JOIN usage_logs u ON u.api_key_id=k.id
+         LEFT JOIN credential_lifecycles l ON l.external_account_id=u.account_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    let billed = statistics::billing_data(&deps, None, None, None, true)
+        .await
+        .unwrap();
+    for row in &rows {
+        let model: &str = row.get(0);
+        let debit: f64 = row.get(1);
+        check(model, row.get(2), debit);
+        check("lifecycle", row.get(3), debit);
+        let detail = vm2_panel::logview::to_usage_log_row(
+            &vm2_panel::pgrow::row_json(row),
+            &Default::default(),
+            vec![],
+            &[],
+            &[],
+        );
+        check(
+            "log detail",
+            detail["actualCostUsd"].as_f64().unwrap(),
+            debit,
+        );
+        let key = stats.key_usage_stats(Some(model), 7.0).await.unwrap();
+        let slot = slot_usage::cost_by_model(&store, Some(model), None)
+            .await
+            .unwrap();
+        let usage = wired
+            .store
+            .auth
+            .key_usage_periods(
+                model,
+                &[KeyUsagePeriodSpec {
+                    name: "week".into(),
+                    since: vm2_store::jscompat_local::iso_from_ms(now - 604_800_000),
+                }],
+            )
+            .await
+            .unwrap();
+        check(
+            "key stats",
+            key["history"][0]["total_cost"].as_f64().unwrap(),
+            debit,
+        );
+        check("slot", slot[0]["total_cost"].as_f64().unwrap(), debit);
+        check("self usage", usage["week"].cost, debit);
+        let item = billed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["api_key_id"] == model)
+            .unwrap();
+        check("billing", item["cost_usd"].as_f64().unwrap(), debit);
+        eprintln!("{model} ${debit:.8}");
+    }
+    let summary = usage_logs::summary_data(&deps, &Default::default())
+        .await
+        .unwrap();
+    check(
+        "summary",
+        summary["totalActualCost"].as_f64().unwrap(),
+        expected,
+    );
+    let overview = usage_logs::overview_data(&deps, "Asia/Shanghai", None, now)
+        .await
+        .unwrap();
+    check(
+        "today",
+        overview["todayActualCost"].as_f64().unwrap(),
+        expected_today,
+    );
+    let tomorrow = usage_logs::overview_data(&deps, "Asia/Shanghai", None, now + 86_400_000)
+        .await
+        .unwrap();
+    check(
+        "yesterday",
+        tomorrow["yesterdayCost"].as_f64().unwrap(),
+        expected_today,
+    );
+    for sealed in [false, true] {
+        if sealed {
+            aggregator::run_aggregation(
+                &deps,
+                &aggregator::AggState::new(),
+                aggregator::AggOptions {
+                    full_backfill: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                aggregator::totals_from_rollup(&deps)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let dashboard = BillingStats::new(deps.clone())
+            .compute(&[], now, true)
+            .await
+            .unwrap();
+        let totals = request_logs::totals(&deps).await.unwrap();
+        let chart =
+            statistics::statistics_data(&deps, "7days", "model", "Asia/Shanghai", None, now)
+                .await
+                .unwrap();
+        let leaders =
+            statistics::leaderboard_data(&deps, "7days", "model", 8, "Asia/Shanghai", None, now)
+                .await
+                .unwrap();
+        for row in &rows {
+            let model: &str = row.get(0);
+            let debit: f64 = row.get(1);
+            let by_id = |r: &&Value| r["id"] == model;
+            let leader = leaders["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(by_id)
+                .unwrap();
+            let series = chart["series"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(by_id)
+                .unwrap();
+            let key = series["dataKey"].as_str().unwrap();
+            let account = dashboard["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["account_id"] == format!("acct-{model}"))
+                .unwrap();
+            check(
+                "leaderboard",
+                leader["totalActualCost"].as_f64().unwrap(),
+                debit,
+            );
+            check(
+                "model",
+                chart["seriesTotals"][key]["cost"].as_f64().unwrap(),
+                debit,
+            );
+            check("account", account["total_cost"].as_f64().unwrap(), debit);
+        }
+        check(
+            "dashboard",
+            dashboard["total"]["total_cost"].as_f64().unwrap(),
+            expected,
+        );
+        check(
+            "request logs",
+            totals["total_cost"].as_f64().unwrap(),
+            expected,
+        );
+        check(
+            "statistics",
+            chart["totals"]["cost"].as_f64().unwrap(),
+            expected,
+        );
+        check(
+            "series",
+            chart["seriesTotals"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|v| v["cost"].as_f64().unwrap())
+                .sum(),
+            expected,
+        );
+    }
+    drop(wired);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
+    use vm2_panel::{
+        config::{Env, PanelConfig},
+        p7,
+        state::PanelStateBuilder,
+        store::{MemorySessions, MemorySettings, MemoryUsers},
+    };
+    let Some(pg) = TestPg::open("image_pools").await else {
+        return;
+    };
+    let store = migrated_store(&pg).await;
     let client = pg.pool.get().await.unwrap();
     client.batch_execute("INSERT INTO scheduler_pools (id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p1','p1','first','',1,'mixed','now','now'), ('p2','p2','second','',1,'google','now','now')").await.unwrap();
     let image = vm2_store::repos::api_keys::ApiKeyRecord {
@@ -456,7 +839,11 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     let client = pg.pool.get().await.unwrap();
     client.batch_execute(r#"INSERT INTO image_billing_holds VALUES ('hold','image-test',0.08,now()+interval '1 minute','{}',NULL);
         INSERT INTO usage_logs(id,request_id,created_at,image_billing_snapshot,total_cost,actual_cost) VALUES
-        ('locked','locked','2026-12-19T00:00:01.000Z','{"v":1,"locked":true,"mode":"per_image"}',0.08,0.08)"#).await.unwrap();
+        ('locked','locked','2026-12-19T00:00:01.000Z','{"v":1,"locked":true,"mode":"per_image"}',0.08,0.08);
+        INSERT INTO usage_logs(id,request_id,created_at,model,pricing_model,price_source,total_cost,actual_cost) VALUES
+        ('media','media','2026-12-19T00:00:02.000Z','video_understanding.video_view','video_understanding.video_view','media_per_call',0.02,0.03),
+        ('chat','chat','2026-12-19T00:00:03.000Z','gpt-5.4','gpt-5.4','builtin',9,9),
+        ('old-chat','old-chat','2026-12-19T00:00:04.000Z','gpt-5.4','gpt-5.4',NULL,9,9)"#).await.unwrap();
     for (method, suffix, body) in [
         ("DELETE", "", "{}"),
         ("POST", "/reset-quota", "{}"),
@@ -500,8 +887,21 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
             .unwrap();
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["data"]["skipped_locked"], 1);
-        assert_eq!(body["data"]["rows"], 0);
+        // The image row and the media row keep their prices. The token-priced ones are worked out
+        // again, with or without a recorded price source.
+        assert_eq!(body["data"]["skipped_locked"], 2);
+        assert_eq!(body["data"]["rows"], 2);
+        let costs = client
+            .query(
+                "SELECT total_cost, actual_cost FROM usage_logs WHERE id IN ('old-chat','media','chat') ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!((costs[1].get(0), costs[1].get(1)), (Some(0.02), Some(0.03)));
+        for chat in [&costs[0], &costs[2]] {
+            assert_ne!(chat.get::<_, Option<f64>>(0), Some(9.0));
+        }
         assert_eq!(
             client
                 .query_one(locked, &[])
@@ -512,7 +912,7 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
         );
     }
     client
-        .batch_execute("DELETE FROM image_billing_holds; DELETE FROM usage_logs WHERE id='locked'")
+        .batch_execute("DELETE FROM image_billing_holds; DELETE FROM usage_logs WHERE id IN ('locked','media','chat','old-chat')")
         .await
         .unwrap();
     drop(client);
@@ -587,32 +987,10 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
 #[tokio::test]
 async fn strict_pool_keeps_legacy_member_rules() {
     use vm2_panel::handlers::keys::image::ImageKeys;
-    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
     let Some(pg) = TestPg::open("image_strict").await else {
         return;
     };
-    apply_migrations(
-        &gateway_store::StoreConfig {
-            database_url: Some(pg.url.clone()),
-            ..Default::default()
-        },
-        &MigrateOptions {
-            source: MigrationSource::Embedded,
-            lock_scope: LockScope::Schema,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let store = vm2_store::Store::new(
-        vm2_store::pool::Db::from_pool(pg.pool.clone()),
-        Arc::new(vm2_store::time::SystemClock),
-        vm2_store::config::CacheConfig {
-            disabled: true,
-            ..vm2_store::config::CacheConfig::from_env()
-        },
-        vm2_store::secure::SecretBox::new(None),
-    );
+    let store = migrated_store(&pg).await;
     pg.pool.get().await.unwrap().batch_execute("INSERT INTO scheduler_pools (id,slug,name,description,enabled,provider_scope,created_at,updated_at) VALUES ('p1','p1','strict','',1,'mixed','now','now');
         INSERT INTO scheduler_pool_members (pool_id,node_type,node_id,created_at,updated_at) VALUES
         ('p1','codex_vm','o','now','now'), ('p1','codex_vm','plat','now','now'), ('p1','gemini_env','host-g','now','now')").await.unwrap();
@@ -777,9 +1155,8 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
     let dir = tmp.path.join("data/run");
     std::fs::create_dir_all(&dir).unwrap();
     let socket = tokio::net::UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
-    // Standard token pricing requires both modalities when output details are present.
-    let mut expected = codex_image_response();
-    expected["usage"]["output_tokens_details"]["text_tokens"] = json!(0);
+    // The kernel omits the zero text split when every output token is an image.
+    let expected = codex_image_response();
     let fixture = expected.clone();
     let mock = Router::new().route(
         "/internal/v1/accounts/o/ops/{op}",

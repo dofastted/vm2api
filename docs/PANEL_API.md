@@ -445,6 +445,7 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 | `codex.session_isolation_by_key` | `false` | 开启后把客户端自带的会话标识按 API Key 换成各自独立的值再发往 Codex 账号，不同 Key 传相同标识时互不共用；同一 Key 的同一会话保持稳定，切换时已有会话的缓存重建一次。`x-codex-turn-state`、`previous_response_id` 与轮次编号由上游签发或只标识单次请求，保持原样 |
 | `codex.client_features.enabled` | `false` | 显式开启后上送槽位独立安装 UUID 与官方 `client_metadata`；不使用 VM/硬件指纹 |
 | `codex.analytics.enabled` | `false` | 显式开启后独立上报运行环境 Analytics，不是推理成功的前提 |
+| `codex.workspace_privacy.enabled` | `false` | 开启后从发往上游的 turn 元数据中移除 `workspaces`（仓库绝对路径）、`associated_remote_urls`、`latest_git_commit_hash`、`has_changes`；覆盖推理（HTTP / WebSocket）、搜索、生图与 Live 建链。与脱敏总开关无关，不影响原生直通；不处理对话正文与工具参数中的路径 |
 | `codex.model_mappings` | 见下 | 入站 `model` 精确别名 → 上游 GPT id（对标 [codex-proxy-rs `modelMappings`](https://github.com/zyycn/codex-proxy-rs)）；保存后随 `routing.json` 热读，无需重启 Node |
 
 **`codex.model_mappings`（MVP）**：键为客户端请求的模型 id（精确匹配，含 Codex CLI 硬编码的 `codex-auto-review`），值为出站 GPT 模型 id。未配置或空对象时仍应用内置默认：`codex-auto-review` → `gpt-6-luna`；若显式将该键设为空字符串，则回退 `gpt-6.1-sol`。其它别名需自行添加映射；未命中键的请求模型保持原样（不会默认透传未知 id）。目标必须是已启用的 `gpt*`；否则 400（`codex_model_mapping_invalid` / `model_disabled`），且不会误判为 Anthropic。映射在 `detectInboundPlatform` 之前执行；日志 `requested_model` 保留客户端值，`upstream_model` 为映射结果，计费按上游模型。
@@ -708,14 +709,16 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api-endpoints` | `{ items[], presets[] }`。`items` 为脱敏视图（key 掩码）；`presets` 为内置 kind 模板 |
-| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（池内代理 id）：写入每条 `api_key_entries[].proxy_id` 并解析为 `proxy_url`；忽略客户端自填的裸 `proxy_url` 时仍可通过 `proxy_id` 绑定。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
-| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 同时写该 key 的 `proxy_id`/`proxy_url`；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
+| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（代理页里的 id），作为没写 `proxy_id` 的 `api_key_entries[]` 的默认值；某条写了空 `proxy_id` 表示这把直连。走法见下方「上游密钥的代理」。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
+| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 改该 key 的代理，空串为直连（`proxy_id`、`proxy_url` 一起清空）；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
 | DELETE | `/api-endpoints/:id` | 删除 endpoint |
 | POST | `/api-endpoints/:id/keys` | `{ api_key, proxy_id?, … }` 增 key |
-| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`） |
+| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`，空串为直连） |
 | DELETE | `/api-endpoints/:id/keys/:keyId` | 删 key |
-| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。`proxy_id` 优先于行内 `proxy_url`；body 显式带 `proxy_id`（含空串）时按 id 解析，否则用已存 key 的 `proxy_url` |
+| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。body 带了 `proxy_id` 或 `proxy_url`（含空串）就按 body 的走，都没带时用已存 key 的代理 |
 | POST | `/api-endpoints/:id/fetch-models` | 对已保存 endpoint 拉上游 `/v1/models`（可选 `key_id` 指定条目，`apply: false` 只返回不合并） |
+
+上游密钥的代理（真实请求、测试、拉模型都按这条走）：有 `proxy_id` 用代理页里现在的地址，`px-local*` 是直连；没有 `proxy_id` 但有 `proxy_url` 就走这个地址；都没有就直连。绑定的代理被删除或人工停用时，这把密钥不可用，不会改成直连；探测标成 `dead` 的仍照常试。渠道里所有密钥都因此不可用时，调用方收到 `503 api_key_proxy_unavailable`，不向上游发请求，也不记冷却。
 
 列表/详情里每条 key 含 `proxy_id`（池 id，持久化）与 `proxy_url`（解析后的转发地址，不回显账密）。
 
@@ -907,6 +910,10 @@ KVM 虚拟机：
 - 磁盘只能扩大。扩大磁盘没有得到明确结果时，任务失败，虚拟机保持关机；明确失败时照旧开机。容器内存上限比虚拟机内存多 256 MB，留给 QEMU。
 
 ## 账号生命周期与死亡槽自动关机
+
+导入凭证时，槽位原来的 active 生命周期在同一次落库里处理：同一账号沿用原记录，累计继续；换成别的账号则原记录结束为 `swapped`，新记录从 0 开始。同一 Codex 组织内邮箱不同的成员按不同账号处理。
+
+旧版本曾把导入后的用量继续记到槽位的旧记录上。槽位列表/详情的 `credential_lifecycle` 读取时补上这部分（结果缓存 60 秒），不改写历史账单/生命周期：能确认是同一成员（账号、邮箱、租户相同，中间没有换过号）的重叠记录，费用直接并入；确认不了的（例如网关自动建的记录没有邮箱），只用本次加载之后保留的请求日志补算 Codex 累计的下界。补算提高金额或 Token 时带 `usage_source: "retained_logs"`。已清理的请求日志无法恢复，未并入的旧记录费用仍可在生命周期历史里查看，生命周期台账/组织聚合展示原持久记录。
 
 支持按平台、槽位、状态、死因、时间范围与关键词检索活跃与历史凭证台账及事件流水。`user` 只能查询当前仍归自己所有的 VM 或 Gemini 环境中、记录属主也为本人的数据。槽位收回、转配或删除后，原租户的台账、详情、流水和汇总均排除该槽位。历史记录仍由 `admin` 和 `super` 查询。
 

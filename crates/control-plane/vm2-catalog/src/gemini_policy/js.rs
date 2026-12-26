@@ -256,11 +256,6 @@ pub fn integer(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `Number.isSafeInteger(v)` -> the value.
-pub fn safe_integer(v: Option<&Value>) -> Option<f64> {
-    integer(v).filter(|f| f.abs() <= 9_007_199_254_740_991.0)
-}
-
 /// `v === true`.
 pub fn is_true(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(true)))

@@ -1679,7 +1679,10 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("unschedulable");
             return (cls, metrics);
         }
-        if park_reason == Some("all_api_keys_cooling") {
+        if matches!(
+            park_reason,
+            Some("all_api_keys_cooling" | crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+        ) {
             cls.push_restrict(RestrictReason::RateLimited429);
         } else {
             cls.push_restrict(RestrictReason::QuotaGateReached);
@@ -1896,7 +1899,9 @@ pub fn classify_node_with_state(
                 let mut earliest_mc: Option<u64> = None;
                 let mut any_overloaded = false;
                 for mc in st.model_cooldowns.values() {
-                    if mc.until_ms > now_ms {
+                    if mc.until_ms > now_ms
+                        && !crate::health::is_single_model_only_cooldown_reason(mc.reason.as_str())
+                    {
                         earliest_mc = Some(match earliest_mc {
                             Some(prev) => prev.min(mc.until_ms),
                             None => mc.until_ms,
@@ -2598,7 +2603,18 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     transient_ban: cls.transient_ban,
                 });
             }
-            if let Some(cd_until) = cls.probe_eligible_until_ms {
+            // A kernel-local cooldown takes no probe, whatever else made the node eligible.
+            let probe_until = cls.probe_eligible_until_ms.filter(|_| {
+                !node_rt.as_ref().is_some_and(|rt| {
+                    let st = rt.inner.lock();
+                    st.temp_unschedulable_reason.as_deref()
+                        == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                        && st
+                            .temp_unschedulable_until_ms
+                            .is_some_and(|until| until > now_ms)
+                })
+            });
+            if let Some(cd_until) = probe_until {
                 let short_recoverable = suppress_short_probe_window_ms > 0
                     && cd_until <= now_ms.saturating_add(suppress_short_probe_window_ms);
                 if !short_recoverable {

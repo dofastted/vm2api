@@ -198,10 +198,13 @@ function WindowCell({
   return (
     <div className='min-w-0 bg-card px-4 py-3'>
       <div className='flex items-baseline justify-between gap-2'>
-        <span className='text-[11.5px] text-muted-foreground'>{win.label}</span>
+        <span className='text-xs text-muted-foreground'>{win.label}</span>
         {win.capacity ? (
-          <span className='text-[11px] text-muted-foreground tabular-nums'>
-            余 {win.remainPct.toFixed(0)}%
+          <span
+            className='text-sm font-semibold tabular-nums'
+            style={{ color: valueColor }}
+          >
+            剩余 {win.remainPct.toFixed(0)}%
           </span>
         ) : null}
       </div>
@@ -222,11 +225,9 @@ function WindowCell({
       </div>
       {win.capacity ? (
         <>
-          <div className='mt-0.5 flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground tabular-nums'>
+          <div className='mt-0.5 flex flex-wrap items-baseline justify-between gap-x-2 text-xs text-muted-foreground tabular-nums'>
             <span>已耗 {win.usedAccounts.toFixed(1)} 账号当量</span>
-            {next && isMobile ? (
-              <span>{resetText}</span>
-            ) : next ? (
+            {next ? (
               <Tooltip open={resetTipOpen} onOpenChange={setResetTipOpen}>
                 <TooltipTrigger asChild>
                   <button
@@ -238,7 +239,11 @@ function WindowCell({
                     {resetText}
                   </button>
                 </TooltipTrigger>
-                <TooltipContent className='text-xs'>
+                <TooltipContent
+                  side='bottom'
+                  collisionPadding={8}
+                  className='max-w-[calc(100vw-1rem)] text-xs break-words'
+                >
                   {resetDetail}
                 </TooltipContent>
               </Tooltip>

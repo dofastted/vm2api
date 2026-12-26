@@ -156,11 +156,6 @@ impl SlotsService {
         }
     }
 
-    pub fn with_create_runtime(mut self, rt: Arc<dyn super::create::SlotCreateRuntime>) -> Self {
-        self.create_runtime = Some(rt);
-        self
-    }
-
     /// P6b: the credential / seed routes' runtime and vm2-oauth's single writer.
     pub fn with_cred_runtime(
         mut self,
@@ -177,26 +172,9 @@ impl SlotsService {
         self
     }
 
-    pub fn with_fleet_runtime(mut self, rt: Arc<dyn super::fleet::SlotFleetRuntime>) -> Self {
-        self.fleet_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_sched_runtime(mut self, rt: Arc<dyn super::sched::SlotSchedRuntime>) -> Self {
-        self.sched_runtime = Some(rt);
-        self
-    }
-
+    #[cfg(test)]
     pub fn with_patch_runtime(mut self, rt: Arc<dyn super::patch::SlotPatchRuntime>) -> Self {
         self.patch_runtime = Some(rt);
-        self
-    }
-
-    pub fn with_switch_runtime(
-        mut self,
-        rt: Arc<dyn vm2_slot::lifecycle::kernel_switch::KernelSwitchRuntime>,
-    ) -> Self {
-        self.switch_runtime = Some(rt);
         self
     }
 

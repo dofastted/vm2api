@@ -155,6 +155,7 @@ impl AnthropicStreamEncoder {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn with_service_tier(mut self, tier: impl Into<CompactString>) -> Self {
         let t = tier.into();
         self.service_tier = (!t.trim().is_empty()).then_some(t);

@@ -158,6 +158,9 @@ pub fn format_lifecycle_summary(row: &Value, now_ms: f64) -> Option<Value> {
     );
     m.insert("total_cost".into(), n(non_neg_num(g("total_cost"))));
     m.insert("actual_cost".into(), n(non_neg_num(g("actual_cost"))));
+    if g("usage_source").and_then(Value::as_str) == Some("retained_logs") {
+        m.insert("usage_source".into(), Value::String("retained_logs".into()));
+    }
     m.insert(
         "avg_duration_ms".into(),
         n(if requests > 0.0 {
@@ -200,7 +203,7 @@ pub fn sort_lifecycle_rows(rows: &mut [Value], sort: Option<&str>) {
                 _ => {}
             }
         } else if s == "total_cost_desc" {
-            let d = non_neg_num(b.get("total_cost")) - non_neg_num(a.get("total_cost"));
+            let d = non_neg_num(b.get("actual_cost")) - non_neg_num(a.get("actual_cost"));
             if d != 0.0 {
                 return if d > 0.0 {
                     Ordering::Greater

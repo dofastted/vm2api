@@ -16,9 +16,12 @@ import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import {
+  apiModelsViewQueryOptions,
   modelPolicyQueryOptions,
   pricingQueryOptions,
 } from '@/features/models/queries'
+import { routingQueryOptions } from '@/features/settings/queries'
+import { ApiChannelsTab } from './api-channels-tab'
 import { EntryStrip } from './entry-strip'
 import { ImageToolSection } from './image-tool-section'
 import { ModelAdvanced } from './model-advanced'
@@ -29,6 +32,8 @@ import { resetConfirmText, syncConfirmText } from './page-messages'
 import {
   type BetaFilter,
   type CatalogMode,
+  type CatalogTab,
+  type ExtendedPolicyPrice,
   type ModelEntry,
   type ModelParams,
   type ModelPlatform,
@@ -36,10 +41,12 @@ import {
   type Pass1mMode,
   type PolicyDefaults,
   type PolicyPayload,
+  apiModelStatus,
   applyPassContext1m,
   cloneJson,
   familyOptions,
   filterModels,
+  flattenApiModels,
   hydratePolicy,
   listModelEntries,
   policyStats,
@@ -102,8 +109,19 @@ export function ModelsPage() {
   const [pageTab, setPageTab] = useState<'models' | 'pricing'>('models')
   const [catalogPlatform, setCatalogPlatform] =
     useState<ModelPlatform>('anthropic')
+  const [apiTabActive, setApiTabActive] = useState(false)
+  const [onlyLive, setOnlyLive] = useState(false)
   const q = useQuery(modelPolicyQueryOptions(catalogPlatform, true))
   const pricingQ = useQuery(pricingQueryOptions())
+  const apiViewQ = useQuery({
+    ...apiModelsViewQueryOptions(),
+    enabled: pageTab === 'models' && apiTabActive,
+  })
+  const routingQ = useQuery({
+    ...routingQueryOptions(),
+    enabled:
+      pageTab === 'models' && !apiTabActive && catalogPlatform === 'openai',
+  })
   const [draft, setDraft] = useState<ModelPolicy>(() => hydratePolicy(null))
   const [savedSnap, setSavedSnap] = useState('')
   const [qtext, setQtext] = useState('')
@@ -148,11 +166,38 @@ export function ModelsPage() {
     return ids
   }, [q.data?.effective])
   const visible = useMemo(
-    () => filterModels(all, draft, qtext, family, beta),
-    [all, draft, qtext, family, beta]
+    () => filterModels(all, draft, qtext, family, beta, onlyLive, effectiveIds),
+    [all, draft, qtext, family, beta, onlyLive, effectiveIds]
   )
   const families = useMemo(() => familyOptions(all), [all])
-  const stats = policyStats(all, draft, effectiveIds)
+  const stats = policyStats(all, effectiveIds)
+  const apiModels = useMemo(
+    () => flattenApiModels(apiViewQ.data?.items),
+    [apiViewQ.data?.items]
+  )
+  const apiStats = useMemo(() => {
+    const live = apiModels.filter((r) => apiModelStatus(r).live).length
+    const enabled = apiModels.filter((r) => !r.channelDisabled).length
+    return {
+      configured: apiModels.length,
+      enabled,
+      live,
+      hidden: apiModels.length - live,
+    }
+  }, [apiModels])
+  const mappingsByTarget = useMemo(() => {
+    const out = new Map<string, string[]>()
+    const codex = (
+      routingQ.data as { codex?: { model_mappings?: Record<string, string> } }
+    )?.codex
+    for (const [alias, target] of Object.entries(codex?.model_mappings || {})) {
+      if (!target) continue
+      const list = out.get(target) || []
+      list.push(alias)
+      out.set(target, list)
+    }
+    return out
+  }, [routingQ.data])
   const dirty = JSON.stringify(draft) !== savedSnap
 
   useEffect(() => {
@@ -379,20 +424,30 @@ export function ModelsPage() {
     })
   }
 
+  function resetTabFilters() {
+    setQtext('')
+    setOnlyLive(false)
+    setFamily('all')
+    setBeta('all')
+    setExpanded(null)
+  }
+
   function applyPlatformSwitch(next: ModelPlatform) {
     const nextTab = platformTabsRef.current?.querySelector<HTMLElement>(
       `[data-platform="${next}"]`
     )
     if (nextTab) activePlatformTabRef.current = nextTab
     setCatalogPlatform(next)
-    setQtext('')
-    setFamily('all')
-    setBeta('all')
-    setExpanded(null)
+    resetTabFilters()
   }
 
   function switchPlatform(next: ModelPlatform) {
-    if (next === catalogPlatform) return
+    const leavingApi = apiTabActive
+    setApiTabActive(false)
+    if (next === catalogPlatform) {
+      if (leavingApi) resetTabFilters()
+      return
+    }
     if (dirty) {
       activePlatformTabRef.current =
         platformTabsRef.current?.querySelector<HTMLElement>(
@@ -402,6 +457,19 @@ export function ModelsPage() {
       return
     }
     applyPlatformSwitch(next)
+  }
+
+  function handleTabChange(value: string) {
+    if (value === 'api') {
+      if (!apiTabActive) {
+        setApiTabActive(true)
+        resetTabFilters()
+      }
+      return
+    }
+    if (value === 'anthropic' || value === 'openai' || value === 'google') {
+      switchPlatform(value)
+    }
   }
 
   const syncPending =
@@ -414,23 +482,28 @@ export function ModelsPage() {
   const confirmLoading =
     syncPending || (pendingConfirm?.kind === 'reset' && reset.isPending)
 
-  const claudePool = catalogPlatform === 'anthropic'
-  const openaiPool = catalogPlatform === 'openai'
-  const googlePool = catalogPlatform === 'google'
+  const catalogTab: CatalogTab = apiTabActive ? 'api' : catalogPlatform
+  const claudePool = !apiTabActive && catalogPlatform === 'anthropic'
+  const openaiPool = !apiTabActive && catalogPlatform === 'openai'
+  const googlePool = !apiTabActive && catalogPlatform === 'google'
   const imageTools = q.data?.image_tools || []
   // Mapping targets follow the saved policy: the server validates against it.
   const gptTargets = openaiPool ? mappingTargets(all) : []
   const imageIds = imageTools.flatMap((m) => [m.id, ...m.snapshots])
-  const poolTitle = claudePool
-    ? 'Claude 官方模型矩阵'
-    : openaiPool
-      ? 'GPT / Codex 官方模型矩阵'
-      : 'Google / Antigravity 模型矩阵'
-  const poolHint = claudePool
-    ? 'Claude 号池。同一会话只占一个 VM session 窗口，不和 GPT 混调度。'
-    : openaiPool
-      ? 'GPT 号池。粘性独立，不占用 Claude 原生 session 槽。'
-      : 'Gemini 号池。已统一抽象 Google 与 Antigravity 第三方模型（anti-claude-* / ag-gpt-*），按 Anthropic 同款支持思考等级与能力加载；请求未携带思考等级时默认补齐 medium（无 medium 档则取最低可用档，仅供 Gemini 系列槽位使用）。'
+  const poolTitle = apiTabActive
+    ? 'API 渠道模型矩阵'
+    : claudePool
+      ? 'Claude 官方模型矩阵'
+      : openaiPool
+        ? 'GPT / Codex 官方模型矩阵'
+        : 'Google / Antigravity 模型矩阵'
+  const poolHint = apiTabActive
+    ? '外部 API 渠道接入的模型（如 DeepSeek、Qwen、其他中转）。直连不乘订阅账号倍率；开关、前缀与别名在「API」页面管理。'
+    : claudePool
+      ? 'Claude 号池。同一会话只占一个 VM session 窗口，不和 GPT 混调度。'
+      : openaiPool
+        ? 'GPT 号池。粘性独立，不占用 Claude 原生 session 槽。'
+        : 'Gemini 号池。已统一抽象 Google 与 Antigravity 第三方模型（anti-claude-* / ag-gpt-*），按 Anthropic 同款支持思考等级与能力加载；请求未携带思考等级时默认补齐 medium（无 medium 档则取最低可用档，仅供 Gemini 系列槽位使用）。'
 
   return (
     <PageHeader
@@ -439,95 +512,108 @@ export function ModelsPage() {
       fluid
       extra={
         pageTab === 'models' ? (
-          <div className='flex flex-wrap gap-2'>
-            {claudePool ? (
+          apiTabActive ? (
+            <div className='flex flex-wrap gap-2'>
               <Button
                 variant='outline'
                 className='cursor-pointer'
-                onClick={() => {
-                  const ask = syncConfirmText(dirty, ' Worker ')
-                  if (ask) {
-                    setPendingConfirm({
-                      kind: 'sync',
-                      platform: 'anthropic',
-                      desc: ask,
-                      requestId: ++confirmSeqRef.current,
-                    })
-                    return
-                  }
-                  sync.mutate(undefined)
-                }}
-                loading={sync.isPending}
+                onClick={() => void apiViewQ.refetch()}
+                loading={apiViewQ.isFetching}
               >
-                同步 Worker
+                刷新渠道模型
               </Button>
-            ) : openaiPool ? (
+            </div>
+          ) : (
+            <div className='flex flex-wrap gap-2'>
+              {claudePool ? (
+                <Button
+                  variant='outline'
+                  className='cursor-pointer'
+                  onClick={() => {
+                    const ask = syncConfirmText(dirty, ' Worker ')
+                    if (ask) {
+                      setPendingConfirm({
+                        kind: 'sync',
+                        platform: 'anthropic',
+                        desc: ask,
+                        requestId: ++confirmSeqRef.current,
+                      })
+                      return
+                    }
+                    sync.mutate(undefined)
+                  }}
+                  loading={sync.isPending}
+                >
+                  同步 Worker
+                </Button>
+              ) : openaiPool ? (
+                <Button
+                  variant='outline'
+                  className='cursor-pointer'
+                  onClick={() => {
+                    const ask = syncConfirmText(dirty, ' GPT ')
+                    if (ask) {
+                      setPendingConfirm({
+                        kind: 'sync',
+                        platform: 'openai',
+                        desc: ask,
+                        requestId: ++confirmSeqRef.current,
+                      })
+                      return
+                    }
+                    syncGpt.mutate(undefined)
+                  }}
+                  loading={syncGpt.isPending}
+                >
+                  同步 GPT
+                </Button>
+              ) : (
+                <Button
+                  variant='outline'
+                  className='cursor-pointer'
+                  onClick={() => {
+                    const ask = syncConfirmText(dirty, ' Google ')
+                    if (ask) {
+                      setPendingConfirm({
+                        kind: 'sync',
+                        platform: 'google',
+                        desc: ask,
+                        requestId: ++confirmSeqRef.current,
+                      })
+                      return
+                    }
+                    syncGemini.mutate(undefined)
+                  }}
+                  loading={syncGemini.isPending}
+                >
+                  同步 Google
+                </Button>
+              )}
               <Button
-                variant='outline'
+                variant='destructive-outline'
                 className='cursor-pointer'
-                onClick={() => {
-                  const ask = syncConfirmText(dirty, ' GPT ')
-                  if (ask) {
-                    setPendingConfirm({
-                      kind: 'sync',
-                      platform: 'openai',
-                      desc: ask,
-                      requestId: ++confirmSeqRef.current,
-                    })
-                    return
-                  }
-                  syncGpt.mutate(undefined)
-                }}
-                loading={syncGpt.isPending}
+                onClick={() =>
+                  setPendingConfirm({
+                    kind: 'reset',
+                    desc: resetConfirmText(dirty),
+                    requestId: ++confirmSeqRef.current,
+                  })
+                }
+                loading={reset.isPending}
               >
-                同步 GPT
+                恢复默认
               </Button>
-            ) : (
               <Button
-                variant='outline'
+                variant={dirty ? 'default' : 'outline'}
                 className='cursor-pointer'
-                onClick={() => {
-                  const ask = syncConfirmText(dirty, ' Google ')
-                  if (ask) {
-                    setPendingConfirm({
-                      kind: 'sync',
-                      platform: 'google',
-                      desc: ask,
-                      requestId: ++confirmSeqRef.current,
-                    })
-                    return
-                  }
-                  syncGemini.mutate(undefined)
-                }}
-                loading={syncGemini.isPending}
+                onClick={() => save.mutate()}
+                loading={save.isPending}
+                disabled={!dirty}
               >
-                同步 Google
+                {dirty ? '保存更改' : '已保存'}
               </Button>
-            )}
-            <Button
-              variant='destructive-outline'
-              className='cursor-pointer'
-              onClick={() =>
-                setPendingConfirm({
-                  kind: 'reset',
-                  desc: resetConfirmText(dirty),
-                  requestId: ++confirmSeqRef.current,
-                })
-              }
-              loading={reset.isPending}
-            >
-              恢复默认
-            </Button>
-            <Button
-              variant={dirty ? 'default' : 'outline'}
-              className='cursor-pointer'
-              onClick={() => save.mutate()}
-              loading={save.isPending}
-              disabled={!dirty}
-            >
-              {dirty ? '保存更改' : '已保存'}
-            </Button>
-          </div>
+            </div>
+          )
         ) : undefined
       }
     >
@@ -551,39 +637,39 @@ export function ModelsPage() {
           <section className='rounded-2xl border border-border/70 bg-card p-4 shadow-sm'>
             <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end'>
               <div className='min-w-0 space-y-3'>
-                <Tabs
-                  value={catalogPlatform}
-                  onValueChange={(value) => {
-                    if (
-                      value === 'anthropic' ||
-                      value === 'openai' ||
-                      value === 'google'
-                    ) {
-                      switchPlatform(value)
-                    }
-                  }}
-                >
-                  <TabsList ref={platformTabsRef} aria-label='模型平台'>
+                <Tabs value={catalogTab} onValueChange={handleTabChange}>
+                  <TabsList
+                    ref={platformTabsRef}
+                    aria-label='模型平台'
+                    className='h-auto max-w-full flex-wrap justify-start'
+                  >
                     <TabsTrigger
                       value='anthropic'
                       data-platform='anthropic'
-                      className='cursor-pointer px-4'
+                      className='cursor-pointer px-3 sm:px-4'
                     >
                       Anthropic
                     </TabsTrigger>
                     <TabsTrigger
                       value='openai'
                       data-platform='openai'
-                      className='cursor-pointer px-4'
+                      className='cursor-pointer px-3 sm:px-4'
                     >
                       OpenAI
                     </TabsTrigger>
                     <TabsTrigger
                       value='google'
                       data-platform='google'
-                      className='cursor-pointer px-4'
+                      className='cursor-pointer px-3 sm:px-4'
                     >
                       Google
+                    </TabsTrigger>
+                    <TabsTrigger
+                      value='api'
+                      data-platform='api'
+                      className='cursor-pointer px-3 sm:px-4'
+                    >
+                      API 渠道
                     </TabsTrigger>
                   </TabsList>
                 </Tabs>
@@ -594,253 +680,307 @@ export function ModelsPage() {
                   <p className='text-sm leading-6 text-muted-foreground'>
                     {poolHint}
                   </p>
-                  <CatalogSyncBar
-                    claude={pricingQ.data?.catalog_sync?.claude ?? null}
-                    codex={pricingQ.data?.catalog_sync?.codex ?? null}
-                    gemini={pricingQ.data?.catalog_sync?.gemini ?? null}
-                  />
+                  {!apiTabActive ? (
+                    <CatalogSyncBar
+                      claude={pricingQ.data?.catalog_sync?.claude ?? null}
+                      codex={pricingQ.data?.catalog_sync?.codex ?? null}
+                      gemini={pricingQ.data?.catalog_sync?.gemini ?? null}
+                    />
+                  ) : null}
                 </div>
               </div>
-              {q.data ? (
+              {apiTabActive && apiViewQ.data ? (
+                <div className='grid grid-cols-2 gap-2 sm:grid-cols-4 lg:w-[28rem]'>
+                  <PoolStat label='配置' value={apiStats.configured} />
+                  <PoolStat label='启用' value={apiStats.enabled} />
+                  <PoolStat label='对外' value={apiStats.live} />
+                  <PoolStat label='未对外' value={apiStats.hidden} />
+                </div>
+              ) : !apiTabActive && q.data ? (
                 <div className='grid grid-cols-2 gap-2 sm:grid-cols-4 lg:w-[28rem]'>
                   <PoolStat label='配置' value={stats.configured} />
                   <PoolStat label='启用' value={stats.enabled} />
                   <PoolStat label='对外' value={stats.live} />
                   <PoolStat
-                    label={claudePool ? '1M beta' : '未对外'}
-                    value={
-                      claudePool
-                        ? stats.pass1m
-                        : all.filter((m) => !effectiveIds.has(m.id)).length
-                    }
+                    label='未对外'
+                    value={all.filter((m) => !effectiveIds.has(m.id)).length}
                   />
                 </div>
               ) : null}
             </div>
           </section>
-          <QueryGate
-            loading={q.isLoading}
-            error={q.error}
-            onRetry={() => void q.refetch()}
-            skeleton={
-              <div className='grid gap-3 md:grid-cols-2 xl:grid-cols-3'>
-                {Array.from({ length: 6 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className='h-44 rounded-xl bg-muted motion-safe:animate-pulse'
-                  />
-                ))}
-              </div>
-            }
-          >
-            <div className='space-y-4'>
-              {openaiPool ? (
-                <ModelMappingCard targets={gptTargets} imageIds={imageIds} />
-              ) : null}
-
-              {googlePool ? (
-                <GoogleThirdPartyToggleCard
-                  checked={draft.allow_third_party_models !== false}
-                  onCheckedChange={(nextChecked) =>
-                    setDraft((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            allow_third_party_models: nextChecked,
-                          }
-                        : prev
-                    )
-                  }
+          {pricingQ.error && !apiTabActive ? (
+            <p
+              role='status'
+              className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color:var(--status-caution)]/40 bg-[color:var(--status-caution)]/10 px-3 py-2 text-sm text-foreground'
+            >
+              <span className='flex items-center gap-2'>
+                <AlertTriangle
+                  aria-hidden='true'
+                  className='size-4 shrink-0 text-[color:var(--status-caution)]'
                 />
-              ) : null}
-
-              {dirty ? (
-                <p
-                  role='status'
-                  className='flex items-center gap-2 rounded-xl border border-[color:var(--status-caution)]/40 bg-[color:var(--status-caution)]/10 px-3 py-2 text-sm text-foreground'
-                >
-                  <AlertTriangle
-                    aria-hidden='true'
-                    className='size-4 shrink-0 text-[color:var(--status-caution)]'
-                  />
-                  有未保存更改。离开页面或切换平台前请先保存。
-                </p>
-              ) : null}
-
-              {claudePool ? (
-                <section className='rounded-2xl border border-primary/20 bg-primary/[0.035] p-4'>
-                  <div className='grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center'>
-                    <div className='space-y-1'>
-                      <h3 className='font-semibold'>
-                        Haiku 5.5 · 100K 实用模型
-                      </h3>
-                      <p className='text-sm leading-6 text-muted-foreground'>
-                        默认策略把 claude-haiku-5-5 的上下文窗口、默认
-                        max_tokens、输出上限统一收敛到 100K，避免超过官方 Haiku
-                        5.5 长上下文计费阈值。
-                      </p>
-                    </div>
-                    <Button
-                      variant='outline'
-                      onClick={() => {
-                        setQtext('claude-haiku-5-5')
-                        setFamily('all')
-                        setBeta('all')
-                        setExpanded('claude-haiku-5-5')
-                      }}
-                    >
-                      打开 Haiku 5.5
-                    </Button>
-                  </div>
-                </section>
-              ) : null}
-
-              <section className='rounded-2xl border border-border/70 bg-card p-3 shadow-sm'>
-                <div className='grid gap-2 lg:grid-cols-[18rem_minmax(0,1fr)_auto] lg:items-center'>
-                  <search>
-                    <Input
-                      className='w-full'
-                      type='search'
-                      placeholder='搜索模型 / 别名…'
-                      aria-label='搜索模型'
-                      value={qtext}
-                      onChange={(e) => setQtext(e.target.value)}
-                    />
-                  </search>
-                  <div className='flex flex-wrap gap-1.5'>
-                    <div
-                      role='group'
-                      aria-label='按模型系列筛选'
-                      className='flex flex-wrap gap-1.5'
-                    >
-                      {families.map((f) => (
-                        <Button
-                          key={f}
-                          size='sm'
-                          className='cursor-pointer'
-                          variant={family === f ? 'default' : 'outline'}
-                          aria-pressed={family === f}
-                          onClick={() => setFamily(f)}
-                        >
-                          {f === 'all' ? '全部' : f}
-                        </Button>
-                      ))}
-                    </div>
-                    {claudePool ? (
-                      <div
-                        role='group'
-                        aria-label='按 1M beta 策略筛选'
-                        className='flex flex-wrap gap-1.5'
-                      >
-                        {BETA_FILTERS.map(([id, lab]) => (
-                          <Button
-                            key={id}
-                            size='sm'
-                            className='cursor-pointer'
-                            variant={beta === id ? 'secondary' : 'ghost'}
-                            aria-pressed={beta === id}
-                            onClick={() => setBeta(id)}
-                          >
-                            {lab}
-                          </Button>
-                        ))}
-                      </div>
-                    ) : null}
-                    {missing > 0 ? (
-                      <Button
-                        size='sm'
-                        className='cursor-pointer'
-                        variant={showMissing ? 'secondary' : 'ghost'}
-                        aria-pressed={showMissing}
-                        onClick={() => setShowMissing((on) => !on)}
-                      >
-                        显示账号没有的模型（{missing}）
-                      </Button>
-                    ) : null}
-                  </div>
-                  <div className='flex flex-wrap gap-1.5 lg:justify-end'>
-                    <Button
-                      size='sm'
-                      variant='ghost'
-                      aria-label='全开全部模型'
-                      onClick={() => batch('enable')}
-                    >
-                      全开
-                    </Button>
-                    <Button
-                      size='sm'
-                      variant='ghost'
-                      aria-label='全关全部模型'
-                      onClick={() => batch('disable')}
-                    >
-                      全关
-                    </Button>
-                    <Button
-                      size='sm'
-                      variant='ghost'
-                      aria-label='反选全部模型'
-                      onClick={() => batch('invert')}
-                    >
-                      反选
-                    </Button>
-                  </div>
-                </div>
-              </section>
-
-              {visible.length === 0 ? (
-                <EmptyState
-                  reason={
-                    qtext || family !== 'all' || beta !== 'all'
-                      ? '无匹配模型。改搜索或筛选条件。'
-                      : claudePool
-                        ? '暂无模型配置。可先同步 Worker 目录。'
-                        : googlePool
-                          ? '暂无 Gemini 模型。可先同步 Google 目录。'
-                          : '暂无 GPT 模型。可先同步 GPT 目录。'
-                  }
-                />
-              ) : (
+                价格数据加载失败，暂显示未定价。
+              </span>
+              <Button
+                size='sm'
+                variant='outline'
+                onClick={() => void pricingQ.refetch()}
+              >
+                重试
+              </Button>
+            </p>
+          ) : null}
+          {apiTabActive ? (
+            <ApiChannelsTab
+              items={apiViewQ.data?.items}
+              isLoading={apiViewQ.isLoading}
+              error={apiViewQ.error}
+              onRetry={() => void apiViewQ.refetch()}
+              qtext={qtext}
+              onQtextChange={setQtext}
+              onlyLive={onlyLive}
+              onOnlyLiveChange={setOnlyLive}
+            />
+          ) : (
+            <QueryGate
+              loading={q.isLoading}
+              error={q.error}
+              onRetry={() => void q.refetch()}
+              skeleton={
                 <div className='grid gap-3 md:grid-cols-2 xl:grid-cols-3'>
-                  {visible.map((m) => (
-                    <ModelRow
-                      key={m.id}
-                      model={m}
-                      preset={q.data?.presets?.[m.id]}
-                      live={effectiveIds.has(m.id)}
-                      pol={draft}
-                      pricing={pricingQ.data?.policy?.[m.id]}
-                      open={expanded === m.id}
-                      platform={catalogPlatform}
-                      onToggleOpen={() => requestExpand(m.id)}
-                      onToggleEnabled={(on) =>
-                        patchModel(m.id, (rec) => {
-                          rec.enabled = on
-                        })
-                      }
-                      onModel={(fn) => patchModel(m.id, fn)}
-                      onParam={(key, value) => setParam(m.id, key, value)}
-                      onPass1m={(mode) => setPass1m(m.id, mode)}
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className='h-44 rounded-xl bg-muted motion-safe:animate-pulse'
                     />
                   ))}
                 </div>
-              )}
+              }
+            >
+              <div className='space-y-4'>
+                {openaiPool ? (
+                  <ModelMappingCard targets={gptTargets} imageIds={imageIds} />
+                ) : null}
 
-              {claudePool ? (
-                <ModelAdvanced
-                  pol={draft}
-                  onCatalogMode={setCatalog}
-                  onDefaults={patchDefaults}
-                />
-              ) : openaiPool ? (
-                <ImageToolSection
-                  models={imageTools}
-                  enabled={draft.image_tools}
-                  pricing={pricingQ.data?.policy}
-                  onToggle={setImageTool}
-                />
-              ) : null}
-            </div>
-          </QueryGate>
+                {googlePool ? (
+                  <GoogleThirdPartyToggleCard
+                    checked={draft.allow_third_party_models !== false}
+                    onCheckedChange={(nextChecked) =>
+                      setDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              allow_third_party_models: nextChecked,
+                            }
+                          : prev
+                      )
+                    }
+                  />
+                ) : null}
+
+                {dirty ? (
+                  <p
+                    role='status'
+                    className='flex items-center gap-2 rounded-xl border border-[color:var(--status-caution)]/40 bg-[color:var(--status-caution)]/10 px-3 py-2 text-sm text-foreground'
+                  >
+                    <AlertTriangle
+                      aria-hidden='true'
+                      className='size-4 shrink-0 text-[color:var(--status-caution)]'
+                    />
+                    有未保存更改。离开页面或切换平台前请先保存。
+                  </p>
+                ) : null}
+
+                {claudePool ? (
+                  <section className='rounded-2xl border border-primary/20 bg-primary/[0.035] p-4'>
+                    <div className='grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center'>
+                      <div className='space-y-1'>
+                        <h3 className='font-semibold'>
+                          Haiku 5.5 · 100K 实用模型
+                        </h3>
+                        <p className='text-sm leading-6 text-muted-foreground'>
+                          默认策略把 claude-haiku-5-5 的上下文窗口、默认
+                          max_tokens、输出上限统一收敛到 100K，避免超过官方
+                          Haiku 5.5 长上下文计费阈值。
+                        </p>
+                      </div>
+                      <Button
+                        variant='outline'
+                        onClick={() => {
+                          setQtext('claude-haiku-5-5')
+                          setFamily('all')
+                          setBeta('all')
+                          setExpanded('claude-haiku-5-5')
+                        }}
+                      >
+                        打开 Haiku 5.5
+                      </Button>
+                    </div>
+                  </section>
+                ) : null}
+
+                <section className='rounded-2xl border border-border/70 bg-card p-3 shadow-sm'>
+                  <div className='grid gap-2 lg:grid-cols-[18rem_minmax(0,1fr)_auto] lg:items-center'>
+                    <search>
+                      <Input
+                        className='w-full'
+                        type='search'
+                        placeholder='搜索模型 / 别名…'
+                        aria-label='搜索模型'
+                        value={qtext}
+                        onChange={(e) => setQtext(e.target.value)}
+                      />
+                    </search>
+                    <div className='flex flex-wrap gap-1.5'>
+                      <div
+                        role='group'
+                        aria-label='按模型系列筛选'
+                        className='flex flex-wrap gap-1.5'
+                      >
+                        {families.map((f) => (
+                          <Button
+                            key={f}
+                            size='sm'
+                            className='cursor-pointer'
+                            variant={family === f ? 'default' : 'outline'}
+                            aria-pressed={family === f}
+                            onClick={() => setFamily(f)}
+                          >
+                            {f === 'all' ? '全部' : f}
+                          </Button>
+                        ))}
+                      </div>
+                      <Button
+                        size='sm'
+                        className='cursor-pointer'
+                        variant={onlyLive ? 'secondary' : 'ghost'}
+                        aria-pressed={onlyLive}
+                        onClick={() => setOnlyLive((on) => !on)}
+                      >
+                        只看可用
+                      </Button>
+                      {missing > 0 ? (
+                        <Button
+                          size='sm'
+                          className='cursor-pointer'
+                          variant={showMissing ? 'secondary' : 'ghost'}
+                          aria-pressed={showMissing}
+                          onClick={() => setShowMissing((on) => !on)}
+                        >
+                          显示账号没有的模型（{missing}）
+                        </Button>
+                      ) : null}
+                      {claudePool ? (
+                        <div
+                          role='group'
+                          aria-label='按 1M beta 策略筛选'
+                          className='flex flex-wrap gap-1.5 border-s border-border/70 ps-1.5'
+                        >
+                          {BETA_FILTERS.map(([id, lab]) => (
+                            <Button
+                              key={id}
+                              size='sm'
+                              className='cursor-pointer'
+                              variant={beta === id ? 'secondary' : 'ghost'}
+                              aria-pressed={beta === id}
+                              onClick={() => setBeta(id)}
+                            >
+                              {lab}
+                            </Button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className='flex flex-wrap gap-1.5 lg:justify-end'>
+                      <Button
+                        size='sm'
+                        variant='ghost'
+                        aria-label='全开全部模型'
+                        onClick={() => batch('enable')}
+                      >
+                        全开
+                      </Button>
+                      <Button
+                        size='sm'
+                        variant='ghost'
+                        aria-label='全关全部模型'
+                        onClick={() => batch('disable')}
+                      >
+                        全关
+                      </Button>
+                      <Button
+                        size='sm'
+                        variant='ghost'
+                        aria-label='反选全部模型'
+                        onClick={() => batch('invert')}
+                      >
+                        反选
+                      </Button>
+                    </div>
+                  </div>
+                </section>
+
+                {visible.length === 0 ? (
+                  <EmptyState
+                    reason={
+                      qtext || family !== 'all' || beta !== 'all' || onlyLive
+                        ? '无匹配模型。改搜索或筛选条件。'
+                        : claudePool
+                          ? '暂无模型配置。可先同步 Worker 目录。'
+                          : googlePool
+                            ? '暂无 Gemini 模型。可先同步 Google 目录。'
+                            : '暂无 GPT 模型。可先同步 GPT 目录。'
+                    }
+                  />
+                ) : (
+                  <div className='grid gap-3 md:grid-cols-2 xl:grid-cols-3'>
+                    {visible.map((m) => (
+                      <ModelRow
+                        key={m.id}
+                        model={m}
+                        preset={q.data?.presets?.[m.id]}
+                        live={effectiveIds.has(m.id)}
+                        pol={draft}
+                        pricing={
+                          pricingQ.data?.policy?.[m.id] as
+                            ExtendedPolicyPrice | null | undefined
+                        }
+                        mappings={
+                          openaiPool ? mappingsByTarget.get(m.id) : undefined
+                        }
+                        open={expanded === m.id}
+                        platform={catalogPlatform}
+                        onToggleOpen={() => requestExpand(m.id)}
+                        onToggleEnabled={(on) =>
+                          patchModel(m.id, (rec) => {
+                            rec.enabled = on
+                          })
+                        }
+                        onModel={(fn) => patchModel(m.id, fn)}
+                        onParam={(key, value) => setParam(m.id, key, value)}
+                        onPass1m={(mode) => setPass1m(m.id, mode)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {claudePool ? (
+                  <ModelAdvanced
+                    pol={draft}
+                    onCatalogMode={setCatalog}
+                    onDefaults={patchDefaults}
+                  />
+                ) : openaiPool ? (
+                  <ImageToolSection
+                    models={imageTools}
+                    enabled={draft.image_tools}
+                    pricing={pricingQ.data?.policy}
+                    onToggle={setImageTool}
+                  />
+                ) : null}
+              </div>
+            </QueryGate>
+          )}
         </TabsContent>
         <TabsContent value='pricing'>
           <PricingTab />

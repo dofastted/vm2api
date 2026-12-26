@@ -20,17 +20,17 @@ mod self_service;
 mod user_usage;
 
 pub(crate) use action_common::{
-    ActionAcquireSpec, action_timeouts_for_codex, build_action_acquire_request, codex_account_ref,
-    codex_billing_account_id, read_decompressed_request_parts, resolve_codex_env_generation,
+    ActionAcquireSpec, ActionBillingLogSpec, MediaBilling, action_timeouts_for_codex,
+    build_action_acquire_request, codex_account_ref, codex_billing_account_id, codex_free_plan,
+    read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
     schedule_error_to_response,
 };
 use action_common::{
-    ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES,
-    acquire_action_conc_and_recheck_quota, action_failure_report, build_sanitized_codex_op_headers,
-    classify_action_failed_node, codex_vm_is_free_plan, desensitize_action_terminal_outcome,
+    ActionRisk, MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota,
+    action_failure_report, build_sanitized_codex_op_headers, classify_action_failed_node,
+    codex_vm_is_free_plan, codex_workspace_privacy_enabled, desensitize_action_terminal_outcome,
     header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,
     parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
-    record_action_billing_and_log,
 };
 #[cfg(test)]
 use action_common::{
@@ -45,8 +45,6 @@ use codex_ops::{
     execute_codex_account_op_with_failover,
 };
 
-#[cfg(test)]
-use image_bridge::render_image_model_stream_error;
 use image_bridge::{
     ImageBridgeRendered, images_request_from_turn, map_remote_image_materialize_error,
     materialize_images_request_body, render_image_model_answer,

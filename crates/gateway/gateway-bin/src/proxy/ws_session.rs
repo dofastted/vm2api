@@ -4,8 +4,9 @@ use super::ws_codec::{
     codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
-    ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
-    ws_http_error_to_frame, ws_previous_not_found, ws_upgrade_header_session_id,
+    ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_frame_body_session_id, ws_previous_not_found, ws_rendered_error_frame, ws_retry_after,
+    ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
@@ -1051,8 +1052,7 @@ async fn run_responses_ws_session(
             }
             Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
                 drop(conc_permit);
-                let err_frame =
-                    ws_http_error_to_frame(rendered.status.as_u16(), &rendered.body).to_string();
+                let err_frame = ws_rendered_error_frame(&rendered).to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await
@@ -1075,7 +1075,7 @@ async fn run_responses_ws_session(
                 );
                 let err_frame =
                     if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
-                        ws_error_frame(
+                        let mut frame = ws_error_frame_value(
                             429,
                             "rate_limit_error",
                             "pool_overloaded",
@@ -1083,7 +1083,9 @@ async fn run_responses_ws_session(
                             None,
                             Some(json!({ "retry_after_sec": sec })),
                             None,
-                        )
+                        );
+                        ws_retry_after(&mut frame, Some(sec));
+                        frame.to_string()
                     } else {
                         let (status, err_type, code_str) = if is_model_unsupported {
                             (404u16, "invalid_request_error", "model_not_found")
@@ -1097,10 +1099,9 @@ async fn run_responses_ws_session(
                             };
                             (st, ty, sched_err.code().as_str())
                         };
-                        let details = sched_err
-                            .retry_after_sec()
-                            .map(|sec| json!({ "retry_after_sec": sec }));
-                        ws_error_frame(
+                        let retry = sched_err.retry_after_sec();
+                        let details = retry.map(|sec| json!({ "retry_after_sec": sec }));
+                        let mut frame = ws_error_frame_value(
                             status,
                             err_type,
                             code_str,
@@ -1108,9 +1109,10 @@ async fn run_responses_ws_session(
                             None,
                             details,
                             None,
-                        )
-                    }
-                    .to_string();
+                        );
+                        ws_retry_after(&mut frame, retry);
+                        frame.to_string()
+                    };
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await

@@ -13,7 +13,7 @@ const UNKNOWN_REASONS = {
     '这台机器装过 Google 宿主，但连不上宿主维护服务。请先在宿主机检查：systemctl status vm2api-gemini-maintenance.service，服务正常后刷新本页。',
   status:
     '没有读到宿主维护状态。请到「设置 › Google › 宿主」查看，服务正常后刷新本页。',
-  version: '宿主或控制面没有报告可比较的版本号。',
+  version: '控制面没有给出宿主版本的检查结果。',
 } as const
 
 /** Shown with a finished panel upgrade: it replaces the image, not the host. */
@@ -34,11 +34,18 @@ export function GeminiHostUpgradeNotice() {
   const { command } = hint
   return (
     <Alert>
-      <AlertTitle>Google 宿主还没更新</AlertTitle>
+      <AlertTitle>
+        {hint.kind === 'outdated'
+          ? 'Google 宿主还没更新'
+          : 'Google 宿主脚本有更新'}
+      </AlertTitle>
       <AlertDescription className='space-y-1.5'>
         <p>
           面板升级只换控制面，这台机器的 Google 宿主仍是
           {hint.hostVersion ? ` v${hint.hostVersion}` : '旧版本'}。
+          {hint.kind === 'outdated'
+            ? '同步前不能安装、修复或更新 CRAGGemini。'
+            : '不影响使用，可在方便时同步。'}
           {command
             ? '请在宿主机执行下面的命令：'
             : '没有读到安装目录，请到「设置 › Google › 宿主」复制命令。'}

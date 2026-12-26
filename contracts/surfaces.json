@@ -48,7 +48,8 @@
    "tools/spec/sync-claude-code-spec.mjs",
    "tools/test/test-budgets.mjs",
    "tools/os-image/verify-os-image-secrets.mjs",
-   "tools/dev/wt-gc.mjs"
+   "tools/dev/wt-gc.mjs",
+   "tools/dubias/"
   ]
  },
  "surfaces": [
@@ -63,7 +64,6 @@
     "request_attempts",
     "request_log_debug",
     "sticky_sessions",
-    "thinking_signature_owners",
     "usage_logs"
    ],
    "rust_crates": [
@@ -243,8 +243,7 @@
    ],
    "web_features": [
     "proxies",
-    "api-endpoints",
-    "anthropic"
+    "api-endpoints"
    ]
   },
   {

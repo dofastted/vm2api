@@ -19,13 +19,7 @@ use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 pub const AGENT_MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub const AGENT_MAX_CONTENT_BYTES: usize = 1024 * 1024;
 pub const AGENT_DEFAULT_TIMEOUT_MS: u64 = 10_000;
-pub const GATE_PREFACE: &str = "KSG1";
-pub const GATE_PREFACE_MAX: usize = 512;
-pub const GATE_REPLY_MAX: usize = 64;
 pub const GATE_DEFAULT_PORT: u16 = 7790;
-pub const KERNEL_TOKEN_HEADER: &str = "x-kin-internal-token";
-pub const KERNEL_TOKEN_HEADER_LEGACY: &str = "x-internal-token";
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FrameError {
     #[error("invalid_token")]
@@ -68,24 +62,6 @@ pub fn agent_request_line(
     let line = format!("{}\n", jsjson::stringify(&JsValue::Object(o)));
     if line.len() > AGENT_MAX_LINE_BYTES {
         return Err(FrameError::TooLarge);
-    }
-    Ok(line)
-}
-
-/// `isSafePrefaceToken`: non-empty, every UTF-16 unit in 0x21..=0x7e.
-pub fn is_safe_preface_token(v: &str) -> bool {
-    !v.is_empty() && v.encode_utf16().all(|c| (0x21..0x7f).contains(&c))
-}
-
-/// `KSG1 <token> <vm> <kind>\n`.
-pub fn gate_preface(token: &str, vm_id: &str, kind: &str) -> Result<String, FrameError> {
-    let line = format!("{GATE_PREFACE} {token} {vm_id} {kind}\n");
-    if !is_safe_preface_token(token)
-        || !is_safe_preface_token(vm_id)
-        || !is_safe_preface_token(kind)
-        || line.len() > GATE_PREFACE_MAX
-    {
-        return Err(FrameError::GateBadRequest);
     }
     Ok(line)
 }

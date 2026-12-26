@@ -46,11 +46,6 @@ pub trait SlotPayloadSource: Send + Sync {
     fn slot_payload(&self, runtime: &str, kernel: &str) -> ClusterResult<Vec<PayloadFile>>;
 }
 
-/// `runtime === 'kvm' ? 'kvm' : 'docker'`.
-pub fn image_runtime(runtime: &str) -> &'static str {
-    if runtime == "kvm" { "kvm" } else { "docker" }
-}
-
 /// `slotDockerfile(baseImage, { runtime })`.
 pub fn slot_dockerfile(base: &str, runtime: &str) -> String {
     if runtime == "kvm" {

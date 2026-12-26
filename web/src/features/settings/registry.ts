@@ -41,6 +41,7 @@ export type SlotId =
   | 'brand-rules'
   | 'waf-rules'
   | 'thinking-signatures'
+  | 'thinking-signature-accounts'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -758,6 +759,17 @@ function session(v: VendorId): SettingPage {
               hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
             }
           ),
+          X(
+            '生效账号',
+            'anthropic.thinking_signature_pool.account_ids',
+            'thinking-signature-accounts',
+            {
+              needs: 'anthropic.thinking_signature_pool.enabled',
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '全部账号',
+              hint: '不选时对全部 Anthropic 账号生效；勾选后仅对指定账号执行思考签名随机替换。',
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
             needs: [
               'compatibility.preserve_thinking_signatures',
@@ -1094,6 +1106,18 @@ const ACCESS_ANTHROPIC: SettingPage = {
 
 const byCodex = { needs: 'codex.enabled' }
 const allow = { ...byCodex, onValue: 'allow', offValue: 'reject' }
+/** 每成功一次扣多少，对应开关关闭时不可改。 */
+const mediaPrice = (
+  label: string,
+  key: string,
+  media: string,
+  hint?: string
+): NumRow =>
+  N(label, `codex.media_prices.${key}`, '美元/次', 0, 1000, {
+    decimal: true,
+    needs: `codex.media.${media}`,
+    hint,
+  })
 const ACCESS_OPENAI: SettingPage = {
   id: 'access',
   label: '接入',
@@ -1116,8 +1140,27 @@ const ACCESS_OPENAI: SettingPage = {
       }),
       S('Sound', 'codex.media.sound', {
         ...byCodex,
-        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+        hint: '生成和续写音频，只用付费账号，会消耗账号额度。关闭后不能再调用。',
       }),
+      mediaPrice(
+        '看视频单价',
+        'video_view',
+        'video',
+        '模型每取一段画面或声音算一次。填 0 不扣钱，仍计入请求数。'
+      ),
+      mediaPrice(
+        '语音通话单价',
+        'live_call',
+        'live',
+        '每接通一次算一次，与通话时长无关。'
+      ),
+      mediaPrice(
+        'Sound 生成单价',
+        'sound_generate',
+        'sound',
+        '每成功一次算一次，与时长无关。查询结果不收费。'
+      ),
+      mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],
   more: [
@@ -1465,6 +1508,9 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
       G('遥测', [
         S('上报运行环境', 'codex.analytics.enabled', {
           hint: '每个会话上报一次系统和版本。',
+        }),
+        S('清理工作区元数据', 'codex.workspace_privacy.enabled', {
+          hint: '不上报仓库路径、Git 远端和提交号。仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。',
         }),
         S('请求带安装标识', 'codex.client_features.enabled'),
       ]),

@@ -397,11 +397,6 @@ fn looks_like_oh_my_pi_inner(
     SYSTEM_CONVENTIONS.is_match(&text) && OH_MY_PI.is_match(&text)
 }
 
-/// `looksLikeOhMyPiSystem(system, headers)`.
-pub fn looks_like_oh_my_pi_system(system: Option<&Value>, headers: &NodeHeaders) -> bool {
-    looks_like_oh_my_pi_inner(system, None, headers)
-}
-
 /// Body-aware OMP check supporting Claude Desktop 2.1.345+ headerless `local-agent` (both
 /// `<application_details>` and subagent with official tools).
 pub fn looks_like_oh_my_pi_request(body: &Value, headers: &NodeHeaders) -> bool {
@@ -482,11 +477,6 @@ fn looks_like_official_claude_system_inner(
         return true;
     }
     has_official_claude_child_prompt(system) || is_official_claude_security_monitor_prompt(system)
-}
-
-/// `looksLikeOfficialClaudeSystem(system, headers)`.
-pub fn looks_like_official_claude_system(system: Option<&Value>, headers: &NodeHeaders) -> bool {
-    looks_like_official_claude_system_inner(system, None, headers)
 }
 
 /// `isOfficialClaudeCodeTraffic(headers, body)`: the fork's live (Sub2-mirrored) recognition.

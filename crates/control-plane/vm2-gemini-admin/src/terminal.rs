@@ -309,13 +309,6 @@ impl TerminalBridge {
         self
     }
 
-    /// The panel's bridge (`createGeminiTerminal`).
-    pub fn for_panel(panel: Arc<GeminiPanel>) -> Arc<Self> {
-        let host = panel.deps.host.clone();
-        let clock = panel.deps.clock.clone();
-        Self::new(host, Arc::new(PanelTargets(panel)), clock)
-    }
-
     fn now(&self) -> i64 {
         (self.clock)()
     }

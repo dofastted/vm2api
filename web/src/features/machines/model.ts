@@ -25,7 +25,12 @@ export type Host = {
   disk: Amount | null
   /** 不能用的原因；null = 可以用。 */
   blocked: string | null
+  /** 不能用时先做什么。 */
+  fix: string | null
 }
+
+const FIX_DOCKER =
+  '登录这台服务器，运行 systemctl status docker，看看 Docker 装了没有、有没有在运行。'
 
 function amount(
   total: number | null | undefined,
@@ -54,29 +59,34 @@ export function localHost(
   status: ClusterLocalStatus | undefined,
   address: string
 ): Host {
+  const down = status?.docker.ok === false
   return {
     id: LOCAL_HOST,
     name: '本机',
     address,
     ...resources(stats ?? null, status?.disk),
-    blocked:
-      status?.docker.ok === false
-        ? `Docker 没装或连不上${status.docker.error ? `：${status.docker.error}` : ''}`
-        : null,
+    blocked: down
+      ? `Docker 没装或连不上${status.docker.error ? `：${status.docker.error}` : ''}`
+      : null,
+    fix: down ? FIX_DOCKER : null,
   }
 }
 
 export function nodeHost(node: ClusterApiNode): Host {
   const ready = node.link.state === 'ready'
   let blocked: string | null = null
+  let fix: string | null = null
   if (node.platform === 'darwin') {
     blocked = 'macOS 原生节点不支持 Docker，不能在这里建机器'
+    fix = '换一台 Linux 服务器。'
   } else if (!ready) {
     blocked = `节点断开（${LINK_STATE_TEXT[node.link.state]}）${
       node.link.error ? `：${node.link.error.message}` : ''
     }`
+    fix = '检查这台服务器开着没有、网络通不通。在「集群」页可以重新连接。'
   } else if (node.health?.docker.ok === false) {
     blocked = `Docker 没装或连不上${node.health.docker.error ? `：${node.health.docker.error}` : ''}`
+    fix = FIX_DOCKER
   }
   const h = ready ? (node.health?.host ?? null) : null
   return {
@@ -85,6 +95,7 @@ export function nodeHost(node: ClusterApiNode): Host {
     address: node.host,
     ...resources(h, h),
     blocked,
+    fix,
   }
 }
 
@@ -129,6 +140,19 @@ export const SYSTEMS = [
   { id: 'debian-12', name: 'Debian 12', user: 'debian' },
   { id: 'ubuntu-24.04', name: 'Ubuntu 24.04', user: 'ubuntu' },
 ]
+
+/** 「轻便的 Linux 环境」可选的镜像。没填启动命令时，后端会让它们保持运行。 */
+export const LINUX_IMAGES = ['debian:12', 'ubuntu:24.04', 'alpine:3']
+
+/** 重启策略的说法，新建和详情共用。 */
+export const RESTART = [
+  { value: 'unless-stopped', label: '自动重启（在页面上关机后除外）' },
+  { value: 'always', label: '总是自动重启' },
+  { value: 'on-failure', label: '出错时重启' },
+  { value: 'no', label: '不自动重启' },
+]
+
+export const nameOf = (m: Machine) => m.name || m.id.slice(0, 12)
 
 const systemOf = (m: Machine) => SYSTEMS.find((s) => s.id === m.os)
 
@@ -288,6 +312,10 @@ export function sizeOf(draft: SizeDraft, kind: MachineKind): Size | null {
 /** QEMU 自己要占的内存，和后端一致。 */
 const KVM_OVERHEAD_MB = 256
 
+/** 这个大小最多占宿主机多少内存（MB）。 */
+export const hostMemoryMb = (s: Size) =>
+  s.memory_mb + (s.disk_gb == null ? 0 : KVM_OVERHEAD_MB)
+
 /** 这个大小不能用的原因；可以用为 null。总量读不到时交给后端判断。 */
 export function sizeProblem(size: Size, host: Host): string | null {
   if (size.disk_gb != null) {
@@ -300,12 +328,42 @@ export function sizeProblem(size: Size, host: Host): string | null {
       return `这台宿主机只有 ${bytes(host.disk.total)} 磁盘`
     }
   }
-  const memory = size.memory_mb + (size.disk_gb == null ? 0 : KVM_OVERHEAD_MB)
   if (host.cpu && size.cpus > host.cpu.total) {
     return `这台宿主机只有 ${cores(host.cpu.total)}`
   }
-  if (host.memory && memory * MiB > host.memory.total) {
+  if (host.memory && hostMemoryMb(size) * MiB > host.memory.total) {
     return `这台宿主机只有 ${bytes(host.memory.total)} 内存`
   }
   return null
 }
+
+/**
+ * 没超过总量、但超过现在的剩余量。只提醒，不拦：上限不是一开机就占满，后端也允许建。
+ */
+export function tightness(size: Size, host: Host): string[] {
+  const rest = (a: Amount) => Math.max(0, a.total - (a.used ?? 0))
+  const over = (a: Amount | null, need: number): a is Amount =>
+    a?.used != null && need > rest(a)
+  const out: string[] = []
+  const memory = hostMemoryMb(size) * MiB
+  if (over(host.memory, memory)) {
+    out.push(
+      `内存只剩 ${bytes(rest(host.memory), Math.floor)}，这台最多会用 ${bytes(memory)}。内存用完时，机器里的程序可能被系统结束。`
+    )
+  }
+  if (over(host.cpu, size.cpus)) {
+    out.push(
+      `CPU 只剩 ${cores(rest(host.cpu), Math.floor)}，忙起来会和别的机器抢，变慢。`
+    )
+  }
+  if (size.disk_gb != null && over(host.disk, size.disk_gb * GiB)) {
+    out.push(
+      `磁盘只剩 ${bytes(rest(host.disk), Math.floor)}，虚拟机写到那么多时会写不进去。`
+    )
+  }
+  return out
+}
+
+/** 名字以英文或数字开头结尾时，和前后的中文之间空一格。 */
+export const spaced = (name: string) =>
+  `${/^[\x21-\x7e]/.test(name) ? ' ' : ''}${name}${/[\x21-\x7e]$/.test(name) ? ' ' : ''}`

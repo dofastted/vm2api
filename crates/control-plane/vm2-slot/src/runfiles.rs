@@ -34,7 +34,7 @@ use crate::kind::{ModeOpts, RuntimeKind, runtime_kind, slot_claude_dir};
 use crate::naming::{is_local_egress_proxy, slot_network_for_vm};
 use crate::owner::FileOwner;
 use crate::socks::{ProxyUrlError, bound_proxy_url, proxy_blocked_reason};
-use crate::util::{Clock, random_hex};
+use crate::util::Clock;
 
 pub const MAX_RESPONSE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 pub const MAX_EVENT_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -268,9 +268,10 @@ pub struct CragV2Block {
     /// `Some(listen_vsock_port)` on a custom-erofs KVM slot.
     pub custom_kvm: Option<Option<f64>>,
     pub telemetry_identity: TelemetryIdentity,
-    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1`:
-    /// omit `upload_interval_seconds` from `kernel.json.telemetry` so companion PTY
-    /// native CC keeps its natural ~10s + GrowthBook cadence instead of a 600s batch override.
+    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1` or
+    /// `crag_shm_inmem_telemetry_v1`: omit `upload_interval_seconds` from `kernel.json.telemetry`
+    /// so native CC (companion PTY or single-PID SHM in-memory) keeps its natural ~10s +
+    /// GrowthBook cadence instead of a 600s batch override.
     pub native_tui_telemetry: bool,
 }
 
@@ -309,11 +310,6 @@ pub struct KernelConfigInput {
     pub locale: String,
     pub anthropic_base_url: String,
     pub oauth_token_url: String,
-}
-
-/// Idle seconds as Node computes them: `Math.ceil(ms / 1000)`.
-pub fn idle_seconds(idle_ms: f64) -> f64 {
-    (idle_ms / 1000.0).ceil()
 }
 
 /// `normalizeAutoCompactWindow` (rust-kernel-supervisor.mjs:105).
@@ -642,10 +638,6 @@ pub fn write_config_if_changed(
     Ok(true)
 }
 
-fn chmod_quiet(path: &str, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-}
-
 /// `mkdirSync(runDir, { recursive, mode }) + chmod + chown` (both writers).
 pub fn ensure_run_dir(
     run_dir: &str,
@@ -667,68 +659,11 @@ pub fn ensure_run_dir(
     Ok(())
 }
 
-/// Read `internal.token` (trimmed) or mint `randomBytes(32).hex` (writeWorkerFiles).
-pub fn read_or_mint_token(token_path: &str) -> std::io::Result<String> {
-    let existing = fs::read_to_string(token_path)
-        .map(|s| jsjson::js_trim(&s).to_string())
-        .unwrap_or_default();
-    if !existing.is_empty() {
-        return Ok(existing);
-    }
-    random_hex(32)
-}
-
-/// Results of one `writeWorkerFiles` run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrittenRunFiles {
-    pub run_dir: String,
-    pub token: String,
-    pub worker_changed: bool,
-    pub kernel_changed: bool,
-}
-
-/// Write token + worker.json + kernel.json the way `writeWorkerFiles` does,
-/// given already-built configs (`kernel` must carry the same token).
-#[allow(clippy::too_many_arguments)]
-pub fn write_run_files(
-    run_dir: &str,
-    token: &str,
-    worker: &JsObject,
-    kernel: &JsObject,
-    owner: FileOwner,
-    privilege: Privilege,
-    clock: &dyn Clock,
-) -> std::io::Result<WrittenRunFiles> {
-    ensure_run_dir(run_dir, owner, privilege)?;
-    let token_path = crate::jscompat_local::path::join(&[run_dir, "internal.token"]);
-    let worker_path = crate::jscompat_local::path::join(&[run_dir, "worker.json"]);
-    let kernel_path = crate::jscompat_local::path::join(&[run_dir, "kernel.json"]);
-    let file_mode = privilege.file_mode();
-    replace_slot_owned_file(&token_path, &format!("{token}\n"), owner, clock)?;
-    chmod_quiet(&token_path, file_mode);
-    let worker_changed = write_config_if_changed(&worker_path, &config_text(worker), owner, clock)?;
-    chmod_quiet(&worker_path, file_mode);
-    // writeKernelConfig: same dir handling, then the token again (same bytes).
-    ensure_run_dir(run_dir, owner, privilege)?;
-    replace_slot_owned_file(&token_path, &format!("{token}\n"), owner, clock)?;
-    let kernel_changed = write_config_if_changed(&kernel_path, &config_text(kernel), owner, clock)?;
-    chmod_quiet(&kernel_path, file_mode);
-    chmod_quiet(&token_path, 0o600);
-    chmod_quiet(&worker_path, file_mode);
-    chmod_quiet(&kernel_path, file_mode);
-    Ok(WrittenRunFiles {
-        run_dir: run_dir.to_string(),
-        token: token.to_string(),
-        worker_changed,
-        kernel_changed,
-    })
-}
-
 #[cfg(test)]
 mod stage3_telemetry_cadence_tests {
     use super::*;
     use crate::kernel_config::{
-        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, build_native_telemetry,
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, CAP_CRAG_SHM_INMEM_TELEMETRY_V1, build_native_telemetry,
         resolve_crag_native_tui_telemetry_capability, supports_crag_native_tui_telemetry_kernel,
     };
 
@@ -876,5 +811,70 @@ mod stage3_telemetry_cadence_tests {
             resolve_crag_native_tui_telemetry_capability(None, None, &target_empty_then_runtime),
             "empty array and non-array capabilities must fall through to runtime.capabilities"
         );
+    }
+
+    #[test]
+    fn shm_inmem_telemetry_capability_matches_native_tui_cadence_and_precedence() {
+        let caps_shm = JsValue::Array(vec![
+            JsValue::from("prompt_spec_v1"),
+            JsValue::from(CAP_CRAG_SHM_INMEM_TELEMETRY_V1),
+        ]);
+        let caps_legacy = JsValue::Array(vec![JsValue::from("prompt_spec_v1")]);
+        let manifest_shm = JsObject::new().with("capabilities", caps_shm.clone());
+        let manifest_legacy = JsObject::new().with("capabilities", caps_legacy);
+
+        assert!(supports_crag_native_tui_telemetry_kernel(
+            None,
+            Some(&caps_shm)
+        ));
+        assert!(supports_crag_native_tui_telemetry_kernel(
+            Some(&manifest_shm),
+            None
+        ));
+
+        let mut worker_shm = JsObject::new();
+        worker_shm.set("capabilities", caps_shm.clone());
+        let target_shm = JsValue::Object(
+            JsObject::new()
+                .with("capabilities", JsValue::Null)
+                .with("worker_status", JsValue::Object(worker_shm)),
+        );
+
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            Some(&manifest_shm),
+            None,
+            &JsValue::Object(JsObject::new()),
+        ));
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            None,
+            Some(&caps_shm),
+            &JsValue::Object(JsObject::new()),
+        ));
+        assert!(resolve_crag_native_tui_telemetry_capability(
+            None,
+            None,
+            &target_shm,
+        ));
+        assert!(
+            !resolve_crag_native_tui_telemetry_capability(
+                Some(&manifest_legacy),
+                None,
+                &target_shm,
+            ),
+            "authoritative manifest without shm_inmem/native_tui must override stale worker_status"
+        );
+
+        let cfg = build_kernel_config(&sample_kernel_input(
+            resolve_crag_native_tui_telemetry_capability(Some(&manifest_shm), None, &target_shm),
+        ));
+        let tel = cfg
+            .get("telemetry")
+            .and_then(JsValue::as_object)
+            .expect("telemetry object present");
+        assert!(
+            tel.get("upload_interval_seconds").is_none(),
+            "crag_shm_inmem_telemetry_v1 kernel must omit 600s upload_interval_seconds override"
+        );
+        assert_eq!(tel.get("audit_retention_days"), Some(&JsValue::from(7.0)));
     }
 }

@@ -211,12 +211,39 @@ struct State {
     dirty: Vec<LifecycleRow>,
     events: Vec<Value>,
     idem: HashSet<String>,
+    /// Lifecycle ids that ended in this process: the end may still be on its way to the store,
+    /// so a load must not take that row back. Another row of the same slot stays readable.
+    ended: HashSet<String>,
 }
+
+/// A batch on its way to the store. Whatever was not handed over when the flush fails or is
+/// cancelled goes back in front of the buffer, so the next flush writes it.
+struct Unsent<'a> {
+    state: &'a Mutex<State>,
+    rows: Vec<LifecycleRow>,
+    events: Vec<Value>,
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if self.rows.is_empty() && self.events.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.dirty.splice(0..0, self.rows.drain(..));
+        st.events.splice(0..0, self.events.drain(..));
+    }
+}
+
+/// The stored active row of the slot a credential is loaded into, already matched to it: the row
+/// carries the load's `credential_key` when both name the same account.
+pub type ColdLookup = Arc<dyn Fn(&CredentialLoaded) -> Option<LifecycleRow> + Send + Sync>;
 
 /// In-memory active index + write-behind buffers (flushed by the owner's periodic task).
 pub struct LifecycleTracker {
     state: Mutex<State>,
     now_iso: Arc<dyn Fn() -> String + Send + Sync>,
+    cold: Option<ColdLookup>,
 }
 
 impl Default for LifecycleTracker {
@@ -230,21 +257,22 @@ impl LifecycleTracker {
         Self {
             state: Mutex::new(State::default()),
             now_iso: Arc::new(|| js::iso_from_ms(js::now_ms())),
+            cold: None,
         }
+    }
+
+    /// Rows this process never saw (written before a restart, or auto-opened by the gateway) are
+    /// read through `cold` before a load decides between continuing and swapping.
+    pub fn with_cold_lookup(mut self, cold: ColdLookup) -> Self {
+        self.cold = Some(cold);
+        self
     }
 
     pub fn with_clock(clock: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
         Self {
             state: Mutex::new(State::default()),
             now_iso: clock,
-        }
-    }
-
-    /// Seed the index from the store (startup).
-    pub fn hydrate(&self, rows: Vec<LifecycleRow>) {
-        let mut st = self.state.lock();
-        for r in rows {
-            st.active.insert(r.slot_id.clone(), r);
+            cold: None,
         }
     }
 
@@ -292,31 +320,54 @@ impl LifecycleTracker {
         row.active_since = None;
     }
 
-    /// Takes the buffered rows and events for the store.
-    pub fn drain(&self) -> (Vec<LifecycleRow>, Vec<Value>) {
-        let mut st = self.state.lock();
-        (
-            std::mem::take(&mut st.dirty),
-            std::mem::take(&mut st.events),
-        )
-    }
-
+    /// Hands the buffered rows and events to the store. Cancel safe: see [`Unsent`].
     pub async fn flush(&self, store: &dyn LifecycleStore) -> Result<(), String> {
-        let (rows, events) = self.drain();
-        if !rows.is_empty() {
-            store.upsert_lifecycles(rows).await?;
+        let mut unsent = {
+            let mut st = self.state.lock();
+            Unsent {
+                state: &self.state,
+                rows: std::mem::take(&mut st.dirty),
+                events: std::mem::take(&mut st.events),
+            }
+        };
+        if !unsent.rows.is_empty() {
+            store.upsert_lifecycles(unsent.rows.clone()).await?;
+            unsent.rows.clear();
         }
-        if !events.is_empty() {
-            store.insert_events(events).await?;
+        if !unsent.events.is_empty() {
+            store.insert_events(unsent.events.clone()).await?;
+            unsent.events.clear();
         }
         Ok(())
     }
 
+    /// Same account: the lifecycle continues. A Business organization's members share one Codex
+    /// `chatgpt_account_id`, so two different known emails are two accounts.
+    fn same_account(row: &LifecycleRow, c: &CredentialLoaded) -> bool {
+        let other_member = c.provider == "openai"
+            && matches!((&row.email, &c.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
+        row.credential_key == c.credential_key && !other_member
+    }
+
     fn loaded(&self, c: CredentialLoaded) {
+        let unseen = !self.state.lock().active.contains_key(&c.slot_id);
+        let stored = self
+            .cold
+            .as_ref()
+            .filter(|_| unseen)
+            .and_then(|cold| cold(&c));
         let at = (self.now_iso)();
         let mut st = self.state.lock();
+        // The read ran without the lock: another load may have filled the slot meanwhile, and the
+        // row itself may have ended here with the end not stored yet.
+        if let Some(row) = stored
+            && !st.active.contains_key(&c.slot_id)
+            && !st.ended.contains(&row.lifecycle_id)
+        {
+            st.active.insert(c.slot_id.clone(), row);
+        }
         if let Some(existing) = st.active.get_mut(&c.slot_id)
-            && existing.credential_key == c.credential_key
+            && Self::same_account(existing, &c)
         {
             let mut changed = false;
             let mut set = |field: &mut Option<String>, v: &Option<String>| {
@@ -391,6 +442,7 @@ impl LifecycleTracker {
         };
         let actor = c.actor.clone().unwrap_or_else(|| "system".into());
         if let Some(prev) = &swapped {
+            st.ended.insert(prev.lifecycle_id.clone());
             st.dirty.push(prev.clone());
             let ev = LifecycleEvent {
                 slot_id: c.slot_id.clone(),
@@ -476,6 +528,7 @@ impl LifecycleTracker {
         let Some(mut row) = st.active.remove(&e.slot_id) else {
             return;
         };
+        st.ended.insert(row.lifecycle_id.clone());
         let status = if TERMINAL_STATUSES.contains(&e.status.to_lowercase().as_str()) {
             e.status.to_lowercase()
         } else {

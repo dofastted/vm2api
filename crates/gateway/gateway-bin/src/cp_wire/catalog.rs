@@ -8,6 +8,7 @@
 //! - wire real `GatewayCatalogSyncs` so Claude and Gemini sync buttons never report
 //!   `catalog_sync_unwired`.
 
+use crate::cp_routes::api_endpoints::{channel_http_client, channel_proxy_url};
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::refresh_record::oauth_slot_ref;
 use crate::cp_wire::slots::SlotPlane;
@@ -216,7 +217,6 @@ pub struct GatewayCatalogSyncs {
     pub gemini_host: Arc<OnceLock<Arc<dyn HostApi>>>,
     pub kernel_sync: KernelSync,
     pub on_change: Arc<dyn Fn(&str) + Send + Sync>,
-    pub http_client: reqwest::Client,
 }
 
 #[derive(Clone, Default)]
@@ -416,21 +416,10 @@ impl GatewayCatalogSyncs {
         } else {
             format!("{base}/v1beta/models")
         };
-        let client = if !active_key.proxy_url.trim().is_empty() {
-            let px = active_key.proxy_url.trim();
-            let normalized = if let Some(rest) = px.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
-            } else {
-                px.to_owned()
-            };
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .proxy(reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?)
-                .build()
-                .map_err(|e| e.to_string())?
-        } else {
-            self.http_client.clone()
-        };
+        let proxy_url = channel_proxy_url(&self.store, &active_key.proxy_id, &active_key.proxy_url)
+            .await
+            .map_err(|(_, code, _)| code.to_owned())?;
+        let client = channel_http_client(&proxy_url, Duration::from_secs(15))?;
         let mut req = client
             .get(&url)
             .header("x-goog-api-key", active_key.api_key.trim());

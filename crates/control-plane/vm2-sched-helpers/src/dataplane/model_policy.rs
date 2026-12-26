@@ -37,11 +37,6 @@ pub fn strip_claude_code_1m_suffix(model: &str) -> &str {
     out
 }
 
-/// context-1m.mjs `hasClaudeCode1mSuffix`.
-pub fn has_claude_code_1m_suffix(model: &str) -> bool {
-    strip_claude_code_1m_suffix(model).len() != model.len()
-}
-
 /// The normalised model policy document.
 #[derive(Debug, Clone)]
 pub struct ModelPolicy {
@@ -356,91 +351,6 @@ impl ModelPolicy {
             out = cap;
         }
         out
-    }
-
-    /// model-policy.mjs:791 `modelDirectiveForCrag`.
-    pub fn model_directive_for_crag(&self, model_id: &str) -> Value {
-        let entry = self.entry(model_id);
-        let empty = Value::Object(Default::default());
-        let caps = entry
-            .get("capabilities")
-            .filter(|v| truthy(Some(v)))
-            .unwrap_or(&empty);
-        let params = entry
-            .get("params")
-            .filter(|v| truthy(Some(v)))
-            .unwrap_or(&empty);
-        let positive = |v: Option<&Value>| -> f64 {
-            let n = to_number_opt(v);
-            if vm2_core::jscompat_local::number::is_safe_integer(n) && n > 0.0 {
-                n
-            } else {
-                0.0
-            }
-        };
-        let s = |v: Option<&Value>| str_or_empty_falsy(v);
-        let t = |v: Option<&Value>| v == Some(&Value::Bool(true));
-        let drop: Vec<Value> = entry
-            .get("betas")
-            .and_then(|b| b.get("drop"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|b| str_or_empty_falsy(Some(b)))
-                    .filter(|s| !s.is_empty())
-                    .map(Value::String)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut p = serde_json::Map::new();
-        p.insert(
-            "max_tokens_default".into(),
-            js_num(positive(params.get("max_tokens_default"))),
-        );
-        p.insert(
-            "max_tokens_cap".into(),
-            js_num(positive(params.get("max_tokens_cap"))),
-        );
-        p.insert(
-            "thinking_fallback_budget".into(),
-            js_num(positive(params.get("thinking_fallback_budget"))),
-        );
-        p.insert(
-            "on_adaptive".into(),
-            Value::String(s(params.get("on_adaptive"))),
-        );
-        p.insert(
-            "on_enabled".into(),
-            Value::String(s(params.get("on_enabled"))),
-        );
-        if params
-            .get("default_effort")
-            .is_some_and(|v| truthy(Some(v)))
-        {
-            p.insert(
-                "default_effort".into(),
-                Value::String(to_js_string(Some(&params["default_effort"]))),
-            );
-        }
-        let id = entry
-            .get("id")
-            .filter(|v| truthy(Some(v)))
-            .map(|v| to_js_string(Some(v)))
-            .unwrap_or_else(|| model_id.to_owned());
-        json!({
-            "id": id,
-            "capabilities": {
-                "thinking_mode": s(caps.get("thinking_mode")),
-                "supports_adaptive": t(caps.get("supports_adaptive")),
-                "requires_adaptive": t(caps.get("requires_adaptive")),
-                "supports_effort": t(caps.get("supports_effort")),
-                "supports_context_management": t(caps.get("supports_context_management")),
-                "supports_1m": t(caps.get("supports_1m")),
-                "supports_interleaved": t(caps.get("supports_interleaved")),
-            },
-            "params": Value::Object(p),
-            "betas": { "drop": drop },
-        })
     }
 }
 

@@ -334,6 +334,7 @@ async fn handle_images_inner(
         true,
         action_deadline,
         format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -1187,7 +1188,11 @@ async fn execute_images_authorized(
             &mut payload,
             panel_diagnostics,
         );
-        let usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
+        let usage_val = payload
+            .get("usageMetadata")
+            .or_else(|| payload.get("usage"))
+            .filter(|v| v.is_object() && payload_image_count(&payload) > 0)
+            .cloned();
         let err_code = if status.is_success() {
             None
         } else {
@@ -1229,6 +1234,7 @@ async fn execute_images_authorized(
                 usage_json: usage_val.as_ref(),
                 is_images: true,
                 codex_images: None,
+                media: None,
                 inbound_val: Some(&body),
                 outbound_val: None,
                 response_val: Some(&payload),
@@ -1609,6 +1615,7 @@ async fn execute_images_authorized(
                     usage_json: evidence.usage.as_ref(),
                     is_images: true,
                     codex_images: success.then_some(evidence.completed),
+                    media: None,
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
                     response_val: None,
@@ -1652,8 +1659,11 @@ async fn execute_images_authorized(
         &mut payload,
         panel_diagnostics,
     );
-    let mut usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
     let images = payload_image_count(&payload);
+    let mut usage_val = payload
+        .get("usage")
+        .filter(|v| v.is_object() && images > 0)
+        .cloned();
     let mut events = None;
     if wants_stream && status.is_success() {
         if delivery::has_completed_images(&payload)
@@ -1726,6 +1736,7 @@ async fn execute_images_authorized(
             usage_json: usage_val.as_ref(),
             is_images: true,
             codex_images: status.is_success().then_some(images),
+            media: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: events.is_none().then_some(&payload),

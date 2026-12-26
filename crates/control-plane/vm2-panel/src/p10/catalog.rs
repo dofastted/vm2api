@@ -318,13 +318,14 @@ async fn pricing_get(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let pc = need!(d.prices, "price_catalog_unavailable");
     let c = need!(d.models, "model_catalog_unavailable");
-    // policyPrices(): the Claude + Gemini policy catalogue ids (GPT removed, P10-07).
+    // Subscription prices are quoted before the channel and key multipliers.
     let mut policy = Map::new();
     for id in c.policy_catalog_ids() {
         let v = match pc.resolve(&id) {
             Some(hit) => json!({
                 "id": hit.get("id").cloned().unwrap_or(Value::Null),
                 "source": hit.get("source").cloned().unwrap_or(Value::Null),
+                "oauth_multiplier": hit.get("oauth_multiplier"),
                 "effective": hit.get("price").cloned().unwrap_or(Value::Null),
             }),
             None => Value::Null,

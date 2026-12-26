@@ -2,6 +2,7 @@ use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
 use crate::db::StoreDatabase;
+use crate::endpoint_proxy::{KeyEgress, ProxyDirectory};
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
@@ -274,11 +275,20 @@ impl RuntimeViewStore {
                             notified.await;
                             continue;
                         }
-                        if do_ep {
-                            let _ = s.refresh_api_endpoints_from_db().await;
-                        }
+                        let ep_failed = do_ep
+                            && match s.refresh_api_endpoints_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "api endpoint refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
                         if do_vm {
                             let _ = s.refresh_vm_runtime_states_from_db().await;
+                        }
+                        if ep_failed {
+                            drop(s);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                 });
@@ -396,7 +406,18 @@ impl RuntimeViewStore {
     }
 
     /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
+    /// On error the last view stays and the refresh worker tries again: a proxy that was edited or
+    /// deleted must not stay in use until some later write.
     pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_api_endpoints().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_ep.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
+    }
+
+    async fn reload_api_endpoints(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.api_endpoints.len());
         };
@@ -1048,15 +1069,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        obj.get("codex")
-            .and_then(|c| c.get("plan_type"))
-            .or_else(|| obj.get("plan_type"))
-            .or_else(|| obj.get("chatgpt_plan_type"))
-            .or_else(|| obj.get("account_tier"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
+        // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
+        let codex = obj.get("codex");
+        [
+            codex.and_then(|c| c.get("plan_type")),
+            codex.and_then(|c| c.get("chatgpt_plan_type")),
+            obj.get("plan_type"),
+            obj.get("chatgpt_plan_type"),
+            obj.get("account_tier"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
@@ -1770,8 +1797,17 @@ fn synthesize_vm_record_from_overlay(
 }
 
 async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    if let Ok(rows) = client
+    try_pg_table_columns(client, table)
+        .await
+        .unwrap_or_default()
+}
+
+/// Keeps "the lookup failed" apart from "an older schema without the column".
+async fn try_pg_table_columns(
+    client: &deadpool_postgres::Object,
+    table: &str,
+) -> Result<HashSet<String>, StoreError> {
+    let rows = client
         .query(
             "SELECT column_name
              FROM information_schema.columns
@@ -1779,14 +1815,8 @@ async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> Ha
             &[&table],
         )
         .await
-    {
-        for r in rows {
-            if let Ok(name) = r.try_get::<_, String>(0) {
-                cols.insert(name);
-            }
-        }
-    }
-    cols
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    Ok(rows.iter().filter_map(|r| r.try_get(0).ok()).collect())
 }
 
 async fn load_vm_db_overlays_pg(
@@ -1941,10 +1971,11 @@ fn select_legacy_endpoint_key(
     disable_cooling: bool,
     now_ms: u64,
 ) -> (String, Option<String>) {
+    let usable = |k: &&ApiEndpointKeyRecord| !k.disabled && k.proxy_unavailable.is_none();
     let ready = entries.iter().find(|k| {
-        !k.disabled && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
+        usable(k) && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
     });
-    let chosen = ready.or_else(|| entries.iter().find(|k| !k.disabled));
+    let chosen = ready.or_else(|| entries.iter().find(usable));
     chosen
         .map(|k| (k.api_key.clone(), k.proxy_url.clone()))
         .unwrap_or_default()
@@ -1988,7 +2019,7 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
 
-    let ep_cols = pg_table_columns(&client, "api_endpoints").await;
+    let ep_cols = try_pg_table_columns(&client, "api_endpoints").await?;
     if ep_cols.is_empty() {
         return Ok(Vec::new());
     }
@@ -2018,14 +2049,19 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
 
-    let key_cols = pg_table_columns(&client, "api_endpoint_keys").await;
+    let key_cols = try_pg_table_columns(&client, "api_endpoint_keys").await?;
     let cd_sel = if key_cols.contains("cooldown_until") {
         "cooldown_until"
     } else {
         "NULL::text"
     };
+    let pid_sel = if key_cols.contains("proxy_id") {
+        "COALESCE(proxy_id, '')"
+    } else {
+        "''::text"
+    };
     let key_sql = format!(
-        "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
+        "SELECT id, endpoint_id, api_key, COALESCE(proxy_url, ''), {cd_sel}, {pid_sel}
          FROM api_endpoint_keys
          WHERE COALESCE(disabled, 0) = 0
          ORDER BY created_at, id"
@@ -2033,14 +2069,23 @@ async fn load_api_endpoints_pg(
     let key_rows = if key_cols.is_empty() {
         Vec::new()
     } else {
-        client.query(&key_sql, &[]).await.unwrap_or_default()
+        client
+            .query(&key_sql, &[])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
     };
+    let proxies =
+        ProxyDirectory::load_with(&client, key_rows.iter().map(|r| r.get::<_, &str>(5))).await?;
     let mut keys_by_ep: BTreeMap<String, Vec<ApiEndpointKeyRecord>> = BTreeMap::new();
     for r in key_rows {
         let id: String = r.get(0);
         let ep_id: String = r.get(1);
         let api_key: String = r.get(2);
-        let proxy_url: Option<String> = r.get(3);
+        let (proxy_url, proxy_unavailable) = match proxies.egress(r.get(5), r.get(3)) {
+            KeyEgress::Direct => (None, None),
+            KeyEgress::Proxy(url) => (Some(url), None),
+            KeyEgress::Unavailable(why) => (None, Some(why)),
+        };
         let cooldown_raw: Option<String> = r.get(4);
         let cooldown_until_ms = cooldown_raw.as_deref().and_then(parse_timestamp_str);
         keys_by_ep
@@ -2049,9 +2094,10 @@ async fn load_api_endpoints_pg(
             .push(ApiEndpointKeyRecord {
                 id: CompactString::from(id),
                 api_key,
-                proxy_url: proxy_url.filter(|s| !s.is_empty()),
+                proxy_url,
                 disabled: false,
                 cooldown_until_ms,
+                proxy_unavailable,
             });
     }
 
@@ -2619,6 +2665,33 @@ mod tests {
             ))
         );
         assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
+    }
+
+    #[test]
+    fn a_fresh_codex_login_has_a_plan_before_its_first_usage_refresh() {
+        for (codex, plan) in [
+            (
+                serde_json::json!({"plan_type": null, "chatgpt_plan_type": "plus"}),
+                Some("plus"),
+            ),
+            (
+                serde_json::json!({"plan_type": "", "chatgpt_plan_type": "free"}),
+                Some("free"),
+            ),
+            (
+                serde_json::json!({"plan_type": "pro", "chatgpt_plan_type": "plus"}),
+                Some("pro"),
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-codex", "account_type": "codex", "codex": codex
+            });
+            let rec =
+                parse_vm_runtime_record(Path::new("/opt/vm2api"), &raw, &serde_json::json!({}))
+                    .expect("codex vm record");
+            assert_eq!(rec.plan_tier.as_deref(), plan, "{raw}");
+        }
     }
 
     #[test]

@@ -1027,7 +1027,7 @@ async fn apply_lifecycle_deltas_pg(
             "SELECT DISTINCT ON (slot_id) slot_id, lifecycle_id
              FROM credential_lifecycles
              WHERE slot_id = ANY($1::text[]) AND status = 'active'
-             ORDER BY slot_id, loaded_at DESC",
+             ORDER BY slot_id, loaded_at DESC, created_at DESC",
             &[&slot_ids],
         )
         .await

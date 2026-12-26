@@ -248,6 +248,7 @@ export type OpenAiDegradationState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  manual_hold?: boolean | null
 }
 
 export type CragLicenseStatus = {
@@ -641,6 +642,8 @@ export type CredentialLifecycleOverviewSummary = {
 }
 
 export type CredentialLifecycleSummary = {
+  /** 部分累计从本凭证加载后保留的请求日志补算，历史清理部分可能未计入。 */
+  usage_source?: 'retained_logs'
   lifecycle_id: string
   credential_key: string
   provider: string
@@ -1279,7 +1282,7 @@ export type VmUsageStats = {
   endpoints: VmUsageStatsRank[]
 }
 
-/** `billing.window_5h` / `window_7d`：本窗口官方价汇总。 */
+/** `billing.window_5h` / `window_7d`：本窗口实扣汇总。 */
 export type VmBillingPeriod = {
   requests: number
   input_tokens: number

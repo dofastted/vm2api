@@ -819,6 +819,9 @@ impl FailoverRunner {
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
+                        strip_workspace_metadata: gateway_proto::is_codex_workspace_privacy_enabled(
+                            routing_raw,
+                        ),
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });

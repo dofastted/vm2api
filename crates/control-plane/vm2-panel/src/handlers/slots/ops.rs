@@ -2060,6 +2060,7 @@ pub async fn test_chat(
         "max_tokens": b.get("max_tokens").cloned().unwrap_or(Value::Null),
         "reasoning_effort": pick("reasoning_effort", "effort").unwrap_or(Value::Null),
         "timeout_ms": pick("timeout_ms", "timeoutMs").unwrap_or(Value::Null),
+        "fingerprint": b.get("fingerprint").cloned().unwrap_or(Value::Null),
     });
     ok(rt.test_chat(&seg4(&meta.path), &args).await)
 }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gateway_proto::is_claude_56_model_id;
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
 use vm2_slotjobs::world::BoxFut;
 
@@ -1603,19 +1603,6 @@ impl HealthProbeMonitor {
         json!({ "anthropic": a, "openai": o, "google": g.clone(), "gemini": g })
     }
 
-    /// `rawSnapshots(platform)`.
-    pub fn raw_snapshots(&self, platform: &str) -> Value {
-        let p = normalize_platform(platform);
-        let g = self.inner.lock();
-        Value::Object(
-            g.states[p]
-                .by_model
-                .iter()
-                .cloned()
-                .collect::<Map<String, Value>>(),
-        )
-    }
-
     fn prune(&self, policy: &ModelPolicy, p: &'static str, planned: &[String]) {
         let keep: Vec<String> = planned
             .iter()
@@ -2469,19 +2456,6 @@ fn is_gpt_series_id(id: &str) -> bool {
         "",
     ];
     s.starts_with("gpt") && !SKIP[..11].iter().any(|p| s.starts_with(p))
-}
-
-impl HealthProbeMonitor {
-    /// Put a snapshot under a raw key (tests; Node's `decideHealthIntercept` takes any map).
-    pub fn seed_snapshot(&self, platform: &str, key: &str, snap: Value) {
-        let p = normalize_platform(platform);
-        self.inner
-            .lock()
-            .states
-            .get_mut(p)
-            .unwrap()
-            .set(key.to_owned(), snap);
-    }
 }
 
 #[cfg(test)]

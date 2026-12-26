@@ -751,7 +751,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
             .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, key_suffix, status, category, group_type, allowed_models, quota, quota_used, quota_requests, quota_requests_used, expires_at, created_at)
                  VALUES
-                 ('ak_ro_oai', 'oai', 'k_o', $1, 'sk-vm-oai', '1111', 'active', 'oauth', 'openai', '[\"gpt-5.4*\"]', 10.0, 2.5, 5, 1, NULL, '2026-01-01T00:00:00Z'),
+                 ('ak_ro_oai', 'oai', 'k_o', $1, 'sk-vm-oai', '1111', 'active', 'oauth', 'openai', '[\"gpt-5.4*\"]', 10.0, 2.50000007, 5, 1, NULL, '2026-01-01T00:00:00Z'),
                  ('ak_ro_exp', 'exp', 'k_e', $2, 'sk-vm-exp', '2222', 'active', 'oauth', 'all', '[]', 10.0, 0.0, 0, 0, '2020-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                  ('ak_ro_dis', 'dis', 'k_d', $3, 'sk-vm-dis', '3333', 'disabled', 'oauth', 'all', '[]', 10.0, 0.0, 0, 0, NULL, '2026-01-01T00:00:00Z')",
                 &[&h_oai, &h_exp, &h_dis],
@@ -1049,6 +1049,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     .await;
     assert_eq!(st_meq_oai, StatusCode::OK);
     assert_eq!(v_meq_oai["requests"]["remaining"], 4);
+    assert_eq!(v_meq_oai["usd"]["used"], 2.50000007);
 
     // Cursor pagination & `invalid_cursor` 400 + timezone `America/New_York`
     let (st_mu1, _, v_mu1) = resp_json_and_status(
@@ -1109,7 +1110,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"redaction":{"enabled":true,"custom_rules":[{"label":"SECRET","mode":"literal","pattern":"SECRET_P2_999"}]}}"#,
+        r#"{"claude_code_only":false,"codex":{"workspace_privacy":{"enabled":true}},"redaction":{"enabled":true,"custom_rules":[{"label":"SECRET","mode":"literal","pattern":"SECRET_P2_999"}]}}"#,
     )
     .unwrap();
 
@@ -1525,7 +1526,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 Request::post("/v1/alpha/search")
                     .header("x-request-id", "search-retry")
                     .header("x-codex-installation-id", "11111111-2222-4333-8444-555555555555")
-                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn"}"#)
+                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn","workspaces":{"/srv/secret-repo":{"has_changes":true}}}"#)
                     .header("x-api-key", raw_all)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1563,6 +1564,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 "22222222-2222-4333-8444-555555555555"
             );
             assert!(turn.get("log_id").is_none());
+            assert!(turn.get("workspaces").is_none());
             assert!(envelope["body"].get("log_id").is_none());
             assert!(envelope["body"].get("machine_id").is_none());
             assert!(
@@ -1647,6 +1649,10 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             .oneshot(
                 Request::post("/v1/images/edits")
                     .header("x-api-key", raw_all)
+                    .header(
+                        "x-codex-turn-metadata",
+                        r#"{"sandbox":"none","workspaces":{"/srv/secret-repo":{"has_changes":true}}}"#,
+                    )
                     .header(header::CONTENT_TYPE, "multipart/form-data; boundary=bndry1")
                     .body(Body::from(build_multipart(png_magic, "gpt-image-2")))
                     .unwrap(),
@@ -1656,10 +1662,15 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     )
     .await;
     assert_eq!(st_codex_png, StatusCode::OK);
-    assert_eq!(
-        codex_captured.lock().unwrap().last().unwrap().0,
-        "cvm_ok:images_edit"
-    );
+    {
+        let cap = codex_captured.lock().unwrap();
+        let (op, envelope) = cap.last().unwrap();
+        assert_eq!(op, "cvm_ok:images_edit");
+        assert_eq!(
+            envelope["headers"]["x-codex-turn-metadata"],
+            r#"{"sandbox":"none"}"#
+        );
+    }
 
     // D) Gemini Images: `generations` + multipart GIF `edits` routed to `craggemini.sock`
     let (st_gem_gen, _, v_gem_gen) = resp_json_and_status(
@@ -1999,6 +2010,16 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             search.get::<_, Option<&str>>(0),
             Some("11111111-2222-4333-8444-555555555555")
         );
+        let charged = client
+            .query_one(
+                "SELECT actual_cost FROM usage_logs WHERE via='gemini-images' AND status=200
+             AND model='gemini-3.1-flash-image' LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        // 20 text inputs at $0.50/M and 80 image outputs at $60/M.
+        assert_eq!(charged.get::<_, Option<f64>>(0), Some(0.00481));
         let rows = client
             .query("SELECT via FROM usage_logs ORDER BY created_at ASC", &[])
             .await

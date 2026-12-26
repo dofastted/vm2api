@@ -8,7 +8,7 @@ export type BillingItem = {
   tokens_out: number
   /** 乘分组倍率后的费用（actual_cost） */
   cost_usd: number
-  /** 官方价（total_cost），与 dashboard 今日/累计同口径 */
+  /** 倍率前基础价，仅供核对 */
   official_cost_usd?: number
 }
 
