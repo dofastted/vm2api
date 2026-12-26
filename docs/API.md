@@ -589,12 +589,14 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 ### Claude 订阅账号的外来会话检查
 
-管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。全局策略和信任记录保留时间随「保存 Anthropic」一起提交。展开后可查看各池继承的全局策略或本池指定的策略。点击池旁的「配置」可单独保存该池的策略，恢复继承时使用已保存的全局值。
+
+建议升级后先观察。请求详情的「会话信息」在「思考强度」之后显示外来会话标记，缺少思考强度也会显示已有的标记。可在「风控与审核裁决」核对结果。历史未验证只表示没有匹配的信任记录，不能据此确定历史来自其他平台。升级时不从旧日志或调度粘性记录补登记，已有会话可能反复被标记。没有标记也不能证明已通过验证。
 
 `PUT /api/panel/routing` 示例
 
 ```json
-{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+{"vendors":{"anthropic":{"session":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}}}
 ```
 
 | 模式 | 遇到没有本地可信记录的历史会话 |
