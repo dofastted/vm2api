@@ -61,12 +61,14 @@ pub fn pick_auto_proxy(
         .map(|s| trim(s).to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let dedicated = pool.degraded_pool_ids()?;
     let list_for = |target: Option<&str>| -> Vec<Value> {
         pool.proxies(target)
             .into_iter()
             .filter(|p| {
                 let id = p.get("id").map(to_js_string).unwrap_or_default();
-                if id.is_empty() || !p.get("enabled").is_some_and(truthy) {
+                if id.is_empty() || dedicated.contains(&id) || !p.get("enabled").is_some_and(truthy)
+                {
                     return false;
                 }
                 if p.get("kind").and_then(Value::as_str) == Some("local")

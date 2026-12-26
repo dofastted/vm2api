@@ -169,6 +169,10 @@ test('batch import gives each account its own seat, chosen row first, and marks 
       geminiSeats(1, [env('gemini-x', 'px-2')])
     )
   ).toEqual(['px-1', 'px-3'])
+  // A row kept for degraded accounts is used only when it was chosen.
+  expect(geminiBatchProxyIds('px-1', rows, 2, empty, ['px-1', 'px-2'])).toEqual(
+    ['px-1', 'px-3']
+  )
   // Unknown seats: every account on the chosen row, as before.
   expect(geminiBatchProxyIds('px-1', rows, 3, null)).toEqual([
     'px-1',

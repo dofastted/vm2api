@@ -1775,7 +1775,10 @@ impl OpenAiDegradedMonitor {
                                         let drop_n = st_rec.tried_proxies.len() - MAX_TRIED_PROXIES;
                                         st_rec.tried_proxies.drain(..drop_n);
                                     }
-                                    let to_host = format!("{}:{}", nxt_snap.host, nxt_snap.port);
+                                    let to_host = vm2_slot::socks::socks_endpoint(
+                                        &nxt_snap.host,
+                                        &f64::from(nxt_snap.port).into(),
+                                    );
                                     st_rec.switches.push(json!({
                                         "at": ts,
                                         "from": cur_px,

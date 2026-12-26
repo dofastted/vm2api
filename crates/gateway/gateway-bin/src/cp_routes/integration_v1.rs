@@ -830,6 +830,7 @@ fn project_proxy_pool(raw: &Value) -> Value {
     if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
         cfg.remove("dns_primary");
         cfg.remove("dns_disable_svcb_https");
+        cfg.remove("degraded_pool_ids");
         out.insert("config".into(), Value::Object(cfg));
     }
     Value::Object(out)

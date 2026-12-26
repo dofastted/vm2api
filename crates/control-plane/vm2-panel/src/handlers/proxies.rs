@@ -651,10 +651,16 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
+/// Config keys only an administrator sees.
+fn hide_admin_config(cfg: &mut Map<String, Value>) {
+    cfg.remove("dns_primary");
+    cfg.remove("degraded_pool_ids");
+}
+
 fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
     if role != "admin" {
         if let Some(Value::Object(cfg)) = snap.get_mut("config") {
-            cfg.remove("dns_primary");
+            hide_admin_config(cfg);
         }
     }
     let params =
@@ -800,12 +806,15 @@ fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
         anthropic: &|_| None,
     };
     let mut snap = panel_snapshot(&input, "user", Some("a"));
-    snap.insert("config".into(), json!({"dns_primary": "private"}));
+    snap.insert(
+        "config".into(),
+        json!({"dns_primary": "private", "degraded_pool_ids": ["first"]}),
+    );
     shape_proxy_list(&mut snap, "user", "?limit=1&offset=1");
     assert_eq!(snap["pagination"]["total"], 2);
     assert_eq!(snap["pagination"]["has_more"], false);
     assert_eq!(snap["proxies"][0]["id"], "second");
-    assert!(snap["config"].get("dns_primary").is_none());
+    assert_eq!(snap["config"], json!({}));
     let mut admin = panel_snapshot(&input, "admin", None);
     shape_proxy_list(&mut admin, "admin", "?limit=9999&offset=50");
     assert_eq!(admin["pagination"]["total"], 3);
@@ -979,6 +988,13 @@ async fn import(
         }
     };
     extra.set("ownerUserId", from_serde(&owner));
+    // Only a panel administrator edits the list; an integration token's `proxies:write` does not.
+    extra.set(
+        "degradedPool",
+        role == "admin"
+            && auth.kind != crate::auth::AuthKind::Integration
+            && field("degraded_pool") == Some(&Value::Bool(true)),
+    );
     let vms = facts_vms(&c.deps).await;
     let nodes = c.svc.nodes.nodes();
     let actor = actor_of(&auth);
@@ -996,13 +1012,21 @@ async fn import(
     let skip_details: Vec<Value> = result
         .skip_details()
         .iter()
-        .map(|o| Value::Object(obj_to_serde(o)))
+        .map(|o| {
+            let mut o = obj_to_serde(o);
+            // The line of an unparsable record is the raw input, credentials included.
+            if o.get("reason") == Some(&json!("parse_failed")) {
+                o.remove("line");
+            }
+            Value::Object(o)
+        })
         .collect();
     let mut data = json!({
         "added": result.added.len(),
         "skipped": result.skipped.len(),
         "items": items,
         "skip_details": skip_details,
+        "degraded_pool_added": result.degraded_pool_added,
         "bound": Value::Null,
         "worker": Value::Null,
         "timezone": Value::Null,
@@ -1089,7 +1113,7 @@ async fn get_config(
     let mut cfg = public_config(&ctl.pool.config, false);
     drop(ctl);
     if role_of(&auth) != "admin" {
-        cfg.remove("dns_primary");
+        hide_admin_config(&mut cfg);
     }
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }

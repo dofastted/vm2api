@@ -53,6 +53,7 @@ import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { DegradedProxyPool } from './degraded-proxy-pool'
 import { DubiasFingerprintPanel } from './dubias-panel'
 import { PelicanBicyclePanel } from './pelican-panel'
 import { ProbeAudioPanel } from './probe-audio'
@@ -953,6 +954,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     />
                   </div>
                 </div>
+                <DegradedProxyPool />
               </fieldset>
 
               <div className='flex flex-wrap items-center gap-2 pt-2'>
