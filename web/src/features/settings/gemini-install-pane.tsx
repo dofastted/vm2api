@@ -51,10 +51,10 @@ import {
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
   geminiCheckLabels,
+  geminiHostBundleState,
   geminiMaintenanceCodeLabel,
   geminiPayloadLabels,
   geminiPhaseLabels,
-  isGeminiHostBundleOutdated,
   type MaintenanceRelease,
   type MaintenanceRequest,
   type MaintenanceSnapshot,
@@ -183,8 +183,10 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
 
 function HostBundleDriftNotice({
   snapshot,
+  blocking,
 }: {
   snapshot: MaintenanceSnapshot
+  blocking: boolean
 }) {
   const [copied, setCopied] = useState<'ok' | 'failed' | null>(null)
   const upgradeCmd = buildGeminiHostUpgradeCommand(
@@ -212,11 +214,16 @@ function HostBundleDriftNotice({
   return (
     <div className='space-y-2'>
       <Alert>
-        <AlertTitle>宿主组件需要更新</AlertTitle>
+        <AlertTitle>
+          {blocking ? '宿主组件需要更新' : '宿主脚本有更新'}
+        </AlertTitle>
         <AlertDescription className='space-y-1'>
           <p>
             宿主组件是 <code>{hostVerLabel}</code>，vm2api 是{' '}
-            <code>{controlVerLabel}</code>。更新前不能安装或修复 CRAGGemini。
+            <code>{controlVerLabel}</code>。
+            {blocking
+              ? '宿主组件低于可用的最低版本，更新前不能安装、修复或更新 CRAGGemini。'
+              : '不影响使用，可在方便时更新。'}
           </p>
           <p>在宿主机运行下面的命令，只更新 Google 宿主，不影响其他厂牌。</p>
         </AlertDescription>
@@ -245,11 +252,11 @@ function HostBundleDriftNotice({
 
 function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   const { service, payload } = snapshot
-  const bundleOutdated = isGeminiHostBundleOutdated(snapshot)
+  const bundleState = geminiHostBundleState(snapshot)
   const showBundleRow =
     snapshot.host_bundle_version !== undefined ||
     snapshot.control_plane_version !== undefined ||
-    bundleOutdated
+    bundleState === 'outdated'
   return (
     <>
       <dl className='grid grid-cols-1 gap-x-4 gap-y-3 text-sm sm:grid-cols-2'>
@@ -301,14 +308,22 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
                   （vm2api v{snapshot.control_plane_version}）
                 </span>
               ) : null}
-              {bundleOutdated ? (
+              {bundleState === 'outdated' ? (
                 <Badge variant='outline'>需同步宿主组件</Badge>
+              ) : null}
+              {bundleState === 'update_available' ? (
+                <Badge variant='outline'>有更新</Badge>
               ) : null}
             </dd>
           </div>
         ) : null}
       </dl>
-      {bundleOutdated ? <HostBundleDriftNotice snapshot={snapshot} /> : null}
+      {bundleState === 'outdated' || bundleState === 'update_available' ? (
+        <HostBundleDriftNotice
+          snapshot={snapshot}
+          blocking={bundleState === 'outdated'}
+        />
+      ) : null}
       {payload.activation_required ? (
         <Alert>
           <AlertTitle>当前版本需要兑换</AlertTitle>
