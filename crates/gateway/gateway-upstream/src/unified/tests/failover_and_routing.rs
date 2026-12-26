@@ -4172,16 +4172,18 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     };
     let ok = (200, None);
     let sticky = "550e8400-e29b-41d4-a716-4466554400a1";
+    let sibling = "550e8400-e29b-41d4-a716-4466554400a4";
     let second = "550e8400-e29b-41d4-a716-4466554400a2";
     let third = "550e8400-e29b-41d4-a716-4466554400a3";
 
     assert_eq!(send(sticky, "claude-sonnet-4-6").await, ok);
-    assert_eq!(hits(), (1, 0));
+    assert_eq!(send(sibling, "claude-sonnet-4-6").await, ok);
+    assert_eq!(hits(), (2, 0));
 
     // The pinned slot's gate closes: the same request is answered by the other slot.
     a_mode.store(LOCAL_GATE, Ordering::SeqCst);
     assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
-    assert_eq!(hits(), (2, 1));
+    assert_eq!(hits(), (3, 1));
     let parked = slot_a();
     assert!(parked.restricted);
     assert_eq!(parked.restriction_until_ms, Some(130_000));
@@ -4191,9 +4193,12 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     assert_eq!(parked.consecutive_failures, 0);
 
     // No further request reaches the parked slot, although it would answer now.
+    // Sessions pinned to it, and new ones, go straight to the other slot.
     a_mode.store(OK, Ordering::SeqCst);
-    assert_eq!(send(second, "claude-sonnet-4-6").await, ok);
-    assert_eq!(hits(), (2, 2));
+    for (session, b_total) in [(sticky, 2), (sibling, 3), (second, 4)] {
+        assert_eq!(send(session, "claude-opus-5-5").await, ok);
+        assert_eq!(hits(), (3, b_total));
+    }
 
     // Both slots parked: the client gets a 429 and no slot is tried again.
     clock.advance_ms(20_000);
@@ -4201,23 +4206,23 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     // The request that discovers b's gate has nowhere left to go. The client-facing Retry-After
     // keeps the existing 60s ceiling for pool-busy replies.
     assert_eq!(send(second, "claude-sonnet-4-6").await, (429, Some(60)));
-    assert_eq!(hits(), (2, 3));
+    assert_eq!(hits(), (3, 5));
     // Later requests are refused without touching a slot. The scheduler error carries the nearest
     // expiry; the HTTP layer renders it as the same pool-busy 429.
     assert_eq!(send(third, "claude-sonnet-4-6").await, (503, Some(100)));
-    assert_eq!(hits(), (2, 3));
+    assert_eq!(hits(), (3, 5));
     b_mode.store(OK, Ordering::SeqCst);
 
     // At expiry the slot serves again, and the session goes back to it.
     clock.advance_ms(100_000);
     assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
-    assert_eq!(hits(), (3, 3));
+    assert_eq!(hits(), (4, 5));
     assert!(!slot_a().restricted);
 
     clock.advance_ms(20_000);
     a_mode.store(UPSTREAM_429, Ordering::SeqCst);
     assert_eq!(send(third, "claude-fable-5-2").await, ok);
-    assert_eq!(hits(), (4, 4));
+    assert_eq!(hits(), (5, 6));
     let cooled = slot_a();
     assert_eq!(cooled.node_cooldown_until_ms, 0);
     assert!(
@@ -4233,7 +4238,7 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
     a_mode.store(OK, Ordering::SeqCst);
     b_mode.store(UPSTREAM_429, Ordering::SeqCst);
     assert_eq!(send(second, "claude-opus-5-5").await, ok);
-    assert_eq!(hits(), (5, 5));
+    assert_eq!(hits(), (6, 7));
 
     a_srv.abort();
     b_srv.abort();

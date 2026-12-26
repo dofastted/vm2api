@@ -1312,6 +1312,11 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
         );
     };
 
+    // A session already pinned to vm-a that never meets the cooldown itself.
+    let pinned = engine.acquire(req("r0", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(pinned.selected_node.node_id, "vm-a");
+    succeed(pinned.lease_id);
+
     let first = engine.acquire(req("r1", "claude-fable-5-2")).await.unwrap();
     let second = engine.acquire(req("r2", "claude-opus-5-5")).await.unwrap();
     assert_eq!(first.selected_node.node_id, "vm-a");
@@ -1325,6 +1330,15 @@ async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires()
     assert_eq!(parked.node_cooldown_until_ms, 0);
     assert_eq!(parked.sink_seq, 0);
     assert_eq!(parked.consecutive_failures, 0);
+
+    // Later turns of sessions pinned to the parked slot move at once, without queueing.
+    for session in ["r0", "r2"] {
+        let mut next = req(session, "claude-opus-5-5");
+        next.request_id = CompactString::from(format!("{session}-next"));
+        let moved = engine.acquire(next).await.unwrap();
+        assert_eq!(moved.selected_node.node_id, "vm-b", "{session}");
+        succeed(moved.lease_id);
+    }
 
     // A real Fable 429 on the parked slot leaves a model cooldown, which would otherwise make
     // the slot eligible for a probe.
