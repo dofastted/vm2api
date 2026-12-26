@@ -34,8 +34,8 @@ use agent_sessions::handle_agent_sessions_http;
 pub use auth_quota::{GatewayRateLimiter, resolve_origin_pool_id};
 pub(crate) use auth_quota::{
     acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
+    current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
     flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
 };
 pub(crate) use fallback::{answer_unhandled, is_agent_sessions_request};

@@ -201,6 +201,12 @@ async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_rela
 
 #[cfg(unix)]
 #[tokio::test]
+async fn codex_media_rows_charges_and_request_holds_e2e() {
+    e2e_gateway::ws_and_realtime::codex_media_rows_charges_and_request_holds_e2e().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_replay_without_postgres() {
     e2e_gateway::ws_and_realtime::responses_ws_contract_binary_1003_queue_32_interrupt_and_replay_without_postgres().await;
 }

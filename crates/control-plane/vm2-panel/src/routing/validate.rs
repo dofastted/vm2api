@@ -296,6 +296,24 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_workspace_privacy",
         )?;
     }
+    if codex.contains_key("media_prices") {
+        use vm2_core::routing::CodexMediaPrices;
+        let code = "invalid_codex_media_prices";
+        let Some(prices) = plain_object(codex.get("media_prices")) else {
+            return Err(bad(code, "codex.media_prices 必须是对象"));
+        };
+        for (key, value) in prices {
+            if !CodexMediaPrices::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media_prices.{key} 不受支持")));
+            }
+            if CodexMediaPrices::parse_price(value).is_none() {
+                return Err(bad(
+                    code,
+                    format!("codex.media_prices.{key} 必须是不小于 0 的数字"),
+                ));
+            }
+        }
+    }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));

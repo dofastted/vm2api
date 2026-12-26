@@ -1394,6 +1394,7 @@ async fn handle_alpha_search_inner(
             usage_json: None,
             is_images: false,
             codex_images: None,
+            media: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: Some(&payload),
