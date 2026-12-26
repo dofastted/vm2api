@@ -202,13 +202,6 @@ pub enum TrashError {
     Io(#[from] std::io::Error),
 }
 
-impl TrashError {
-    /// Whether the slot's files are exactly where they were (the caller may report and stop).
-    pub fn slot_untouched(&self) -> bool {
-        !matches!(self, TrashError::RollbackFailed { .. })
-    }
-}
-
 /// A prepared entry: `meta.json` written, same filesystem proven, nothing of the slot moved yet.
 #[derive(Debug)]
 pub struct Prepared {
@@ -702,20 +695,6 @@ impl SlotTrash {
             .into_iter()
             .map(|l| (l.name, l.meta))
             .collect())
-    }
-
-    /// Total bytes held by the bin (panel quota line).
-    pub fn usage_bytes(&self) -> Result<u64, TrashError> {
-        Ok(self
-            .list_all()?
-            .iter()
-            .map(|l| {
-                l.meta.as_ref().map_or_else(
-                    || dir_size(Path::new(&jspath::join(&[&self.area_dir(l.area), &l.name]))),
-                    |m| m.bytes,
-                )
-            })
-            .sum())
     }
 
     /// Snapshot a single entry directly while the caller holds [`Self::lock_entry`] (`P2-2 / N6`)

@@ -286,37 +286,6 @@ pub fn derive_schedule_fields(vm: &mut JsObject, preserve_status: bool) {
     }
 }
 
-/// True when the slot is in `lifecycle.state == "retiring"`.
-pub fn is_retiring(vm: &JsObject) -> bool {
-    vm.get("lifecycle")
-        .and_then(|l| l.get("state"))
-        .and_then(JsValue::as_str)
-        == Some("retiring")
-}
-
-/// True when the slot is in `lifecycle.state == "quarantined"`.
-pub fn is_quarantined(vm: &JsObject) -> bool {
-    vm.get("lifecycle")
-        .and_then(|l| l.get("state"))
-        .and_then(JsValue::as_str)
-        == Some("quarantined")
-}
-
-/// A quarantined or retiring slot keeps its `unschedulable` against every path except the
-/// lifecycle judge itself (`by = "lifecycle"`) and an operator credential import
-/// (`by = "credential_import"`).
-pub fn lifecycle_locked(vm: &JsObject, by: Option<&str>) -> bool {
-    match vm
-        .get("lifecycle")
-        .and_then(|l| l.get("state"))
-        .and_then(JsValue::as_str)
-    {
-        Some("retiring") => true,
-        Some("quarantined") => !matches!(by, Some("lifecycle" | "credential_import")),
-        _ => false,
-    }
-}
-
 /// `applyScheduleOff(vm, off, { reason, now, preserveStatus })`.
 pub fn apply_schedule_off(
     vm: &mut JsObject,
@@ -589,33 +558,4 @@ pub enum ScheduleState {
     Unschedulable { reason: String, detail: JsValue },
     Restricted { hold: String, detail: JsValue },
     On,
-}
-
-/// Priority `off` > `unschedulable` > `restricted(hold)` > `on`.
-pub fn schedule_state_of(vm: &JsObject) -> ScheduleState {
-    if is_true(vm.get("schedule_off")) {
-        return ScheduleState::Off {
-            reason: vm
-                .get("schedule_off_reason")
-                .and_then(JsValue::as_str)
-                .map(str::to_string),
-        };
-    }
-    if let Some(u) = vm.get("unschedulable").filter(|u| u.truthy()) {
-        if let Some(r) = reason_of(Some(u)) {
-            return ScheduleState::Unschedulable {
-                reason: r.to_js_string(),
-                detail: u.get("detail").cloned().unwrap_or(JsValue::Null),
-            };
-        }
-    }
-    if let Some(h) = vm.get("schedule_hold").filter(|h| h.truthy()) {
-        if let Some(r) = reason_of(Some(h)) {
-            return ScheduleState::Restricted {
-                hold: r.to_js_string(),
-                detail: h.get("detail").cloned().unwrap_or(JsValue::Null),
-            };
-        }
-    }
-    ScheduleState::On
 }
