@@ -3,6 +3,7 @@ import path from 'node:path'
 import { inspectContainer } from '../vm/vm-runtime.mjs'
 import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
 import { pushCragSlot } from '../cluster/remote-slot-files.mjs'
+import { guestCragArch } from '../vm/crag-target.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
 import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
 import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
@@ -201,20 +202,63 @@ export async function assertAuthLoginReady(
       : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
   }
   let present = await checkPresent()
+  let missing = null
   if (!present && host.bakedKernel && !host.native && projectRoot && typeof pushRemoteCrag === 'function') {
     const refreshRemote = async () => {
-      if (await checkPresent()) return true
+      if (await checkPresent()) return { present: true }
+      // The node is the only place this binary can come from, so the push outcome is the diagnosis.
+      let outcome
       try {
-        await pushRemoteCrag(vm, projectRoot, null, { required: false })
-      } catch {
-        // Keep fail-closed behavior below if the node is unreachable or push fails.
+        const pushed = await pushRemoteCrag(vm, projectRoot, null, { required: false })
+        outcome = pushed?.skipped === 'missing' ? missingPackageOutcome(vm) : null
+      } catch (error) {
+        outcome = pushFailedOutcome(error)
       }
-      return await checkPresent()
+      if (await checkPresent()) return { present: true }
+      return { present: false, missing: outcome || stillMissingOutcome(bin) }
     }
-    present = lockKey ? await withVmLock(lockKey, refreshRemote) : await refreshRemote()
+    ;({ present, missing = null } = lockKey ? await withVmLock(lockKey, refreshRemote) : await refreshRemote())
   }
-  if (!present) throw fail('claude_cli_missing', 'CRAG 包内原生 Claude Code 不存在或不可执行，请先同步客户端')
+  if (!present) {
+    const base = 'CRAG 包内原生 Claude Code 不存在或不可执行'
+    if (!missing) throw fail('claude_cli_missing', `${base}，请先同步客户端`)
+    throw fail('claude_cli_missing', `${base}：${missing.detail}`, missing.reason)
+  }
   return bin
+}
+
+const PUSH_ERROR_DETAIL_MAX = 200
+
+/** One line, bounded: node SSH/SFTP errors can be multi-line and are shown verbatim in the terminal. */
+function pushErrorDetail(error) {
+  const text = String(error?.message || error || 'unknown error')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const clipped = text.length > PUSH_ERROR_DETAIL_MAX ? `${text.slice(0, PUSH_ERROR_DETAIL_MAX)}…` : text
+  const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(error.code) ? error.code : ''
+  return code ? `${code}: ${clipped}` : clipped
+}
+
+function pushFailedOutcome(error) {
+  return {
+    reason: 'remote_push_failed',
+    detail: `自动同步到节点失败（${pushErrorDetail(error)}），请检查节点 SSH 连通与磁盘空间后重试`,
+  }
+}
+
+function missingPackageOutcome(vm) {
+  const arch = guestCragArch(vm, { remote: true })
+  return {
+    reason: 'crag_package_missing_for_arch',
+    detail: `控制面没有 ${arch} 架构的 CRAG v2 包，无法同步到该节点，请先安装对应架构的 CRAG 包`,
+  }
+}
+
+function stillMissingOutcome(bin) {
+  return {
+    reason: 'remote_cli_still_missing',
+    detail: `已同步 CRAG 包，但槽位内仍找不到 ${bin}，请检查节点 slot-bin 挂载后重试`,
+  }
 }
 
 export function nativeLoginLaunch(bin, configDir) {

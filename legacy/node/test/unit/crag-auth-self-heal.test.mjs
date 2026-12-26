@@ -500,4 +500,49 @@ test('T11: remote cluster slot assertAuthLoginReady auto-heals missing 2.1.354 C
     }),
     { code: 'claude_cli_missing' },
   )
+
+  // T14: the push failure cause reaches the terminal instead of a bare "sync the client" hint
+  await assert.rejects(
+    assertAuthLoginReady(root, remoteVm, {
+      cliExists: async () => false,
+      pushRemoteCrag: async () => {
+        throw Object.assign(new Error('SFTP write timed out\nafter 60000ms'), { code: 'sftp_timeout' })
+      },
+    }),
+    (err) => {
+      assert.equal(err.code, 'claude_cli_missing')
+      assert.equal(err.reason, 'remote_push_failed')
+      assert.match(err.message, /自动同步到节点失败/)
+      assert.match(err.message, /sftp_timeout: SFTP write timed out after 60000ms/)
+      return true
+    },
+  )
+
+  // T15: no CRAG package for the node arch is reported, not silently skipped
+  await assert.rejects(
+    assertAuthLoginReady(root, { ...remoteVm, runtime: { ...remoteVm.runtime, arch: 'arm64' } }, {
+      cliExists: async () => false,
+      pushRemoteCrag: async () => ({ ok: true, pushed: false, skipped: 'missing' }),
+    }),
+    (err) => {
+      assert.equal(err.code, 'claude_cli_missing')
+      assert.equal(err.reason, 'crag_package_missing_for_arch')
+      assert.match(err.message, /arm64/)
+      return true
+    },
+  )
+
+  // T16: push reported success but the binary is still absent
+  await assert.rejects(
+    assertAuthLoginReady(root, remoteVm, {
+      cliExists: async () => false,
+      pushRemoteCrag: async () => ({ ok: true, pushed: true }),
+    }),
+    (err) => {
+      assert.equal(err.code, 'claude_cli_missing')
+      assert.equal(err.reason, 'remote_cli_still_missing')
+      assert.match(err.message, /claude-code-2\.1\.354\/claude/)
+      return true
+    },
+  )
 })
