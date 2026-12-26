@@ -264,16 +264,19 @@ mod tests {
             .unwrap();
         }
         let repo = store.credential_lifecycles();
-        // A second import of `pair` runs to its end while the first one is still reading the row.
+        // While the first import of `pair` is reading, a second one finds nothing stored yet and
+        // runs to its end.
         let tracker = Arc::new_cyclic(|me: &std::sync::Weak<LifecycleTracker>| {
             let (me, stored) = (me.clone(), stored_lifecycle(store.clone()));
             let raced = AtomicBool::new(false);
             LifecycleTracker::new().with_cold_lookup(Arc::new(move |c| {
-                let row = stored(c);
-                if c.slot_id == "pair" && !raced.swap(true, Ordering::Relaxed) {
+                if c.slot_id == "pair" {
+                    if raced.swap(true, Ordering::Relaxed) {
+                        return None;
+                    }
                     me.upgrade().unwrap().call(import("pair"));
                 }
-                row
+                stored(c)
             }))
         });
         let flusher =
@@ -323,6 +326,7 @@ mod tests {
         for slot in ["back", "late"] {
             tracker.call(import(slot));
         }
+        assert_ne!(tracker.active("late").unwrap().lifecycle_id, "late-json");
         flush_lifecycles(&tracker, &flusher).await.unwrap();
         for slot in ["back", "late"] {
             spend(slot).await;
