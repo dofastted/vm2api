@@ -723,7 +723,7 @@ function session(v: VendorId): SettingPage {
               [false, '剥离'],
             ],
             {
-              read: (raw) => (raw == null ? true : raw),
+              read: (raw) => raw === true,
               say: {
                 true: '正常请求保留历史思考签名。',
                 false: '正常请求剥离历史思考签名。',

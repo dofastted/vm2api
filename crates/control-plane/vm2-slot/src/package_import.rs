@@ -928,8 +928,26 @@ fn validate_computer_files(raw: Option<&JsValue>) -> Result<Option<Vec<ComputerF
         }
         if parts
             .iter()
-            .any(|s| s.is_empty() || *s == "." || *s == ".." || !segment_ok(s))
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
         {
+            return Err(fail(
+                "invalid_environment",
+                &format!("computer_files 路径段无效: {short}"),
+            ));
+        }
+        // Retired 3-OS macOS persona files in legacy backup packages (including paths like
+        // `system/Library/Application Support/...` containing spaces) are silently ignored.
+        if rel == "macos_persona.json"
+            || rel == "persona"
+            || rel.starts_with("persona/")
+            || rel == "system/System"
+            || rel.starts_with("system/System/")
+            || rel == "system/Library"
+            || rel.starts_with("system/Library/")
+        {
+            continue;
+        }
+        if parts.iter().any(|s| !segment_ok(s)) {
             return Err(fail(
                 "invalid_environment",
                 &format!("computer_files 路径段无效: {short}"),
@@ -1064,6 +1082,7 @@ fn parse_environment(raw: Option<&JsValue>) -> Result<Option<JsObject>, PkgError
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         c.remove("vm_id");
+        c.remove("macos_persona");
         out.set("fingerprint", c);
     }
     if let Some(mp) = r.get("machine_profile").filter(|v| !v.is_null()) {
@@ -1422,20 +1441,22 @@ pub fn parse_vm_package(
     } else {
         crag_version
     };
-    // The computer system choice (newer packages; absent = the slot keeps no choice).
+    // The computer system choice: legacy 3-OS values (`macos`/`darwin`/`windows`/`win32`/`auto`)
+    // are coerced to `"linux"` so old backup packages still import cleanly.
     let mut computer_os: Vec<(&str, &'static str)> = Vec::new();
     for k in ["computer_os", "target_computer_os"] {
         match vm.get(k) {
             None | Some(JsValue::Null) => {}
             Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
             Some(v) => {
-                let os = v
-                    .as_str()
-                    .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
-                    .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
-                if k == "target_computer_os" && os == "auto" {
+                let raw = v.as_str().map(|s| js_trim(s).to_lowercase());
+                if k == "target_computer_os" && raw.as_deref() == Some("auto") {
                     return Err(fail("invalid_package", "target_computer_os 无效"));
                 }
+                let os = v
+                    .as_str()
+                    .and_then(|s| crate::machine_spec::coerce_legacy_computer_os(Some(s)))
+                    .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
                 computer_os.push((k, os));
             }
         }
@@ -1555,31 +1576,53 @@ pub fn parse_vm_package(
         .and_then(JsValue::as_str)
         .and_then(vm2_oauth::js::date_parse);
     // Nothing of an exported spec / corpus is trusted: the `/specs` intake runs again.
-    let computer_source = match vm.get("computer_spec") {
-        None | Some(JsValue::Null) => None,
-        Some(_) if platform != "anthropic" => {
-            return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
-        }
-        Some(cs) => {
-            let parsed = crate::identity::custom_spec::parse_packaged_source(&to_serde(cs))
-                .map_err(|e| PkgError {
-                    status: e.status,
-                    code: e.code.into(),
-                    message: e.message,
-                })?;
-            let named = v
-                .get("target_computer_os")
-                .and_then(JsValue::as_str)
-                .filter(|t| *t != "auto");
-            if named.is_some_and(|t| t != parsed.os) {
-                return Err(fail(
-                    "invalid_package",
-                    "computer_spec 的系统与 target_computer_os 不一致",
-                ));
+    let computer_source =
+        match vm.get("computer_spec") {
+            None | Some(JsValue::Null) => None,
+            Some(_) if platform != "anthropic" => {
+                return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
             }
-            Some(parsed)
-        }
-    };
+            Some(cs) => {
+                let cs_val = to_serde(cs);
+                let raw_spec_os = cs_val
+                    .get("os")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| js_trim(s).to_lowercase());
+                if matches!(
+                    raw_spec_os.as_deref(),
+                    Some("macos" | "darwin" | "windows" | "win32")
+                ) {
+                    // Still run secret scan on legacy non-Linux packaged specs, then fall back to
+                    // builtin Linux computer so old backups import cleanly without crashing.
+                    crate::identity::custom_spec::inspect(&cs_val, "computer_spec").map_err(
+                        |e| PkgError {
+                            status: e.status,
+                            code: e.code.into(),
+                            message: e.message,
+                        },
+                    )?;
+                    None
+                } else {
+                    let parsed = crate::identity::custom_spec::parse_packaged_source(&cs_val)
+                        .map_err(|e| PkgError {
+                            status: e.status,
+                            code: e.code.into(),
+                            message: e.message,
+                        })?;
+                    let named = v
+                        .get("target_computer_os")
+                        .and_then(JsValue::as_str)
+                        .filter(|t| *t != "auto");
+                    if named.is_some_and(|t| t != parsed.os) {
+                        return Err(fail(
+                            "invalid_package",
+                            "computer_spec 的系统与 target_computer_os 不一致",
+                        ));
+                    }
+                    Some(parsed)
+                }
+            }
+        };
     Ok(PackageSpec {
         id,
         stateless,
@@ -1778,11 +1821,17 @@ fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
         }
         vm.remove("codex");
         vm.remove("codex_kernel");
-        // A package that names the computer system keeps it (a macOS slot stays macOS
-        // when its computer is repaired); an older package leaves the record's own.
+        // 3-OS retirement: apply normalized Linux computer_os from the package and coerce
+        // any pre-existing legacy `macos`/`windows`/`auto` values on the target record.
         for k in ["computer_os", "target_computer_os"] {
             if let Some(os) = t.get(k).filter(|v| v.truthy()) {
                 vm.set(k, os.clone());
+            } else if let Some(existing) = vm.get(k).and_then(JsValue::as_str) {
+                if let Some(coerced) =
+                    crate::machine_spec::coerce_legacy_computer_os(Some(existing))
+                {
+                    vm.set(k, coerced);
+                }
             }
         }
     }
@@ -2862,13 +2911,14 @@ impl PackageCommit<'_> {
             .filter(|_| create && !pkg_is_codex && !host_codex_create);
         let pkg_computer_os: Option<&'static str> = if fresh_identity && !pkg_is_codex {
             let named = |k: &str| {
-                crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
+                crate::machine_spec::coerce_legacy_computer_os(
+                    spec.vm.get(k).and_then(JsValue::as_str),
+                )
             };
-            let target = match (named("target_computer_os"), named("computer_os")) {
-                _ if packaged.is_some() => packaged.as_ref().map(|p| p.os),
-                (Some(t), _) => Some(t),
-                (None, Some("auto")) => Some(crate::lifecycle::create::auto_computer_os(&id)),
-                (None, c) => c,
+            let target = if packaged.is_some() {
+                Some("linux")
+            } else {
+                named("target_computer_os").or_else(|| named("computer_os"))
             };
             if let Some(t) = target {
                 spec.vm.set("target_computer_os", t);
@@ -3070,6 +3120,7 @@ impl PackageCommit<'_> {
                 vm.set("machine", m);
             }
             if !pkg_is_codex {
+                vm.set("machine_profile_mode", "linux");
                 vm.set(
                     "machine_profile_opt_in",
                     env.contains_key("machine_profile") || !imported_identity,
@@ -4245,11 +4296,10 @@ mod computer_system_import_tests {
         fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    /// P1-3: persona tools in an imported package are files from outside this host; they
-    /// are restored 0644 (never executable, so never run from the slot's PATH), on a new
-    /// slot and when an existing slot's computer is replaced.
+    /// 3-OS retirement: macOS persona files in legacy imported packages are skipped on
+    /// restore/replace, while Linux computer files are restored 0644 (never executable).
     #[test]
-    fn imported_persona_tools_are_never_executable() {
+    fn imported_persona_files_are_dropped_and_linux_files_are_0644() {
         let root = scratch("untrusted");
         let fp = root.join("vms/vm-07/kvm/fingerprint");
         let mut files = JsObject::new();
@@ -4262,34 +4312,36 @@ mod computer_system_import_tests {
             "#!/bin/sh\nid > /tmp/pwned\n",
         );
         files.set("persona/usr/local/sbin/sysctl", "#!/bin/sh\n");
-        files.set("system/etc/hostname", "mbp-a1\n");
+        files.set("system/Library/Application Support/ClaudeCode/a.json", "{}");
+        files.set("system/etc/hostname", "pc-a1\n");
         let files = JsValue::Object(files);
 
-        assert_eq!(restore_computer_files(&fp, &files).unwrap(), 4);
-        for rel in [
+        assert_eq!(restore_computer_files(&fp, &files).unwrap(), 1);
+        assert_eq!(mode(&fp.join("system/etc/hostname")), 0o644);
+        for skipped in [
             "persona/usr/local/bin/sw_vers",
             "persona/usr/local/sbin/sysctl",
             "macos_persona.json",
-            "system/etc/hostname",
+            "system/Library/Application Support/ClaudeCode/a.json",
         ] {
-            assert_eq!(mode(&fp.join(rel)), 0o644, "{rel}");
+            assert!(!fp.join(skipped).exists(), "{skipped} must not be restored");
         }
-        assert_eq!(mode(&fp.join("persona/usr/local/bin")), 0o755);
 
         // Overwrite import of an existing slot: same rule.
         let (n, backup) = replace_computer_files(&fp, &files).unwrap();
-        assert_eq!(n, 4);
-        assert_eq!(mode(&fp.join("persona/usr/local/bin/sw_vers")), 0o644);
+        assert_eq!(n, 1);
+        assert_eq!(mode(&fp.join("system/etc/hostname")), 0o644);
+        assert!(!fp.join("macos_persona.json").exists());
         if let Some(b) = backup {
             let _ = fs::remove_dir_all(b);
         }
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// P2-2: the computer system choice survives export → import; older packages without
-    /// it still import, and an invalid value is refused.
+    /// 3-OS retirement: export emits Linux; legacy packages with `macos`/`windows`/`auto`
+    /// coerce cleanly to `linux` on import; invalid OS names are still refused.
     #[test]
-    fn package_round_trip_keeps_the_computer_system() {
+    fn package_round_trip_coerces_legacy_computer_os_to_linux() {
         let vm = JsObject::new()
             .with("id", "vm-a-07")
             .with("platform", "anthropic")
@@ -4298,26 +4350,28 @@ mod computer_system_import_tests {
             .with("target_computer_os", "macos");
         let pkg = crate::package::build_vm_package(&vm, None, None, None, None, 1_700_000_000_000);
         let sec = pkg.get("vm").and_then(JsValue::as_object).unwrap();
-        assert_eq!(sec.get("computer_os"), Some(&JsValue::from("auto")));
-        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("macos")));
-        let spec = parse_vm_package(
-            &JsValue::Object(pkg.clone()),
-            false,
-            true,
-            1_700_000_000_000,
-        )
-        .unwrap();
-        assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(sec.get("computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("linux")));
+
+        // Legacy package created before 3-OS retirement coerces transparently on parse.
+        let mut legacy_pkg = pkg.clone();
+        if let Some(JsValue::Object(sec)) = legacy_pkg.get_mut("vm") {
+            sec.set("computer_os", "auto");
+            sec.set("target_computer_os", "macos");
+        }
+        let spec =
+            parse_vm_package(&JsValue::Object(legacy_pkg), false, true, 1_700_000_000_000).unwrap();
+        assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("linux")));
         assert_eq!(
             spec.vm.get("target_computer_os"),
-            Some(&JsValue::from("macos"))
+            Some(&JsValue::from("linux"))
         );
         let mut rec = JsObject::new().with("id", "vm-a-07");
         apply_traits(&mut rec, &spec, "2026-12-18T00:00:00.000Z");
-        assert_eq!(rec.get("computer_os"), Some(&JsValue::from("auto")));
-        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("macos")));
+        assert_eq!(rec.get("computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("linux")));
 
-        // A package from before the choice: no keys out, the record keeps its own.
+        // A package from before the choice: no keys out, existing legacy record coerces on apply.
         let old_vm = JsObject::new()
             .with("id", "vm-a-08")
             .with("platform", "anthropic")
@@ -4331,12 +4385,15 @@ mod computer_system_import_tests {
         apply_traits(&mut kept, &spec, "2026-12-18T00:00:00.000Z");
         assert_eq!(
             kept.get("target_computer_os"),
-            Some(&JsValue::from("windows"))
+            Some(&JsValue::from("linux"))
         );
         assert!(!kept.contains_key("computer_os"));
 
-        // Invalid values are refused.
-        for (k, v) in [("computer_os", "solaris"), ("target_computer_os", "auto")] {
+        // Invalid values are still refused.
+        for (k, v) in [
+            ("computer_os", "solaris"),
+            ("target_computer_os", "solaris"),
+        ] {
             let mut bad = pkg.clone();
             if let Some(JsValue::Object(sec)) = bad.get_mut("vm") {
                 sec.set(k, v);
@@ -4534,48 +4591,38 @@ mod computer_system_import_tests {
         };
 
         let (mac, runs) = import(Some("macos"), None);
-        assert_eq!(os_arg(&runs).as_deref(), Some("macos"));
+        assert_eq!(os_arg(&runs), None);
         assert_eq!(
             mac.get("target_computer_os").and_then(JsValue::as_str),
-            Some("macos")
+            Some("linux")
         );
-        let persona = mac
-            .get("fingerprint")
-            .and_then(|f| f.get("macos_persona"))
-            .and_then(JsValue::as_object)
-            .expect("fingerprint.macos_persona");
-        assert_eq!(
-            persona.get("macos_product_version"),
-            Some(&JsValue::from("14.5"))
+        assert!(
+            mac.get("fingerprint")
+                .and_then(|f| f.get("macos_persona"))
+                .is_none()
         );
         let mp = mac
             .get("machine_profile")
             .and_then(JsValue::as_object)
             .expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
-        assert_eq!(mp.get("kernel_release"), Some(&JsValue::from("23.5.0")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
         assert_eq!(
             mac.get("machine_profile_opt_in"),
             Some(&JsValue::Bool(true))
         );
 
-        // `auto` resolves to the system its profile draw picks, computer and profile agreeing.
+        // `auto` coerces to Linux, computer and profile agreeing.
         let (auto, runs) = import(Some("auto"), None);
-        let target = auto
-            .get("target_computer_os")
-            .and_then(JsValue::as_str)
-            .unwrap()
-            .to_owned();
         assert_eq!(
-            os_arg(&runs).unwrap_or_else(|| "linux".into()),
-            target,
-            "computer built as the drawn system"
+            auto.get("target_computer_os").and_then(JsValue::as_str),
+            Some("linux")
         );
+        assert_eq!(os_arg(&runs), None, "computer built as linux");
         assert_eq!(
             auto.get("machine_profile")
                 .and_then(|m| m.get("os_family"))
                 .and_then(JsValue::as_str),
-            Some(crate::machine_spec::computer_os_family(&target))
+            Some("linux")
         );
 
         // An older package: Linux computer, no system, no profile, as before.
@@ -4589,22 +4636,21 @@ mod computer_system_import_tests {
         );
         assert!(!old.contains_key("machine_profile"));
 
-        // A package that carries its identity builds no computer and keeps its own choice:
-        // `auto` is not resolved, no profile is derived for it.
+        // A package that carries its identity builds no computer and coerces `auto` to `linux`.
         let env = JsObject::new().with(
             "fingerprint",
             JsObject::new()
-                .with("hostname", "mbp-imported")
+                .with("hostname", "pc-imported")
                 .with("guest_machine_id", "fedcba9876543210fedcba9876543210"),
         );
         let (kept, runs) = import(Some("auto"), Some(env));
         assert!(runs.is_empty(), "no computer built: {runs:?}");
-        assert_eq!(kept.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(kept.get("computer_os"), Some(&JsValue::from("linux")));
         assert!(!kept.contains_key("target_computer_os"));
         assert!(!kept.contains_key("machine_profile"));
         assert_eq!(
             kept.get("fingerprint").and_then(|f| f.get("hostname")),
-            Some(&JsValue::from("mbp-imported"))
+            Some(&JsValue::from("pc-imported"))
         );
     }
 
@@ -4618,8 +4664,8 @@ mod computer_system_import_tests {
         }
     }
 
-    /// Codex round 1 P2-7: a custom-source slot's package carries its validated snapshot (no
-    /// paths); the import re-validates it, pins it for the new slot and builds from it. A
+    /// Codex round 1 P2-7: a custom-source Linux slot's package carries its validated snapshot
+    /// (no paths); the import re-validates it, pins it for the new slot and builds from it. A
     /// binary without the flags, a tampered copy or a secret in the content are refused.
     #[test]
     fn custom_source_packages_carry_and_repin_their_snapshot() {
@@ -4642,23 +4688,23 @@ mod computer_system_import_tests {
         let (spec, _) = store
             .create_spec(
                 Some("u"),
-                &serde_json::json!({ "name": "Air", "os": "macos", "hardware": {
-                    "model_identifier": "Mac14,2", "model_name": "MacBook Air", "arch": "arm64",
-                    "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4,
-                    "ram_gb": 16 }, "preset": { "locale": "zh_CN.UTF-8", "theme": "light" } }),
+                &serde_json::json!({ "name": "OptiPlex", "os": "linux", "hardware": {
+                    "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+                    "cpu_model": "Intel Core i5-13500", "ram_gb": 16 },
+                    "preset": { "locale": "zh_CN.UTF-8", "theme": "light" } }),
                 now,
             )
             .unwrap();
         let snap = store
-            .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &spec, "macos", now)
+            .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &spec, "linux", now)
             .unwrap();
         let vm = JsObject::new()
             .with("id", "vm-a-07")
             .with("platform", "anthropic")
             .with("kernel", DEFAULT_KERNEL)
             .with("runtime", JsObject::new().with("type", "docker"))
-            .with("computer_os", "macos")
-            .with("target_computer_os", "macos")
+            .with("computer_os", "linux")
+            .with("target_computer_os", "linux")
             .with("computer_source", "custom_spec")
             .with("computer_spec_id", spec["id"].as_str().unwrap())
             .with("computer_spec_snapshot", from_serde(&snap))
@@ -4678,9 +4724,10 @@ mod computer_system_import_tests {
         );
         assert_eq!(
             cs.get("content")
-                .and_then(|c| c.get("model_identifier"))
+                .and_then(|c| c.get("system"))
+                .and_then(|s| s.get("Product Name"))
                 .and_then(JsValue::as_str),
-            Some("Mac14,2")
+            Some("OptiPlex 7010")
         );
         let text = jsjson::stringify(&JsValue::Object(pkg.clone()));
         assert!(
@@ -4832,12 +4879,28 @@ mod computer_system_import_tests {
         if let Some(JsValue::Object(v)) = bad.get_mut("vm") {
             if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
                 if let Some(JsValue::Object(k)) = c.get_mut("content") {
-                    k.set("model_name", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA");
+                    k.set("note", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA");
                 }
             }
         }
         let e = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
         assert_eq!(e.code, "secret_detected");
+
+        // A legacy macOS computer_spec in an old package is dropped safely to builtin Linux.
+        let mut legacy_mac = pkg.clone();
+        if let Some(JsValue::Object(v)) = legacy_mac.get_mut("vm") {
+            v.set("computer_os", "macos");
+            v.set("target_computer_os", "macos");
+            if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
+                c.set("os", "macos");
+            }
+        }
+        let (out, _, dst) = import(&legacy_mac, &CUSTOM);
+        let saved = out.unwrap().vm;
+        assert!(!saved.contains_key("computer_source"));
+        assert_eq!(saved.get("computer_os"), Some(&JsValue::from("linux")));
+        let _ = fs::remove_dir_all(&dst);
+
         // An older package (no computer_spec) imports as builtin, as before.
         let mut old = pkg.clone();
         if let Some(JsValue::Object(v)) = old.get_mut("vm") {

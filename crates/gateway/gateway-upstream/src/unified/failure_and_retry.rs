@@ -2385,9 +2385,9 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
-    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
-    // conversation opens with the same sentence and is not this fault.
-    let lower = body_text.to_ascii_lowercase().replace('`', "");
+    // Anthropic may quote `signature` and `thinking` with backticks or single quotes. A thinking
+    // block bound to a different conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace(['`', '\''], "");
     status == StatusCode::BAD_REQUEST
         && lower.contains("invalid signature in thinking")
         && !lower.contains("bound to a different conversation")
@@ -2396,6 +2396,33 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
 #[cfg(test)]
 mod diagnostic_enrichment_tests {
     use super::*;
+
+    #[test]
+    fn invalid_thinking_signature_400_matches_backticks_single_quotes_and_plain() {
+        for msg in [
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            "messages.1.content.0: Invalid 'signature' in 'thinking' block",
+            "messages.1.content.0: Invalid signature in thinking block",
+        ] {
+            assert!(
+                is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, msg),
+                "expected match for {msg}"
+            );
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                "non-400 must not match {msg}"
+            );
+        }
+        for excluded in [
+            "Invalid `signature` in `thinking` block: bound to a different conversation",
+            "Invalid 'signature' in 'thinking' block: bound to a different conversation",
+        ] {
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, excluded),
+                "different-conversation fault must not match {excluded}"
+            );
+        }
+    }
 
     fn verification_pending() -> PendingAttemptFailure {
         PendingAttemptFailure {

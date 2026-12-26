@@ -77,7 +77,7 @@ export const MAC_OUI_RE = /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2}$/
 
 export const TCG_WARNING = '当前为 TCG 软件模拟，速度很慢，仅供测试。'
 
-export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'macos'
+export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'linux'
 
 export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   default_platform: 'anthropic',
@@ -105,23 +105,10 @@ export function isRuntimeType(value: unknown): value is RuntimeType {
   return value === 'host' || value === 'docker' || value === 'kvm'
 }
 
-/** `macos` / `linux` / `windows` / `auto`，别名 `darwin`、`win32`；非法为 null。对齐后端 `normalize_computer_os`。 */
+/** 3-OS 模拟已下线，仅接受 `linux`；非法或历史值返回 null（读取时归一为 `linux`）。 */
 export function normalizeComputerOs(value: unknown): ComputerOsOption | null {
   if (typeof value !== 'string') return null
-  switch (value.trim().toLowerCase()) {
-    case 'macos':
-    case 'darwin':
-      return 'macos'
-    case 'linux':
-      return 'linux'
-    case 'windows':
-    case 'win32':
-      return 'windows'
-    case 'auto':
-      return 'auto'
-    default:
-      return null
-  }
+  return value.trim().toLowerCase() === 'linux' ? 'linux' : null
 }
 
 export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
@@ -317,7 +304,7 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
     src.default_computer_os != null &&
     normalizeComputerOs(src.default_computer_os) == null
   ) {
-    errors.default_computer_os = '必须是 macos、linux、windows 或 auto'
+    errors.default_computer_os = '仅支持 linux'
   }
   if (src.memory != null && !isMemoryOption(src.memory)) {
     errors.memory = `内存须为 ${VM_MEMORY_OPTIONS.join(' / ')}`

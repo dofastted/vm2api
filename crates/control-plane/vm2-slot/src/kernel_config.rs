@@ -68,9 +68,10 @@ use crate::kind::{
     is_custom_os_slot, runtime_kind, slot_claude_dir, slot_home,
 };
 use crate::machine_profile::{
-    build_telemetry_identity_from_profile, to_public_slot_machine_profile,
+    build_telemetry_identity_from_profile, coerce_legacy_profile_to_linux,
+    to_public_slot_machine_profile,
 };
-use crate::machine_spec::normalize_computer_os;
+use crate::machine_spec::coerce_legacy_computer_os;
 use crate::naming::worker_run_dir;
 use crate::owner::FileOwner;
 use crate::runfiles::{
@@ -1263,8 +1264,15 @@ pub fn plan_kernel_config(
         headless_bridge: false,
         shm_profile: shm,
     };
+    let vm_id_fallback = target
+        .get("id")
+        .and_then(JsValue::as_str)
+        .unwrap_or("legacy-slot");
     let active_mp = (!ctx.host.native && !codex)
-        .then(|| plain_object(target.get("machine_profile")).cloned())
+        .then(|| {
+            plain_object(target.get("machine_profile"))
+                .map(|mp| coerce_legacy_profile_to_linux(mp, vm_id_fallback))
+        })
         .flatten();
     let caps_arg: Option<JsValue> = first_truthy([
         opts.capabilities.as_ref(),
@@ -1275,7 +1283,7 @@ pub fn plan_kernel_config(
     // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
     let chose_computer_os = ["target_computer_os", "computer_os"]
         .iter()
-        .any(|k| normalize_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
+        .any(|k| coerce_legacy_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
     let supports_mp = chose_computer_os
         || supports_slot_machine_profile_kernel(
             manifest.as_ref(),
@@ -2227,19 +2235,19 @@ mod tests {
         JsValue::Object(o)
     }
 
-    /// A cli-node slot created as a macOS computer gets its profile in the first
-    /// kernel.json, before `host_ready` reports `slot_machine_profile_v1`.
+    /// 3-OS retirement: a cli-node slot with a legacy macOS record transparently coerces its
+    /// profile and telemetry identity to Linux in kernel.json.
     #[test]
     fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
         let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
         let mp = c.get("machine_profile").expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
         let id = c
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform"), Some(&JsValue::from("linux")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
 
         // Legacy slot (no computer system, no capability): unchanged, no profile.
         let legacy = plan_for(&slot(&[]), false);
@@ -2271,7 +2279,7 @@ mod tests {
             .get("telemetry")
             .and_then(|t| t.get("identity"))
             .expect("telemetry.identity");
-        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("linux")));
         assert!(c.get("machine_profile").is_some());
 
         let switch = |on: bool| {

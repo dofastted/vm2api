@@ -79,6 +79,9 @@ fn clear_record(record: &mut JsObject, now: i64) {
             || record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
             || record.get("machine_profile_mode") == Some(&JsValue::from("3os"));
         record.remove("machine_profile");
+        if record.get("machine_profile_mode") == Some(&JsValue::from("3os")) {
+            record.set("machine_profile_mode", "linux");
+        }
         record.remove("subscription_expires_at");
         record.remove("subscription_expires_account");
         if had_mp {
@@ -86,6 +89,7 @@ fn clear_record(record: &mut JsObject, now: i64) {
             if let Some(JsValue::Object(fp)) = record.get_mut("fingerprint") {
                 fp.remove("device_id");
                 fp.remove("os_family");
+                fp.remove("macos_persona");
             }
         }
     }

@@ -847,7 +847,17 @@ fn segment_ok(name: &str) -> bool {
 }
 
 fn skipped_rel(rel: &str, base: &str) -> bool {
-    if rel == "runtime-etc" || rel.starts_with("runtime-etc/") || rel == "system/etc/localtime" {
+    if rel == "runtime-etc"
+        || rel.starts_with("runtime-etc/")
+        || rel == "system/etc/localtime"
+        || rel == "macos_persona.json"
+        || rel == "persona"
+        || rel.starts_with("persona/")
+        || rel == "system/System"
+        || rel.starts_with("system/System/")
+        || rel == "system/Library"
+        || rel.starts_with("system/Library/")
+    {
         return true;
     }
     let lower = base.to_lowercase();
@@ -1095,21 +1105,12 @@ fn backfill_machine_spec(vm: &JsObject, files: Option<&JsObject>) -> Option<JsOb
     (!base.is_empty()).then_some(base)
 }
 
-/// `exportPortableSlotMachineProfile(profile)`.
+/// `exportPortableSlotMachineProfile(profile)` — coerced to Linux.
 fn export_portable_profile(profile: Option<&JsValue>) -> Option<JsObject> {
     let p = profile.filter(|p| matches!(p, JsValue::Object(_)))?;
-    let mut c = clone_safe(p, 0)?.as_object()?.clone();
+    let c = clone_safe(p, 0)?.as_object()?.clone();
+    let mut c = crate::machine_profile::coerce_legacy_profile_to_linux(&c, "export");
     c.remove("account_key");
-    if c.get("os_family").and_then(JsValue::as_str) != Some("linux") {
-        let keys: Vec<String> = c
-            .keys()
-            .filter(|k| k.starts_with("linux_"))
-            .map(str::to_string)
-            .collect();
-        for k in keys {
-            c.remove(&k);
-        }
-    }
     Some(c)
 }
 
@@ -1327,6 +1328,7 @@ pub fn export_vm_package(
                 .and_then(|v| v.as_object().cloned())
                 .map(|mut f| {
                     f.remove("vm_id");
+                    f.remove("macos_persona");
                     f
                 }),
             _ => None,
@@ -1563,12 +1565,12 @@ fn build_vm_package_full(
         },
     };
     sec.set("inference_engine", engine);
-    // The slot's computer system choice (Claude slots created with one); slots
-    // created before it existed export neither key, as before.
+    // The slot's computer system choice (Claude slots created with one); retired 3-OS
+    // values coerce to `"linux"`.
     if !is_codex {
         for k in ["computer_os", "target_computer_os"] {
             if let Some(os) =
-                crate::machine_spec::normalize_computer_os(vm.get(k).and_then(JsValue::as_str))
+                crate::machine_spec::coerce_legacy_computer_os(vm.get(k).and_then(JsValue::as_str))
             {
                 sec.set(k, os);
             }

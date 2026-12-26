@@ -105,8 +105,6 @@ const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_db_id",
     "computer_spec_id",
     "node_id",
-    "machine_profile_mode",
-    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -3673,7 +3671,19 @@ impl IntegrationRuntime {
                     let next_val = match sanitizer {
                         None => parsed,
                         Some(BodySanitizer::VmCreate) => {
-                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                            let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
+                            if let Some(obj) = picked.as_object_mut() {
+                                if let Some(coerced) = obj
+                                    .get("computer_os")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| {
+                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                    })
+                                {
+                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                }
+                            }
+                            picked
                         }
                         Some(BodySanitizer::VmPatch) => {
                             pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)

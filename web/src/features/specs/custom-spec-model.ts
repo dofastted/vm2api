@@ -20,112 +20,6 @@ export type SpecField = {
   options?: readonly string[]
 }
 
-/** kin-computer 接受的 Mac 机型名（custom_corpus.MAC_CHASSIS_NAMES）。 */
-export const MAC_CHASSIS_NAMES = [
-  'MacBook Air',
-  'MacBook Pro',
-  'iMac',
-  'Mac mini',
-  'Mac Studio',
-  'Mac Pro',
-] as const
-
-export const MAC_FIELDS: SpecField[] = [
-  {
-    key: 'model_identifier',
-    label: '型号标识',
-    kind: 'text',
-    required: true,
-    placeholder: 'Mac14,2',
-  },
-  {
-    key: 'model_name',
-    label: '机型',
-    kind: 'text',
-    required: true,
-    options: MAC_CHASSIS_NAMES,
-  },
-  {
-    key: 'marketing_name',
-    label: '营销名称',
-    kind: 'text',
-    placeholder: 'MacBook Air (M2, 2022)',
-  },
-  {
-    key: 'arch',
-    label: '架构',
-    kind: 'text',
-    required: true,
-    options: ['arm64', 'x64'],
-  },
-  {
-    key: 'chip_brand',
-    label: '芯片',
-    kind: 'text',
-    required: true,
-    placeholder: 'Apple M2',
-  },
-  {
-    key: 'cores_total',
-    label: '总核数',
-    kind: 'int',
-    required: true,
-    min: 2,
-    max: 64,
-  },
-  {
-    key: 'cores_perf',
-    label: '性能核',
-    kind: 'int',
-    required: true,
-    min: 1,
-    max: 64,
-  },
-  {
-    key: 'cores_eff',
-    label: '能效核',
-    kind: 'int',
-    required: true,
-    min: 0,
-    max: 64,
-  },
-  { key: 'threads', label: '线程', kind: 'int', min: 2, max: 128 },
-  {
-    key: 'ram_gb',
-    label: '内存 GB',
-    kind: 'int',
-    required: true,
-    min: 8,
-    max: 192,
-  },
-  {
-    key: 'ssd_model',
-    label: 'SSD 型号',
-    kind: 'text',
-    placeholder: 'APPLE SSD AP0512Z',
-  },
-  {
-    key: 'macos_version',
-    label: 'macOS 版本',
-    kind: 'text',
-    placeholder: '15.7.3',
-  },
-  {
-    key: 'macos_build',
-    label: 'macOS Build',
-    kind: 'text',
-    placeholder: '24G419',
-  },
-  {
-    key: 'min_macos',
-    label: '最低 macOS',
-    kind: 'text',
-    placeholder: '12.4',
-  },
-  { key: 'board_id', label: 'Board ID', kind: 'text', placeholder: 'J413AP' },
-  { key: 'boot_rom_version', label: 'Boot ROM', kind: 'text' },
-]
-
 export const PC_FIELDS: SpecField[] = [
   {
     key: 'manufacturer',
@@ -186,15 +80,11 @@ export const PC_FIELDS: SpecField[] = [
   { key: 'disk_model', label: '磁盘型号', kind: 'text' },
 ]
 
-export function fieldsFor(os: CustomSpecOs): SpecField[] {
-  return os === 'macos' ? MAC_FIELDS : PC_FIELDS
+export function fieldsFor(_os: CustomSpecOs): SpecField[] {
+  return PC_FIELDS
 }
 
-export const SPEC_OS_OPTIONS: [CustomSpecOs, string][] = [
-  ['macos', 'macOS'],
-  ['linux', 'Linux'],
-  ['windows', 'Windows'],
-]
+export const SPEC_OS_OPTIONS: [CustomSpecOs, string][] = [['linux', 'Linux']]
 
 /** 表单草稿：数值字段先按字符串存，提交时再转。 */
 export type SpecDraft = {
@@ -207,7 +97,7 @@ export type SpecDraft = {
   macOui: string
 }
 
-export function emptySpecDraft(os: CustomSpecOs = 'macos'): SpecDraft {
+export function emptySpecDraft(os: CustomSpecOs = 'linux'): SpecDraft {
   return {
     name: '',
     os,
@@ -219,24 +109,7 @@ export function emptySpecDraft(os: CustomSpecOs = 'macos'): SpecDraft {
   }
 }
 
-const MODEL_ID_RE = /^[A-Za-z]+[0-9]+,[0-9]+$/
 const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
-const MACOS_VERSION_RE = /^[0-9]{2}\.[0-9]{1,2}(\.[0-9]{1,2})?$/
-const MACOS_BUILD_RE = /^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$/
-/** 后端 `MIN_MACOS`：最低 macOS 版本形如 12 / 12.4 / 12.4.1。 */
-const MIN_MACOS_RE = /^[0-9]{2}(?:\.[0-9]{1,2}){0,2}$/
-const MAC_SSD_RE = /AP(0256|0512|1024|2048|4096)/
-/** kin-computer `_X64_PART_RE`：Intel Core iN-xxxx 或 Xeon W-xxxx 型号。 */
-const X64_PART_RE = /(?:i\d|W)-\w+/
-/** kin-computer 自带的 macOS 版本池（版本 → Build），池外版本须自带同大版本的 Build。 */
-export const BUNDLED_MACOS_RELEASES: Record<string, string> = {
-  '15.8.2': '24H232',
-  '15.7.3': '24G419',
-  '14.8.4': '23J319',
-}
-const BUNDLED_MAJORS = new Set(
-  Object.keys(BUNDLED_MACOS_RELEASES).map((v) => Number(v.split('.')[0]))
-)
 /** kin-computer `_pc_processor`：只填线程时按 6 核计。 */
 const PC_DEFAULT_CORES = 6
 
@@ -259,6 +132,9 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
   const name = d.name.trim()
   if (!name) e.name = '名称必填'
   else if (name.length > 64) e.name = '名称最多 64 个字符'
+  if (d.os !== 'linux') {
+    e.os = '仅支持 Linux 系统规格'
+  }
   for (const f of fieldsFor(d.os)) {
     const raw = (d.hardware[f.key] ?? '').trim()
     const path = `hardware.${f.key}`
@@ -276,88 +152,20 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
     }
   }
   const hw = d.hardware
-  if (d.os === 'macos') {
-    const model = (hw.model_identifier ?? '').trim()
-    if (model && !MODEL_ID_RE.test(model))
-      e['hardware.model_identifier'] = '型号标识应形如 Mac14,2'
-    const total = int(hw.cores_total)
-    const perf = int(hw.cores_perf)
-    const eff = int(hw.cores_eff)
-    const nums = [total, perf, eff].every((n) => n != null && !Number.isNaN(n))
-    if (
-      nums &&
-      !e['hardware.cores_perf'] &&
-      !e['hardware.cores_eff'] &&
-      perf! + eff! !== total
-    )
-      e['hardware.cores_perf'] = '性能核 + 能效核应等于总核数'
-    const arm = (hw.arch ?? '').trim() === 'arm64'
-    const chip = (hw.chip_brand ?? '').trim()
-    if (arm && chip && !chip.startsWith('Apple M'))
-      e['hardware.chip_brand'] =
-        'arm64 机型的芯片应为 Apple M 系列（如 Apple M2）'
-    if ((hw.arch ?? '').trim() === 'x64' && chip && !X64_PART_RE.test(chip))
-      e['hardware.chip_brand'] =
-        'x64 机型的芯片应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号（如 Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz）'
-    if (arm && eff === 0 && !e['hardware.cores_eff'])
-      e['hardware.cores_eff'] = 'Apple 芯片至少有 1 个能效核'
-    const threads = int(hw.threads)
-    if (
-      threads != null &&
-      !Number.isNaN(threads) &&
-      total != null &&
-      !Number.isNaN(total) &&
-      (threads < total || threads > total * 2)
-    )
-      e['hardware.threads'] = '线程数应在总核数与其 2 倍之间'
-    const ssd = (hw.ssd_model ?? '').trim()
-    if (ssd && !MAC_SSD_RE.test(ssd))
-      e['hardware.ssd_model'] = 'SSD 型号应为 Apple AP0256–AP4096 部件'
-    const ver = (hw.macos_version ?? '').trim()
-    if (ver && !MACOS_VERSION_RE.test(ver))
-      e['hardware.macos_version'] = 'macOS 版本应形如 15.7.3'
-    const minMacos = (hw.min_macos ?? '').trim()
-    if (minMacos && !MIN_MACOS_RE.test(minMacos))
-      e['hardware.min_macos'] = '最低 macOS 版本应形如 12.4'
-    const build = (hw.macos_build ?? '').trim()
-    if (build && !ver)
-      e['hardware.macos_build'] = '填写 Build 时也要填 macOS 版本'
-    else if (build && !MACOS_BUILD_RE.test(build))
-      e['hardware.macos_build'] = 'macOS Build 应形如 24G419'
-    // kin-computer `_resolve_version`：池内版本用自己的 Build；池外版本须填同大版本的 Build。
-    if (ver && MACOS_VERSION_RE.test(ver) && !e['hardware.macos_build']) {
-      const pooled = BUNDLED_MACOS_RELEASES[ver]
-      const major = Number(ver.split('.')[0])
-      if (pooled) {
-        if (build && build !== pooled)
-          e['hardware.macos_build'] = `macOS ${ver} 的 Build 是 ${pooled}`
-      } else if (!BUNDLED_MAJORS.has(major)) {
-        e['hardware.macos_version'] =
-          'kin-computer 只带 macOS 14 / 15 的版本数据'
-      } else if (!build) {
-        e['hardware.macos_build'] =
-          '内置版本池以外的 macOS 版本必须填写 Build（如 24G84）'
-      } else if (!build.startsWith(String(major + 9))) {
-        e['hardware.macos_build'] =
-          `Build 与 macOS ${ver} 不匹配（应以 ${major + 9} 开头）`
-      }
-    }
-  } else {
-    const cores = int(hw.cores)
-    const threads = int(hw.threads)
-    const effCores =
-      cores == null ? PC_DEFAULT_CORES : Number.isNaN(cores) ? null : cores
-    if (
-      effCores != null &&
-      threads != null &&
-      !Number.isNaN(threads) &&
-      threads < effCores
-    )
-      e['hardware.threads'] =
-        cores == null
-          ? '线程数不能少于核心数（未填核心数时按 6 核计）'
-          : '线程数不能少于核心数'
-  }
+  const cores = int(hw.cores)
+  const threads = int(hw.threads)
+  const effCores =
+    cores == null ? PC_DEFAULT_CORES : Number.isNaN(cores) ? null : cores
+  if (
+    effCores != null &&
+    threads != null &&
+    !Number.isNaN(threads) &&
+    threads < effCores
+  )
+    e['hardware.threads'] =
+      cores == null
+        ? '线程数不能少于核心数（未填核心数时按 6 核计）'
+        : '线程数不能少于核心数'
   if (d.macOui.trim() && !isUnicastOui(d.macOui))
     e.mac_oui = 'MAC 前缀应为三字节十六进制，且组播位为 0'
   if (d.locale && !VM_LOCALES.some(([id]) => id === d.locale))
@@ -429,26 +237,14 @@ export function specPreviewRows(d: SpecDraft): PreviewRow[] {
     rows.push({ file: 'identity.json', key, value, derived })
   const man = (key: string, value: string, derived = false) =>
     rows.push({ file: 'slot-hardware-manifest.json', key, value, derived })
-  id('target_guest_os', d.os)
-  if (d.os === 'macos') {
-    id('arch', v('arch'))
-    man('model_identifier', v('model_identifier'))
-    man('cpu_model', v('chip_brand'))
-    man('cpu_cores', v('cores_total'))
-    man('memory', hw.ram_gb ? `${hw.ram_gb} GB` : '—')
-    man('root_disk', v('ssd_model'))
-    man('macos', v('macos_version'))
-    man('serial / board_serial', DERIVED, true)
-    man('hardware_uuid / provisioning_udid', DERIVED, true)
-  } else {
-    man('dmi.sys_vendor', v('manufacturer'))
-    man('dmi.product_name', v('product_name'))
-    man('dmi.bios_vendor', v('bios_vendor'))
-    man('cpu_model', v('cpu_model'))
-    man('memory', hw.ram_gb ? `${hw.ram_gb} GB` : '—')
-    man('dmi.product_serial / product_uuid', DERIVED, true)
-    man('disk serial', DERIVED, true)
-  }
+  id('target_guest_os', 'linux')
+  man('dmi.sys_vendor', v('manufacturer'))
+  man('dmi.product_name', v('product_name'))
+  man('dmi.bios_vendor', v('bios_vendor'))
+  man('cpu_model', v('cpu_model'))
+  man('memory', hw.ram_gb ? `${hw.ram_gb} GB` : '—')
+  man('dmi.product_serial / product_uuid', DERIVED, true)
+  man('disk serial', DERIVED, true)
   id('hostname / machine_id / username', DERIVED, true)
   const oui = d.macOui.trim().toLowerCase().replace(/-/g, ':')
   id('mac', `${oui || '厂商前缀'}:xx:xx:xx（后三字节${DERIVED}）`, true)
@@ -516,16 +312,13 @@ export const COMPUTER_SOURCE_OPTIONS: [ComputerSource, string][] = [
   ['custom_spec', '指定自定义规格'],
 ]
 
-/** 共享真机数据库里能造这个系统的模板条数（macOS 用 macOS 模板，Linux / Windows 用 PC 模板）。 */
+/** 共享真机数据库里可用的 Linux PC 模板条数。 */
 export function databaseCountForOs(
   db: CreateOptionDatabase | null | undefined,
-  os: string
+  _os: string
 ): number {
   if (!db) return 0
-  if (os === 'macos') return db.distribution.macos
-  if (os === 'linux' || os === 'windows') return db.distribution.pc
-  // auto：落到哪种系统建槽时才知道。
-  return db.entries
+  return db.distribution.pc
 }
 
 /** 建槽载荷里的来源字段；builtin 不发任何新字段，与旧版完全一致。共享库不需要库 ID。 */
@@ -545,8 +338,7 @@ export function computerSourcePayload(input: {
 }
 
 /**
- * Claude 槽建槽载荷里与计算机相关的字段。builtin 只发 `{dataplane, computer_os}`，
- * 与旧版逐字节一致；指定自定义规格时系统取规格自己的 os。
+ * Claude 槽建槽载荷里与计算机相关的字段。3-OS 模拟已下线，始终发 `computer_os: 'linux'`。
  */
 export function claudeComputerFields<D extends string>(input: {
   dataplane: D
@@ -555,13 +347,9 @@ export function claudeComputerFields<D extends string>(input: {
   specId: string
   specs: CreateOptionSpec[]
 }) {
-  const spec =
-    input.source === 'custom_spec'
-      ? input.specs.find((s) => s.id === input.specId)
-      : undefined
   return {
     dataplane: input.dataplane,
-    computer_os: spec?.os ?? input.computerOs,
+    computer_os: 'linux',
     ...computerSourcePayload(input),
   }
 }
@@ -579,17 +367,13 @@ export function computerSourceBlockedReason(input: {
   if (input.source === 'custom_spec') {
     if (!input.specs.length) return '还没有自定义规格，请先到「规格」页添加'
     if (!input.specId) return '请选择一个自定义规格'
-    // 选中后规格被删除：以最新列表为准，不提交过期 ID。
-    return input.specs.some((s) => s.id === input.specId)
-      ? null
-      : '所选自定义规格已不存在，请重新选择'
+    const found = input.specs.find((s) => s.id === input.specId)
+    if (!found) return '所选自定义规格已不存在，请重新选择'
+    if (found.os !== 'linux') return '仅支持 Linux 自定义规格'
+    return null
   }
   if (databaseCountForOs(input.database, input.computerOs) > 0) return null
-  if (input.computerOs === 'macos')
-    return '共享真机数据库还没有 macOS 机型模板，请先到「规格」页导入'
-  if (input.computerOs === 'linux' || input.computerOs === 'windows')
-    return '共享真机数据库还没有 PC（Linux / Windows）模板，请先到「规格」页导入'
-  return '共享真机数据库还是空的，请先到「规格」页导入'
+  return '共享真机数据库还没有 PC（Linux）模板，请先到「规格」页导入'
 }
 
 export const DATABASE_IMPORT_MODES: [DatabaseImportMode, string, string][] = [

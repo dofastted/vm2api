@@ -538,78 +538,9 @@ fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String
 enum F {
     Str(usize),
     Int(f64, f64),
-    Bool,
-    StrList(usize, usize),
-    IntList(f64, f64, usize),
     Obj(&'static [(&'static str, F)]),
-    ObjOrNull(&'static [(&'static str, F)]),
     ObjList(&'static [(&'static str, F)], usize),
-    StrMap(usize, usize),
 }
-
-const MAC_CORES: &[(&str, F)] = &[
-    ("total", F::Int(0.0, 64.0)),
-    ("perf", F::Int(0.0, 64.0)),
-    ("eff", F::Int(0.0, 64.0)),
-];
-const MAC_DISPLAY: &[(&str, F)] = &[
-    ("name", F::Str(64)),
-    ("type", F::Str(96)),
-    ("resolution", F::Str(64)),
-];
-const MAC_GPU: &[(&str, F)] = &[
-    ("name", F::Str(96)),
-    ("vram", F::Str(32)),
-    ("vendor", F::Str(32)),
-    ("device_id", F::Str(16)),
-];
-
-/// One macOS model template (kin-computer `macos_machine_profiles.json` `profiles[]`).
-const MAC_PROFILE: &[(&str, F)] = &[
-    ("model_identifier", F::Str(32)),
-    ("arch", F::Str(8)),
-    ("model_name", F::Str(64)),
-    ("marketing_name", F::Str(96)),
-    ("board_id", F::Str(64)),
-    ("target_type", F::Str(32)),
-    ("soc", F::Str(32)),
-    ("chip_id", F::Str(16)),
-    ("kernel_soc", F::Str(32)),
-    ("chip_brand", F::Str(96)),
-    ("cores", F::Obj(MAC_CORES)),
-    ("threads", F::Int(1.0, 128.0)),
-    ("gpu_cores", F::Int(1.0, 128.0)),
-    ("ram_options_gb", F::IntList(8.0, 192.0, 16)),
-    ("memory_type", F::Str(32)),
-    ("memory_vendors", F::StrList(32, 32)),
-    ("memory_speed", F::Str(32)),
-    ("ssd_models", F::StrList(32, 64)),
-    ("ssd_revision", F::Str(32)),
-    ("display", F::ObjOrNull(MAC_DISPLAY)),
-    ("battery", F::Bool),
-    ("en0", F::Str(16)),
-    ("min_macos", F::Str(16)),
-    ("boot_rom_version", F::Str(96)),
-    ("smc_version", F::Str(96)),
-    ("bridge_model", F::Str(32)),
-    ("plant_codes", F::StrList(32, 8)),
-    ("mlb_board_codes", F::StrList(32, 8)),
-    ("ssn_config_codes", F::StrList(32, 8)),
-    ("mfg_years", F::IntList(2010.0, 2035.0, 2)),
-    ("cpu_name", F::Str(96)),
-    ("cpu_speed", F::Str(32)),
-    ("cpu_family", F::Int(0.0, 255.0)),
-    ("cpu_model", F::Int(0.0, 255.0)),
-    ("cpu_stepping", F::Int(0.0, 15.0)),
-    ("cpu_cur_mhz", F::Int(800.0, 6000.0)),
-    ("cpu_max_mhz", F::Int(800.0, 6000.0)),
-    ("l2_per_core_kb", F::Int(64.0, 4096.0)),
-    ("l3_mb", F::Int(1.0, 256.0)),
-    ("socket", F::Str(64)),
-    ("dimm_slots", F::Int(1.0, 12.0)),
-    ("dimm_parts", F::StrMap(8, 64)),
-    ("gpu", F::Obj(MAC_GPU)),
-];
 
 /// `macos_machine_profiles.json` `macos_versions[]`.
 const MAC_VERSION: &[(&str, F)] = &[
@@ -830,7 +761,7 @@ fn rebuild_obj(
     for (k, v) in src {
         match schema.iter().find(|(n, _)| *n == k) {
             Some((_, f)) => {
-                if v.is_null() && !matches!(f, F::ObjOrNull(_)) {
+                if v.is_null() {
                     continue;
                 }
                 let p = format!("{path}.{k}");
@@ -860,41 +791,10 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
             Some(n) if int_ok(n, lo, hi) => Ok(json!(n as i64)),
             _ => Err(format!("{path} 应为 {lo}–{hi} 的整数")),
         },
-        F::Bool => v
-            .as_bool()
-            .map(Value::Bool)
-            .ok_or_else(|| format!("{path} 应为布尔值")),
-        F::StrList(max_items, max_len) => {
-            let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
-            if arr.len() > max_items {
-                return Err(format!("{path} 最多 {max_items} 项"));
-            }
-            arr.iter()
-                .enumerate()
-                .map(|(i, x)| rebuild_val(F::Str(max_len), x, &format!("{path}[{i}]"), d))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
-        }
-        F::IntList(lo, hi, max_items) => {
-            let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
-            if arr.len() > max_items {
-                return Err(format!("{path} 最多 {max_items} 项"));
-            }
-            arr.iter()
-                .enumerate()
-                .map(|(i, x)| rebuild_val(F::Int(lo, hi), x, &format!("{path}[{i}]"), d))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
-        }
         F::Obj(schema) => {
             let o = v.as_object().ok_or_else(|| format!("{path} 应为对象"))?;
             rebuild_obj(schema, o, path, d).map(Value::Object)
         }
-        F::ObjOrNull(schema) => match v {
-            Value::Null => Ok(Value::Null),
-            Value::Object(o) => rebuild_obj(schema, o, path, d).map(Value::Object),
-            _ => Err(format!("{path} 应为对象或 null")),
-        },
         F::ObjList(schema, max_items) => {
             let arr = v.as_array().ok_or_else(|| format!("{path} 应为数组"))?;
             if arr.len() > max_items {
@@ -907,32 +807,6 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
                 out.push(Value::Object(rebuild_obj(schema, o, &p, d)?));
             }
             Ok(Value::Array(out))
-        }
-        F::StrMap(max_items, max_len) => {
-            let o = v.as_object().ok_or_else(|| format!("{path} 应为对象"))?;
-            if o.len() > max_items {
-                return Err(format!("{path} 最多 {max_items} 项"));
-            }
-            let mut out = Map::new();
-            for (k, x) in o {
-                // Dynamic keys (DIMM vendors): a serial / UDID / MAC alias is dropped like any
-                // identifier field, never kept as a "vendor".
-                if is_identifier_key(k) {
-                    d.note(k, x);
-                    continue;
-                }
-                // The vendor name itself becomes SMBIOS Type 17 text (round 4 P1-B): the same
-                // rules as a value, and no empty or placeholder vendor.
-                if k.chars().count() > 32 || is_placeholder(k) {
-                    return Err(format!("{path} 的键名无效"));
-                }
-                check_key_text(k, path)?;
-                out.insert(
-                    k.clone(),
-                    rebuild_val(F::Str(max_len), x, &join_key(path, &key_label(k)), d)?,
-                );
-            }
-            Ok(Value::Object(out))
         }
     }
 }
@@ -949,15 +823,8 @@ static MODEL_IDENTIFIER: LazyLock<Regex> =
 /// kin-computer `_X64_PART_RE`: an Intel Core iN-xxxx or Xeon W-xxxx part.
 static X64_PART: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:i[0-9]|W)-\w+").expect("static regex"));
-static HEX4: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{4}$").expect("static regex"));
-static SOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T[0-9]{4}$").expect("static regex"));
 static MIN_MACOS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{2}(?:\.[0-9]{1,2}){0,2}$").expect("static regex"));
-static BASE34_3: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Z]{3}$").expect("static regex"));
-static BASE34_4: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Z]{4}$").expect("static regex"));
 static DARWIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,2}$").expect("static regex"));
 static DIMM_SIZE: LazyLock<Regex> =
@@ -1205,152 +1072,6 @@ fn check_mac_version(v: &Map<String, Value>, path: &str) -> Result<(), String> {
         }
     }
     check_strings(&Value::Object(v.clone()), path, true)
-}
-
-fn check_mac_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
-    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
-    let int = |o: Option<&Value>| o.and_then(Value::as_i64);
-    if !MODEL_IDENTIFIER.is_match(text("model_identifier")) {
-        return Err(format!(
-            "{path}.model_identifier 应形如 Mac14,2 / MacBookPro18,3"
-        ));
-    }
-    let arch = text("arch");
-    if !matches!(arch, "arm64" | "x64") {
-        return Err(format!("{path}.arch 应为 arm64 或 x64"));
-    }
-    if let Some(m) = bundled_arch_conflict(text("model_identifier"), arch) {
-        return Err(format!("{path}.arch：{m}"));
-    }
-    for k in ["model_name", "marketing_name", "chip_brand"] {
-        if !nonempty_str(p, k) {
-            return Err(format!("{path}.{k} 必填"));
-        }
-    }
-    if !MAC_CHASSIS_NAMES.contains(&text("model_name")) {
-        return Err(format!(
-            "{path}.model_name 应为 {}",
-            MAC_CHASSIS_NAMES.join(" / ")
-        ));
-    }
-    // kin-computer `_mac_field("cores")`: total, perf and eff all given, perf + eff == total.
-    let cores = p.get("cores");
-    let (total, perf, eff) = (
-        int(cores.and_then(|c| c.get("total"))),
-        int(cores.and_then(|c| c.get("perf"))),
-        int(cores.and_then(|c| c.get("eff"))),
-    );
-    let (Some(total), Some(perf), Some(eff)) = (total, perf, eff) else {
-        return Err(format!("{path}.cores 需要 total、perf、eff 三项"));
-    };
-    if !(2..=64).contains(&total) || perf < 1 || perf + eff != total {
-        return Err(format!(
-            "{path}.cores：总核数 2–64，性能核至少 1 个，且性能核 + 能效核 = 总核数"
-        ));
-    }
-    let Some(threads) = int(p.get("threads")) else {
-        return Err(format!("{path}.threads 必填"));
-    };
-    if threads < total || threads > 2 * total {
-        return Err(format!("{path}.threads 应在总核数与其 2 倍之间"));
-    }
-    if arch == "arm64" {
-        if !text("chip_brand").starts_with("Apple M") {
-            return Err(format!(
-                "{path}.chip_brand：arm64 机型应为 Apple M 系列芯片"
-            ));
-        }
-        if eff < 1 {
-            return Err(format!("{path}.cores：Apple 芯片至少有 1 个能效核"));
-        }
-        if p.contains_key("smc_version")
-            && p.contains_key("boot_rom_version")
-            && text("smc_version") != text("boot_rom_version")
-        {
-            return Err(format!(
-                "{path}.smc_version 在 Apple 芯片上应等于 boot_rom_version"
-            ));
-        }
-    } else {
-        if !X64_PART.is_match(text("chip_brand")) {
-            return Err(format!(
-                "{path}.chip_brand：x64 机型应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号"
-            ));
-        }
-        if let (Some(max), Some(cur)) = (int(p.get("cpu_max_mhz")), int(p.get("cpu_cur_mhz"))) {
-            if max < cur {
-                return Err(format!("{path}.cpu_max_mhz 不能小于 cpu_cur_mhz"));
-            }
-        }
-    }
-    for k in ["ram_options_gb", "ssd_models"] {
-        if !p
-            .get(k)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return Err(format!("{path}.{k} 至少一项"));
-        }
-    }
-    for (i, m) in p["ssd_models"].as_array().into_iter().flatten().enumerate() {
-        if !MAC_SSD.is_match(m.as_str().unwrap_or("")) {
-            return Err(format!(
-                "{path}.ssd_models[{i}] 应为 Apple AP0256–AP4096 部件，如 APPLE SSD AP0512Z"
-            ));
-        }
-    }
-    let list_ok = |k: &str, re: Option<&Regex>| {
-        p.get(k).and_then(Value::as_array).is_none_or(|a| {
-            !a.is_empty()
-                && re.is_none_or(|re| a.iter().all(|x| re.is_match(x.as_str().unwrap_or(""))))
-        })
-    };
-    for (k, re) in [
-        ("memory_vendors", None),
-        ("plant_codes", Some(&*BASE34_3)),
-        ("mlb_board_codes", Some(&*BASE34_4)),
-        ("ssn_config_codes", Some(&*BASE34_4)),
-    ] {
-        if !list_ok(k, re) {
-            return Err(format!("{path}.{k} 为空或格式不对"));
-        }
-    }
-    if let Some(y) = p.get("mfg_years").and_then(Value::as_array) {
-        if y.len() != 2 || y[0].as_i64() > y[1].as_i64() {
-            return Err(format!("{path}.mfg_years 应为 [起始年, 结束年]"));
-        }
-    }
-    if p.get("en0").is_some() && !matches!(text("en0"), "wifi" | "ethernet") {
-        return Err(format!("{path}.en0 应为 wifi 或 ethernet"));
-    }
-    if p.get("chip_id").is_some() && !HEX4.is_match(text("chip_id")) {
-        return Err(format!("{path}.chip_id 应为 4 位十六进制"));
-    }
-    for k in ["soc", "kernel_soc"] {
-        if p.get(k).is_some() && !SOC.is_match(text(k)) {
-            return Err(format!("{path}.{k} 应形如 T8112"));
-        }
-    }
-    if p.get("min_macos").is_some() && !MIN_MACOS.is_match(text("min_macos")) {
-        return Err(format!("{path}.min_macos 应形如 12.4"));
-    }
-    for (k, keys) in [
-        ("display", &["name", "type", "resolution"][..]),
-        ("gpu", &["name", "vram", "vendor", "device_id"][..]),
-    ] {
-        if let Some(o) = p.get(k).and_then(Value::as_object) {
-            if let Some(miss) = keys.iter().find(|x| !nonempty_str(o, x)) {
-                return Err(format!("{path}.{k}.{miss} 必填"));
-            }
-        }
-    }
-    if p.get("dimm_parts")
-        .and_then(Value::as_object)
-        .is_some_and(Map::is_empty)
-    {
-        return Err(format!("{path}.dimm_parts 至少一项"));
-    }
-    check_strings(&Value::Object(p.clone()), path, true)
 }
 
 fn check_pc_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
@@ -1624,14 +1345,15 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
             .any(|k| o.contains_key(*k));
         let mut d = Dropped::default();
         let rebuilt = if is_mac {
-            rebuild_obj(MAC_PROFILE, o, &path, &mut d)
-                .and_then(|p| check_mac_profile(&p, &path).map(|()| p))
+            Err(format!(
+                "{path} 不再支持 macOS 机型模板，仅支持 PC（Linux）DMI 模板"
+            ))
         } else if is_pc {
             rebuild_obj(PC_PROFILE, o, &path, &mut d)
                 .and_then(|p| check_pc_profile(&p, &path).map(|()| p))
         } else {
             Err(format!(
-                "{path} 无法识别：既不是 macOS 机型模板（缺 model_identifier），也不是 PC DMI 模板（缺 system / bios / processor）"
+                "{path} 无法识别：不是 PC DMI 模板（缺 system / bios / processor）"
             ))
         };
         match rebuilt {
@@ -1790,8 +1512,8 @@ pub fn sanitize_spec_input(input: &Value) -> Result<SpecBody, SpecError> {
         return Err(field_error("name", "名称里不能含完整 MAC 地址或 UUID"));
     }
     let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
-        Some(os @ ("macos" | "linux" | "windows")) => os,
-        _ => return Err(field_error("os", "系统应为 macos、linux 或 windows")),
+        Some("linux") => "linux",
+        _ => return Err(field_error("os", "仅支持 linux 系统规格")),
     };
     let mut dropped = Dropped::default();
     let hw_src = match o.get("hardware") {
@@ -2221,21 +1943,9 @@ pub fn spec_kin_file(doc: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Example download for the import panel (`kind` = `macos` | `pc`).
+/// Example download for the import panel (`kind` = `pc`).
 pub fn database_template(kind: &str) -> Option<Value> {
     match kind {
-        "macos" => Some(json!({
-            "schema_version": 2,
-            "note": "macOS 机型模板示例：只填公开机型规格。序列号、MLB、硬件 UUID、MAC、用户名 / 主机名不要填，导入时会自动剥离，每槽独立随机派生。macOS 版本不填时用 kin-computer 内置版本池；要自带 macos_versions，每条须写全 product_version、build_version、marketing、darwin_release、xnu、kernel_date、ios_support_version、copyright、firmware_arm64、os_loader_arm64、firmware_x64、os_loader_x64。",
-            "profiles": [{
-                "model_identifier": "Mac14,2", "arch": "arm64", "model_name": "MacBook Air",
-                "marketing_name": "MacBook Air (M2, 2022)", "board_id": "J413AP", "soc": "T8112",
-                "chip_brand": "Apple M2", "cores": { "total": 8, "perf": 4, "eff": 4 }, "threads": 8,
-                "gpu_cores": 10, "ram_options_gb": [8, 16, 24], "memory_type": "LPDDR5",
-                "ssd_models": ["APPLE SSD AP0256Z", "APPLE SSD AP0512Z"], "battery": true,
-                "en0": "wifi", "min_macos": "12.4"
-            }]
-        })),
         "pc" => Some(json!([{
             "profile_id": "Desktop/Dell/OptiPlex/7010 SFF",
             "category": "Desktop",
@@ -3585,11 +3295,10 @@ fn database_empty_error(os: &str) -> SpecError {
     )
 }
 
-/// Whether the shared database has templates for `os` (`macos` / `linux` / `windows`).
+/// Whether the shared database has templates for `os` (Linux PC templates only).
 pub fn database_supports(doc: &Value, os: &str) -> bool {
     match os {
-        "macos" => !entries_of(doc, "macos").is_empty(),
-        "linux" | "windows" => !entries_of(doc, "pc").is_empty(),
+        "linux" => !entries_of(doc, "pc").is_empty(),
         _ => false,
     }
 }
@@ -3658,6 +3367,12 @@ pub fn slot_computer_input(
         return Ok(None);
     }
     let file = snap.get("file").and_then(JsValue::as_str).unwrap_or("");
+    let os = snap.get("os").and_then(JsValue::as_str).unwrap_or("");
+    // Legacy macOS pinned specs/corpora are incompatible with Linux-only kin-computer;
+    // gracefully fall back to the builtin Linux pool so existing slots never crash boot/reset.
+    if os == "macos" || file == "macos-corpus.json" {
+        return Ok(None);
+    }
     let digest = snap.get("sha256").and_then(JsValue::as_str).unwrap_or("");
     if !PINNED_FILES.contains(&file) || digest.is_empty() {
         return Err(missing());
@@ -3669,7 +3384,6 @@ pub fn slot_computer_input(
     if sha256_hex(&bytes) != digest {
         return Err(missing());
     }
-    let os = snap.get("os").and_then(JsValue::as_str).unwrap_or("");
     if !pinned_content_ok(file, os, &bytes) {
         return Err(missing());
     }
@@ -3892,8 +3606,8 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
         .filter(|s| *s != ComputerSource::Builtin)
         .ok_or_else(|| bad("source 无效"))?;
     let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
-        Some(os @ ("macos" | "linux" | "windows")) => os,
-        _ => return Err(bad("os 无效")),
+        Some("linux") => "linux",
+        _ => return Err(bad("仅支持 linux 系统规格")),
     };
     let name = o
         .get("name")
@@ -4080,6 +3794,29 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn pc_spec(name: &str) -> Value {
+        json!({
+            "name": name,
+            "os": "linux",
+            "hardware": {
+                "manufacturer": "Dell Inc.",
+                "product_name": "OptiPlex 7010",
+                "cpu_model": "Intel Core i5-13500",
+                "cpuid_vendor": "GenuineIntel",
+                "cores": 6,
+                "threads": 12,
+                "ram_gb": 16,
+                "bios_vendor": "Dell Inc.",
+                "chassis_type": "Desktop",
+                "disk_model": "PM9A1",
+                "serial_number": "C02XXXXXXX",
+                "hardware_uuid": "501725B8-5020-445C-B5A1-7ABC85CA2107"
+            },
+            "preset": { "theme": "dark", "locale": "en_US.UTF-8", "timezone": "america/los_angeles" },
+            "mac_oui": "3C-22-FB"
+        })
+    }
+
     fn mac_spec(name: &str) -> Value {
         json!({
             "name": name,
@@ -4225,19 +3962,11 @@ mod tests {
 
     #[test]
     fn the_real_corpus_survives_the_whitelist_unchanged() {
+        // 3-OS retirement: macOS templates are rejected; PC (Linux) corpus survives unchanged.
         let mac = parse_database_input(&Value::String(MAC_SAMPLE.into())).unwrap();
         let r = sanitize_database(&mac);
-        assert!(r.valid(), "{:?}", r.errors);
-        assert!(r.dropped.ignored.is_empty(), "{:?}", r.dropped.ignored);
-        let src: Value = serde_json::from_str(MAC_SAMPLE).unwrap();
-        assert_eq!(
-            r.macos_corpus.as_ref().unwrap()["profiles"],
-            src["profiles"]
-        );
-        assert_eq!(
-            r.macos_corpus.as_ref().unwrap()["macos_versions"],
-            src["macos_versions"]
-        );
+        assert!(!r.valid());
+        assert!(r.macos_corpus.is_none());
 
         let pc = parse_database_input(&Value::String(PC_SAMPLE.into())).unwrap();
         let r = sanitize_database(&pc);
@@ -4257,34 +3986,12 @@ mod tests {
         pcs[0]["system"]["UUID"] = json!("4C4C4544-0035-3010-8052-B4C04F4E3732");
         pcs[0]["baseboard_serial"] = json!("/ABCDEF/");
         pcs[0]["hostname"] = json!("alices-pc");
-        let mut mac: Value = serde_json::from_str(MAC_SAMPLE).unwrap();
-        let p0 = mac["profiles"][0].as_object_mut().unwrap();
-        for (k, v) in [
-            ("serial_number", "C02XX1"),
-            ("mlb", "C0212345"),
-            ("hardware_uuid", "501725B8-5020-445C-B5A1-7ABC85CA2107"),
-            ("provisioning_udid", "00008122-1"),
-            ("en0_mac", "a4:83:e7:12:34:56"),
-            ("rom_hex", "3C22FB26AAD4"),
-            ("ssd_serial", "e7e3f081976294bd"),
-            ("username", "alice"),
-            ("full_name", "Alice Doe"),
-            ("computer_name", "Alice’s MacBook"),
-            ("local_hostname", "Alices-MacBook.local"),
-        ] {
-            p0.insert(k.into(), json!(v));
-        }
-        let mut all = mac["profiles"].as_array().unwrap().clone();
-        all.extend(pcs);
+        pcs[0]["username"] = json!("alice");
+        pcs[0]["full_name"] = json!("Alice Doe");
+        pcs[0]["en0_mac"] = json!("a4:83:e7:12:34:56");
         let input = ParsedInput {
-            root: mac
-                .as_object()
-                .unwrap()
-                .clone()
-                .into_iter()
-                .filter(|(k, _)| k != "profiles")
-                .collect(),
-            profiles: all,
+            root: Map::new(),
+            profiles: pcs,
         };
         let r = sanitize_database(&input);
         assert!(r.valid(), "{:?}", r.errors);
@@ -4293,32 +4000,18 @@ mod tests {
             "uuid",
             "baseboard_serial",
             "hostname",
-            "mlb",
-            "hardware_uuid",
-            "provisioning_udid",
-            "en0_mac",
-            "rom_hex",
-            "ssd_serial",
             "username",
             "full_name",
-            "computer_name",
-            "local_hostname",
+            "en0_mac",
         ] {
             assert!(r.dropped.stripped.contains_key(k), "{k} not reported");
         }
-        let stored = format!(
-            "{} {}",
-            r.macos_corpus.clone().unwrap(),
-            r.pc_corpus.clone().unwrap()
-        );
+        let stored = r.pc_corpus.clone().unwrap().to_string();
         for needle in [
             "5CD123ABC",
             "4C4C4544",
             "ABCDEF",
             "alices-pc",
-            "C02XX1",
-            "501725B8",
-            "e7e3f08",
             "Alice",
             "12:34:56",
         ] {
@@ -4327,13 +4020,7 @@ mod tests {
                 "{needle} reached the stored corpus"
             );
         }
-        // Only the unicast OUI of the stripped MAC is kept.
-        let ouis = r.macos_corpus.clone().unwrap()["apple_ouis"].clone();
-        assert!(ouis.as_array().unwrap().contains(&json!("a4:83:e7")));
-        assert_eq!(
-            r.to_json()["distribution"],
-            json!({ "macos": r.macos_count, "pc": 3 })
-        );
+        assert_eq!(r.to_json()["distribution"], json!({ "macos": 0, "pc": 3 }));
     }
 
     #[test]
@@ -4353,46 +4040,42 @@ mod tests {
 
     #[test]
     fn spec_input_is_validated_and_rebuilt() {
-        let b = sanitize_spec_input(&mac_spec("Air")).unwrap();
-        assert_eq!(b.os, "macos");
+        // Non-linux specs are rejected after 3-OS retirement.
+        assert_eq!(
+            sanitize_spec_input(&mac_spec("Air"))
+                .unwrap_err()
+                .path
+                .as_deref(),
+            Some("os")
+        );
+        let win = json!({ "name": "Dell", "os": "windows", "hardware": {
+            "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+            "cpu_model": "i5-13500", "ram_gb": 16 } });
+        assert_eq!(
+            sanitize_spec_input(&win).unwrap_err().path.as_deref(),
+            Some("os")
+        );
+
+        let b = sanitize_spec_input(&pc_spec("OptiPlex")).unwrap();
+        assert_eq!(b.os, "linux");
         assert_eq!(b.mac_oui.as_deref(), Some("3c:22:fb"));
         assert_eq!(b.preset["timezone"], json!("America/Los_Angeles"));
         assert!(!b.hardware.contains_key("serial_number"));
         assert_eq!(b.dropped.stripped.get("hardware_uuid"), Some(&1));
 
-        let mut bad = mac_spec("Air");
-        bad["hardware"]["arch"] = json!("ppc");
-        assert_eq!(
-            sanitize_spec_input(&bad).unwrap_err().path.as_deref(),
-            Some("hardware.arch")
-        );
-        let mut bad = mac_spec("Air");
+        let mut bad = pc_spec("OptiPlex");
         bad["mac_oui"] = json!("01:00:5e");
         assert_eq!(
             sanitize_spec_input(&bad).unwrap_err().path.as_deref(),
             Some("mac_oui")
         );
-        // kin-computer's own bounds, so a saved spec also builds.
-        for (k, v, path) in [
-            ("cores_perf", json!(9), "hardware.cores_perf"),
-            ("cores_eff", json!(0), "hardware.cores_perf"),
-            ("model_name", json!("PowerBook"), "hardware.model_name"),
-            ("chip_brand", json!("Intel Core i7"), "hardware.chip_brand"),
-            ("ram_gb", json!(4), "hardware.ram_gb"),
-            ("ssd_model", json!("Samsung 990"), "hardware.ssd_model"),
-            ("threads", json!(32), "hardware.threads"),
-        ] {
-            let mut bad = mac_spec("Air");
-            bad["hardware"][k] = v;
-            assert_eq!(
-                sanitize_spec_input(&bad).unwrap_err().path.as_deref(),
-                Some(path),
-                "{k}"
-            );
-        }
-        let pc = json!({ "name": "Dell", "os": "windows", "hardware": { "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010", "cpu_model": "i5-13500", "ram_gb": 16 } });
-        assert_eq!(sanitize_spec_input(&pc).unwrap().os, "windows");
-        let mut no_cpu = pc.clone();
+        let mut bad = pc_spec("OptiPlex");
+        bad["hardware"]["cpuid_vendor"] = json!("CyrixInstead");
+        assert_eq!(
+            sanitize_spec_input(&bad).unwrap_err().path.as_deref(),
+            Some("hardware.cpuid_vendor")
+        );
+        let mut no_cpu = pc_spec("OptiPlex");
         no_cpu["hardware"]
             .as_object_mut()
             .unwrap()
@@ -4406,51 +4089,13 @@ mod tests {
     #[test]
     fn spec_file_is_one_flat_kin_computer_template() {
         let store = ComputerSpecStore::new(scratch("specfile"));
-        let (doc, _) = store
-            .create_spec(Some("u-a"), &mac_spec("Air"), "2026-01-01T00:00:00.000Z")
-            .unwrap();
-        let f = spec_kin_file(&doc);
-        // The shape `kin-computer create --spec-file` reads (custom_corpus MAC_PROFILE_KEYS /
-        // MAC_SLIM_KEYS): no wrapper, nothing outside its key set.
-        let allowed = [
-            "model_identifier",
-            "arch",
-            "model_name",
-            "marketing_name",
-            "chip_brand",
-            "cores",
-            "threads",
-            "ram_gb",
-            "ssd_model",
-            "board_id",
-            "boot_rom_version",
-            "macos_product_version",
-            "macos_build_version",
-            "locale",
-            "theme",
-            "timezone",
-            "mac_oui",
-        ];
-        for k in f.as_object().unwrap().keys() {
-            assert!(
-                allowed.contains(&k.as_str()),
-                "{k} is not a kin-computer spec key"
-            );
-        }
-        assert_eq!(f["model_identifier"], "Mac14,2");
-        assert_eq!(f["cores"], json!({ "total": 8, "perf": 4, "eff": 4 }));
-        assert_eq!(f["ram_gb"], 16);
-        assert_eq!(f["macos_product_version"], "15.7.3");
-        assert_eq!(f["macos_build_version"], "24G419");
-        assert_eq!(f["mac_oui"], "3c:22:fb");
-        assert_eq!(f["timezone"], "America/Los_Angeles");
-        let s = f.to_string();
-        assert!(!s.contains("C02XXXXXXX") && !s.contains("501725B8"));
-
         let pc = json!({ "name": "Dell", "os": "linux", "hardware": {
             "manufacturer": "Dell Inc.", "product_name": "Latitude 7440", "cpu_model": "i7-1365U",
             "cpuid_vendor": "GenuineIntel", "cores": 10, "threads": 12, "ram_gb": 32,
-            "bios_vendor": "Dell Inc.", "chassis_type": "Notebook", "disk_model": "PM9A1" } });
+            "bios_vendor": "Dell Inc.", "chassis_type": "Notebook", "disk_model": "PM9A1",
+            "serial_number": "C02XXXXXXX", "hardware_uuid": "501725B8-5020-445C-B5A1-7ABC85CA2107" },
+            "preset": { "theme": "dark", "locale": "en_US.UTF-8", "timezone": "america/los_angeles" },
+            "mac_oui": "3C-22-FB" });
         let (doc, _) = store
             .create_spec(Some("u-a"), &pc, "2026-01-01T00:00:00.000Z")
             .unwrap();
@@ -4466,7 +4111,11 @@ mod tests {
         assert_eq!(f["ram_gb"], 32);
         assert_eq!(f["chassis"], json!({ "Type": "Notebook" }));
         assert_eq!(f["disk_hint"], json!({ "model": "PM9A1" }));
+        assert_eq!(f["mac_oui"], "3c:22:fb");
+        assert_eq!(f["timezone"], "America/Los_Angeles");
         assert!(f.get("profile").is_none() && f.get("kind").is_none());
+        let s = f.to_string();
+        assert!(!s.contains("C02XXXXXXX") && !s.contains("501725B8"));
     }
 
     // ------------------------------------------------------------------------- storage
@@ -4476,8 +4125,8 @@ mod tests {
         let root = scratch("shared");
         let store = ComputerSpecStore::new(&root);
         let now = "2026-01-01T00:00:00.000Z";
-        // A fills in a spec and imports PC templates; B imports Mac templates.
-        let (a_spec, _) = store.create_spec(Some("u-a"), &mac_spec("A"), now).unwrap();
+        // A fills in a Linux PC spec and imports PC templates.
+        let (a_spec, _) = store.create_spec(Some("u-a"), &pc_spec("A"), now).unwrap();
         let a_id = a_spec["id"].as_str().unwrap().to_string();
         assert_eq!(a_spec["created_by"], "u-a");
         assert!(a_spec.get("owner_user_id").is_none() && a_spec.get("shared").is_none());
@@ -4485,24 +4134,27 @@ mod tests {
             .import_database(Some("u-a"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
         assert_eq!((out.added, out.duplicates), (3, 0));
-        store
-            .import_database(Some("u-b"), &json!({ "content": MAC_SAMPLE }), now)
-            .unwrap();
+        // macOS template imports are rejected after 3-OS retirement.
+        assert!(
+            store
+                .import_database(Some("u-b"), &json!({ "content": MAC_SAMPLE }), now)
+                .is_err()
+        );
 
         // Everyone sees the one list and the one database, and may change either.
         assert_eq!(store.list_specs().unwrap().len(), 1);
         let sum = store.database_summary().unwrap();
         assert_eq!(sum["id"], "shared");
-        assert_eq!(sum["distribution"], json!({ "macos": 2, "pc": 3 }));
-        assert_eq!(sum["kinds"], json!(["macos", "pc"]));
-        assert_eq!(sum["updated_by"], "u-b");
-        assert_eq!(sum["items"].as_array().unwrap().len(), 5);
+        assert_eq!(sum["distribution"], json!({ "macos": 0, "pc": 3 }));
+        assert_eq!(sum["kinds"], json!(["pc"]));
+        assert_eq!(sum["updated_by"], "u-a");
+        assert_eq!(sum["items"].as_array().unwrap().len(), 3);
         assert!(
             !sum.to_string().contains("\"profile\""),
             "the summary carries no profile content"
         );
         let (upd, _) = store
-            .update_spec(Some("u-b"), &a_id, &mac_spec("A by B"), now)
+            .update_spec(Some("u-b"), &a_id, &pc_spec("A by B"), now)
             .unwrap();
         assert_eq!(
             (
@@ -4523,7 +4175,10 @@ mod tests {
             db_id: None,
             spec_id: None,
         };
-        assert!(database_supports(&store.resolve(&req).unwrap(), "windows"));
+        let db_doc = store.resolve(&req).unwrap();
+        assert!(database_supports(&db_doc, "linux"));
+        assert!(!database_supports(&db_doc, "macos"));
+        assert!(!database_supports(&db_doc, "windows"));
         let req = SourceRequest {
             source: ComputerSource::UserDb,
             db_id: Some("shared".into()),
@@ -4537,7 +4192,7 @@ mod tests {
         };
         assert_eq!(store.resolve(&req).unwrap_err().status, 404);
 
-        // Append skips exact duplicates; replace swaps only the imported system.
+        // Append skips exact duplicates; replace swaps the PC entries.
         let out = store
             .import_database(Some("u-a"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
@@ -4554,7 +4209,7 @@ mod tests {
         assert_eq!((out.added, out.replaced), (1, 3));
         assert_eq!(
             store.database_summary().unwrap()["distribution"],
-            json!({ "macos": 2, "pc": 1 })
+            json!({ "macos": 0, "pc": 1 })
         );
         assert_eq!(
             store
@@ -4566,37 +4221,30 @@ mod tests {
         );
 
         // Single-entry delete, clear by system, clear all.
-        let first_mac = store.database_summary().unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["kind"] == "macos")
-            .unwrap()["id"]
+        let first_id = store.database_summary().unwrap()["items"][0]["id"]
             .as_str()
             .unwrap()
             .to_string();
         store
-            .delete_database_entry(Some("u-b"), &first_mac, now)
+            .delete_database_entry(Some("u-b"), &first_id, now)
             .unwrap();
         assert_eq!(
             store
-                .delete_database_entry(None, &first_mac, now)
+                .delete_database_entry(None, &first_id, now)
                 .unwrap_err()
                 .status,
             404
         );
-        assert_eq!(
-            store.database_summary().unwrap()["distribution"],
-            json!({ "macos": 1, "pc": 1 })
-        );
-        assert_eq!(store.clear_database(None, "pc", now).unwrap(), 1);
-        assert_eq!(store.database_summary().unwrap()["kinds"], json!(["macos"]));
+        assert_eq!(store.database_summary().unwrap()["entries"], 0);
+        store
+            .import_database(Some("u-a"), &json!({ "content": PC_SAMPLE }), now)
+            .unwrap();
+        assert_eq!(store.clear_database(None, "pc", now).unwrap(), 3);
         assert_eq!(
             store.clear_database(None, "bogus", now).unwrap_err().code,
             "invalid_kind"
         );
-        assert_eq!(store.clear_database(None, "all", now).unwrap(), 1);
-        assert_eq!(store.database_summary().unwrap()["entries"], 0);
+        assert_eq!(store.clear_database(None, "all", now).unwrap(), 0);
         store.delete_spec(&a_id).unwrap();
         assert_eq!(store.delete_spec(&a_id).unwrap_err().status, 404);
 
@@ -4636,7 +4284,7 @@ mod tests {
             assert_eq!(store.delete_spec(id).unwrap_err().status, 404);
             assert_eq!(
                 store
-                    .update_spec(None, id, &mac_spec("x"), now)
+                    .update_spec(None, id, &pc_spec("x"), now)
                     .unwrap_err()
                     .status,
                 404
@@ -4658,8 +4306,7 @@ mod tests {
     fn shared_capacity_limits() {
         let store = ComputerSpecStore::new(scratch("limits"));
         let now = "2026-01-01T00:00:00.000Z";
-        // 200 distinct PC templates per import; the shared database holds 400 in total and a
-        // system never more than one corpus file can carry (200).
+        // 200 distinct PC templates per import.
         let pcs = |tag: &str| -> Value {
             let base: Value = serde_json::from_str::<Vec<Value>>(PC_SAMPLE).unwrap()[0].clone();
             Value::Array(
@@ -4694,11 +4341,11 @@ mod tests {
             .unwrap();
         for i in 0..MAX_SHARED_SPECS {
             store
-                .create_spec(Some("u-a"), &mac_spec(&format!("s{i}")), now)
+                .create_spec(Some("u-a"), &pc_spec(&format!("s{i}")), now)
                 .unwrap();
         }
         let e = store
-            .create_spec(Some("u-b"), &mac_spec("x"), now)
+            .create_spec(Some("u-b"), &pc_spec("x"), now)
             .unwrap_err();
         assert_eq!((e.status, e.code), (409, "limit_reached"));
     }
@@ -4744,30 +4391,16 @@ mod tests {
         let store = ComputerSpecStore::new(&root);
         let now = "2026-01-01T00:00:00.000Z";
         store
-            .import_database(Some("u-a"), &json!({ "content": MAC_SAMPLE }), now)
-            .unwrap();
-        store
             .import_database(Some("u-b"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
         let doc = store.database().unwrap();
-        assert!(database_supports(&doc, "macos") && database_supports(&doc, "windows"));
-        // The macOS pin is a kin-computer corpus document with the shared root extras.
-        let snap = store
-            .pin_for_slot("vm-06", ComputerSource::UserDb, &doc, "macos", now)
-            .unwrap();
-        let mac_pin: Value = serde_json::from_str(
-            &fs::read_to_string(root.join("slots/vm-06/macos-corpus.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(mac_pin["profiles"].as_array().unwrap().len(), 2);
-        assert!(mac_pin.get("macos_versions").is_some() && mac_pin.get("apple_ouis").is_some());
-        assert_eq!(snap["db_id"], "shared");
+        assert!(database_supports(&doc, "linux") && !database_supports(&doc, "macos"));
         let snap = store
             .pin_for_slot(
                 "vm-07",
                 ComputerSource::MergedPreferUser,
                 &doc,
-                "windows",
+                "linux",
                 now,
             )
             .unwrap();
@@ -4817,7 +4450,7 @@ mod tests {
         let empty = store.database().unwrap();
         assert_eq!(
             store
-                .pin_for_slot("vm-09", ComputerSource::UserDb, &empty, "macos", now)
+                .pin_for_slot("vm-09", ComputerSource::UserDb, &empty, "linux", now)
                 .unwrap_err()
                 .code,
             "computer_db_empty"
@@ -4854,22 +4487,6 @@ mod tests {
 
     // ------------------------------------------------------- Codex round 1 (#4563) regressions
 
-    /// The release fields kin-computer requires of every `macos_versions` entry.
-    const KIN_VERSION_KEYS: [&str; 12] = [
-        "product_version",
-        "build_version",
-        "marketing",
-        "darwin_release",
-        "xnu",
-        "kernel_date",
-        "ios_support_version",
-        "copyright",
-        "firmware_arm64",
-        "os_loader_arm64",
-        "firmware_x64",
-        "os_loader_x64",
-    ];
-
     fn first_pc() -> Value {
         serde_json::from_str::<Vec<Value>>(PC_SAMPLE).unwrap()[0].clone()
     }
@@ -4885,108 +4502,53 @@ mod tests {
         r.errors[0]["message"].as_str().unwrap_or("").to_string()
     }
 
-    /// P1-1: the import panel's download samples are what kin-computer accepts, end to end.
+    /// P1-1: the import panel's PC download sample is what kin-computer accepts; macOS
+    /// template download is retired.
     #[test]
     fn downloaded_templates_import_and_pin_cleanly() {
-        for (kind, os, file) in [
-            ("macos", "macos", "macos-corpus.json"),
-            ("pc", "linux", "pc-corpus.json"),
-        ] {
-            let project = scratch("tmpl");
-            let p = project.to_string_lossy().to_string();
-            let store = ComputerSpecStore::new(computer_specs_root(&p, &SlotEnv::empty()));
-            let now = "2026-01-01T00:00:00.000Z";
-            let t = database_template(kind).unwrap();
-            for v in t
-                .get("macos_versions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                for k in KIN_VERSION_KEYS {
-                    assert!(
-                        v.get(k).is_some(),
-                        "{kind}: sample macos_versions lacks {k}"
-                    );
-                }
-            }
-            let out = store
-                .import_database(None, &json!({ "content": t.to_string() }), now)
-                .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
-            assert!(out.added >= 1 && out.report.errors.is_empty(), "{kind}");
-            let req = SourceRequest {
-                source: ComputerSource::UserDb,
-                db_id: None,
-                spec_id: None,
-            };
-            let doc = store.resolve(&req).unwrap();
-            let snap = store
-                .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, os, now)
-                .unwrap();
-            assert_eq!(snap["file"], file);
-            let vm = JsValue::Object(
-                crate::jscompat_local::json::JsObject::new()
-                    .with("id", "vm-01")
-                    .with("computer_source", "user_db")
-                    .with(
-                        "computer_spec_snapshot",
-                        crate::json_bridge::from_serde(&snap),
-                    ),
-            );
-            assert!(
-                slot_computer_input(&p, &SlotEnv::empty(), &vm)
-                    .unwrap()
-                    .is_some()
-            );
-            let _ = fs::remove_dir_all(project);
-        }
+        assert!(database_template("macos").is_none());
+        let project = scratch("tmpl");
+        let p = project.to_string_lossy().to_string();
+        let store = ComputerSpecStore::new(computer_specs_root(&p, &SlotEnv::empty()));
+        let now = "2026-01-01T00:00:00.000Z";
+        let t = database_template("pc").unwrap();
+        let out = store
+            .import_database(None, &json!({ "content": t.to_string() }), now)
+            .unwrap_or_else(|e| panic!("pc: {e:?}"));
+        assert!(out.added >= 1 && out.report.errors.is_empty());
+        let req = SourceRequest {
+            source: ComputerSource::UserDb,
+            db_id: None,
+            spec_id: None,
+        };
+        let doc = store.resolve(&req).unwrap();
+        let snap = store
+            .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "linux", now)
+            .unwrap();
+        assert_eq!(snap["file"], "pc-corpus.json");
+        let vm = JsValue::Object(
+            crate::jscompat_local::json::JsObject::new()
+                .with("id", "vm-01")
+                .with("computer_source", "user_db")
+                .with(
+                    "computer_spec_snapshot",
+                    crate::json_bridge::from_serde(&snap),
+                ),
+        );
+        assert!(
+            slot_computer_input(&p, &SlotEnv::empty(), &vm)
+                .unwrap()
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(project);
     }
 
-    /// P1-1: kin-computer's own rules for releases, cores, DIMMs and CPU names.
+    /// P1-1: kin-computer's own rules for PC DIMMs, cores, threads, and virtualization markers;
+    /// macOS templates are rejected after 3-OS retirement.
     #[test]
     fn database_entries_follow_kin_computer_rules() {
-        let (mac, ver) = first_mac();
-        // Every release field is required (a slim entry breaks kin-computer).
-        for k in ["xnu", "kernel_date", "firmware_x64", "os_loader_arm64"] {
-            let mut v = ver.clone();
-            v.as_object_mut().unwrap().remove(k);
-            refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
-        }
-        for (k, bad) in [
-            ("weight", json!(0)),
-            ("weight", json!(1.5)),
-            ("weight", json!(101)),
-            ("kernel_date", json!("yesterday")),
-            ("build_version", json!("24-G419")),
-            ("darwin_release", json!("24.6")),
-        ] {
-            let mut v = ver.clone();
-            v[k] = bad;
-            refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
-        }
-        // cores: total / perf / eff all present, non-negative, perf + eff == total.
-        for cores in [
-            json!({ "total": 8 }),
-            json!({ "total": 8, "perf": 4 }),
-            json!({ "total": 8, "perf": 6, "eff": 4 }),
-            json!({ "total": 8, "perf": 9, "eff": -1 }),
-            json!({ "total": 8, "perf": 0, "eff": 8 }),
-        ] {
-            let mut m = mac.clone();
-            m["cores"] = cores;
-            refused(json!([m]));
-        }
-        let mut m = mac.clone();
-        m["threads"] = json!(17);
-        refused(json!([m]));
-        // x64 chip names an Intel Core iN-xxxx or Xeon W-xxxx part.
-        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"][1].clone();
-        let mut m = x64.clone();
-        m["chip_brand"] = json!("Intel Core");
-        refused(json!([m]));
-        let mut m = mac.clone();
-        m["model_name"] = json!("PowerBook");
-        refused(json!([m]));
+        let (mac, _) = first_mac();
+        refused(json!([mac]));
         // PC: 1-16 DIMMs, each with a Size like "16 GB".
         let pc = first_pc();
         let dimm = pc["mem_devices"][0].clone();
@@ -5020,9 +4582,8 @@ mod tests {
         let mut p = pc.clone();
         p["system"]["Product Name"] = json!("VMware Virtual Platform");
         refused(json!([p]));
-        // The real corpus still passes unchanged.
-        let r =
-            sanitize_database(&parse_database_input(&Value::String(MAC_SAMPLE.into())).unwrap());
+        // The real PC corpus still passes unchanged.
+        let r = sanitize_database(&parse_database_input(&Value::String(PC_SAMPLE.into())).unwrap());
         assert!(r.valid(), "{:?}", r.errors);
     }
 
@@ -5082,59 +4643,37 @@ mod tests {
         }
     }
 
-    /// P1-3: a fixed MAC or UUID in any kept string is refused; identifier aliases in dynamic
-    /// maps are stripped and counted.
+    /// P1-3: a fixed MAC or UUID in any kept string is refused; identifier aliases are
+    /// stripped and counted.
     #[test]
     fn fixed_identifiers_are_refused_and_aliases_stripped() {
-        let (mac, _) = first_mac();
-        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"][1].clone();
-        let mut m = mac.clone();
-        m["marketing_name"] = json!("MacBook Air a4:83:e7:12:34:56");
-        let msg = refused(json!([m]));
+        let mut p = first_pc();
+        p["system"]["Product Name"] = json!("OptiPlex a4:83:e7:12:34:56");
+        let msg = refused(json!([p]));
         assert!(!msg.contains("12:34:56"), "{msg}");
-        let mut m = mac.clone();
-        m["board_id"] = json!("A4-83-E7-12-34-56");
-        refused(json!([m]));
         let mut p = first_pc();
         p["system"]["Version"] = json!("4C4C4544-0035-3010-8052-B4C04F4E3732");
         refused(json!([p]));
-        let mut m = x64.clone();
-        m["dimm_parts"]["Samsung"] = json!("M471 501725b8-5020-445c-b5a1-7abc85ca2107");
-        refused(json!([m]));
-        // Dynamic map keys: serial / udid / MAC aliases are dropped and reported.
-        let mut m = x64.clone();
-        let parts = m["dimm_parts"].as_object_mut().unwrap();
-        parts.insert("serial".into(), json!("S1"));
-        parts.insert("UDID".into(), json!("U1"));
-        parts.insert("Mac Address".into(), json!("a4:83:e7:00:00:01"));
-        let mut top = m.as_object().unwrap().clone();
+        let mut top = first_pc().as_object().unwrap().clone();
         top.insert("IOPlatformSerialNumber".into(), json!("C02X"));
         top.insert("wifi_mac".into(), json!("a4:83:e7:00:00:02"));
         top.insert("board_serial".into(), json!("B1"));
         let r = sanitize_database(&parse_database_input(&json!([top])).unwrap());
         assert!(r.valid(), "{:?}", r.errors);
-        for k in [
-            "serial",
-            "udid",
-            "mac_address",
-            // `IOPlatformSerialNumber` after the camelCase split (bc2f143a9).
-            "io_platform_serial_number",
-            "wifi_mac",
-            "board_serial",
-        ] {
+        for k in ["io_platform_serial_number", "wifi_mac", "board_serial"] {
             assert!(
                 r.dropped.stripped.contains_key(k),
                 "{k}: {:?}",
                 r.dropped.stripped
             );
         }
-        let kept = r.macos_corpus.unwrap().to_string();
-        for needle in ["S1", "U1", "00:00:0", "C02X", "B1\""] {
+        let kept = r.pc_corpus.unwrap().to_string();
+        for needle in ["00:00:0", "C02X", "B1\""] {
             assert!(!kept.contains(needle), "{needle} kept");
         }
         // Hand-filled specs too.
-        let mut s = mac_spec("Air");
-        s["hardware"]["board_id"] = json!("Mac-501725B8-5020-445C-B5A1-7ABC85CA2107");
+        let mut s = pc_spec("OptiPlex");
+        s["hardware"]["product_name"] = json!("OptiPlex-501725B8-5020-445C-B5A1-7ABC85CA2107");
         assert_eq!(sanitize_spec_input(&s).unwrap_err().status, 400);
     }
 
@@ -5147,7 +4686,7 @@ mod tests {
         let store = ComputerSpecStore::new(&root);
         let now = "2026-01-01T00:00:00.000Z";
         store
-            .import_database(None, &json!({ "content": MAC_SAMPLE }), now)
+            .import_database(None, &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
         let req = SourceRequest {
             source: ComputerSource::UserDb,
@@ -5156,9 +4695,9 @@ mod tests {
         };
         let doc = store.resolve(&req).unwrap();
         store
-            .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "macos", now)
+            .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "linux", now)
             .unwrap();
-        let bytes = fs::read(root.join("slots/vm-01/macos-corpus.json")).unwrap();
+        let bytes = fs::read(root.join("slots/vm-01/pc-corpus.json")).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             bytes,
@@ -5278,38 +4817,6 @@ mod tests {
         let _ = fs::remove_dir_all(project);
     }
 
-    /// Round 2 P1-1: a release kin-computer bundles may not be contradicted in any identity
-    /// field (build, marketing name, Darwin release).
-    #[test]
-    fn bundled_releases_cannot_be_contradicted() {
-        let (mac, ver) = first_mac();
-        assert_eq!(ver["product_version"], "15.8.2");
-        for (k, bad) in [
-            ("marketing", "Sonoma"),
-            ("build_version", "24H999"),
-            ("darwin_release", "24.5.0"),
-        ] {
-            let mut v = ver.clone();
-            v[k] = json!(bad);
-            let m = refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
-            assert!(m.contains("15.8.2"), "{k}: {m}");
-        }
-        // The correct bundled release and a complete unknown release both pass.
-        let ok = |v: Value| {
-            let r = sanitize_database(
-                &parse_database_input(&json!({ "macos_versions": [v], "profiles": [mac.clone()] }))
-                    .unwrap(),
-            );
-            assert!(r.valid(), "{:?}", r.errors);
-        };
-        ok(ver.clone());
-        let mut unknown = ver.clone();
-        unknown["product_version"] = json!("15.6");
-        unknown["build_version"] = json!("24G84");
-        unknown["darwin_release"] = json!("24.6.0");
-        ok(unknown);
-    }
-
     /// Round 2 P1-2: the short tokens the earlier scan refused are refused again, and a key
     /// that is both forbidden and a credential is reported as a secret, never echoed.
     #[test]
@@ -5331,7 +4838,7 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN",
             "OPENAI_API_KEY",
         ] {
-            let body = json!({ "name": "x", "os": "macos", "preset_env": { key: "abc" } });
+            let body = json!({ "name": "x", "os": "linux", "preset_env": { key: "abc" } });
             let e = sanitize_spec_input(&body).unwrap_err();
             assert_eq!(e.code, "secret_detected", "{key}");
             let shown = format!("{} {:?} {}", e.message, e.path, e.code);
@@ -5354,61 +4861,15 @@ mod tests {
             assert!(!m.contains(bad), "{m}");
         }
         for bad in [
-            "Air 12345678-1234-4234-8234-123456789abc",
-            "Air a4:83:e7:00:00:01",
+            "PC 12345678-1234-4234-8234-123456789abc",
+            "PC a4:83:e7:00:00:01",
         ] {
-            let mut spec = mac_spec("x");
+            let mut spec = pc_spec("x");
             spec["name"] = json!(bad);
             let e = sanitize_spec_input(&spec).unwrap_err();
             assert!(!e.message.contains(bad), "{e:?}");
             assert_eq!(e.status, 400);
         }
-    }
-
-    /// Round 2 P2 (new): `arch_weights` must leave some weight on an arch the final macOS
-    /// template set has, on import and when a template is deleted.
-    #[test]
-    fn arch_weights_must_cover_the_final_template_set() {
-        let (mac, _) = first_mac();
-        assert_eq!(mac["arch"], "arm64");
-        // Checked on the merged set an import leaves (round 3): on an empty database the dry
-        // run and the import both refuse it.
-        let root = scratch("arch");
-        let store = ComputerSpecStore::new(&root);
-        let now = "2026-01-01T00:00:00.000Z";
-        let only_arm = json!({ "content": json!({ "arch_weights": { "arm64": 0, "x64": 100 },
-            "profiles": [mac.clone()] }).to_string() });
-        let r = store.preview_database(&only_arm).unwrap();
-        let m = r.errors[0]["message"].as_str().unwrap_or("").to_string();
-        assert!(!r.valid() && m.contains("arch_weights"), "{m}");
-        assert!(store.import_database(None, &only_arm, now).is_err());
-
-        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["arch"] == "x64")
-            .cloned()
-            .expect("an x64 sample");
-        let content = json!({ "arch_weights": { "arm64": 0, "x64": 100 }, "profiles": [mac, x64] })
-            .to_string();
-        store
-            .import_database(None, &json!({ "content": content }), now)
-            .unwrap();
-        let db = store.database().unwrap();
-        let x64_id = db["macos"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["profile"]["arch"] == "x64")
-            .and_then(|e| e["id"].as_str())
-            .unwrap()
-            .to_string();
-        let before = fs::read(root.join("database.json")).unwrap();
-        let e = store.delete_database_entry(None, &x64_id, now).unwrap_err();
-        assert_eq!(e.status, 400, "{e:?}");
-        assert_eq!(fs::read(root.join("database.json")).unwrap(), before);
-        let _ = fs::remove_dir_all(root);
     }
 
     /// Round 2 P2-5: the store root and every directory below it must be real directories;
@@ -5421,7 +4882,7 @@ mod tests {
         fs::create_dir_all(outside.join("slots/vm-gone")).unwrap();
         fs::write(outside.join("slots/vm-gone/spec.json"), "{}").unwrap();
         fs::write(outside.join("database.json"), "{}").unwrap();
-        let spec_body = mac_spec("Air");
+        let spec_body = pc_spec("OptiPlex");
 
         // The root itself is a symlink.
         let root = base.join("root");
@@ -5463,7 +4924,7 @@ mod tests {
             .unwrap();
         assert!(
             store2
-                .pin_for_slot("vm-new", ComputerSource::CustomSpec, &spec, "macos", now)
+                .pin_for_slot("vm-new", ComputerSource::CustomSpec, &spec, "linux", now)
                 .is_err()
         );
         assert!(!outside.join("slots/vm-new").exists());
@@ -5518,12 +4979,12 @@ mod tests {
         assert!(store.get_spec("cs_0123456789abcdef").is_err());
         // The list does not hide it as "no specs", and nothing new is written beside it.
         assert!(store.list_specs().is_err());
-        assert!(store.create_spec(None, &mac_spec("Air"), now).is_err());
+        assert!(store.create_spec(None, &pc_spec("OptiPlex"), now).is_err());
         assert_eq!(fs::read_dir(root.join("specs")).unwrap().count(), 1);
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Every spec the form accepts and both sample corpora pin into copies that
+    /// Every Linux spec the form accepts and the PC sample corpus pin into copies that
     /// [`slot_computer_input`] takes: the structure check never strands a valid slot.
     #[test]
     fn valid_specs_and_sample_corpora_pass_the_pinned_structure_check() {
@@ -5531,10 +4992,8 @@ mod tests {
         let env = SlotEnv::empty();
         let store = ComputerSpecStore::new(computer_specs_root(project.to_str().unwrap(), &env));
         let now = "2026-01-01T00:00:00.000Z";
-        let pc = |os: &str| {
-            json!({ "name": "Dell", "os": os, "hardware": { "manufacturer": "Dell Inc.",
-                "product_name": "OptiPlex 7010", "cpu_model": "i5-13500", "ram_gb": 16 } })
-        };
+        let pc = json!({ "name": "Dell", "os": "linux", "hardware": { "manufacturer": "Dell Inc.",
+            "product_name": "OptiPlex 7010", "cpu_model": "i5-13500", "ram_gb": 16 } });
         let input = |vm: &str, source: ComputerSource, snap: &Value| {
             let rec = crate::jscompat_local::json::JsObject::new()
                 .with("id", vm)
@@ -5545,82 +5004,30 @@ mod tests {
                 );
             slot_computer_input(project.to_str().unwrap(), &env, &JsValue::Object(rec))
         };
-        for (i, (body, os)) in [
-            (mac_spec("Air"), "macos"),
-            (pc("linux"), "linux"),
-            (pc("windows"), "windows"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (doc, _) = store.create_spec(None, &body, now).unwrap();
-            let vm = format!("vm-s{i}");
-            let snap = store
-                .pin_for_slot(&vm, ComputerSource::CustomSpec, &doc, os, now)
-                .unwrap();
-            assert!(
-                input(&vm, ComputerSource::CustomSpec, &snap)
-                    .unwrap()
-                    .is_some(),
-                "{os}"
-            );
-        }
-        for sample in [MAC_SAMPLE, PC_SAMPLE] {
-            store
-                .import_database(None, &json!({ "content": sample }), now)
-                .unwrap();
-        }
+        let (doc, _) = store.create_spec(None, &pc, now).unwrap();
+        let snap = store
+            .pin_for_slot("vm-s0", ComputerSource::CustomSpec, &doc, "linux", now)
+            .unwrap();
+        assert!(
+            input("vm-s0", ComputerSource::CustomSpec, &snap)
+                .unwrap()
+                .is_some()
+        );
+        store
+            .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+            .unwrap();
         let db = store.database().unwrap();
-        for (i, os) in ["macos", "linux", "windows"].into_iter().enumerate() {
-            for source in [ComputerSource::UserDb, ComputerSource::MergedPreferUser] {
-                let vm = format!("vm-d{i}{}", source.as_str().len());
-                let snap = store.pin_for_slot(&vm, source, &db, os, now).unwrap();
-                assert!(input(&vm, source, &snap).unwrap().is_some(), "{os}");
-            }
+        for source in [ComputerSource::UserDb, ComputerSource::MergedPreferUser] {
+            let vm = format!("vm-d0{}", source.as_str().len());
+            let snap = store.pin_for_slot(&vm, source, &db, "linux", now).unwrap();
+            assert!(input(&vm, source, &snap).unwrap().is_some());
         }
         let _ = fs::remove_dir_all(project);
     }
 
-    /// P2-2: the hand-filled form follows kin-computer's spec-file rules.
+    /// P2-2: the hand-filled Linux PC form follows kin-computer's spec-file rules.
     #[test]
     fn spec_form_follows_kin_computer_rules() {
-        let mut s = mac_spec("Mini");
-        let hw = s["hardware"].as_object_mut().unwrap();
-        hw.insert("model_identifier".into(), json!("Macmini8,1"));
-        hw.insert("model_name".into(), json!("Mac mini"));
-        hw.insert("arch".into(), json!("x64"));
-        hw.insert(
-            "chip_brand".into(),
-            json!("Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz"),
-        );
-        hw.insert("cores_total".into(), json!(6));
-        hw.insert("cores_perf".into(), json!(6));
-        hw.insert("cores_eff".into(), json!(0));
-        hw.insert("threads".into(), json!(12));
-        assert!(sanitize_spec_input(&s).is_ok());
-        s["hardware"]["chip_brand"] = json!("Intel Core");
-        assert_eq!(
-            sanitize_spec_input(&s).unwrap_err().path.as_deref(),
-            Some("hardware.chip_brand")
-        );
-        // A release outside kin-computer's bundled pool needs its build, of the same major.
-        let mut s = mac_spec("Air");
-        s["hardware"]["macos_version"] = json!("15.6");
-        s["hardware"].as_object_mut().unwrap().remove("macos_build");
-        assert_eq!(
-            sanitize_spec_input(&s).unwrap_err().path.as_deref(),
-            Some("hardware.macos_build")
-        );
-        s["hardware"]["macos_build"] = json!("23G100");
-        assert!(sanitize_spec_input(&s).is_err(), "build of another major");
-        s["hardware"]["macos_build"] = json!("24G84");
-        assert!(sanitize_spec_input(&s).is_ok());
-        let mut s = mac_spec("Air");
-        s["hardware"]["macos_build"] = json!("24G1");
-        assert!(
-            sanitize_spec_input(&s).is_err(),
-            "a bundled release keeps its own build"
-        );
         // Threads alone: kin-computer assumes 6 cores.
         let pc = |hw: Value| json!({ "name": "Dell", "os": "linux", "hardware": hw });
         let base = json!({ "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
@@ -5640,28 +5047,6 @@ mod tests {
 
     const NOW: &str = "2026-01-01T00:00:00.000Z";
 
-    /// A complete `macos_versions` entry for one of kin-computer's bundled releases.
-    fn bundled_version(pv: &str) -> Value {
-        let (_, ver) = first_mac();
-        let (_, build, darwin, marketing) = BUNDLED_MACOS_RELEASES
-            .iter()
-            .find(|(v, _, _, _)| *v == pv)
-            .copied()
-            .unwrap();
-        let mut v = ver;
-        v["product_version"] = json!(pv);
-        v["build_version"] = json!(build);
-        v["darwin_release"] = json!(darwin);
-        v["marketing"] = json!(marketing);
-        v
-    }
-
-    fn with_min_macos(min: &str) -> Value {
-        let (mut mac, _) = first_mac();
-        mac["min_macos"] = json!(min);
-        mac
-    }
-
     fn x64_profile() -> Value {
         serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"]
             .as_array()
@@ -5678,100 +5063,6 @@ mod tests {
             b["mode"] = json!(m);
         }
         b
-    }
-
-    /// Preview and import agree, and a refusal writes nothing.
-    fn assert_refused_everywhere(store: &ComputerSpecStore, root: &Path, body: &Value) {
-        let before = fs::read(root.join("database.json")).ok();
-        let r = store.preview_database(body).unwrap();
-        assert!(!r.valid(), "preview accepted: {body}");
-        let e = store.import_database(None, body, NOW).unwrap_err();
-        assert_eq!(e.status, 400, "{e:?}");
-        assert_eq!(fs::read(root.join("database.json")).ok(), before);
-    }
-
-    fn assert_accepted_everywhere(store: &ComputerSpecStore, body: &Value) {
-        let r = store.preview_database(body).unwrap();
-        assert!(r.valid(), "preview refused: {:?}", r.errors);
-        store
-            .import_database(None, body, NOW)
-            .unwrap_or_else(|e| panic!("import refused: {e:?}"));
-    }
-
-    /// Round 3 P1-1 ①: a template whose `min_macos` is newer than every release of the
-    /// database's own `macos_versions` pool is refused (kin-computer refuses the whole corpus).
-    #[test]
-    fn r3_min_macos_newer_than_the_own_pool_is_refused() {
-        let root = scratch("r3-minos-own");
-        let store = ComputerSpecStore::new(&root);
-        let content = json!({
-            "macos_versions": [bundled_version("14.8.4")],
-            "profiles": [with_min_macos("15.0")],
-        });
-        assert_refused_everywhere(&store, &root, &import_body(&content, None));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 3 P1-1 ②: without `macos_versions` the bundled pool (15.8.2 / 15.7.3 / 14.8.4)
-    /// decides, for a database template and for a hand-filled spec.
-    #[test]
-    fn r3_min_macos_newer_than_the_bundled_pool_is_refused() {
-        let root = scratch("r3-minos-bundled");
-        let store = ComputerSpecStore::new(&root);
-        let content = json!({ "profiles": [with_min_macos("16.0")] });
-        assert_refused_everywhere(&store, &root, &import_body(&content, None));
-        // A spec without a release: the bundled pool has nothing new enough.
-        let mut s = mac_spec("Air");
-        let hw = s["hardware"].as_object_mut().unwrap();
-        hw.remove("macos_version");
-        hw.remove("macos_build");
-        hw.insert("min_macos".into(), json!("16.0"));
-        let e = sanitize_spec_input(&s).unwrap_err();
-        assert_eq!(
-            (e.status, e.path.as_deref()),
-            (400, Some("hardware.min_macos"))
-        );
-        assert!(store.create_spec(None, &s, NOW).is_err());
-        // A spec whose explicit release is older than its min_macos (kin-computer K:672).
-        let mut s = mac_spec("Air");
-        s["hardware"]["min_macos"] = json!("15.8");
-        let e = sanitize_spec_input(&s).unwrap_err();
-        assert_eq!(e.status, 400, "{e:?}");
-        // A malformed min_macos.
-        let mut s = mac_spec("Air");
-        s["hardware"]["min_macos"] = json!("fifteen");
-        assert!(sanitize_spec_input(&s).is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 3 P1-1 ③: a pool with a new enough release passes (own pool, bundled pool, spec).
-    #[test]
-    fn r3_min_macos_with_a_new_enough_release_passes() {
-        let root = scratch("r3-minos-ok");
-        let store = ComputerSpecStore::new(&root);
-        let own = json!({
-            "macos_versions": [bundled_version("14.8.4"), bundled_version("15.7.3")],
-            "profiles": [with_min_macos("15.0")],
-        });
-        assert_accepted_everywhere(&store, &import_body(&own, Some("replace")));
-        let bundled = json!({ "profiles": [with_min_macos("15.0")] });
-        let root2 = scratch("r3-minos-ok2");
-        let store2 = ComputerSpecStore::new(&root2);
-        assert_accepted_everywhere(&store2, &import_body(&bundled, None));
-        let mut s = mac_spec("Air");
-        let hw = s["hardware"].as_object_mut().unwrap();
-        hw.remove("macos_version");
-        hw.remove("macos_build");
-        hw.insert("min_macos".into(), json!("15.0"));
-        let b = sanitize_spec_input(&s).unwrap();
-        assert_eq!(b.hardware["min_macos"], "15.0");
-        let (doc, _) = store.create_spec(None, &s, NOW).unwrap();
-        assert_eq!(spec_kin_file(&doc)["min_macos"], "15.0");
-        let mut s = mac_spec("Air");
-        s["hardware"]["min_macos"] = json!("15.7");
-        assert!(sanitize_spec_input(&s).is_ok());
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(root2);
     }
 
     /// Round 3 P1-2: `secret_key` is a credential key, and `KEY=value` text whose key is a
@@ -5802,7 +5093,7 @@ mod tests {
                 "{case}: {shown}"
             );
         }
-        let mut s = mac_spec("x");
+        let mut s = pc_spec("x");
         s["name"] = json!("apiKey=placeholder");
         let e = sanitize_spec_input(&s).unwrap_err();
         assert_eq!(e.code, "secret_detected");
@@ -5832,7 +5123,7 @@ mod tests {
             "02:00-00:00-00:01",
         ];
         for b in bad {
-            let mut s = mac_spec("x");
+            let mut s = pc_spec("x");
             s["name"] = json!(b);
             let e = sanitize_spec_input(&s).unwrap_err();
             assert_eq!((e.status, e.path.as_deref()), (400, Some("name")), "{b}");
@@ -5840,66 +5131,19 @@ mod tests {
             pc["profile_id"] = json!(format!("Desktop/{b}"));
             let m = refused(json!([pc]));
             assert!(!m.contains(b), "{m}");
-            let (mut mac, _) = first_mac();
-            mac["marketing_name"] = json!(b);
-            refused(json!({ "profiles": [mac] }));
         }
         for ok in [
             "A4:83:E7",
             "A4-83-E7",
-            "Air A4:83:E7",
+            "PC A4:83:E7",
             "DDR4-3200 2x8GB",
             "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz",
-            "MacBookPro16,1",
+            "OptiPlex 7010",
         ] {
-            let mut s = mac_spec("x");
+            let mut s = pc_spec("x");
             s["name"] = json!(ok);
             assert!(sanitize_spec_input(&s).is_ok(), "{ok}");
         }
-    }
-
-    /// Round 3 P2: `arch_weights` is checked on the merged final template set: appending arm64
-    /// templates to a database that has x64 ones with `{x64: 100, arm64: 0}` is valid.
-    #[test]
-    fn r3_arch_weights_follow_the_merged_template_set() {
-        let (arm, _) = first_mac();
-        let x64 = x64_profile();
-        let add_arm = json!({ "arch_weights": { "x64": 100, "arm64": 0 }, "profiles": [arm] });
-        // ① An x64 database + append arm64: valid in preview and import.
-        let root = scratch("r3-arch-append");
-        let store = ComputerSpecStore::new(&root);
-        store
-            .import_database(None, &import_body(&json!({ "profiles": [x64] }), None), NOW)
-            .unwrap();
-        assert_accepted_everywhere(&store, &import_body(&add_arm, Some("append")));
-        assert_eq!(entries_of(&store.database().unwrap(), "macos").len(), 2);
-        // ③ Deleting the last x64 template leaves weight 0 on every arch: refused.
-        let db = store.database().unwrap();
-        let x64_id = entries_of(&db, "macos")
-            .iter()
-            .find(|e| e["profile"]["arch"] == "x64")
-            .and_then(|e| e["id"].as_str())
-            .unwrap()
-            .to_string();
-        let before = fs::read(root.join("database.json")).unwrap();
-        assert_eq!(
-            store
-                .delete_database_entry(None, &x64_id, NOW)
-                .unwrap_err()
-                .status,
-            400
-        );
-        assert_eq!(fs::read(root.join("database.json")).unwrap(), before);
-        // ② The same input on an empty database, or replacing the x64 templates: refused.
-        let empty = scratch("r3-arch-empty");
-        assert_refused_everywhere(
-            &ComputerSpecStore::new(&empty),
-            &empty,
-            &import_body(&add_arm, None),
-        );
-        assert_refused_everywhere(&store, &root, &import_body(&add_arm, Some("replace")));
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(empty);
     }
 
     /// Round 3 P2-6: a stored database whose `stripped_fields` or macOS extras are damaged is a
@@ -5960,15 +5204,6 @@ mod tests {
 
     // ------------------------------------------------------------------ Codex round 4
 
-    /// The arm64 sample template as a `Mac16,1` without its own `min_macos`: kin-computer
-    /// inherits the bundled model's floor (`15.1`).
-    fn mac16_without_min_macos() -> Value {
-        let (mut mac, _) = first_mac();
-        mac["model_identifier"] = json!("Mac16,1");
-        mac.as_object_mut().unwrap().remove("min_macos");
-        mac
-    }
-
     /// Round 4 P1-A: the implicit floor of every bundled model is kin-computer's own table.
     #[test]
     fn r4_effective_min_macos_follows_the_bundled_models() {
@@ -5981,164 +5216,13 @@ mod tests {
         assert_eq!(f("Mac16,1", "arm64", Some("14.0")), "14.0");
     }
 
-    /// Round 4 P1-A ①: a `Mac16,1` template without `min_macos` and a pool of only 14.8.4 is
-    /// refused by the preview and the import (kin-computer refuses the whole corpus).
-    #[test]
-    fn r4_implicit_min_macos_of_a_bundled_model_refuses_an_old_pool() {
-        let root = scratch("r4-minos-implicit");
-        let store = ComputerSpecStore::new(&root);
-        let content = json!({
-            "macos_versions": [bundled_version("14.8.4")],
-            "profiles": [mac16_without_min_macos()],
-        });
-        assert_refused_everywhere(&store, &root, &import_body(&content, None));
-        assert_refused_everywhere(&store, &root, &import_body(&content, Some("replace")));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 4 P1-A ②: a hand-filled `Mac16,1` spec without `min_macos` pinned to 14.8.4 is
-    /// refused (kin-computer K:672: older than the model's floor).
-    #[test]
-    fn r4_implicit_min_macos_of_a_bundled_model_refuses_an_old_spec_release() {
-        let mut s = mac_spec("Mac16");
-        s["hardware"]["model_identifier"] = json!("Mac16,1");
-        s["hardware"]["macos_version"] = json!("14.8.4");
-        s["hardware"]["macos_build"] = json!("23J319");
-        let e = sanitize_spec_input(&s).unwrap_err();
-        assert_eq!(
-            (e.status, e.path.as_deref()),
-            (400, Some("hardware.macos_version")),
-            "{e:?}"
-        );
-        let root = scratch("r4-minos-spec");
-        assert!(
-            ComputerSpecStore::new(&root)
-                .create_spec(None, &s, NOW)
-                .is_err()
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 4 P1-A ③: the same model with 15.7.3 passes everywhere.
-    #[test]
-    fn r4_implicit_min_macos_with_a_new_enough_release_passes() {
-        let root = scratch("r4-minos-ok");
-        let store = ComputerSpecStore::new(&root);
-        let content = json!({
-            "macos_versions": [bundled_version("15.7.3")],
-            "profiles": [mac16_without_min_macos()],
-        });
-        assert_accepted_everywhere(&store, &import_body(&content, None));
-        let root2 = scratch("r4-minos-ok-bundled");
-        let bundled = json!({ "profiles": [mac16_without_min_macos()] });
-        assert_accepted_everywhere(
-            &ComputerSpecStore::new(&root2),
-            &import_body(&bundled, None),
-        );
-        let mut s = mac_spec("Mac16");
-        s["hardware"]["model_identifier"] = json!("Mac16,1");
-        assert!(sanitize_spec_input(&s).is_ok());
-        assert!(store.create_spec(None, &s, NOW).is_ok());
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(root2);
-    }
-
-    /// Round 4 P1-B: a `dimm_parts` vendor key is checked like a value: a credential
-    /// assignment is a secret (never echoed), a full MAC / UUID / virtualisation marker is
-    /// refused, and the key is never shown in the error.
-    #[test]
-    fn r4_dimm_part_keys_are_checked_like_values() {
-        let with_key = |k: &str| {
-            let mut p = x64_profile();
-            assert_eq!(p["model_identifier"], "Macmini8,1");
-            p["dimm_parts"] = json!({ k: "DDR4 2666 SO-DIMM" });
-            json!({ "profiles": [p] })
-        };
-        for (k, secret) in [
-            ("clientSecret=placeholder", "clientSecret"),
-            ("OPENAI_API_KEY=placeholder", "OPENAI_API_KEY"),
-        ] {
-            let content = with_key(k);
-            let e = parse_database_input(&content.to_string().into()).unwrap_err();
-            assert_eq!((e.status, e.code), (400, "secret_detected"), "{k}");
-            assert!(
-                e.path.as_deref().is_some_and(|p| p.ends_with(REDACTED)),
-                "{e:?}"
-            );
-            let shown = format!("{} {:?}", e.message, e.path);
-            assert!(
-                !shown.contains(secret) && !shown.contains("placeholder"),
-                "{k}: {shown}"
-            );
-            let root = scratch("r4-dimm-secret");
-            let store = ComputerSpecStore::new(&root);
-            let body = import_body(&content, None);
-            assert_eq!(
-                store.preview_database(&body).unwrap_err().code,
-                "secret_detected"
-            );
-            assert_eq!(
-                store.import_database(None, &body, NOW).unwrap_err().code,
-                "secret_detected"
-            );
-            assert!(!root.join("database.json").exists());
-            let _ = fs::remove_dir_all(root);
-        }
-        for k in [
-            "lab-02:00:00:00:00:01",
-            "PC-02-00-00-00-00-01",
-            "550e8400-e29b-41d4-a716-446655440000",
-            "QEMU",
-        ] {
-            // The key is never echoed (the virtualisation message names "QEMU" as a fixed
-            // example, so that case checks the key is not shown as a path segment).
-            let echoed = |text: &str| {
-                if k == "QEMU" {
-                    text.contains(&format!(".{k}"))
-                } else {
-                    text.contains(k)
-                }
-            };
-            let content = with_key(k);
-            let m = refused(content.clone());
-            assert!(!echoed(&m), "{k}: {m}");
-            let root = scratch("r4-dimm-key");
-            let store = ComputerSpecStore::new(&root);
-            let body = import_body(&content, None);
-            let r = store.preview_database(&body).unwrap();
-            assert!(!r.valid(), "{k}");
-            assert!(!echoed(&r.to_json().to_string()), "{k}");
-            let e = store.import_database(None, &body, NOW).unwrap_err();
-            assert_eq!(e.status, 400, "{k}");
-            assert!(!echoed(&format!("{} {:?}", e.message, e.path)), "{k}");
-            assert!(!root.join("database.json").exists());
-            let _ = fs::remove_dir_all(root);
-        }
-        // Empty and placeholder vendor names are refused too.
-        for k in ["", "Unknown", "Not Specified"] {
-            refused(with_key(k));
-        }
-        // Real vendors pass.
-        for k in ["Micron", "SK Hynix", "Samsung"] {
-            let r = sanitize_database(&parse_database_input(&with_key(k)).unwrap());
-            assert!(r.valid(), "{k}: {:?}", r.errors);
-        }
-        // The key label never shows a credential assignment or a fixed identifier.
-        assert_eq!(key_label("clientSecret=placeholder"), REDACTED);
-        assert_eq!(key_label("PC-02-00-00-00-00-01"), "<key>");
-        assert_eq!(key_label("550e8400-e29b-41d4-a716-446655440000"), "<key>");
-        assert_eq!(key_label("Samsung"), "Samsung");
-        // The schema's own section keys stay valid (no false positive on fixed field names).
-        assert!(sanitize_database(&parse_database_input(&PC_SAMPLE.into()).unwrap()).valid());
-        assert!(sanitize_database(&parse_database_input(&MAC_SAMPLE.into()).unwrap()).valid());
-    }
-
     /// Round 4 P2-3: macOS extras that a valid import could never have stored are damage:
     /// list, read, slot build, preview, append and replace all answer `storage_corrupt`, and
-    /// the file is never rewritten.
+    /// the file is never rewritten. Valid legacy on-disk `database.json` files still load and
+    /// can be cleared cleanly.
     #[test]
     fn r4_invalid_mac_extras_are_storage_corrupt() {
-        let (_, ver) = first_mac();
+        let (mac, ver) = first_mac();
         let mut bad_build = ver.clone();
         bad_build["build_version"] = json!(3);
         let mut bad_weight = ver.clone();
@@ -6171,7 +5255,6 @@ mod tests {
             db_id: None,
             spec_id: None,
         };
-        let (mac, _) = first_mac();
         for (k, bad) in cases {
             let mut doc = json!({ "macos": { "entries": [] }, "pc": { "entries": [] } });
             doc["macos"][k] = bad;
@@ -6187,20 +5270,12 @@ mod tests {
             corrupt(store.database_summary().map(drop));
             corrupt(store.resolve(&req).map(drop));
             for mode in [None, Some("append"), Some("replace")] {
-                for content in [json!({ "profiles": [mac.clone()] }), json!(PC_SAMPLE)] {
-                    let body = match &content {
-                        Value::String(s) => {
-                            let mut b = json!({ "content": s });
-                            if let Some(m) = mode {
-                                b["mode"] = json!(m);
-                            }
-                            b
-                        }
-                        c => import_body(c, mode),
-                    };
-                    corrupt(store.preview_database(&body).map(drop));
-                    corrupt(store.import_database(None, &body, NOW).map(drop));
+                let mut body = json!({ "content": PC_SAMPLE });
+                if let Some(m) = mode {
+                    body["mode"] = json!(m);
                 }
+                corrupt(store.preview_database(&body).map(drop));
+                corrupt(store.import_database(None, &body, NOW).map(drop));
             }
             assert_eq!(
                 fs::read_to_string(root.join("database.json")).unwrap(),
@@ -6208,122 +5283,30 @@ mod tests {
             );
             let _ = fs::remove_dir_all(root);
         }
-        // What a valid import stores still loads.
+        // Valid legacy on-disk database.json with macOS extras still loads and clears cleanly.
         let root = scratch("r4-extras-ok");
+        let legacy_doc = json!({
+            "id": "shared",
+            "name": "共享真机数据库",
+            "macos": {
+                "entries": [{ "id": "ce_0123456789abcdef", "profile": mac }],
+                "macos_versions": [ver],
+                "apple_ouis": ["a4:83:e7"],
+                "arch_weights": { "arm64": 70, "x64": 30 }
+            },
+            "pc": { "entries": [] }
+        });
+        fs::write(root.join("database.json"), legacy_doc.to_string()).unwrap();
         let store = ComputerSpecStore::new(&root);
-        store
-            .import_database(None, &json!({ "content": MAC_SAMPLE }), NOW)
-            .unwrap();
         let db = store.database().unwrap();
         for k in ["macos_versions", "apple_ouis", "arch_weights"] {
             assert!(db["macos"].get(k).is_some(), "{k}");
         }
+        assert_eq!(store.clear_database(None, "macos", NOW).unwrap(), 1);
         let _ = fs::remove_dir_all(root);
     }
 
     // ------------------------------------------------------------------ Codex round 5
-
-    /// The arm64 sample template as a model kin-computer does not bundle, without its own
-    /// `min_macos`: kin-computer picks a bundled base template by chip / chassis and inherits
-    /// its floor (`_base_mac_template`).
-    fn unknown_arm_template(model: &str, chip: &str) -> Value {
-        let (mut mac, _) = first_mac();
-        mac["model_identifier"] = json!(model);
-        mac["chip_brand"] = json!(chip);
-        mac.as_object_mut().unwrap().remove("min_macos");
-        mac
-    }
-
-    fn unknown_arm_spec(model: &str, chip: &str, release: Option<(&str, &str)>) -> Value {
-        let mut s = mac_spec("unknown");
-        s["hardware"]["model_identifier"] = json!(model);
-        s["hardware"]["chip_brand"] = json!(chip);
-        let hw = s["hardware"].as_object_mut().unwrap();
-        hw.remove("macos_version");
-        hw.remove("macos_build");
-        if let Some((v, b)) = release {
-            hw.insert("macos_version".into(), json!(v));
-            hw.insert("macos_build".into(), json!(b));
-        }
-        s
-    }
-
-    /// Round 5 P1 ①: `Mac99,9` with an `Apple M4` and no `min_macos` gets `Mac16,1`'s 15.1
-    /// there: a pool of only 14.8.4 is refused by the preview and the import, and so is a
-    /// spec pinned to 14.8.4; 15.7.3 passes both ways.
-    #[test]
-    fn r5_unknown_model_inherits_the_floor_of_its_chip() {
-        let root = scratch("r5-unknown-m4");
-        let store = ComputerSpecStore::new(&root);
-        let old = json!({
-            "macos_versions": [bundled_version("14.8.4")],
-            "profiles": [unknown_arm_template("Mac99,9", "Apple M4")],
-        });
-        assert_refused_everywhere(&store, &root, &import_body(&old, None));
-        assert_refused_everywhere(&store, &root, &import_body(&old, Some("replace")));
-        let s = unknown_arm_spec("Mac99,9", "Apple M4", Some(("14.8.4", "23J319")));
-        let e = sanitize_spec_input(&s).unwrap_err();
-        assert_eq!(
-            (e.status, e.path.as_deref()),
-            (400, Some("hardware.macos_version")),
-            "{e:?}"
-        );
-        assert!(e.message.contains("15.1"), "{e:?}");
-        assert!(store.create_spec(None, &s, NOW).is_err());
-
-        let new = json!({
-            "macos_versions": [bundled_version("15.7.3")],
-            "profiles": [unknown_arm_template("Mac99,9", "Apple M4")],
-        });
-        assert_accepted_everywhere(&store, &import_body(&new, None));
-        let s = unknown_arm_spec("Mac99,9", "Apple M4", Some(("15.7.3", "24G419")));
-        assert!(sanitize_spec_input(&s).is_ok());
-        assert!(store.create_spec(None, &s, NOW).is_ok());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 5 P1 ②: an `Apple M4 Ultra` matches no bundled chip exactly; its first two words
-    /// (`Apple M4`) do, so the floor is still 15.1 (14.8.4 refused, 15.7.3 accepted).
-    #[test]
-    fn r5_unknown_chip_matches_the_first_two_words() {
-        let root = scratch("r5-unknown-m4-ultra");
-        let store = ComputerSpecStore::new(&root);
-        let old = json!({
-            "macos_versions": [bundled_version("14.8.4")],
-            "profiles": [unknown_arm_template("Mac99,8", "Apple M4 Ultra")],
-        });
-        assert_refused_everywhere(&store, &root, &import_body(&old, None));
-        let s = unknown_arm_spec("Mac99,8", "Apple M4 Ultra", Some(("14.8.4", "23J319")));
-        assert!(sanitize_spec_input(&s).is_err());
-        let s = unknown_arm_spec("Mac99,8", "Apple M4 Ultra", Some(("15.7.3", "24G419")));
-        assert!(sanitize_spec_input(&s).is_ok());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// Round 5 P1 ③: an unknown arm64 chip on a chassis no bundled arm64 model has (`iMac`)
-    /// falls back to `Mac15,3` (14.1): a pool of only 14.8.4 is fine, a spec pinned to 14.0
-    /// is not.
-    #[test]
-    fn r5_unknown_chip_and_chassis_fall_back_to_the_default_base() {
-        let mut t = unknown_arm_template("Mac99,7", "Apple M9");
-        t["model_name"] = json!("iMac");
-        let root = scratch("r5-unknown-default");
-        let store = ComputerSpecStore::new(&root);
-        let ok = json!({
-            "macos_versions": [bundled_version("14.8.4")],
-            "profiles": [t],
-        });
-        assert_accepted_everywhere(&store, &import_body(&ok, None));
-        let mut s = unknown_arm_spec("Mac99,7", "Apple M9", Some(("14.0", "23A344")));
-        s["hardware"]["model_name"] = json!("iMac");
-        let e = sanitize_spec_input(&s).unwrap_err();
-        assert_eq!(e.path.as_deref(), Some("hardware.macos_version"), "{e:?}");
-        assert!(e.message.contains("14.1"), "{e:?}");
-        assert!(store.create_spec(None, &s, NOW).is_err());
-        let s = unknown_arm_spec("Mac99,7", "Apple M9", Some(("14.8.4", "23J319")));
-        assert!(sanitize_spec_input(&s).is_ok());
-        let _ = fs::remove_dir_all(root);
-    }
 
     /// Round 5 P1: the effective floor of a model follows kin-computer `_base_mac_template`
     /// step by step: explicit, bundled model, same chip, same first two chip words (arm64),
@@ -6484,97 +5467,6 @@ mod tests {
 
     // ------------------------------------------------------------------ Codex round 6
 
-    /// The x64 spec form (`Macmini8,1` shape) as model `model`.
-    fn x64_spec(model: &str) -> Value {
-        let mut s = mac_spec("Intel");
-        let hw = s["hardware"].as_object_mut().unwrap();
-        hw.insert("model_identifier".into(), json!(model));
-        hw.insert("model_name".into(), json!("Mac mini"));
-        hw.insert("arch".into(), json!("x64"));
-        hw.insert(
-            "chip_brand".into(),
-            json!("Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz"),
-        );
-        hw.insert("cores_total".into(), json!(6));
-        hw.insert("cores_perf".into(), json!(6));
-        hw.insert("cores_eff".into(), json!(0));
-        hw.insert("threads".into(), json!(12));
-        s
-    }
-
-    /// Round 6 P1 ①: a database template naming a bundled model with the other arch is
-    /// refused by the preview and the import (kin-computer `_base_mac_template`: "arch does
-    /// not match the bundled template"): the arm64 sample as `Macmini8,1`, the x64 one as
-    /// `Mac16,1`.
-    #[test]
-    fn r6_bundled_model_with_the_other_arch_is_refused_in_the_database() {
-        let (arm, _) = first_mac();
-        for (model, mut p) in [("Macmini8,1", arm), ("Mac16,1", x64_profile())] {
-            p["model_identifier"] = json!(model);
-            let content = json!({ "profiles": [p] });
-            let m = refused(content.clone());
-            assert!(m.contains(".arch") && m.contains(model), "{model}: {m}");
-            let root = scratch("r6-arch-db");
-            let store = ComputerSpecStore::new(&root);
-            assert_refused_everywhere(&store, &root, &import_body(&content, None));
-            assert_refused_everywhere(&store, &root, &import_body(&content, Some("replace")));
-            let _ = fs::remove_dir_all(root);
-        }
-    }
-
-    /// Round 6 P1 ②: the same models with their own arch pass, and a model kin-computer does
-    /// not bundle (`Mac99,9`) takes either arch.
-    #[test]
-    fn r6_bundled_model_with_its_own_arch_and_unknown_models_pass_in_the_database() {
-        let (arm, _) = first_mac();
-        for (model, mut p) in [
-            ("Macmini8,1", x64_profile()),
-            ("Mac16,1", arm.clone()),
-            ("Mac99,9", arm),
-            ("Mac99,9", x64_profile()),
-        ] {
-            p["model_identifier"] = json!(model);
-            let content = json!({ "profiles": [p] });
-            let root = scratch("r6-arch-db-ok");
-            let store = ComputerSpecStore::new(&root);
-            assert_accepted_everywhere(&store, &import_body(&content, Some("replace")));
-            let _ = fs::remove_dir_all(root);
-        }
-    }
-
-    /// Round 6 P1 ③: a hand-filled spec naming a bundled model with the other arch is refused
-    /// on `hardware.arch` (create / update / build all go through `sanitize_spec_input`); its
-    /// own arch and unknown models pass.
-    #[test]
-    fn r6_bundled_model_with_the_other_arch_is_refused_in_a_spec() {
-        let mut arm_as_mini = mac_spec("Mini");
-        arm_as_mini["hardware"]["model_identifier"] = json!("Macmini8,1");
-        let mut x64_as_mac16 = x64_spec("Mac16,1");
-        x64_as_mac16["hardware"]["model_name"] = json!("MacBook Pro");
-        for s in [arm_as_mini, x64_as_mac16] {
-            let e = sanitize_spec_input(&s).unwrap_err();
-            assert_eq!(
-                (e.status, e.path.as_deref()),
-                (400, Some("hardware.arch")),
-                "{e:?}"
-            );
-            let root = scratch("r6-arch-spec");
-            assert!(
-                ComputerSpecStore::new(&root)
-                    .create_spec(None, &s, NOW)
-                    .is_err()
-            );
-            let _ = fs::remove_dir_all(root);
-        }
-        let mut mac16 = mac_spec("Mac16");
-        mac16["hardware"]["model_identifier"] = json!("Mac16,1");
-        let mut arm99 = mac_spec("Mac99");
-        arm99["hardware"]["model_identifier"] = json!("Mac99,9");
-        for s in [x64_spec("Macmini8,1"), mac16, arm99, x64_spec("Mac99,9")] {
-            sanitize_spec_input(&s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
-        }
-    }
-
     /// Round 6 P2 ①: kin-computer `_key_label`: a virtualisation, placeholder or control
     /// character key is `<key>`, a credential name or assignment `<redacted>`, the schema keys
     /// and real DIMM vendors themselves.
@@ -6645,7 +5537,7 @@ mod tests {
                 check(store.import_database(None, &body, NOW).unwrap_err());
             }
             assert!(!root.join("database.json").exists());
-            let mut s = mac_spec("Air");
+            let mut s = pc_spec("OptiPlex");
             s["hardware"]["dimm_parts"] = json!({ k: v });
             check(sanitize_spec_input(&s).unwrap_err());
             assert!(store.create_spec(None, &s, NOW).is_err());

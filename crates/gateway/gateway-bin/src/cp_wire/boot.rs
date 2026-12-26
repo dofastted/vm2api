@@ -1382,6 +1382,16 @@ impl LocalSlots {
         if let (Some(u), Some(g)) = (uid, gid) {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
+        // Scrub retired 3-OS macOS persona leftovers from Claude/Codex slot fingerprint dir
+        // without touching identity.json, hardware.json, qemu-smbios.args, seeds, or OAuth.
+        vm2_slot::identity::computer::scrub_retired_persona_files(
+            &self
+                .project_root
+                .join("vms")
+                .join(&id)
+                .join("kvm")
+                .join("fingerprint"),
+        );
         // :2145 start the stopped container.
         if let Some(ex) = existing.as_ref().filter(|_| !replace) {
             if let Err(e) = ensure_restart_policy(ex).await {
@@ -1631,19 +1641,6 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
-            // Local Docker slots only: a cluster node does not receive the persona, `System`
-            // or `Library` trees (`node_files` syncs the Linux computer files), so a node slot
-            // keeps the plain Linux projection instead of mounting paths its host lacks.
-            macos: (!kvm && !node && computer.target_guest_os == "macos").then(|| {
-                let dir = Path::new(&computer.dir);
-                vm2_slot::spec::MacosFacts {
-                    system_rel: ["system/System", "persona/System"]
-                        .into_iter()
-                        .find(|rel| dir.join(rel).is_dir())
-                        .map(str::to_owned),
-                    library: dir.join("system").join("Library").is_dir(),
-                }
-            }),
             physical_persona: if !kvm && !node && host.linux {
                 let fp_dir = Path::new(&computer.dir);
                 let (proc_cpuinfo, proc_meminfo) =

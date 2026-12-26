@@ -173,6 +173,7 @@ impl SlotIdentity {
         vm: &mut JsObject,
     ) -> Result<(Computer, Option<String>), ComputerError> {
         let computer = self.ensure_computer(&JsValue::Object(vm.clone()))?;
+        super::computer::scrub_retired_persona_files(std::path::Path::new(&computer.dir));
         super::computer::remember_computer_in_project(
             &self.project_root,
             vm,
@@ -628,5 +629,98 @@ impl PackageIdentity for IdentityPackage {
 
     fn lifecycle(&self, event: JsObject) {
         self.rest.lifecycle(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    struct UnusedTool;
+    impl ComputerTool for UnusedTool {
+        fn bin(&self) -> String {
+            "/nonexistent/kin-computer".into()
+        }
+        fn exists(&self) -> bool {
+            false
+        }
+        fn create_flags(&self) -> Option<std::collections::BTreeSet<String>> {
+            None
+        }
+        fn run(&self, _argv: &[String], _timeout_ms: u64) -> Result<(), String> {
+            Err("unexpected tool call".into())
+        }
+    }
+
+    #[test]
+    fn prepare_start_scrubs_retired_persona_files_while_preserving_identity() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-prepare-start-scrub-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root = tmp.to_string_lossy().to_string();
+        let fp = tmp.join("vms/vm-66/kvm/fingerprint");
+        fs::create_dir_all(fp.join("persona/usr/local/bin")).unwrap();
+        fs::create_dir_all(fp.join("system/etc")).unwrap();
+        fs::create_dir_all(fp.join("system/hardware")).unwrap();
+        fs::create_dir_all(fp.join("system/dmi/id")).unwrap();
+        fs::write(fp.join("macos_persona.json"), r#"{"model":"Mac15,3"}"#).unwrap();
+        fs::write(fp.join("SystemVersion.plist"), "<plist/>").unwrap();
+        fs::write(fp.join("persona/usr/local/bin/sw_vers"), "#!/bin/sh\n").unwrap();
+        fs::write(fp.join("system/etc/hostname"), "pc-66\n").unwrap();
+        fs::write(
+            fp.join("system/etc/machine-id"),
+            "0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::write(fp.join("system/hardware/mac"), "aa:bb:cc:dd:ee:66\n").unwrap();
+        fs::write(
+            fp.join("identity.json"),
+            r#"{"hostname":"pc-66","machine_id":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+
+        let clock = Arc::new(crate::util::SystemClock);
+        let mut vm = JsObject::new()
+            .with("id", "vm-66")
+            .with("runtime", JsObject::new().with("type", "docker"))
+            .with(
+                "fingerprint",
+                JsObject::new()
+                    .with("device_id", "dev-66-keep")
+                    .with("hostname", "pc-66")
+                    .with("guest_machine_id", "0123456789abcdef0123456789abcdef"),
+            );
+        crate::vm_file::VmStore::new(root.clone(), clock.clone())
+            .write("vm-66", &vm)
+            .unwrap();
+
+        let ident = SlotIdentity {
+            project_root: root,
+            tool: Arc::new(UnusedTool),
+            pepper: Arc::new(FixedPepper("pepper".into())),
+            random: Arc::new(crate::machine_spec::SystemRandom),
+            clock,
+            env: SlotEnv::empty(),
+            cpuinfo_path: "/nonexistent/cpuinfo".into(),
+        };
+
+        let (computer, _mid) = ident.prepare_start(&mut vm).unwrap();
+        assert_eq!(computer.hostname, "pc-66");
+        assert!(!Path::new(&fp.join("macos_persona.json")).exists());
+        assert!(!Path::new(&fp.join("SystemVersion.plist")).exists());
+        assert!(!Path::new(&fp.join("persona")).exists());
+        assert!(fp.join("identity.json").is_file());
+        assert_eq!(
+            vm.get("fingerprint")
+                .and_then(|f| f.get("device_id"))
+                .and_then(JsValue::as_str),
+            Some("dev-66-keep")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

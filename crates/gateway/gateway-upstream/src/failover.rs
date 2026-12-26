@@ -120,7 +120,7 @@ impl Default for FailoverConfig {
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
             keep_session_home: false,
-            signature_repair: false,
+            signature_repair: true,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
             cancel_drain_timeout_ms: DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
@@ -1646,20 +1646,20 @@ mod keep_session_home_tests {
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
-        assert!(!base.signature_repair);
+        assert!(base.signature_repair);
         assert_eq!(base.home_slot_busy_retry_ms, 2_000);
         assert_eq!(base.home_slot_busy_max_wait_ms, 0);
 
         let resolved = base.resolve_with_routing(&serde_json::json!({
             "failover": {
                 "keep_session_home": true,
-                "signature_repair": true,
+                "signature_repair": false,
                 "home_slot_busy_retry_ms": 250,
                 "home_slot_busy_max_wait_ms": 4500
             }
         }));
         assert!(resolved.keep_session_home);
-        assert!(resolved.signature_repair);
+        assert!(!resolved.signature_repair);
         assert_eq!(resolved.home_slot_busy_retry_ms, 250);
         assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
     }
