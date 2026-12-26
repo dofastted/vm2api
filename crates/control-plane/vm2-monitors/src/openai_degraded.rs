@@ -3471,6 +3471,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn threshold_without_a_candidate_keeps_the_exit_and_ipv6_switches_are_recorded_bracketed()
+    {
+        let candidate = ProxyCandidate {
+            id: "px-v6".into(),
+            host: "2001:db8::1".into(),
+            port: 1080,
+            bind_limit: 5,
+            ..Default::default()
+        };
+        for proxies in [vec![], vec![candidate]] {
+            let switches = !proxies.is_empty();
+            let mut on_old_exit = slot("vm-x", "running");
+            on_old_exit.proxy_id = Some("px-old".into());
+            let world = FakeWorld::new(FakeWorldState {
+                plugin: Some(enabled_plugin()),
+                slots: vec![on_old_exit],
+                proxies,
+                slot_states: HashMap::from([(
+                    "vm-x".to_owned(),
+                    state("vm-x", "normal", false, 2),
+                )]),
+                probe_replies: HashMap::from([(
+                    "vm-x".to_owned(),
+                    VecDeque::from(vec![
+                        json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } }),
+                    ]),
+                )]),
+                ..Default::default()
+            });
+            let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+            let mon = zero_delay_monitor(world.clone(), &clock_ms);
+            let _ = mon.run_now(Some("vm-x")).await.unwrap();
+            let st = world.st.lock();
+            let rec = &st.slot_states["vm-x"];
+            let action = rec.last_action.as_deref().unwrap();
+            if switches {
+                assert_eq!(st.slots[0].proxy_id.as_deref(), Some("px-v6"));
+                assert_eq!(rec.switches[0]["to_host"], "[2001:db8::1]:1080");
+            } else {
+                assert!(action.starts_with("NO_ALT_PROXY"), "{action}");
+                assert!(st.switch_calls.is_empty());
+                assert_eq!(st.slots[0].proxy_id.as_deref(), Some("px-old"));
+            }
+        }
+    }
+
     #[test]
     fn schedule_context_reports_next_run_and_image_key_availability() {
         let now = 1_700_000_000_000_i64;
