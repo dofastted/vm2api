@@ -15,11 +15,9 @@
 //!   Legacy 9p is what production runs (33 of 33 slots); the custom-erofs
 //!   branch is ported but **not used in production**.
 //!
-//! The spec keeps Node's argument order ([`ContainerSpec::to_run_argv`] is
-//! byte-identical to the Node argv) and exposes typed accessors for the later
-//! Engine API mapping. Everything Node probes on the host (files, AppArmor,
-//! vsock, uid) is an explicit input ([`HostFacts`], [`SlotFacts`]), so the
-//! builder is a pure function. Codex/GPT records are refused.
+//! [`crate::engine_create::create_body`] translates the ordered arguments into an Engine API
+//! request. Host probes (files, AppArmor, vsock, uid) are explicit inputs ([`HostFacts`],
+//! [`SlotFacts`]), so the builder is a pure function.
 
 use std::sync::OnceLock;
 
@@ -126,34 +124,22 @@ impl SeccompProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityOpt {
     NoNewPrivileges,
-    /// `seccomp=<path>`: Node passes the host path of the bundled file.
-    Seccomp {
-        profile: SeccompProfile,
-        path: String,
-    },
+    Seccomp(SeccompProfile),
     AppArmor(String),
 }
 
 impl SecurityOpt {
-    /// The `docker run --security-opt` value (what Node passes to the CLI).
-    pub fn render(&self) -> String {
-        match self {
-            SecurityOpt::NoNewPrivileges => "no-new-privileges".into(),
-            SecurityOpt::Seccomp { path, .. } => format!("seccomp={path}"),
-            SecurityOpt::AppArmor(p) => format!("apparmor={p}"),
-        }
-    }
-
     /// The `HostConfig.SecurityOpt` value for the Engine API: the Docker CLI
     /// replaces `seccomp=<file>` by `seccomp=<compact JSON of the file>`
     /// (`parseSecurityOpts`, `json.Compact`), which is also what `docker
     /// inspect` reports back and what the rebuild check compares.
     pub fn engine_value(&self) -> String {
         match self {
-            SecurityOpt::Seccomp { profile, .. } => {
+            SecurityOpt::Seccomp(profile) => {
                 format!("seccomp={}", json_compact(profile.text()))
             }
-            other => other.render(),
+            SecurityOpt::NoNewPrivileges => "no-new-privileges".into(),
+            SecurityOpt::AppArmor(p) => format!("apparmor={p}"),
         }
     }
 }
@@ -233,64 +219,6 @@ pub enum RunArg {
     Workdir(String),
 }
 
-impl RunArg {
-    fn render(&self, out: &mut Vec<String>) {
-        let mut flag = |f: &str, v: String| {
-            out.push(f.to_string());
-            out.push(v);
-        };
-        match self {
-            RunArg::Detach => out.push("-d".into()),
-            RunArg::Name(v) => flag("--name", v.clone()),
-            RunArg::Hostname(v) => flag("--hostname", v.clone()),
-            RunArg::Network(v) => flag("--network", v.clone()),
-            RunArg::Ip(v) => flag("--ip", v.clone()),
-            RunArg::Restart(v) => flag("--restart", v.clone()),
-            RunArg::StopTimeout(v) => flag("--stop-timeout", v.to_string()),
-            RunArg::Memory(v) => flag("--memory", v.clone()),
-            RunArg::MemorySwap(v) => flag("--memory-swap", v.clone()),
-            RunArg::MemoryReservation(v) => flag("--memory-reservation", v.clone()),
-            RunArg::PidsLimit(v) => flag("--pids-limit", v.clone()),
-            RunArg::Cpus(v) => flag("--cpus", v.clone()),
-            RunArg::User(v) => flag("--user", v.clone()),
-            RunArg::GroupAdd(v) => flag("--group-add", v.clone()),
-            RunArg::ReadOnly => out.push("--read-only".into()),
-            RunArg::Tmpfs { path, opts } => flag("--tmpfs", format!("{path}:{opts}")),
-            RunArg::SecurityOpt(o) => flag("--security-opt", o.render()),
-            RunArg::Init => out.push("--init".into()),
-            RunArg::CapDrop(v) => flag("--cap-drop", v.clone()),
-            RunArg::CapAdd(v) => flag("--cap-add", v.clone()),
-            RunArg::Device(v) => flag("--device", v.clone()),
-            RunArg::Label { key, value } => flag("--label", format!("{key}={value}")),
-            RunArg::Volume {
-                source,
-                target,
-                readonly,
-            } => flag(
-                "-v",
-                format!("{source}:{target}{}", if *readonly { ":ro" } else { "" }),
-            ),
-            RunArg::BindMount {
-                source,
-                target,
-                readonly,
-            } => flag(
-                "--mount",
-                format!(
-                    "type=bind,source={source},target={target}{}",
-                    if *readonly { ",readonly" } else { "" }
-                ),
-            ),
-            RunArg::MacAddress(v) => flag("--mac-address", v.clone()),
-            RunArg::Env(v) => flag("-e", v.clone()),
-            RunArg::AddHost(v) => flag("--add-host", v.clone()),
-            RunArg::Dns(v) => flag("--dns", v.clone()),
-            RunArg::DnsOpt(v) => flag("--dns-opt", v.clone()),
-            RunArg::Workdir(v) => flag("-w", v.clone()),
-        }
-    }
-}
-
 /// What the container is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecKind {
@@ -316,14 +244,6 @@ pub struct ImageChoice {
     pub source: ImageSource,
 }
 
-/// A mount as Docker sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountView<'a> {
-    pub source: &'a str,
-    pub target: &'a str,
-    pub readonly: bool,
-}
-
 /// A slot container to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
@@ -334,17 +254,6 @@ pub struct ContainerSpec {
 }
 
 impl ContainerSpec {
-    /// `docker run …` argv without the leading `docker` (byte-identical to Node).
-    pub fn to_run_argv(&self) -> Vec<String> {
-        let mut out = vec!["run".to_string()];
-        for a in &self.args {
-            a.render(&mut out);
-        }
-        out.push(self.image.image.clone());
-        out.extend(self.cmd.iter().cloned());
-        out
-    }
-
     fn find<'s, T: 's>(&'s self, f: impl Fn(&'s RunArg) -> Option<T>) -> Option<T> {
         self.args.iter().find_map(f)
     }
@@ -365,13 +274,6 @@ impl ContainerSpec {
         .unwrap_or("")
     }
 
-    pub fn memory(&self) -> Option<&str> {
-        self.find(|a| match a {
-            RunArg::Memory(v) => Some(v.as_str()),
-            _ => None,
-        })
-    }
-
     pub fn env(&self) -> Vec<&str> {
         self.args
             .iter()
@@ -380,14 +282,6 @@ impl ContainerSpec {
                 _ => None,
             })
             .collect()
-    }
-
-    /// Value of an env var (last wins, like Docker).
-    pub fn env_value(&self, key: &str) -> Option<&str> {
-        self.env()
-            .into_iter()
-            .rev()
-            .find_map(|e| e.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
     }
 
     pub fn labels(&self) -> Vec<(&str, &str)> {
@@ -399,200 +293,6 @@ impl ContainerSpec {
             })
             .collect()
     }
-
-    pub fn mounts(&self) -> Vec<MountView<'_>> {
-        self.args
-            .iter()
-            .filter_map(|a| match a {
-                RunArg::Volume {
-                    source,
-                    target,
-                    readonly,
-                }
-                | RunArg::BindMount {
-                    source,
-                    target,
-                    readonly,
-                } => Some(MountView {
-                    source,
-                    target,
-                    readonly: *readonly,
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn security_opts(&self) -> Vec<&SecurityOpt> {
-        self.args
-            .iter()
-            .filter_map(|a| match a {
-                RunArg::SecurityOpt(o) => Some(o),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The canonical JSON form used by the golden tests (same shape as the
-    /// generator's `normalizeRun`).
-    pub fn normalized(&self) -> JsValue {
-        let mut o = JsObject::new();
-        let one = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
-            self.args
-                .iter()
-                .filter_map(f)
-                .last()
-                .map(JsValue::from)
-                .unwrap_or(JsValue::Null)
-        };
-        let many = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
-            JsValue::Array(self.args.iter().filter_map(f).map(JsValue::from).collect())
-        };
-        o.set(
-            "name",
-            one(&|a| matches!(a, RunArg::Name(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "hostname",
-            one(&|a| matches!(a, RunArg::Hostname(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "network",
-            one(&|a| matches!(a, RunArg::Network(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "ip",
-            one(&|a| matches!(a, RunArg::Ip(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "restart",
-            one(&|a| matches!(a, RunArg::Restart(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "stop_timeout",
-            one(&|a| matches!(a, RunArg::StopTimeout(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory",
-            one(&|a| matches!(a, RunArg::Memory(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory_swap",
-            one(&|a| matches!(a, RunArg::MemorySwap(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory_reservation",
-            one(&|a| matches!(a, RunArg::MemoryReservation(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "pids_limit",
-            one(&|a| matches!(a, RunArg::PidsLimit(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cpus",
-            one(&|a| matches!(a, RunArg::Cpus(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "user",
-            one(&|a| matches!(a, RunArg::User(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "group_add",
-            many(&|a| matches!(a, RunArg::GroupAdd(_)).then(|| render_value(a))),
-        );
-        o.set("read_only", self.args.contains(&RunArg::ReadOnly));
-        o.set("init", self.args.contains(&RunArg::Init));
-        o.set(
-            "tmpfs",
-            many(&|a| matches!(a, RunArg::Tmpfs { .. }).then(|| render_value(a))),
-        );
-        o.set(
-            "security_opt",
-            many(&|a| matches!(a, RunArg::SecurityOpt(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cap_drop",
-            many(&|a| matches!(a, RunArg::CapDrop(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cap_add",
-            many(&|a| matches!(a, RunArg::CapAdd(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "devices",
-            many(&|a| matches!(a, RunArg::Device(_)).then(|| render_value(a))),
-        );
-        let mut labels = JsObject::new();
-        for (k, v) in self.labels() {
-            labels.set(k, v);
-        }
-        o.set("labels", labels);
-        o.set(
-            "mounts",
-            JsValue::Array(
-                self.args
-                    .iter()
-                    .filter_map(|a| match a {
-                        RunArg::Volume {
-                            source,
-                            target,
-                            readonly,
-                        }
-                        | RunArg::BindMount {
-                            source,
-                            target,
-                            readonly,
-                        } => {
-                            let mut m = JsObject::new();
-                            m.set("type", "bind");
-                            m.set("source", source.clone());
-                            m.set("target", target.clone());
-                            m.set("readonly", *readonly);
-                            Some(JsValue::Object(m))
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-        );
-        o.set(
-            "env",
-            many(&|a| matches!(a, RunArg::Env(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "add_host",
-            many(&|a| matches!(a, RunArg::AddHost(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "dns",
-            many(&|a| matches!(a, RunArg::Dns(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "dns_opt",
-            many(&|a| matches!(a, RunArg::DnsOpt(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "workdir",
-            one(&|a| matches!(a, RunArg::Workdir(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "mac_address",
-            one(&|a| matches!(a, RunArg::MacAddress(_)).then(|| render_value(a))),
-        );
-        o.set("detach", self.args.contains(&RunArg::Detach));
-        o.set("image", self.image.image.clone());
-        o.set(
-            "cmd",
-            JsValue::Array(self.cmd.iter().cloned().map(JsValue::from).collect()),
-        );
-        JsValue::Object(o)
-    }
-}
-
-fn render_value(a: &RunArg) -> String {
-    let mut v = Vec::new();
-    a.render(&mut v);
-    v.pop().unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -641,13 +341,6 @@ pub struct HostFacts {
 impl HostFacts {
     pub fn host_of(&self, p: &str) -> String {
         map_host_path(p, &self.host_map, &self.cwd)
-    }
-
-    fn seccomp(&self, profile: SeccompProfile) -> SecurityOpt {
-        SecurityOpt::Seccomp {
-            profile,
-            path: jspath::join(&[&self.seccomp_dir, profile.file_name()]),
-        }
     }
 }
 
@@ -1291,7 +984,9 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     if is_crag_v2(vm, routing) {
         a.push(RunArg::Init);
         if !(is_v4_custom_os_docker_slot(vm, routing, caps, env) && !native) {
-            a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::CragV2)));
+            a.push(RunArg::SecurityOpt(SecurityOpt::Seccomp(
+                SeccompProfile::CragV2,
+            )));
             if let Some(p) = crag_docker_apparmor_profile(h.apparmor_enabled, h.userns_restricted) {
                 a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(p.into())));
             }
@@ -1972,7 +1667,9 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::PidsLimit(js_number_to_string(limits.pids)));
     a.push(RunArg::SecurityOpt(SecurityOpt::NoNewPrivileges));
     if vsock_active {
-        a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::KvmVsock)));
+        a.push(RunArg::SecurityOpt(SecurityOpt::Seccomp(
+            SeccompProfile::KvmVsock,
+        )));
         if h.apparmor_enabled {
             a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(
                 "unconfined".into(),
@@ -2004,16 +1701,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         image: i.image.clone(),
         cmd: Vec::new(),
     })
-}
-
-/// Whether a KVM slot runs the custom-erofs mode (for callers outside this module).
-pub fn is_custom_erofs(vm: &JsValue, env: &SlotEnv) -> bool {
-    is_custom_kvm_mode(vm, &ModeOpts::default(), env)
-}
-
-/// `isCragDebian13Kernel` for callers outside this module.
-pub fn crag_debian13(vm: &JsValue) -> bool {
-    is_crag_debian13_kernel(&str_or_empty(vm.get("kernel")))
 }
 
 #[cfg(test)]

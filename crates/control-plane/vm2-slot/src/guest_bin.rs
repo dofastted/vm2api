@@ -1,6 +1,4 @@
-//! `data/run/slot-guest-bin/` (compat point 12) — port of
-//! `ensureSlotGuestBinDir` (`vm/vm-runtime.mjs:1420-1469`) and
-//! `slotGuestBinMountArgs` (:1480-1501).
+//! Staging binaries in `data/run/slot-guest-bin/` (compat point 12).
 //!
 //! The directory is bind-mounted read-only into every slot (Docker
 //! `/usr/local/bin`, KVM runner `/opt/kin-guest/usr/local/bin`). Binaries are
@@ -20,9 +18,6 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::jscompat_local::path as jspath;
-
-/// Names inside the staging directory.
-pub const GUEST_BINS: [&str; 2] = ["kin-kernel", "kin-oauth-auth"];
 
 /// Entries an older control plane staged that no slot uses any more; removed from the stage
 /// (only these names, only regular files or symlinks — never a directory, never anything else).
@@ -118,8 +113,8 @@ pub fn ensure_slot_guest_bin_dir(
     Ok(dir)
 }
 
-/// Remove [`RETIRED_GUEST_BINS`] from an existing stage (vm2d runs it once at start, the analogue
-/// of Node's `refreshSlotGuestBinDir` on control start). A missing stage is left missing.
+/// Remove [`RETIRED_GUEST_BINS`] at gateway startup and when staging binaries.
+/// A missing stage is left missing.
 /// Returns the names removed.
 pub fn prune_retired_guest_bins(dir: &str) -> std::io::Result<Vec<&'static str>> {
     let mut removed = Vec::new();
@@ -138,9 +133,4 @@ pub fn prune_retired_guest_bins(dir: &str) -> std::io::Result<Vec<&'static str>>
         }
     }
     Ok(removed)
-}
-
-/// `-v <host stage>:<guestBinDir>:ro`.
-pub fn guest_bin_mount_args(host_stage_dir: &str, guest_bin_dir: &str) -> Vec<String> {
-    vec!["-v".into(), format!("{host_stage_dir}:{guest_bin_dir}:ro")]
 }

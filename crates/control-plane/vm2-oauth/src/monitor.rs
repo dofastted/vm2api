@@ -1,11 +1,12 @@
 //! Periodic credential refresh (leader only).
 //!
 //! Ports oauth/credential-refresh-monitor.mjs: `normalizeCredentialRefreshConfig` (:44), `vmHasProxyPath` (:54),
-//! `isCredentialRefreshTarget` (:61), `shouldForceRefresh` (:82), `needsScheduledRefresh` (:94),
+//! `isCredentialRefreshTarget` (:61), `needsScheduledRefresh` (:94),
 //! `isUpgradeParked` (:103), `isLocalCredentialLinkTarget` (:114), `mapPool` (:121) and `runOnce` (:139).
 //!
-//! Every refresh goes through [`RefreshCoordinator::refresh_for_vm`] (per-slot serial + host lock + Go
-//! journal), at most `concurrency` (default 3) at a time. A non-leader pass does nothing.
+//! `vm2-slotjobs` schedules [`RefreshMonitor::run_once`]. The leader runs at most `concurrency`
+//! refreshes (default 3) through [`RefreshCoordinator::refresh_for_vm`] with the slot locks and
+//! refresh-attempt journal in effect.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -154,7 +155,7 @@ pub fn has_credential_presence(claude: Option<&Value>) -> bool {
     has_access_presence(claude) || has_refresh_presence(claude)
 }
 
-/// `isCredentialRefreshTarget` (Codex is gone from vm2d, so there is no Codex guard).
+/// `isCredentialRefreshTarget` accepts both nested and top-level refresh flags.
 pub fn is_credential_refresh_target(vm: &Value, ipv6_enabled: bool) -> bool {
     if !truthy(vm.get("id")) {
         return false;
@@ -166,43 +167,6 @@ pub fn is_credential_refresh_target(vm: &Value, ipv6_enabled: bool) -> bool {
         return false;
     }
     vm_has_proxy_path(vm, ipv6_enabled)
-}
-
-static REVOKED_ACCESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked",
-    )
-    .expect("regex")
-});
-
-/// `shouldForceRefresh`: operator hint only; scheduled refresh never auto-forces a still-valid ticket.
-pub fn should_force_refresh(vm: &Value) -> bool {
-    let probe = or(&[
-        vm.get("last_probe"),
-        js::get(vm.get("claude"), "last_probe"),
-    ])
-    .filter(|v| truthy(Some(v)));
-    let Some(probe) = probe else { return false };
-    if probe.get("ok") == Some(&json!(true)) {
-        return false;
-    }
-    let blob = format!(
-        "{} {}",
-        js::str_or_empty(probe.get("error")),
-        js::str_or_empty(probe.get("message"))
-    );
-    if !REVOKED_ACCESS.is_match(&blob) {
-        return false;
-    }
-    let probe_at = js::date_parse(&js::str_or_empty(or(&[
-        probe.get("at"),
-        probe.get("probed_at"),
-    ])));
-    let refreshed_at = js::date_parse(&js::str_or_empty(or(&[
-        js::get(vm.get("claude"), "refreshed_at"),
-        vm.get("refreshed_at"),
-    ])));
-    !matches!((probe_at, refreshed_at), (Some(p), Some(r)) if p < r)
 }
 
 // Legacy usage parks can auto-close before the normal early refresh window.
@@ -257,7 +221,7 @@ pub fn is_local_credential_link_target(vm: &Value) -> bool {
     has_credential_presence(vm.get("claude")) || has_credential_presence(Some(vm))
 }
 
-/// What the monitor needs from the rest of vm2d.
+/// Slot inventory and credential links supplied by the gateway.
 #[async_trait::async_trait]
 pub trait MonitorHost: Send + Sync {
     /// Every slot's vm.json view (with `last_probe` merged in, as server.mjs does).
@@ -473,20 +437,5 @@ impl RefreshMonitor {
             }
         }
         run
-    }
-
-    /// Run passes forever at `interval_sec` (first pass after `first_delay`, which the cutover sets to
-    /// 10 minutes — `VM2D_REFRESH_FIRST_DELAY`). Non-leader passes are no-ops.
-    pub async fn run_forever(self: Arc<Self>, first_delay: Duration) {
-        if !self.config.enabled {
-            return;
-        }
-        tokio::time::sleep(first_delay).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(self.config.interval_sec));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let _ = self.run_once().await;
-        }
     }
 }
