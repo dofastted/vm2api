@@ -1,11 +1,6 @@
 import { useMemo, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import {
-  BadgeDollarSign,
-  ExternalLink,
-  Gauge,
-  SlidersHorizontal,
-} from 'lucide-react'
+import { BadgeDollarSign, ExternalLink, SlidersHorizontal } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -20,6 +15,7 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { CopyChip } from '@/components/copy-chip'
 import { EmptyState } from '@/components/empty-state'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { QueryGate } from '@/components/query-gate'
@@ -208,10 +204,8 @@ function ApiModelCard({
   const price = row.pricing?.effective ?? null
   const source = row.pricing?.source ?? null
   const proto = protocolLabel(row.protocol)
-  const aliases = [
-    ...(row.alias && row.alias !== row.name ? [row.alias] : []),
-    row.channelName,
-  ]
+  const hasDistinctAlias = row.alias !== row.name
+  const callableIds = row.prefix ? [row.publicId, row.alias] : [row.publicId]
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -228,17 +222,24 @@ function ApiModelCard({
           <div className='min-w-0 flex-1'>
             <div className='flex flex-wrap items-center gap-1.5'>
               <h3 className='truncate text-base font-semibold tracking-tight'>
-                {row.name}
+                {row.publicId}
               </h3>
               <Badge variant={status.variant}>{status.label}</Badge>
+            </div>
+            <div className='mt-1 flex flex-wrap items-center gap-1.5'>
+              <CopyChip
+                text={row.publicId}
+                className='h-6 py-0.5 text-[11px]'
+              />
               {row.prefix ? (
-                <Badge variant='outline' className='font-mono'>
-                  {row.prefix}
-                </Badge>
+                <CopyChip
+                  text={row.alias}
+                  className='h-6 py-0.5 text-[11px] text-muted-foreground'
+                />
               ) : null}
             </div>
-            <p className='mt-0.5 truncate font-mono text-[11px] text-muted-foreground'>
-              {row.publicId}
+            <p className='mt-1 truncate font-mono text-[11px] text-muted-foreground'>
+              上游 {row.name}
             </p>
           </div>
           <span className='shrink-0 rounded-lg border border-border/60 bg-background/70 px-2 py-1 text-[11px] text-muted-foreground'>
@@ -249,21 +250,24 @@ function ApiModelCard({
         <PriceSummary price={price} source={source} apiDirect />
 
         <div className='grid grid-cols-2 gap-2 text-xs'>
-          <Metric label='上下文' value='不适用' />
-          <Metric label='输出上限' value='不适用' />
-          <Metric label='缺省 effort' value='不适用' />
           <Metric label='协议' value={proto} strong />
+          <Metric label='所属渠道' value={row.channelName} />
         </div>
 
         <div className='mt-auto flex items-center justify-between gap-2 border-t border-border/50 pt-2.5'>
           <div className='flex min-w-0 flex-wrap gap-1'>
-            {aliases.map((item) => (
-              <Badge key={item} variant='outline' className='font-mono'>
-                {item}
+            {row.prefix ? (
+              <Badge variant='outline' className='font-mono'>
+                前缀 {row.prefix}
               </Badge>
-            ))}
-            {!aliases.length ? (
-              <span className='text-xs text-muted-foreground'>未设置别名</span>
+            ) : null}
+            {hasDistinctAlias ? (
+              <Badge variant='outline' className='font-mono'>
+                别名 {row.alias}
+              </Badge>
+            ) : null}
+            {!row.prefix && !hasDistinctAlias ? (
+              <span className='text-xs text-muted-foreground'>无前缀/别名</span>
             ) : null}
           </div>
           <DialogTrigger asChild>
@@ -297,10 +301,21 @@ function ApiModelCard({
               <ModelVendorIcon modelId={row.name} className='size-6' />
             </div>
             <div className='min-w-0'>
-              <DialogTitle className='truncate text-xl'>{row.name}</DialogTitle>
-              <DialogDescription className='font-mono text-xs break-all'>
+              <DialogTitle className='truncate text-xl'>
                 {row.publicId}
+              </DialogTitle>
+              <DialogDescription className='font-mono text-xs break-all'>
+                上游模型名：{row.name}
               </DialogDescription>
+              <div className='mt-1.5 flex flex-wrap gap-1.5'>
+                {callableIds.map((id) => (
+                  <CopyChip
+                    key={id}
+                    text={id}
+                    className='h-6 py-0.5 text-[11px]'
+                  />
+                ))}
+              </div>
             </div>
           </div>
         </DialogHeader>
@@ -311,10 +326,12 @@ function ApiModelCard({
             icon={<SlidersHorizontal className='size-4' />}
             compact
           >
+            <Fact label='对外名' value={row.publicId} mono />
+            <Fact label='上游模型名' value={row.name} mono />
+            <Fact label='别名' value={row.alias} mono />
+            <Fact label='前缀' value={row.prefix || '无'} mono />
             <Fact label='所属渠道' value={row.channelName} />
             <Fact label='协议' value={proto} />
-            <Fact label='前缀' value={row.prefix || '无'} mono />
-            <Fact label='别名' value={row.alias || '未设置别名'} mono />
             <Fact
               label='开关控制'
               value={row.channelDisabled ? '渠道已停用' : '随渠道启用'}
@@ -335,16 +352,6 @@ function ApiModelCard({
             />
           </Panel>
         </div>
-
-        <Panel title='能力' icon={<Gauge className='size-4' />} compact>
-          <Fact label='上下文' value='不适用（接口未返回）' />
-          <Fact label='输出上限' value='不适用（接口未返回）' />
-          <Fact label='缺省 effort' value='不适用（接口未返回）' />
-          <p className='text-xs leading-5 text-muted-foreground'>
-            API
-            渠道模型由外部接口转发，单模型开关、别名与前缀请在「API」页面管理。
-          </p>
-        </Panel>
 
         <DialogFooter className='items-center gap-2 sm:justify-between'>
           <Button asChild variant='outline' size='sm'>

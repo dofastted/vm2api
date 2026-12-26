@@ -162,7 +162,7 @@ export function ModelsPage() {
     [all, draft, qtext, family, beta, onlyLive, effectiveIds]
   )
   const families = useMemo(() => familyOptions(all), [all])
-  const stats = policyStats(all, draft, effectiveIds)
+  const stats = policyStats(all, effectiveIds)
   const apiModels = useMemo(
     () => flattenApiModels(apiViewQ.data?.items),
     [apiViewQ.data?.items]
@@ -414,21 +414,30 @@ export function ModelsPage() {
     })
   }
 
+  function resetTabFilters() {
+    setQtext('')
+    setOnlyLive(false)
+    setFamily('all')
+    setBeta('all')
+    setExpanded(null)
+  }
+
   function applyPlatformSwitch(next: ModelPlatform) {
     const nextTab = platformTabsRef.current?.querySelector<HTMLElement>(
       `[data-platform="${next}"]`
     )
     if (nextTab) activePlatformTabRef.current = nextTab
     setCatalogPlatform(next)
-    setQtext('')
-    setFamily('all')
-    setBeta('all')
-    setExpanded(null)
+    resetTabFilters()
   }
 
   function switchPlatform(next: ModelPlatform) {
+    const leavingApi = apiTabActive
     setApiTabActive(false)
-    if (next === catalogPlatform) return
+    if (next === catalogPlatform) {
+      if (leavingApi) resetTabFilters()
+      return
+    }
     if (dirty) {
       activePlatformTabRef.current =
         platformTabsRef.current?.querySelector<HTMLElement>(
@@ -442,9 +451,10 @@ export function ModelsPage() {
 
   function handleTabChange(value: string) {
     if (value === 'api') {
-      setApiTabActive(true)
-      setQtext('')
-      setOnlyLive(false)
+      if (!apiTabActive) {
+        setApiTabActive(true)
+        resetTabFilters()
+      }
       return
     }
     if (value === 'anthropic' || value === 'openai' || value === 'google') {

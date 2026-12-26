@@ -37,11 +37,6 @@ export function fmtBaseRates(price: Price | null | undefined): string {
   ].join(' / ')
 }
 
-/** @deprecated Prefer unified fmtBaseRates (输入 / 输出 / 缓存读). Kept for compatibility. */
-export function fmtOpenaiRates(price: Price | null | undefined): string {
-  return fmtBaseRates(price)
-}
-
 /** GPT Image token rates in unified order: input / output / cache read per 1M. */
 export function fmtImageRates(price: Price | null | undefined): string {
   const image = price?.image

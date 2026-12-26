@@ -213,11 +213,10 @@ export function flattenApiModels(
     for (const m of ch.models || []) {
       const name = String(m.name || '').trim()
       if (!name) continue
-      const alias = String(m.alias || '').trim()
-      const publicId =
-        prefix && !name.startsWith(prefix) ? `${prefix}${name}` : name
+      const alias = String(m.alias || '').trim() || name
+      const publicId = prefix ? `${prefix}/${alias}` : alias
       out.push({
-        key: `${channelId}::${name}`,
+        key: `${channelId}::${alias}::${name}`,
         channelId,
         channelName,
         protocol,
@@ -430,14 +429,12 @@ export function familyOptions(all: ModelEntry[]): string[] {
 
 export function policyStats(
   all: ModelEntry[],
-  pol: ModelPolicy,
   effectiveIds: Set<string>
-): { configured: number; enabled: number; live: number; pass1m: number } {
+): { configured: number; enabled: number; live: number } {
   return {
     configured: all.length,
     enabled: all.filter((m) => m.enabled !== false).length,
     live: effectiveIds.size,
-    pass1m: all.filter((m) => passContext1mEffective(m, pol)).length,
   }
 }
 

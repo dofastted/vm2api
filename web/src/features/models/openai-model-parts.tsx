@@ -3,12 +3,11 @@ import { fmtAgo } from '@/lib/format'
 import { Fact, Metric, PriceFactsPanel } from './model-parts'
 import type { CatalogFacts } from './policy'
 
-/** Card metrics for a GPT model aligned to the shared 4-slot 2x2 grid. */
+/** Card metrics for a GPT model showing upstream catalog facts only. */
 export function OpenaiCardMetrics({ facts }: { facts: CatalogFacts }) {
   return (
-    <div className='grid grid-cols-2 gap-2 text-xs'>
+    <div className='grid grid-cols-3 gap-2 text-xs'>
       <Metric label='上下文' value={facts.context} strong />
-      <Metric label='输出上限' value='不适用' />
       <Metric label='缺省 effort' value={facts.defaultEffort} />
       <Metric label='服务档位' value={facts.tierNames} />
     </div>
@@ -46,7 +45,6 @@ export function OpenaiCapabilityFacts({
     return (
       <>
         <Fact label='上游目录' value='未同步，点「同步 GPT」获取' />
-        <Fact label='输出上限' value='不适用' />
         <Fact label='目录状态' value={status} />
       </>
     )
@@ -55,7 +53,6 @@ export function OpenaiCapabilityFacts({
     <>
       <Fact label='上下文' value={facts.context} />
       <Fact label='最大上下文' value={facts.maxContext} />
-      <Fact label='输出上限' value='不适用' />
       <Fact label='缺省 effort' value={facts.defaultEffort} />
       <Fact label='支持思考等级' value={facts.efforts} />
       <Fact label='服务档位' value={facts.tiers} />

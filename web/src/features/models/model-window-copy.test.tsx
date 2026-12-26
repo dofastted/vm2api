@@ -7,6 +7,7 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { ApiChannelsTab } from './api-channels-tab'
 import { AUTO_REVIEW_DEFAULT } from './model-mapping'
 import { ModelMappingCard } from './model-mapping-card'
 import { PriceSummary } from './model-parts'
@@ -107,6 +108,22 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     },
   }
 })
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    to,
+    children,
+    ...rest
+  }: {
+    to?: string
+    children?: ReactNode
+    className?: string
+  }) => (
+    <a href={to} {...rest}>
+      {children}
+    </a>
+  ),
+}))
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
@@ -399,8 +416,8 @@ describe('model context window wording', () => {
         onPass1m={() => {}}
       />
     )
-    expect(openaiHtml).toContain('输出上限')
-    expect(openaiHtml).toContain('不适用')
+    expect(openaiHtml).not.toContain('输出上限')
+    expect(openaiHtml).not.toContain('不适用')
     expect(openaiHtml).toContain('缺省 effort')
     expect(openaiHtml).toContain('my-alias')
 
@@ -425,5 +442,43 @@ describe('model context window wording', () => {
     )
     expect(apiPriceHtml).not.toContain('订阅账号')
     expect(apiPriceHtml).not.toContain('倍率 ×3')
+
+    const apiTabHtml = renderToStaticMarkup(
+      <ApiChannelsTab
+        items={[
+          {
+            id: 'ep-ds',
+            name: 'DeepSeek 中转',
+            protocol: 'openai',
+            prefix: 'ds',
+            disabled: false,
+            available: true,
+            models: [
+              {
+                name: 'deepseek-chat',
+                alias: 'ds-chat',
+                pricing: null,
+              },
+            ],
+          },
+        ]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        qtext=''
+        onQtextChange={() => {}}
+        onlyLive={false}
+        onOnlyLiveChange={() => {}}
+      />
+    )
+    expect(apiTabHtml).toContain('ds/ds-chat')
+    expect(apiTabHtml).toContain('复制 ds/ds-chat')
+    expect(apiTabHtml).toContain('复制 ds-chat')
+    expect(apiTabHtml).toContain('上游 deepseek-chat')
+    expect(apiTabHtml).not.toContain('不适用')
+    expect(apiTabHtml).not.toContain('上下文')
+    expect(apiTabHtml).not.toContain('输出上限')
+    expect(apiTabHtml).not.toContain('缺省 effort')
+    expect(apiTabHtml).not.toContain('能力')
   })
 })

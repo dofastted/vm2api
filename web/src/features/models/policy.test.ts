@@ -10,7 +10,6 @@ import {
   fmtBaseRates,
   fmtCacheWrite,
   fmtOauthMultiplier,
-  fmtOpenaiRates,
 } from './price-display'
 
 describe('catalogFacts', () => {
@@ -122,7 +121,6 @@ describe('unified model filtering and pricing helpers', () => {
       cache_1h: 4,
     }
     expect(fmtBaseRates(price)).toBe('$2.00 / $12.00 / $0.200')
-    expect(fmtOpenaiRates(price)).toBe(fmtBaseRates(price))
     expect(fmtOauthMultiplier(3)).toBe('×3')
     expect(fmtOauthMultiplier(1.5)).toBe('×1.5')
     expect(fmtOauthMultiplier(1)).toBeNull()
@@ -141,16 +139,19 @@ describe('unified model filtering and pricing helpers', () => {
         id: 'ep-new',
         name: 'DeepSeek',
         protocol: 'openai',
-        prefix: 'ds/',
+        prefix: 'ds',
         disabled: false,
         available: true,
-        models: [{ name: 'deepseek-chat', alias: 'ds-chat', pricing: null }],
+        models: [
+          { name: 'deepseek-chat', alias: 'ds-chat', pricing: null },
+          { name: 'deepseek-reasoner', alias: '', pricing: null },
+        ],
       },
       {
         id: 'ep-legacy',
         protocol: 'anthropic',
         disabled: false,
-        models: [{ name: 'claude-3-7-sonnet' }],
+        models: [{ name: 'claude-3-7-sonnet', alias: 'my-claude' }],
       },
       {
         id: 'ep-down',
@@ -161,21 +162,25 @@ describe('unified model filtering and pricing helpers', () => {
       },
     ])
     expect(rows.map((r) => r.publicId)).toEqual([
-      'ds/deepseek-chat',
-      'claude-3-7-sonnet',
+      'ds/ds-chat',
+      'ds/deepseek-reasoner',
+      'my-claude',
       'qwen-max',
     ])
+    expect(rows[0].alias).toBe('ds-chat')
+    expect(rows[0].name).toBe('deepseek-chat')
+    expect(rows[1].alias).toBe('deepseek-reasoner')
     expect(apiModelStatus(rows[0])).toEqual({
       label: '对外',
       live: true,
       variant: 'default',
     })
-    expect(apiModelStatus(rows[1])).toEqual({
+    expect(apiModelStatus(rows[2])).toEqual({
       label: '未上报',
       live: false,
       variant: 'secondary',
     })
-    expect(apiModelStatus(rows[2])).toEqual({
+    expect(apiModelStatus(rows[3])).toEqual({
       label: '停用',
       live: false,
       variant: 'outline',
