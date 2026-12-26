@@ -5,19 +5,19 @@ mod agent_summary;
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
-    CodexKernelOptions, CodexPreSanitizer, CompactString, ConfiguredAnthropicPreSanitizer,
-    DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage,
-    FleetSnapshotStore, GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer,
-    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap,
-    HealthProbeProtocol, InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL,
-    NativeRedactor, NodeKey, NodeType, OfficialCcOriginTier, PersonaHideConfig,
-    PlatformPreSanitizer, PoolId, PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode,
-    PromptPolicySource, ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse,
-    ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine,
-    SessionIdentityInput, SlotContext, SystemDirective, SystemPromptMode, TargetChannel, Value,
-    WireProtocol, compute_policy_digest, compute_segment_digest, is_google_ai_plan_model,
-    is_official_auxiliary_request, is_session_side_call, materialize_cached_segment,
-    normalize_frozen_gemini_preset, parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
+    CodexKernelOptions, CodexPreSanitizer, CompactString, DirectiveOrigin, DirectivePos,
+    DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage, FleetSnapshotStore,
+    GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer, GoogleAiPlanConfig,
+    GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap, HealthProbeProtocol,
+    InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, PersonaHideConfig, PlatformPreSanitizer, PoolId,
+    PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode, PromptPolicySource,
+    ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse, ResolvedPromptPolicy,
+    SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine, SessionIdentityInput, SlotContext,
+    SystemDirective, SystemPromptMode, TargetChannel, Value, WireProtocol, compute_policy_digest,
+    compute_segment_digest, is_google_ai_plan_model, is_official_auxiliary_request,
+    is_session_side_call, materialize_cached_segment, normalize_frozen_gemini_preset,
+    parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
     resolve_scheduler_session_identity_with_model, resolve_upstream_pool,
 };
 
@@ -2378,15 +2378,19 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                             ":strip-sig"
                         }
                     };
+                    let replace_tag = if anthropic_cfg.should_replace_thinking_signatures(slot_ctx)
+                    {
+                        ":replace-sig"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
                 .unwrap_or_default();
-            let pol_digest = serde_json::to_value(anthropic_cfg)
-                .map(|v| compute_policy_digest(&v))
-                .unwrap_or_default();
+            let pol_digest = compute_policy_digest(&anthropic_cfg.prefix_cache_policy_value());
             Some((ch, "anthropic", scoped_key, pol_digest))
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
@@ -2527,13 +2531,38 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         ))
     });
 
+    // Defer ephemeral thinking-signature pool replacement until after prefix-cache staging &
+    // materialization so cached assistant turns stay diff-only `Passthrough` records (never
+    // storing random pool picks or blowing past the 512 KiB override cap) and replacement runs
+    // once per inbound request against the live pool.
+    let defer_anthropic_sig_replace = raw_snapshot.is_some()
+        && matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm
         | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
-            ConfiguredAnthropicPreSanitizer::new(anthropic_cfg.clone())
-                .sanitize(draft, slot_ctx)?;
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
@@ -2664,7 +2693,17 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         prepared.commit_builder.stop_turns();
     }
 
-    Ok(Some((ch, prepared.commit_builder.build())))
+    let commit = prepared.commit_builder.build();
+    drop(cache);
+    if defer_anthropic_sig_replace {
+        gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+            draft,
+            slot_ctx,
+            &anthropic_cfg.thinking_signature_pool,
+        );
+    }
+
+    Ok(Some((ch, commit)))
 }
 
 // ============================================================================

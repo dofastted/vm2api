@@ -41,6 +41,7 @@
    "scripts/lib/",
    "tools/bench/perf/pg-redis-inheritance/",
    "tools/bench/perf/replay-window/",
+   "tools/test/probe-anthropic-thinking-signatures.mjs",
    "tools/test/run-isolated-tests.mjs",
    "tools/dev/rust-cache-gc.sh",
    "tools/spec/sync-agy-acp-spec.mjs",

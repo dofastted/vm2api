@@ -43,6 +43,14 @@ import {
   type ServerDocs,
 } from './settings-model'
 import { findSettingsPage, settingsTab } from './settings-shell'
+import {
+  MAX_THINKING_SIGNATURES,
+  formatSignaturePreview,
+  isValidThinkingSignature,
+  mergeThinkingSignatures,
+  parseThinkingSignatureJson,
+  parseThinkingSignatureTextBlock,
+} from './thinking-signature-parser'
 
 const pathsOf = (scope: ScopeId) =>
   new Set(
@@ -108,6 +116,8 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     inference.prewarm_enabled inference.mode_b_builder_profile
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
+    anthropic.thinking_signature_pool.enabled
+    anthropic.thinking_signature_pool.signatures
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
@@ -785,7 +795,9 @@ describe('settings input', () => {
       compatibility: { preserve_thinking_signatures_on_switch: true },
     })
 
-    // 四种显式组合：仅两项都剥离时禁用签名报错自动修复；任一不剥离即解锁。
+    // 四种显式组合：仅两项都剥离且随机替换关闭时禁用签名报错自动修复；任一开启即解锁。
+    const lockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
     const matrix: readonly [boolean, boolean, boolean][] = [
       [true, false, false],
       [false, true, false],
@@ -803,15 +815,13 @@ describe('settings input', () => {
       expect(serverValue(docs, 'anthropic', onSwitch)).toBe(preserveOnSwitch)
       const locked = closedParent(docs, {}, 'anthropic', repair)
       if (shouldLock) {
-        expect(locked?.hint).toBe(
-          '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
-        )
+        expect(locked?.hint).toBe(lockHint)
       } else {
         expect(locked).toBeNull()
       }
     }
 
-    // 草稿态即时联动：两项都剥离时，仅把切槽改为不剥离即可立即解锁。
+    // 草稿态即时联动：两项都剥离时，把切槽改为不剥离或打开随机替换思考签名均可立即解锁。
     const bothStripped = docsOf({
       compatibility: {
         preserve_thinking_signatures: false,
@@ -828,12 +838,22 @@ describe('settings input', () => {
     ).toBeNull()
     expect(
       closedParent(
+        bothStripped,
+        edit(bothStripped, 'anthropic', {
+          'anthropic.thinking_signature_pool.enabled': true,
+        }),
+        'anthropic',
+        repair
+      )
+    ).toBeNull()
+    expect(
+      closedParent(
         omitted,
         edit(omitted, 'anthropic', { [inbound]: false }),
         'anthropic',
         repair
       )?.hint
-    ).toBe('先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。')
+    ).toBe(lockHint)
 
     // Google 思考签名开关不受影响。
     expect(
@@ -986,5 +1006,607 @@ describe('text rules', () => {
         { channel: 'craggemini', ...text, config },
       ],
     ])
+  })
+})
+
+describe('Anthropic thinking signature pool parser and settings model', () => {
+  it('parses JSON files in common formats and skips invalid entries', () => {
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify([
+          '  EpMCCos_A1  ',
+          'EvUCCos_B2',
+          'EpMCCos_A1',
+          'bad sig',
+        ])
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_A1', 'EvUCCos_B2'],
+      ignored: 1,
+    })
+
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          anthropic: {
+            thinking_signature_pool: {
+              enabled: true,
+              signatures: ['Sig_Nested_1', 'Sig_Nested_2'],
+            },
+          },
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['Sig_Nested_1', 'Sig_Nested_2'],
+      ignored: 0,
+    })
+
+    // Full Anthropic message/response JSON: picks thinking.signature, ignores text/redacted_thinking.data.
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          messages: [
+            { role: 'user', content: 'hi' },
+            {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'thinking',
+                  thinking: 'secret plan',
+                  signature: 'Sig_Msg_1',
+                },
+                { type: 'redacted_thinking', data: 'REDACTED_BLOB_NOT_SIG' },
+                { type: 'text', text: 'hello' },
+              ],
+            },
+          ],
+          content: [
+            {
+              type: 'thinking',
+              thinking: 'resp plan',
+              signature: 'Sig_Resp_2',
+            },
+          ],
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['Sig_Msg_1', 'Sig_Resp_2'],
+      ignored: 0,
+    })
+
+    expect(parseThinkingSignatureJson('{bad json').ok).toBe(false)
+    expect(
+      parseThinkingSignatureJson(JSON.stringify({ text: 'hello' })).ok
+    ).toBe(false)
+
+    // Container wrappers (`entries`, `records`, `data` string arrays, `request`/`response`/`body`).
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          entries: ['EpMCCos_ENT_1'],
+          records: ['EpMCCos_REC_2'],
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_ENT_1', 'EpMCCos_REC_2'],
+      ignored: 0,
+    })
+    expect(
+      parseThinkingSignatureJson(JSON.stringify({ data: ['EpMCCos_DATA_1'] }))
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_DATA_1'],
+      ignored: 0,
+    })
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          request: {
+            messages: [
+              {
+                role: 'assistant',
+                content: [
+                  {
+                    type: 'thinking',
+                    thinking: 'req',
+                    signature: 'EpMCCos_REQ_1',
+                  },
+                ],
+              },
+            ],
+          },
+          response: {
+            content: [
+              {
+                type: 'thinking',
+                thinking: 'resp',
+                signature: 'EpMCCos_RESP_2',
+              },
+            ],
+          },
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_REQ_1', 'EpMCCos_RESP_2'],
+      ignored: 0,
+    })
+
+    // Proxy / capture export wrappers (`choices`, `thinking_blocks`, `reasoning_details`,
+    // `blocks`, `list`, `output`, `result`) extract only real signatures and never prose/errors.
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: 'SingleTokenProseShouldBeIgnored',
+                thinking_blocks: [
+                  {
+                    type: 'thinking',
+                    thinking: 'InternalPlanWithoutSpaces',
+                    signature: 'EpMCCos_CHOICE_TB_1',
+                  },
+                ],
+                reasoning_details: [
+                  {
+                    type: 'reasoning.text',
+                    text: 'ReasoningTextWithoutSpaces',
+                    signature: 'EvUCCos_CHOICE_RD_2',
+                  },
+                  {
+                    type: 'reasoning.encrypted',
+                    data: 'ENCRYPTED_DATA_NOT_SIGNATURE',
+                  },
+                ],
+              },
+            },
+          ],
+          blocks: [
+            { type: 'thinking', thinking: 'blk', signature: 'EswECos_BLK_3' },
+            { type: 'text', text: 'PlainBlockText' },
+          ],
+          list: ['EpMCCos_LIST_4', { signature: 'EvUCCos_LIST_OBJ_5' }],
+          output: [
+            {
+              type: 'reasoning',
+              summary: ['SummaryWord'],
+              signature: 'EswECos_OUT_6',
+            },
+          ],
+          result: {
+            content: [
+              {
+                type: 'thinking',
+                thinking: 'res',
+                signature: 'EpMCCos_RES_7',
+              },
+            ],
+          },
+          error: {
+            message: 'InvalidSignatureError',
+            signature: 'IGNORED_INSIDE_ERROR',
+          },
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: [
+        'EswECos_BLK_3',
+        'EpMCCos_CHOICE_TB_1',
+        'EvUCCos_CHOICE_RD_2',
+        'EswECos_OUT_6',
+        'EpMCCos_RES_7',
+        'EpMCCos_LIST_4',
+        'EvUCCos_LIST_OBJ_5',
+      ],
+      ignored: 0,
+    })
+
+    // Wrappers containing only prose, errors, encrypted blobs, HAR/KV headers, placeholder words,
+    // or bare output/result strings MUST fail.
+    for (const negative of [
+      {
+        choices: [
+          {
+            message: {
+              content: 'PlainReplyToken',
+              reasoning_details: [
+                { type: 'reasoning.encrypted', data: 'ENCRYPTED_BLOB_ONLY' },
+              ],
+            },
+          },
+        ],
+      },
+      { output: ['plain_output_token'], result: 'ok_status' },
+      { result: ['error_code_token'], blocks: ['plain_block_token'] },
+      { list: 'single_non_array_string' },
+      { error: { message: 'signature_invalid', code: 'bad_request' } },
+      {
+        error: { type: 'invalid_request_error', message: 'bad' },
+        data: ['detail_token'],
+      },
+      {
+        type: 'error',
+        error: { message: 'boom' },
+        signature: 'ERROR_WEBHOOK_SIG',
+      },
+      {
+        entries: [{ name: 'content-type', value: 'application/json' }],
+      },
+      {
+        data: [{ id: '1', value: 'active' }],
+      },
+      {
+        list: ['null', 'true', 'undefined', 'none'],
+      },
+      {
+        blocks: [
+          { type: 'tool_use', name: 'Read', signature: 'NON_THINKING_SIG' },
+          {
+            type: 'redacted_thinking',
+            data: 'opaque',
+            signature: 'NON_THINKING_SIG_2',
+          },
+        ],
+      },
+    ]) {
+      expect(parseThinkingSignatureJson(JSON.stringify(negative)).ok).toBe(
+        false
+      )
+    }
+
+    // Root capture arrays & generic list containers must NEVER scrape unrelated `.value` fields,
+    // while explicit `signatures: [{ value }]` still works.
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify([
+          {
+            id: '1',
+            value: 'POST',
+            response: {
+              content: [{ type: 'thinking', signature: 'EpMCCos_ARR_REAL_1' }],
+            },
+          },
+        ])
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_ARR_REAL_1'],
+      ignored: 0,
+    })
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          list: [
+            { key: 'model', value: 'claude-sonnet-4-6' },
+            { signature: 'EpMCCos_LIST_REAL_2' },
+          ],
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_LIST_REAL_2'],
+      ignored: 0,
+    })
+    expect(
+      parseThinkingSignatureJson(
+        JSON.stringify({
+          signatures: [
+            { value: 'EpMCCos_EXPLICIT_VAL_1' },
+            { signature: 'EvUCCos_EXPLICIT_SIG_2', value: 'IGNORED_META' },
+          ],
+        })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_EXPLICIT_VAL_1', 'EvUCCos_EXPLICIT_SIG_2'],
+      ignored: 0,
+    })
+  })
+
+  it('recognizes single fingerprint blocks from raw text, JSON, field snippets, and SSE deltas', () => {
+    expect(parseThinkingSignatureTextBlock('EpMCCosBCBAYAipA_RAW_1')).toEqual({
+      ok: true,
+      signatures: ['EpMCCosBCBAYAipA_RAW_1'],
+      source: 'raw',
+    })
+
+    expect(
+      parseThinkingSignatureTextBlock('"EpMCCosBCBAYAipA_QUOTED_2",')
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCosBCBAYAipA_QUOTED_2'],
+      source: 'raw',
+    })
+
+    expect(
+      parseThinkingSignatureTextBlock(
+        '```json\n{"type":"thinking","thinking":"plan","signature":"EpMCCos_BLOCK_3"}\n```'
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_BLOCK_3'],
+      source: 'json',
+    })
+
+    expect(
+      parseThinkingSignatureTextBlock('"signature": "EpMCCos_FRAG_4",')
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_FRAG_4'],
+      source: 'json',
+    })
+
+    // Valid JSON object copied with trailing comma must parse as JSON (not fall back to prose regex).
+    expect(
+      parseThinkingSignatureTextBlock(
+        `${JSON.stringify({
+          type: 'thinking',
+          thinking: 'example signature: prose_fake',
+          signature: 'EpMCCos_TRAILING_COMMA',
+        })},`
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_TRAILING_COMMA'],
+      source: 'json',
+    })
+
+    // Valid JSON thinking block with empty signature must NOT fall through to scrape prose words.
+    expect(
+      parseThinkingSignatureTextBlock(
+        JSON.stringify({
+          type: 'thinking',
+          thinking: 'Check signature: none before proceeding',
+          signature: '',
+        })
+      ).ok
+    ).toBe(false)
+
+    expect(
+      parseThinkingSignatureTextBlock(
+        'log line prefix signature=EpMCCos_LOG_5 trailing'
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_LOG_5'],
+      source: 'field',
+    })
+
+    expect(
+      parseThinkingSignatureTextBlock(
+        'type: thinking\nsignature: EpMCCos_YAML_6'
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_YAML_6'],
+      source: 'field',
+    })
+
+    // Multi-chunk Anthropic SSE `signature_delta` concatenates back into one signature.
+    const sse = [
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EpMCCos_PART1_"}}',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"PART2=="}}',
+    ].join('\n')
+    expect(parseThinkingSignatureTextBlock(sse)).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_PART1_PART2=='],
+      source: 'sse',
+    })
+
+    // Separate SSE responses/blocks reusing `index: 0` across `content_block_stop` / `message_start`
+    // MUST flush separately instead of concatenating two signatures into one corrupted string.
+    const multiSse = [
+      'data: {"type":"message_start","message":{"id":"msg_1"}}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EpMCCos_S1_A"}}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"_B"}}',
+      'data: {"type":"content_block_stop","index":0}',
+      'data: {"type":"message_start","message":{"id":"msg_2"}}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EvUCCos_S2_C"}}',
+      'data: {"type":"content_block_stop","index":0}',
+    ].join('\n')
+    expect(parseThinkingSignatureTextBlock(multiSse)).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_S1_A_B', 'EvUCCos_S2_C'],
+      source: 'sse',
+    })
+
+    expect(parseThinkingSignatureTextBlock('   ').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock('{invalid block').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock('two words with space').ok).toBe(
+      false
+    )
+    expect(
+      parseThinkingSignatureTextBlock(
+        'Error: Invalid signature: expected base64'
+      ).ok
+    ).toBe(false)
+    expect(parseThinkingSignatureTextBlock('signature: null').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock('"null"').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock('undefined').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock('none').ok).toBe(false)
+    expect(parseThinkingSignatureTextBlock("'true'").ok).toBe(false)
+    expect(
+      parseThinkingSignatureTextBlock(
+        '{"type":"thinking","thinking":"set signature=\'FAKE_PROSE\' first","signature":"EpMCCos_TRUNC_REAL"'
+      )
+    ).toEqual({
+      ok: true,
+      signatures: ['EpMCCos_TRUNC_REAL'],
+      source: 'field',
+    })
+  })
+
+  it('merges, deduplicates, caps signatures and builds partial routing PUT payloads', () => {
+    expect(isValidThinkingSignature('EpMC_ok')).toBe(true)
+    expect(isValidThinkingSignature('bad space')).toBe(false)
+    expect(isValidThinkingSignature('bad\nline')).toBe(false)
+    // U+0085 (NEL) is Unicode White_Space in Rust char::is_whitespace and must be rejected here too.
+    expect(isValidThinkingSignature('EpMC\u0085sig')).toBe(false)
+    expect(formatSignaturePreview('short_sig')).toBe('short_sig')
+    expect(formatSignaturePreview('A'.repeat(60))).toContain('…')
+
+    const merged = mergeThinkingSignatures(
+      ['sig_1'],
+      ['sig_1', 'sig_2', 'sig_3', 'sig_2']
+    )
+    expect(merged).toEqual({
+      next: ['sig_1', 'sig_2', 'sig_3'],
+      added: 2,
+      duplicates: 2,
+      truncated: 0,
+    })
+
+    const fullExisting = Array.from(
+      { length: MAX_THINKING_SIGNATURES },
+      (_, i) => `sig_${i}`
+    )
+    const capped = mergeThinkingSignatures(fullExisting, ['sig_overflow'])
+    expect(capped.added).toBe(0)
+    expect(capped.truncated).toBe(1)
+
+    const enPath = 'anthropic.thinking_signature_pool.enabled'
+    const sigsPath = 'anthropic.thinking_signature_pool.signatures'
+    const omitted = docsOf({ anthropic: {} })
+    expect(serverValue(omitted, 'anthropic', enPath)).toBe(false)
+    expect(serverValue(omitted, 'anthropic', sigsPath)).toEqual([])
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', {
+          [enPath]: true,
+          [sigsPath]: ['sig_a', 'sig_b'],
+        }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      anthropic: {
+        thinking_signature_pool: {
+          enabled: true,
+          signatures: ['sig_a', 'sig_b'],
+        },
+      },
+    })
+  })
+
+  it('extracts multi-generation signature formats, omitted thinking blocks, resumed transcripts, and interleaved SSE streams', () => {
+    const v0 = 'EvUBGgyfeWS8IC1GGvx8_OPUS45_V0'
+    const v16 = 'EoYICosBCBAYAipAGdGDrAKd_SONNET46_V16'
+    const v15Empty = 'ErgECokBCA8YAipAw4jPTDPi_OPUS47_V15_EMPTY'
+    const v2O5 = 'CAIS3QQKhwEIEBgCKkBO_OPUS5_V2'
+    const v2F5 = 'CAISzQQKiAEIEBgCKkCo_FABLE5_V2'
+
+    // 1. Resumed multi-turn conversation JSON mixing all 4 format families + omitted thinking +
+    //    `redacted_thinking` (which must be ignored) + tool_use/tool_result turns.
+    const resumedTranscript = JSON.stringify({
+      model: 'claude-opus-4-7',
+      messages: [
+        { role: 'user', content: 'turn 1' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'opus 4.5 thought', signature: v0 },
+            { type: 'redacted_thinking', data: 'REDACTED_IGNORE_ME' },
+            { type: 'text', text: 'ans 1' },
+          ],
+        },
+        { role: 'user', content: 'turn 2' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: '', signature: v15Empty },
+            {
+              type: 'tool_use',
+              id: 'toolu_01Test',
+              name: 'calc',
+              input: { expr: '1+1' },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_01Test', content: '2' },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: '', signature: v2O5 },
+            { type: 'thinking', thinking: 'sonnet 4.6', signature: v16 },
+            { type: 'text', text: '2' },
+          ],
+        },
+      ],
+    })
+    expect(parseThinkingSignatureJson(resumedTranscript)).toEqual({
+      ok: true,
+      signatures: [v0, v15Empty, v2O5, v16],
+      ignored: 0,
+    })
+
+    // 2. Single pasted Opus 4.7 / Opus 5 omitted-thinking JSON block (`thinking: ""`).
+    expect(
+      parseThinkingSignatureTextBlock(
+        JSON.stringify({ type: 'thinking', thinking: '', signature: v2F5 })
+      )
+    ).toEqual({
+      ok: true,
+      signatures: [v2F5],
+      source: 'json',
+    })
+
+    // 3. Interleaved tool-loop SSE stream with split `signature_delta` across indices 0 and 2.
+    const interleavedSse = [
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+      'event: content_block_delta',
+      `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"${v16.slice(0, 14)}"}}`,
+      'event: content_block_delta',
+      `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"${v16.slice(14)}"}}`,
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"lookup","input":{}}}',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":1}',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+      'event: content_block_delta',
+      `data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"${v2F5.slice(0, 12)}"}}`,
+      'event: content_block_delta',
+      `data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"${v2F5.slice(12)}"}}`,
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":2}',
+    ].join('\n')
+    expect(parseThinkingSignatureTextBlock(interleavedSse)).toEqual({
+      ok: true,
+      signatures: [v16, v2F5],
+      source: 'sse',
+    })
+
+    // 4. Probe harvester export (`--harvest-out` JSON with `meta`) imports cleanly with zero ignored entries.
+    const harvestExport = JSON.stringify({
+      signatures: [v0, v16, v15Empty, v2O5],
+      meta: {
+        harvested_at: '2026-12-25T20:00:00.000Z',
+        count: 4,
+        schema_filter: 'all',
+        schemas: ['v0_legacy', 'v1_env_k16', 'v1_env_k15', 'v2_cais_k16'],
+      },
+    })
+    expect(parseThinkingSignatureJson(harvestExport)).toEqual({
+      ok: true,
+      signatures: [v0, v16, v15Empty, v2O5],
+      ignored: 0,
+    })
   })
 })
