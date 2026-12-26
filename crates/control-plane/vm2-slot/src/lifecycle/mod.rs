@@ -253,6 +253,21 @@ impl SlotLifecycle {
         })
     }
 
+    /// Run an arbitrary async closure exclusively on `vm_id`'s shared slot executor (`P1-C` / `P1-H`),
+    /// serializing retirement, post-trash pending cleanup, and B4 remote teardown with create/restore.
+    pub async fn run_exclusive_op<F, Fut, T>(
+        &self,
+        vm_id: &str,
+        f: F,
+    ) -> Result<T, crate::executor::ExecError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let _guard = self.exec.acquire_exclusive(vm_id).await?;
+        Ok(f().await)
+    }
+
     /// Restore a trashed slot entry through this owning `SlotLifecycle`'s shared `SlotExecutor`
     /// (`P2-1`), guaranteeing exclusive serialization and post-lock identity re-validation.
     pub async fn restore_from_trash(
