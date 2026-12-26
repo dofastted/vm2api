@@ -240,7 +240,7 @@ use gateway_risk::{
     is_session_block_refusal_message,
 };
 use gateway_sanitize::PlatformPreSanitizer;
-use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
+use gateway_sanitize::anthropic::AnthropicSanitizerConfig;
 use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
@@ -720,9 +720,6 @@ impl FailoverRunner {
         let pre_dispatch::UnifiedLoopPolicy {
             redaction_enabled,
             native_redactor,
-            mut anthropic_sanitizer_cfg,
-            preserve_thinking_signatures,
-            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -1904,10 +1901,32 @@ impl FailoverRunner {
                     self.sticky_rejected_betas_for(account_id.as_str());
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
-                anthropic_sanitizer_cfg.preserve_thinking_signatures =
-                    preserve_thinking_signatures && !thinking_sig_retried;
-                anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch =
-                    preserve_thinking_signatures_on_switch && !thinking_sig_retried;
+                let is_anthropic_target = matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag
+                        | TargetChannel::CcNativeShm
+                        | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                );
+                let cached_anthropic_sanitizer_cfg =
+                    is_anthropic_target.then(|| self.anthropic_sanitizer_config(&routing_snap));
+                static DEFAULT_ANTHROPIC_SANITIZER_CFG: std::sync::LazyLock<
+                    AnthropicSanitizerConfig,
+                > = std::sync::LazyLock::new(AnthropicSanitizerConfig::default);
+                let attempt_anthropic_sanitizer_cfg: std::borrow::Cow<
+                    '_,
+                    AnthropicSanitizerConfig,
+                > = match cached_anthropic_sanitizer_cfg.as_deref() {
+                    Some(cfg) if thinking_sig_retried => {
+                        let mut stripped = cfg.clone();
+                        stripped.preserve_thinking_signatures = false;
+                        stripped.preserve_thinking_signatures_on_switch = false;
+                        stripped.thinking_signature_pool =
+                            gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
+                        std::borrow::Cow::Owned(stripped)
+                    }
+                    Some(cfg) => std::borrow::Cow::Borrowed(cfg),
+                    None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
+                };
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,
@@ -2097,7 +2116,7 @@ impl FailoverRunner {
                             has_trailing_tool_results,
                             turn_binding_is_api_key: turn_binding
                                 .is_some_and(|entry| entry.api_key),
-                            anthropic_sanitizer_cfg: &anthropic_sanitizer_cfg,
+                            anthropic_sanitizer_cfg: attempt_anthropic_sanitizer_cfg.as_ref(),
                             gemini_waf_cfg: &gemini_waf_cfg,
                             native_redactor: &native_redactor,
                         },

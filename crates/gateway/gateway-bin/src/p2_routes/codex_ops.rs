@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
@@ -270,6 +271,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
             &vm_id,
+            CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
         let billing_acct = codex_billing_account_id(&vm);
@@ -856,6 +858,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
             &vm_id,
+            CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
         let billing_acct = codex_billing_account_id(&vm);
@@ -1274,6 +1277,15 @@ async fn handle_alpha_search_inner(
     if let Some(obj) = outbound.as_object_mut() {
         for field in CODEX_SEARCH_DROP_FIELDS {
             obj.remove(*field);
+        }
+    }
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.body(&mut outbound);
+        // The search `id` is the conversation it belongs to.
+        if let Some(Value::String(id)) = outbound.get_mut("id")
+            && !id.trim().is_empty()
+        {
+            *id = scope.id(id);
         }
     }
     let (redaction_enabled, id_map) =

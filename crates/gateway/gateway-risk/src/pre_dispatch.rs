@@ -3052,7 +3052,8 @@ impl UnifiedPreDispatchGate {
 
         // Keep identity and duplicate protection tied to the complete request.
         // Every content check, including fallback text and the OpenAI bridge,
-        // must see the same bounded prefix.
+        // must see the same bounded view. `refusal_text` stays: it is the whole
+        // user text or nothing, at most 8 KiB, and matches what was fingerprinted.
         let original_input = input;
         let original_body = body_ctx.and_then(|c| c.inbound_json);
         let prefix = body_ctx.and_then(|ctx| {
@@ -3072,13 +3073,9 @@ impl UnifiedPreDispatchGate {
                 normalized_flat: None,
                 ..*ctx
             });
-        let review_input = prefix.as_ref().map(|body| {
-            let text = refusal_user_text(body);
-            PreDispatchInput {
-                messages_tail_text: text.clone().unwrap_or_default(),
-                refusal_text: text,
-                ..input.clone()
-            }
+        let review_input = prefix.as_ref().map(|body| PreDispatchInput {
+            messages_tail_text: refusal_user_text(body).unwrap_or_default(),
+            ..input.clone()
         });
         let input = review_input.as_ref().unwrap_or(input);
         let body_ctx = review_ctx.as_ref().or(body_ctx);
@@ -3731,6 +3728,7 @@ impl UnifiedPreDispatchGate {
                     input.is_auto_mode_classifier,
                     input.account.as_deref(),
                     body_ctx,
+                    original_body.filter(|_| prefix.is_some()),
                 )
                 .await;
             tracing::debug!(target: "gateway_dispatch::gate_done", request_id = %input.request_id);

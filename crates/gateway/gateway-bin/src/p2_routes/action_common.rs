@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::{AttemptIdMap, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_risk::{
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, RiskApplicability,
 };
@@ -978,6 +979,7 @@ pub(super) fn build_sanitized_codex_op_headers(
     headers: &HeaderMap,
     sanitize_identity: bool,
     vm_id: &str,
+    key_scope: Option<CodexKeyScope<'_>>,
 ) -> BTreeMap<String, String> {
     let mut op_headers = BTreeMap::new();
     if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata")
@@ -999,6 +1001,9 @@ pub(super) fn build_sanitized_codex_op_headers(
             for k in ["turn_id", "thread_id", "session_id", "window_id"] {
                 obj.remove(k);
             }
+        }
+        if let Some(scope) = key_scope {
+            scope.metadata(&mut turn);
         }
         op_headers.insert("x-codex-turn-metadata".to_owned(), turn.to_string());
     }

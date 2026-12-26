@@ -604,7 +604,7 @@ pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsSt
     policy_document(inbound, body, true)
 }
 
-/// Token budget for `jev_user_only_document` (first 8,000 gateway-estimated tokens).
+/// Token budget for `jev_user_only_document` (8,000 gateway-estimated tokens).
 pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
 
 fn has_user_only_envelope(v: Option<&Value>) -> bool {
@@ -1157,8 +1157,8 @@ fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usi
 
 /// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
 /// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
-/// forged prefill jailbreak blocks only), truncated sequentially from the head to the first
-/// [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens.
+/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
+/// the latest turn first, the rest filled from the head.
 pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     let raw_source = if has_user_only_envelope(inbound) {
         inbound
@@ -1175,11 +1175,14 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
 
     let mut omitted = Omitted::default();
     let mut users: Vec<JsString> = Vec::new();
+    // Where each turn starts in `users`, so the cap can keep the latest one whole.
+    let mut starts: Vec<usize> = Vec::new();
 
     // 1) Anthropic / OpenAI Chat `messages[]`
     let messages = arr_at(source, "messages");
     let last_msg_idx = messages.len().saturating_sub(1);
     for (idx, msg) in messages.iter().enumerate() {
+        starts.push(users.len());
         if !msg.is_object_like() {
             continue;
         }
@@ -1219,6 +1222,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     }
 
     // 2) OpenAI Responses `input`
+    starts.push(users.len());
     if let Some(inp) = source.and_then(|s| s.get("input")) {
         match inp {
             Value::String(s) => {
@@ -1230,6 +1234,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
             Value::Array(items) => {
                 let last_inp_idx = items.len().saturating_sub(1);
                 for (idx, item) in items.iter().enumerate() {
+                    starts.push(users.len());
                     if let Value::String(s) = item {
                         let cleaned = clean_user_only_chunk(s);
                         if !is_blank(&cleaned) {
@@ -1304,6 +1309,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     let contents = arr_at(source, "contents");
     let last_c_idx = contents.len().saturating_sub(1);
     for (idx, item) in contents.iter().enumerate() {
+        starts.push(users.len());
         if let Value::String(s) = item {
             let cleaned = clean_user_only_chunk(s);
             if !is_blank(&cleaned) {
@@ -1379,6 +1385,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     }
 
     // 4) Top-level `prompt` / `query` / `q` / `queries`
+    starts.push(users.len());
     if let Some(p) = str_at(source, "prompt").filter(|p| !is_blank(p)) {
         let cleaned = clean_user_only_chunk(p);
         if !is_blank(&cleaned) {
@@ -1398,19 +1405,27 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // Enforce 8,000-token head-only cap across extracted user/attachment turns.
+    // Enforce the 8,000-token cap: the latest turn first, then the others from the head.
+    let latest = starts.into_iter().rfind(|&at| at < users.len());
+    let latest = users.split_off(latest.unwrap_or(0));
     let mut remaining = JEV_USER_ONLY_MAX_TOKENS;
-    let mut kept: Vec<JsString> = Vec::with_capacity(users.len());
-    for turn in users {
-        if remaining == 0 {
-            break;
+    let mut cap = |turns: Vec<JsString>| {
+        let mut kept: Vec<JsString> = Vec::with_capacity(turns.len());
+        for turn in turns {
+            if remaining == 0 {
+                break;
+            }
+            let (sliced, used) = truncate_first_tokens_utf16(&turn, remaining);
+            if !is_blank(sliced) {
+                kept.push(sliced.to_vec());
+            }
+            remaining = remaining.saturating_sub(used);
         }
-        let (sliced, used) = truncate_first_tokens_utf16(&turn, remaining);
-        if !is_blank(sliced) {
-            kept.push(sliced.to_vec());
-        }
-        remaining = remaining.saturating_sub(used);
-    }
+        kept
+    };
+    let latest = cap(latest);
+    let mut kept = cap(users);
+    kept.extend(latest);
 
     let current = kept.last().cloned().unwrap_or_default();
     let prior = kept[..kept.len().saturating_sub(1)].to_vec();
@@ -1486,5 +1501,15 @@ mod user_only_tests {
         ));
         assert!(long_doc.contains("M2K"));
         assert!(!long_doc.contains("M9500"));
+
+        // Earlier turns give way to the latest one, which stays the current request.
+        let turns = js_parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}},{{"role":"user","content":"LATEST ask"}}]}}"#,
+            words.join(" ")
+        ))
+        .unwrap();
+        let doc = lossy(&jev_user_only_document(Some(&turns), Some(&turns)));
+        assert!(doc.contains("M2K") && !doc.contains("M9500"));
+        assert!(doc.contains(r#""current_user_request":"LATEST ask""#));
     }
 }

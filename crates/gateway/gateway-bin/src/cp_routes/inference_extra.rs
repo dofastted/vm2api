@@ -32,6 +32,7 @@ use futures_util::StreamExt;
 use gateway_ir::{
     CanonicalStreamError, MediaKind, WireProtocol, audio_video_mime_from_name, media_kind_from_mime,
 };
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
@@ -2484,6 +2485,10 @@ async fn handle_codex_realtime_create_inner(
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
+    let mut call_headers = parts.headers.clone();
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.headers(&mut call_headers);
+    }
 
     for attempt_idx in 1..=max_attempts {
         let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2579,7 +2584,7 @@ async fn handle_codex_realtime_create_inner(
             query: query.clone(),
             content_type: ct.clone(),
             body: plain_bytes.clone(),
-            extra_headers: parts.headers.clone(),
+            extra_headers: call_headers.clone(),
         };
 
         let dispatch_res = dp
@@ -2892,6 +2897,18 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
         });
     let req_id = resolve_request_id(req.headers());
     let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut call_headers = req.headers().clone();
+    if let Some(scope) =
+        CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
+    {
+        scope.headers(&mut call_headers);
+        // Joining an existing call names it by the ID the upstream issued.
+        if header_trimmed(req.headers(), "x-session-id") == Some(call_id.as_str())
+            && let Ok(value) = HeaderValue::from_str(&call_id)
+        {
+            call_headers.insert("x-session-id", value);
+        }
+    }
     let sideband_req = CodexRealtimeSidebandRequest {
         call_id: call_id.clone(),
         style,
@@ -2905,7 +2922,7 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
             header::SEC_WEBSOCKET_PROTOCOL.as_str(),
         )
         .map(str::to_owned),
-        extra_headers: req.headers().clone(),
+        extra_headers: call_headers,
     };
 
     let connected = match dp
