@@ -4,7 +4,7 @@
 //! migration runner opens its own session with [`crate::pool::connect_direct`].
 
 use crate::jscompat_local::{js_trim, parse_int10};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const DEFAULT_CACHE_L1_MAX_ITEMS: i64 = 8_192;
 const EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS: i64 = 1_024;
@@ -139,19 +139,6 @@ impl CacheConfig {
 
     pub fn from_env() -> CacheConfig {
         Self::resolve(&ProcessEnv)
-    }
-
-    pub fn to_node_json(&self) -> Value {
-        json!({
-            "disabled": self.disabled,
-            "l1MaxItems": self.l1_max_items,
-            "defaultTtlMs": self.default_ttl_ms,
-            "apiKeyTtlMs": self.api_key_ttl_ms,
-            "billingTtlMs": self.billing_ttl_ms,
-            "dashboardTtlMs": self.dashboard_ttl_ms,
-            "schedulerTtlMs": self.scheduler_ttl_ms,
-            "liveListCacheTtlMs": self.live_list_cache_ttl_ms,
-        })
     }
 }
 
