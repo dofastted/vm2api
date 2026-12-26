@@ -16,6 +16,16 @@ use super::{
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
+/// Seconds left on CRAG's own principal cooldown, when its 429 says the local gate refused the
+/// request. A marker without a positive count is not recognised.
+pub(super) fn crag_local_cooldown_sec(body: &Value) -> Option<u64> {
+    let details = &body["error"]["details"];
+    (details["cooldown_source"] == "crag_local_gate")
+        .then(|| details["cooldown_remaining_sec"].as_u64())
+        .flatten()
+        .filter(|&sec| sec > 0)
+}
+
 /// On authenticated `/internal/v1/messages`, CRAG attaches `x-kin-provider-result` to
 /// provider errors, even when the provider has no request ID. CRAG 6.0.26 has no
 /// positive local marker, so only accept its bare validation shape for private fields.
@@ -822,6 +832,12 @@ impl AttemptDiagnostics {
                     "source",
                     "root_cause",
                     "sub_category",
+                    // CRAG answered from its own principal cooldown; nothing went upstream.
+                    // Log-only: this `error_scope` is CRAG's, not the attempt row's column, and
+                    // these stay out of `PARTIAL_CONTINUATION_DETAIL_KEYS`, which reaches clients.
+                    "error_scope",
+                    "cooldown_source",
+                    "cooldown_remaining_sec",
                 ]) {
                     if let Some(v) = details.get(key) {
                         match v {

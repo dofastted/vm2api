@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.26-crag-6.0.47",
+        label: Some(
+            "6.0.47（推荐）全内存零 PTY 单进程 SHM 遥测与多租户隔离加固（需配套升级网关，绑定 CC 2.1.354）",
+        ),
+        size: 174600383,
+        manifest_sha256: "6c3da1620b83fb3c297a3ac9b2909d288baa5adf7ee6c2fd91c9ce5e50214a2c",
+        sha256: "a1826b0d129b8065871867077fc3a30301dad05305baf25f989ad46637f243c5",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.25-crag-6.0.46",
         label: Some(
-            "6.0.46（推荐）续接对话少写盘，损坏的续接记录自动隔离（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
+            "6.0.46 续接对话少写盘，损坏的续接记录自动隔离（需网关 v2.0.243 或更高，绑定 CC 2.1.354）",
         ),
         size: 175210283,
         manifest_sha256: "7df2f8514fe2d001ad6fd2c571c98bd2251513392bc16ae32738638d44c96cad",

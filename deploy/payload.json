@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.26-codex-kernel-0.5.26",
-  "crag_release": "payload-2026.12.25-crag-6.0.46",
+  "crag_release": "payload-2026.12.26-crag-6.0.47",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -148,15 +148,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.46-crag-v2",
-      "size": 824320,
-      "sha256": "4c49b7eda98b87fb77cea0eb51fb9277bd52f92a6726e13c82ec2142349f3749"
+      "asset": "crag-v2-amd64-v6.0.47-crag-v2",
+      "size": 824336,
+      "sha256": "c3a24bf0cffe5a7249fbe76b81c06612d020ac5d6a3627daa0594a6934e4d549"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.46-crag-v2.payload.enc",
-      "size": 11443188,
-      "sha256": "ed5df5423e068ca894d1e16f092d30db2c6e5f5c5ba6acb77d78ab27ac609b2d"
+      "asset": "crag-v2-amd64-v6.0.47-crag-v2.payload.enc",
+      "size": 10832844,
+      "sha256": "01f24a59de868961b73c92932148bb8b68a2c455edbc0426d5f16aadbee3f16b"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -166,9 +166,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.46-manifest.json",
-      "size": 4161,
-      "sha256": "7df2f8514fe2d001ad6fd2c571c98bd2251513392bc16ae32738638d44c96cad"
+      "asset": "crag-v2-amd64-v6.0.47-manifest.json",
+      "size": 4196,
+      "sha256": "6c3da1620b83fb3c297a3ac9b2909d288baa5adf7ee6c2fd91c9ce5e50214a2c"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -179,8 +179,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 175210283,
-      "sha256": "7134fdc625ed5c05f9c5d7b013b0015c603ebe27825db32e901fec97a67a1de4"
+      "size": 174600383,
+      "sha256": "a1826b0d129b8065871867077fc3a30301dad05305baf25f989ad46637f243c5"
     }
   ]
 }

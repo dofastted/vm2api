@@ -580,6 +580,15 @@ fn caps_of<'a>(
 /// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
+/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
+pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
+
+fn caps_support_native_telemetry(caps: Option<&JsValue>) -> bool {
+    caps_include(caps, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+        || caps_include(caps, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+}
+
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
@@ -591,16 +600,14 @@ pub fn supports_mode_b_adaptive_builders_kernel(
     )
 }
 
-/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+/// True when the target CRAG kernel advertises native CC telemetry
+/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`) so `kernel.json` omits the
+/// artificial 600s batching override.
 pub fn supports_crag_native_tui_telemetry_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
 ) -> bool {
-    caps_include(
-        caps_of(manifest, capabilities),
-        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
-    )
+    caps_support_native_telemetry(caps_of(manifest, capabilities))
 }
 
 fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
@@ -610,7 +617,8 @@ fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
     }
 }
 
-/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// Resolves whether a CRAG kernel supports native telemetry (`crag_native_tui_telemetry_v1` or
+/// `crag_shm_inmem_telemetry_v1`) with manifest precedence:
 /// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
 ///   and MUST NOT be overridden by stale persisted capabilities on `target`.
 /// - Only when neither is present does lookup fall back across `target` (`capabilities`,
@@ -622,10 +630,10 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     target: &JsValue,
 ) -> bool {
     if let Some(explicit) = non_empty_caps_array(caps_arg) {
-        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(explicit));
     }
     if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
-        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return caps_support_native_telemetry(Some(manifest_caps));
     }
     let fallback = [
         target.get("capabilities"),
@@ -636,7 +644,7 @@ pub fn resolve_crag_native_tui_telemetry_capability(
     ]
     .into_iter()
     .find_map(non_empty_caps_array);
-    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+    caps_support_native_telemetry(fallback)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {

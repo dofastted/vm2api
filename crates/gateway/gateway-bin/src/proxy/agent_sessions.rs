@@ -25,7 +25,8 @@ use gateway_upstream::{
     AgentSessionStreamEvent, DebugRecordInput, DebugResponseCapture, GatewayError, LeaseGuard,
     api_key_kind_for_log, build_request_debug_row, derive_scoped_kernel_session_id,
     emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
-    resolve_agent_tenant_principal, resolve_request_log, summarize_schedule_error,
+    resolve_agent_tenant_principal, resolve_request_log, sanitize_agent_session_outbound_map,
+    summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
@@ -366,13 +367,14 @@ async fn handle_agent_sessions_http_inner(
             }
         };
     let mut outbound_body = body_json.clone();
-    if let (Some(scoped_parent), Some(obj)) =
-        (parent_session_id.as_ref(), outbound_body.as_object_mut())
-    {
-        obj.insert(
-            "parent_session_id".to_owned(),
-            serde_json::Value::String(scoped_parent.to_string()),
-        );
+    if let Some(obj) = outbound_body.as_object_mut() {
+        sanitize_agent_session_outbound_map(obj);
+        if let Some(scoped_parent) = parent_session_id.as_ref() {
+            obj.insert(
+                "parent_session_id".to_owned(),
+                serde_json::Value::String(scoped_parent.to_string()),
+            );
+        }
     }
 
     let deadline = tokio::time::Instant::from_std(started_at)
