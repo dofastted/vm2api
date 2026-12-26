@@ -2756,3 +2756,295 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         "pool-replaced continuous tool loop must preserve thinking: {raw_cont_tool}"
     );
 }
+
+#[tokio::test]
+async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggle_end_to_end() {
+    let pool_sigs = vec![
+        "EpMCCosBCBAYAipA_ZERO_POOL_1".to_owned(),
+        "EvUCCosBCBAYAipA_ZERO_POOL_2".to_owned(),
+    ];
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let fail_next_with_400 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_srv = Arc::clone(&seen);
+    let fail_srv = Arc::clone(&fail_next_with_400);
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_srv);
+        let fail_srv = Arc::clone(&fail_srv);
+        async move {
+            let body = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            seen.lock().unwrap().push(text);
+            if fail_srv.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let err = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages.1.content.0: Invalid 'signature' in 'thinking' block"
+                    }
+                })
+                .to_string();
+                return http::Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from(err)))
+                    .unwrap();
+            }
+            let reply = json!({
+                "id": "msg_zero_sig",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{ "type": "text", "text": "ok" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 1, "output_tokens": 1 }
+            })
+            .to_string();
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(reply)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let run_case = |pool_prompt_mode: scheduler_proto::SystemPromptMode,
+                    pool_sig_mode: scheduler_proto::ThinkingSignatureReplaceMode,
+                    global_enabled: bool,
+                    preserve_inbound: Option<bool>,
+                    req_id: &'static str| {
+        let base_url = base_url.clone();
+        let pool_sigs = pool_sigs.clone();
+        async move {
+            let engine = Arc::new(scheduler_core::SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            ));
+            engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+            let node: scheduler_proto::BackendNodeConfig = serde_json::from_value(json!({
+                "node_key": "api_endpoint:pool", "node_type": "api_endpoint", "node_id": "pool",
+                "provider": "anthropic", "protocol": "anthropic", "enabled": true,
+                "weight_tier": 5, "sub_weight": 10, "capacity": { "max_concurrency": 4 }
+            }))
+            .unwrap();
+            engine.bootstrap(scheduler_proto::BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-zero-sig"),
+                role: scheduler_proto::Role::Leader,
+                config_version: Some(1),
+                config_snapshot: scheduler_proto::ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![node],
+                    pools: vec![scheduler_proto::PoolConfig {
+                        id: CompactString::const_new("__virtual_claude__"),
+                        provider_scope: scheduler_proto::ProviderScope::Anthropic,
+                        system_prompt_mode: pool_prompt_mode,
+                        thinking_signature_replace_mode: pool_sig_mode,
+                        members: vec![scheduler_proto::PoolMemberConfig {
+                            node_key: NodeKey::from("api_endpoint:pool"),
+                            node_type: NodeType::ApiEndpoint,
+                            node_id: CompactString::const_new("pool"),
+                            enabled: true,
+                            member_role: scheduler_proto::MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut compat = serde_json::Map::new();
+            if let Some(preserve) = preserve_inbound {
+                compat.insert("preserve_thinking_signatures".to_owned(), json!(preserve));
+            }
+            let routing = json!({
+                "compatibility": Value::Object(compat),
+                "anthropic": {
+                    "official_cc_passthrough_enabled": false,
+                    "thinking_signature_pool": {
+                        "enabled": global_enabled,
+                        "signatures": pool_sigs,
+                        "account_ids": []
+                    }
+                }
+            });
+            let fleet = Arc::new(QaTestFleetStore {
+                routing,
+                endpoints: vec![make_qa_endpoint("pool", &base_url, "anthropic", true)],
+            });
+            let runner = FailoverRunner::new(
+                engine,
+                Arc::new(QaTestAuthStore),
+                fleet.clone(),
+                Arc::new(QaTestLogSink),
+                Arc::new(QaAllowAllGate),
+                Arc::new(crate::crag_uds::CragUdsClient::new(
+                    std::path::PathBuf::from("/virtual"),
+                    fleet.clone(),
+                    Arc::new(AllowLicense),
+                )),
+                Arc::new(crate::api_direct::ApiDirectClient::new(
+                    Duration::from_secs(5),
+                )),
+            );
+            let key = ApiKeyAuthRecord {
+                id: CompactString::const_new("ak_zero_sig"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            };
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 256,
+                    "thinking": { "type": "enabled", "budget_tokens": 1024 },
+                    "messages": [
+                        { "role": "user", "content": "turn 1" },
+                        { "role": "assistant", "content": [
+                            { "type": "thinking", "thinking": "step 1", "signature": "INBOUND_ORIG_SIG_1" },
+                            { "type": "text", "text": "ans 1" }
+                        ]},
+                        { "role": "user", "content": "turn 2" }
+                    ]
+                }))
+                .unwrap(),
+            );
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new(req_id),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: body,
+                    api_key: key,
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("expected Immediate 200 response for {req_id}");
+            };
+            assert_eq!(resp.status, StatusCode::OK, "case {req_id} failed");
+        }
+    };
+
+    // Case 1: zero_inject pool with mode=On, global enabled=false, explicit preserve=true -> MUST replace!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        Some(true),
+        "req_zero_on",
+    )
+    .await;
+    // Case 2: zero_inject pool with mode=Off, global enabled=true, explicit preserve=true -> keeps original!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::Off,
+        true,
+        Some(true),
+        "req_zero_off",
+    )
+    .await;
+    // Case 3: non-zero_inject (Official) pool with mode=On, global enabled=false, preserve=true -> ignored!
+    run_case(
+        scheduler_proto::SystemPromptMode::Official,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        Some(true),
+        "req_official_ignored",
+    )
+    .await;
+    // Case 4: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=On
+    //         + global enabled=false -> MUST replace from pool despite default StripAll!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        None,
+        "req_zero_on_default_strip",
+    )
+    .await;
+    // Case 5: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=Off
+    //         + global enabled=true -> suppresses pool AND strips inbound thinking block!
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::Off,
+        true,
+        None,
+        "req_zero_off_default_strip",
+    )
+    .await;
+    // Case 6: default routing (preserve omitted -> false, signature_repair omitted -> true)
+    //         + zero_inject mode=On + upstream single-quoted 400 -> auto-repairs on retry with stripped thinking!
+    fail_next_with_400.store(true, std::sync::atomic::Ordering::SeqCst);
+    run_case(
+        scheduler_proto::SystemPromptMode::ZeroInject,
+        scheduler_proto::ThinkingSignatureReplaceMode::On,
+        false,
+        None,
+        "req_zero_on_400_repair",
+    )
+    .await;
+
+    server.abort();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 7);
+
+    // Case 1 replaced with pool signature.
+    assert!(
+        !captured[0].contains("INBOUND_ORIG_SIG_1")
+            && pool_sigs.iter().any(|s| captured[0].contains(s)),
+        "zero_inject + On must replace even when global enabled=false: {}",
+        captured[0]
+    );
+    // Case 2 kept original signature despite global enabled=true.
+    assert!(
+        captured[1].contains("INBOUND_ORIG_SIG_1"),
+        "zero_inject + Off must suppress replacement even when global enabled=true: {}",
+        captured[1]
+    );
+    // Case 3 kept original signature because pool is Official (not zero_inject).
+    assert!(
+        captured[2].contains("INBOUND_ORIG_SIG_1"),
+        "non-zero_inject pool must ignore pool thinking_signature_replace_mode: {}",
+        captured[2]
+    );
+    // Case 4 replaced despite omitted preserve_thinking_signatures (default false).
+    assert!(
+        !captured[3].contains("INBOUND_ORIG_SIG_1")
+            && pool_sigs.iter().any(|s| captured[3].contains(s)),
+        "zero_inject + On must replace even under default preserve_thinking_signatures=false: {}",
+        captured[3]
+    );
+    // Case 5 suppressed replacement and stripped inbound thinking under default preserve=false.
+    assert!(
+        !captured[4].contains("INBOUND_ORIG_SIG_1")
+            && !pool_sigs.iter().any(|s| captured[4].contains(s))
+            && !captured[4].contains("\"signature\""),
+        "zero_inject + Off under default preserve=false must strip inbound thinking: {}",
+        captured[4]
+    );
+    // Case 6 attempt 1 replaced from pool, triggered single-quoted 400, attempt 2 stripped and succeeded!
+    assert!(
+        !captured[5].contains("INBOUND_ORIG_SIG_1")
+            && pool_sigs.iter().any(|s| captured[5].contains(s)),
+        "case 6 attempt 1 must send pool-replaced signature: {}",
+        captured[5]
+    );
+    assert!(
+        !captured[6].contains("INBOUND_ORIG_SIG_1")
+            && !pool_sigs.iter().any(|s| captured[6].contains(s))
+            && !captured[6].contains("\"signature\""),
+        "case 6 retry under default signature_repair=true must strip thinking signatures: {}",
+        captured[6]
+    );
+}

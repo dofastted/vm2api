@@ -7,6 +7,7 @@ import type {
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
+  ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -31,6 +32,7 @@ import {
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_MODE_LABELS,
   SYSTEM_PROMPT_PRESET_LABELS,
+  THINKING_SIGNATURE_REPLACE_MODE_LABELS,
 } from './pool-rules'
 import { TtlDurationInput } from './ttl-input'
 
@@ -247,7 +249,30 @@ export function PoolFormTail({
               />
             </div>
             {draft.system_prompt_mode === 'zero_inject' ? (
-              <ZeroInjectNotice />
+              <div className='space-y-3'>
+                <ZeroInjectNotice />
+                <div className='space-y-1.5'>
+                  <S
+                    id='pool-form-thinking-sig-replace'
+                    label='0 注入思考签名替换（thinking_signature_replace_mode）'
+                    value={draft.thinking_signature_replace_mode}
+                    disabled={pending}
+                    options={MASK_MODES}
+                    labels={THINKING_SIGNATURE_REPLACE_MODE_LABELS}
+                    onValueChange={(v) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        thinking_signature_replace_mode:
+                          v as ThinkingSignatureReplaceMode,
+                      }))
+                    }
+                  />
+                  <p className='text-[11px] text-muted-foreground'>
+                    仅在 0 注入模式下生效，复用全局「设置 → Anthropic →
+                    思考指纹库」。选「本池开启」时即使全局开关关闭也会生效；选「本池关闭」时强制不替换。
+                  </p>
+                </div>
+              </div>
             ) : null}
             {draft.system_prompt_mode === 'override' ||
             draft.system_prompt_mode === 'append' ? (

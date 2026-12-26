@@ -3,6 +3,7 @@ import type {
   PromptMaskMode,
   ProviderScope,
   SystemPromptMode,
+  ThinkingSignatureReplaceMode,
   WeightTierMode,
 } from '@/types/panel-pools'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
@@ -332,6 +333,39 @@ export function PromptMaskBadge({
         <Eye className='size-3' aria-hidden />
       )}
       {isOn ? '遮蔽开' : '遮蔽关'}
+    </Badge>
+  )
+}
+
+export function ThinkingSignatureReplaceBadge({
+  promptMode,
+  mode,
+  className,
+}: {
+  promptMode?: SystemPromptMode | null
+  mode?: ThinkingSignatureReplaceMode | null
+  className?: string
+}) {
+  if (promptMode !== 'zero_inject' || !mode || mode === 'inherit') return null
+  const isOn = mode === 'on'
+  return (
+    <Badge
+      variant='outline'
+      className={cn(
+        'gap-1 font-medium',
+        isOn
+          ? 'border-indigo-300/80 bg-indigo-50 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-200'
+          : 'border-zinc-300/80 bg-zinc-50 text-zinc-700 dark:border-zinc-600 dark:bg-zinc-800/70 dark:text-zinc-300',
+        className
+      )}
+      title={
+        isOn
+          ? '0 注入池强制开启随机替换思考签名（复用全局思考指纹库）'
+          : '0 注入池强制关闭随机替换思考签名'
+      }
+    >
+      <Sparkles className='size-3' aria-hidden />
+      {isOn ? '思考签替开' : '思考签替关'}
     </Badge>
   )
 }

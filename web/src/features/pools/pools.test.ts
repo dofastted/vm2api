@@ -922,6 +922,99 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(html).toContain(
       '回包提示词遮蔽与注入 Token 扣除（prompt_mask_mode）'
     )
+    expect(html).not.toContain(
+      '0 注入思考签名替换（thinking_signature_replace_mode）'
+    )
+
+    const zeroHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'pool_zero_sig',
+            slug: 'zero-sig',
+            name: '零注入实验池',
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'zero_inject',
+            thinking_signature_replace_mode: 'on',
+          }),
+        })
+      )
+    )
+    expect(zeroHtml).toContain(
+      '0 注入思考签名替换（thinking_signature_replace_mode）'
+    )
+  })
+
+  it('normalizes thinking_signature_replace_mode and scopes it strictly to zero_inject pools', async () => {
+    const {
+      THINKING_SIGNATURE_REPLACE_MODE_LABELS,
+      normalizeThinkingSignatureReplaceMode,
+      createDefaultPoolDraft,
+      poolToDraft,
+      buildPoolPayload,
+    } = await import('./pool-rules')
+
+    expect(Object.keys(THINKING_SIGNATURE_REPLACE_MODE_LABELS)).toEqual([
+      'inherit',
+      'on',
+      'off',
+    ])
+    expect(normalizeThinkingSignatureReplaceMode('on')).toBe('on')
+    expect(normalizeThinkingSignatureReplaceMode('OFF')).toBe('off')
+    expect(normalizeThinkingSignatureReplaceMode('invalid')).toBe('inherit')
+
+    const zeroDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+      thinking_signature_replace_mode: 'on',
+    })
+    expect(zeroDraft.thinking_signature_replace_mode).toBe('on')
+    expect(
+      buildPoolPayload({ ...zeroDraft, name: 'zero-on' })
+        .thinking_signature_replace_mode
+    ).toBe('on')
+
+    const zeroOffDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+      thinking_signature_replace_mode: 'off',
+    })
+    expect(
+      buildPoolPayload({ ...zeroOffDraft, name: 'zero-off' })
+        .thinking_signature_replace_mode
+    ).toBe('off')
+
+    // Non-zero_inject pools and prompt-locked providers always normalize back to inherit.
+    const officialDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'official',
+      thinking_signature_replace_mode: 'on',
+    })
+    expect(officialDraft.thinking_signature_replace_mode).toBe('inherit')
+    expect(
+      buildPoolPayload({
+        ...zeroDraft,
+        name: 'switched-official',
+        system_prompt_mode: 'official',
+      }).thinking_signature_replace_mode
+    ).toBe('inherit')
+
+    const openaiFromPool = poolToDraft(
+      makePool({
+        id: 'p-oa-sig',
+        slug: 'p-oa-sig',
+        name: 'OpenAI',
+        provider_scope: 'openai',
+        system_prompt_mode: 'passthrough',
+        thinking_signature_replace_mode: 'on',
+      })
+    )
+    expect(openaiFromPool.thinking_signature_replace_mode).toBe('inherit')
+    expect(
+      buildPoolPayload(openaiFromPool).thinking_signature_replace_mode
+    ).toBe('inherit')
   })
 
   it('lists the affected key and its change before unbinding, and spells out an empty scope', async () => {

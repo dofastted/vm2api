@@ -123,6 +123,18 @@ fn normalize_prompt_mask_mode(v: Option<&Value>) -> &'static str {
     }
 }
 
+fn normalize_thinking_signature_replace_mode(v: Option<&Value>) -> &'static str {
+    match v
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("on") => "on",
+        Some("off") => "off",
+        _ => "inherit",
+    }
+}
+
 /// `normalizePromptMaskOverride(raw)` (scheduler-pools-repo.mjs:101).
 fn normalize_prompt_mask_override(v: Option<&Value>) -> Value {
     match v
@@ -199,6 +211,9 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
         "required_runtime_capabilities": parse_json_array(row.get("required_runtime_capabilities_json")),
         "allowed_models": parse_json_array(row.get("allowed_models_json")),
         "prompt_mask_mode": normalize_prompt_mask_mode(row.get("prompt_mask_mode")),
+        "thinking_signature_replace_mode": normalize_thinking_signature_replace_mode(
+            row.get("thinking_signature_replace_mode")
+        ),
         "members": members,
     });
     if let Some(raw) = row.get("allowed_models_json") {

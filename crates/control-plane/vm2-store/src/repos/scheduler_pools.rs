@@ -29,6 +29,7 @@ pub const DEFAULT_CLIENT_SYSTEM_POLICY: &str = "prepend_pool";
 pub const DEFAULT_JEV_PROFILE: &str = "inherit_global";
 pub const DEFAULT_POOL_ROLE: &str = "standard";
 pub const DEFAULT_PROMPT_MASK_MODE: &str = "inherit";
+pub const DEFAULT_THINKING_SIGNATURE_REPLACE_MODE: &str = "inherit";
 
 /// `normalizePromptMaskMode` (`on` | `off` | `inherit`, default `inherit`).
 pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
@@ -39,6 +40,18 @@ pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
     match s.as_str() {
         "on" | "off" | "inherit" => s,
         _ => DEFAULT_PROMPT_MASK_MODE.to_string(),
+    }
+}
+
+/// Normalize pool-level zero-inject thinking signature replacement mode (`on` | `off` | `inherit`).
+pub fn normalize_thinking_signature_replace_mode(raw: Option<&Value>) -> String {
+    let s = match raw {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => js_trim(&to_js_string(v)).to_lowercase(),
+    };
+    match s.as_str() {
+        "on" | "off" | "inherit" => s,
+        _ => DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string(),
     }
 }
 
@@ -273,6 +286,7 @@ pub struct SchedulerPool {
     pub allowed_models: Vec<Value>,
     pub allowed_models_json: String,
     pub prompt_mask_mode: String,
+    pub thinking_signature_replace_mode: String,
     pub claude_client_policy: Option<String>,
     pub reject_foreign_session: Option<String>,
     pub config_version: i64,
@@ -298,6 +312,12 @@ impl SchedulerPool {
             .flatten();
         let prompt_mask_mode =
             normalize_prompt_mask_mode(prompt_mask_raw.map(Value::String).as_ref());
+        let thinking_sig_raw: Option<String> = r
+            .try_get::<_, Option<String>>("thinking_signature_replace_mode")
+            .ok()
+            .flatten();
+        let thinking_signature_replace_mode =
+            normalize_thinking_signature_replace_mode(thinking_sig_raw.map(Value::String).as_ref());
         let claude_client_policy: Option<String> = r
             .try_get::<_, Option<String>>("claude_client_policy")
             .ok()
@@ -341,6 +361,7 @@ impl SchedulerPool {
             allowed_models: parse_json_array(Some(&allowed_models_json)),
             allowed_models_json,
             prompt_mask_mode,
+            thinking_signature_replace_mode,
             claude_client_policy,
             reject_foreign_session: r.try_get("reject_foreign_session").unwrap_or(None),
             config_version: if cv == 0 { 1 } else { cv },
@@ -810,6 +831,12 @@ impl SchedulerPoolsRepo {
         } else {
             normalize_prompt_mask_mode(js.get("prompt_mask_mode"))
         };
+        let thinking_signature_replace_mode =
+            if is_prompt_locked_provider(&provider_scope) || mode != "zero_inject" {
+                DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string()
+            } else {
+                normalize_thinking_signature_replace_mode(js.get("thinking_signature_replace_mode"))
+            };
         let claude_client_policy = normalize_claude_client_policy(js.get("claude_client_policy"))?;
         let flag = |k: &str, d: bool| -> i32 { js.nn(k).map(truthy).unwrap_or(d) as i32 };
         let num = |k: &str, d: f64| -> f64 { js.nn(k).map(to_number).unwrap_or(d) };
@@ -870,6 +897,7 @@ impl SchedulerPoolsRepo {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             ),
+            Box::new(thinking_signature_replace_mode),
         ];
         let sql = "INSERT INTO scheduler_pools (id, slug, name, description, enabled, exclusive_members, provider_scope, \
              plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback, intra_tier_strategy, \
@@ -877,9 +905,10 @@ impl SchedulerPoolsRepo {
              machine_ttl_seconds, session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms, \
              session_overflow_policy, unbound_idle_first_window_seconds, system_prompt_mode, system_prompt_preset, \
              system_prompt_text, client_system_policy, jev_profile, required_runtime_capabilities_json, \
-             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, reject_foreign_session) \
+             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, \
+             reject_foreign_session, thinking_signature_replace_mode) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
-             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)";
+             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38)";
         {
             let c = self.store.db().write().await?;
             c.execute(sql, &refs(&params))
@@ -965,6 +994,16 @@ impl SchedulerPoolsRepo {
         } else {
             normalize_prompt_mask_mode(Some(&Value::String(ex.prompt_mask_mode.clone())))
         };
+        let thinking_signature_replace_mode =
+            if is_prompt_locked_provider(&provider_scope) || mode != "zero_inject" {
+                DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string()
+            } else if p.defined("thinking_signature_replace_mode") {
+                normalize_thinking_signature_replace_mode(p.get("thinking_signature_replace_mode"))
+            } else {
+                normalize_thinking_signature_replace_mode(Some(&Value::String(
+                    ex.thinking_signature_replace_mode.clone(),
+                )))
+            };
         let claude_client_policy = if p.defined("claude_client_policy") {
             normalize_claude_client_policy(p.get("claude_client_policy"))?
         } else {
@@ -1036,6 +1075,7 @@ impl SchedulerPoolsRepo {
             } else {
                 ex.reject_foreign_session.clone()
             }),
+            Box::new(thinking_signature_replace_mode),
         ];
         let sql = "UPDATE scheduler_pools SET slug = $1, name = $2, description = $3, enabled = $4, \
              exclusive_members = $5, provider_scope = $6, plan_tags_json = $7, pool_role = $8, sort_order = $9, \
@@ -1046,7 +1086,8 @@ impl SchedulerPoolsRepo {
              unbound_idle_first_window_seconds = $23, system_prompt_mode = $24, system_prompt_preset = $25, \
              system_prompt_text = $26, client_system_policy = $27, jev_profile = $28, \
              required_runtime_capabilities_json = $29, allowed_models_json = $30, prompt_mask_mode = $31, \
-             claude_client_policy = $32, reject_foreign_session = $35, config_version = config_version + 1, updated_at = $33 \
+             claude_client_policy = $32, reject_foreign_session = $35, thinking_signature_replace_mode = $36, \
+             config_version = config_version + 1, updated_at = $33 \
              WHERE id = $34";
         tx.execute(sql, &refs(&params))
             .await

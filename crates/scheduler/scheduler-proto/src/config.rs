@@ -766,6 +766,8 @@ pub struct PoolConfig {
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
+    #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
 
@@ -830,6 +832,7 @@ impl Default for PoolConfig {
             allowed_models: Vec::new(),
             image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             members: Vec::new(),
         }
     }

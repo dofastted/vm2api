@@ -18,6 +18,7 @@ import {
   normalizePromptMaskMode,
   normalizePromptMaskOverride,
   normalizeProviderScope,
+  normalizeThinkingSignatureReplaceMode,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
 } from './pool-rules'
@@ -42,6 +43,10 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
         .filter(Boolean)
     }
   }
+  const systemPromptMode: SchedulerPool['system_prompt_mode'] = locked
+    ? 'passthrough'
+    : (raw.system_prompt_mode as SchedulerPool['system_prompt_mode']) ||
+      defaultSystemPromptModeForProvider(provider_scope)
   const members = Array.isArray(raw.members)
     ? (raw.members as SchedulerPoolMember[]).map((m) => ({
         ...m,
@@ -116,10 +121,7 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     unbound_idle_first_window_seconds: normalizeOptionalIdleFirstWindowSeconds(
       raw.unbound_idle_first_window_seconds
     ),
-    system_prompt_mode: locked
-      ? 'passthrough'
-      : (raw.system_prompt_mode as SchedulerPool['system_prompt_mode']) ||
-        defaultSystemPromptModeForProvider(provider_scope),
+    system_prompt_mode: systemPromptMode,
     system_prompt_preset: normalizePoolPromptPreset(raw.system_prompt_preset),
     system_prompt_text: locked ? '' : String(raw.system_prompt_text || ''),
     client_system_policy:
@@ -147,6 +149,12 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     prompt_mask_mode: locked
       ? 'off'
       : normalizePromptMaskMode(raw.prompt_mask_mode),
+    thinking_signature_replace_mode:
+      locked || systemPromptMode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            raw.thinking_signature_replace_mode
+          ),
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,

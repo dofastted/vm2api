@@ -67,6 +67,7 @@ import {
   PromptMaskBadge,
   PromptModeBadge,
   ProviderScopeBadge,
+  ThinkingSignatureReplaceBadge,
 } from './pool-badges'
 import { PoolFormDialog } from './pool-form-dialog'
 import {
@@ -631,6 +632,10 @@ export function PoolsListPage() {
                         mode={pool.system_prompt_mode}
                       />
                       <PromptMaskBadge mode={pool.prompt_mask_mode} />
+                      <ThinkingSignatureReplaceBadge
+                        promptMode={pool.system_prompt_mode}
+                        mode={pool.thinking_signature_replace_mode}
+                      />
                       <PoolModelsBadge
                         allowedModels={pool.allowed_models}
                         hideWhenAll
