@@ -1,72 +1,14 @@
-/* 设置页专属样式，只随 /settings 下载。底色、墨色和状态色与虚拟机页一致。
-   .set-ed 只换颜色，弹窗挂在 body 上时要另加一次；.set-page 负责排版。 */
+/* 密集表单的输入边界需要比卡片分隔线更清晰。 */
 .set-ed {
-  --radius: 0.625rem;
-  --background: #f5f4f0;
-  --foreground: #1c1b18;
-  --card: #fefdfb;
-  --card-foreground: #1c1b18;
-  --popover: #fefdfb;
-  --popover-foreground: #1c1b18;
-  --muted: #eceae3;
-  --muted-foreground: #57534a;
-  --secondary: #eceae3;
-  --secondary-foreground: #1c1b18;
-  --accent: #eceae3;
-  --accent-foreground: #1c1b18;
-  --text-tertiary: #6b665b;
-  --border: rgb(28 27 24 / 12%);
-  --input: rgb(28 27 24 / 52%);
-  --hairline: rgb(28 27 24 / 12%);
-  --track: rgb(28 27 24 / 12%);
-  --primary: #1c1b18;
-  --primary-foreground: #fbfaf6;
-  --ring: #2456a6;
-  --status-ok: #12675b;
-  --status-ok-solid: #1a9787;
-  --status-ok-bg: #e3f0ec;
-  --status-warn: #97420f;
-  --status-warn-solid: #d56f24;
-  --status-warn-bg: #f9eadd;
-  --status-bad: #a11a4c;
-  --status-bad-bg: #f7e4ea;
-  --set-chosen: #fefdfb;
-  --set-gauge: #4a4740;
+  --input: color-mix(in oklch, var(--foreground) 50%, transparent);
+  --set-chosen: var(--card);
+  --set-gauge: var(--muted-foreground);
   color: var(--foreground);
   font-variant-numeric: tabular-nums;
 }
 .dark .set-ed,
 .dark.set-ed {
-  --background: #151412;
-  --foreground: #f2efe8;
-  --card: #1d1c19;
-  --card-foreground: #f2efe8;
-  --popover: #1d1c19;
-  --popover-foreground: #f2efe8;
-  --muted: #2a2824;
-  --muted-foreground: #bdb8ac;
-  --secondary: #2a2824;
-  --secondary-foreground: #f2efe8;
-  --accent: #2a2824;
-  --accent-foreground: #f2efe8;
-  --text-tertiary: #a09a8d;
-  --border: rgb(242 239 232 / 13%);
-  --input: rgb(242 239 232 / 46%);
-  --hairline: rgb(242 239 232 / 13%);
-  --track: rgb(242 239 232 / 16%);
-  --primary: #f2efe8;
-  --primary-foreground: #1c1b18;
-  --ring: #92b8f2;
-  --status-ok: #74cfbf;
-  --status-ok-solid: #2c8d7d;
-  --status-ok-bg: #1c322d;
-  --status-warn: #f0a267;
-  --status-warn-solid: #dc8238;
-  --status-warn-bg: #3a2818;
-  --status-bad: #f48aa8;
-  --status-bad-bg: #3d1c28;
-  --set-chosen: #413e38;
-  --set-gauge: #c9c4b7;
+  --set-chosen: var(--select-surface);
 }
 
 .set-page {
@@ -789,8 +731,8 @@
   pointer-events: none;
 }
 .set-savebar {
-  --bar-fg: #fbfaf6;
-  --bar-bg: #1c1b18;
+  --bar-fg: var(--background);
+  --bar-bg: var(--foreground);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -803,8 +745,6 @@
   pointer-events: auto;
 }
 .dark .set-savebar {
-  --bar-fg: #1c1b18;
-  --bar-bg: #f2efe8;
   box-shadow: 0 20px 44px -12px rgb(0 0 0 / 70%);
 }
 .set-savebar[data-tone] {
