@@ -716,12 +716,14 @@ impl HandoverCoordinator {
         Ok(())
     }
 
+    #[cfg(test)]
     #[cfg(unix)]
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
         Self::flock_retry_eintr(fd, libc::LOCK_EX)
     }
 
+    #[cfg(test)]
     pub async fn handle_sigusr1_with_persistence(
         &self,
         log_sink: Option<&Arc<dyn LogSink>>,
@@ -867,6 +869,7 @@ impl HandoverCoordinator {
         unlock_ok
     }
 
+    #[cfg(test)]
     /// Blue-green Step 3 (`SIGUSR2`): acquire `flock` -> re-hydrate scheduler state & promote
     /// `SchedulerEngine` -> emit `standby-activated`.
     pub async fn handle_sigusr2(&self) -> bool {
