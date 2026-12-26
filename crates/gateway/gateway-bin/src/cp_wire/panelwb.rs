@@ -892,26 +892,47 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
     vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
-/// Per-slot active lifecycle summaries for `/api/panel/vms`.
+/// Per-slot active lifecycle summaries for `/api/panel/vms`, and the slots whose billing restarted
+/// with a change of tenant. A lifecycle that still names another owner is not shown as the slot's.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
-) -> Option<std::collections::HashMap<String, Value>> {
+) -> Option<(
+    std::collections::HashMap<String, Value>,
+    std::collections::HashSet<String>,
+)> {
+    use vm2_panel::handlers::slots::js::date_parse;
     let mut ids: Vec<String> = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for r in records {
         if let Some(id) = clean(r.get("id")) {
             if !ids.contains(&id) {
+                slots.insert(id.clone(), r);
                 ids.push(id);
             }
         }
     }
-    let found = store
-        .credential_lifecycles()
-        .list_active_by_slots(&ids)
-        .await
-        .ok()?;
+    let repo = store.credential_lifecycles();
+    let mut found = repo.list_active_by_slots(&ids).await.ok()?;
+    let changes = repo.owner_changes_by_slot(&ids).await.ok()?;
+    let mut restarted = std::collections::HashSet::new();
+    for (id, slot) in slots {
+        let owner = clean(slot.get("owner_user_id"));
+        let foreign = found.get(&id).is_some_and(|l| {
+            super::owner_change::owned_by_another(l.owner_user_id.as_deref(), owner.as_deref())
+        });
+        if foreign {
+            found.remove(&id);
+        }
+        // Slot ids are reused: a change from before this slot was created is not about it.
+        let created = clean(slot.get("created_at")).and_then(|at| date_parse(&at));
+        let changed = changes.get(&id).is_some_and(|at| date_parse(at) >= created);
+        if foreign || changed {
+            restarted.insert(id);
+        }
+    }
     let now = vm2_jscompat::time::now_millis();
-    Some(
+    Some((
         ids.into_iter()
             .map(|id| {
                 let v = found
@@ -926,7 +947,8 @@ pub async fn slot_lifecycles(
                 (id, v)
             })
             .collect(),
-    )
+        restarted,
+    ))
 }
 
 /// Slot drawer lifecycle detail (`credential_lifecycle` / `credential_aggregate` / `credential_history`).

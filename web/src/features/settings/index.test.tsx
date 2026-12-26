@@ -461,39 +461,37 @@ describe('SettingsPage', () => {
     const initial = render('anthropic-session')
     expect(initial).toContain('入站请求思考签名')
     expect(initial).toContain('切换槽位思考签名')
-    expect(initial).toContain('正常请求保留历史思考签名。')
+    expect(initial).toContain('正常请求剥离历史思考签名。')
     expect(initial).toContain(
       '切换槽位或换号时剥离历史思考签名，避免跨账号报错。'
     )
     const lockHint =
       '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
-    expect(initial).not.toContain(lockHint)
-
-    // 把入站请求改为「剥离」后，两项均为剥离且随机替换关闭，签名报错自动修复被锁定。
-    const stripButtons = (ui.clicks as Click[]).filter(
-      (item) => item.text === '剥离'
-    )
-    expect(stripButtons).toHaveLength(2)
-    stripButtons[0].run()
-    const bothStripped = render()
-    expect(bothStripped).toContain(lockHint)
+    // 缺省两项均为剥离且随机替换关闭，签名报错自动修复初始为锁定。
+    expect(initial).toContain(lockHint)
 
     // 开启「随机替换思考签名」后，即使两项均为剥离，签名报错自动修复也会解锁。
     ui.switches.get('随机替换思考签名')?.(true)
     const poolUnlocked = render()
     expect(poolUnlocked).not.toContain(lockHint)
     ui.switches.get('随机替换思考签名')?.(false)
-    render()
+    const relocked = render()
+    expect(relocked).toContain(lockHint)
 
-    // 再把切换槽位改为「不剥离」，签名报错自动修复重新解锁。
+    // 把入站请求与切换槽位都改为「不剥离」，签名报错自动修复解锁。
     const keepButtons = (ui.clicks as Click[]).filter(
       (item) => item.text === '不剥离'
     )
     expect(keepButtons).toHaveLength(2)
-    keepButtons[1].run()
-    const switchKept = render()
-    expect(switchKept).not.toContain(lockHint)
-    expect(switchKept).toContain('Anthropic · 改了 2 项')
+    keepButtons[0].run()
+    render()
+    const keepButtonsAfter = (ui.clicks as Click[]).filter(
+      (item) => item.text === '不剥离'
+    )
+    keepButtonsAfter[1].run()
+    const bothKept = render()
+    expect(bothKept).not.toContain(lockHint)
+    expect(bothKept).toContain('Anthropic · 改了 2 项')
 
     const saved = await press('保存 Anthropic')
     expect(bodies()).toEqual([
@@ -501,7 +499,7 @@ describe('SettingsPage', () => {
         '/api/panel/routing',
         {
           compatibility: {
-            preserve_thinking_signatures: false,
+            preserve_thinking_signatures: true,
             preserve_thinking_signatures_on_switch: true,
           },
         },

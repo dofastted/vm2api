@@ -333,6 +333,23 @@ describe('Google host notice in the panel upgrade result', () => {
     expect(html).not.toContain('不能安装')
   })
 
+  it('asks for nothing while the control plane syncs the host by itself', () => {
+    const synced = (host_sync: Record<string, unknown>) =>
+      renderStatus(
+        upgraded(),
+        hostSnapshot('2.0.261', { ...outdated, host_sync })
+      )
+    const syncing = synced({ state: 'syncing' })
+    expect(syncing).toContain('正在同步宿主组件')
+    expect(syncing).not.toContain('prepare-gemini')
+    const failed = synced({
+      state: 'failed',
+      reason: 'gemini_maintenance_sync_apply_failed',
+    })
+    expect(failed).toContain('已恢复旧版本')
+    expect(failed).toContain('prepare-gemini --dir /srv/vm2api')
+  })
+
   it('stays quiet when current, not installed, still upgrading or never upgraded', () => {
     for (const html of [
       // An older version number alone means nothing: the control plane decides.

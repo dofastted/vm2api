@@ -39,25 +39,19 @@ pub(crate) fn mkdir_p_755(dir: &str) -> std::io::Result<()> {
 
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue};
-use crate::machine_profile::{ProfileInput, derive_slot_machine_profile, three_os_opt_in};
+use crate::machine_profile::{ProfileInput, derive_slot_machine_profile};
 
-/// The rotated 3-OS profile of a traits reset (vm/vm-recreate.mjs:243-254):
+/// The rotated Linux machine profile of a traits reset:
 /// `deriveSlotMachineProfile({ accountUuid: '', email: '', reseedNonce,
-/// fallbackSeed: `${prev.id}:${reseedNonce}`, enable3Os, timezoneHint, locale })`.
+/// fallbackSeed: `${prev.id}:${reseedNonce}`, os_family: 'linux', timezoneHint, locale })`.
 pub fn rotated_machine_profile(
     prev: &JsObject,
     reseed_nonce: &str,
     timezone: &JsValue,
     locale: Option<&JsValue>,
     pepper: &str,
-    env: &SlotEnv,
+    _env: &SlotEnv,
 ) -> JsObject {
-    let enable = prev.get("machine_profile_mode").and_then(JsValue::as_str) == Some("3os")
-        || prev.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
-    let mut flags = JsObject::new();
-    if enable {
-        flags.set("enable3Os", true);
-    }
     let id = match prev.get("id") {
         Some(v) => v.to_js_string(),
         None => "undefined".into(),
@@ -66,9 +60,8 @@ pub fn rotated_machine_profile(
         reseed_nonce: reseed_nonce.to_string(),
         fallback_seed: format!("{id}:{reseed_nonce}"),
         pepper: pepper.to_string(),
-        // A slot built as a chosen computer system keeps that system across resets.
-        os_family: profile::record_computer_os_family(prev).to_string(),
-        three_os: three_os_opt_in(&JsValue::Object(flags), env),
+        os_family: "linux".to_string(),
+        three_os: false,
         timezone_hint: profile::string_or_empty(Some(timezone)),
         locale: profile::string_or_empty(locale),
         ..ProfileInput::default()

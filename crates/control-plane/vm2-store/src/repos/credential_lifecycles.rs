@@ -1225,6 +1225,25 @@ impl CredentialLifecyclesRepo {
         Ok(out)
     }
 
+    /// Slots that went to another tenant (account unchanged) → when that last happened. The
+    /// account's archived totals then include the previous tenant's spend. Read from the events:
+    /// they cover a change while no lifecycle was active, and outlive re-imports.
+    pub async fn owner_changes_by_slot(
+        &self,
+        slot_ids: &[String],
+    ) -> Result<BTreeMap<String, String>> {
+        let c = self.store.db().heavy().await?;
+        Ok(c.query(
+            "SELECT slot_id, MAX(created_at) AS at FROM credential_lifecycle_events \
+             WHERE event_type = 'owner_changed' AND slot_id = ANY($1::text[]) GROUP BY slot_id",
+            &[&slot_ids],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get("slot_id"), r.get("at")))
+        .collect())
+    }
+
     /// Until imported rows were flushed as they happened, traffic after a Codex import kept
     /// counting on the slot's previous row, so the imported one can read $0.
     /// Rows of the same member carry over. Otherwise recover a *retained-log lower bound*, never
@@ -1316,7 +1335,8 @@ impl CredentialLifecyclesRepo {
 
     /// Per lifecycle id: the retained requests its own account and owner made on its slot since it
     /// was loaded, for lifecycles whose slot kept counting on another row after that. A swap leaves
-    /// up to one flush period on the old row; that alone is not worth a log scan per minute.
+    /// up to one flush period on the old row; that alone is not worth a log scan per minute. A row
+    /// that ended with a change of tenant rightly keeps the requests that were still running.
     async fn scan_misattributed_logs(&self, ids: &[String]) -> Result<BTreeMap<String, UsageSum>> {
         let c = self.store.db().heavy().await?;
         let rows = c.query(
@@ -1326,6 +1346,7 @@ impl CredentialLifecyclesRepo {
                 AND EXISTS (SELECT 1 FROM credential_lifecycles old
                     WHERE old.slot_id = current.slot_id AND old.provider = current.provider
                         AND old.lifecycle_id <> current.lifecycle_id
+                        AND old.end_reason IS DISTINCT FROM 'owner_changed'
                         AND old.last_used_at::timestamptz >= current.loaded_at::timestamptz + interval '1 minute'
                         AND (old.total_cost > 0 OR old.input_tokens > 0 OR old.output_tokens > 0
                             OR old.cache_read_tokens > 0 OR old.cache_creation_tokens > 0))
@@ -1811,14 +1832,17 @@ impl CredentialLifecyclesRepo {
     }
 
     /// `backfillMissingOwnerUserIdsPgAsync()` → `(vms_updated, gemini_updated)`; each half is best
-    /// effort like Node's `try {} catch {}`.
+    /// effort like Node's `try {} catch {}`. A row from before the slot changed tenants is not the
+    /// current owner's.
     pub async fn backfill_missing_owner_user_ids(&self) -> Result<(u64, u64)> {
         let c = self.store.db().write().await?;
         let vms = c
             .execute(
                 "UPDATE credential_lifecycles AS c SET owner_user_id = v.owner_user_id FROM vms AS v \
                  WHERE (c.owner_user_id IS NULL OR c.owner_user_id = '') AND v.id = c.slot_id \
-                 AND v.owner_user_id IS NOT NULL AND v.owner_user_id <> ''",
+                 AND v.owner_user_id IS NOT NULL AND v.owner_user_id <> '' \
+                 AND NOT EXISTS (SELECT 1 FROM credential_lifecycle_events e WHERE e.slot_id = c.slot_id \
+                   AND e.event_type = 'owner_changed' AND e.created_at > c.loaded_at)",
                 &[],
             )
             .await
@@ -1828,7 +1852,9 @@ impl CredentialLifecyclesRepo {
                 "UPDATE credential_lifecycles AS c SET owner_user_id = g.owner_user_id FROM gemini_environment_owners AS g \
                  WHERE (c.owner_user_id IS NULL OR c.owner_user_id = '') AND c.provider = 'gemini' \
                  AND ('gemini:' || g.env_id = c.slot_id OR g.env_id = c.slot_id) \
-                 AND g.owner_user_id IS NOT NULL AND g.owner_user_id <> ''",
+                 AND g.owner_user_id IS NOT NULL AND g.owner_user_id <> '' \
+                 AND NOT EXISTS (SELECT 1 FROM credential_lifecycle_events e WHERE e.slot_id = c.slot_id \
+                   AND e.event_type = 'owner_changed' AND e.created_at > c.loaded_at)",
                 &[],
             )
             .await
@@ -1851,6 +1877,12 @@ impl CredentialLifecyclesRepo {
             .map(str::to_string)
             .unwrap_or_else(|| self.store.now_iso());
         let c = self.store.db().write().await?;
+        // Without them the slot would read as never having changed tenants under its new id.
+        c.execute(
+            "UPDATE credential_lifecycle_events SET slot_id = $1 WHERE slot_id = $2 AND event_type = 'owner_changed'",
+            &[&to, &from],
+        )
+        .await?;
         Ok(match slot_code.filter(|s| !s.is_empty()) {
             Some(code) => {
                 let code = clean(Some(&Value::String(code.into())));

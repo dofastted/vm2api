@@ -450,6 +450,18 @@ impl ControlPlaneRuntime {
             cat_settings,
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
+        let gemini_policy = Arc::clone(&policy_store.gemini);
+        let _ = wired
+            .dataplane
+            .failover
+            .gemini_model_disabled
+            .set(Arc::new(move |model| {
+                vm2_catalog::gemini_policy::catalog::gemini_model_switch(
+                    &gemini_policy.load(),
+                    model,
+                    None,
+                ) == Some(false)
+            }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
@@ -625,6 +637,7 @@ impl ControlPlaneRuntime {
                 data_dir: cfg.data_dir.clone(),
                 store: &vm2_store,
                 lifecycle_flusher: lifecycle_flusher.clone(),
+                costs: Arc::clone(&wired.store.observability),
                 sched: Arc::clone(&engine),
                 role: Arc::clone(&role),
                 on_resync: Arc::clone(&on_resync),
@@ -1364,7 +1377,13 @@ impl ControlPlaneRuntime {
 
         let boot_store = self.vm2_store.clone();
         let boot_state = self.panel_state.clone();
+        let boot_slots = Arc::clone(&self.slots);
         handles.push(tokio::spawn(async move {
+            // Before the owner backfill, which goes by the slot's current owner.
+            boot_slots
+                .owner_changes
+                .reconcile(&boot_slots.records())
+                .await;
             crate::cp_wire::panelwb::boot(&boot_store, &boot_state).await;
         }));
 

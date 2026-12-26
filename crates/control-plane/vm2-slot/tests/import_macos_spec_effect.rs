@@ -157,60 +157,59 @@ impl ComputerTool for RecordingTool {
 }
 
 #[test]
-fn imported_macos_spec_is_stored_pinned_and_drives_the_computer_build() {
+fn linux_spec_is_stored_pinned_and_non_linux_spec_is_rejected() {
     let tmp = TempRoot::new("spec-effect");
     let root_str = tmp.0.to_string_lossy().to_string();
     let env = SlotEnv::empty();
     let store = ComputerSpecStore::new(computer_specs_root(&root_str, &env));
 
-    // 1) 入库：后端校验通过，白名单内的导入值全部保存，无任何字段被丢弃。
-    let (doc, dropped) = store
+    // 1) macOS / Windows specs are rejected on new creation after 3-OS retirement.
+    let err = store
         .create_spec(Some("u-synthetic"), &web_spec_body(), NOW)
-        .expect("后端接受 web 端导入后保存的 macOS 规格");
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.path.as_deref(), Some("os"));
+
+    // 2) Linux PC spec is stored, pinned, and drives kin-computer without `--os macos`.
+    let linux_spec = json!({
+        "name": "合成 PC",
+        "os": "linux",
+        "hardware": {
+            "manufacturer": "Synthetic Inc.",
+            "product_name": "Model 1",
+            "cpu_model": "Intel Core i5-13500",
+            "ram_gb": 16
+        },
+        "preset": { "theme": "light", "locale": "ja_JP.UTF-8", "timezone": "Asia/Tokyo" },
+        "mac_oui": "3c:22:fb"
+    });
+    let (doc, dropped) = store
+        .create_spec(Some("u-synthetic"), &linux_spec, NOW)
+        .expect("后端接受 Linux 自定义规格");
     assert!(
         dropped.stripped.is_empty() && dropped.ignored.is_empty(),
         "{dropped:?}"
     );
-    assert_eq!(doc["os"], "macos");
-    let hw = &doc["hardware"];
-    for (k, v) in [
-        ("model_identifier", json!("Mac15,3")),
-        ("chip_brand", json!("Apple M3")),
-        ("cores_total", json!(8)),
-        ("ram_gb", json!(24)),
-        ("macos_version", json!("14.8.4")),
-        ("macos_build", json!("23J319")),
-        ("min_macos", json!("14.1")),
-        ("board_id", json!("J514sAP")),
-    ] {
-        assert_eq!(hw[k], v, "hardware.{k}");
-    }
+    assert_eq!(doc["os"], "linux");
     let id = doc["id"].as_str().unwrap().to_string();
     let saved = fs::read(store.root().join("specs").join(format!("{id}.json"))).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), doc);
 
-    // 2) 建槽时固定副本（kin-computer --spec-file 文件）带上导入值。
     let snap = store
-        .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &doc, "macos", NOW)
+        .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &doc, "linux", NOW)
         .unwrap();
     let pinned_path = store.slot_dir("vm-a-07").unwrap().join("spec.json");
     let pinned: Value = serde_json::from_slice(&fs::read(&pinned_path).unwrap()).unwrap();
     assert_eq!(pinned, spec_kin_file(&doc));
-    assert_eq!(pinned["model_identifier"], "Mac15,3");
-    assert_eq!(pinned["cores"], json!({ "total": 8, "perf": 4, "eff": 4 }));
-    assert_eq!(pinned["macos_product_version"], "14.8.4");
-    assert_eq!(pinned["macos_build_version"], "23J319");
-    assert_eq!(pinned["min_macos"], "14.1");
-    assert_eq!(pinned["board_id"], "J514sAP");
+    assert_eq!(pinned["system"]["Product Name"], "Model 1");
     assert_eq!(pinned["mac_oui"], "3c:22:fb");
     assert_eq!(pinned["timezone"], "Asia/Tokyo");
 
-    // 3) 生效：建计算机时以 macOS 构建，并把这份固定副本交给 kin-computer。
     let vm = JsObject::new()
         .with("id", "vm-a-07")
         .with("platform", "anthropic")
-        .with("computer_os", "macos")
-        .with("target_computer_os", "macos")
+        .with("computer_os", "linux")
+        .with("target_computer_os", "linux")
         .with("computer_source", "custom_spec")
         .with("computer_spec_id", id.as_str())
         .with("computer_spec_snapshot", from_serde(&snap))
@@ -229,8 +228,8 @@ fn imported_macos_spec_is_stored_pinned_and_drives_the_computer_build() {
         &SlotComputerOpts::default(),
         &ce,
     )
-    .expect("按导入的 macOS 规格建计算机");
-    assert_eq!(arg(&argv, "--os"), Some("macos"), "{argv:?}");
+    .expect("按 Linux 自定义规格建计算机");
+    assert_eq!(arg(&argv, "--os"), None, "{argv:?}");
     assert_eq!(
         arg(&argv, "--spec-file").map(PathBuf::from),
         Some(pinned_path),
@@ -240,38 +239,21 @@ fn imported_macos_spec_is_stored_pinned_and_drives_the_computer_build() {
 }
 
 #[test]
-fn backend_rejects_what_the_web_form_rejects_and_more() {
-    let body = |patch: Value| {
-        let mut b = web_spec_body();
-        for (k, v) in patch.as_object().unwrap() {
-            b["hardware"][k] = v.clone();
-        }
-        b
-    };
-    // 与前端表单同口径的字段错误（路径一致）。
-    for (patch, path) in [
-        (json!({ "cores_perf": 6 }), "hardware.cores_perf"),
-        (json!({ "min_macos": "twelve" }), "hardware.min_macos"),
-        (
-            json!({ "chip_brand": "Intel Core i7" }),
-            "hardware.chip_brand",
-        ),
-    ] {
-        let err = sanitize_spec_input(&body(patch.clone())).unwrap_err();
-        assert_eq!(err.path.as_deref(), Some(path), "{patch}");
+fn backend_rejects_non_linux_specs_and_accepts_linux_pc_spec() {
+    for os in ["macos", "windows"] {
+        let mut bad = web_spec_body();
+        bad["os"] = json!(os);
+        let err = sanitize_spec_input(&bad).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.path.as_deref(), Some("os"));
     }
-    // 前端只查格式的：最低版本高于所填版本，由后端拦下（保存返回 400）。
-    let err = sanitize_spec_input(&body(json!({ "min_macos": "15.0" }))).unwrap_err();
-    assert_eq!(err.status, 400);
-    assert_eq!(err.path.as_deref(), Some("hardware.macos_version"));
-    // 非 macOS 规格不受影响：PC 规格照常通过（非 macOS 回归）。
     let pc = json!({ "name": "合成 PC", "os": "linux", "hardware": {
         "manufacturer": "Synthetic Inc.", "product_name": "Model 1", "cpu_model": "i5-13500",
         "ram_gb": 16 } });
     assert_eq!(sanitize_spec_input(&pc).unwrap().os, "linux");
 }
 
-/// 导入页选 macOS 后 web 端发出的包体（`vm-package-card-ui.test.tsx` 断言过的形状）。
+/// 导入页发出的包体。
 fn web_package(vm_extra: Value) -> JsValue {
     let mut vm = json!({ "platform": "anthropic" });
     for (k, v) in vm_extra.as_object().unwrap() {
@@ -281,9 +263,9 @@ fn web_package(vm_extra: Value) -> JsValue {
 }
 
 #[test]
-fn package_import_takes_the_os_the_import_page_writes() {
+fn package_import_coerces_legacy_os_to_linux_and_rejects_unknown_os() {
     let named = |doc: &JsValue| {
-        let spec = parse_vm_package(doc, false, true, 0).expect("后端接受导入页发出的包");
+        let spec = parse_vm_package(doc, false, true, 0).expect("后端接受导入包");
         (
             spec.vm
                 .get("computer_os")
@@ -295,14 +277,13 @@ fn package_import_takes_the_os_the_import_page_writes() {
                 .map(str::to_string),
         )
     };
-    // 选 macOS：两个字段都进入解析结果（commit 时 target 优先，按 macOS 建计算机）。
+    // 旧包里带的 macos / windows / auto 均透明归一为 linux。
     assert_eq!(
         named(&web_package(
             json!({ "computer_os": "macos", "target_computer_os": "macos" })
         )),
-        (Some("macos".into()), Some("macos".into()))
+        (Some("linux".into()), Some("linux".into()))
     );
-    // 选 Linux / 不选：非 macOS 回归。
     assert_eq!(
         named(&web_package(
             json!({ "computer_os": "linux", "target_computer_os": "linux" })
@@ -310,19 +291,10 @@ fn package_import_takes_the_os_the_import_page_writes() {
         (Some("linux".into()), Some("linux".into()))
     );
     assert_eq!(named(&web_package(json!({}))), (None, None));
-    // 选自动：只带 computer_os=auto 被接受；若残留 target=auto 后端拒收（所以前端要删掉 target）。
     assert_eq!(
         named(&web_package(json!({ "computer_os": "auto" }))),
-        (Some("auto".into()), None)
+        (Some("linux".into()), None)
     );
-    let err = parse_vm_package(
-        &web_package(json!({ "computer_os": "auto", "target_computer_os": "auto" })),
-        false,
-        true,
-        0,
-    )
-    .unwrap_err();
-    assert_eq!(err.code, "invalid_package");
     // 无效系统名：校验失败。
     assert!(
         parse_vm_package(

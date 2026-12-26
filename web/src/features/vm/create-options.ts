@@ -138,19 +138,24 @@ export function resolveTimezonePickerState(
   return { selectValue, showCustom }
 }
 
-/** 「模拟计算机系统」：Claude 槽位的机器以哪种真机身份出现。 */
+/** 槽位计算机系统选项（3-OS 模拟已下线，仅保留 Linux）。 */
 export const VM_COMPUTER_OS_OPTIONS: [ComputerOsOption, string][] = [
-  ['macos', 'macOS (Apple 真机)'],
   ['linux', 'Linux (PC)'],
-  ['windows', 'Windows (PC)'],
-  ['auto', '自动 (3-OS 均衡)'],
 ]
 
+const LEGACY_COMPUTER_OS_LABELS: Record<string, string> = {
+  linux: 'Linux (PC)',
+  macos: 'macOS（已停用）',
+  darwin: 'macOS（已停用）',
+  windows: 'Windows（已停用）',
+  win32: 'Windows（已停用）',
+}
+
 export function computerOsLabel(value: string | undefined): string {
-  return (
-    VM_COMPUTER_OS_OPTIONS.find(([id]) => id === value)?.[1] ??
-    VM_COMPUTER_OS_OPTIONS[0][1]
-  )
+  const key = String(value || '')
+    .trim()
+    .toLowerCase()
+  return LEGACY_COMPUTER_OS_LABELS[key] ?? VM_COMPUTER_OS_OPTIONS[0][1]
 }
 
 export const VM_LOCALES: [string, string][] = [

@@ -81,6 +81,9 @@ pub struct ModelProjection {
     pub visible: Vec<String>,
     /// `visibleCallModels` (`None` when the host sent no `call_models` array).
     pub call_visible: Option<Vec<String>>,
+    /// Every probed model of the environment, switched off or not. Model tests pick from it: they
+    /// decide whether the account can be scheduled, which the policy switch must not change.
+    pub testable: Vec<String>,
     /// `{ ...callModelEfforts, ...modelEfforts }`.
     pub model_efforts: Map<String, Value>,
 }
@@ -102,6 +105,14 @@ pub trait OwnersStore: Send + Sync {
     fn get_owner(&self, env_id: &str) -> Option<String>;
     fn set_owner(&self, env_id: &str, owner: Option<&str>);
     fn remove(&self, env_id: &str);
+    /// Management assigns an existing environment (`None` = the platform pool). Another tenant
+    /// than before starts billing from zero; [`Self::set_owner`] on a new environment does not.
+    fn change_owner(&self, env_id: &str, owner: Option<&str>) {
+        match owner {
+            Some(o) => self.set_owner(env_id, Some(o)),
+            None => self.remove(env_id),
+        }
+    }
 }
 
 /// `supplierTagStore.get('gemini', id)` / `set` / `remove` / `applyFromBody`
@@ -303,6 +314,9 @@ pub struct SlotReadBatch {
     pub identities: HashMap<String, Value>,
     /// Raw active lifecycle row per environment that has one.
     pub lifecycles: HashMap<String, Value>,
+    /// Environments that changed tenants with their account unchanged
+    /// ([`SlotSync::billing_restarted`]).
+    pub billing_restarted: std::collections::HashSet<String>,
     /// `formatLifecycleSummary(row, nowMs)` (applied when a view is rendered).
     pub format_lifecycle: fn(&Value, i64) -> Option<Value>,
     /// PostgreSQL statements the batch issued (slow-log accounting).
@@ -323,6 +337,11 @@ pub trait SlotSync: Send + Sync {
     /// `None` = no batch read (the view falls back to the per-id methods).
     fn read_batch<'a>(&'a self, _env_ids: &'a [String]) -> BoxFuture<'a, Option<SlotReadBatch>> {
         Box::pin(async { None })
+    }
+    /// The environment changed tenants: only its current lifecycle counts, archived account totals
+    /// and retained logs include the previous tenant's spend.
+    fn billing_restarted(&self, _env_id: &str) -> bool {
+        false
     }
     /// Returns whether a backfill happened (`didBackfill`).
     fn sync_for_read(&self, _envs: &[Value], _full_list: bool) -> bool {

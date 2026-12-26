@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use compact_str::CompactString;
-use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+use gateway_risk::{
+    CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate, PreDispatchDecision,
+    PreDispatchGate, PreDispatchInput, RiskError,
+};
 use gateway_store::{
     ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DrainStats,
     FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
@@ -907,6 +910,7 @@ mod pre_first_frame_failure_exits {
     struct TestFleet {
         routing_raw: Value,
         vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        endpoints: HashMap<String, Arc<ApiEndpointRecord>>,
     }
 
     impl Default for TestFleet {
@@ -914,6 +918,7 @@ mod pre_first_frame_failure_exits {
             Self {
                 routing_raw: json!({}),
                 vms: HashMap::new(),
+                endpoints: HashMap::new(),
             }
         }
     }
@@ -931,11 +936,11 @@ mod pre_first_frame_failure_exits {
         fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
             self.vms.values().cloned().collect()
         }
-        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-            None
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.endpoints.get(id).cloned()
         }
         fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
-            Vec::new()
+            self.endpoints.values().cloned().collect()
         }
         fn read_token_cached(&self, path: &std::path::Path) -> Result<Arc<str>, StoreError> {
             Err(StoreError::NotFound(path.display().to_string()))
@@ -1033,13 +1038,41 @@ mod pre_first_frame_failure_exits {
     }
 
     fn make_runner(engine: Arc<SchedulerEngine>, fleet: TestFleet) -> FailoverRunner {
+        make_runner_with_gate(engine, fleet, Arc::new(NoopPreDispatchGate))
+    }
+
+    /// Risk review that downgrades to the model named in the request's `x-test-downgrade` header.
+    struct HeaderDowngradeGate;
+
+    #[async_trait]
+    impl PreDispatchGate for HeaderDowngradeGate {
+        async fn evaluate(
+            &self,
+            input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(match input.headers.get("x-test-downgrade") {
+                Some(model) => PreDispatchDecision::Downgrade {
+                    pool_id: None,
+                    model: Some(CompactString::from(model.as_str())),
+                    reason: CompactString::const_new("jev:model"),
+                },
+                None => PreDispatchDecision::Allow,
+            })
+        }
+    }
+
+    fn make_runner_with_gate(
+        engine: Arc<SchedulerEngine>,
+        fleet: TestFleet,
+        gate: Arc<dyn PreDispatchGate>,
+    ) -> FailoverRunner {
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
         FailoverRunner::new(
             engine,
             Arc::new(NoopAuthStore),
             Arc::clone(&fleet_arc),
             Arc::new(NoopLogSink) as Arc<dyn LogSink>,
-            Arc::new(NoopPreDispatchGate),
+            gate,
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/nonexistent-uds"),
                 fleet_arc,
@@ -1423,6 +1456,7 @@ mod pre_first_frame_failure_exits {
                         ..Default::default()
                     }),
                 )]),
+                ..Default::default()
             });
             FailoverRunner::new(
                 engine,
@@ -4425,6 +4459,358 @@ mod pre_first_frame_failure_exits {
 
             srv.abort();
         }
+    }
+
+    /// One Google account behind a counting upstream, with the panel's policy: the seed plus
+    /// `gemini-3.8-flash` (with two aliases) and `anti-claude-opus-4-6` switched off.
+    /// `endpoint` puts a Gemini API endpoint next to the account, one weight tier below it.
+    async fn gemini_policy_rig(
+        id: &str,
+        endpoint: Option<std::net::SocketAddr>,
+    ) -> (
+        Arc<SchedulerEngine>,
+        FailoverRunner,
+        ApiKeyAuthRecord,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use http_body_util::Full;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            req.into_body().collect().await.unwrap();
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut fleet = TestFleet::default();
+        let mut nodes = vec![make_gemini_env_node(id, 10)];
+        let mut members = vec![make_gemini_member(id, 1)];
+        if let Some(addr) = endpoint {
+            nodes.push(BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                node_type: NodeType::ApiEndpoint,
+                protocol: Some(CompactString::const_new("gemini")),
+                ..make_gemini_env_node("ep_gem", 5)
+            });
+            members.push(PoolMemberConfig {
+                node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                node_type: NodeType::ApiEndpoint,
+                ..make_gemini_member("ep_gem", 2)
+            });
+            fleet.endpoints.insert(
+                "ep_gem".to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::const_new("ep_gem"),
+                    node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                    base_url: format!("http://{addr}"),
+                    api_key: "sk-ep".to_owned(),
+                    protocol: CompactString::const_new("gemini"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let pool = |id: &'static str, members| PoolConfig {
+            id: CompactString::const_new(id),
+            provider_scope: scheduler_proto::ProviderScope::Google,
+            queue_wait_ms: 0,
+            members,
+            ..Default::default()
+        };
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::from(format!("ep-{id}")),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes,
+                pools: vec![
+                    pool("pool_policy", members),
+                    pool("pool_accounts", vec![make_gemini_member(id, 1)]),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fleet.vms.insert(
+            id.to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::from(id),
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::from(id)),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let runner =
+            make_runner_with_gate(Arc::clone(&engine), fleet, Arc::new(HeaderDowngradeGate));
+        let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+        for row in &mut policy.rows {
+            if row.id == "gemini-3.8-flash" {
+                row.enabled = false;
+                row.aliases = vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()];
+            } else if row.id == "anti-claude-opus-4-6" {
+                row.enabled = false;
+            } else if row.id == "anti-claude-sonnet-4-6" {
+                row.effort_overrides = vec![("medium".to_owned(), false, vec![])];
+            }
+        }
+        let set = runner.gemini_model_disabled.set(Arc::new(move |model| {
+            vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
+                == Some(false)
+        }));
+        assert!(set.is_ok());
+        let key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_policy"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_policy")],
+            tier_policy: Some(json!({
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_policy",
+            })),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        (engine, runner, key, hits)
+    }
+
+    fn gemini_policy_requests(
+        model: &str,
+        stream: bool,
+        key: &ApiKeyAuthRecord,
+    ) -> [UnifiedRequestContext; 4] {
+        let chat = json!([{ "role": "user", "content": "hi" }]);
+        let method = if stream {
+            "streamGenerateContent?alt=sse"
+        } else {
+            "generateContent"
+        };
+        let native = format!("/v1beta/models/{model}:{method}");
+        [
+            (
+                InboundEndpointKind::AnthropicMessages,
+                "/v1/messages".to_owned(),
+                json!({"model": model, "max_tokens": 32, "stream": stream, "messages": chat}),
+            ),
+            (
+                InboundEndpointKind::OpenAiChatCompletions,
+                "/v1/chat/completions".to_owned(),
+                json!({"model": model, "stream": stream, "messages": chat}),
+            ),
+            (
+                InboundEndpointKind::OpenAiResponsesHttp,
+                "/v1/responses".to_owned(),
+                json!({"model": model, "stream": stream, "input": "hi"}),
+            ),
+            (
+                InboundEndpointKind::Gemini {
+                    path_and_query: native.clone(),
+                },
+                native,
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            ),
+        ]
+        .map(|(endpoint_kind, path, body)| UnifiedRequestContext {
+            request_id: CompactString::from(uuid::Uuid::new_v4().to_string()),
+            endpoint_kind,
+            method: "POST".to_owned(),
+            path,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: key.clone(),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn gemini_model_switched_off_is_rejected_in_every_spelling_and_protocol() {
+        let (engine, runner, key, hits) = gemini_policy_rig("genv_policy_off", None).await;
+        for model in [
+            "gemini-3.8-flash",
+            "Gemini-3.8-Flash",
+            "gemini-3.8-flash-high",
+            "gemini-3.8-flash(high)",
+            "gemini-3.8-flash[1m]",
+            "gemini-3.8-flash[1m](high)",
+            "gemini-3.8-flash(-1)",
+            "gemini-3.8-flash(bogus)",
+            "gemini-3.8-flash()",
+            "gemini-3.8-flash(-1)[1m]",
+            // The sender drops the parentheses, however long their content is.
+            &format!("gemini-3.8-flash({})", "x".repeat(4096)),
+            "models/gemini-3.8-flash",
+            "google/gemini-3.8-flash",
+            "ag-gemini-3.8-flash",
+            "antigravity-gemini-3.8-flash",
+            "gemini-flash-now",
+            "my-flash",
+            "anti-claude-opus-4-6",
+            "anti-claude-opus-4.6",
+            "anti-claude-opus-4-6-thinking",
+            "anti-claude-opus-4-6-high",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-lite",
+            "gemini-nano-banana-3",
+            "nano-banana-3",
+            // Old names that only the account's kernel turns into the model.
+            "anti-claude-4-6-opus",
+            "anti-claude-4-6-opus-high",
+            "anti-claude-4.6-opus",
+            "nano-banana-3-preview",
+            "nano-banana-3-high",
+            // Only the medium tier is off, which is what the kernel makes of `auto`.
+            "anti-claude-4-6-sonnet-medium",
+            "anti-claude-4-6-sonnet(auto)",
+        ] {
+            for stream in [false, true] {
+                for ctx in gemini_policy_requests(model, stream, &key) {
+                    // Only the native path routes an alias without a `gemini-` name to Google.
+                    if model == "my-flash" && !ctx.path.starts_with("/v1beta/") {
+                        continue;
+                    }
+                    let entry = format!("{model} stream={stream} {}", ctx.path);
+                    let out = runner.execute_unified(ctx).await.unwrap();
+                    let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                        panic!("{entry}: expected an error reply");
+                    };
+                    let body = String::from_utf8_lossy(&resp.body);
+                    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{entry}: {body}");
+                    assert!(
+                        body.contains("disabled by the administrator"),
+                        "{entry}: {body}"
+                    );
+                    if !entry.contains("/v1beta/") {
+                        assert!(body.contains("model_disabled"), "{entry}: {body}");
+                    }
+                }
+            }
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let live = engine.live_snapshot();
+        assert_eq!(live.nodes[0].in_flight, 0);
+        assert_eq!(live.nodes[0].active_model_cooldowns, 0);
+        assert_eq!(live.nodes[0].node_cooldown_until_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn gemini_model_switched_off_stays_on_the_api_endpoints_of_a_mixed_pool() {
+        let (addr, endpoint) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "application/json")],
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"FROM_ENDPOINT"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}"#,
+        )
+        .await;
+        let (_engine, runner, key, hits) = gemini_policy_rig("genv_policy_mixed", Some(addr)).await;
+        let calls = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        for category in ["oauth", "all", "api"] {
+            let bound = |pool: &str| ApiKeyAuthRecord {
+                allowed_pool_ids: vec![CompactString::from(pool)],
+                tier_policy: Some(json!({
+                    "category": category,
+                    "pool_binding_mode": "strict_pool",
+                    "default_pool_id": pool,
+                })),
+                ..key.clone()
+            };
+            let (on, off) = ("gemini-3.1-pro", "gemini-3.8-flash");
+            let (endpoint, blocked) = ("FROM_ENDPOINT", "disabled by the administrator");
+            // (pool, model, risk downgrade, status, reply, Google account used)
+            for (pool, model, downgrade, status, reply, google) in [
+                ("pool_policy", on, None, 200, "OK", true),
+                ("pool_policy", off, None, 200, endpoint, false),
+                ("pool_accounts", on, None, 200, "OK", true),
+                ("pool_accounts", off, None, 400, blocked, false),
+                ("pool_policy", on, Some(off), 200, endpoint, false),
+                ("pool_policy", off, Some(on), 200, "OK", true),
+                ("pool_accounts", on, Some(off), 0, "PoolExhausted", false),
+            ] {
+                for mut ctx in gemini_policy_requests(model, false, &bound(pool)) {
+                    if let Some(to) = downgrade {
+                        ctx.headers.insert("x-test-downgrade", to.parse().unwrap());
+                    }
+                    let before = calls();
+                    let entry = format!("{category} {pool} {model}->{downgrade:?} {}", ctx.path);
+                    let (code, body) = match runner.execute_unified(ctx).await {
+                        Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
+                            resp.status.as_u16(),
+                            String::from_utf8_lossy(&resp.body).into_owned(),
+                        ),
+                        Ok(_) => panic!("{entry}: expected a buffered reply"),
+                        // No account left to schedule.
+                        Err(e) => (0, format!("{e:?}")),
+                    };
+                    assert_eq!(code, status, "{entry}: {body}");
+                    assert!(body.contains(reply), "{entry}: {body}");
+                    assert_eq!(calls() - before, usize::from(google), "{entry}");
+                }
+            }
+        }
+        endpoint.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_models_without_a_policy_row_and_model_tests_are_let_through() {
+        let (_engine, runner, key, hits) = gemini_policy_rig("genv_policy_on", None).await;
+        let calls = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        for model in [
+            "gemini-9-unseen",
+            "anti-claude-opus-5-5-high",
+            "gemini-3.1-pro",
+            "anti-claude-4-6-sonnet",
+            "anti-claude-4-6-sonnet-high",
+        ] {
+            for ctx in gemini_policy_requests(model, false, &key) {
+                let before = calls();
+                let entry = format!("{model} {}", ctx.path);
+                let UnifiedExecutionOutcome::Immediate(resp) =
+                    runner.execute_unified(ctx).await.unwrap()
+                else {
+                    panic!("{entry}: expected a buffered reply");
+                };
+                let body = String::from_utf8_lossy(&resp.body);
+                assert_eq!(resp.status, StatusCode::OK, "{entry}: {body}");
+                assert_eq!(calls(), before + 1, "{entry}");
+            }
+        }
+        // The account's own model test runs with a switched off model.
+        let [_, _, _, native] = gemini_policy_requests("gemini-3.8-flash", false, &key);
+        let before = calls();
+        let out = gateway_upstream::GEMINI_MODEL_TEST
+            .scope(Default::default(), runner.execute_unified(native))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected a buffered reply");
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(calls(), before + 1);
     }
 }
 
