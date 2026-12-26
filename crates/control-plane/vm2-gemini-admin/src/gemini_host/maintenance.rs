@@ -555,6 +555,10 @@ pub fn snapshot_view(
     if js::is_true(js::prop(r, "supports_remote_releases")) {
         out.insert("supports_remote_releases".into(), Value::Bool(true));
     }
+    // Absent = the host daemon has no `sync_host` action.
+    if let Some(sync) = js::prop(r, "host_sync").filter(|v| v.is_object()) {
+        out.insert("host_sync".into(), host_sync_view(sync));
+    }
     let legacy = host_ver.is_none() && effective_control.is_some();
     if let Some(hv) = &host_ver {
         out.insert("host_bundle_version".into(), Value::from(hv.as_str()));
@@ -570,6 +574,32 @@ pub fn snapshot_view(
     Ok(Value::Object(out))
 }
 
+/// The host's own account of its last sync, reduced to known shapes.
+fn host_sync_view(sync: &Value) -> Value {
+    let last = js::prop(Some(sync), "last").filter(|v| v.is_object());
+    let number = |name| {
+        js::prop(last, name)
+            .and_then(Value::as_u64)
+            .map_or(Value::Null, Value::from)
+    };
+    let last_view = last.map_or(Value::Null, |_| {
+        serde_json::json!({
+            "version": label(js::prop(last, "version")),
+            "stage": label(js::prop(last, "stage")),
+            "status": label(js::prop(last, "status")),
+            "error_code": code_of(js::prop(last, "error_code")),
+            "phase": label(js::prop(last, "phase")),
+            "attempts": number("attempts"),
+            "age_seconds": number("age_seconds"),
+        })
+    });
+    serde_json::json!({
+        "blocked": code_of(js::prop(Some(sync), "blocked")),
+        "runtime": label(js::prop(Some(sync), "runtime")),
+        "last": last_view,
+    })
+}
+
 /// The panel answer of the maintenance endpoints: status + JSON body (+ `Cache-Control:
 /// no-store`, always set by the handler).
 #[derive(Clone, Debug, PartialEq)]
@@ -578,7 +608,7 @@ pub struct PanelAnswer {
     pub body: Value,
 }
 
-fn ok(data: Value) -> PanelAnswer {
+pub(super) fn ok(data: Value) -> PanelAnswer {
     let mut m = Map::new();
     m.insert("ok".into(), Value::Bool(true));
     m.insert("data".into(), data);
@@ -599,6 +629,19 @@ fn fail(status: u16, code: &str) -> PanelAnswer {
         status,
         body: Value::Object(m),
     }
+}
+
+/// A failed socket call as the panel sees it.
+pub(super) fn error_answer(error: &GeminiError) -> PanelAnswer {
+    let code = Value::from(error.code.as_str());
+    let code =
+        super::host::sanitize_gemini_code(Some(&code)).unwrap_or("gemini_maintenance_failed");
+    let status = match error.status {
+        Some(413) => 413,
+        Some(s @ (400 | 403 | 409)) => s,
+        _ => 503,
+    };
+    fail(status, code)
 }
 
 /// On the "maintenance service unreachable" status answer only, add `host_installed`:
@@ -628,17 +671,17 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 /// when an older bundle would do that wrongly or fail, e.g. a new `kin-egress` pin.
 /// `test/unit/gemini-host-bundle-compat.test.mjs` fails when the bundled files change and neither
 /// version was handled.
-const MIN_HOST_BUNDLE_VERSION: &str = "2.0.268";
+pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.268";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
-/// minimum only gets a hint.
-const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.268";
+/// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.274";
 
-const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
+pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
 
 /// What to say about the bundle version a host reports: `HOST_BUNDLE_OUTDATED` (below `minimum`,
 /// or no version) refuses payload jobs, `HOST_BUNDLE_UPDATE_AVAILABLE` is only a hint.
-fn host_bundle_verdict(
+pub(super) fn host_bundle_verdict(
     reported: Option<&Value>,
     minimum: &str,
     latest: &str,
@@ -751,12 +794,7 @@ where
                 m.insert("code".into(), Value::from(code));
                 return ok(Value::Object(m));
             }
-            let status = match error.status {
-                Some(413) => 413,
-                Some(s @ (400 | 403 | 409)) => s,
-                _ => 503,
-            };
-            fail(status, &code)
+            error_answer(&error)
         }
     }
 }
@@ -847,14 +885,12 @@ mod tests {
         raw["checks"] = outdated;
         assert_eq!(
             snapshot_view(&raw, Some("2.0.272")).unwrap()["checks"],
-            json!([{"id": "host_bundle", "state": "pass", "code": null}])
+            json!([{"id": "host_bundle", "state": "pass", "code": "gemini_host_bundle_update_available"}])
         );
-
-        // Both versions are equal today, so the hint in between needs its own numbers.
-        let reported = Value::from("2.0.268");
+        let current = snapshot(Some(LATEST_HOST_BUNDLE_CHANGE), None);
         assert_eq!(
-            host_bundle_verdict(Some(&reported), "2.0.268", "2.0.273"),
-            Some("gemini_host_bundle_update_available")
+            snapshot_view(&current, Some("2.0.999")).unwrap()["checks"],
+            json!([{"id": "host_bundle", "state": "pass", "code": null}])
         );
     }
 

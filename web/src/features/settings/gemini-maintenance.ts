@@ -109,6 +109,30 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '宿主机 Gemini 维护与运行脚本低于控制面要求的最低版本，同步前不能安装、修复或更新 CRAGGemini；请到「设置 › Google › 宿主」复制宿主同步命令（更新 install.sh 后执行 prepare-gemini）',
   gemini_host_bundle_update_available:
     '宿主脚本有更新，不影响安装、修复和更新 CRAGGemini，可在方便时同步',
+  gemini_host_sync_unsupported:
+    '宿主维护组件还不支持自动同步，需要在宿主机最后手动同步一次，以后会随控制面自动更新',
+  gemini_host_sync_unofficial_build:
+    '当前控制面不是官方正式版本，不会自动同步宿主组件，请手动同步',
+  gemini_maintenance_sync_source_install:
+    '这台宿主是源码安装，不会自动同步，请更新源码后手动同步',
+  gemini_maintenance_sync_fork_install:
+    '宿主组件不是从官方仓库安装的，不会自动同步，请手动同步',
+  gemini_maintenance_sync_version_unknown:
+    '无法确认宿主正在运行的维护组件版本，请手动同步',
+  gemini_maintenance_sync_downgrade_blocked:
+    '控制面版本低于宿主组件版本，不会自动降级',
+  gemini_maintenance_sync_download_failed:
+    '宿主组件下载或校验失败，宿主仍在运行旧版本，请检查宿主机能否访问 GitHub',
+  gemini_maintenance_sync_download_failed_timeout:
+    '下载宿主组件超时，宿主仍在运行旧版本，请检查宿主机能否访问 GitHub',
+  gemini_maintenance_sync_start_failed:
+    '宿主机没能启动同步任务，宿主仍在运行旧版本',
+  gemini_maintenance_sync_start_failed_timeout:
+    '宿主机启动同步任务超时，宿主仍在运行旧版本',
+  gemini_maintenance_sync_apply_failed: '替换宿主组件失败，已恢复旧版本',
+  gemini_maintenance_sync_restore_failed:
+    '替换宿主组件失败，旧版本也没能完整恢复，请在宿主机手动同步',
+  gemini_maintenance_sync_interrupted: '宿主组件同步中途被打断，没有完成',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -355,12 +379,114 @@ export function geminiHostBundleState(
     : 'current'
 }
 
+export type GeminiHostSyncText = {
+  title: string
+  detail: string
+  code: string | null
+  /** Nobody has to do anything on the host; the command is only a fallback. */
+  automatic: boolean
+  active: boolean
+  canSync: boolean
+  showCommand: boolean
+}
+
+const SYNC_PHASE_LABELS: Record<string, string> = {
+  checking: '检查宿主',
+  fetching: '下载安装脚本',
+  installing: '下载、校验并替换维护组件',
+}
+
+/** What the panel says about the host component sync; `null` = nothing to say. */
+export function geminiHostSyncText(
+  snapshot: Pick<MaintenanceSnapshot, 'host_sync'>
+): GeminiHostSyncText | null {
+  const sync = snapshot.host_sync
+  if (!sync) return null
+  const text = (
+    title: string,
+    detail: string,
+    rest: Partial<GeminiHostSyncText> = {}
+  ): GeminiHostSyncText => ({
+    title,
+    detail,
+    code: null,
+    automatic: false,
+    active: false,
+    canSync: false,
+    showCommand: false,
+    ...rest,
+  })
+  const reason = (fallback: string) =>
+    geminiMaintenanceCodeLabel(sync.reason) ?? fallback
+  const dropped = sync.queue_error
+    ? `CRAGGemini 没有更新，仍是原来的版本：${geminiMaintenanceCodeLabel(sync.queue_error) ?? sync.queue_error}。`
+    : ''
+  switch (sync.state) {
+    case 'syncing': {
+      const phase = sync.phase
+        ? (SYNC_PHASE_LABELS[sync.phase] ?? geminiPhaseLabels[sync.phase])
+        : null
+      return text(
+        '正在同步宿主组件',
+        `${phase ? `${phase}。` : ''}不会中断进行中的请求。${
+          sync.queued_update ? '同步成功后会接着更新 CRAGGemini。' : ''
+        }`,
+        { automatic: true, active: true }
+      )
+    }
+    case 'pending':
+      return text(
+        '宿主组件待同步',
+        `${dropped}控制面会自动同步，不会中断进行中的请求。`,
+        { automatic: true, canSync: true, showCommand: true }
+      )
+    case 'waiting_idle':
+      return text(
+        '宿主运行脚本待同步',
+        `${dropped}维护组件已是新版本。宿主空闲时会自动替换运行脚本并重启 Gemini 服务，不会强制中断请求。`,
+        { automatic: true, canSync: true }
+      )
+    case 'failed':
+      return text(
+        '宿主组件同步失败',
+        `${dropped}${reason('宿主没有返回可识别的原因')}。${
+          sync.gave_up
+            ? '已停止自动重试，可以再试一次，或在宿主机运行手动命令。'
+            : '稍后会自动重试，也可以在宿主机运行手动命令。'
+        }`,
+        { code: sync.reason, canSync: true, showCommand: true }
+      )
+    case 'manual':
+      return text(
+        sync.reason === 'gemini_host_sync_unsupported'
+          ? '宿主组件需要最后一次手动同步'
+          : '宿主组件需要手动同步',
+        `${dropped}${reason('这台宿主不能自动同步')}。`,
+        { code: sync.reason, showCommand: true }
+      )
+    default:
+      return dropped
+        ? text('CRAGGemini 没有更新', dropped, { code: sync.queue_error })
+        : null
+  }
+}
+
+/** A sync is running, or an update waits for one: no other job may start. */
+export function geminiHostSyncBusy(
+  snapshot?: Pick<MaintenanceSnapshot, 'host_sync'>
+) {
+  const sync = snapshot?.host_sync
+  return sync?.state === 'syncing' || sync?.queued_update === true
+}
+
 export type GeminiHostUpgradeHint =
   | {
       kind: 'outdated' | 'update_available'
       hostVersion: string | null
       command: string | null
+      sync: GeminiHostSyncText | null
     }
+  | { kind: 'syncing'; sync: GeminiHostSyncText | null }
   | { kind: 'unknown'; reason: 'service' | 'status' | 'version' }
 
 /**
@@ -373,6 +499,7 @@ export function geminiHostUpgradeHint(
 ): GeminiHostUpgradeHint | null {
   if (!status) return failed ? { kind: 'unknown', reason: 'status' } : null
   if (!status.available) {
+    if (status.host_syncing) return { kind: 'syncing', sync: null }
     // No field: an older control plane (rollback), or a failure other than a
     // missing service on a host that does not say whether it was installed.
     if (status.host_installed === undefined) {
@@ -390,6 +517,8 @@ export function geminiHostUpgradeHint(
   if (!status.service.installed && status.payload.state === 'not_configured') {
     return null
   }
+  const sync = geminiHostSyncText(status)
+  if (sync?.automatic) return { kind: 'syncing', sync }
   const bundle = geminiHostBundleState(status)
   if (bundle === 'outdated' || bundle === 'update_available') {
     return {
@@ -400,6 +529,7 @@ export function geminiHostUpgradeHint(
       command: status.install_dir
         ? buildGeminiHostUpgradeCommand(control, status.install_dir)
         : null,
+      sync,
     }
   }
   return bundle === null ? { kind: 'unknown', reason: 'version' } : null
@@ -417,7 +547,7 @@ export const maintenanceActionLabels = {
 
 type MaintenanceAction = keyof typeof maintenanceActionLabels
 
-export type MaintenanceRequest =
+export type MaintenanceJobRequest =
   | {
       action: 'update_cli' | 'update_native'
       release_id: string
@@ -434,6 +564,11 @@ export type MaintenanceRequest =
       release_id?: never
       force?: never
     }
+
+export type MaintenanceRequest =
+  | MaintenanceJobRequest
+  // The control plane fills in the version; the browser never names one.
+  | { action: 'sync_host'; release_id?: never; force?: never }
 
 export type MaintenanceRelease = {
   id: string
@@ -473,6 +608,17 @@ export type MaintenanceSnapshot = {
   supports_remote_releases?: boolean
   host_bundle_version?: string | null
   control_plane_version?: string | null
+  host_sync?: {
+    state:
+      'current' | 'manual' | 'syncing' | 'pending' | 'waiting_idle' | 'failed'
+    reason: string | null
+    runtime: 'current' | 'pending' | 'not_installed' | 'unknown' | null
+    stage: 'maintenance' | 'runtime' | null
+    phase: string | null
+    gave_up: boolean
+    queued_update: boolean
+    queue_error: string | null
+  }
 }
 
 export type MaintenanceStatus =
@@ -483,6 +629,8 @@ export type MaintenanceStatus =
       code: string
       /** Only with `gemini_maintenance_unavailable`; `null` = unreadable. */
       host_installed?: boolean | null
+      /** The service is away because a running sync is replacing it. */
+      host_syncing?: boolean
     }
 
 export const maintenanceQueryOptions = queryOptions({
@@ -528,10 +676,20 @@ export const maintenanceQueryOptions = queryOptions({
   retry: false,
   refetchInterval: (query) => {
     const status = query.state.data
-    return status?.available &&
-      (status.job?.status === 'running' ||
-        status.payload.state === 'unverified')
-      ? 1500
+    if (!status) return false
+    if (!status.available) return status.host_syncing ? 1500 : false
+    if (
+      status.job?.status === 'running' ||
+      status.payload.state === 'unverified' ||
+      geminiHostSyncBusy(status)
+    )
+      return 1500
+    // The control plane acts on these by itself, at most once a minute.
+    const sync = status.host_sync
+    return sync?.state === 'pending' ||
+      sync?.state === 'waiting_idle' ||
+      (sync?.state === 'failed' && !sync.gave_up)
+      ? 30_000
       : false
   },
   refetchIntervalInBackground: false,
@@ -549,10 +707,13 @@ export async function startMaintenance({
     method: 'POST',
     body: JSON.stringify(payload),
   })
+  // Host syncs are not in `job`, and neither is an update that waits for one.
+  const synced =
+    action === 'sync_host' ||
+    (action === 'update_native' && snapshot?.host_sync?.queued_update === true)
   if (
     snapshot?.available !== true ||
-    !snapshot.job ||
-    snapshot.job.action !== action
+    (!synced && snapshot.job?.action !== action)
   ) {
     throw new ApiError('维护接口未返回此操作的任务状态。', 502)
   }

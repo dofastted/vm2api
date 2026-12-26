@@ -1623,6 +1623,13 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    // Written by release.yml for tag builds only (Dockerfile `OFFICIAL_RELEASE`): a source, fork
+    // or edge build has another value or none and leaves the host to its operator.
+    deps.official_release = deps.control_plane_version.clone().filter(|version| {
+        std::fs::read_to_string(project_root.join("OFFICIAL_RELEASE")).is_ok_and(|built| {
+            built.trim() == format!("{}@v{version}", vm2_panel::handlers::release::GITHUB_REPO)
+        })
+    });
     deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
@@ -1894,8 +1901,8 @@ impl TargetResolver for DeferredTargets {
     }
 }
 
-/// Register all 4 Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
-/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`).
+/// Register the Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
+/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`, `gemini_host_sync`).
 pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs_mock: bool) {
     let monitor = plane.panel.attach_usage_probe();
     vm2_gemini_admin::background::register(

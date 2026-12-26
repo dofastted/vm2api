@@ -230,7 +230,8 @@ def test_agy_snapshot_checks_and_stat_cache():
         daemon.guard = threading.Lock()
         daemon.inspect_later = lambda: None
         daemon.service = SimpleNamespace(info=lambda: {})
-        daemon.bundle_version = daemon.control_plane_version = lambda: None
+        daemon.running_version = daemon.control_plane_version = lambda: None
+        daemon.sync_view = lambda info: None
         daemon.assess_sandbox = lambda *args, **kwargs: ("pass", None)
         daemon.payload_status = lambda pending: {
             "state": "installed" if daemon.current.exists() else "not_configured",

@@ -131,6 +131,9 @@ pub struct GeminiPanelDeps {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
+    /// The official release this process was built as; `None` for source, fork and
+    /// non-release builds, which never sync the host on their own.
+    pub official_release: Option<String>,
     /// The deployment's install directory as this process sees it, to tell whether a Google host
     /// was ever installed while the maintenance service cannot be reached.
     pub install_dir: Option<std::path::PathBuf>,
@@ -184,6 +187,7 @@ impl GeminiPanelDeps {
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
             control_plane_version: None,
+            official_release: None,
             install_dir: None,
             inventory_swr_ms: None,
             clock,
@@ -294,6 +298,7 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
+    pub(crate) host_sync: Arc<crate::gemini_host::host_sync::HostSync>,
 }
 
 impl GeminiPanel {
@@ -304,7 +309,14 @@ impl GeminiPanel {
 
     pub fn new(deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
+        let host_sync = Arc::new(crate::gemini_host::host_sync::HostSync::new(
+            Arc::clone(&deps.maintenance),
+            deps.official_release.clone(),
+            deps.control_plane_version.clone(),
+            clock.clone(),
+        ));
         Self {
+            host_sync,
             deps,
             last_good: LastGoodInventory::new(),
             env_locks: Mutex::new(HashMap::new()),
@@ -456,17 +468,27 @@ impl GeminiPanel {
         let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
         let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
         let maint = self.deps.maintenance.clone();
-        let mut answer = crate::gemini_host::maintenance::handle(
-            &req.method,
-            &req.path,
-            body,
-            self.deps.control_plane_version.as_deref(),
-            |op, body| {
-                let maint = Arc::clone(&maint);
-                async move { maint.call(op, body).await }
-            },
-        )
-        .await;
+        let synced = match &body {
+            Some(Ok(body)) => self.host_sync.intercept(body).await,
+            _ => None,
+        };
+        let mut answer = match synced {
+            Some(answer) => answer,
+            None => {
+                crate::gemini_host::maintenance::handle(
+                    &req.method,
+                    &req.path,
+                    body,
+                    self.deps.control_plane_version.as_deref(),
+                    |op, body| {
+                        let maint = Arc::clone(&maint);
+                        async move { maint.call(op, body).await }
+                    },
+                )
+                .await
+            }
+        };
+        self.host_sync.annotate(&mut answer.body);
         if let Some(dir) = &self.deps.install_dir {
             crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
         }

@@ -1499,7 +1499,16 @@ PY
 prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
   local state=/var/lib/vm2api-gemini config=/etc/vm2api/gemini-maintenance.json
-  local unit=/etc/systemd/system/vm2api-gemini-maintenance.service file bundle
+  local unit=/etc/systemd/system/vm2api-gemini-maintenance.service file
+  # Not local: the exit trap of this subshell needs them. Only the sync job tells failures
+  # apart (SYNC_EXIT_CODES in gemini-maintenance.py).
+  bundle="" sync_status=10
+  trap 'status=$?
+    if [ "$status" != 0 ]; then
+      # Keep whatever the configuration already points at.
+      if [ -n "$bundle" ] && ! grep -Fqs -- "$bundle" /etc/vm2api/gemini-maintenance.json; then rm -rf -- "$bundle"; fi
+      if [ "${COMMAND:-}" = sync-gemini-maintenance ]; then exit "$sync_status"; fi
+    fi' EXIT
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "Gemini 维护组件需要固定发行标签"; return 1; }
   command -v systemctl >/dev/null || { err "Gemini 维护组件需要 systemd"; return 1; }
   if ! command -v python3 >/dev/null; then
@@ -1520,15 +1529,6 @@ for path in (Path(sys.argv[1]), *Path(sys.argv[1]).parents):
         raise SystemExit("Gemini maintenance paths must be root-owned real directories")
 PY
   done
-  file="$state/maintenance.lock"
-  if [ ! -e "$file" ] && [ ! -L "$file" ]; then (umask 077; set -C; : > "$file") || return 1; fi
-  [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%a:%h' "$file")" = 0:600:1 ] || return 1
-  exec 9<>"$file" || return 1
-  flock -n 9 || { err "Gemini 正在维护或处理请求，请稍后重试"; return 1; }
-  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
-    err "Gemini 上次维护未完成；请先通过既有维护服务恢复，再更新维护组件"
-    return 1
-  fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     config/capacity-defaults.json scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
@@ -1651,6 +1651,30 @@ catalog = [{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]
 (bundle / 'catalog.json').write_text(json.dumps(catalog) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
+  printf '%s\n' "${tag#v}" > "$bundle/VERSION" && printf '%s\n' "$GITHUB_REPO" > "$bundle/REPOSITORY" || return 1
+  # Older releases have no --check.
+  if grep -Fq -- '"--check"' "$bundle/scripts/gemini-maintenance.py" &&
+    ! python3 -I "$bundle/scripts/gemini-maintenance.py" --config "$bundle/maintenance-config.json" --check; then
+    err "下载的 Gemini 维护组件无法在本机启动，未改动现有组件"
+    return 1
+  fi
+  sync -f "$bundle" || return 1
+
+  # Everything is downloaded and checked; only the replacement below needs the locks. The shared
+  # maintenance lock keeps other maintenance out without refusing requests, which take it shared
+  # too; the stage lock keeps a second installer out.
+  sync_status=11
+  for file in "$state/maintenance-stage.lock" "$state/maintenance.lock"; do
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then (umask 077; set -C; : > "$file") || return 1; fi
+    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%a:%h' "$file")" = 0:600:1 ] || return 1
+  done
+  exec 8<>"$state/maintenance-stage.lock" 9<>"$state/maintenance.lock" || return 1
+  flock -w 30 8 && flock -s -w 30 9 || { err "Gemini 正在维护，请稍后重试"; return 1; }
+  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
+    err "Gemini 上次维护未完成；请先通过既有维护服务恢复，再更新维护组件"
+    return 1
+  fi
+  sync_status=12
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
     if [ -e "$file" ] || [ -L "$file" ]; then
       [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%h' "$file")" = 0:1 ] || { err "拒绝覆盖不受信的维护文件"; return 1; }
@@ -1691,11 +1715,13 @@ PY
   [ ! -f "$root/scripts/gemini_host_apparmor.py" ] || install -m 644 "$root/scripts/gemini_host_apparmor.py" "$backup/apparmor.py" || return 1
   [ ! -f "$root/scripts/gemini_agy_patch.py" ] || install -m 644 "$root/scripts/gemini_agy_patch.py" "$backup/agy_patch.py" || return 1
   [ ! -f "$unit" ] || install -m 644 "$unit" "$backup/service" || return 1
-  if atomic_maintenance_file "$bundle/maintenance-config.json" "$config" 600 &&
-    atomic_maintenance_file "$bundle/scripts/gemini-maintenance.py" "$root/scripts/gemini-maintenance.py" 644 &&
+  # The configuration comes last: the daemon runs the bundle it names (run_configured_bundle), so
+  # until then a reboot still starts the previous release.
+  if atomic_maintenance_file "$bundle/scripts/gemini-maintenance.py" "$root/scripts/gemini-maintenance.py" 644 &&
     atomic_maintenance_file "$bundle/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_host_apparmor.py" 644 &&
     atomic_maintenance_file "$bundle/scripts/gemini_agy_patch.py" "$root/scripts/gemini_agy_patch.py" 644 &&
     atomic_maintenance_file "$bundle/deploy/gemini-maintenance.service.example" "$unit" 644 &&
+    atomic_maintenance_file "$bundle/maintenance-config.json" "$config" 600 &&
     systemctl daemon-reload && systemctl enable vm2api-gemini-maintenance.service && systemctl restart vm2api-gemini-maintenance.service; then
     ok "Gemini 维护服务已就绪，可在设置 → Gemini 维护 操作"
     return 0
@@ -1711,6 +1737,7 @@ PY
   if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
     systemctl restart vm2api-gemini-maintenance.service || warn "既有维护服务恢复失败，请检查 systemd 日志"
   fi
+  [ "$restored" = 1 ] || sync_status=13
   err "Gemini 维护组件更新失败；恢复状态=${restored}，备份目录=${backup}"
   return 1
 )
@@ -4002,7 +4029,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|sync-gemini-maintenance|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -4241,6 +4268,15 @@ case "$COMMAND" in
       exit 1
     fi
     prepare_gemini_host "$(normalize_tag "$(local_version)")" "$(install_mode)" required
+    ;;
+  # Run by the maintenance daemon as a systemd job; prepare-gemini is the manual way.
+  sync-gemini-maintenance)
+    need_root
+    if [ -e "${INSTALL_DIR}/.git" ]; then
+      err "源码安装请在宿主机更新源码后执行 prepare-gemini"
+      exit 10
+    fi
+    prepare_gemini_maintenance "$TARGET_VERSION" image
     ;;
   prepare-deps) need_root; require_cmds; ok "全部宿主基础、Docker 与 PostgreSQL 客户端依赖已就绪" ;;
   check) cmd_check ;;

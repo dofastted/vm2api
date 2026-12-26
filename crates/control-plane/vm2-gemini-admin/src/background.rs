@@ -825,7 +825,7 @@ struct StartupWarm {
     last_seen: Option<i64>,
 }
 
-/// Registers the four Gemini jobs. `crs_mock` = `KIN_CRS_MOCK=1` (no warm / checks / probe).
+/// Registers the Gemini jobs. `crs_mock` = `KIN_CRS_MOCK=1` (no warm / checks / probe).
 pub fn register(
     runner: &Arc<JobRunner>,
     bg: Background,
@@ -873,6 +873,21 @@ pub fn register(
                             "Gemini host inventory unavailable for model tests"
                         );
                     }
+                    Ok(JobOutcome::Done)
+                })
+            },
+        );
+    }
+    {
+        let sync = Arc::clone(&bg.panel.host_sync);
+        runner.register(
+            JobSpec::leader("gemini_host_sync", Duration::from_secs(60))
+                .initial_delay(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30)),
+            move |_ctx: JobCtx| -> JobFuture {
+                let sync = Arc::clone(&sync);
+                Box::pin(async move {
+                    sync.tick().await;
                     Ok(JobOutcome::Done)
                 })
             },
