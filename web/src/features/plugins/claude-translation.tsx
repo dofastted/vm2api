@@ -97,6 +97,7 @@ type Draft = {
   adaptive_prompt: boolean
   split_prompt: boolean
   translate_replies: boolean
+  final_only: boolean
   english_fallback: boolean
 } & Record<NumberField | BudgetField, string>
 
@@ -114,6 +115,7 @@ function toDraft(config: ClaudeTranslationConfig): Draft {
     adaptive_prompt: config.adaptive_prompt,
     split_prompt: config.split_prompt,
     translate_replies: config.translate_replies,
+    final_only: config.final_only ?? false,
     english_fallback: config.english_fallback,
     timeout_ms: String(config.timeout_ms),
     max_retries: String(config.max_retries),
@@ -139,6 +141,7 @@ function toPatch(draft: Draft): ClaudeTranslationPatch {
     adaptive_prompt: draft.adaptive_prompt,
     split_prompt: draft.split_prompt,
     translate_replies: draft.translate_replies,
+    final_only: draft.final_only,
     english_fallback: draft.english_fallback,
     timeout_ms: Number(draft.timeout_ms),
     max_retries: Number(draft.max_retries),
@@ -858,6 +861,24 @@ function TranslationSettings({ plugin }: { plugin: ClaudeTranslationPlugin }) {
                     checked={draft.translate_replies}
                     onCheckedChange={(translate_replies) =>
                       setDraft((d) => ({ ...d, translate_replies }))
+                    }
+                  />
+                </div>
+                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-0.5'>
+                    <Label htmlFor='claude-translation-final-only'>
+                      只翻译最终答复
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      跳过工具调用轮。英文照常输出，正常结束后一次翻译整轮正文。关闭时逐段翻译。
+                    </p>
+                  </div>
+                  <Switch
+                    id='claude-translation-final-only'
+                    disabled={!draft.translate_replies}
+                    checked={draft.final_only}
+                    onCheckedChange={(final_only) =>
+                      setDraft((d) => ({ ...d, final_only }))
                     }
                   />
                 </div>

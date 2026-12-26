@@ -614,6 +614,25 @@ describe('VM scheduling priority', () => {
       )
       expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
       expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const limits = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingEditor
+            vm={{
+              ...vm,
+              max_primary_sessions: 100,
+              max_primary_sessions_override: true,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      if (platform === 'openai') {
+        const input = limits.match(/<input[^>]*aria-label="主会话上限"[^>]*>/)
+        expect(input?.[0]).toContain('max="256"')
+        expect(input?.[0]).toContain('value="100"')
+      } else {
+        expect(limits).toMatch(/<select[^>]*aria-label="主会话上限"/)
+        expect(limits).not.toContain('<option value="21">')
+      }
     }
   )
 

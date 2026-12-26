@@ -129,7 +129,7 @@ curl -sS --noproxy '*' http://127.0.0.1:8787/health
 
 Docker 入口在覆盖共享二进制前加锁，控制面网关在整个进程生命周期持有同一把锁。`KIN_AUTO_SYNC_WRAP=1` 时，共享内核文件有变化才会在该实例开始监听后同步槽位，不向其他控制面发送 HTTP 请求。
 
-KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-worker`、`kin-kernel` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress` 等其它 helper 暴露进槽位 PATH。此后升级 worker/kernel **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
+KVM / Docker 槽位将宿主 `data/run/slot-guest-bin/`（仅含 `kin-kernel`、`kin-oauth-auth` 两个文件，**不会**挂载整个 `bin/`）只读挂进容器，避免单文件 bind mount 在升级替换二进制后仍粘旧 inode，也避免把 `kin-egress` 等其它 helper 暴露进槽位 PATH。此后升级 kernel / helper **不必重建槽位**；若容器仍是旧版单文件挂载创建的，须 **重建该槽位容器一次** 才能切换到 staging 目录挂载。
 槽位系统镜像优先 `docker pull ghcr.io/dofastted/kin-os-*`，拉不到时在建槽阶段用仓内 Dockerfile 兜底构建（启动不阻塞）。
 
 **新建槽位的闭源依赖**：`kin-computer` 只分发编译后二进制，不公开源码。它由 `deploy/payload.json` 固定大小与 SHA256，随 Release 和控制面镜像交付；镜像入口自动安装到 `bin/kin-computer`，无需额外挂载私有源码目录。源码直接运行前执行 `npm run fetch:payload`；默认读取仓库的 `bin/kin-computer`，也可用 `KIN_COMPUTER_BIN` 指定绝对路径。二进制为 linux amd64，按 Ubuntu 22.04 / GLIBC 2.35 构建，Debian 12 与 Ubuntu 24.04 可向上兼容；ARM64 控制面通过 QEMU 运行。Docker 与 KVM 槽默认生成 Linux PC 计算机（真实 DMI 档案），不依赖 Bash 或 Python 3；手动 `--os macos` 生成 macOS 人设时才需要两者（控制面镜像已安装）。缺失时面板建槽返回 HTTP 400 `computer_service_missing`，生成失败返回 `computer_create_failed`。已有容器启动不会重新发布身份或改写主机名。
@@ -270,7 +270,7 @@ location / {
 
 ## 不用 Docker 跑控制面
 
-受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-worker`/`kin-slot-gate` 为仍在使用的 Go 组件；`kin-egress` 现在是 Rust `kin-proxy`，沿用原文件名），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
+受支持的部署方式是 Docker 镜像（一键脚本或 Compose）。控制面不需要 Node；`kin-gateway` 单进程包含调度器。要在宿主机直接运行，需要自己编出 `bin/kin-gateway`、`bin/kin-proxy` 和 `web/dist`，再用 `npm run fetch:payload` 拉取 `bin/kin-*` 与 `share/`（其中 `kin-egress` 现在是 Rust `kin-proxy`，沿用原文件名），见 [BUILD.md](BUILD.md)。仓库不提供这种方式的 systemd 单元文件。
 
 ## 不停服升级（蓝绿）
 

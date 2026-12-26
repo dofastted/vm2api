@@ -1,50 +1,69 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { VIEW_TITLES } from '@/config/nav'
-import type { StatusTone } from '@/types/status'
-import { Check, Copy, RefreshCw, RotateCcw, X } from 'lucide-react'
-import { IconTelegram } from '@/assets/brand-icons'
+import { RefreshCw, RotateCcw } from 'lucide-react'
 import { api, cragDeviceApi, isApiError } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { PageHeader } from '@/components/page-header'
-import { StatusMark } from '@/components/status-mark'
-import { dateTime } from '@/features/vm/crag-runtime-counts'
-import {
-  describeCragOrderActivationFailure,
-  type CragOrderActivationRecovery,
-} from '@/features/vm/crag-subscription-errors'
+import { Main } from '@/components/layout/main'
 import type { CragHostStatus } from '@/features/vm/queries'
 import {
-  formatPlanDetails,
-  monthlyPrice,
-  planMonths,
+  BuyPanel,
+  buildBill,
+  defaultSku,
+  passFallbackName,
+  planName,
+} from './crag-buy-panel'
+import {
+  defaultCopy,
+  paymentLabels as methods,
+  productNames,
   termLabel,
   yuan,
   type CommerceRules,
+  type CopyKey,
   type CragPlan,
+  type PaymentMethod as Method,
   type Presentation,
 } from './crag-catalog'
 import {
   CragCommerce,
-  CragPaymentButtons,
-  paymentLabels as methods,
   quoteProblem,
   type CommerceSelection,
-  type PaymentMethod as Method,
 } from './crag-commerce'
-import { normalizeLayout, ordersSideClass } from './crag-layout'
-import { CragPlanPicker } from './crag-plan-picker'
-
-let atomicOrdersRevealHandler: (() => void) | null = null
-
-export function setAtomicOrdersRevealHandler(handler: (() => void) | null) {
-  atomicOrdersRevealHandler = handler
-}
+import { normalizeLayout } from './crag-layout'
+import {
+  OrderItem,
+  OrderLive,
+  SubscriptionTime,
+  type OrderActions,
+} from './crag-order-item'
+import {
+  automaticOrder,
+  countOrders,
+  isOrderId,
+  progressOrder,
+  watchedOrder,
+  type ApplicationFeedback,
+  type ShopOrder as Order,
+} from './crag-order-model'
+import {
+  cragShopSlotsQueryOptions,
+  type CragShopSlots,
+} from './crag-shop-slots'
+import {
+  StoreFolds,
+  StoreFrame,
+  StoreOrders,
+  StoreSideOrders,
+  ordersSummary,
+  type FoldId,
+  type OpenFolds,
+  type SlotsSummary,
+} from './crag-store-view'
 
 export { formatPlanDetails, termLabel } from './crag-catalog'
 export type { CragPlan, Presentation } from './crag-catalog'
@@ -57,6 +76,7 @@ export type ShopProduct = 'crag-v2' | 'craggemini'
 const catalogIntervalMs = 60_000
 const catalogTimeoutMs = 15_000
 const catalogFocusMinGapMs = 10_000
+const orderPollMs = 5_000
 const catalogCachePrefix = 'vm2api:crag-shop:catalog:v1:'
 type Catalog = {
   plans: CragPlan[]
@@ -133,46 +153,14 @@ function writeCachedCatalog(
 function defaultPlanSku(data: Catalog): string | undefined {
   const visiblePlans = data.plans.filter((plan) => plan.enabled !== false)
   if (!visiblePlans.length && !data.commerce) return undefined
-  return (
-    visiblePlans.find((plan) => plan.remaining !== 0)?.sku ??
-    (data.commerce && data.commerce.custom_enabled !== false
-      ? 'custom'
-      : visiblePlans[0]?.sku)
+  return defaultSku(
+    visiblePlans,
+    !!data.commerce && data.commerce.custom_enabled !== false,
+    normalizeLayout(data.presentation?.layout).featuredSku
   )
-}
-type Order = {
-  sku: string
-  term: CragPlan['term'] | null
-  months?: number
-  amount_minor: CragPlan['amount_minor'] | null
-  slot_limit: CragPlan['slot_limit'] | null
-  order_id: string
-  created_at: number
-  request_id?: string
-  expected_amount_minor?: number
-  payment_method: Method
-  status: 'reserved' | 'pending' | 'paid' | 'fulfilled' | 'cancelled'
-  cancelable?: boolean
-  activation?: {
-    state:
-      | 'manual'
-      | 'awaiting_fulfillment'
-      | 'activating'
-      | 'active'
-      | 'needs_attention'
-      | 'ready_to_apply'
-    vm_id?: string
-    error_code?: string
-    recovery?: CragOrderActivationRecovery
-    authority_request_id?: string
-  }
 }
 type Checkout = Order & { url?: string; data?: Record<string, string> }
 type OrderPage = { orders: Order[]; next_offset: number | null }
-type ApplicationFeedback = {
-  state: 'applying' | 'checking' | 'error' | 'unconfirmed' | 'success'
-  text: string
-}
 type Intent = CommerceSelection & {
   payment_method: Method
   request_id: string
@@ -187,58 +175,6 @@ type PendingPurchase = {
   amountLabel: string
   deliveryLabel: string
 }
-const orderSteps = [
-  { label: '建单', done: '已建单' },
-  { label: '付款', done: '已付款' },
-  { label: '发码', done: '可领取兑换码' },
-] as const
-const completedSteps: Record<Order['status'], number> = {
-  reserved: 0,
-  pending: 1,
-  paid: 2,
-  fulfilled: 3,
-  cancelled: 0,
-}
-const orderTones: Record<Order['status'], StatusTone> = {
-  reserved: { key: 'reserved', cls: 'none', text: '待确认订单' },
-  pending: { key: 'pending', cls: 'caution', text: '待支付' },
-  paid: { key: 'paid', cls: 'caution', text: '已付款，发码中' },
-  fulfilled: { key: 'fulfilled', cls: 'ok', text: '已发码' },
-  cancelled: { key: 'cancelled', cls: 'none', text: '已取消' },
-}
-const activationTones: Record<
-  NonNullable<Order['activation']>['state'],
-  StatusTone
-> = {
-  manual: { key: 'manual', cls: 'none', text: '手动激活' },
-  awaiting_fulfillment: {
-    key: 'awaiting_fulfillment',
-    cls: 'none',
-    text: '等待交付后自动激活',
-  },
-  activating: { key: 'activating', cls: 'caution', text: '正在自动激活' },
-  active: { key: 'active', cls: 'ok', text: '原订单已完成激活' },
-  needs_attention: { key: 'needs_attention', cls: 'bad', text: '激活待处理' },
-  ready_to_apply: {
-    key: 'ready_to_apply',
-    cls: 'caution',
-    text: '待应用到本机',
-  },
-}
-
-function automaticOrder(order: Order) {
-  return (
-    !!order.activation &&
-    (order.activation.state !== 'manual' || !!order.activation.vm_id)
-  )
-}
-
-export function SubscriptionTime({ seconds }: { seconds: number }) {
-  const date = new Date(seconds * 1000)
-  if (!Number.isFinite(date.getTime())) return <>—</>
-  return <time dateTime={date.toISOString()}>{dateTime.format(date)}</time>
-}
-
 export function hostRedemptionError(error: unknown) {
   switch (isApiError(error) ? error.code : undefined) {
     case 'crag_subscription_invalid_request':
@@ -352,102 +288,73 @@ function applicationError(
   return text
 }
 
-// Order ids are randomUUID v4, which is also what makes one usable as the buyer's own
-// proof when recovering an order: it cannot be guessed or enumerated.
-function isOrderId(value: string) {
-  return /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(
-    value
-  )
-}
-
 export function quotaLabel(value: number | 'unlimited' | null | undefined) {
   return value === 'unlimited' ? '不限' : (value ?? '待核对')
 }
 
-function OrderProgress({
-  status,
-  automatic,
-}: {
-  status: Order['status']
-  automatic: boolean
-}) {
-  const done = completedSteps[status]
-  return (
-    <ol aria-label='订单交付进度' className='grid grid-cols-3 gap-2 text-xs'>
-      {orderSteps.map((step, index) => (
-        <li
-          key={step.label}
-          aria-current={index === done ? 'step' : undefined}
-          className='min-w-0'
-        >
-          <span
-            aria-hidden='true'
-            className={`mb-1.5 block h-1 rounded-full ${index < done ? 'bg-primary' : index === done ? 'bg-primary/45' : 'bg-border'}`}
-          />
-          <span
-            className={index <= done ? 'font-medium' : 'text-muted-foreground'}
-          >
-            {index < done
-              ? automatic && index === 2
-                ? '已交付'
-                : step.done
-              : step.label}
-          </span>
-        </li>
-      ))}
-    </ol>
-  )
-}
-
-function planTerms(plan: Pick<Order, 'amount_minor' | 'slot_limit'>) {
-  if (plan.amount_minor === null || plan.slot_limit === null)
-    return '金额与额度待确认'
-  const { price, quota } = formatPlanDetails(plan.amount_minor, plan.slot_limit)
-  return `${price} · ${quota}`
-}
-
 export function CragDevicePurchasePage() {
-  return (
-    <div className='mx-auto max-w-7xl px-4 py-6 sm:px-6'>
-      <ShopOrders device owner='' isAdmin={false} overview={null} />
-    </div>
-  )
+  return <ShopOrders device owner='' isAdmin={false} />
 }
 
-export type OverviewContext = {
+export type ShopContext = {
   channels: readonly Method[]
   busy: boolean
+  orders: readonly Order[] | undefined
+  onUpdated: () => void
   onRenewOrder: (orderId: string, amountMinor: number, method: Method) => void
+  /** 滚回选购区，补买槽位时用。 */
+  onBuyMore: () => void
+  tool: ShopTool | undefined
+  /** 选中一个高级工具；折叠着时一并展开。 */
+  onTool: (tool: ShopTool) => void
+}
+
+export type ShopTool =
+  | 'renew'
+  | 'voucher'
+  | 'claim'
+  | 'migrate'
+  | 'device'
+  | 'unbind'
+  | 'status'
+  | 'reclaim'
+  | 'identity'
+
+export type ShopSlots = {
+  summary: SlotsSummary
+  /** 运行中的 cli-node 槽数量，用户勾选确认后才会切换。 */
+  switchable?: number
+  body: (ctx: ShopContext, focusSwitch: boolean) => ReactNode
 }
 
 export function ShopOrders({
   device = false,
   product = 'crag-v2',
   shopApiRoot,
-  renderProductTabs,
+  onProduct,
   onFulfilledActive,
-  extraAction,
   onApplyRenewal,
-  summary,
-  hostDeck,
+  alerts,
+  slots: slotsFor,
+  tools,
   isAdmin,
   host,
   owner,
-  overview,
 }: {
   device?: boolean
   product?: ShopProduct
   shopApiRoot?: string
-  renderProductTabs?: (content: ReactNode) => ReactNode
+  onProduct?: (product: ShopProduct) => void
   onFulfilledActive?: () => void
-  extraAction?: ReactNode
   onApplyRenewal?: (orderId: string) => Promise<void>
-  summary?: ((plans: CragPlan[]) => ReactNode) | ReactNode | null
-  hostDeck?: ((onUpdated: () => void) => ReactNode) | null
+  /** 只有异常时才出现，正常时返回 null。 */
+  alerts?: (ctx: ShopContext) => ReactNode
+  /** 折叠区收起时不读运行中的槽，参数为 undefined，摘要只用宿主数据。 */
+  slots?: (running?: CragShopSlots) => ShopSlots
+  tools?: (ctx: ShopContext) => ReactNode
   isAdmin: boolean
   host?: CragHostStatus
   owner: string
-  overview: ((onUpdated: () => void, ctx: OverviewContext) => ReactNode) | null
 }) {
   const isGemini = product === 'craggemini'
   const qc = useQueryClient()
@@ -498,6 +405,11 @@ export function ShopOrders({
     ok: boolean
   } | null>(null)
   const [cancelProblem, setCancelProblem] = useState('')
+  const [folds, setFolds] = useState<OpenFolds>({})
+  const [payMethod, setPayMethod] = useState<Method>()
+  const [dismissedOrder, setDismissedOrder] = useState<string>()
+  const [focusSwitch, setFocusSwitch] = useState(false)
+  const [tool, setTool] = useState<ShopTool>()
   const prevProduct = useRef(product)
   if (prevProduct.current !== product) {
     prevProduct.current = product
@@ -536,6 +448,17 @@ export function ShopOrders({
     refetchInterval: catalogIntervalMs,
     refetchIntervalInBackground: false,
   })
+  const slotsOpen = folds.slots === true
+  const runningSlots = useQuery({
+    ...cragShopSlotsQueryOptions(),
+    enabled: isAdmin && !isGemini && slotsOpen,
+  })
+  // 收起后不再轮询，缓存里的旧数字也不用。
+  const slots = slotsFor?.(
+    isAdmin && !isGemini && slotsOpen && !runningSlots.isError
+      ? runningSlots.data
+      : undefined
+  )
   const eligibleTargets =
     isAdmin && !targets.isError ? (targets.data?.targets ?? []) : []
   const targetAvailable =
@@ -751,6 +674,39 @@ export function ShopOrders({
     return () => controller.abort()
   }, [offset, request, revision, root])
 
+  const watchedId = watchedOrder(orders)
+  useEffect(() => {
+    if (!watchedId) return
+    const controller = new AbortController()
+    // 只更新这一单，不走整页刷新，免得按钮每隔几秒闪一次禁用。
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      void request<Order>(`${root}/orders/${encodeURIComponent(watchedId)}`, {
+        signal: controller.signal,
+      }).then(
+        (updated) => {
+          if (controller.signal.aborted || updated.order_id !== watchedId)
+            return
+          setOrders((prior) =>
+            prior?.map((item) =>
+              item.order_id === updated.order_id ? updated : item
+            )
+          )
+          if (updated.activation?.state === 'active') onFulfilledActive?.()
+        },
+        () => {
+          // 下一轮会再读；列表里仍是上次确认的状态。
+        }
+      )
+    }, orderPollMs)
+    return () => {
+      window.clearInterval(interval)
+      controller.abort()
+    }
+    // onFulfilledActive 每次渲染都是新函数，放进依赖会让计时器一直重来。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request, root, watchedId])
+
   function resolveActionProblem(error: unknown, fallback: string) {
     if (!isApiError(error)) return fallback
     const code = error.code
@@ -770,8 +726,14 @@ export function ShopOrders({
     )
       return quoteProblem(error)
     if (error.status === 401) return '登录已过期，请重新登录后查看历史订单。'
+    if (code === 'shop_claim_not_ready')
+      return '这笔订单还没有确认付款，请稍后刷新再试。'
+    if (code === 'shop_activation_not_pinned')
+      return '这是一笔兑换码订单，不需要重试。请领取兑换码后兑换到本机。'
+    if (code === 'shop_direct_credit_no_voucher')
+      return '这笔订单直接充入本机，没有单独的兑换码。'
     if (code === 'shop_activation_target_unavailable')
-      return '所选槽位暂不可用。请先核对历史订单，再刷新激活目标或选择仅领取兑换码。'
+      return '所选槽位暂不可用。请先核对历史订单，再刷新目标或改为不指定槽位。'
     if (code === 'shop_activation_disabled')
       return '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
     return /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
@@ -852,7 +814,7 @@ export function ShopOrders({
       if (updated.activation?.state !== 'active') return false
       feedback({
         state: 'success',
-        text: '订阅额度已加入此服务器。请在内核页选择槽位并启用 CRAG。',
+        text: '额度已加入这台服务器。请由管理员在面板里查看槽位并启用 CRAG。',
       })
       await qc.invalidateQueries({
         queryKey: ['crag-host-subscription'],
@@ -932,7 +894,7 @@ export function ShopOrders({
               ? '订单已交付，请在历史订单中应用到本机。'
               : automaticOrder(order)
                 ? '订单已交付，请查看原订单的激活状态。'
-                : '兑换码已就绪，请在原订单领取。'
+                : '订单已交付，额度由后台自动充入本机。'
           )
         else setNotice('当前无法打开收银台，请稍后从原订单重试。')
         if (intent.current?.request_id === input.request_id)
@@ -1005,20 +967,11 @@ export function ShopOrders({
         commerce.access_pass?.enabled === true ||
         canRenew))
   const canOrder = hasPurchaseOptions && channels.length > 0
-  const catalogMessage =
-    catalog.status === 'loading'
-      ? '正在查询套餐…'
-      : catalog.status === 'error'
-        ? '暂时无法确认可售套餐，请刷新套餐重试。仍可查看历史订单。'
-        : !hasPurchaseOptions
-          ? (presentation?.empty_plans_text ??
-            '暂无可购买的套餐，仍可查看历史订单。')
-          : !channels.length
-            ? (presentation?.unavailable_text ??
-              '当前未开放收款。可以选择和比较套餐，暂不能创建订单。')
-            : !commerce && !selectedPlan
-              ? '套餐已更新，请重新选择。'
-              : ''
+  const closed =
+    catalog.status === 'ready' && hasPurchaseOptions && !channels.length
+  const method =
+    payMethod && channels.includes(payMethod) ? payMethod : channels[0]
+
   function resolveOrderIntent(
     selection: CommerceSelection,
     paymentMethod: Method,
@@ -1051,7 +1004,7 @@ export function ShopOrders({
       last.activation_target?.vm_id === activation_target?.vm_id
     if (!same && activation_target && !targetAvailable) {
       setProblem(
-        '所选自动激活目标暂不可用。请先核对历史订单，再刷新激活目标或选择仅领取兑换码。'
+        '指定的槽位暂不可用。请先核对历史订单，再刷新目标或改为不指定槽位。'
       )
       return null
     }
@@ -1085,34 +1038,32 @@ export function ShopOrders({
   ) {
     const next = resolveOrderIntent(selection, paymentMethod, price)
     if (!next) return
-    const unitLabel = isGemini ? '授权名额' : '槽位'
     const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
-    const accessPassBonus = commerce?.access_pass?.bonus_slots ?? 2
-    const accessPassDays = commerce?.access_pass?.bonus_days ?? 30
+    const pass = commerce?.access_pass
+    const passGift = `送 ${pass?.bonus_slots ?? 0} 个槽位 ${pass?.bonus_days ?? 0} 天`
+    const passName = pass?.name || passFallbackName
     const planLabel =
       selection.sku === 'access_pass'
-        ? `${commerce?.access_pass?.name ?? 'CRAGGemini 一次性使用权'}（赠送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）`
-        : selection.sku === 'custom'
-          ? selection.include_access_pass
-            ? `一次性使用权（送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）+ 扩展 ${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月`
-            : `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
-          : selection.sku === 'renewal'
-            ? '续费当前套餐'
-            : matchedPlan
-              ? `${selection.include_access_pass ? '一次性使用权 + ' : ''}${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
-              : selection.sku
+        ? `${passName}（${passGift}）`
+        : `${selection.include_access_pass ? `${passName}（${passGift}）+ ` : ''}${
+            selection.sku === 'custom'
+              ? `自定义 ${selection.slots ?? '—'} 个槽位 · ${selection.months ?? '—'} 个月`
+              : selection.sku === 'renewal'
+                ? '续费当前套餐'
+                : matchedPlan
+                  ? `${planName(matchedPlan)} · ${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} 个槽位`
+                  : selection.sku
+          }`
     const resolvedAmount = price ?? matchedPlan?.amount_minor
     const amountLabel =
       resolvedAmount != null ? yuan(resolvedAmount) : '以收银台账单为准'
-    const deliveryLabel = isGemini
-      ? '充入当前 CRAGGemini 宿主机'
-      : device
-        ? '直接充入本机宿主机'
-        : selection.sku === 'renewal'
-          ? '延长当前宿主机订阅'
-          : targetVmId
-            ? `自动激活到 ${targetVmId}`
-            : '下单宿主机直充 / 领取兑换码'
+    const deliveryLabel = device
+      ? '付款后应用到本机'
+      : selection.sku === 'renewal'
+        ? '延长本机订阅'
+        : targetVmId && !isGemini
+          ? `激活到 ${targetVmId}`
+          : '直接充入本机，自动激活并匹配'
     setPendingPurchase({
       selection,
       paymentMethod,
@@ -1192,49 +1143,105 @@ export function ShopOrders({
     }
   }
 
-  function showSection(id: string) {
-    if (id === 'crag-atomic-orders') atomicOrdersRevealHandler?.()
-    const section = document.getElementById(id)
-    section?.focus({ preventScroll: true })
-    section?.scrollIntoView({ block: 'start' })
+  async function retryOrder(order: Order) {
+    await run(async () => {
+      const updated = await request<Order>(
+        `${root}/orders/${encodeURIComponent(order.order_id)}/retry-activation`,
+        { method: 'POST', body: '{}' }
+      )
+      if (updated.order_id !== order.order_id) throw new Error('order mismatch')
+      setOrders((prior) =>
+        prior?.map((item) =>
+          item.order_id === updated.order_id ? updated : item
+        )
+      )
+      // 接口返回 200 不代表成功，以返回的 activation 为准。
+      const state = updated.activation?.state
+      if (state === 'active') {
+        onFulfilledActive?.()
+        setNotice('额度已到账，后台会自动匹配在用的槽位。')
+      } else if (state === 'needs_attention' || updated.activation?.error_code)
+        setProblem('这次仍没有成功，原因见这笔订单。付款和订单都已保留。')
+      else setNotice('已重新安排，后台会继续处理，不用停留在此页。')
+      refresh((n) => n + 1)
+    }, '没有收到重试结果，请刷新订单后再试，不要重复购买。')
+  }
+
+  async function claimOrder(order: Order) {
+    await run(async () => {
+      setClaim(undefined)
+      setCopiedVoucher(null)
+      // `request`, not `api`: on the device page there is no panel session, so `api`
+      // would reject this locally with a 401 before it was ever sent.
+      const code = await request<{ order_id: string; redemption_code: string }>(
+        `${root}/orders/${encodeURIComponent(order.order_id)}/claim`,
+        { method: 'POST', body: '{}' }
+      )
+      if (code.order_id !== order.order_id) throw new Error('order mismatch')
+      setClaim(code)
+    }, '暂时无法领取，请刷新订单后重试。')
+  }
+
+  async function copyClaim(order: Order) {
+    let ok = true
+    try {
+      await navigator.clipboard.writeText(claim?.redemption_code ?? '')
+    } catch {
+      ok = false
+    }
+    setCopiedVoucher({ orderId: order.order_id, ok })
+  }
+
+  async function applyRenewalOrder(order: Order) {
+    await run(async () => {
+      if (!onApplyRenewal) return
+      await onApplyRenewal(order.order_id)
+      setApplied((prior) => [...prior, order.order_id])
+      setNotice('续费已应用到本机。')
+    }, '暂未确认续费，请刷新本机订阅后重试同一笔订单。')
+  }
+
+  function toggleFold(id: FoldId) {
+    setFolds((prior) => ({ ...prior, [id]: !prior[id] }))
+  }
+
+  function openFold(id: FoldId) {
+    setFolds((prior) => ({ ...prior, [id]: true }))
+    scrollToSection(`crag-${id}`)
   }
 
   const deliveryOptions =
     isAdmin && !isGemini ? (
-      <details className='rounded-md border px-3 text-sm'>
-        <summary className='cursor-pointer py-2 font-medium'>
-          自动激活（新订单）
-          <span className='ms-2 font-normal text-muted-foreground'>
-            {targetVmId || '未启用，仅领取兑换码'}
-          </span>
-        </summary>
-        <div className='flex flex-wrap items-end gap-2 pb-3'>
-          <label
-            htmlFor='crag-activation-target'
-            className='grid min-w-0 flex-1 gap-1'
-          >
-            交付目标
-            <select
-              id='crag-activation-target'
-              className='min-h-11 min-w-0 rounded-md border bg-background px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-              value={targetVmId}
-              disabled={busy}
-              onChange={(event) => setTargetVmId(event.target.value)}
-            >
-              <option value=''>仅领取兑换码（不自动激活）</option>
-              {targetVmId &&
-              !eligibleTargets.some((target) => target.vm_id === targetVmId) ? (
-                <option value={targetVmId} disabled>
-                  所选目标暂不可用：{targetVmId}
-                </option>
-              ) : null}
-              {eligibleTargets.map((target) => (
-                <option key={target.vm_id} value={target.vm_id}>
-                  自动激活到 {target.vm_id}
-                </option>
-              ))}
-            </select>
+      <section className='min-w-0 space-y-2 text-sm'>
+        <h3 className='text-sm font-semibold'>指定槽位（可选）</h3>
+        <p className='text-[13px] text-muted-foreground'>
+          不指定时，额度直接充入本机，并按运行时间自动匹配缺许可的 CRAG
+          槽。只有要固定给某一个槽时才需要选。
+        </p>
+        <div className='flex flex-wrap items-center gap-2'>
+          <label htmlFor='crag-activation-target' className='sr-only'>
+            指定槽位
           </label>
+          <select
+            id='crag-activation-target'
+            className='min-h-10 max-w-full min-w-56 rounded-md border bg-background px-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring pointer-coarse:min-h-11'
+            value={targetVmId}
+            disabled={busy}
+            onChange={(event) => setTargetVmId(event.target.value)}
+          >
+            <option value=''>不指定，自动匹配</option>
+            {targetVmId &&
+            !eligibleTargets.some((target) => target.vm_id === targetVmId) ? (
+              <option value={targetVmId} disabled>
+                所选目标暂不可用：{targetVmId}
+              </option>
+            ) : null}
+            {eligibleTargets.map((target) => (
+              <option key={target.vm_id} value={target.vm_id}>
+                激活到 {target.vm_id}
+              </option>
+            ))}
+          </select>
           <Button
             type='button'
             variant='ghost'
@@ -1243,44 +1250,441 @@ export function ShopOrders({
             loading={targets.isFetching}
             onClick={() => void targets.refetch()}
           >
-            <RefreshCw className='size-3.5' aria-hidden='true' />
-            刷新激活目标
+            <RefreshCw aria-hidden='true' />
+            刷新目标
           </Button>
-          <p role='status' className='basis-full text-muted-foreground'>
+          <span role='status' className='text-[13px] text-muted-foreground'>
             {targets.isError
-              ? '未能读取目标，可刷新或改为仅领码。'
+              ? '没有读到可选槽位，可以刷新或不指定。'
               : targets.isFetching
-                ? '正在查询目标…'
-                : !eligibleTargets.length
-                  ? '暂无可用目标，可先领码。'
-                  : '交付后自动兑换绑定，不改内核选择。'}
-          </p>
+                ? '正在查询…'
+                : eligibleTargets.length
+                  ? ''
+                  : '现在没有可指定的槽位。'}
+          </span>
         </div>
-      </details>
+      </section>
     ) : null
 
-  const resolvedSummary =
-    typeof summary === 'function' ? summary(allPlans) : summary
-  const content = (
-    <div className='grid min-w-0 gap-4'>
-      {resolvedSummary}
-      {hostDeck?.(() => refresh((n) => n + 1))}
-      {problem ? (
-        <p
-          role='alert'
-          className='rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2 text-xs text-destructive'
-        >
-          {problem}
-        </p>
-      ) : null}
-      {notice ? (
-        <p
+  const copy = (key: CopyKey) =>
+    device && key === 'title'
+      ? `免登录购买 ${productNames[product]}`
+      : device && key === 'description'
+        ? '付款后应用到本机。请用同一个浏览器查看订单，付款前后不要清除 Cookie。'
+        : presentation?.[key] || defaultCopy(key, product)
+  const pageTitle = copy('title')
+  useEffect(() => {
+    if (typeof document !== 'undefined')
+      document.title = `${pageTitle} · vm2api`
+  }, [pageTitle])
+
+  const ctx: ShopContext = {
+    channels,
+    busy,
+    orders,
+    onUpdated: () => refresh((n) => n + 1),
+    onRenewOrder: (orderId, amountMinor, channel) =>
+      void createOrder(
+        { sku: 'renewal', renew_order_id: orderId },
+        channel,
+        amountMinor
+      ),
+    onBuyMore: () => scrollToSection('crag-buy'),
+    tool,
+    onTool: (next) => {
+      setTool(next)
+      setFolds((prior) => ({
+        ...prior,
+        [ordersSide ? 'tools' : 'orders']: true,
+      }))
+      scrollToSection('crag-tool')
+    },
+  }
+  const orderActions: OrderActions = {
+    onRetry: (order) => void retryOrder(order),
+    onApply: (order, checkOnly) => void applyDeviceOrder(order, checkOnly),
+  }
+  const current = progressOrder(orders, dismissedOrder)
+  const live = current ? (
+    <OrderLive
+      order={current}
+      product={product}
+      device={device}
+      isAdmin={isAdmin}
+      disabled={busy}
+      missing={slots?.summary.missing ?? undefined}
+      feedback={applications[current.order_id]}
+      actions={orderActions}
+      onDismiss={() => setDismissedOrder(current.order_id)}
+      onBuyMore={ctx.onBuyMore}
+    />
+  ) : null
+
+  const ordersBody = () => (
+    <StoreOrders
+      copy={copy}
+      empty={!!orders && !orders.length && !device}
+      actions={
+        <div className='flex flex-wrap items-center gap-1'>
+          {device ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy}
+              onClick={() => {
+                setRecoverId('')
+                setRecoverProblem('')
+                setRecoverOpen(true)
+              }}
+            >
+              <RotateCcw aria-hidden='true' />
+              找回订单
+            </Button>
+          ) : null}
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            disabled={busy}
+            loading={loading}
+            onClick={() => refresh((n) => n + 1)}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新订单
+          </Button>
+        </div>
+      }
+    >
+      {loading && !orders && !ordersFailed ? (
+        <div
           role='status'
-          className='rounded-lg border border-border/70 bg-muted/30 px-3.5 py-2 text-xs text-muted-foreground'
+          aria-busy='true'
+          aria-label='正在读取历史订单'
+          className='space-y-2'
         >
-          {notice}
+          <Skeleton aria-hidden='true' className='h-14 w-full' />
+          <Skeleton aria-hidden='true' className='h-14 w-full' />
+        </div>
+      ) : null}
+      {ordersFailed ? (
+        <p role='alert' className='text-sm text-destructive'>
+          {ordersProblem || '暂时无法读取历史订单，请刷新重试。'}
         </p>
       ) : null}
+      {staleOrders.length ? (
+        <p className='text-sm text-muted-foreground'>
+          部分订单暂未同步，显示上次确认的状态。付款后请先刷新，不要重复支付。
+        </p>
+      ) : null}
+      {device && orders && !orders.length ? (
+        <p className='text-sm text-muted-foreground'>
+          这个浏览器没有订单记录。免登录订单按浏览器保存，换浏览器或清过 Cookie
+          后这里就是空的——用下单时的订单号点「找回订单」即可取回，已付款的订单不会丢。
+        </p>
+      ) : null}
+      {activeOrders?.length ? (
+        <ul className='divide-y rounded-lg border'>
+          {activeOrders.map((order) => (
+            <OrderItem
+              key={order.order_id}
+              order={order}
+              device={device}
+              isAdmin={isAdmin}
+              disabled={busy}
+              loading={loading}
+              stale={staleOrders.includes(order.order_id)}
+              feedback={applications[order.order_id]}
+              claimed={
+                claim?.order_id === order.order_id
+                  ? claim.redemption_code
+                  : undefined
+              }
+              copied={
+                copiedVoucher?.orderId === order.order_id
+                  ? copiedVoucher
+                  : undefined
+              }
+              renewalApplied={applied.includes(order.order_id)}
+              canApplyRenewal={!!onApplyRenewal}
+              actions={orderActions}
+              onResume={continueOrder}
+              onCancel={(target) => {
+                setCancelProblem('')
+                setCancelTarget(target)
+              }}
+              onClaim={(target) => void claimOrder(target)}
+              onCopyClaim={(target) => void copyClaim(target)}
+              onApplyRenewal={(target) => void applyRenewalOrder(target)}
+            />
+          ))}
+        </ul>
+      ) : null}
+      {closedOrders?.length ? (
+        <details className='rounded-lg border px-3.5 text-sm'>
+          <summary className='cursor-pointer py-2.5 text-muted-foreground'>
+            显示 {closedOrders.length} 笔已关闭订单
+          </summary>
+          <ul className='divide-y border-t text-muted-foreground'>
+            {closedOrders.map((order) => (
+              <li
+                key={order.order_id}
+                className='flex flex-wrap items-center gap-x-2 gap-y-1 py-2 text-xs'
+              >
+                <span className='font-medium'>
+                  {termLabel(order.term, order.sku, order.months)}
+                </span>
+                <span>· {methods[order.payment_method]}</span>
+                <span>
+                  · 下单 <SubscriptionTime seconds={order.created_at} />
+                </span>
+                <span>· 已取消</span>
+                <span className='w-full break-all'>
+                  订单号 {order.order_id}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {offset > 0 || typeof nextOffset === 'number' ? (
+        <div className='flex justify-end gap-2'>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={loading || busy || offset === 0}
+            onClick={() => setOffset(0)}
+          >
+            回到最新订单
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={loading || busy || typeof nextOffset !== 'number'}
+            onClick={() => {
+              if (typeof nextOffset === 'number') setOffset(nextOffset)
+            }}
+          >
+            查看更早订单
+          </Button>
+        </div>
+      ) : null}
+      {device ? (
+        <p className='text-[13px] text-muted-foreground'>
+          换机器：先在已交付的订单上「导出迁移凭据」，再到新机器面板的「高级工具
+          → 整机迁移」里粘贴，剩余时间不变。
+        </p>
+      ) : null}
+    </StoreOrders>
+  )
+  const orderSection = {
+    summary: ordersFailed ? (
+      <span className='text-destructive'>没有读到订单，展开后可以重试</span>
+    ) : (
+      ordersSummary(orders && countOrders(orders))
+    ),
+    // 有槽位摘要时进度跟着槽位走，免登录页没有槽位摘要，跟着订单走。
+    live: slots ? null : live,
+    body: ordersBody,
+  }
+  const side = ordersSide ? (
+    <StoreSideOrders open={folds} onToggle={toggleFold} orders={orderSection} />
+  ) : undefined
+
+  const buy =
+    catalog.status === 'loading' ? (
+      <div
+        role='status'
+        aria-busy='true'
+        aria-label='正在加载订阅套餐'
+        className='grid gap-2 rounded-xl border bg-card p-4 sm:grid-cols-2'
+      >
+        {[0, 1, 2, 3].map((key) => (
+          <Skeleton key={key} aria-hidden='true' className='h-20 w-full' />
+        ))}
+      </div>
+    ) : catalog.status === 'error' ? (
+      <div
+        role='alert'
+        className='grid justify-items-start gap-2 rounded-xl border bg-card p-4 text-sm'
+      >
+        <p>暂时读不到可售套餐。已有订阅不受影响，订单仍可以查看。</p>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => {
+            setCatalog({ status: 'loading' })
+            refreshCatalog.current?.(true)
+          }}
+        >
+          <RefreshCw aria-hidden='true' />
+          刷新套餐
+        </Button>
+      </div>
+    ) : commerce && hasPurchaseOptions ? (
+      <CragCommerce
+        // 单价和上下限按产品分开，换产品时槽位数、月数和优惠码都要重来。
+        key={product}
+        rules={commerce}
+        plans={plans}
+        sku={commerceSku}
+        onSelect={setPlanSku}
+        allowRenewal={canRenew}
+        enabled={canOrder}
+        busy={busy}
+        initialQuoteKey={revision + catalogRevision}
+        catalogKey={JSON.stringify(catalog.data)}
+        copy={copy}
+        device={device}
+        quoteEndpoint={`${root}/quote`}
+        accessPassEndpoint={
+          !device && isGemini ? `${root}/access-pass` : undefined
+        }
+        paymentMethods={channels}
+        method={method}
+        onMethod={setPayMethod}
+        deliveryOptions={deliveryOptions}
+        layout={layout}
+        detailOpen={folds.detail === true}
+        onToggle={toggleFold}
+        side={side}
+        onOrder={(selection, price, channel) =>
+          requestPurchaseConfirm(selection, channel, price)
+        }
+      />
+    ) : (
+      <BuyPanel
+        copy={copy}
+        plans={plans}
+        layout={layout}
+        sku={selectedPlan?.sku}
+        onSelect={setPlanSku}
+        pass='none'
+        custom={{ slots: '1', months: '1' }}
+        bill={buildBill({
+          sku: selectedPlan?.sku ?? '',
+          plans,
+          slots: null,
+          months: null,
+          includePass: false,
+        })}
+        status={
+          plans.length && !selectedPlan ? (
+            <p role='status' className='text-[13px] text-muted-foreground'>
+              套餐已更新，请重新选择。
+            </p>
+          ) : null
+        }
+        pay={{
+          methods: channels,
+          method,
+          onMethod: setPayMethod,
+          disabled:
+            busy ||
+            !canOrder ||
+            !method ||
+            !selectedPlan ||
+            selectedPlan.remaining === 0,
+          busy,
+          closedText: canOrder ? undefined : '暂不可下单',
+          onPay: () => {
+            if (!method || !selectedPlan || selectedPlan.remaining === 0) return
+            requestPurchaseConfirm({ sku: selectedPlan.sku }, method)
+          },
+        }}
+        disabled={busy}
+        detailOpen={folds.detail === true}
+        onToggle={toggleFold}
+        detailExtra={deliveryOptions}
+        side={side}
+      />
+    )
+
+  return (
+    <Main>
+      <StoreFrame
+        product={product}
+        products={device ? ['crag-v2'] : ['crag-v2', 'craggemini']}
+        onProduct={onProduct}
+        productExtra={
+          device ? (
+            <Link
+              to='/crag-subscription'
+              search={{ product: 'craggemini' }}
+              className='flex min-h-14 min-w-0 flex-wrap content-center items-baseline gap-x-3.5 rounded-xl border-[1.5px] border-dashed px-4 py-2 outline-none hover:border-foreground/40 focus-visible:ring-[3px] focus-visible:ring-ring/50'
+            >
+              <strong className='text-lg leading-snug font-semibold tracking-tight max-sm:basis-full'>
+                {productNames.craggemini}
+              </strong>
+              <span className='text-sm text-muted-foreground'>
+                登录面板后购买
+              </span>
+            </Link>
+          ) : null
+        }
+        copy={copy}
+        closed={closed}
+        notice={
+          <>
+            {alerts?.(ctx)}
+            {problem ? (
+              <p
+                role='alert'
+                className='rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2 text-sm text-destructive'
+              >
+                {problem}
+              </p>
+            ) : null}
+            {notice ? (
+              <p
+                role='status'
+                className='rounded-lg border bg-muted/40 px-3.5 py-2 text-sm'
+              >
+                {notice}
+              </p>
+            ) : null}
+          </>
+        }
+        buy={buy}
+        folds={
+          <StoreFolds
+            product={product}
+            device={device}
+            ordersSide={ordersSide}
+            open={folds}
+            onToggle={toggleFold}
+            slots={
+              slots && {
+                summary: slots.summary,
+                switchable: slots.switchable,
+                live,
+                onSwitch: () => {
+                  setFocusSwitch(true)
+                  openFold('slots')
+                },
+                body: () => slots.body(ctx, focusSwitch),
+              }
+            }
+            orders={orderSection}
+            tools={tools && { body: () => tools(ctx) }}
+          />
+        }
+        footer={
+          <>
+            {isGemini ? null : (
+              <Link
+                to={device ? '/login' : '/crag-purchase'}
+                className='inline-flex min-h-8 items-center rounded-md outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 pointer-coarse:min-h-11'
+              >
+                {device ? '登录控制台' : '免登录购买到本机'}
+              </Link>
+            )}
+          </>
+        }
+      />
       <ConfirmDialog
         open={!!cancelTarget}
         onOpenChange={(open) => {
@@ -1387,12 +1791,10 @@ export function ShopOrders({
         desc={
           pendingPurchase ? (
             <div className='space-y-3 text-sm'>
-              <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 rounded-md border bg-muted/30 p-3 text-xs tabular-nums'>
-                <dt className='text-muted-foreground'>订阅产品</dt>
-                <dd className='font-medium'>
-                  {isGemini ? 'CRAGGemini' : 'Claude CRAG'}
-                </dd>
-                <dt className='text-muted-foreground'>购买方案</dt>
+              <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 rounded-md border bg-muted/30 p-3 text-sm tabular-nums'>
+                <dt className='text-muted-foreground'>产品</dt>
+                <dd className='font-medium'>{productNames[product]}</dd>
+                <dt className='text-muted-foreground'>方案</dt>
                 <dd>{pendingPurchase.planLabel}</dd>
                 {pendingPurchase.selection.coupon ? (
                   <>
@@ -1402,15 +1804,15 @@ export function ShopOrders({
                     </dd>
                   </>
                 ) : null}
-                <dt className='text-muted-foreground'>交付方式</dt>
+                <dt className='text-muted-foreground'>到账方式</dt>
                 <dd>{pendingPurchase.deliveryLabel}</dd>
                 <dt className='text-muted-foreground'>支付方式</dt>
                 <dd>{methods[pendingPurchase.paymentMethod]}</dd>
-                <dt className='text-muted-foreground'>应付金额</dt>
+                <dt className='text-muted-foreground'>应付</dt>
                 <dd className='font-semibold'>{pendingPurchase.amountLabel}</dd>
               </dl>
-              <p className='text-xs text-muted-foreground'>
-                点击确认后将生成支付账单并跳转至收银台。若未跳转或未能确认下单结果，请先查看历史订单或重试原订单，不要重复付款。
+              <p className='text-[13px] text-muted-foreground'>
+                确认后跳转到收银台。如果没有跳转，请先查看订单或从原订单继续支付，不要重复付款。
               </p>
             </div>
           ) : (
@@ -1418,764 +1820,16 @@ export function ShopOrders({
           )
         }
       />
-      <div className='grid min-w-0 gap-4'>
-        <section
-          aria-label={presentation?.plans_title ?? '订阅套餐'}
-          className='min-w-0 space-y-3.5 rounded-xl border bg-card p-3.5 sm:p-4'
-        >
-          <header className='flex flex-wrap items-center justify-between gap-2 border-b pb-2.5'>
-            <div className='min-w-0'>
-              <h2 className='text-sm font-semibold'>
-                {presentation?.plans_title ?? '购买订阅'}
-              </h2>
-              <p className='mt-0.5 text-xs text-muted-foreground'>
-                选择套餐后点付款方式，核对确认后前往收银台。
-              </p>
-            </div>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              className='h-7 text-xs'
-              disabled={busy}
-              loading={catalog.status === 'loading'}
-              onClick={() => refreshCatalog.current?.(true)}
-            >
-              <RefreshCw className='size-3.5' aria-hidden='true' />
-              刷新套餐
-            </Button>
-          </header>
-          <div
-            role='status'
-            className='text-sm text-muted-foreground empty:sr-only'
-          >
-            {catalogMessage}
-          </div>
-          {catalog.status === 'loading' ? (
-            <div
-              role='status'
-              aria-busy='true'
-              aria-label='正在加载订阅套餐'
-              className='grid gap-3 sm:grid-cols-2 lg:grid-cols-3'
-            >
-              <Skeleton aria-hidden='true' className='h-24 w-full' />
-              <Skeleton aria-hidden='true' className='h-24 w-full' />
-              <Skeleton aria-hidden='true' className='h-24 w-full' />
-            </div>
-          ) : null}
-          {plans.length > 0 && !commerce ? (
-            <CragPlanPicker
-              plans={plans.map((plan) => ({
-                sku: plan.sku,
-                term: termLabel(plan.term, plan.sku, plan.months),
-                name: plan.name,
-                description: plan.description,
-                remaining: plan.remaining,
-                renewable: plan.renewable,
-                product: plan.product,
-                stackable: plan.stackable,
-                monthly: monthlyPrice(
-                  plan.amount_minor,
-                  planMonths(plan.term, plan.months)
-                ),
-                ...formatPlanDetails(plan.amount_minor, plan.slot_limit),
-              }))}
-              selectedSku={selectedPlan?.sku}
-              onSelect={setPlanSku}
-              disabled={busy}
-              layout={layout}
-            />
-          ) : null}
-          {!commerce ? deliveryOptions : null}
-          {canOrder && !commerce ? (
-            <CragPaymentButtons
-              channels={channels}
-              disabled={busy || !selectedPlan || selectedPlan.remaining === 0}
-              onPay={(channel) => {
-                if (!selectedPlan || selectedPlan.remaining === 0) return
-                requestPurchaseConfirm({ sku: selectedPlan.sku }, channel)
-              }}
-            />
-          ) : null}
-          {commerce && hasPurchaseOptions ? (
-            <CragCommerce
-              rules={commerce}
-              plans={plans}
-              sku={commerceSku}
-              onSelect={setPlanSku}
-              allowRenewal={canRenew}
-              enabled={canOrder}
-              busy={busy}
-              initialQuoteKey={revision + catalogRevision}
-              catalogKey={
-                catalog.status === 'ready'
-                  ? JSON.stringify(catalog.data)
-                  : undefined
-              }
-              customTitle={presentation?.custom_title}
-              device={device}
-              quoteEndpoint={`${root}/quote`}
-              accessPassEndpoint={
-                !device && isGemini ? `${root}/access-pass` : undefined
-              }
-              paymentMethods={channels}
-              deliveryOptions={deliveryOptions}
-              layout={layout}
-              onOrder={(selection, price, channel) =>
-                requestPurchaseConfirm(selection, channel, price)
-              }
-            />
-          ) : null}
-          {plans.length > 0 && !canOrder && !commerce ? (
-            <Button type='button' disabled>
-              暂不可下单
-            </Button>
-          ) : null}
-        </section>
-        <div
-          className={`grid min-w-0 items-start gap-4 max-md:grid-cols-[minmax(0,1fr)] ${ordersSide ? ordersSideClass : ''}`}
-        >
-          <section
-            aria-label={presentation?.orders_title ?? '历史订单'}
-            id='crag-order-history'
-            tabIndex={-1}
-            className='min-w-0 scroll-mt-20 space-y-3 rounded-xl border bg-card p-3.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring sm:p-4'
-          >
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <h2 className='text-sm font-semibold'>
-                {presentation?.orders_title ?? '历史订单'}
-              </h2>
-              <div className='flex min-w-0 flex-wrap items-center gap-1'>
-                {isAdmin && !device ? (
-                  <Button
-                    size='sm'
-                    variant='ghost'
-                    className='h-7 text-xs'
-                    onClick={() => showSection('crag-atomic-orders')}
-                  >
-                    查看原子订单与续费
-                  </Button>
-                ) : null}
-                {device ? (
-                  <Button
-                    size='sm'
-                    variant='ghost'
-                    className='h-7 text-xs'
-                    disabled={busy}
-                    onClick={() => {
-                      setRecoverId('')
-                      setRecoverProblem('')
-                      setRecoverOpen(true)
-                    }}
-                  >
-                    <RotateCcw className='size-3.5' aria-hidden='true' />
-                    找回订单
-                  </Button>
-                ) : null}
-                <Button
-                  size='sm'
-                  variant='ghost'
-                  className='h-7 text-xs'
-                  disabled={busy}
-                  loading={loading}
-                  onClick={() => refresh((n) => n + 1)}
-                >
-                  <RefreshCw className='size-3.5' aria-hidden='true' />
-                  刷新订单
-                </Button>
-              </div>
-            </div>
-            {loading && !orders && !ordersFailed ? (
-              <div
-                role='status'
-                aria-busy='true'
-                aria-label='正在读取历史订单'
-                className='space-y-2'
-              >
-                <Skeleton aria-hidden='true' className='h-14 w-full' />
-                <Skeleton aria-hidden='true' className='h-14 w-full' />
-              </div>
-            ) : null}
-            {ordersFailed ? (
-              <p role='alert' className='text-sm text-destructive'>
-                {ordersProblem || '暂时无法读取历史订单，请刷新重试。'}
-              </p>
-            ) : null}
-            {staleOrders.length ? (
-              <p className='text-sm text-muted-foreground'>
-                部分订单暂未同步，显示上次确认的状态。付款后请先刷新，不要重复支付。
-              </p>
-            ) : null}
-            {activeOrders?.length === 0 ? (
-              <p className='text-sm text-muted-foreground'>
-                {closedOrders?.length
-                  ? '没有进行中的订单。已关闭的订单在下方。'
-                  : device
-                    ? '这个浏览器没有订单记录。免登录订单按浏览器保存，换浏览器或清过 Cookie 后这里就是空的——用下单时的订单号点「找回订单」即可取回，已付款的订单不会丢。'
-                    : (presentation?.empty_orders_text ??
-                      '还没有订阅订单。下单后可以在这里查看支付和激活状态。')}
-              </p>
-            ) : null}
-            {activeOrders?.length ? (
-              <ul className='divide-y rounded-md border'>
-                {activeOrders.map((order) => (
-                  <li
-                    key={order.order_id}
-                    className='space-y-3 px-4 py-4 text-sm'
-                  >
-                    <div className='flex flex-wrap items-center justify-between gap-2'>
-                      <div className='min-w-0'>
-                        <div className='flex flex-wrap items-center gap-2'>
-                          <p className='font-semibold'>
-                            {termLabel(order.term, order.sku, order.months)} ·{' '}
-                            {planTerms(order)}
-                          </p>
-                          <StatusMark
-                            tone={orderTones[order.status]}
-                            variant='pill'
-                          />
-                        </div>
-                        <p className='mt-1 text-xs text-muted-foreground'>
-                          {methods[order.payment_method]} · 下单{' '}
-                          <SubscriptionTime seconds={order.created_at} />
-                        </p>
-                        <p className='mt-1 text-xs break-all text-muted-foreground'>
-                          订单号 {order.order_id}
-                        </p>
-                      </div>
-                      {order.cancelable ? (
-                        <Button
-                          variant='destructive-outline'
-                          size='sm'
-                          disabled={busy || loading}
-                          onClick={() => {
-                            setCancelProblem('')
-                            setCancelTarget(order)
-                          }}
-                        >
-                          <X className='size-3.5' aria-hidden='true' />
-                          取消订单
-                        </Button>
-                      ) : null}
-                      {order.status === 'fulfilled' &&
-                      order.sku !== 'renewal' &&
-                      !automaticOrder(order) ? (
-                        <Button
-                          variant='outline'
-                          size='sm'
-                          disabled={busy}
-                          onClick={() =>
-                            void run(async () => {
-                              setClaim(undefined)
-                              // `request`, not `api`: on the device page there is no
-                              // panel session, so `api` would reject this locally with
-                              // a 401 before it was ever sent.
-                              const code = await request<{
-                                order_id: string
-                                redemption_code: string
-                              }>(
-                                `${root}/orders/${encodeURIComponent(order.order_id)}/claim`,
-                                { method: 'POST', body: '{}' }
-                              )
-                              if (code.order_id !== order.order_id)
-                                throw new Error('order mismatch')
-                              setClaim(code)
-                            }, '暂时无法领取，请刷新订单后重试。')
-                          }
-                        >
-                          {device ? '导出迁移凭据' : '领取兑换码'}
-                        </Button>
-                      ) : null}
-                      {device &&
-                      order.activation?.state === 'ready_to_apply' ? (
-                        <Button
-                          size='sm'
-                          disabled={busy || loading}
-                          onClick={() => void applyDeviceOrder(order)}
-                        >
-                          {applications[order.order_id]?.state === 'applying'
-                            ? '正在应用…'
-                            : applications[order.order_id]?.state === 'checking'
-                              ? '正在核对…'
-                              : '应用到本机'}
-                        </Button>
-                      ) : null}
-                      {order.status === 'pending' ||
-                      order.status === 'reserved' ? (
-                        <Button
-                          variant='outline'
-                          size='sm'
-                          disabled={
-                            busy ||
-                            loading ||
-                            !order.request_id ||
-                            staleOrders.includes(order.order_id)
-                          }
-                          onClick={() => continueOrder(order)}
-                        >
-                          继续支付
-                        </Button>
-                      ) : null}
-                    </div>
-                    {device &&
-                    applications[order.order_id] &&
-                    (order.activation?.state !== 'active' ||
-                      applications[order.order_id].state === 'success') ? (
-                      <div className='space-y-2' aria-label='本订单应用结果'>
-                        <p
-                          role={
-                            applications[order.order_id].state === 'error'
-                              ? 'alert'
-                              : 'status'
-                          }
-                          className={
-                            applications[order.order_id].state === 'error'
-                              ? 'break-words text-destructive'
-                              : 'break-words text-muted-foreground'
-                          }
-                        >
-                          {applications[order.order_id].text}
-                        </p>
-                        {['error', 'unconfirmed'].includes(
-                          applications[order.order_id].state
-                        ) ? (
-                          <div className='flex flex-wrap gap-2'>
-                            <Button
-                              size='sm'
-                              variant='outline'
-                              disabled={busy || loading}
-                              onClick={() => void applyDeviceOrder(order, true)}
-                            >
-                              核对原订单
-                            </Button>
-                            <Button size='sm' variant='outline' asChild>
-                              <Link to='/crag-subscription'>
-                                管理员核对本机订阅
-                              </Link>
-                            </Button>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {order.status !== 'cancelled' ? (
-                      <OrderProgress
-                        status={order.status}
-                        automatic={device || automaticOrder(order)}
-                      />
-                    ) : null}
-                    {order.activation ? (
-                      <div className='space-y-1' aria-label='订单激活状态'>
-                        <div className='flex flex-wrap items-center gap-2'>
-                          <span>{device ? '到账状态' : '激活状态'}</span>
-                          <StatusMark
-                            tone={
-                              order.activation.state === 'active' &&
-                              (device || !order.activation.vm_id)
-                                ? {
-                                    key: 'active',
-                                    cls: 'ok',
-                                    text: '额度已到账',
-                                  }
-                                : device &&
-                                    order.activation.state ===
-                                      'awaiting_fulfillment'
-                                  ? {
-                                      key: 'awaiting_fulfillment',
-                                      cls: 'caution',
-                                      text: '等待交付',
-                                    }
-                                  : activationTones[order.activation.state]
-                            }
-                            variant='pill'
-                          />
-                          {order.activation.vm_id ? (
-                            <span>目标槽位：{order.activation.vm_id}</span>
-                          ) : null}
-                        </div>
-                        {device &&
-                        order.activation.state === 'ready_to_apply' ? (
-                          <p className='text-muted-foreground'>
-                            本机指运行此面板的服务器。应用后额度充入此服务器，再由管理员选择槽位并启用
-                            CRAG。
-                          </p>
-                        ) : order.activation.state === 'needs_attention' ? (
-                          (() => {
-                            const validErrorCode =
-                              typeof order.activation.error_code === 'string' &&
-                              /^[a-z][a-z0-9_]{1,63}$/.test(
-                                order.activation.error_code
-                              )
-                                ? order.activation.error_code
-                                : undefined
-                            const validRecovery =
-                              validErrorCode &&
-                              (order.activation.recovery === 'not_activated' ||
-                                order.activation.recovery ===
-                                  'host_id_collision' ||
-                                order.activation.recovery === 'failed')
-                                ? order.activation.recovery
-                                : undefined
-                            const validRequestId =
-                              typeof order.activation.authority_request_id ===
-                                'string' &&
-                              isOrderId(order.activation.authority_request_id)
-                                ? order.activation.authority_request_id
-                                : undefined
-                            return (
-                              <div className='space-y-2'>
-                                <p
-                                  role={validErrorCode ? 'alert' : undefined}
-                                  className={
-                                    validErrorCode
-                                      ? 'break-words text-destructive'
-                                      : 'text-muted-foreground'
-                                  }
-                                >
-                                  {describeCragOrderActivationFailure({
-                                    errorCode: validErrorCode,
-                                    recovery: validRecovery,
-                                    isAdmin,
-                                  })}
-                                </p>
-                                {validErrorCode || validRequestId ? (
-                                  <p className='flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs text-muted-foreground'>
-                                    {validErrorCode ? (
-                                      <span>
-                                        错误码：{validErrorCode}
-                                        {validRecovery
-                                          ? ` (${validRecovery})`
-                                          : ''}
-                                      </span>
-                                    ) : null}
-                                    {validRequestId ? (
-                                      <span>请求 ID：{validRequestId}</span>
-                                    ) : null}
-                                  </p>
-                                ) : null}
-                                {isAdmin ? (
-                                  <Button
-                                    type='button'
-                                    variant='outline'
-                                    size='sm'
-                                    disabled={busy || loading}
-                                    onClick={() =>
-                                      void run(async () => {
-                                        const updated = await api<Order>(
-                                          `${root}/orders/${encodeURIComponent(order.order_id)}/retry-activation`,
-                                          { method: 'POST', body: '{}' }
-                                        )
-                                        if (updated.order_id !== order.order_id)
-                                          throw new Error('order mismatch')
-                                        setOrders((prior) =>
-                                          prior?.map((item) =>
-                                            item.order_id === updated.order_id
-                                              ? updated
-                                              : item
-                                          )
-                                        )
-                                        refresh((n) => n + 1)
-                                        setNotice(
-                                          '已刷新原订单的激活状态，请在历史订单查看。'
-                                        )
-                                      }, '无法重试自动激活，请刷新历史订单后重试。')
-                                    }
-                                  >
-                                    重试自动激活
-                                  </Button>
-                                ) : null}
-                              </div>
-                            )
-                          })()
-                        ) : order.activation.state === 'active' ? (
-                          <div className='space-y-2'>
-                            <p className='text-muted-foreground'>
-                              {device
-                                ? '订阅额度已加入本机。请由管理员在内核页选择槽位并启用 CRAG。'
-                                : '这里只记录原订单的激活结果。当前使用权限以本机权益和目标槽位的授权状态为准。'}
-                            </p>
-                            {device ? (
-                              <Button size='sm' variant='outline' asChild>
-                                <Link to='/wrap'>前往内核页启用槽位</Link>
-                              </Button>
-                            ) : null}
-                          </div>
-                        ) : !device && automaticOrder(order) ? (
-                          <p className='text-muted-foreground'>
-                            由服务端在交付后处理，无需保持页面打开。支付成功不等于激活完成。
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {claim?.order_id === order.order_id &&
-                    !automaticOrder(order) ? (
-                      <div className='space-y-2'>
-                        <p className='text-muted-foreground'>
-                          {device
-                            ? '请勿公开分享。保存这串凭据即可在新机器上迁移本订单的额度，剩余时长照旧带走。'
-                            : '请勿公开分享，下方是本订单的完整兑换码。'}
-                        </p>
-                        <code className='block rounded bg-muted px-2 py-1 break-all'>
-                          {claim.redemption_code}
-                        </code>
-                        <div className='flex flex-wrap items-center gap-2'>
-                          <Button
-                            variant='outline'
-                            size='sm'
-                            onClick={() => {
-                              void (async () => {
-                                try {
-                                  await navigator.clipboard.writeText(
-                                    claim.redemption_code
-                                  )
-                                  setCopiedVoucher({
-                                    orderId: order.order_id,
-                                    ok: true,
-                                  })
-                                  setNotice('已复制订阅使用券。')
-                                } catch {
-                                  setCopiedVoucher({
-                                    orderId: order.order_id,
-                                    ok: false,
-                                  })
-                                }
-                              })()
-                            }}
-                          >
-                            {copiedVoucher?.orderId === order.order_id &&
-                            copiedVoucher.ok ? (
-                              <Check
-                                className='size-3.5 text-emerald-600'
-                                aria-hidden='true'
-                              />
-                            ) : (
-                              <Copy className='size-3.5' aria-hidden='true' />
-                            )}
-                            复制订阅使用券
-                          </Button>
-                          {copiedVoucher?.orderId === order.order_id ? (
-                            <span
-                              role={copiedVoucher.ok ? 'status' : 'alert'}
-                              className={
-                                copiedVoucher.ok
-                                  ? 'text-xs text-emerald-700 dark:text-emerald-300'
-                                  : 'text-xs text-destructive'
-                              }
-                            >
-                              {copiedVoucher.ok
-                                ? '已复制'
-                                : '无法访问剪贴板，请手动选中上方兑换码复制。'}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                    ) : null}
-                    {order.status === 'paid' ? (
-                      <p className='text-sm text-muted-foreground'>
-                        {device
-                          ? '请勿重复支付。交付后可将额度应用到本机。'
-                          : automaticOrder(order)
-                            ? '请勿重复支付。交付后由服务端向所选目标自动激活。'
-                            : '请勿重复支付。发码完成后可在原订单领码。'}
-                      </p>
-                    ) : null}
-                    {order.status === 'fulfilled' &&
-                    !device &&
-                    !automaticOrder(order) ? (
-                      <div className='space-y-2 border-t pt-3 text-sm'>
-                        {order.sku === 'renewal' ? (
-                          isAdmin ? (
-                            <div className='space-y-2'>
-                              <p>
-                                此续费仅适用于下单时的宿主机。应用后新增独立计时的额度，原有槽位绑定不变。
-                              </p>
-                              <Button
-                                size='sm'
-                                disabled={
-                                  busy ||
-                                  applied.includes(order.order_id) ||
-                                  !onApplyRenewal
-                                }
-                                onClick={() =>
-                                  void run(async () => {
-                                    if (!onApplyRenewal) return
-                                    await onApplyRenewal(order.order_id)
-                                    setApplied((prior) => [
-                                      ...prior,
-                                      order.order_id,
-                                    ])
-                                    setNotice('续费已应用到本机。')
-                                  }, '暂未确认续费，请刷新本机订阅后重试同一笔订单。')
-                                }
-                              >
-                                {applied.includes(order.order_id)
-                                  ? '已应用续费'
-                                  : '应用续费到本机'}
-                              </Button>
-                            </div>
-                          ) : (
-                            <p>请由下单宿主机的管理员应用续费。</p>
-                          )
-                        ) : (
-                          <>
-                            <p className='font-medium'>怎样使用订阅使用券</p>
-                            <ol className='list-decimal space-y-1 ps-5 text-muted-foreground'>
-                              <li>
-                                点击「领取兑换码」，复制以 <code>CRAGR1.</code>{' '}
-                                开头的整串码。再次领取返回同一码。
-                              </li>
-                              <li>
-                                {isAdmin
-                                  ? '在本页「订阅使用券」输入框兑换到本机。兑换只增加宿主机额度，不绑定、不启动 VM。'
-                                  : '请将券私下交给目标宿主机的管理员，在该机面板的订阅页用「订阅使用券」兑换。'}
-                              </li>
-                              <li>
-                                兑换后到内核页，为目标 VM 管理 CRAG
-                                授权并切换内核。
-                              </li>
-                            </ol>
-                            <p className='text-xs text-muted-foreground'>
-                              每码仅能在一台宿主机兑换，不可转移。它不是调用 API
-                              的 Key，也不是旧授权注册码。
-                            </p>
-                            {isAdmin ? (
-                              <Button
-                                size='sm'
-                                variant='link'
-                                className='h-auto p-0'
-                                asChild
-                              >
-                                <Link to='/wrap'>打开内核页</Link>
-                              </Button>
-                            ) : null}
-                          </>
-                        )}
-                      </div>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {closedOrders?.length ? (
-              <details className='rounded-md border px-3 text-sm'>
-                <summary className='cursor-pointer py-2 text-muted-foreground'>
-                  显示 {closedOrders.length} 笔已关闭订单
-                </summary>
-                <ul className='divide-y border-t text-muted-foreground'>
-                  {closedOrders.map((order) => (
-                    <li
-                      key={order.order_id}
-                      className='flex flex-wrap items-center gap-x-2 gap-y-1 py-2 text-xs'
-                    >
-                      <span className='font-medium'>
-                        {termLabel(order.term, order.sku, order.months)}
-                      </span>
-                      <span>· {methods[order.payment_method]}</span>
-                      <span>
-                        · 下单 <SubscriptionTime seconds={order.created_at} />
-                      </span>
-                      <StatusMark
-                        tone={orderTones[order.status]}
-                        variant='pill'
-                      />
-                      <span className='w-full truncate'>
-                        订单号 {order.order_id}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            ) : null}
-            {offset > 0 || typeof nextOffset === 'number' ? (
-              <div className='flex justify-end gap-2'>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={loading || busy || offset === 0}
-                  onClick={() => setOffset(0)}
-                >
-                  回到最新订单
-                </Button>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={loading || busy || typeof nextOffset !== 'number'}
-                  onClick={() => {
-                    if (typeof nextOffset === 'number') setOffset(nextOffset)
-                  }}
-                >
-                  查看更早订单
-                </Button>
-              </div>
-            ) : null}
-          </section>
-          {overview?.(() => refresh((n) => n + 1), {
-            channels,
-            busy,
-            onRenewOrder: (orderId, amountMinor, method) =>
-              createOrder(
-                { sku: 'renewal', renew_order_id: orderId },
-                method,
-                amountMinor
-              ),
-          })}
-        </div>
-      </div>
-    </div>
+    </Main>
   )
-  return (
-    <PageHeader
-      title={
-        presentation?.title ??
-        (isGemini ? 'CRAGGemini 订阅' : VIEW_TITLES['crag-subscription'])
-      }
-      description={
-        device
-          ? '免登录购买，权益仅应用到此面板所在宿主机。请用同一浏览器查看订单，付款前后不要清除 Cookie。'
-          : (presentation?.description ??
-            (isGemini
-              ? '购买或续费 CRAGGemini 宿主机订阅，付款后自动到账并支持云端历史订单与原价续费。'
-              : '查看订阅套餐和本人历史订单。付款、交付与激活状态分别确认。'))
-      }
-      extra={
-        <div className='flex flex-wrap items-center gap-2'>
-          <a
-            href='https://t.me/vm2api'
-            target='_blank'
-            rel='noreferrer'
-            title='Telegram 群 @vm2api'
-            className='m-tap inline-flex h-8 items-center gap-1.5 rounded-md border border-[#229ED9]/40 bg-[#229ED9]/10 px-2.5 text-sm font-medium text-[#229ED9] outline-hidden transition-colors hover:bg-[#229ED9]/18 focus-visible:ring-2 focus-visible:ring-ring max-md:h-11 max-md:text-foreground'
-          >
-            <IconTelegram aria-hidden className='size-4 shrink-0' />
-            TG 群
-          </a>
-          <Button
-            size='sm'
-            variant='outline'
-            onClick={() => showSection('crag-order-history')}
-          >
-            查看订单
-          </Button>
-          {isAdmin && !device ? (
-            <Button
-              size='sm'
-              variant='outline'
-              onClick={() => showSection('crag-atomic-orders')}
-            >
-              原子订单与续费
-            </Button>
-          ) : null}
-          {!isGemini ? (
-            <Button size='sm' variant='outline' asChild>
-              <Link to={device ? '/login' : '/crag-purchase'}>
-                {device ? '登录控制台' : '免登录购买到本机'}
-              </Link>
-            </Button>
-          ) : null}
-          {extraAction}
-        </div>
-      }
-    >
-      {!device && renderProductTabs ? renderProductTabs(content) : content}
-    </PageHeader>
-  )
+}
+
+/** 折叠区可能刚打开，等这一帧画完再滚动。 */
+function scrollToSection(id: string) {
+  if (typeof requestAnimationFrame !== 'function') return
+  requestAnimationFrame(() => {
+    const section = document.getElementById(id)
+    section?.focus({ preventScroll: true })
+    section?.scrollIntoView({ block: 'start' })
+  })
 }

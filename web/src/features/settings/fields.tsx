@@ -38,6 +38,7 @@ import {
   switchValue,
   tidy,
   type CapacityPresetId,
+  type ClosedParent,
 } from './settings-model'
 import { SettingSlot } from './slots'
 
@@ -213,7 +214,7 @@ function StrategyGlyph({ bars }: { bars: readonly number[] }) {
 }
 
 /** 单选条：方向键移动，和原生单选一致。 */
-export function Segmented<T extends string | number | null>({
+export function Segmented<T extends string | number | boolean | null>({
   label,
   options,
   value,
@@ -631,7 +632,7 @@ function RowView({
   showParentHint,
 }: {
   row: SettingRow
-  parent: SwitchRow | null
+  parent: ClosedParent | null
   showParentHint: boolean
 }) {
   const store = useSettings()
@@ -639,8 +640,7 @@ function RowView({
   const value = store.value(row.path)
   const off = parent !== null
   const disabled = off || store.saving
-  const parentHint =
-    parent && showParentHint ? `先打开「${parent.label}」。` : undefined
+  const parentHint = parent && showParentHint ? parent.hint : undefined
 
   if (row.t === 'table') {
     return <TableView row={row} disabled={disabled} hint={parentHint} />

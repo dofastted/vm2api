@@ -85,6 +85,12 @@ fn schedule_level_of(v: &Value) -> Option<u8> {
         .map(|n| n as u8)
 }
 
+/// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
+/// the audio probe talks to.
+fn is_audio_probe_slot(vm: &Value) -> bool {
+    vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
+}
+
 fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     if !vm2_schedcfg::codex::is_codex_vm(vm) {
         return None;
@@ -130,7 +136,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             let mut out = Vec::new();
             for rec in records {
                 let val = to_serde(&JsValue::Object(rec));
-                if !vm2_schedcfg::codex::is_codex_vm(&val) {
+                if !is_audio_probe_slot(&val) {
                     continue;
                 }
                 let Some(id) = str_field(&val, "id") else {
@@ -703,6 +709,10 @@ pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine:
 
 #[async_trait::async_trait]
 impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInjection {
+    fn final_only(&self) -> bool {
+        self.0.final_only()
+    }
+
     fn echo(&self) -> String {
         self.0.echo().to_owned()
     }
@@ -1160,6 +1170,16 @@ mod slot_identity_tests {
     use super::*;
 
     #[test]
+    fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
+        let gpt = json!({"id": "vm-c-01", "platform": "openai", "status": "running", "codex": {}});
+        assert!(is_audio_probe_slot(&gpt));
+        let mut siwc = gpt.clone();
+        siwc["codex"]["siwc"] = json!({"subject": "user-1"});
+        assert!(!is_audio_probe_slot(&siwc));
+        assert!(!is_audio_probe_slot(&json!({"id": "vm-01"})));
+    }
+
+    #[test]
     fn probes_follow_account_and_credential_version() {
         let vm = |id: &str, version: u64| {
             json!({
@@ -1352,6 +1372,7 @@ mod translation_tests {
             let config = TranslationConfig {
                 enabled: true,
                 translate_replies,
+                final_only: true,
                 ..TranslationConfig::default()
             };
             let plugin = stalled(config, "fixture-key");
@@ -1365,6 +1386,7 @@ mod translation_tests {
                 let PromptTranslation::ReplyOnly { translator } = outcome else {
                     panic!("工具回合应保留回复翻译句柄");
                 };
+                assert!(translator.final_only());
                 assert!(translator.echo().is_empty());
             } else {
                 assert_eq!(outcome, PromptTranslation::Untouched);

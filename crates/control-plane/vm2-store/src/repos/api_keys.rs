@@ -1212,36 +1212,30 @@ impl ApiKeysRepo {
     pub async fn remove_with_version(&self, id: &str, version: Option<&str>) -> Result<bool> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // Serialize deletes before two callers can both try to upgrade KEY SHARE.
+        // Reservations take this fence, so none from a current gateway can commit
+        // until this transaction ends. It also serializes removals.
         tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('vm2api:key_delete'), hashtext(id))
+            "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||id,0))
              FROM api_keys WHERE id=$1 AND key_mode='standard'",
             &[&id],
         )
         .await?;
-        // KEY SHARE blocks reserve_pg's FOR UPDATE but lets billing finish its
-        // counter update while holding a reservation. Use a fresh snapshot after
-        // the lock wait to include any reservation that just committed.
-        if tx
-            .query_opt(
-                "SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard' FOR KEY SHARE",
-                &[&id],
-            )
-            .await?
-            .is_some()
-        {
-            tx.execute(
-                "DELETE FROM request_quota_holds WHERE api_key_id=$1",
-                &[&id],
-            )
-            .await?;
-        }
+        // Holds go before any lock on the key row. Settlement locks a hold and
+        // then updates the key, so waiting for a hold under a row lock would
+        // deadlock it. A weak row lock upgraded later would deadlock the 067
+        // triggers, which upgrade NO KEY UPDATE to FOR UPDATE.
+        const DROP_HOLDS: &str = "DELETE FROM request_quota_holds WHERE api_key_id=$1
+             AND EXISTS (SELECT 1 FROM api_keys WHERE id=$1 AND key_mode='standard')";
+        tx.execute(DROP_HOLDS, &[&id]).await?;
         let Some(row) = tx
             .query_opt("SELECT * FROM api_keys WHERE id=$1 FOR UPDATE", &[&id])
             .await?
         else {
             return Ok(false);
         };
+        // An old gateway ignores the fence and may have committed a hold while
+        // this waited for the row. Nothing can add one now.
+        tx.execute(DROP_HOLDS, &[&id]).await?;
         let record = ApiKeyRecord::from_row(&row)?;
         if record.key_mode == "image_only" {
             if let Some(expected) = version {

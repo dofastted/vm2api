@@ -10,7 +10,8 @@
 //! - `crag/versions/<cragVersion>/...` (immutable, mode `0555`/`0444`)
 //! - `crag/current` -> `versions/<cragVersion>` (atomic relative symlink)
 //! - `crag/previous` -> `versions/<prevVersion>`
-//! - `bin/{kin-oauth-auth,kin-worker}` (optional read-only `0555` guest helpers)
+//! - `bin/kin-oauth-auth` (optional read-only `0555` guest helper; an older control plane also put
+//!   `kin-worker` here, which is left in place)
 
 use crate::fsx::{open_read_nofollow, resolve};
 use crate::package::{DigestCache, VerifiedTree, VerifyOpts, verify_crag_v2_tree};
@@ -1305,7 +1306,7 @@ pub fn sync_shared_store_crag(
 }
 
 /// `syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir })` (`vm-runtime.mjs:1355`):
-/// copy present host helper binaries (`kin-oauth-auth`, `kin-worker`) into `<storeHost>/bin/`
+/// copy present host helper binaries (the gateway passes `kin-oauth-auth`) into `<storeHost>/bin/`
 /// with mode `0555` so read-only `/opt/kin/store:ro` mounts expose them cleanly.
 pub fn sync_shared_store_guest_bins(
     store_host: &Path,

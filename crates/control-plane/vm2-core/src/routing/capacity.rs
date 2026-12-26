@@ -41,8 +41,14 @@ pub fn upgrade(table: &mut Value) {
     }
 }
 
+/// Highest main session limit, subagent limit and `sticky_overflow` a vendor accepts.
+pub fn session_limit_max(vendor: &str) -> u64 {
+    if vendor == "openai" { 256 } else { 20 }
+}
+
 fn bounds(plan: &str, field: &str) -> (u64, u64) {
     match field {
+        "sticky_overflow" if plan.starts_with("openai_") => (0, session_limit_max("openai")),
         "max_subagents_per_session" => (0, 20),
         "sticky_overflow" => (0, 20),
         "session_slots" => (1, 20),

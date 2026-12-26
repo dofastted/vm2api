@@ -2981,7 +2981,13 @@ pub(crate) async fn recover_degraded_slot(
         Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => return Ok(false),
         Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
     };
-    if !previous.restricted && previous.consecutive_degraded == 0 && previous.status != "degraded" {
+    let legacy_unknown_manual = previous.status == "unknown"
+        && previous.detection_source.as_deref() == Some("manual_recover");
+    if !previous.restricted
+        && previous.consecutive_degraded == 0
+        && previous.status != "degraded"
+        && !legacy_unknown_manual
+    {
         return Ok(false);
     }
     // The VM route already holds the slot lifecycle lock. Use the plugin's conditional
@@ -5125,6 +5131,18 @@ impl SlotCredRuntime for P6Runtime {
         self.codex_cred
             .codex_generate_auth_url(vm_id, proxy_url, body)
             .await
+    }
+
+    async fn codex_batch_preview(&self, body: &Value) -> Result<Value, CodexCredError> {
+        self.codex_cred.codex_batch_preview(body).await
+    }
+
+    async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
+        let seats = {
+            let ctl = self.proxies_view.0.ctl.lock().await;
+            ctl.pool.pool.open_seats(proxy_id)
+        };
+        Ok(self.codex_cred.batch_capacity(seats))
     }
 
     async fn codex_exchange_auth_code(

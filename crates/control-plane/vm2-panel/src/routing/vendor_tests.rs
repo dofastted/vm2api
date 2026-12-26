@@ -63,7 +63,7 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
     let template =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/routing.json");
     let doc = serde_json::from_slice(&std::fs::read(template).unwrap()).unwrap();
-    let (rt, _) = routing_fixture("routing", doc);
+    let (rt, gateway) = routing_fixture("routing", doc);
     for invalid in [
         json!({"enabled":1}),
         json!({"value":0}),
@@ -96,6 +96,34 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
     );
     for vendor in vendors::NAMES {
         assert_eq!(rt.put(json!({"vendors":{(vendor):{"scheduler":{"unbound_idle_first_window_seconds":120}}}})).await.unwrap_err().status, 400);
+        let max = if vendor == "openai" { 256 } else { 20 };
+        for key in ["max_primary_sessions", "max_subagents_per_session"] {
+            if rt.current()["vendors"][vendor]["scheduler"]
+                .get(key)
+                .is_none()
+            {
+                continue;
+            }
+            let put =
+                |value: Value| rt.put(json!({"vendors":{(vendor):{"scheduler":{(key):value}}}}));
+            put(json!(max)).await.unwrap();
+            assert_eq!(
+                put(json!(max + 1)).await.unwrap_err().status,
+                400,
+                "{vendor} {key}"
+            );
+            assert_eq!(
+                rt.view().await["data"]["vendors"][vendor]["scheduler"][key],
+                max
+            );
+            let saved = config::load_vendor_routing(&rt.path).unwrap();
+            assert_eq!(saved["vendors"][vendor]["scheduler"][key], max);
+            assert_eq!(
+                gateway.0.routing().raw["vendors"][vendor]["scheduler"][key],
+                max
+            );
+            put(Value::Null).await.unwrap();
+        }
         for section in ["vendors", "health_probe"] {
             let mut paths = Vec::new();
             leaves(&rt.current()[section][vendor], "", &mut paths);
@@ -542,17 +570,17 @@ async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor
         assert_eq!(*doc, config::load_vendor_routing(&rt.path).unwrap());
         assert_eq!(bytes, std::fs::read(&rt.path).unwrap(), "{name}");
 
-        for (vendor, plan) in [
-            ("anthropic", "anthropic_team_premium"),
-            ("openai", "openai_pro_ultra"),
-            ("google", "gemini_teams_premium"),
+        for (vendor, plan, max) in [
+            ("anthropic", "anthropic_team_premium", 20),
+            ("openai", "openai_pro_ultra", 256),
+            ("google", "gemini_teams_premium", 20),
         ] {
             let before = rt.current()["capacity_defaults"].clone();
             let mut next = before.clone();
             for row in next.as_object_mut().unwrap().values_mut() {
                 row["sticky_overflow"] = json!(0);
             }
-            next[plan]["sticky_overflow"] = json!(20);
+            next[plan]["sticky_overflow"] = json!(max);
             rt.put(
                 json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}),
             )
@@ -568,7 +596,7 @@ async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor
                 };
                 assert_eq!(live[key], from[key], "{name} {vendor} {key}");
             }
-            next[plan]["sticky_overflow"] = json!(21);
+            next[plan]["sticky_overflow"] = json!(max + 1);
             assert_eq!(
                 rt.put(json!({"capacity_action":"save","capacity_vendor":vendor,"capacity_defaults":next}))
                     .await
@@ -634,6 +662,57 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         json!({ "codex": { "quota": { "account_max_concurrency": 5 } } }),
     ] {
         assert_eq!(rt.put(bad.clone()).await.unwrap_err().status, 400, "{bad}");
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn codex_media_switches_save_one_at_a_time_and_reach_the_gateway() {
+    use vm2_core::routing::CodexMedia;
+    let (rt, gateway) = routing_fixture("codex-media", json!({ "codex": {} }));
+    let seen = || {
+        let store = &gateway.0;
+        let openai = store.routing_for_vendor(store.routing(), "openai");
+        CodexMedia::of(&openai.raw["codex"]).to_json()
+    };
+    let defaults = json!({ "video": true, "sound": false, "live": true });
+    assert_eq!(rt.view().await["data"]["codex"]["media"], defaults);
+    assert_eq!(seen(), defaults);
+
+    // Each save sends one switch and must leave the others alone.
+    for (patch, want) in [
+        (
+            json!({ "video": false }),
+            json!({ "video": false, "sound": false, "live": true }),
+        ),
+        (
+            json!({ "sound": true }),
+            json!({ "video": false, "sound": true, "live": true }),
+        ),
+        (
+            json!({ "live": false }),
+            json!({ "video": false, "sound": true, "live": false }),
+        ),
+        (
+            json!({ "video": true }),
+            json!({ "video": true, "sound": true, "live": false }),
+        ),
+    ] {
+        let saved = rt
+            .put(json!({ "codex": { "media": patch } }))
+            .await
+            .unwrap();
+        assert_eq!(saved["codex"]["media"], want);
+        assert_eq!(rt.view().await["data"]["codex"]["media"], want);
+        assert_eq!(seen(), want);
+    }
+    for bad in [
+        json!(true),
+        json!({ "video": "off" }),
+        json!({ "music": true }),
+    ] {
+        let err = rt.put(json!({ "codex": { "media": bad } })).await;
+        assert_eq!(err.unwrap_err().status, 400);
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

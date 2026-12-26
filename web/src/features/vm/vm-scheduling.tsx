@@ -39,6 +39,7 @@ import { WeightTierBadge } from '@/features/pools/pool-badges'
 import {
   DAILY_SESSION_LIMIT_MAX,
   DAILY_SESSION_STEPS,
+  sessionLimitMax,
 } from '@/features/settings/quota-values'
 import {
   ChipGroup,
@@ -685,6 +686,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <FamilyLimitSelect
                   label='主会话上限'
                   min={1}
+                  max={sessionLimitMax(codex)}
                   value={draft.primary.value}
                   onChange={(value) =>
                     value != null &&
@@ -717,6 +719,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <FamilyLimitSelect
                   label='每个主会话的子代理上限'
                   min={0}
+                  max={sessionLimitMax(codex)}
                   value={draft.subagents.value}
                   onChange={(value) =>
                     value != null &&

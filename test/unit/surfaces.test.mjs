@@ -58,7 +58,6 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   fs.mkdirSync(path.join(root, 'web/src/features/unclaimed'), { recursive: true })
   writeFile(root, 'crates/gateway/crate-a/Cargo.toml', '[package]\nname = "crate-a"\n')
   writeFile(root, 'crates/gateway/crate-unclaimed/Cargo.toml', '[package]\nname = "crate-unclaimed"\n')
-  fs.mkdirSync(path.join(root, 'worker'), { recursive: true })
 
   writeJson(root, 'contracts/routes.json', {
     routes: [
@@ -74,7 +73,6 @@ test('validateRegistry catches unclassified script files, missing crates/feature
   })
   writeJson(root, 'contracts/surfaces.json', {
     shared_runtime: {
-      retained_go: ['worker/'],
       shared_schema_and_config: ['config-missing/'],
       retained_shell_and_ops: ['scripts/known.sh', 'scripts/does-not-exist.sh'],
       repo_tooling_and_ci: ['tools/ci/', 'scripts/known.sh'],
@@ -143,11 +141,11 @@ test('unclassified files warn by default and only fail under strict; registry in
   assert.deepEqual(validateRegistry(root), issues.unclassified)
 
   // A genuine registry inconsistency is blocking even in the default (non-strict) mode.
-  doc.shared_runtime.retained_go = ['worker-missing/']
+  doc.shared_runtime.shared_schema_and_config = ['config-missing/']
   writeJson(root, 'contracts/surfaces.json', doc)
   const broken = validateRegistry(root, { strict: false })
   assert.equal(broken.length, 1)
-  assert.match(broken[0], /path "worker-missing\/" does not exist/)
+  assert.match(broken[0], /path "config-missing\/" does not exist/)
 })
 
 test('an extension surface may keep state "rust" and empty node_paths, and nothing else', (t) => {

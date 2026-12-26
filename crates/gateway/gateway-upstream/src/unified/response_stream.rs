@@ -716,7 +716,7 @@ pub(super) async fn flush_stream_tail(
                 .as_ref()
                 .is_some_and(ClientOutputLimiter::is_triggered)
             && let Some(stream) = reply_stream
-            && let Some(extra) = stream.flush().await
+            && let Some(extra) = stream.finalize_final().await.or(stream.flush().await)
         {
             encode_display(
                 extra,
