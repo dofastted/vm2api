@@ -5,11 +5,13 @@ import {
   ChevronRight,
   Info,
   LogOut,
+  Monitor,
   Search,
   ShieldCheck,
   Users,
 } from 'lucide-react'
 import { useAuthStore } from '@/stores/auth-store'
+import { switchPhoneView, usePhoneView } from '@/lib/phone-view'
 import { useTheme } from '@/context/theme-provider'
 import { Button } from '@/components/ui/button'
 import { ConfigDrawer } from '@/components/config-drawer'
@@ -51,6 +53,7 @@ export function MorePage() {
   const me = useAuthStore((s) => s.me)
   const user = useAuthStore((s) => s.user) || me?.user || ''
   const { theme, setTheme } = useTheme()
+  const onPhone = usePhoneView((s) => s.view != null)
   const [q, setQ] = useState('')
   const [leaving, setLeaving] = useState(false)
   useEffect(() => {
@@ -115,6 +118,19 @@ export function MorePage() {
               </button>
             ))}
           </div>
+          {onPhone ? (
+            <div className='m-line'>
+              <span>版面</span>
+              <Button
+                type='button'
+                variant='outline'
+                onClick={() => switchPhoneView('desktop')}
+              >
+                <Monitor aria-hidden />
+                切换为电脑版
+              </Button>
+            </div>
+          ) : null}
           <div className='m-line'>
             <span>更多外观设置</span>
             <ConfigDrawer />

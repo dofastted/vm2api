@@ -203,14 +203,14 @@ pub struct Options<'a> {
 }
 
 /// An answer before translation.
-struct TypedAnswer {
-    item: usize,
-    response: bool,
-    key: JsString,
-    value: JsString,
+pub(crate) struct TypedAnswer {
+    pub(crate) item: usize,
+    pub(crate) response: bool,
+    pub(crate) key: JsString,
+    pub(crate) value: JsString,
     /// The whole `output_text` the answer was extracted from. The redaction boundary
     /// judges it too: the deployed rules see the full tool result (review 3.1).
-    result_text: String,
+    pub(crate) result_text: String,
 }
 
 enum Slot {
@@ -269,7 +269,7 @@ pub(crate) fn is_text_slot(item: &FlatItem) -> bool {
 
 /// `typedAnswers(body)`: only an explicit JSON answer paired with the `AskUserQuestion` call right
 /// before it. Never guess from a localised transcript or translate another tool's output.
-fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
+pub(crate) fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
     let mut out = Vec::new();
     let Some(turn) = last_run(items) else {
         return out;

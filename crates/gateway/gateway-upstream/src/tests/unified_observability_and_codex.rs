@@ -150,7 +150,6 @@ pub(super) async fn unified_non_retryable_error_bridges_live_recent_via_log_sink
             api_key,
             client_ip: Some(CompactString::const_new("203.0.113.42")),
             device_id: Some(CompactString::const_new("dev-u400")),
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -313,7 +312,6 @@ pub(super) async fn unified_blocked_crag_license_writes_usage_log_and_live_recen
             api_key,
             client_ip: Some(CompactString::const_new("198.51.100.7")),
             device_id: Some(CompactString::const_new("dev-blocked-403")),
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -622,7 +620,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("198.51.100.10")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -703,7 +700,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -764,7 +760,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -809,7 +804,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -846,7 +840,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -874,7 +867,6 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1119,7 +1111,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1154,7 +1145,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }),
     )
     .await
@@ -1206,7 +1196,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1244,7 +1233,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }),
     )
     .await
@@ -1275,7 +1263,6 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
             api_key: sample_api_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1461,7 +1448,6 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let assert_frame_reading = |label: &str| {
         let live = engine.live_snapshot();
@@ -1740,7 +1726,6 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let out = runner.execute_unified(ctx).await.expect("unified ok");
     match out {
@@ -1972,7 +1957,6 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 

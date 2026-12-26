@@ -12,13 +12,15 @@
 //! (`POST /v1/models/{model}:generateContent`, `POST /v1/models/{model}:streamGenerateContent`,
 //! and `GET /v1/gemini/sessions` are handled directly by `proxy.rs` + `p2_routes.rs`.)
 
+use super::codex_media::{MediaCall, MediaOperation};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
+use crate::p2_routes::MediaBilling;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, handle_unified_http,
-    localized_error_response, rendered_to_axum_response, resolve_request_id, rollback_rpm_bounded,
-    stamp_dataplane_response,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
+    handle_unified_http, localized_error_response, rendered_to_axum_response, resolve_request_id,
+    rollback_rpm_bounded, stamp_dataplane_response,
 };
 use axum::Json;
 use axum::body::Body;
@@ -29,7 +31,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::StreamExt;
-use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_ir::{
+    CanonicalStreamError, MediaKind, WireProtocol, audio_video_mime_from_name, media_kind_from_mime,
+};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
@@ -45,6 +50,7 @@ use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vm2_core::routing::{CodexMedia, CodexMediaPrices};
 
 const MAX_GEMINI_SESSION_BODY_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_SESSION_TEXT_BYTES: usize = 4096;
@@ -1796,6 +1802,25 @@ fn parse_codex_file_upload_payload(
     ))
 }
 
+/// `/v1/files` also carries audio and documents, so the video switch only covers uploads that say
+/// they are video. The kernel goes by the name, hence an audio type is all that overrules it.
+fn is_video_upload(payload: &CodexFileUploadPayload) -> bool {
+    let (mime, name) = match payload {
+        CodexFileUploadPayload::Raw {
+            content_type,
+            file_name,
+            ..
+        } => (content_type.as_deref(), file_name.as_str()),
+        CodexFileUploadPayload::Json(body) => (None, body["file_name"].as_str().unwrap_or("")),
+    };
+    match mime.map(media_kind_from_mime) {
+        Some(MediaKind::Video) => true,
+        Some(MediaKind::Audio) => false,
+        _ => audio_video_mime_from_name(name.trim())
+            .is_some_and(|(kind, _)| kind == MediaKind::Video),
+    }
+}
+
 fn enrich_codex_file_response(mut val: Value) -> (Option<String>, Value) {
     let file_id = val
         .get("file_id")
@@ -1876,8 +1901,9 @@ async fn handle_codex_files_upload_inner(
     state: &GatewayHttpState,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Response {
+    let started_at = tokio::time::Instant::now();
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
             WireProtocol::OpenAiResponses,
@@ -1944,7 +1970,7 @@ async fn handle_codex_files_upload_inner(
         }
     };
 
-    let _conc_permit =
+    let conc_permit =
         match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
             Ok(p) => p,
             Err(resp) => {
@@ -1976,6 +2002,9 @@ async fn handle_codex_files_upload_inner(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if !CodexMedia::of(&routing.raw["codex"]).video && is_video_upload(&payload) {
+        return super::codex_video::video_disabled();
+    }
     let sched_model = if let Some(ref hm) = hosted_model {
         match check_codex_key_scope(&api_key, Some(hm.as_str()), "gpt-5.4") {
             Ok(m) => m,
@@ -1985,6 +2014,34 @@ async fn handle_codex_files_upload_inner(
         base_sched_model
     };
 
+    let operation = MediaOperation {
+        protocol: "openai.files",
+        via: "codex-files",
+        name: "files.upload".to_owned(),
+        billing: MediaBilling::LogOnly,
+    };
+    let call = MediaCall::new(
+        dp,
+        api_key,
+        (&parts.method, &parts.uri, &parts.headers),
+        req_id,
+        operation,
+        (started_at, action_deadline),
+        (Some(conc_permit), inflight),
+    );
+    call.run(move |call| {
+        Box::pin(async move { Ok(upload_codex_file(call, payload, sched_model).await) })
+    })
+    .await
+}
+
+async fn upload_codex_file(
+    call: &mut MediaCall,
+    payload: CodexFileUploadPayload,
+    sched_model: String,
+) -> Response {
+    let dp = &call.dp.clone();
+    let (req_id, action_deadline) = (call.req_id.clone(), call.deadline);
     let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
     let mut transient_tried: Vec<NodeKey> = Vec::new();
@@ -2007,8 +2064,8 @@ async fn handle_codex_files_upload_inner(
         }
         let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
-            &api_key,
-            &parts.headers,
+            &call.api_key,
+            &call.headers,
             crate::p2_routes::ActionAcquireSpec {
                 image_route: None,
                 request_id: req_id.clone(),
@@ -2022,8 +2079,8 @@ async fn handle_codex_files_upload_inner(
                 exclude_nodes: exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried.clone(),
                 force_no_queue: attempt_idx > 1,
-                session_id_override: header_trimmed(&parts.headers, "x-session-id")
-                    .or_else(|| header_trimmed(&parts.headers, "session-id"))
+                session_id_override: header_trimmed(&call.headers, "x-session-id")
+                    .or_else(|| header_trimmed(&call.headers, "session-id"))
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
@@ -2080,6 +2137,7 @@ async fn handle_codex_files_upload_inner(
                 node_key: node.node_key.clone(),
                 ..Default::default()
             });
+        call.tried(&vm);
         let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
         let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
         let upload_req = CodexFileUploadRequest {
@@ -2165,7 +2223,7 @@ async fn handle_codex_files_upload_inner(
                             let saved = dp.failover.codex_file_registry().record(
                                 &fid,
                                 CodexFileOwnership {
-                                    api_key_id: api_key.id.clone(),
+                                    api_key_id: call.api_key.id.clone(),
                                     node_key: node.node_key.clone(),
                                     node_id: vm.vm_id.clone(),
                                     account_ref: CompactString::from(acct_ref.as_str()),
@@ -2298,8 +2356,9 @@ async fn handle_codex_realtime_create_inner(
     state: &GatewayHttpState,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Response {
+    let started_at = tokio::time::Instant::now();
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
             WireProtocol::OpenAiResponses,
@@ -2323,6 +2382,14 @@ async fn handle_codex_realtime_create_inner(
             400,
             "codex_disabled",
             "Codex routing is disabled",
+        );
+    }
+    if !CodexMedia::of(&routing.raw["codex"]).live {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "codex_live_disabled",
+            "Codex voice calls are disabled by the administrator",
         );
     }
 
@@ -2364,7 +2431,7 @@ async fn handle_codex_realtime_create_inner(
         }
     };
 
-    let _conc_permit =
+    let conc_permit =
         match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
             Ok(p) => p,
             Err(resp) => {
@@ -2447,10 +2514,69 @@ async fn handle_codex_realtime_create_inner(
         .filter(|q| !q.is_empty())
         .map(str::to_owned);
 
+    let operation = MediaOperation {
+        protocol: "openai.realtime",
+        via: "codex-live",
+        name: sched_model.clone(),
+        billing: MediaBilling::PerCall {
+            key: "live_call",
+            price: CodexMediaPrices::of(&routing.raw["codex"]).live_call,
+        },
+    };
+    let call = MediaCall::new(
+        dp,
+        api_key,
+        (&parts.method, &parts.uri, &parts.headers),
+        req_id,
+        operation,
+        (started_at, action_deadline),
+        (Some(conc_permit), inflight),
+    );
+    let handover = Arc::clone(&state.handover);
+    let offer = RealtimeOffer {
+        model: sched_model,
+        query,
+        content_type: ct,
+        body: plain_bytes,
+    };
+    call.run(move |call| {
+        Box::pin(async move {
+            call.reserve(&handover, rpm_reservation).await?;
+            Ok(create_codex_realtime_call(call, offer).await)
+        })
+    })
+    .await
+}
+
+struct RealtimeOffer {
+    model: String,
+    query: Option<String>,
+    content_type: String,
+    body: Bytes,
+}
+
+async fn create_codex_realtime_call(call: &mut MediaCall, offer: RealtimeOffer) -> Response {
+    let dp = &call.dp.clone();
+    let (req_id, action_deadline) = (call.req_id.clone(), call.deadline);
     let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
+    let mut call_headers = call.headers.clone();
+    if gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw)
+        && let Some(raw) = call_headers.remove("x-codex-turn-metadata")
+        && let Some(clean) =
+            gateway_platform::codex_oauth::strip_codex_turn_metadata_workspace(raw.as_bytes())
+        && let Ok(value) = HeaderValue::from_str(&clean)
+    {
+        call_headers.insert("x-codex-turn-metadata", value);
+    }
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, call.api_key.id.as_str()) {
+        scope.headers(&mut call_headers);
+    }
 
     for attempt_idx in 1..=max_attempts {
         let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2468,8 +2594,8 @@ async fn handle_codex_realtime_create_inner(
         }
         let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
-            &api_key,
-            &parts.headers,
+            &call.api_key,
+            &call.headers,
             crate::p2_routes::ActionAcquireSpec {
                 image_route: None,
                 request_id: req_id.clone(),
@@ -2477,14 +2603,14 @@ async fn handle_codex_realtime_create_inner(
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol: "openai.realtime",
-                model: &sched_model,
+                model: &offer.model,
                 default_pool: "__virtual_codex__",
                 jev_downgrade_pool_id: None,
                 exclude_nodes: exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried.clone(),
                 force_no_queue: attempt_idx > 1,
-                session_id_override: header_trimmed(&parts.headers, "session-id")
-                    .or_else(|| header_trimmed(&parts.headers, "x-session-id"))
+                session_id_override: header_trimmed(&call.headers, "session-id")
+                    .or_else(|| header_trimmed(&call.headers, "x-session-id"))
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
@@ -2536,6 +2662,7 @@ async fn handle_codex_realtime_create_inner(
                 node_key: node.node_key.clone(),
                 ..Default::default()
             });
+        call.tried(&vm);
         let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
         let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
         let create_req = CodexRealtimeCreateRequest {
@@ -2543,10 +2670,10 @@ async fn handle_codex_realtime_create_inner(
             env_generation: Some(env_gen),
             binding_generation: None,
             request_id: Some(format!("{req_id}-a{attempt_idx}")),
-            query: query.clone(),
-            content_type: ct.clone(),
-            body: plain_bytes.clone(),
-            extra_headers: parts.headers.clone(),
+            query: offer.query.clone(),
+            content_type: offer.content_type.clone(),
+            body: offer.body.clone(),
+            extra_headers: call_headers.clone(),
         };
 
         let dispatch_res = dp
@@ -2619,7 +2746,7 @@ async fn handle_codex_realtime_create_inner(
                     if let Some(ref cid) = outcome.call_id {
                         dp.failover.codex_realtime_registry().register(
                             cid,
-                            api_key.id.clone(),
+                            call.api_key.id.clone(),
                             node.node_key.clone(),
                             vm.vm_id.clone(),
                             CompactString::from(acct_ref.as_str()),
@@ -2730,9 +2857,10 @@ fn parse_realtime_query_param(query: Option<&str>, key: &str) -> Option<String> 
 pub(crate) async fn handle_codex_realtime_sideband_ws(
     state: &GatewayHttpState,
     path_kind: RealtimeSidebandPath,
-    mut req: Request,
+    req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    let started_at = tokio::time::Instant::now();
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
             WireProtocol::OpenAiResponses,
@@ -2801,12 +2929,13 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
     }
 
     // Security gate: authenticate + verify quota & key scope BEFORE touching any call binding.
-    let api_key = match authenticate_and_peek_quota(
+    let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
         req.headers(),
         req.uri(),
         WireProtocol::OpenAiResponses,
+        &call_id,
     )
     .await
     {
@@ -2817,11 +2946,66 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
         return resp;
     }
 
+    let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let call = MediaCall::new(
+        dp,
+        api_key,
+        (req.method(), req.uri(), req.headers()),
+        resolve_request_id(req.headers()),
+        live_control("live.sideband"),
+        (started_at, started_at + fb_timeout),
+        // The relay outlives this request and keeps the request's own guards.
+        (None, state.handover.track_request()),
+    );
+    let sideband = RealtimeSideband {
+        call_id,
+        style,
+        ws_key,
+        first_byte: fb_timeout,
+    };
+    call.run(move |call| {
+        Box::pin(
+            async move { Ok(open_codex_realtime_sideband(call, sideband, req, inflight).await) },
+        )
+    })
+    .await
+}
+
+/// Row of the requests that steer an open call, which are never charged.
+fn live_control(name: &str) -> MediaOperation {
+    MediaOperation {
+        protocol: "openai.realtime",
+        via: "codex-live",
+        name: name.to_owned(),
+        billing: MediaBilling::LogOnly,
+    }
+}
+
+struct RealtimeSideband {
+    call_id: String,
+    style: CodexSidebandStyle,
+    ws_key: String,
+    first_byte: Duration,
+}
+
+async fn open_codex_realtime_sideband(
+    call: &mut MediaCall,
+    sideband: RealtimeSideband,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let dp = &call.dp.clone();
+    let RealtimeSideband {
+        call_id,
+        style,
+        ws_key,
+        first_byte,
+    } = sideband;
     // Security Premise 2: enforce strict tenant isolation on `call_id`.
     let binding = match dp
         .failover
         .codex_realtime_registry()
-        .lookup_checked(&call_id, api_key.id.as_str())
+        .lookup_checked(&call_id, call.api_key.id.as_str())
     {
         CodexRealtimeLookupResult::Owned(b) => b,
         CodexRealtimeLookupResult::NotFound => {
@@ -2843,7 +3027,9 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
     };
 
     let conc_permit =
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+        match acquire_key_and_user_conc_or_429(dp, &call.api_key, WireProtocol::OpenAiResponses)
+            .await
+        {
             Ok(p) => p,
             Err(resp) => return resp,
         };
@@ -2857,28 +3043,39 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
             node_key: binding.node_key.clone(),
             ..Default::default()
         });
-    let req_id = resolve_request_id(req.headers());
-    let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    call.tried(&vm);
+    let mut call_headers = req.headers().clone();
+    if let Some(scope) =
+        CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, call.api_key.id.as_str())
+    {
+        scope.headers(&mut call_headers);
+        // Joining an existing call names it by the ID the upstream issued.
+        if header_trimmed(req.headers(), "x-session-id") == Some(call_id.as_str())
+            && let Ok(value) = HeaderValue::from_str(&call_id)
+        {
+            call_headers.insert("x-session-id", value);
+        }
+    }
     let sideband_req = CodexRealtimeSidebandRequest {
         call_id: call_id.clone(),
         style,
         account_ref: Some(binding.account_ref.to_string()),
         env_generation: Some(binding.env_generation),
         binding_generation: binding.binding_generation,
-        request_id: Some(req_id.to_string()),
+        request_id: Some(call.req_id.to_string()),
         sec_websocket_key: ws_key,
         sec_websocket_protocol: header_trimmed(
             req.headers(),
             header::SEC_WEBSOCKET_PROTOCOL.as_str(),
         )
         .map(str::to_owned),
-        extra_headers: req.headers().clone(),
+        extra_headers: call_headers,
     };
 
     let connected = match dp
         .failover
         .codex_client()
-        .connect_realtime_sideband(&vm, sideband_req, fb_timeout)
+        .connect_realtime_sideband(&vm, sideband_req, first_byte)
         .await
     {
         Ok(v) => v,
@@ -2955,8 +3152,9 @@ async fn handle_codex_realtime_hangup_inner(
     call_id: String,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Response {
+    let started_at = tokio::time::Instant::now();
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
             WireProtocol::OpenAiResponses,
@@ -2975,12 +3173,13 @@ async fn handle_codex_realtime_hangup_inner(
     }
 
     // Security gate: authenticate & verify ownership BEFORE reading body or calling kernel.
-    let api_key = match authenticate_and_peek_quota(
+    let api_key = match authenticate_call_control(
         dp,
         state.rate_limiter.as_ref(),
         req.headers(),
         req.uri(),
         WireProtocol::OpenAiResponses,
+        &call_id,
     )
     .await
     {
@@ -2991,10 +3190,36 @@ async fn handle_codex_realtime_hangup_inner(
         return resp;
     }
 
+    let (fb_timeout, idle_timeout, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let call = MediaCall::new(
+        dp,
+        api_key,
+        (req.method(), req.uri(), req.headers()),
+        req_id,
+        live_control("live.hangup"),
+        (started_at, started_at + fb_timeout),
+        (None, inflight),
+    );
+    call.run(move |call| {
+        Box::pin(async move {
+            Ok(hang_up_codex_realtime_call(call, call_id, req, fb_timeout, idle_timeout).await)
+        })
+    })
+    .await
+}
+
+async fn hang_up_codex_realtime_call(
+    call: &mut MediaCall,
+    call_id: String,
+    req: Request,
+    fb_timeout: Duration,
+    idle_timeout: Duration,
+) -> Response {
+    let dp = &call.dp.clone();
     let binding = match dp
         .failover
         .codex_realtime_registry()
-        .lookup_checked(&call_id, api_key.id.as_str())
+        .lookup_checked(&call_id, call.api_key.id.as_str())
     {
         CodexRealtimeLookupResult::Owned(b) => b,
         CodexRealtimeLookupResult::NotFound => {
@@ -3015,7 +3240,6 @@ async fn handle_codex_realtime_hangup_inner(
         }
     };
 
-    let (fb_timeout, idle_timeout, _) = crate::p2_routes::action_timeouts_for_codex(dp);
     let body_deadline = tokio::time::Instant::now() + fb_timeout;
     let (parts, plain_bytes) = match read_bounded_decompressed_body(
         req,
@@ -3038,12 +3262,13 @@ async fn handle_codex_realtime_hangup_inner(
             node_key: binding.node_key.clone(),
             ..Default::default()
         });
+    call.tried(&vm);
     let hangup_req = CodexRealtimeHangupRequest {
         call_id: call_id.clone(),
         account_ref: Some(binding.account_ref.to_string()),
         env_generation: Some(binding.env_generation),
         binding_generation: binding.binding_generation,
-        request_id: Some(req_id.to_string()),
+        request_id: Some(call.req_id.to_string()),
         content_type: header_trimmed(&parts.headers, "content-type").map(str::to_owned),
         body: plain_bytes,
     };

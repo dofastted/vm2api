@@ -123,14 +123,7 @@ async fn rfc6455_read_server_text(stream: &mut TcpStream) -> String {
     }
 }
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+use gateway_store::test_pg_url;
 
 struct TestPg {
     base_url: String,
@@ -537,6 +530,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
             include_str!("../../../../migrations/055_codex_drain_order.sql"),
             include_str!("../../../../migrations/057_request_quota_holds.sql"),
             include_str!("../../../../migrations/063_request_recovery.sql"),
+            include_str!("../../../../migrations/067_request_commit_order.sql"),
         ))
         .await
         .unwrap();

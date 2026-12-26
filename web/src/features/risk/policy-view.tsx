@@ -16,6 +16,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
+import { JumpBar } from '@/features/mobile/jump-bar'
 import { SaveBar } from '@/features/settings/save-bar'
 import { AccountScopeSettings } from './account-scope'
 import { Fold, Group, Panel, ToggleItem, ToggleList } from './blocks'
@@ -103,24 +104,37 @@ export function RiskPolicyView({
 
   return (
     <div className='space-y-6'>
-      <Tier1Section
-        focusSection={focusSection}
-        onTier1PolicyDirty={setTier1PolicyDirty}
-        onCopyDirty={setCopyDirty}
+      <JumpBar
+        items={[
+          { id: 'jump-tier1', label: 'Tier 1' },
+          { id: 'jump-tier2', label: 'Tier 2' },
+          { id: 'jump-tier3', label: 'Tier 3' },
+        ]}
       />
-      <Tier2Section
-        focusSection={focusSection}
-        focusRule={focusRule}
-        onTier2CoreDirty={setTier2CoreDirty}
-        onScopeDirty={setScopeDirty}
-        onDistillDirty={setDistillDirty}
-        onRegexDirty={setRegexDirty}
-      />
-      <Tier3Section
-        onTier3CoreDirty={setTier3CoreDirty}
-        onRoutingDirty={setRoutingDirty}
-        onJevAdvancedDirty={setJevAdvancedDirty}
-      />
+      <div id='jump-tier1'>
+        <Tier1Section
+          focusSection={focusSection}
+          onTier1PolicyDirty={setTier1PolicyDirty}
+          onCopyDirty={setCopyDirty}
+        />
+      </div>
+      <div id='jump-tier2'>
+        <Tier2Section
+          focusSection={focusSection}
+          focusRule={focusRule}
+          onTier2CoreDirty={setTier2CoreDirty}
+          onScopeDirty={setScopeDirty}
+          onDistillDirty={setDistillDirty}
+          onRegexDirty={setRegexDirty}
+        />
+      </div>
+      <div id='jump-tier3'>
+        <Tier3Section
+          onTier3CoreDirty={setTier3CoreDirty}
+          onRoutingDirty={setRoutingDirty}
+          onJevAdvancedDirty={setJevAdvancedDirty}
+        />
+      </div>
     </div>
   )
 }
@@ -992,8 +1006,8 @@ function Tier3Section({
               />
               <span>
                 送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
-                <strong>不发送系统提示词与普通历史</strong>，顺序截断至{' '}
-                <strong>前 8,000 tokens</strong> 送审。
+                <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
+                <strong>8,000 tokens</strong>，优先保留最新一轮。
               </span>
             </p>
 

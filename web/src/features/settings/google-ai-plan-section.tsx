@@ -54,8 +54,8 @@ export type GoogleAiPlanConfigView = {
   custom_headers: Record<string, string>
   system_prompt_mode: GoogleAiPlanSystemPromptMode
   system_prompt_text: string
-  header_timeout_ms: number
-  stream_idle_timeout_ms: number
+  header_timeout_ms: number | null
+  stream_idle_timeout_ms: number | null
   oauth_timeout_ms: number
 }
 
@@ -168,8 +168,8 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   custom_headers: {},
   system_prompt_mode: 'passthrough',
   system_prompt_text: '',
-  header_timeout_ms: 180_000,
-  stream_idle_timeout_ms: 180_000,
+  header_timeout_ms: null,
+  stream_idle_timeout_ms: null,
   oauth_timeout_ms: 600_000,
 }
 

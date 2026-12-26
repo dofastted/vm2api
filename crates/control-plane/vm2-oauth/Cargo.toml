@@ -1,31 +1,37 @@
 [package]
 name = "vm2-oauth"
-description = "vm2d OAuth: kin-worker / kin-oauth-auth executors, credentials.json, single-writer refresh, OAuth flows"
+description = "vm2d OAuth: credentials.json, single-writer refresh, usage and OAuth flows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# No HTTP client on purpose: every request that touches a refresh token or the token endpoint goes
-# through the Go `kin-worker` / `kin-oauth-auth` processes. tests/no_self_refresh.rs enforces it.
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 parking_lot.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
+proxy-core.workspace = true
 regex.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 url.workspace = true
 uuid.workspace = true
 vm2-sched-helpers.workspace = true
+webpki-roots.workspace = true
 
 [lints]
 workspace = true

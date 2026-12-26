@@ -247,11 +247,26 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
+/** SIWC 槽只有「已上号」和「要重新授权」两种状态，都不参与调度。 */
+export function siwcTone(vm: Vm | undefined): StatusTone | null {
+  if (!vm?.siwc) return null
+  const [key, text, cls] =
+    vm.siwc.refresh_error === 'reauth_required'
+      ? (['bad', 'SIWC · 需重新授权', 'bad'] as const)
+      : (['off', 'SIWC · 已上号，不参与调度', 'off'] as const)
+  return { key, text, label: text, cls }
+}
+
 function transportFailTone(): StatusTone {
   return { cls: 'caution', key: 'caution', text: '探测失败', label: '探测失败' }
 }
 
 export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
+  // access token 一小时到期，用时再刷新；只有授权失效才算凭证坏了。
+  if (vm.siwc)
+    return vm.siwc.refresh_error === 'reauth_required'
+      ? { cls: 'bad', key: 'bad', text: '需重新授权', ms: null }
+      : { cls: 'ok', key: 'ok', text: '有效', ms: null }
   if (!vm.has_token)
     return { cls: 'none', key: 'none', text: '无凭证', ms: null }
   const worker = vm.worker_credential || {}
@@ -408,6 +423,27 @@ export function sessionBreakdown(vm: Vm): string {
   return `在线 ${vm.online_sessions} · 保留中 ${vm.held_sessions}`
 }
 
+type RequestLimit = Pick<Vm, 'max_concurrency' | 'effective_max_concurrency'>
+
+/** 调度器现在执行的同时请求数上限；0 表示不限或没有上报。 */
+export function requestLimit(vm: RequestLimit): number {
+  return Number(vm.effective_max_concurrency || vm.max_concurrency) || 0
+}
+
+/** 运行中的内核接不了设置的那么多请求时，说明差多少。 */
+export function requestLimitNote(vm: RequestLimit): string {
+  const now = requestLimit(vm)
+  return now < Number(vm.max_concurrency)
+    ? `设置为 ${vm.max_concurrency}，运行中的内核现在最多 ${now}`
+    : ''
+}
+
+/** `occupied` 的会话只有排队的请求，不占位。 */
+export function seatStateLabel(state: string): string {
+  if (state === 'active') return '在线'
+  return state === 'held' ? '保留中' : '排队中'
+}
+
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
@@ -418,10 +454,9 @@ export function seatTitle(vm: Vm): string {
     const used = occ.used ?? 0
     const capText = occ.max != null ? String(occ.max) : '不限'
     const inflight = Number(vm.inflight) || 0
-    const concCap = Number(vm.max_concurrency) || 0
     const parts = [
       `会话占用 ${used}/${capText}`,
-      `请求中 ${inflight}/${concCap > 0 ? concCap : '不限'}`,
+      `请求中 ${inflight}/${requestLimit(vm) || '不限'}`,
     ]
     if (occ.sessions.length) {
       const labels = occ.sessions
@@ -433,13 +468,9 @@ export function seatTitle(vm: Vm): string {
             id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
           const reqCount = Number(seat.inflight) || 0
           const state =
-            seat.state === 'active' || reqCount > 0
-              ? reqCount > 1
-                ? `在线 ×${reqCount}`
-                : '在线'
-              : seat.state === 'held'
-                ? '保留中'
-                : '占用'
+            reqCount > 1
+              ? `在线 ×${reqCount}`
+              : seatStateLabel(reqCount > 0 ? 'active' : seat.state)
           return `#${Number(seat.index)} ${short || '—'} ${state}`
         })
       parts.push(labels.join(' · '))
@@ -457,12 +488,7 @@ export function seatTitle(vm: Vm): string {
       .map((seat) => {
         const id = String(seat.session_id || '')
         const short = id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
-        const state =
-          seat.state === 'active'
-            ? '在线'
-            : seat.state === 'held'
-              ? '保留中'
-              : '占用'
+        const state = seatStateLabel(seat.state)
         const children =
           seat.subagents_max == null
             ? ''
@@ -539,6 +565,8 @@ function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
 }
 
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  const siwc = siwcTone(vm)
+  if (siwc) return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {
     const blocked = enforcedBlockedTone(vm, v)
@@ -676,6 +704,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
  */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
   if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
+  if (vm?.siwc) return credExpiry(vm)
   const base = accountStatus(vm)
   // 休息时段同理是调度意图（排班），不是凭证状态。
   if (base.key !== 'off' && base.key !== 'rest') return base
@@ -710,7 +739,7 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
  * 仅停用、无凭证、死票、不可调度归「不可用」。
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
-  if (!vm) return 'unavailable'
+  if (!vm || vm.siwc) return 'unavailable'
   const v = enforcedVerdictView(vm)
   if (v) {
     if (v.availability === 'unavailable') return 'unavailable'
@@ -1027,6 +1056,8 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  const siwc = siwcTone(vm)
+  if (siwc) return siwc
   const v = enforcedVerdictView(vm)
   if (v && vm) {
     const blocked = enforcedBlockedTone(vm, v)

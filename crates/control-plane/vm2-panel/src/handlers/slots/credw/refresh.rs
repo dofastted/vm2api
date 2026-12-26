@@ -1,8 +1,8 @@
 //! `POST /vms/:id/oauth/refresh` (panel-routes.mjs:10507-10708, Claude branch) over vm2-oauth's
 //! refresh single writer: `refreshWorkerCredentialForVm` (server.mjs:1408) is
-//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`] (per-slot serial + host lock +
-//! `kin-worker oauth refresh --attempt-guard`; the panel never writes the rotated grant itself), the
-//! vm.json mirror / revocation verdict go through the slot store on the slot queue.
+//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`]. The coordinator serializes
+//! each slot and holds the host lock while the in-process executor guards the exchange with
+//! the credential lock and attempt journal. The slot queue handles vm.json updates and revocation.
 
 use super::commit::{CommitCtx, persist_profile_hook};
 use super::{commit_ctx, err, ok, read_existing, seg4, vm_not_found};
@@ -592,13 +592,23 @@ pub(crate) mod admin_refresh_tests {
         }
     }
 
-    struct NoopRt;
+    #[derive(Default)]
+    pub(crate) struct NoopRt {
+        /// `bind_subscription` of every start.
+        pub(crate) binds: Mutex<Vec<bool>>,
+    }
     impl SlotRuntime for NoopRt {
-        fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+        fn start_ready<'a>(&'a self, _vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
+            self.binds.lock().unwrap().push(opts.bind_subscription);
             Box::pin(async { Boot::default() })
         }
         fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
-            Box::pin(async { Halt::default() })
+            Box::pin(async {
+                Halt {
+                    ok: true,
+                    ..Halt::default()
+                }
+            })
         }
         fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
             Box::pin(async { Reloaded::default() })
@@ -736,6 +746,13 @@ pub(crate) mod admin_refresh_tests {
     }
 
     pub(crate) fn test_lifecycle(dir: &std::path::Path) -> Arc<SlotLifecycle> {
+        test_lifecycle_on(dir, Arc::new(NoopRt::default()))
+    }
+
+    pub(crate) fn test_lifecycle_on(
+        dir: &std::path::Path,
+        runtime: Arc<NoopRt>,
+    ) -> Arc<SlotLifecycle> {
         let root_str = dir.to_string_lossy().to_string();
         let clock = Arc::new(SystemClock);
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
@@ -744,7 +761,7 @@ pub(crate) mod admin_refresh_tests {
             project_root: root_str,
             store,
             trash,
-            runtime: Arc::new(NoopRt),
+            runtime,
             exit: Arc::new(NoopExit),
             mirror: Arc::new(NoopMirror),
             events: Arc::new(NoopSlotEvents),
@@ -773,6 +790,53 @@ pub(crate) mod admin_refresh_tests {
             clock: Arc::new(|| 1_700_000_000_000),
             import_retry_ms: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn clear_drops_a_chatgpt_sign_in_file_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-siwc-clear-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let slot_dir = dir.join("vms").join("vm-c-01");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let cx = make_ctx(&dir, Arc::new(StubCredRt::with_codex(Ok(json!({})))));
+        let vm = json!({
+            "id": "vm-c-01",
+            "platform": "openai",
+            "codex": {
+                "installation_id": "iid",
+                "siwc": { "subject": "user-1", "email": "a@example.invalid" },
+            },
+        });
+        let summary = crate::handlers::slots::summary::summarize_vm(&vm, 0.0);
+        assert_eq!(summary["credential_mode"], json!("siwc"));
+        assert_eq!(summary["siwc"]["subject"], json!("user-1"));
+        assert_eq!(summary["email"], json!("a@example.invalid"));
+        assert_eq!(summary["has_token"], json!(false));
+        assert_eq!(summary["has_refresh"], json!(false));
+        let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
+            unreachable!()
+        };
+        cx.lc.deps.store.write("vm-c-01", &record).unwrap();
+        let file = slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE);
+        std::fs::write(&file, "{}").unwrap();
+
+        let res = super::super::clear::clear_locked(&cx, "vm-c-01", false, None, "admin").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!file.exists());
+        let after = cx.read("vm-c-01").unwrap();
+        assert_eq!(after["codex"].get("siwc"), None);
+        assert_eq!(after["codex"]["installation_id"], json!("iid"));
+        assert_eq!(after["unschedulable"]["reason"], json!("no_credential"));
+        let summary = crate::handlers::slots::summary::summarize_vm(&after, 0.0);
+        assert_eq!(summary["credential_mode"], json!("oauth"));
+        assert_eq!(summary.get("siwc"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

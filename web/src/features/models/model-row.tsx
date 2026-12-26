@@ -194,7 +194,7 @@ export function ModelRow({
             {facts ? (
               <OpenaiCardMetrics facts={facts} />
             ) : google ? (
-              <div className='grid gap-2 text-xs sm:grid-cols-4'>
+              <div className='grid gap-2 text-xs max-md:grid-cols-2 sm:grid-cols-4'>
                 <Metric label='上下文' value={win.text} strong />
                 <Metric label='输出上限' value={formatK(googleMaxTokensCap)} />
                 <Metric
@@ -208,7 +208,7 @@ export function ModelRow({
                 <Metric label='缺省 effort' value={googleDefaultEffortLabel} />
               </div>
             ) : (
-              <div className='grid gap-2 text-xs sm:grid-cols-3'>
+              <div className='grid gap-2 text-xs max-md:grid-cols-2 sm:grid-cols-3'>
                 <Metric
                   label='上下文'
                   value={win.native1m ? `${win.text} 能力` : win.text}

@@ -107,7 +107,7 @@ export function TtlDurationInput({
               aria-pressed={seconds === preset}
               disabled={disabled}
               onClick={() => onChange(preset)}
-              className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 ${
+              className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition-colors max-md:min-h-11 max-md:min-w-11 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 ${
                 seconds === preset
                   ? 'border-primary bg-primary/10 font-medium text-primary'
                   : 'border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground'

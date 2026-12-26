@@ -604,7 +604,7 @@ pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsSt
     policy_document(inbound, body, true)
 }
 
-/// Token budget for `jev_user_only_document` (first 8,000 gateway-estimated tokens).
+/// Token budget for `jev_user_only_document` (8,000 gateway-estimated tokens).
 pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
 
 fn has_user_only_envelope(v: Option<&Value>) -> bool {
@@ -1155,74 +1155,10 @@ fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usi
     (units, tokens)
 }
 
-const JEV_USER_ONLY_HEAD_TOKENS: usize = 2_000;
-const JEV_USER_ONLY_TAIL_TOKENS: usize = JEV_USER_ONLY_MAX_TOKENS - JEV_USER_ONLY_HEAD_TOKENS;
-
-fn count_tokens_utf16(units: &[u16]) -> usize {
-    truncate_first_tokens_utf16(units, usize::MAX).1
-}
-
-/// Retain the tail `max_tokens` of `units` on UTF-16 character boundaries.
-fn truncate_tail_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usize) {
-    if units.is_empty() || max_tokens == 0 {
-        return (&[], 0);
-    }
-    let total = count_tokens_utf16(units);
-    if total <= max_tokens {
-        return (units, total);
-    }
-    // Walk character spans with cumulative token counts so we can slice cleanly from the tail.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut tokens = 0usize;
-    let mut ascii_run_len = 0usize;
-    let mut unit_pos = 0usize;
-    for decoded in char::decode_utf16(units.iter().copied()) {
-        let (ch, len_u16) = match decoded {
-            Ok(c) => (c, c.len_utf16()),
-            Err(_) => ('\u{FFFD}', 1),
-        };
-        if ch.is_whitespace() {
-            if ascii_run_len > 0 {
-                tokens += ascii_run_len.div_ceil(4);
-                ascii_run_len = 0;
-            }
-            spans.push((unit_pos, tokens));
-        } else if ch.is_ascii() {
-            let prev = if ascii_run_len == 0 {
-                0
-            } else {
-                ascii_run_len.div_ceil(4)
-            };
-            spans.push((unit_pos, tokens + prev));
-            ascii_run_len += 1;
-        } else {
-            if ascii_run_len > 0 {
-                tokens += ascii_run_len.div_ceil(4);
-                ascii_run_len = 0;
-            }
-            spans.push((unit_pos, tokens));
-            tokens += 1;
-        }
-        unit_pos += len_u16;
-    }
-    if ascii_run_len > 0 {
-        tokens += ascii_run_len.div_ceil(4);
-    }
-    let drop_target = tokens.saturating_sub(max_tokens);
-    let start_unit = spans
-        .iter()
-        .find(|(_, cum)| *cum >= drop_target)
-        .map_or(units.len(), |(pos, _)| *pos);
-    let tail = &units[start_unit..];
-    let used = count_tokens_utf16(tail);
-    (tail, used)
-}
-
 /// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
 /// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
-/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens.
-/// When total user text exceeds 8,000 tokens, preserves Head 2,000 + Tail 6,000 tokens so both
-/// opening task framing and the latest `current_user_request` are always scanned.
+/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
+/// the latest turn first, the rest filled from the head.
 pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     let raw_source = if has_user_only_envelope(inbound) {
         inbound
@@ -1239,11 +1175,14 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
 
     let mut omitted = Omitted::default();
     let mut users: Vec<JsString> = Vec::new();
+    // Where each turn starts in `users`, so the cap can keep the latest one whole.
+    let mut starts: Vec<usize> = Vec::new();
 
     // 1) Anthropic / OpenAI Chat `messages[]`
     let messages = arr_at(source, "messages");
     let last_msg_idx = messages.len().saturating_sub(1);
     for (idx, msg) in messages.iter().enumerate() {
+        starts.push(users.len());
         if !msg.is_object_like() {
             continue;
         }
@@ -1283,6 +1222,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     }
 
     // 2) OpenAI Responses `input`
+    starts.push(users.len());
     if let Some(inp) = source.and_then(|s| s.get("input")) {
         match inp {
             Value::String(s) => {
@@ -1294,6 +1234,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
             Value::Array(items) => {
                 let last_inp_idx = items.len().saturating_sub(1);
                 for (idx, item) in items.iter().enumerate() {
+                    starts.push(users.len());
                     if let Value::String(s) = item {
                         let cleaned = clean_user_only_chunk(s);
                         if !is_blank(&cleaned) {
@@ -1368,6 +1309,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     let contents = arr_at(source, "contents");
     let last_c_idx = contents.len().saturating_sub(1);
     for (idx, item) in contents.iter().enumerate() {
+        starts.push(users.len());
         if let Value::String(s) = item {
             let cleaned = clean_user_only_chunk(s);
             if !is_blank(&cleaned) {
@@ -1443,6 +1385,7 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     }
 
     // 4) Top-level `prompt` / `query` / `q` / `queries`
+    starts.push(users.len());
     if let Some(p) = str_at(source, "prompt").filter(|p| !is_blank(p)) {
         let cleaned = clean_user_only_chunk(p);
         if !is_blank(&cleaned) {
@@ -1462,73 +1405,27 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         }
     }
 
-    // Enforce 8,000-token cap: keep all turns if <= 8,000 tokens; otherwise retain
-    // Head 2,000 tokens (opening framing) + Tail 6,000 tokens (latest user turns).
-    let total_tokens: usize = users.iter().map(|t| count_tokens_utf16(t)).sum();
-    let kept: Vec<JsString> = if total_tokens <= JEV_USER_ONLY_MAX_TOKENS {
-        users
-    } else if users.len() == 1 {
-        let only = &users[0];
-        let (head, _) = truncate_first_tokens_utf16(only, JEV_USER_ONLY_HEAD_TOKENS);
-        let (tail, _) = truncate_tail_tokens_utf16(only, JEV_USER_ONLY_TAIL_TOKENS);
-        let mut stitched = head.to_vec();
-        stitched.extend(w("\n...[truncated]...\n"));
-        stitched.extend_from_slice(tail);
-        vec![stitched]
-    } else {
-        // 1) Collect newest turns from the tail up to JEV_USER_ONLY_TAIL_TOKENS (6,000).
-        let mut tail_rem = JEV_USER_ONLY_TAIL_TOKENS;
-        let mut tail_kept: Vec<(usize, JsString, bool)> = Vec::new();
-        for (idx, turn) in users.iter().enumerate().rev() {
-            if tail_rem == 0 {
+    // Enforce the 8,000-token cap: the latest turn first, then the others from the head.
+    let latest = starts.into_iter().rfind(|&at| at < users.len());
+    let latest = users.split_off(latest.unwrap_or(0));
+    let mut remaining = JEV_USER_ONLY_MAX_TOKENS;
+    let mut cap = |turns: Vec<JsString>| {
+        let mut kept: Vec<JsString> = Vec::with_capacity(turns.len());
+        for turn in turns {
+            if remaining == 0 {
                 break;
             }
-            let (sliced, used) = truncate_tail_tokens_utf16(turn, tail_rem);
+            let (sliced, used) = truncate_first_tokens_utf16(&turn, remaining);
             if !is_blank(sliced) {
-                let was_truncated = sliced.len() < turn.len();
-                tail_kept.push((idx, sliced.to_vec(), was_truncated));
+                kept.push(sliced.to_vec());
             }
-            tail_rem = tail_rem.saturating_sub(used);
+            remaining = remaining.saturating_sub(used);
         }
-        tail_kept.reverse();
-        let first_tail_idx = tail_kept.first().map_or(users.len(), |(i, _, _)| *i);
-
-        // 2) Collect earliest turns before first_tail_idx up to JEV_USER_ONLY_HEAD_TOKENS (2,000).
-        let mut head_rem = JEV_USER_ONLY_HEAD_TOKENS;
-        let mut head_kept: Vec<JsString> = Vec::new();
-        for turn in users.iter().take(first_tail_idx) {
-            if head_rem == 0 {
-                break;
-            }
-            let (sliced, used) = truncate_first_tokens_utf16(turn, head_rem);
-            if !is_blank(sliced) {
-                head_kept.push(sliced.to_vec());
-            }
-            head_rem = head_rem.saturating_sub(used);
-        }
-
-        // 3) If head budget remains and the earliest kept tail turn was itself tail-truncated
-        //    (e.g. a huge turn 0 followed by a short latest turn), stitch its opening head so
-        //    conversation framing is preserved alongside the latest turn.
-        if head_rem > 0
-            && let Some((idx, tail_slice, true)) = tail_kept.first_mut()
-        {
-            let orig = &users[*idx];
-            let (head_slice, _) = truncate_first_tokens_utf16(orig, head_rem);
-            if head_slice.len() + tail_slice.len() >= orig.len() {
-                *tail_slice = orig.clone();
-            } else if !is_blank(head_slice) {
-                let mut stitched = Vec::with_capacity(head_slice.len() + tail_slice.len() + 20);
-                stitched.extend_from_slice(head_slice);
-                stitched.extend(w("\n...[truncated]...\n"));
-                stitched.extend_from_slice(tail_slice);
-                *tail_slice = stitched;
-            }
-        }
-
-        head_kept.extend(tail_kept.into_iter().map(|(_, t, _)| t));
-        head_kept
+        kept
     };
+    let latest = cap(latest);
+    let mut kept = cap(users);
+    kept.extend(latest);
 
     let current = kept.last().cloned().unwrap_or_default();
     let prior = kept[..kept.len().saturating_sub(1)].to_vec();
@@ -1604,25 +1501,17 @@ mod user_only_tests {
             Some(&long_payload),
             Some(&long_payload),
         ));
-        assert!(long_doc.contains("MHEAD"));
-        assert!(!long_doc.contains("MMID"));
-        assert!(long_doc.contains("MTAIL"));
+        assert!(long_doc.contains("M2K"));
+        assert!(!long_doc.contains("M9500"));
 
-        // Multi-turn > 8000 tokens always preserves the latest user turn in current_user_request.
-        let filler = vec!["tok"; 9_000].join(" ");
-        let multi_payload = js_parse(&format!(
-            r#"{{"messages":[
-                {{"role":"user","content":"OPENING_MARKER {filler}"}},
-                {{"role":"assistant","content":"ok"}},
-                {{"role":"user","content":"LATEST_ATTACK_TURN"}}
-            ]}}"#
+        // Earlier turns give way to the latest one, which stays the current request.
+        let turns = js_parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}},{{"role":"user","content":"LATEST ask"}}]}}"#,
+            words.join(" ")
         ))
         .unwrap();
-        let multi_doc = lossy(&jev_user_only_document(
-            Some(&multi_payload),
-            Some(&multi_payload),
-        ));
-        assert!(multi_doc.contains("OPENING_MARKER"));
-        assert!(multi_doc.contains("LATEST_ATTACK_TURN"));
+        let doc = lossy(&jev_user_only_document(Some(&turns), Some(&turns)));
+        assert!(doc.contains("M2K") && !doc.contains("M9500"));
+        assert!(doc.contains(r#""current_user_request":"LATEST ask""#));
     }
 }

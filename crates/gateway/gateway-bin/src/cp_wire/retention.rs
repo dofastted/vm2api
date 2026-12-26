@@ -1335,9 +1335,7 @@ mod tests {
     impl EvidenceFixture {
         /// A migrated throwaway schema and data directory; `None` without a test database.
         async fn new(label: &str) -> Option<Self> {
-            let base = ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+            let base = gateway_store::test_pg_url();
             let Some(base) = base else {
                 eprintln!("skip: VM2API_TEST_PG_URL not set");
                 return None;

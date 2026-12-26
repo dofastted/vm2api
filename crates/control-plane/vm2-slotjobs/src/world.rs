@@ -129,9 +129,10 @@ pub trait KernelPort: Send + Sync {
     ) -> BoxFut<'a, Result<Ensured, String>>;
     /// `restartRustKernel(exec)` (idle reload); the result's `ok` / `reason`.
     fn restart<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Value>;
-    /// `kernelSlotMismatch(exec, health, routing)` (kernel.json vs capacity; may rewrite kernel.json).
-    fn slot_mismatch(&self, _vm: &JsObject, _health: &Value, _routing: &JsValue) -> bool {
-        false
+    /// `kernelSlotMismatch(exec, health, routing)`: the slot count the settings ask for when the
+    /// running kernel reports another one. Only compares: `ensure` / `restart` write kernel.json.
+    fn slot_mismatch(&self, _vm: &JsObject, _health: &Value, _routing: &JsValue) -> Option<f64> {
+        None
     }
     /// `dataplaneUsesCcNode(exec)` (kernel.json `dataplane` is cc / cc-node).
     fn uses_cc_node(&self, _vm: &JsObject) -> bool {

@@ -19,6 +19,7 @@ import {
   isRemoteVm,
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
+  vmHasAccount,
 } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
@@ -222,13 +223,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
               ) : (
                 <>
                   <Field label='Access' compact>
-                    {vm.has_token ? '已绑定' : '—'}
+                    {vmHasAccount(vm) ? '已绑定' : '—'}
                   </Field>
                   <Field label='Refresh' compact>
-                    {vm.has_refresh ? '已绑定' : '—'}
+                    {vm.has_refresh || vm.siwc ? '已绑定' : '—'}
                   </Field>
                   <Field label='过期' compact>
-                    {fmtExpiresAt(vm.expires_at)}
+                    {fmtExpiresAt(vm.siwc ? vm.siwc.expires_at : vm.expires_at)}
                   </Field>
                 </>
               )}
@@ -284,7 +285,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 )}
                 {gpt ? null : <CredentialEditorButton vmId={id} />}
                 <VmPackageButton vmId={id} />
-                {perms.credential ? (
+                {perms.credential && !vm.siwc ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <span>

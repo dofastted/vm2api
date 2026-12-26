@@ -699,7 +699,11 @@ impl SchedulerView for DispatchSchedulerView {
     }
 
     fn reset_priority(&self) -> bool {
-        (self.routing)().pointer("/pool/reset_priority") != Some(&Value::Bool(false))
+        let r = (self.routing)();
+        vm2_core::routing::vendors::scheduler(&r, "google")
+            .and_then(|s| s.get("reset_priority"))
+            .or_else(|| r.pointer("/pool/reset_priority"))
+            != Some(&Value::Bool(false))
     }
 }
 
@@ -1444,6 +1448,9 @@ impl vm2_crag::shop::ShopSubscription for GeminiShopSubscription {
     fn status(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
         Box::pin(async move { self.0.status(true).await.map_err(crag_err) })
     }
+    fn sync_credit(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<()>> {
+        Box::pin(async move { self.0.sync_credit().await.map_err(crag_err) })
+    }
     fn renewal_proof(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<String>> {
         Box::pin(async move { self.0.renewal_proof().await.map_err(crag_err) })
     }
@@ -1624,7 +1631,7 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
 
 /// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
 /// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
-/// so the maintenance gate and its warning compare against this one (#4773).
+/// so the host sync command names this one (#4773).
 fn panel_deps(
     host: Arc<dyn HostApi>,
     maintenance: Arc<dyn MaintenanceApi>,
@@ -1635,6 +1642,7 @@ fn panel_deps(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    deps.install_dir = Some(project_root.to_path_buf());
     deps
 }
 
@@ -3134,12 +3142,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_sync_for_read_writes_nothing_when_slot_identities_already_match() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -3342,9 +3345,10 @@ mod tests {
     }
 
     // #4773: only the image was upgraded, so the host bundle and the host VERSION both still say
-    // 2.0.231. The gate must use the image's VERSION and refuse the payload job.
+    // 2.0.231. The payload job is refused, and the panel must name the image's VERSION as the
+    // release to sync the host to.
     #[tokio::test]
-    async fn maintenance_gate_uses_the_image_version_not_the_host_version() {
+    async fn maintenance_status_names_the_image_version_not_the_host_version() {
         use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
         struct HostOnOldRelease(parking_lot::Mutex<Vec<MaintenanceOp>>);
         #[async_trait]
@@ -3395,5 +3399,91 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
+        let path = "/api/panel/gemini/maintenance";
+        let (_, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("GET", path),
+                Some(&admin_auth()),
+                "GET",
+                path,
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["data"]["control_plane_version"], "2.0.238", "{body}");
+    }
+
+    // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
+    // install directory the panel already sees (`share/` is mounted) tells them apart.
+    #[tokio::test]
+    async fn unreachable_maintenance_says_whether_a_google_host_was_installed() {
+        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
+        struct Unreachable(&'static str);
+        #[async_trait]
+        impl MaintenanceApi for Unreachable {
+            async fn call(&self, _op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
+                Err(GeminiError::coded(self.0, 503))
+            }
+        }
+        async fn status(root: &Path, code: &'static str) -> Value {
+            let host = Arc::new(FakeGeminiHost {
+                env: None,
+                credential: None,
+                fail_create: false,
+                created_payloads: parking_lot::Mutex::new(Vec::new()),
+            });
+            let panel = Arc::new(GeminiPanel::new(panel_deps(
+                host,
+                Arc::new(Unreachable(code)) as Arc<dyn MaintenanceApi>,
+                root,
+            )));
+            let path = "/api/panel/gemini/maintenance";
+            let (status, body) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("GET", path),
+                    Some(&admin_auth()),
+                    "GET",
+                    path,
+                    Vec::new(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-host-presence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let unavailable = "gemini_maintenance_unavailable";
+
+        // Never installed: the directory is plainly absent.
+        assert_eq!(status(&root, unavailable).await["host_installed"], false);
+
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        let installed = status(&root, unavailable).await;
+        assert_eq!(installed["host_installed"], true, "{installed}");
+        assert_eq!(installed["code"], unavailable);
+        assert_eq!(installed["bootstrap_required"], true);
+        assert!(installed.get("install_dir").is_none(), "{installed}");
+
+        // Any other read error is "cannot tell", never "not installed".
+        std::fs::remove_dir_all(root.join("share")).unwrap();
+        std::fs::write(root.join("share"), "not a directory").unwrap();
+        let unreadable = status(&root, unavailable).await;
+        assert_eq!(
+            unreadable.get("host_installed"),
+            Some(&Value::Null),
+            "{unreadable}"
+        );
+
+        // Other failures keep their old shape.
+        let timeout = status(&root, "gemini_maintenance_timeout").await;
+        assert!(timeout.get("host_installed").is_none(), "{timeout}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

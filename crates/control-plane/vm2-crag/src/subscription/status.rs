@@ -249,25 +249,7 @@ impl HostSubscription {
                                     )?
                                     .is_none()
                             {
-                                self.storage(true)?;
-                                if !self.host_file_present()? && !self.key_file_present()? {
-                                    self.credential(&host_id, true)?;
-                                } else if !self.host_file_present()? {
-                                    fsx::publish(
-                                        &self.env,
-                                        &self.paths.host_file,
-                                        host_id.as_bytes(),
-                                        0o644,
-                                        true,
-                                    )?;
-                                }
-                                fsx::publish(
-                                    &self.env,
-                                    &self.paths.entitlement_file,
-                                    next.code.as_bytes(),
-                                    0o644,
-                                    false,
-                                )?;
+                                self.store_adopted(&host_id, &next)?;
                                 self.sync_online_bindings(false).await?;
                                 let _ = self.recover_credential(&host_id).await;
                                 if may_retry {

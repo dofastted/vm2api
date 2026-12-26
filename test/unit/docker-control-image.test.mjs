@@ -8,7 +8,7 @@ import {
   findCrossDirRustIncludes,
   findUncoveredRustIncludes,
   SCHEDULER_DOCKERFILES,
-} from '../../scripts/ci/check-contracts.mjs'
+} from '../../tools/ci/check-contracts.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 

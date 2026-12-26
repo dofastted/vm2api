@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CragPreviewPage, type PreviewCanvas } from './crag-preview'
+import { CragPreviewPage, PreviewCanvas } from './crag-preview'
 import type { PreviewField } from './crag-preview-field'
 
 const state = vi.hoisted(() => ({
@@ -22,7 +22,8 @@ vi.mock('react', async (importOriginal) => ({
     return [
       state.values[index],
       (next: unknown) => {
-        state.values[index] = next
+        state.values[index] =
+          typeof next === 'function' ? next(state.values[index]) : next
       },
     ]
   },
@@ -138,7 +139,10 @@ afterEach(() => {
 describe('preview parent channel', () => {
   it('acknowledges only after rendering and the commit effect, then restores theme', () => {
     expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith(
-      { type: 'crag-preview:ready', caps: ['layout-1', 'product-1'] },
+      {
+        type: 'crag-preview:ready',
+        caps: ['layout-1', 'reorder-1', 'product-1'],
+      },
       '*'
     )
     receive()
@@ -246,7 +250,7 @@ describe('preview parent channel', () => {
       { type: 'crag-preview:select', sku: 'draft-1' },
       origin
     )
-    canvas.props.onFocus?.('draft-1')
+    canvas.props.onFocus?.({ sku: 'draft-1', field: 'price' })
     expect(parent.postMessage).toHaveBeenLastCalledWith(
       { type: 'crag-preview:focus', sku: 'draft-1', field: 'price' },
       origin
@@ -272,6 +276,9 @@ describe('preview parent channel', () => {
       },
       origin
     )
+    expect(state.fields.some((field) => field.label === '套餐说明')).toBe(false)
+    canvas.props.onToggle?.('detail')
+    render()
     state.fields.find((field) => field.label === '套餐说明')?.onSave('新说明')
     expect(parent.postMessage).toHaveBeenLastCalledWith(
       {
@@ -290,12 +297,8 @@ describe('preview parent channel', () => {
     expect(parent.postMessage).not.toHaveBeenCalled()
   })
 
-  it('declares layout-1 and product-1 capabilities and relays product switch messages', () => {
-    const [[message]] = parent.postMessage.mock.calls
-    expect(message.type).toBe('crag-preview:ready')
-    expect(message.caps).toContain('layout-1')
-    expect(message.caps).toContain('product-1')
-    receive({ ...draft, product: 'craggemini' })
+  it('relays product switch messages', () => {
+    receive({ ...draft, caps: ['product-1'], product: 'craggemini' })
     const canvas = render()
     expect(canvas.props.product).toBe('craggemini')
     canvas.props.onSwitchProduct?.('crag-v2')
@@ -304,6 +307,18 @@ describe('preview parent channel', () => {
       origin
     )
   })
+
+  it.each([[undefined], [['layout-1', 'reorder-1']]])(
+    'never sends a product switch when the editor declares caps %j',
+    (caps) => {
+      receive({ ...draft, caps, product: 'craggemini' })
+      const canvas = render()
+      expect(canvas.props.product).toBe('craggemini')
+      parent.postMessage.mockClear()
+      canvas.props.onSwitchProduct?.('crag-v2')
+      expect(parent.postMessage).not.toHaveBeenCalled()
+    }
+  )
 
   it('applies an incoming layout draft instead of dropping the whole message', () => {
     receive({
@@ -322,20 +337,19 @@ describe('preview parent channel', () => {
       },
     })
     render()
-    expect(html).toContain('lg:grid-cols-2 xl:grid-cols-3')
+    expect(html).toContain('sm:grid-cols-2 xl:grid-cols-3')
     expect(html).toContain('data-density="compact"')
     expect(html).toContain('data-featured="true"')
     expect(html).toContain('最超值')
-    expect(html).not.toContain('xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]')
+    expect(html).toContain('展开订单与高级工具')
   })
 
   it('renders the shared default arrangement when the draft carries no layout', () => {
     receive()
     render()
-    // 缺省语义与正式买家页一致：2 列、订单区在下方、显示折合月价。
-    // （本页原先恒单列、恒旁置，与买家页默认并不相符。）
-    expect(html).toContain('grid gap-2.5 lg:grid-cols-2')
-    expect(html).not.toContain('xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]')
+    // 缺省语义与正式买家页一致：2 列、订单区在下方。
+    expect(html).toMatch(/data-plan-grid="" class="[^"]*sm:grid-cols-2"/)
+    expect(html).toContain('展开订单与高级工具')
     expect(html).not.toContain('xl:grid-cols-3')
     expect(html).not.toContain('data-featured')
   })
@@ -388,7 +402,7 @@ describe('preview parent channel', () => {
     expect(parent.postMessage).not.toHaveBeenCalled()
   })
 
-  it('applies CRAGGemini commerce.access_pass drafts and relays access_pass selection', () => {
+  it('applies CRAG Gemini commerce.access_pass drafts and relays access_pass selection', () => {
     receive({
       ...draft,
       product: 'craggemini',
@@ -409,14 +423,13 @@ describe('preview parent channel', () => {
             amount_minor: 10000,
             bonus_slots: 2,
             bonus_days: 30,
-            name: 'CRAGGemini 使用权',
+            name: '一次性使用权',
           },
         },
       },
     })
     const canvas = render()
-    expect(html).toContain('新用户首次必选 · 一次性永久授权')
-    expect(html).toContain('一次买断 · 永久有效')
+    expect(html).toContain('本机还没有，一起开通，只需一次')
     expect(html).toContain('¥100')
     expect(html).toContain('¥120')
     state.layouts.forEach((effect) => effect())
@@ -429,11 +442,13 @@ describe('preview parent channel', () => {
       { type: 'crag-preview:select', sku: 'access_pass' },
       origin
     )
-    canvas.props.onFocus?.('access_pass')
+    canvas.props.onFocus?.({ sku: 'access_pass', field: 'price' })
     expect(parent.postMessage).toHaveBeenLastCalledWith(
       { type: 'crag-preview:focus', sku: 'access_pass', field: 'price' },
       origin
     )
+    canvas.props.onToggle?.('detail')
+    render()
     state.fields
       .find((field) => field.label === '使用权名称')
       ?.onSave('新使用权')
@@ -458,6 +473,122 @@ describe('preview parent channel', () => {
       },
       origin
     )
+  })
+
+  const two = {
+    ...draft,
+    caps: ['layout-1', 'reorder-1', 'product-1'],
+    draft: {
+      plans: [
+        draft.draft.plans[0],
+        { ...draft.draft.plans[0], sku: 'draft-2', name: '第二个' },
+        { ...draft.draft.plans[0], sku: 'off', enabled: false },
+      ],
+    },
+  }
+
+  it('sends exact layout envelopes, including clearing the featured plan', () => {
+    receive(two)
+    const canvas = render()
+    expect(canvas.props.canLayout).toBe(true)
+    for (const change of [
+      { key: 'plan_columns', value: 3 },
+      { key: 'orders_position', value: 'side' },
+      { key: 'featured_sku', value: 'draft-2' },
+      { key: 'featured_sku', value: null },
+    ] as const) {
+      canvas.props.onLayout?.(change)
+      expect(parent.postMessage).toHaveBeenLastCalledWith(
+        { type: 'crag-preview:layout', ...change },
+        origin
+      )
+    }
+    canvas.props.onFocus?.({ target: 'layout' })
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:focus', target: 'layout' },
+      origin
+    )
+  })
+
+  it('moves a plan by keyboard, then announces and refocuses it once the parent applies the order', () => {
+    const focus = vi.fn()
+    const querySelector = vi.fn(() => ({ focus }))
+    Object.assign(document, { querySelector })
+    vi.stubGlobal('CSS', { escape: (value: string) => value })
+    receive({ ...two, seq: 7 })
+    const canvas = render()
+    // 直接取卡片上的移动按钮，走真实的按键处理。
+    const tree = PreviewCanvas(canvas.props) as ReactElement<{
+      children: ReactElement[]
+    }>
+    const frame = tree.props.children[1] as ReactElement<{
+      buy: ReactElement<{
+        editor: {
+          tools: (
+            plan: unknown,
+            featured: boolean
+          ) => ReactElement<{ children: ReactElement[] }>
+        }
+      }>
+    }>
+    const grip = frame.props.buy.props.editor.tools(two.draft.plans[0], false)
+      .props.children[0] as ReactElement<{
+      'data-grip': string
+      onKeyDown: (event: unknown) => void
+    }>
+    expect(grip.props['data-grip']).toBe('draft-1')
+    const preventDefault = vi.fn()
+    parent.postMessage.mockClear()
+    grip.props.onKeyDown({ key: 'ArrowLeft', preventDefault })
+    expect(parent.postMessage).not.toHaveBeenCalled()
+    grip.props.onKeyDown({ key: 'ArrowRight', preventDefault })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    // 只在上架套餐之间排序：移到最后时 before 为 null，不会指向下架套餐。
+    expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith(
+      { type: 'crag-preview:reorder', sku: 'draft-1', before: null, base: 7 },
+      origin
+    )
+    const [first, second, off] = two.draft.plans
+    receive({ ...two, seq: 8, draft: { plans: [second, first, off] } })
+    render()
+    state.layouts.forEach((effect) => effect())
+    expect(html).toContain('已应用名称已移到第 2 位，共 2 个')
+    expect(querySelector).toHaveBeenCalledWith('[data-grip="draft-1"]')
+    expect(focus).toHaveBeenCalledOnce()
+  })
+
+  it('stays usable with an older editor and never sends changes while read-only', () => {
+    receive({ ...two, caps: undefined })
+    const old = render()
+    expect(old.props.canLayout).toBe(false)
+    expect(old.props.canReorder).toBe(false)
+    expect(html).not.toContain('data-grip')
+    receive({ ...two, seq: 2, edit: false })
+    const readOnly = render()
+    parent.postMessage.mockClear()
+    readOnly.props.onReorder?.({ sku: 'draft-1', before: null }, false)
+    readOnly.props.onLayout?.({ key: 'plan_columns', value: 1 })
+    readOnly.props.onFocus?.({ target: 'layout' })
+    expect(parent.postMessage).not.toHaveBeenCalled()
+  })
+
+  it('opens the fold that holds what the parent just edited', () => {
+    receive(two)
+    render()
+    expect(html).not.toContain('这一单怎么算')
+    receive({
+      ...two,
+      seq: 2,
+      draft: {
+        plans: two.draft.plans.map((plan) => ({
+          ...plan,
+          description: '后台新说明',
+        })),
+      },
+    })
+    render()
+    expect(html).toContain('这一单怎么算')
+    expect(html).toContain('后台新说明')
   })
 
   it('applies hash ?theme=light and color-scheme on initial layout before message arrives and removes animate-pulse', () => {

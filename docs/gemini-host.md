@@ -104,7 +104,7 @@ Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 R
 
 后续 `agy` 版本升级工作流（可重复离线标定）：
 1. 在内核仓库（`antigravity-cli-proxy`）运行 `python3 scripts/calibrate-agy.py --fetch-latest --patch-script /path/to/vm2api/scripts/gemini_agy_patch.py --emit-rust`（或 `--agy-bin <path>`），自动校验官方清单 SHA-512、解析 `.gopclntab` 与 Go `abi.Type` 偏移、验证 4 字节资格补丁唯一命中并生成新版本 `AgyHooksProfile`。
-2. 保留旧 Profile（严格按 SHA-256 fail-closed 匹配）并更新内核 `src/acp_spec.json`，在 `vm2api` 侧执行 `node scripts/sync-agy-acp-spec.mjs --from-kernel <kernel>/src/acp_spec.json` 保持逐字节一致。
+2. 保留旧 Profile（严格按 SHA-256 fail-closed 匹配）并更新内核 `src/acp_spec.json`，在 `vm2api` 侧执行 `node tools/spec/sync-agy-acp-spec.mjs --from-kernel <kernel>/src/acp_spec.json` 保持逐字节一致。
 3. 使用 `cli-replay` 双版本 MITM 黄金基线（`--agy-version <old>` 与 `--agy-version <new>`）验收文本、工具、MCP 与生图（`/v1/images/{generations,edits}` 及 Gemini `responseModalities: ["IMAGE"]`）零回归后，再续签发布载荷。
 4. 把新版本加入 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED`：官方下载地址、归档大小与 SHA-512、二进制大小、原版 SHA-256 及 `patch_required` 标记（`1.6.0` 起使用未修改官方原版二进制，`patch_required: False`，`patched_sha256 == unpatched_sha256`；旧版 `1.5.x` 保留 `patch_required: True` 供历史载荷维护与回滚）。SHA-256 一律以内核登记值为准并实测复算，不一致就停下，不要凭记忆填值；是否改 `AGY_DEFAULT_VERSION` 另行决定。维护诊断、安装、升级与修复都从这张表取值并结合载荷 `manifest.json` 的 `min_agy_version` 自动决定复用或升级；`fetch-default-gemini.py` 只接受表内版本，不会拉取未登记的官方最新版，显式 `--agy-version` 若低于载荷 `min_agy_version` 会直接拒绝。未在内核登记摘要的版本，宿主只会提醒、推理时被内核拒绝，不算受支持。
 

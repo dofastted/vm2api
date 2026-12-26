@@ -29,7 +29,7 @@ function KpiRing({
       viewBox='0 0 48 48'
       width={size}
       height={size}
-      className='shrink-0'
+      className='shrink-0 max-md:size-9 max-md:self-start'
       aria-hidden
     >
       <circle
@@ -74,7 +74,7 @@ export function KpiCard({
 }) {
   return (
     <Card className='gap-0 py-0 shadow-none'>
-      <CardContent className='flex h-full items-center gap-3 px-4 py-3.5'>
+      <CardContent className='flex h-full items-center gap-3 px-4 py-3.5 max-md:gap-2 max-md:px-3'>
         {Icon ? (
           <div className='hidden size-9 shrink-0 place-items-center rounded-lg bg-muted/70 @2xl/content:grid'>
             <Icon

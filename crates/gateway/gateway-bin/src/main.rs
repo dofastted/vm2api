@@ -5,7 +5,7 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router, cluster_ready, events,
 };
 #[cfg(unix)]
-use gateway_bin::{spawn_lease_reaper, write_secret_file};
+use gateway_bin::{remove_stale_scheduler_files, spawn_lease_reaper, write_secret_file};
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
@@ -188,6 +188,10 @@ async fn run_gateway(
     let lease_reaper = {
         write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
             .map_err(std::io::Error::other)?;
+        remove_stale_scheduler_files(
+            &cfg.data_dir.join("run"),
+            std::env::var("KIN_BG_COLOR").ok().as_deref(),
+        );
         spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
     };
 

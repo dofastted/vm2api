@@ -16,6 +16,7 @@ import {
   type ChangelogEntry,
   type ReleaseStatus,
 } from '@/features/settings/queries'
+import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
@@ -217,6 +218,11 @@ export function AboutPane() {
               </AlertDescription>
             </Alert>
           ) : null}
+          {!updateRunning &&
+          (data?.upgrade?.state === 'succeeded' ||
+            data?.upgrade?.state === 'failed') ? (
+            <GeminiHostUpgradeNotice />
+          ) : null}
           {data?.needs_wrap_cli_sync ? (
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
@@ -249,7 +255,7 @@ export function AboutPane() {
         <CardContent className='space-y-3'>
           <p className='text-sm text-muted-foreground'>
             在宿主机执行。保留 .env / vms / data。本地槽同步 kernel 与
-            CLI；集群槽按同一份 kernel、cli-node 与 kin-worker / kin-egress
+            CLI；集群槽按同一份 kernel、cli-node 与 kin-egress
             重建镜像并换容器，不改凭证和指纹。
           </p>
           <pre className='overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs'>

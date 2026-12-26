@@ -17,8 +17,6 @@ pub const GEMINI_SLOT_PREFS_KEY: &str = "gemini_slot_prefs";
 pub const GEMINI_CONFIG_KEY: &str = "gemini_config";
 pub const DEFAULT_GEMINI_SCHEDULE_LEVEL: i64 = 5;
 pub const DEFAULT_GEMINI_WEIGHT: i64 = 10;
-pub const GEMINI_DEFAULT_PLATFORM: &str = "windows";
-pub const GEMINI_FALLBACK_GEOS: [&str; 3] = ["New York", "Los Angeles", "Oregon"];
 /// `DEFAULT_DEAD_SLOT_REAP_CONFIG.delay_sec`.
 pub const DEFAULT_REAP_DELAY_SEC: f64 = 3600.0;
 
@@ -473,19 +471,6 @@ pub fn sanitize_config(raw: Option<&Value>) -> Value {
         .unwrap_or(true);
     let mut m = Map::new();
     m.insert("telemetry_enabled".into(), Value::Bool(telemetry));
-    m.insert(
-        "default_platform".into(),
-        Value::from(GEMINI_DEFAULT_PLATFORM),
-    );
-    m.insert(
-        "fallback_geos".into(),
-        Value::Array(
-            GEMINI_FALLBACK_GEOS
-                .iter()
-                .map(|g| Value::from(*g))
-                .collect(),
-        ),
-    );
     Value::Object(m)
 }
 

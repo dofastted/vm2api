@@ -62,7 +62,7 @@ export function StatCell({
         {value}
       </div>
       {hint ? (
-        <div className='mt-0.5 truncate text-[11px] text-muted-foreground'>
+        <div className='mt-0.5 truncate text-[11px] text-muted-foreground max-md:whitespace-normal'>
           {hint}
         </div>
       ) : null}

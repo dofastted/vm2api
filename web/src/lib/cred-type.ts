@@ -2,13 +2,14 @@ import type { AuthScheme, OauthFlavor, Vm } from '@/types/panel-vm'
 import { isCodexVm } from '@/lib/vm-kind'
 
 export type CredType =
-  'oauth' | 'setup-token' | 'official-setup-token' | 'apikey' | 'none'
+  'oauth' | 'setup-token' | 'official-setup-token' | 'apikey' | 'siwc' | 'none'
 
 const CRED_TYPE_LABEL: Record<CredType, string> = {
   oauth: 'OAuth',
   'setup-token': 'Setup Token',
   'official-setup-token': '官方 Setup Token',
   apikey: 'Console',
+  siwc: 'SIWC',
   none: '无凭证',
 }
 
@@ -39,10 +40,12 @@ export function credTypeFromMode(raw: unknown): CredType {
   }
   if (m === 'setup-token') return 'setup-token'
   if (m === 'apikey' || m === 'api-key' || m === 'console') return 'apikey'
+  if (m === 'siwc') return 'siwc'
   return 'oauth'
 }
 
 export function credTypeOf(vm: Vm | undefined): CredType {
+  if (vm?.siwc) return 'siwc'
   if (!vm?.has_token) return 'none'
   return credTypeFromMode(vm.credential_mode || vm.claude_mode || '')
 }
@@ -52,12 +55,13 @@ export function credTypeLabel(type: CredType): string {
 }
 
 /** 「类型」列的三类，按**实际调用上游的形式**归类，而不是按凭证怎么获得。 */
-export type CredEndpoint = 'console' | 'oauth' | 'api' | 'none'
+export type CredEndpoint = 'console' | 'oauth' | 'api' | 'siwc' | 'none'
 
 const CRED_ENDPOINT_LABEL: Record<CredEndpoint, string> = {
   console: 'Console',
   oauth: 'OAuth',
   api: 'API',
+  siwc: 'SIWC',
   none: '无凭证',
 }
 
@@ -75,6 +79,7 @@ export function credEndpointLabel(endpoint: CredEndpoint): string {
  * 但调用形式并没有因此不同。
  */
 export function credEndpointOf(vm: Vm | undefined): CredEndpoint {
+  if (vm?.siwc) return 'siwc'
   if (!vm?.has_token) return 'none'
   if (isCodexVm(vm)) return 'oauth'
   return authSchemeOf(vm) === 'x_api_key' ? 'api' : 'console'
@@ -92,6 +97,7 @@ export function supportsOfficialCc(vm: Vm | undefined): boolean {
  * GPT 槽有 refresh_token 才能刷新。
  */
 export function canRefreshCredential(vm: Vm | undefined): boolean {
+  if (vm?.siwc) return true
   if (isCodexVm(vm)) return Boolean(vm?.has_refresh)
   const type = credTypeOf(vm)
   if (type === 'apikey' || type === 'official-setup-token') return false

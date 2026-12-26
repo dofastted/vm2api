@@ -1647,6 +1647,7 @@ export function VirtualizedLogsTable({
               type='button'
               variant='outline'
               size='sm'
+              className='max-md:min-h-11'
               onClick={handleRetryLogs}
             >
               重试
@@ -1657,6 +1658,7 @@ export function VirtualizedLogsTable({
               type='button'
               variant='outline'
               size='sm'
+              className='max-md:min-h-11'
               onClick={() =>
                 void queryClient?.resetQueries({
                   queryKey: batchQueryOptions.queryKey,
@@ -1694,6 +1696,7 @@ export function VirtualizedLogsTable({
                 type='button'
                 variant='outline'
                 size='sm'
+                className='max-md:min-h-11'
                 onClick={onClearFilters}
               >
                 清除筛选
@@ -1799,7 +1802,7 @@ export function VirtualizedLogsTable({
                 type='button'
                 variant='outline'
                 size='sm'
-                className='h-6 px-2 text-xs'
+                className='h-6 px-2 text-xs max-md:h-11'
                 onClick={handleRetryLogs}
               >
                 重试
@@ -1810,7 +1813,7 @@ export function VirtualizedLogsTable({
                 type='button'
                 variant='outline'
                 size='sm'
-                className='h-6 px-2 text-xs'
+                className='h-6 px-2 text-xs max-md:h-11'
                 onClick={() =>
                   void queryClient?.resetQueries({
                     queryKey: batchQueryOptions.queryKey,
@@ -2218,7 +2221,7 @@ export function VirtualizedLogsTable({
           className={cn(
             'fixed z-50 shadow-lg active:scale-[0.98] motion-reduce:active:scale-100',
             isMobile
-              ? 'inset-x-4 bottom-[calc(1rem+var(--bottom-inset))]'
+              ? 'inset-x-4 bottom-[calc(1rem+var(--bottom-inset))] bg-background dark:bg-background'
               : 'right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] sm:right-8 sm:bottom-8'
           )}
           onClick={scrollToTop}

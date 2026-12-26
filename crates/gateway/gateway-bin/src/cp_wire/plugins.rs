@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gateway_translation::{
     cancel::Cancel,
     config::PLUGIN_ID as TRANSLATION_PLUGIN_ID,
-    engine::{Engine, OutboundFilter, Request},
+    engine::{Engine, OutboundFilter, OwnedFilter, Request},
     plugin::{
         Plugin as TranslationPlugin, PluginError as TranslationError, Stored,
         World as TranslationWorld,
@@ -21,9 +21,15 @@ use gateway_upstream::prompt_translation::{
 };
 use serde_json::{Value, json};
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
+use vm2_monitors::dubias_fingerprint::{
+    DubiasFingerprintMonitor, DubiasFingerprintWorld, PLUGIN_ID as DUBIAS_PLUGIN_ID,
+};
 use vm2_monitors::openai_degraded::{
     CUSTOM_AUDIO_ID, OpenAiDegradedMonitor, OpenAiDegradedWorld, OpenAiSlotInfo, PLUGIN_ID,
     PluginRunError, ProxyCandidate,
+};
+use vm2_monitors::pelican_bicycle::{
+    PLUGIN_ID as PELICAN_PLUGIN_ID, PelicanBicycleMonitor, PelicanBicycleWorld,
 };
 use vm2_panel::handlers::plugins::{PluginApiError, PluginRuntime, plugins_list_payload};
 use vm2_panel::handlers::slots::cache::ListCache;
@@ -85,7 +91,13 @@ fn schedule_level_of(v: &Value) -> Option<u8> {
         .map(|n| n as u8)
 }
 
-fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
+/// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
+/// the audio probe talks to.
+fn is_audio_probe_slot(vm: &Value) -> bool {
+    vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
+}
+
+pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     if !vm2_schedcfg::codex::is_codex_vm(vm) {
         return None;
     }
@@ -130,7 +142,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             let mut out = Vec::new();
             for rec in records {
                 let val = to_serde(&JsValue::Object(rec));
-                if !vm2_schedcfg::codex::is_codex_vm(&val) {
+                if !is_audio_probe_slot(&val) {
                     continue;
                 }
                 let Some(id) = str_field(&val, "id") else {
@@ -586,6 +598,351 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
     }
 }
 
+/// World of the active-probe plugins (`pelican-bicycle`, `dubias-fingerprint`). Their verdicts
+/// reach the `openai-degraded` slot state only through its monitor, which owns the state lock.
+struct ProbePluginWorld {
+    base: Arc<GatewayOpenAiDegradedWorld>,
+    degraded: Arc<OpenAiDegradedMonitor>,
+}
+
+impl PelicanBicycleWorld for ProbePluginWorld {
+    fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>> {
+        OpenAiDegradedWorld::list_openai_slots(self.base.as_ref())
+    }
+
+    fn probe_slot_pelican<'a>(
+        &'a self,
+        vm_id: &'a str,
+        model: &'a str,
+        prompt: &'a str,
+        reasoning_effort: &'a str,
+        session_id: &'a str,
+        timeout_ms: u64,
+    ) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            self.base
+                .monitors_shared
+                .probe_codex_pelican(
+                    vm_id,
+                    model,
+                    prompt,
+                    reasoning_effort,
+                    session_id,
+                    timeout_ms,
+                )
+                .await
+        })
+    }
+
+    fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .get_plugin(PELICAN_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .upsert_plugin(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn update_last_run<'a>(
+        &'a self,
+        default_enabled: bool,
+        default_config: &'a Value,
+        last_run_at: &'a str,
+        summary: &'a Value,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .update_plugin_last_run(
+                    PELICAN_PLUGIN_ID,
+                    default_enabled,
+                    default_config,
+                    last_run_at,
+                    summary,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn load_slot_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .slot_state_map(PELICAN_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_slot_state<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .get_slot_state(PELICAN_PLUGIN_ID, vm_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_slot_state<'a>(
+        &'a self,
+        rec: &'a PluginSlotStateRecord,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .upsert_slot_state(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn insert_run<'a>(
+        &'a self,
+        run: &'a PluginRunRecord,
+    ) -> BoxFut<'a, Result<PluginRunRecord, String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .insert_run(run)
+                .await
+                .map_err(|e| e.to_string())?;
+            let out = committed.value().clone();
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(out)
+        })
+    }
+
+    fn list_runs(&self, limit: i64) -> BoxFut<'_, Result<Vec<PluginRunRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .list_runs(PELICAN_PLUGIN_ID, limit)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn load_openai_degraded_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        OpenAiDegradedWorld::load_slot_states(self.base.as_ref())
+    }
+
+    fn apply_manual_degraded_sync<'a>(
+        &'a self,
+        vm_id: &'a str,
+        degraded: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.degraded.apply_manual_review(vm_id, degraded))
+    }
+
+    fn on_state_changed(&self) {
+        OpenAiDegradedWorld::on_state_changed(self.base.as_ref());
+    }
+}
+
+impl DubiasFingerprintWorld for ProbePluginWorld {
+    fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>> {
+        OpenAiDegradedWorld::list_openai_slots(self.base.as_ref())
+    }
+
+    fn fingerprint_sample<'a>(&'a self, vm_id: &'a str, args: &'a Value) -> BoxFut<'a, Value> {
+        Box::pin(self.base.monitors_shared.fingerprint_sample(vm_id, args))
+    }
+
+    fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .get_plugin(DUBIAS_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .upsert_plugin(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn update_last_run<'a>(
+        &'a self,
+        default_enabled: bool,
+        default_config: &'a Value,
+        last_run_at: &'a str,
+        summary: &'a Value,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .update_plugin_last_run(
+                    DUBIAS_PLUGIN_ID,
+                    default_enabled,
+                    default_config,
+                    last_run_at,
+                    summary,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn load_slot_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .slot_state_map(DUBIAS_PLUGIN_ID)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_slot_state<'a>(
+        &'a self,
+        vm_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .get_slot_state(DUBIAS_PLUGIN_ID, vm_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_slot_state<'a>(
+        &'a self,
+        rec: &'a PluginSlotStateRecord,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .upsert_slot_state(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(())
+        })
+    }
+
+    fn insert_run<'a>(
+        &'a self,
+        rec: &'a PluginRunRecord,
+    ) -> BoxFut<'a, Result<PluginRunRecord, String>> {
+        Box::pin(async move {
+            let committed = self
+                .base
+                .store
+                .plugins()
+                .insert_run(rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            let saved = committed.value().clone();
+            committed.publish(self.base.store.cache().as_ref());
+            Ok(saved)
+        })
+    }
+
+    fn list_runs(&self, limit: i64) -> BoxFut<'_, Result<Vec<PluginRunRecord>, String>> {
+        Box::pin(async move {
+            self.base
+                .store
+                .plugins()
+                .list_runs(DUBIAS_PLUGIN_ID, limit)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn load_openai_degraded_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        OpenAiDegradedWorld::load_slot_states(self.base.as_ref())
+    }
+
+    fn apply_manual_degraded_sync<'a>(
+        &'a self,
+        vm_id: &'a str,
+        degraded: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.degraded.apply_manual_review(vm_id, degraded))
+    }
+
+    fn note_manual_suspected_recovery<'a>(
+        &'a self,
+        vm_id: &'a str,
+        model: &'a str,
+        detail: &'a str,
+        fingerprint: &'a Value,
+        at: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(
+            self.degraded
+                .note_suspected_recovery(vm_id, model, detail, fingerprint, at),
+        )
+    }
+
+    fn on_state_changed(&self) {
+        OpenAiDegradedWorld::on_state_changed(self.base.as_ref());
+    }
+}
+
 fn map_err(err: PluginRunError) -> PluginApiError {
     PluginApiError {
         status: err.status,
@@ -695,6 +1052,36 @@ impl gateway_translation::memory::SentStore for GatewaySentStore {
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
+/// The engine's reply handle as the gateway's response path sees it: the segment shape
+/// (annotation + translation) stays in the plugin crate, the injection points stay in the
+/// gateway, and this newtype is the only seam between them (the orphan rule makes a direct
+/// impl impossible: the trait and the type live in different crates than this one).
+pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine::ReplyHandle>);
+
+#[async_trait::async_trait]
+impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInjection {
+    fn final_only(&self) -> bool {
+        self.0.final_only()
+    }
+
+    fn echo(&self) -> String {
+        self.0.echo().to_owned()
+    }
+
+    async fn translate(&self, text: &str, cancelled: bool) -> String {
+        if cancelled {
+            return String::new();
+        }
+        // The handle bounds itself: its own timeout, its per-request attempt budget, and a
+        // passthrough (empty) on failure — the gateway's answer never waits on the provider.
+        let cancel = gateway_translation::cancel::Cancel::new();
+        self.0.translate_block(text, &cancel).await
+    }
+
+    fn segment(&self, shown: &str, translated: &str) -> String {
+        self.0.segment(shown, translated)
+    }
+}
 #[async_trait::async_trait]
 impl PromptTranslator for GatewayPromptTranslator {
     fn enabled(&self) -> bool {
@@ -717,6 +1104,7 @@ impl PromptTranslator for GatewayPromptTranslator {
         scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
+        reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation {
         // Nothing around Step 2 enforces the request's deadline, so the engine is given it and
         // stops there by itself; the token covers a cancellation of this future only.
@@ -743,6 +1131,7 @@ impl PromptTranslator for GatewayPromptTranslator {
                     api_key_id: scope.api_key_id,
                     account_id: scope.account_id,
                     outbound_filter,
+                    reply_filter,
                 },
             )
             .await;
@@ -752,7 +1141,15 @@ impl PromptTranslator for GatewayPromptTranslator {
                     status = outcome.meta.as_ref().map(|meta| meta.status),
                     "[plugin:claude-translation] prompt"
                 );
-                if outcome.changed {
+                // 工具回合可能只需翻译最终答复，是否保留句柄由引擎决定。
+                if let Some(reply) = outcome.reply {
+                    let translator = Arc::new(GatewayReplyInjection(reply));
+                    if outcome.changed {
+                        PromptTranslation::ChangedWithReply { translator }
+                    } else {
+                        PromptTranslation::ReplyOnly { translator }
+                    }
+                } else if outcome.changed {
                     PromptTranslation::Changed
                 } else {
                     PromptTranslation::Untouched
@@ -785,9 +1182,12 @@ fn unknown_plugin(id: &str) -> PluginApiError {
     PluginApiError::not_found("plugin_not_found", format!("未知插件: {id}"))
 }
 
-/// Registry of built-in panel plugins: `openai-degraded` and `claude-translation`.
+/// Registry of built-in panel plugins: `openai-degraded`, `pelican-bicycle`,
+/// `dubias-fingerprint` and `claude-translation`.
 pub struct GatewayPlugins {
     pub openai_degraded: Arc<OpenAiDegradedMonitor>,
+    pub pelican_bicycle: Arc<PelicanBicycleMonitor>,
+    pub dubias_fingerprint: Arc<DubiasFingerprintMonitor>,
     pub claude_translation: Arc<TranslationPlugin>,
     /// The deployment's routing document, as of now. A panel preview is bound by the same
     /// redaction rules a real request meets: the boundary is rebuilt per preview from this.
@@ -803,8 +1203,21 @@ impl GatewayPlugins {
     ) -> Self {
         let now: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| vm2_jscompat::time::now_millis() as i64);
+        let degraded = Arc::new(OpenAiDegradedMonitor::new(
+            Arc::clone(&world) as Arc<dyn OpenAiDegradedWorld>,
+            Arc::clone(&now),
+        ));
+        let probe_world = Arc::new(ProbePluginWorld {
+            base: world,
+            degraded: Arc::clone(&degraded),
+        });
         Self {
-            openai_degraded: Arc::new(OpenAiDegradedMonitor::new(world, now)),
+            openai_degraded: degraded,
+            pelican_bicycle: Arc::new(PelicanBicycleMonitor::new(
+                Arc::clone(&probe_world) as Arc<dyn PelicanBicycleWorld>,
+                Arc::clone(&now),
+            )),
+            dubias_fingerprint: Arc::new(DubiasFingerprintMonitor::new(probe_world, now)),
             claude_translation: Arc::new(TranslationPlugin::new(
                 translation,
                 translation_world,
@@ -905,7 +1318,14 @@ impl PluginRuntime for GatewayPlugins {
             .summary()
             .await
             .map_err(map_translation)?;
-        Ok(plugins_list_payload(vec![degraded, translation]))
+        let pelican = self.pelican_bicycle.summary().await.map_err(map_err)?;
+        let dubias = self.dubias_fingerprint.summary().await.map_err(map_err)?;
+        Ok(plugins_list_payload(vec![
+            degraded,
+            pelican,
+            dubias,
+            translation,
+        ]))
     }
 
     async fn get_plugin(&self, id: &str, runs_limit: i64) -> Result<Value, PluginApiError> {
@@ -916,6 +1336,20 @@ impl PluginRuntime for GatewayPlugins {
                 .summary()
                 .await
                 .map_err(map_translation);
+        }
+        if id == PELICAN_PLUGIN_ID {
+            return self
+                .pelican_bicycle
+                .detail(runs_limit)
+                .await
+                .map_err(map_err);
+        }
+        if id == DUBIAS_PLUGIN_ID {
+            return self
+                .dubias_fingerprint
+                .detail(runs_limit)
+                .await
+                .map_err(map_err);
         }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
@@ -934,6 +1368,12 @@ impl PluginRuntime for GatewayPlugins {
                 .await
                 .map_err(map_translation);
         }
+        if id == PELICAN_PLUGIN_ID {
+            return self.pelican_bicycle.update(body).await.map_err(map_err);
+        }
+        if id == DUBIAS_PLUGIN_ID {
+            return self.dubias_fingerprint.update(body).await.map_err(map_err);
+        }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
         }
@@ -950,6 +1390,35 @@ impl PluginRuntime for GatewayPlugins {
                 .preview(body, &redaction)
                 .await
                 .map_err(map_translation);
+        }
+        if id == DUBIAS_PLUGIN_ID {
+            let vm_id = body
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let only_untested = body
+                .get("only_untested")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return self
+                .dubias_fingerprint
+                .start_manual_run(vm_id, only_untested)
+                .await
+                .map_err(map_err);
+        }
+        if id == PELICAN_PLUGIN_ID {
+            let vm_id = body
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let out = self.pelican_bicycle.run_now(vm_id).await.map_err(map_err)?;
+            return Ok(json!({
+                "plugin_id": PELICAN_PLUGIN_ID,
+                "run": out.run,
+                "results": out.results,
+            }));
         }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
@@ -973,6 +1442,19 @@ impl PluginRuntime for GatewayPlugins {
                 "unsupported",
                 "该插件没有槽位可恢复",
             ));
+        }
+        if id == PELICAN_PLUGIN_ID {
+            let vm_id = body
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| PluginApiError::bad_request("invalid_vm_id", "缺少 vm_id"))?;
+            return self
+                .pelican_bicycle
+                .set_manual_verdict(vm_id, "clear", true)
+                .await
+                .map_err(map_err);
         }
         if id != PLUGIN_ID {
             return Err(unknown_plugin(id));
@@ -1102,6 +1584,35 @@ impl PluginRuntime for LatePlugins {
 
 /// Register the Leader-only scheduled job for built-in plugins on [`JobRunner`].
 pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
+    // No job timeout: every sample is time-bounded, and a pool-wide abort would lose the round.
+    let dubias = Arc::clone(&plugins.dubias_fingerprint);
+    runner.register(
+        JobSpec::leader("plugin-dubias-fingerprint", Duration::from_secs(60))
+            .initial_delay(Duration::from_secs(60)),
+        job(move |_ctx| {
+            let dubias = Arc::clone(&dubias);
+            async move {
+                match dubias.maybe_run_scheduled().await {
+                    Some(_) => Ok(JobOutcome::Done),
+                    None => Ok(JobOutcome::Skipped("not_due_or_disabled".into())),
+                }
+            }
+        }),
+    );
+    let pelican = Arc::clone(&plugins.pelican_bicycle);
+    runner.register(
+        JobSpec::leader("plugin-pelican-bicycle", Duration::from_secs(60))
+            .initial_delay(Duration::from_secs(45)),
+        job(move |_ctx| {
+            let pelican = Arc::clone(&pelican);
+            async move {
+                match pelican.maybe_run_scheduled().await {
+                    Some(_) => Ok(JobOutcome::Done),
+                    None => Ok(JobOutcome::Skipped("not_due_or_disabled".into())),
+                }
+            }
+        }),
+    );
     let mon = Arc::clone(&plugins.openai_degraded);
     runner.register(
         JobSpec::leader("plugin-openai-degraded", Duration::from_secs(30))
@@ -1122,6 +1633,16 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
 #[cfg(test)]
 mod slot_identity_tests {
     use super::*;
+
+    #[test]
+    fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
+        let gpt = json!({"id": "vm-c-01", "platform": "openai", "status": "running", "codex": {}});
+        assert!(is_audio_probe_slot(&gpt));
+        let mut siwc = gpt.clone();
+        siwc["codex"]["siwc"] = json!({"subject": "user-1"});
+        assert!(!is_audio_probe_slot(&siwc));
+        assert!(!is_audio_probe_slot(&json!({"id": "vm-01"})));
+    }
 
     #[test]
     fn probes_follow_account_and_credential_version() {
@@ -1247,7 +1768,7 @@ mod translation_tests {
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
         let began = tokio::time::Instant::now();
         let outcome = stalled(config.clone(), "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
@@ -1263,7 +1784,7 @@ mod translation_tests {
             ..config
         };
         let outcome = stalled(strict, "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(
             outcome,
@@ -1272,6 +1793,70 @@ mod translation_tests {
                 reason: "translation_timeout",
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_result_keeps_only_the_reply_when_reply_translation_is_enabled() {
+        use gateway_ir::{CacheTtl, FlatBlock, FlatItem};
+
+        let original = [
+            FlatItem::user_text(0, "查一下结果"),
+            FlatItem {
+                block: FlatBlock::ToolCall {
+                    call_id: "q".into(),
+                    name: "lookup".into(),
+                    args_json: "{}".into(),
+                    signature: None,
+                },
+                ..FlatItem::assistant_text(1, "")
+            },
+            FlatItem {
+                block: FlatBlock::ToolResult {
+                    call_id: "q".into(),
+                    tool_name: None,
+                    output_text: "done".into(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                cache_ttl: Some(CacheTtl::FiveMin),
+                ..FlatItem::user_text(2, "")
+            },
+        ];
+        let scope = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
+        };
+        let budget = PromptTranslationBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            total_ms: 5_000,
+        };
+        for translate_replies in [true, false] {
+            let config = TranslationConfig {
+                enabled: true,
+                translate_replies,
+                final_only: true,
+                ..TranslationConfig::default()
+            };
+            let plugin = stalled(config, "fixture-key");
+            let mut items = original.clone();
+            let outcome = plugin
+                .translate(&mut items, scope, budget, None, None)
+                .await;
+            assert_eq!(plugin.0.stats()["tool_result"], 1);
+            assert_eq!(items, original);
+            if translate_replies {
+                let PromptTranslation::ReplyOnly { translator } = outcome else {
+                    panic!("工具回合应保留回复翻译句柄");
+                };
+                assert!(translator.final_only());
+                assert!(translator.echo().is_empty());
+            } else {
+                assert_eq!(outcome, PromptTranslation::Untouched);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1293,7 +1878,9 @@ mod translation_tests {
         let translator = GatewayPromptTranslator(engine);
         assert!(!translator.enabled());
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
-        let outcome = translator.translate(&mut items, scope, budget, None).await;
+        let outcome = translator
+            .translate(&mut items, scope, budget, None, None)
+            .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
     }
@@ -1347,7 +1934,7 @@ mod translation_tests {
 #[cfg(test)]
 mod translation_store_tests {
     //! The plugin row against a real PostgreSQL: the repository, the column cipher and a reload.
-    //! Like the other database-backed tests this needs `TEST_PG_URL` / `VM2API_TEST_PG_URL`, and
+    //! Like the other database-backed tests this needs `VM2API_TEST_PG_URL`, and
     //! returns at once without one.
 
     use super::*;
@@ -1419,11 +2006,7 @@ mod translation_store_tests {
 
     /// A throwaway schema holding the plugin tables.
     async fn pg_pool() -> Option<(String, deadpool_postgres::Pool)> {
-        let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())?;
+        let base_url = gateway_store::test_pg_url()?;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() % 1_000_000)

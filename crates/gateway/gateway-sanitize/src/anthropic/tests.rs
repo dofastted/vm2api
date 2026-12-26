@@ -89,8 +89,11 @@ fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in
     req.items.push(FlatItem::user_text(2, "next"));
     req.after_parse();
     let shared = Arc::new(req);
-    // Default config has `preserve_thinking_signatures == false`: must NOT strip advisor blobs.
-    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    // Default config has `preserve_thinking_signatures == true` and
+    // `preserve_thinking_signatures_on_switch == false`: neither default nor explicit `false`
+    // strips advisor blobs.
+    assert!(AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures_on_switch);
 
     for channel in [
         TargetChannel::CcNativeCrag,
@@ -1460,7 +1463,7 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     ctx_t3.slot_switched = false;
     ctx_t3.session_purified = true;
     ctx_t3.needs_signature_strip = true;
-    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
     AnthropicPreSanitizer
         .sanitize(&mut draft_t3, &ctx_t3)
         .unwrap();
@@ -1474,9 +1477,27 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
             _ => None,
         })
         .collect();
+    assert_eq!(
+        remaining_sigs,
+        vec!["sig_verified_acct_b_owner_12345678"],
+        "default (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
+    );
+
+    // Explicit inbound=false, on_switch=false strips even verified target-account signatures on Turn N+1.
+    let mut draft_t3_strip = AttemptDraft::from_shared(Arc::new(req_t3));
+    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+        preserve_thinking_signatures: false,
+        preserve_thinking_signatures_on_switch: false,
+        ..Default::default()
+    })
+    .sanitize(&mut draft_t3_strip, &ctx_t3)
+    .unwrap();
     assert!(
-        remaining_sigs.is_empty(),
-        "default strips even verified signatures after a switch"
+        !draft_t3_strip
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "inbound=false + on_switch=false must strip even verified target-account signatures on Turn N+1"
     );
 }
 
@@ -1624,104 +1645,232 @@ fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
 
 #[test]
 fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
-    // 1. Unrecorded bogus signature (e.g. "forged_foreign_sig_xyz") is stripped even on
-    //    primary slot (`slot_switched = false`, `session_purified = false`).
-    let mut req_bogus = NormalizedFlatRequest::new(RoutingFacts::new(
+    // Verify config defaults from omitted JSON (`inbound = true`, `on_switch = false`).
+    let default_cfg = AnthropicSanitizerConfig::from_routing_json(&json!({}));
+    assert!(default_cfg.preserve_thinking_signatures);
+    assert!(!default_cfg.preserve_thinking_signatures_on_switch);
+
+    // Build a request with:
+    // - Turn 1: old/foreign thinking (`acct-a`) + unknown-owner `redacted_thinking`
+    // - Turn 3: target-slot thinking (`acct-b`) + target-slot `redacted_thinking` (`acct-b`)
+    // - Turn 3: foreign-vendor (`Gemini`) thinking signature (must ALWAYS be stripped)
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
         false,
     ));
-    req_bogus.items = vec![
+    req.items = vec![
         FlatItem::user_text(0, "hi"),
         FlatItem {
             role: FlatRole::Assistant,
             block: FlatBlock::Thinking {
-                text: Some("secret reasoning".to_owned()),
+                text: Some("acct-a thought".to_owned()),
                 signature: Some(VendorSignature::new(
                     VendorProto::Anthropic,
+                    Some("acct-a".into()),
+                    "sig_acct_a",
+                )),
+                sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_unknown".to_owned(),
+                    origin_account_id: None,
+                }),
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem::assistant_text(1, "answer-1"),
+        FlatItem::user_text(2, "next"),
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("acct-b thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acct-b".into()),
+                    "sig_acct_b",
+                )),
+                sealed: None,
+            },
+            turn_index: 3,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(3, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_acct_b".to_owned(),
+                    origin_account_id: Some("acct-b".into()),
+                }),
+            },
+            turn_index: 3,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(3, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("gemini thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
                     None,
-                    "forged_foreign_sig_xyz",
+                    "sig_foreign_gemini",
                 )),
                 sealed: None,
             },
-            turn_index: 1,
+            turn_index: 3,
             readonly_protected: true,
-            ..FlatItem::assistant_text(1, "")
+            ..FlatItem::assistant_text(3, "")
         },
-        FlatItem::assistant_text(1, "answer"),
+        FlatItem::assistant_text(3, "answer-2"),
     ];
-    req_bogus.after_parse();
-    let mut ctx_primary = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
-    ctx_primary.account_id = "acc-a".into();
-    let mut draft_bogus = AttemptDraft::from_shared(Arc::new(req_bogus));
-    AnthropicPreSanitizer
-        .sanitize(&mut draft_bogus, &ctx_primary)
-        .unwrap();
-    assert!(
-        !draft_bogus
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "unrecorded malformed signature must be stripped pre-dispatch"
-    );
+    req.after_parse();
+    let shared = Arc::new(req);
 
-    let mut req_owned = NormalizedFlatRequest::new(RoutingFacts::new(
-        WireProtocol::Anthropic,
-        "claude-sonnet-4-6",
-        false,
-    ));
-    req_owned.items = vec![
-        FlatItem::user_text(0, "hi"),
-        FlatItem {
-            role: FlatRole::Assistant,
-            block: FlatBlock::Thinking {
-                text: Some("valid reasoning".to_owned()),
-                signature: Some(VendorSignature::new(
-                    VendorProto::Anthropic,
-                    Some("acc-a".into()),
-                    "sig_recorded_acc_a",
-                )),
-                sealed: None,
-            },
-            turn_index: 1,
-            readonly_protected: true,
-            ..FlatItem::assistant_text(1, "")
-        },
-        FlatItem::assistant_text(1, "answer"),
-    ];
-    req_owned.after_parse();
-    let mut ctx_same = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
-    ctx_same.account_id = "acc-a".into();
-    ctx_same.session_purified = true;
-    ctx_same.needs_signature_strip = true;
-    let mut draft_same = AttemptDraft::from_shared(Arc::new(req_owned.clone()));
-    AnthropicPreSanitizer
-        .sanitize(&mut draft_same, &ctx_same)
-        .unwrap();
-    assert!(
-        !draft_same
+    let sigs_in = |draft: &AttemptDraft| -> Vec<String> {
+        draft
             .items()
             .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "default must strip even a same-account recorded signature"
-    );
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+                    ..
+                } => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    };
 
-    let mut ctx_cross = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
-    ctx_cross.account_id = "acc-b".into();
-    let mut draft_cross = AttemptDraft::from_shared(Arc::new(req_owned));
-    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
-        preserve_thinking_signatures: true,
-        ..Default::default()
-    })
-    .sanitize(&mut draft_cross, &ctx_cross)
-    .unwrap();
-    assert!(
-        draft_cross
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "enabled policy must retain recorded Anthropic signatures after changing accounts"
-    );
+    // Exhaustive 2×2 matrix across normal, switch, and post-switch purified turns on both channels.
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        for (inbound, on_switch) in [(true, false), (true, true), (false, false), (false, true)] {
+            let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({
+                "compatibility": {
+                    "preserve_thinking_signatures": inbound,
+                    "preserve_thinking_signatures_on_switch": on_switch,
+                }
+            }));
+            assert_eq!(cfg.preserve_thinking_signatures, inbound);
+            assert_eq!(cfg.preserve_thinking_signatures_on_switch, on_switch);
+
+            // 1. Normal turn (`!slot_switched && !session_purified`) -> governed by Stage 1 (`inbound`).
+            let mut ctx_normal = SlotContext::new(channel, "slot-b");
+            ctx_normal.account_id = "acct-b".into();
+            let mut draft_normal = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg.clone())
+                .sanitize(&mut draft_normal, &ctx_normal)
+                .unwrap();
+            let normal_sigs = sigs_in(&draft_normal);
+            assert!(!normal_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            assert_eq!(draft_normal.preserve_thinking_signatures, inbound);
+            if inbound {
+                assert_eq!(
+                    normal_sigs,
+                    vec![
+                        "sig_acct_a",
+                        "redacted_unknown",
+                        "sig_acct_b",
+                        "redacted_acct_b"
+                    ],
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}"
+                );
+            } else {
+                assert!(
+                    normal_sigs.is_empty(),
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}: {normal_sigs:?}"
+                );
+            }
+
+            // 2. Switch turn (`slot_switched = true, session_purified = true`) -> governed by Stage 2 (`on_switch`).
+            let mut ctx_switch = SlotContext::new(channel, "slot-b");
+            ctx_switch.account_id = "acct-b".into();
+            ctx_switch.slot_switched = true;
+            ctx_switch.session_purified = true;
+            ctx_switch.needs_signature_strip = true;
+            let mut draft_switch = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg.clone())
+                .sanitize(&mut draft_switch, &ctx_switch)
+                .unwrap();
+            let switch_sigs = sigs_in(&draft_switch);
+            assert!(!switch_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            assert_eq!(draft_switch.preserve_thinking_signatures, on_switch);
+            if on_switch {
+                assert_eq!(
+                    switch_sigs,
+                    vec![
+                        "sig_acct_a",
+                        "redacted_unknown",
+                        "sig_acct_b",
+                        "redacted_acct_b"
+                    ],
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}"
+                );
+            } else {
+                assert!(
+                    switch_sigs.is_empty(),
+                    "channel={channel:?} inbound={inbound} on_switch={on_switch}: {switch_sigs:?}"
+                );
+            }
+
+            // 3. Post-switch purified turn (`slot_switched = false, session_purified = true`):
+            //    - on_switch=true  -> PreserveAll
+            //    - on_switch=false, inbound=true -> PreserveTargetAccountOnly (only `acct-b` survives)
+            //    - on_switch=false, inbound=false -> StripAll
+            let mut ctx_post = SlotContext::new(channel, "slot-b");
+            ctx_post.account_id = "acct-b".into();
+            ctx_post.slot_switched = false;
+            ctx_post.session_purified = true;
+            ctx_post.needs_signature_strip = true;
+            let mut draft_post = AttemptDraft::from_shared(Arc::clone(&shared));
+            ConfiguredAnthropicPreSanitizer::new(cfg)
+                .sanitize(&mut draft_post, &ctx_post)
+                .unwrap();
+            let post_sigs = sigs_in(&draft_post);
+            assert!(!post_sigs.contains(&"sig_foreign_gemini".to_owned()));
+            match (inbound, on_switch) {
+                (_, true) => {
+                    assert!(draft_post.preserve_thinking_signatures);
+                    assert_eq!(
+                        post_sigs,
+                        vec![
+                            "sig_acct_a",
+                            "redacted_unknown",
+                            "sig_acct_b",
+                            "redacted_acct_b"
+                        ],
+                    );
+                }
+                (true, false) => {
+                    assert!(draft_post.preserve_thinking_signatures);
+                    assert_eq!(post_sigs, vec!["sig_acct_b", "redacted_acct_b"]);
+                }
+                (false, false) => {
+                    assert!(!draft_post.preserve_thinking_signatures);
+                    assert!(post_sigs.is_empty());
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -3696,4 +3845,1355 @@ fn crag_4806_memory_dir_is_forwarded_verbatim_to_new_kernels_without_aliases() {
     assert_eq!(none.outbound_client_memory_dir, None);
     let other = format!("{}/MEMORY.md", workspace_mem("linux"));
     assert_eq!(none.id_map.restore_virtual_paths_in_text(&other), other);
+}
+
+#[test]
+fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_absent() {
+    let pool_sigs = vec![
+        "EpMCCosBCBAYAipA_POOL_SIG_ALPHA_0001".to_owned(),
+        "EvUCCosBCBAYAipA_POOL_SIG_BETA_0002".to_owned(),
+        "EswECosBCBAYAipA_POOL_SIG_GAMMA_0003".to_owned(),
+    ];
+    let routing_on = json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": [
+                    "  EpMCCosBCBAYAipA_POOL_SIG_ALPHA_0001  ",
+                    "EvUCCosBCBAYAipA_POOL_SIG_BETA_0002",
+                    "EpMCCosBCBAYAipA_POOL_SIG_ALPHA_0001",
+                    "",
+                    "bad sig with space",
+                    "EswECosBCBAYAipA_POOL_SIG_GAMMA_0003"
+                ]
+            }
+        }
+    });
+    let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_on);
+    assert!(cfg.is_thinking_signature_replace_active());
+    assert_eq!(cfg.thinking_signature_pool.signatures.as_ref(), &pool_sigs);
+
+    let mk_assistant_block = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        readonly_protected: true,
+        ..FlatItem::assistant_text(turn, "")
+    };
+    let mk_user_block = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        ..FlatItem::user_text(turn, "")
+    };
+
+    // 1. First turn without any thinking block: MUST NOT add thinking or signature.
+    let mut first_turn = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    first_turn
+        .items
+        .push(FlatItem::user_text(0, "hello turn 1"));
+    let mut draft_t1 = AttemptDraft::from_shared(Arc::new(first_turn));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-pool");
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_t1, &ctx, &cfg)
+        .unwrap();
+    assert!(
+        !draft_t1
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "first request without thinking signature must never synthesize a thinking block"
+    );
+
+    // 2. Thinking block WITHOUT signature: MUST NOT add a signature.
+    let mut unsigned_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    unsigned_req.items.push(FlatItem::user_text(0, "question"));
+    unsigned_req.items.push(mk_assistant_block(
+        1,
+        FlatBlock::Thinking {
+            text: Some("unsigned thought".to_owned()),
+            signature: None,
+            sealed: None,
+        },
+    ));
+    unsigned_req
+        .items
+        .push(FlatItem::assistant_text(1, "answer"));
+    unsigned_req.items.push(FlatItem::user_text(2, "follow up"));
+    let mut draft_unsigned = AttemptDraft::from_shared(Arc::new(unsigned_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_unsigned, &ctx, &cfg)
+        .unwrap();
+    assert!(
+        !draft_unsigned
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "unsigned thinking block must not be given a synthetic signature"
+    );
+
+    // 3. Multi-signature conversation (3 signatures): ALL replaced with distinct pool entries,
+    //    including tampered/foreign-account signatures, and works on both CRAG and API-Direct.
+    let mut multi_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    multi_req.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(1024),
+        display: None,
+    };
+    multi_req.items.push(FlatItem::user_text(0, "turn 1"));
+    multi_req.items.push(mk_assistant_block(
+        1,
+        FlatBlock::Thinking {
+            text: Some("thought 1".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some("old-acct".into()),
+                "TAMPERED_CLIENT_SIG_1",
+            )),
+            sealed: None,
+        },
+    ));
+    multi_req.items.push(FlatItem::assistant_text(1, "reply 1"));
+    multi_req.items.push(FlatItem::user_text(2, "turn 2"));
+    multi_req.items.push(mk_assistant_block(
+        3,
+        FlatBlock::Thinking {
+            text: Some("thought 2".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "TAMPERED_CLIENT_SIG_2",
+            )),
+            sealed: None,
+        },
+    ));
+    multi_req.items.push(mk_assistant_block(
+        3,
+        FlatBlock::ToolCall {
+            call_id: "toolu_01PoolTool".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+    ));
+    multi_req.items.push(mk_user_block(
+        4,
+        FlatBlock::ToolResult {
+            call_id: "toolu_01PoolTool".to_owned(),
+            output_text: "ok".to_owned(),
+            attachments: Vec::new(),
+            loaded_tools: Vec::new(),
+            is_error: false,
+            tool_name: Some("Read".to_owned()),
+        },
+    ));
+    multi_req.items.push(mk_assistant_block(
+        5,
+        FlatBlock::Thinking {
+            text: Some("thought 3".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "TAMPERED_CLIENT_SIG_3",
+            )),
+            sealed: None,
+        },
+    ));
+    multi_req.items.push(FlatItem::assistant_text(5, "reply 2"));
+    multi_req.items.push(FlatItem::user_text(6, "turn 3"));
+    let shared_multi = Arc::new(multi_req);
+
+    // Even when `preserve_thinking_signatures = false` and `slot_switched = true`, active pool
+    // replacement replaces and preserves every Anthropic thinking signature and keeps open-loop thinking.
+    let mut cfg_strict_strip = cfg.clone();
+    cfg_strict_strip.preserve_thinking_signatures = false;
+    cfg_strict_strip.preserve_thinking_signatures_on_switch = false;
+
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        let mut sctx = SlotContext::new(channel, "slot-new");
+        sctx.account_id = "acct-new".into();
+        sctx.slot_switched = true;
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_multi));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &sctx, &cfg_strict_strip)
+            .unwrap();
+        let out_sigs: Vec<String> = draft
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } => Some(sig.raw_signature.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out_sigs.len(), 3, "{channel:?}");
+        for sig in &out_sigs {
+            assert!(
+                pool_sigs.contains(sig),
+                "{channel:?}: replaced signature must come from pool, got {sig}"
+            );
+            assert!(!sig.starts_with("TAMPERED_CLIENT_SIG_"));
+        }
+        let unique: HashSet<&String> = out_sigs.iter().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "{channel:?}: 3 signatures with pool of 3 should draw 3 distinct entries"
+        );
+        assert!(draft.preserve_thinking_signatures, "{channel:?}");
+        assert!(
+            matches!(draft.params().thinking, ThinkingMode::Enabled { .. }),
+            "{channel:?}: open tool loop thinking must stay enabled"
+        );
+    }
+
+    // 4. Randomness across repeated inbound requests: 40 single-signature requests against a 3-entry
+    //    pool must draw more than one distinct signature.
+    let mut single_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    single_req.items.push(FlatItem::user_text(0, "turn 1"));
+    single_req.items.push(mk_assistant_block(
+        1,
+        FlatBlock::Thinking {
+            text: Some("thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "ORIGINAL_INBOUND_SIG",
+            )),
+            sealed: None,
+        },
+    ));
+    single_req.items.push(FlatItem::assistant_text(1, "reply"));
+    single_req.items.push(FlatItem::user_text(2, "turn 2"));
+    let shared_single = Arc::new(single_req);
+    let mut seen_picks = HashSet::new();
+    for _ in 0..40 {
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_single));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &ctx, &cfg)
+            .unwrap();
+        let sig = draft
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                _ => None,
+            })
+            .expect("replaced signature");
+        assert!(pool_sigs.contains(&sig));
+        seen_picks.insert(sig);
+    }
+    assert!(
+        seen_picks.len() >= 2,
+        "expected randomized selection across 40 requests, saw only {seen_picks:?}"
+    );
+
+    // 5. Foreign-vendor (Gemini) signature is still stripped and `redacted_thinking` is never
+    //    overwritten with a thinking signature.
+    let mut mixed_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    mixed_req.items.push(FlatItem::user_text(0, "q"));
+    mixed_req.items.push(mk_assistant_block(
+        1,
+        FlatBlock::Thinking {
+            text: Some("gemini thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Gemini,
+                Some("gem-acct".into()),
+                "gemini_thought_sig_abc",
+            )),
+            sealed: None,
+        },
+    ));
+    mixed_req.items.push(mk_assistant_block(
+        1,
+        FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "opaque_redacted_blob_xyz".to_owned(),
+                origin_account_id: None,
+            }),
+        },
+    ));
+    mixed_req.items.push(FlatItem::assistant_text(1, "a"));
+    mixed_req.items.push(FlatItem::user_text(2, "next"));
+    let mut draft_mixed = AttemptDraft::from_shared(Arc::new(mixed_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_mixed, &ctx, &cfg)
+        .unwrap();
+    assert!(!draft_mixed.items().iter().any(|it| matches!(
+        &it.block,
+        FlatBlock::Thinking {
+            signature: Some(_),
+            ..
+        }
+    )));
+    assert!(draft_mixed.items().iter().any(|it| matches!(
+        &it.block,
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+            ..
+        } if data == "opaque_redacted_blob_xyz"
+    )));
+
+    // 6. Disabled or empty pool leaves inbound signature untouched (normal preserve policy).
+    for inactive_routing in [
+        json!({
+            "anthropic": {
+                "thinking_signature_pool": {
+                    "enabled": false,
+                    "signatures": ["EpMCCosBCBAYAipA_POOL_SIG_ALPHA_0001"]
+                }
+            }
+        }),
+        json!({
+            "anthropic": {
+                "thinking_signature_pool": {
+                    "enabled": true,
+                    "signatures": []
+                }
+            }
+        }),
+    ] {
+        let inactive_cfg = AnthropicSanitizerConfig::from_routing_json(&inactive_routing);
+        assert!(!inactive_cfg.is_thinking_signature_replace_active());
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_single));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &ctx, &inactive_cfg)
+            .unwrap();
+        let sig = draft
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                _ => None,
+            })
+            .expect("original signature preserved");
+        assert_eq!(sig, "ORIGINAL_INBOUND_SIG");
+    }
+
+    // 7. Boundary pool sizes: single-entry pool (3 blocks) and 2-entry pool with 5 blocks (> pool.len())
+    //    plus Official Claude Code passthrough channel all replace cleanly without panics.
+    let mut five_sig_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    five_sig_req.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialDirect,
+        version: Some("2.1.337".into()),
+    };
+    for t in 0..5u32 {
+        five_sig_req.items.push(FlatItem::user_text(t * 2, "q"));
+        five_sig_req.items.push(mk_assistant_block(
+            t * 2 + 1,
+            FlatBlock::Thinking {
+                text: Some(format!("thought {t}")),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    format!("OLD_SIG_{t}"),
+                )),
+                sealed: None,
+            },
+        ));
+        five_sig_req
+            .items
+            .push(FlatItem::assistant_text(t * 2 + 1, "a"));
+    }
+    five_sig_req.items.push(FlatItem::user_text(10, "final"));
+    let shared_five = Arc::new(five_sig_req);
+
+    let mut cc_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cc");
+    cc_ctx.official_passthrough = true;
+
+    let cfg_one = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": { "thinking_signature_pool": { "enabled": true, "signatures": ["ONLY_SIG_1"] } }
+    }));
+    let mut draft_one = AttemptDraft::from_shared(Arc::clone(&shared_five));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_one, &cc_ctx, &cfg_one)
+        .unwrap();
+    let one_sigs: Vec<String> = draft_one
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(one_sigs, vec!["ONLY_SIG_1"; 5]);
+
+    let two_pool = ["TWO_SIG_A", "TWO_SIG_B"];
+    let cfg_two = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": { "thinking_signature_pool": { "enabled": true, "signatures": two_pool } }
+    }));
+    let mut draft_two = AttemptDraft::from_shared(shared_five);
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_two, &cc_ctx, &cfg_two)
+        .unwrap();
+    let two_sigs: Vec<String> = draft_two
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(two_sigs.len(), 5);
+    assert!(two_sigs.iter().all(|s| two_pool.contains(&s.as_str())));
+    assert!(
+        two_sigs.windows(2).all(|w| w[0] != w[1]),
+        "refill boundary must avoid adjacent repeats with 2-entry pool: {two_sigs:?}"
+    );
+
+    // 8. Large pool (2048 entries) exercises both O(1) single-signature and O(K) small-K distinct
+    //    fast paths without duplicating within a conversation or collapsing randomness.
+    let large_pool: Vec<String> = (0..2048).map(|i| format!("EpMCCos_LARGE_{i:04}")).collect();
+    let cfg_large = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": { "thinking_signature_pool": { "enabled": true, "signatures": large_pool } }
+    }));
+    assert_eq!(cfg_large.thinking_signature_pool.signatures.len(), 2048);
+    let mut large_seen = HashSet::new();
+    for _ in 0..20 {
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_single));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &ctx, &cfg_large)
+            .unwrap();
+        let sig = draft
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                _ => None,
+            })
+            .expect("replaced sig from large pool");
+        assert!(sig.starts_with("EpMCCos_LARGE_"));
+        large_seen.insert(sig);
+    }
+    assert!(
+        large_seen.len() >= 10,
+        "20 draws from 2048-entry pool should yield wide diversity, got {}",
+        large_seen.len()
+    );
+    let mut draft_large_multi = AttemptDraft::from_shared(Arc::clone(&shared_multi));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_large_multi, &ctx, &cfg_large)
+        .unwrap();
+    let large_multi_sigs: Vec<String> = draft_large_multi
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(large_multi_sigs.len(), 3);
+    assert!(
+        large_multi_sigs
+            .iter()
+            .all(|s| s.starts_with("EpMCCos_LARGE_"))
+    );
+    assert_eq!(
+        large_multi_sigs.iter().collect::<HashSet<_>>().len(),
+        3,
+        "small-K fast path on 2048-entry pool must draw distinct entries"
+    );
+
+    // 9. Explicit non-switch/non-purified forced strip (`ctx.needs_signature_strip = true`)
+    //    must suppress pool replacement and strip all historical thinking signatures.
+    let mut force_strip_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-force-strip");
+    force_strip_ctx.needs_signature_strip = true;
+    assert!(!cfg.should_replace_thinking_signatures(&force_strip_ctx));
+    let mut draft_force_strip = AttemptDraft::from_shared(Arc::clone(&shared_multi));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_force_strip, &force_strip_ctx, &cfg)
+        .unwrap();
+    assert!(
+        !draft_force_strip.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                signature: Some(_),
+                ..
+            }
+        )),
+        "explicit needs_signature_strip on normal turn must strip instead of re-injecting from pool"
+    );
+    assert!(!draft_force_strip.preserve_thinking_signatures);
+}
+
+#[test]
+fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
+    // Representative signatures across the four protobuf/base64 schema families observed on
+    // real Claude 4.5 / 4.6 / 4.7 / 5 / Fable upstreams (synthetic payloads, same prefixes):
+    //   V0 (Opus 4.5), V1-16 (Sonnet 4.6 / Haiku 4.5), V1-15 (Opus 4.6 / 4.7 omitted), V2 (Opus 5 / Fable 5).
+    const SIG_V0: &str = "EvUBGgyfeWS8IC1GGvx8_RESUME_V0_OLD_ACCT";
+    const SIG_V16: &str = "EoYICosBCBAYAipAGdGDrAKd_RESUME_V16_OLD_ACCT";
+    const SIG_V15_EMPTY: &str = "ErgECokBCA8YAipAw4jPTDPi_RESUME_V15_OMITTED";
+    const SIG_V2_NONE: &str = "CAISrQQKhwEIEBgCKkB8QG4N_RESUME_V2_CURRENT_ACCT";
+
+    let pool_sigs = vec![
+        "EpgCCosBCBAYAipA_COMPACT_POOL_V16_A".to_owned(),
+        "ErgECokBCA8YAipA_COMPACT_POOL_V15_B".to_owned(),
+        "CAISoAQKiAEIEBgC_COMPACT_POOL_V2_C".to_owned(),
+        "EvUBGgyfeWS8IC1G_COMPACT_POOL_V0_D".to_owned(),
+    ];
+
+    let mk_assistant_block = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        readonly_protected: true,
+        ..FlatItem::assistant_text(turn, "")
+    };
+
+    // Simulated resumed 4-turn conversation mixing prior-account, unknown-owner, omitted-text,
+    // and current-account thinking blocks across all four signature families.
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-4-7",
+        false,
+    ));
+    req.params.thinking = ThinkingMode::Adaptive { display: None };
+    req.items = vec![
+        FlatItem::user_text(0, "turn 1"),
+        mk_assistant_block(
+            1,
+            FlatBlock::Thinking {
+                text: Some("opus 4.5 thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acct-old".into()),
+                    SIG_V0,
+                )),
+                sealed: None,
+            },
+        ),
+        FlatItem::assistant_text(1, "reply 1"),
+        FlatItem::user_text(2, "turn 2"),
+        mk_assistant_block(
+            3,
+            FlatBlock::Thinking {
+                text: Some("sonnet 4.6 thought".to_owned()),
+                signature: Some(VendorSignature::new(VendorProto::Anthropic, None, SIG_V16)),
+                sealed: None,
+            },
+        ),
+        FlatItem::assistant_text(3, "reply 2"),
+        FlatItem::user_text(4, "turn 3"),
+        mk_assistant_block(
+            5,
+            FlatBlock::Thinking {
+                text: Some(String::new()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    SIG_V15_EMPTY,
+                )),
+                sealed: None,
+            },
+        ),
+        FlatItem::assistant_text(5, "reply 3"),
+        FlatItem::user_text(6, "turn 4"),
+        mk_assistant_block(
+            7,
+            FlatBlock::Thinking {
+                text: None,
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acct-cur".into()),
+                    SIG_V2_NONE,
+                )),
+                sealed: None,
+            },
+        ),
+        FlatItem::assistant_text(7, "reply 4"),
+        FlatItem::user_text(8, "resume turn 5"),
+    ];
+    req.after_parse();
+    let shared = Arc::new(req);
+
+    let extract_sigs = |draft: &AttemptDraft| -> Vec<(Option<String>, String)> {
+        draft
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    text,
+                    signature: Some(s),
+                    ..
+                } => Some((text.clone(), s.raw_signature.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        let mut ctx_normal = SlotContext::new(channel, "slot-cur");
+        ctx_normal.account_id = "acct-cur".into();
+
+        // Scheme 1: Preserve all (`inbound = true, pool = off`).
+        let cfg_preserve = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": { "preserve_thinking_signatures": true }
+        }));
+        let mut d_preserve = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut d_preserve, &ctx_normal, &cfg_preserve)
+            .unwrap();
+        let kept_sigs: Vec<String> = extract_sigs(&d_preserve)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(
+            kept_sigs,
+            vec![SIG_V0, SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
+            "{channel:?}: preserve scheme must retain all 4 format families"
+        );
+        assert!(matches!(
+            d_preserve.params().thinking,
+            ThinkingMode::Adaptive { .. }
+        ));
+
+        // Scheme 2: Strip all (`inbound = false, pool = off`).
+        let cfg_strip = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": { "preserve_thinking_signatures": false }
+        }));
+        let mut d_strip = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut d_strip, &ctx_normal, &cfg_strip)
+            .unwrap();
+        assert!(
+            extract_sigs(&d_strip).is_empty(),
+            "{channel:?}: strip scheme must remove all resumed historical thinking blocks"
+        );
+        // Non-tool text conversation keeps adaptive thinking enabled for the new turn!
+        assert!(matches!(
+            d_strip.params().thinking,
+            ThinkingMode::Adaptive { .. }
+        ));
+
+        // Scheme 3: Post-switch purified follow-up (`slot_switched = false, session_purified = true`,
+        //           `inbound = true, on_switch = false, pool = off`) -> `PreserveTargetAccountOnly`.
+        let mut ctx_purified = ctx_normal.clone();
+        ctx_purified.session_purified = true;
+        ctx_purified.needs_signature_strip = true;
+        let mut d_purified = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut d_purified, &ctx_purified, &cfg_preserve)
+            .unwrap();
+        let purified_sigs: Vec<String> = extract_sigs(&d_purified)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(
+            purified_sigs,
+            vec![SIG_V2_NONE],
+            "{channel:?}: post-switch purified turn must strip resumed foreign/unknown turns and keep only target-account signature"
+        );
+
+        // Scheme 4: Active thinking signature pool (`pool = on`), tested across normal, switched,
+        //           and purified turns even with `preserve = false, on_switch = false`.
+        let cfg_pool = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": {
+                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures_on_switch": false
+            },
+            "anthropic": {
+                "thinking_signature_pool": {
+                    "enabled": true,
+                    "signatures": pool_sigs
+                }
+            }
+        }));
+        let mut ctx_switch = ctx_normal.clone();
+        ctx_switch.slot_switched = true;
+        ctx_switch.session_purified = true;
+        ctx_switch.needs_signature_strip = true;
+        for (label, ctx_case) in [
+            ("normal", &ctx_normal),
+            ("switch", &ctx_switch),
+            ("purified", &ctx_purified),
+        ] {
+            let mut d_pool = AttemptDraft::from_shared(Arc::clone(&shared));
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d_pool, ctx_case, &cfg_pool)
+                .unwrap();
+            let replaced = extract_sigs(&d_pool);
+            assert_eq!(
+                replaced.len(),
+                4,
+                "{channel:?}/{label}: all 4 thinking blocks (incl. empty & None text) must be replaced"
+            );
+            assert_eq!(replaced[2].0.as_deref(), Some(""));
+            assert_eq!(replaced[3].0, None);
+            let unique: HashSet<&String> = replaced.iter().map(|(_, s)| s).collect();
+            assert_eq!(
+                unique.len(),
+                4,
+                "{channel:?}/{label}: 4 signatures with 4-entry pool should draw 4 distinct entries"
+            );
+            for (_, sig) in &replaced {
+                assert!(pool_sigs.contains(sig), "{channel:?}/{label}: {sig}");
+            }
+            assert!(d_pool.preserve_thinking_signatures);
+            assert!(matches!(
+                d_pool.params().thinking,
+                ThinkingMode::Adaptive { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn thinking_signature_open_tool_loop_mixed_redacted_and_multistep_pool_behavior() {
+    let pool_sigs = vec![
+        "EpgCCosBCBAYAipA_TOOL_POOL_1".to_owned(),
+        "ErgECokBCA8YAipA_TOOL_POOL_2".to_owned(),
+        "CAISoAQKiAEIEBgC_TOOL_POOL_3".to_owned(),
+    ];
+    let cfg_pool = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": {
+            "preserve_thinking_signatures": false,
+            "preserve_thinking_signatures_on_switch": false
+        },
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs
+            }
+        }
+    }));
+    let cfg_strip = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": {
+            "preserve_thinking_signatures": false,
+            "preserve_thinking_signatures_on_switch": false
+        }
+    }));
+
+    let mk_asst = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        readonly_protected: true,
+        ..FlatItem::assistant_text(turn, "")
+    };
+    let mk_user = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        ..FlatItem::user_text(turn, "")
+    };
+
+    let mut ctx_switch = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+    ctx_switch.account_id = "acct-b".into();
+    ctx_switch.slot_switched = true;
+    ctx_switch.session_purified = true;
+    ctx_switch.needs_signature_strip = true;
+
+    // 1. Open tool loop carrying BOTH foreign `redacted_thinking` AND a signed `thinking` block:
+    //    - With `pool = on`, stripping the foreign `redacted_thinking` must NOT nuke the
+    //      co-located pool-replaceable `thinking` block or downgrade `ThinkingMode`.
+    //    - With `pool = off`, both are stripped and `ThinkingMode` safely downgrades to `Disabled`.
+    let mut mixed_loop = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    mixed_loop.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(1024),
+        display: None,
+    };
+    mixed_loop.items = vec![
+        FlatItem::user_text(0, "inspect file"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "OLD_SLOT_REDACTED_BLOB".to_owned(),
+                    origin_account_id: Some("acct-a".into()),
+                }),
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("plan before read".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acct-a".into()),
+                    "OLD_SLOT_THINKING_SIG",
+                )),
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01MixedLoop000000000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"path":"a.rs"}"#.to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01MixedLoop000000000001".to_owned(),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    mixed_loop.after_parse();
+    let shared_mixed = Arc::new(mixed_loop);
+
+    let mut d_mixed_pool = AttemptDraft::from_shared(Arc::clone(&shared_mixed));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_mixed_pool, &ctx_switch, &cfg_pool)
+        .unwrap();
+    assert!(
+        matches!(d_mixed_pool.params().thinking, ThinkingMode::Enabled { .. }),
+        "pool-active open tool loop with co-located signed thinking must keep thinking enabled"
+    );
+    assert!(
+        !d_mixed_pool.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                ..
+            }
+        )),
+        "incompatible redacted_thinking must still be stripped on switch"
+    );
+    let mixed_pool_sigs: Vec<String> = d_mixed_pool
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mixed_pool_sigs.len(), 1);
+    assert!(pool_sigs.contains(&mixed_pool_sigs[0]));
+
+    let mut d_mixed_strip = AttemptDraft::from_shared(shared_mixed);
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_mixed_strip, &ctx_switch, &cfg_strip)
+        .unwrap();
+    assert_eq!(d_mixed_strip.params().thinking, ThinkingMode::Disabled);
+    assert!(
+        !d_mixed_strip
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. }))
+    );
+
+    // 2. Open tool loop carrying ONLY `redacted_thinking` (no signed `thinking` block):
+    //    even with `pool = on`, pool never fabricates thinking blocks, so stripping the sole
+    //    `redacted_thinking` MUST still downgrade `params.thinking = ThinkingMode::Disabled`.
+    let mut redacted_only = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    redacted_only.params.thinking = ThinkingMode::Adaptive { display: None };
+    redacted_only.items = vec![
+        FlatItem::user_text(0, "inspect file"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "SOLE_REDACTED_BLOB".to_owned(),
+                    origin_account_id: None,
+                }),
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01SoleRedacted000000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01SoleRedacted000000001".to_owned(),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    redacted_only.after_parse();
+    let mut d_redacted_only = AttemptDraft::from_shared(Arc::new(redacted_only));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_redacted_only, &ctx_switch, &cfg_pool)
+        .unwrap();
+    assert_eq!(
+        d_redacted_only.params().thinking,
+        ThinkingMode::Disabled,
+        "sole redacted_thinking stripped in open tool loop must still downgrade thinking"
+    );
+    assert!(
+        !d_redacted_only
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. }))
+    );
+
+    // 3. Multi-step 2-round open tool loop:
+    //    - Case 3a: both rounds carry signed thinking -> pool replaces both with distinct entries
+    //      and keeps `ThinkingMode::Enabled` active across switch.
+    //    - Case 3b: round 1 has only stripped `redacted_thinking` while round 2 has signed thinking
+    //      -> round 1 has zero surviving crypto blocks, so open loop safely downgrades to Disabled.
+    let mut two_step = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    two_step.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(1024),
+        display: None,
+    };
+    two_step.items = vec![
+        FlatItem::user_text(0, "call alpha then beta"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("step 1 unsigned stray".to_owned()),
+                signature: None,
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("step 1 signed".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "FOREIGN_STEP1_SIG",
+                )),
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01StepOne00000000000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"k":"alpha"}"#.to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01StepOne00000000000001".to_owned(),
+                output_text: "120".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+        mk_asst(
+            3,
+            FlatBlock::Thinking {
+                text: Some(String::new()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "FOREIGN_STEP2_SIG",
+                )),
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            3,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01StepTwo00000000000002".to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"k":"beta"}"#.to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            4,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01StepTwo00000000000002".to_owned(),
+                output_text: "340".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    two_step.after_parse();
+
+    let mut d_two_step = AttemptDraft::from_shared(Arc::new(two_step.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_two_step, &ctx_switch, &cfg_pool)
+        .unwrap();
+    assert!(matches!(
+        d_two_step.params().thinking,
+        ThinkingMode::Enabled { .. }
+    ));
+    let two_step_sigs: Vec<String> = d_two_step
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        two_step_sigs.len(),
+        2,
+        "stray unsigned thinking dropped; both signed steps replaced"
+    );
+    assert_ne!(two_step_sigs[0], two_step_sigs[1]);
+    assert!(two_step_sigs.iter().all(|s| pool_sigs.contains(s)));
+
+    // Case 3b: replace step 1's signed block with a stripped-only redacted_thinking block.
+    let mut broken_step1 = two_step;
+    broken_step1.items[1].block = FlatBlock::Thinking {
+        text: None,
+        signature: None,
+        sealed: Some(SealedBlob::AnthropicRedactedThinking {
+            data: "OLD_STEP1_REDACTED".to_owned(),
+            origin_account_id: None,
+        }),
+    };
+    broken_step1.items.remove(2);
+    broken_step1.after_parse();
+    let mut d_broken_step1 = AttemptDraft::from_shared(Arc::new(broken_step1));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_broken_step1, &ctx_switch, &cfg_pool)
+        .unwrap();
+    assert_eq!(
+        d_broken_step1.params().thinking,
+        ThinkingMode::Disabled,
+        "open tool loop must downgrade when any assistant turn inside the loop loses all thinking blocks"
+    );
+    assert!(
+        !d_broken_step1
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. }))
+    );
+
+    // 4. Surviving valid `redacted_thinking` co-located with a stray unsigned `thinking` block
+    //    on a normal (non-switch) default-preserve turn must NOT falsely break the open tool loop
+    //    whether `pool` is ON or OFF.
+    let cfg_preserve_pool = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": { "preserve_thinking_signatures": true },
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs
+            }
+        }
+    }));
+    let cfg_preserve_only = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": { "preserve_thinking_signatures": true }
+    }));
+    let mut ctx_normal = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+    ctx_normal.account_id = "acct-b".into();
+
+    let mut redacted_plus_stray = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-4-7",
+        false,
+    ));
+    redacted_plus_stray.params.thinking = ThinkingMode::Adaptive { display: None };
+    redacted_plus_stray.items = vec![
+        FlatItem::user_text(0, "inspect file"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "VALID_REDACTED_BLOB".to_owned(),
+                    origin_account_id: Some("acct-b".into()),
+                }),
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("stray unsigned".to_owned()),
+                signature: None,
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01RedactedStray0000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01RedactedStray0000001".to_owned(),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    redacted_plus_stray.after_parse();
+    let shared_redacted_stray = Arc::new(redacted_plus_stray);
+    for (label, cfg_case) in [
+        ("preserve+pool", &cfg_preserve_pool),
+        ("preserve-only", &cfg_preserve_only),
+    ] {
+        let mut d_red = AttemptDraft::from_shared(Arc::clone(&shared_redacted_stray));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut d_red, &ctx_normal, cfg_case)
+            .unwrap();
+        assert!(
+            matches!(d_red.params().thinking, ThinkingMode::Adaptive { .. }),
+            "{label}: surviving valid redacted_thinking must keep open tool loop thinking enabled"
+        );
+        assert!(
+            d_red.items().iter().any(|it| matches!(
+                &it.block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+                    ..
+                } if data == "VALID_REDACTED_BLOB"
+            )),
+            "{label}: valid redacted_thinking must survive when stray unsigned block is dropped"
+        );
+        assert!(
+            !d_red.items().iter().any(|it| matches!(
+                &it.block,
+                FlatBlock::Thinking {
+                    signature: None,
+                    sealed: None,
+                    ..
+                }
+            )),
+            "{label}: stray unsigned thinking block must be dropped"
+        );
+    }
+
+    // 5. Non-thinking `SealedBlob::Opaque` (e.g. compaction) MUST NOT satisfy the surviving
+    //    thinking-block check when the turn's only real `redacted_thinking` is stripped.
+    let mut opaque_and_stripped_redacted = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    opaque_and_stripped_redacted.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(1024),
+        display: None,
+    };
+    opaque_and_stripped_redacted.items = vec![
+        FlatItem::user_text(0, "compact and run tool"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({"type": "compaction", "content": "summary"}),
+                }),
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "STRIPPED_REDACTED".to_owned(),
+                    origin_account_id: Some("acct-a".into()),
+                }),
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01OpaqueOnly000000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01OpaqueOnly000000001".to_owned(),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    opaque_and_stripped_redacted.after_parse();
+    let mut d_opaque = AttemptDraft::from_shared(Arc::new(opaque_and_stripped_redacted));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_opaque, &ctx_switch, &cfg_pool)
+        .unwrap();
+    assert_eq!(
+        d_opaque.params().thinking,
+        ThinkingMode::Disabled,
+        "non-thinking Opaque block must not prevent open-loop thinking downgrade"
+    );
+    assert!(
+        d_opaque.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    ..
+                }),
+                ..
+            }
+        )),
+        "Anthropic Opaque compaction block must still be preserved"
+    );
+
+    // 6. API-Direct default-preserve + pool + foreign Gemini sig co-located with Anthropic sig
+    //    in an open tool loop keeps thinking enabled, strips foreign sig, and replaces Anthropic sig.
+    let mut ctx_direct = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-direct",
+    );
+    ctx_direct.account_id = "ep-direct".into();
+    let mut direct_mixed = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    direct_mixed.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(1024),
+        display: None,
+    };
+    direct_mixed.items = vec![
+        FlatItem::user_text(0, "run tool"),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("foreign gemini thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    "gem_foreign_sig",
+                )),
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::Thinking {
+                text: Some("anthropic thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "OLD_ANTHROPIC_SIG",
+                )),
+                sealed: None,
+            },
+        ),
+        mk_asst(
+            1,
+            FlatBlock::ToolCall {
+                call_id: "toolu_01DirectMixed00000001".to_owned(),
+                name: "Read".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+        ),
+        mk_user(
+            2,
+            FlatBlock::ToolResult {
+                call_id: "toolu_01DirectMixed00000001".to_owned(),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                loaded_tools: Vec::new(),
+                is_error: false,
+                tool_name: Some("Read".to_owned()),
+            },
+        ),
+    ];
+    direct_mixed.after_parse();
+    let mut d_direct = AttemptDraft::from_shared(Arc::new(direct_mixed));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_direct, &ctx_direct, &cfg_preserve_pool)
+        .unwrap();
+    assert!(matches!(
+        d_direct.params().thinking,
+        ThinkingMode::Enabled { .. }
+    ));
+    let direct_sigs: Vec<String> = d_direct
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(direct_sigs.len(), 1);
+    assert!(pool_sigs.contains(&direct_sigs[0]));
 }

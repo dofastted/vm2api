@@ -77,6 +77,7 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_notify::monitor::Monitor as NotifyMonitor;
 use vm2_notify::noise::PgAudit;
 use vm2_panel::PanelState;
+use vm2_panel::handlers::proxies::EgressRunner as _;
 use vm2_panel::handlers::slots::cache::ListCache;
 use vm2_panel::handlers::slots::list::prewarm_admin_list;
 use vm2_panel::lifecycle::HandoverRole;
@@ -761,7 +762,7 @@ impl ControlPlaneRuntime {
             quota: Arc::clone(&account_quota_book),
             quota_flusher: quota_flusher.clone(),
             credentials: Arc::clone(&credentials),
-            codex_cred,
+            codex_cred: Arc::clone(&codex_cred),
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
@@ -1315,6 +1316,7 @@ impl ControlPlaneRuntime {
                 panel_state: &panel_state,
                 usage_deps: Arc::clone(&usage_deps),
                 usage_plane,
+                codex_cred,
                 backup: Arc::clone(&panel_parts.backup),
                 shop: panel_parts.shop.clone(),
                 gemini_plane: &gemini_plane,
@@ -1463,9 +1465,28 @@ impl ControlPlaneRuntime {
         //     `restore_slot_relays`, `crag` `subscription.recover(false)`, `panel-vms-prewarm`).
         if is_leader {
             rt.spawn_leader_activation_tasks(true);
+            // A blue/green install has no post-upgrade `fleet-services` run; a colour that
+            // boots as leader (`bg-deploy.sh --restart`) refreshes its helpers here.
+            if rt.handover.bluegreen_enabled() {
+                rt.spawn_egress_refresh();
+            }
         }
 
         rt
+    }
+
+    /// Not an activation task: a demotion must not abort a rebuild halfway.
+    fn spawn_egress_refresh(&self) {
+        let egress = Arc::clone(&self.slots.egress_runner);
+        tokio::spawn(async move {
+            let report = egress.refresh_helpers().await;
+            // `bg-deploy.sh` waits for this message and copies the line into its deploy log.
+            if report["ok"] == true {
+                info!(report = %report, "[egress] exit helper refresh finished");
+            } else {
+                warn!(report = %report, "[egress] exit helper refresh finished with a failure");
+            }
+        });
     }
 
     fn spawn_leader_activation_tasks(&self, start_cluster: bool) {
@@ -1622,7 +1643,11 @@ impl ControlPlaneRuntime {
         self.role.set_role(Vm2Role::Draining);
         self.cluster.demote(false).await;
         let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
         self.panel_state.streams.close_all();
@@ -1720,6 +1745,8 @@ impl ControlPlaneRuntime {
     pub async fn mark_exclusive_pass(&self) -> Vec<String> {
         let done = self.role.mark_exclusive().await;
         self.cluster.run_deferred_gates().await;
+        // The old colour has exited: nothing else is using or rebuilding the exit helpers.
+        self.spawn_egress_refresh();
         done
     }
 
@@ -1777,7 +1804,11 @@ impl ControlPlaneRuntime {
             _ => self.codex_supervisor.stop_all_codex_kernels().await,
         }
         let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
         self.cluster.set_leader(false);

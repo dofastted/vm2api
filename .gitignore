@@ -18,8 +18,8 @@ hypervisor/*.env
 **/.env.*
 !.env.example
 *.bak*
-# Build output and slot payloads stay out of git. Go helpers and web/dist build
-# from source; the rest is pinned in deploy/payload.json (npm run fetch:payload).
+# Build output and slot payloads stay out of git. The Rust programs and web/dist
+# build from source; the rest is pinned in deploy/payload.json (npm run fetch:payload).
 /bin/
 /web/dist/
 /share/crag/
@@ -65,7 +65,6 @@ patches/*
 !/docs/benchmarks/README.md
 !/docs/benchmarks/2026-09-09-clean-suite.md
 !/docs/benchmarks/2026-09-09-clean-suite/
-/worker/bin/
 /issues/
 /plan/
 

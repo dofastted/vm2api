@@ -219,10 +219,15 @@ impl GoogleAiPlanClient {
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        let header_timeout =
-            first_byte_timeout.unwrap_or_else(|| Duration::from_millis(cfg.header_timeout_ms));
-        let idle_timeout = stream_idle_timeout
-            .unwrap_or_else(|| Duration::from_millis(cfg.stream_idle_timeout_ms));
+        let routing_raw = self
+            .fleet_store
+            .routing_for_vendor(self.fleet_store.routing(), "google");
+        let header_timeout = first_byte_timeout.unwrap_or_else(|| {
+            Duration::from_millis(cfg.effective_header_timeout_ms(&routing_raw.raw))
+        });
+        let idle_timeout = stream_idle_timeout.unwrap_or_else(|| {
+            Duration::from_millis(cfg.effective_stream_idle_timeout_ms(&routing_raw.raw))
+        });
         let call_deadline = tokio::time::Instant::now() + header_timeout;
 
         let proxy_url = tokio::time::timeout_at(

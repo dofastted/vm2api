@@ -43,6 +43,7 @@ import {
 import { PageHeader } from '@/components/page-header'
 import { PlatformChip } from '@/components/platform-chip'
 import { meQueryOptions } from '@/features/auth/queries'
+import { CardMore } from '@/features/mobile/card-more'
 import { BentoCard } from '@/features/statistics/bento'
 import {
   EVENT_TYPE_FILTER_OPTIONS,
@@ -194,7 +195,7 @@ function KpiCard({
       >
         {value}
       </div>
-      <div className='mt-1 truncate text-[11.5px] text-muted-foreground tabular-nums'>
+      <div className='mt-1 truncate text-[11.5px] text-muted-foreground tabular-nums max-md:whitespace-normal'>
         {sub}
       </div>
     </BentoCard>
@@ -248,7 +249,7 @@ function KpiSummaryStrip({
 
   return (
     <div className='space-y-3'>
-      <div className='grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6'>
+      <div className='grid grid-cols-1 gap-3 max-md:grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6'>
         <KpiCard
           testId='total-imported'
           title='累计导入'
@@ -426,7 +427,7 @@ function LedgerTable({
         aria-label='账号生命周期台账表格'
         className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
       >
-        <table className='w-full min-w-[980px] text-xs'>
+        <table className='m-cards w-full min-w-[980px] text-xs'>
           <caption className='sr-only'>账号生命周期台账列表</caption>
           <thead>
             <tr className='border-b border-border/70 bg-muted/40 text-[11px] text-muted-foreground'>
@@ -515,19 +516,25 @@ function LedgerTable({
                     key={item.lifecycle_id}
                     className='transition-colors hover:bg-muted/45'
                   >
-                    <td className='px-3 py-2.5 whitespace-nowrap'>
+                    <td
+                      data-label='槽位'
+                      className='px-3 py-2.5 whitespace-nowrap'
+                    >
                       <SlotCodeCell
                         slotId={item.slot_id}
                         slotCode={item.slot_code}
                         provider={item.provider}
                       />
                     </td>
-                    <td className='px-2 py-2.5 whitespace-nowrap'>
+                    <td
+                      data-label='平台'
+                      className='px-2 py-2.5 whitespace-nowrap'
+                    >
                       <PlatformChip
                         kind={lifecycleProviderKind(item.provider)}
                       />
                     </td>
-                    <td className='max-w-[230px] px-3 py-2.5'>
+                    <td data-m='head' className='max-w-[230px] px-3 py-2.5'>
                       <button
                         type='button'
                         onClick={() => onSelect(item)}
@@ -546,7 +553,7 @@ function LedgerTable({
                         </div>
                       ) : null}
                     </td>
-                    <td className='px-2 py-2.5 whitespace-nowrap'>
+                    <td data-m='end' className='px-2 py-2.5 whitespace-nowrap'>
                       <span
                         className={cn(
                           'inline-flex rounded-[5px] px-1.5 py-0.5 text-[11px] leading-none font-semibold',
@@ -575,7 +582,12 @@ function LedgerTable({
                         </div>
                       ) : null}
                     </td>
-                    <td className='px-3 py-2.5 whitespace-nowrap'>
+                    <td
+                      data-m='more'
+                      data-label='导入时间'
+                      data-half
+                      className='px-3 py-2.5 whitespace-nowrap'
+                    >
                       <div className='font-mono text-[11px] text-foreground tabular-nums'>
                         {item.loaded_at ? fmtExpiresAt(item.loaded_at) : '—'}
                       </div>
@@ -585,7 +597,11 @@ function LedgerTable({
                         </div>
                       ) : null}
                     </td>
-                    <td className='max-w-[240px] px-3 py-2.5'>
+                    <td
+                      data-m='full'
+                      data-label='结束 / 异常'
+                      className='max-w-[240px] px-3 py-2.5'
+                    >
                       <div className='font-mono text-[11px] whitespace-nowrap text-muted-foreground tabular-nums'>
                         {item.ended_at
                           ? fmtExpiresAt(item.ended_at)
@@ -601,7 +617,7 @@ function LedgerTable({
                                 type='button'
                                 onClick={() => onSelect(item)}
                                 className={cn(
-                                  'relative mt-0.5 block min-h-6 max-w-full truncate rounded py-0.5 text-left text-[11px] underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
+                                  'relative mt-0.5 block min-h-6 max-w-full truncate rounded py-0.5 text-left text-[11px] underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none max-md:mb-2 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
                                   isDead ||
                                     item.current_availability === 'unavailable'
                                     ? 'font-medium text-[color:var(--status-bad)]'
@@ -639,29 +655,45 @@ function LedgerTable({
                         </div>
                       ) : null}
                     </td>
-                    <td className='px-2 py-2.5 text-right font-mono whitespace-nowrap text-muted-foreground tabular-nums'>
+                    <td
+                      data-m='more'
+                      data-label='活跃时长'
+                      className='px-2 py-2.5 text-right font-mono whitespace-nowrap text-muted-foreground tabular-nums'
+                    >
                       {formatLifecycleDuration(item.active_ms)}
                     </td>
-                    <td className='px-2 py-2.5 text-right font-mono whitespace-nowrap tabular-nums'>
+                    <td
+                      data-label='请求'
+                      className='px-2 py-2.5 text-right font-mono whitespace-nowrap tabular-nums'
+                    >
                       <span className='font-medium text-foreground'>
                         {fmtNum(reqs)}
                       </span>
                       {reqs > 0 ? (
-                        <span className='ml-1 text-[10.5px] text-muted-foreground'>
+                        <span className='ml-1 text-[10.5px] text-muted-foreground max-md:ml-0 max-md:inline-block'>
                           ({successRatePct(reqs, ok)})
                         </span>
                       ) : null}
                     </td>
                     <td
+                      data-m='more'
+                      data-label='Token'
                       className='px-2 py-2.5 text-right font-mono whitespace-nowrap text-muted-foreground tabular-nums'
                       title={`输入 ${fmtNum(item.input_tokens || 0)} · 输出 ${fmtNum(item.output_tokens || 0)} · 缓存读 ${fmtNum(item.cache_read_tokens || 0)} · 缓存写 ${fmtNum(item.cache_creation_tokens || 0)}`}
                     >
                       {fmtNum(item.total_tokens)}
                     </td>
-                    <td className='px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-foreground tabular-nums'>
+                    <td
+                      data-m='more'
+                      data-label='费用'
+                      className='px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-foreground tabular-nums'
+                    >
                       {fmtUsd(item.total_cost, 2)}
                     </td>
-                    <td className='px-2 py-2.5 text-right whitespace-nowrap'>
+                    <td
+                      data-m='more'
+                      className='px-2 py-2.5 text-right whitespace-nowrap'
+                    >
                       <Button
                         type='button'
                         variant='ghost'
@@ -674,6 +706,9 @@ function LedgerTable({
                         详情
                       </Button>
                     </td>
+                    <CardMore
+                      label={item.email || item.slot_code || item.lifecycle_id}
+                    />
                   </tr>
                 )
               })
@@ -729,7 +764,7 @@ function EventsTable({
         aria-label='生命周期事件流水表格'
         className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
       >
-        <table className='w-full min-w-[900px] text-xs'>
+        <table className='m-cards w-full min-w-[900px] text-xs'>
           <caption className='sr-only'>生命周期事件流水列表</caption>
           <thead>
             <tr className='border-b border-border/70 bg-muted/40 text-[11px] text-muted-foreground'>
@@ -784,12 +819,13 @@ function EventsTable({
                     className='transition-colors hover:bg-muted/40'
                   >
                     <td
+                      data-m='head'
                       className='px-3 py-2.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground tabular-nums'
                       title={ago || undefined}
                     >
                       {fmtExpiresAt(ev.created_at)}
                     </td>
-                    <td className='px-2 py-2.5 whitespace-nowrap'>
+                    <td data-m='end' className='px-2 py-2.5 whitespace-nowrap'>
                       <span
                         className={cn(
                           'inline-flex rounded-[5px] px-1.5 py-0.5 text-[11px] leading-none font-semibold',
@@ -799,10 +835,16 @@ function EventsTable({
                         {evMeta.label}
                       </span>
                     </td>
-                    <td className='px-2 py-2.5 whitespace-nowrap'>
+                    <td
+                      data-label='平台'
+                      className='px-2 py-2.5 whitespace-nowrap'
+                    >
                       <PlatformChip kind={lifecycleProviderKind(ev.provider)} />
                     </td>
-                    <td className='px-3 py-2.5 whitespace-nowrap'>
+                    <td
+                      data-label='槽位'
+                      className='px-3 py-2.5 whitespace-nowrap'
+                    >
                       <SlotCodeCell
                         slotId={ev.slot_id}
                         slotCode={ev.slot_code}
@@ -810,12 +852,18 @@ function EventsTable({
                       />
                     </td>
                     <td
+                      data-m='full'
+                      data-label='账号'
                       className='max-w-[200px] truncate px-3 py-2.5 text-foreground'
                       title={ev.email || ev.credential_key || undefined}
                     >
                       {ev.email || ev.credential_key || '—'}
                     </td>
-                    <td className='max-w-[320px] px-3 py-2.5'>
+                    <td
+                      data-m='full'
+                      data-label='原因'
+                      className='max-w-[320px] px-3 py-2.5'
+                    >
                       <div className='flex flex-wrap items-center gap-1.5'>
                         <span className='font-medium text-foreground'>
                           {ev.reason ? lifecycleEndReasonLabel(ev.reason) : '—'}
@@ -849,7 +897,10 @@ function EventsTable({
                         </Tooltip>
                       ) : null}
                     </td>
-                    <td className='px-3 py-2.5 whitespace-nowrap text-muted-foreground'>
+                    <td
+                      data-label='操作人'
+                      className='px-3 py-2.5 whitespace-nowrap text-muted-foreground'
+                    >
                       {lifecycleActorLabel(ev.actor)}
                     </td>
                   </tr>

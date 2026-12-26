@@ -133,7 +133,8 @@ pub fn kernel_admission_busy(h: Js<'_>) -> bool {
                 .is_none_or(|pid| pid <= 0.0))
 }
 
-/// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131).
+/// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131). CRAG before 6.0.3 and
+/// kin-kernel report no limit, only how many requests they can run (DIFFERENCES TELEM-03).
 pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     let Some(Value::Object(_)) = h else {
         return None;
@@ -143,6 +144,8 @@ pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
         prop(h, "effective_max_builders"),
         prop(h, "max_builders"),
         prop(h, "max_concurrency"),
+        prop(h, "runnable_capacity"),
+        path(h, &["memory", "native_host", "slots"]),
     ]);
     match raw {
         None | Some(Value::Null) => return None,

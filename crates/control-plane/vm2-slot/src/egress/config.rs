@@ -329,19 +329,13 @@ pub struct EgressConfigInput<'a> {
     pub routes: Vec<JsValue>,
     pub pool_config: Option<&'a JsObject>,
     pub proxy: Option<&'a JsValue>,
-    /// `engine === 'go'` (Go kin-egress); default Rust kin-proxy.
-    pub engine_go: bool,
     /// `KIN_PROXY_INTERNAL_PROBE=1`.
     pub internal_probe_env: bool,
 }
 
 /// `egressConfigFor(...)`: the helper's config object, keys in Node's order.
 pub fn egress_config_for(i: &EgressConfigInput<'_>) -> JsObject {
-    let translated = if i.engine_go {
-        None
-    } else {
-        translate_panel_pool_config(i.pool_config, i.internal_probe_env)
-    };
+    let translated = translate_panel_pool_config(i.pool_config, i.internal_probe_env);
     let dns_upstream = match i.dns_upstream {
         Some(d) => d.to_string(),
         None => translated
@@ -368,10 +362,10 @@ pub fn egress_config_for(i: &EgressConfigInput<'_>) -> JsObject {
             ),
         );
     }
-    if i.domain_forward && !(i.engine_go && !i.routes.is_empty()) {
+    if i.domain_forward {
         cfg.set("domain_forward", true);
     }
-    if !i.engine_go && i.routes.is_empty() {
+    if i.routes.is_empty() {
         if let Some(p @ JsValue::Object(_)) = i.proxy {
             let meta = translate_proxy_row_metadata(
                 Some(p),
@@ -396,20 +390,7 @@ pub fn egress_config_for(i: &EgressConfigInput<'_>) -> JsObject {
         cfg.set("probe", t.probe.clone());
     }
     if !i.routes.is_empty() {
-        let routes = if i.engine_go {
-            i.routes
-                .iter()
-                .map(|r| {
-                    let mut o = JsObject::new();
-                    o.set("vm_ip", js_string_of(r.get("vm_ip")));
-                    o.set("proxy_url", js_string_of(r.get("proxy_url")));
-                    JsValue::Object(o)
-                })
-                .collect()
-        } else {
-            i.routes.clone()
-        };
-        cfg.set("routes", JsValue::Array(routes));
+        cfg.set("routes", JsValue::Array(i.routes.clone()));
     }
     cfg
 }

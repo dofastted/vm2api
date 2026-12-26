@@ -160,7 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: build pinned Debian 13 6.12 LTS custom kernel
-        run: bash scripts/build-custom-debian13-kernel.sh --out-dir "${{ runner.temp }}/custom-kernel-out"
+        run: bash tools/os-image/build-custom-debian13-kernel.sh --out-dir "${{ runner.temp }}/custom-kernel-out"
       - name: verify custom kernel artifacts
         run: |
           set -euo pipefail

@@ -334,7 +334,7 @@ impl RefreshMonitor {
         // Startup self-check (architecture.md §4.3), once per process before its first refresh: a
         // journal naming the current refresh token means a send of an earlier process (killed mid-
         // refresh) never resolved; that slot is suspended until re-authorization instead of
-        // spawning kin-worker for the same token again (V4c: SIGKILL + restart).
+        // replaying the same token (V4c: SIGKILL + restart).
         let mut self_check_flagged = Vec::new();
         if !self
             .self_checked

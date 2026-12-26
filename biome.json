@@ -6,7 +6,15 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["test/**", "scripts/**/*.mjs", "package.json", "biome.json", "!test/fixtures/**", "!public/**"]
+    "includes": [
+      "test/**",
+      "scripts/**/*.mjs",
+      "tools/**/*.mjs",
+      "package.json",
+      "biome.json",
+      "!test/fixtures/**",
+      "!public/**"
+    ]
   },
   "formatter": {
     "enabled": true,

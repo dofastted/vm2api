@@ -158,6 +158,9 @@ pub fn format_lifecycle_summary(row: &Value, now_ms: f64) -> Option<Value> {
     );
     m.insert("total_cost".into(), n(non_neg_num(g("total_cost"))));
     m.insert("actual_cost".into(), n(non_neg_num(g("actual_cost"))));
+    if g("usage_source").and_then(Value::as_str) == Some("retained_logs") {
+        m.insert("usage_source".into(), Value::String("retained_logs".into()));
+    }
     m.insert(
         "avg_duration_ms".into(),
         n(if requests > 0.0 {

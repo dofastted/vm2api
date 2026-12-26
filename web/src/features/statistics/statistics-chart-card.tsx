@@ -333,8 +333,8 @@ export function StatisticsChartCard({
       )}
     >
       <div className='flex flex-wrap items-center justify-between border-b border-border/50 dark:border-white/[0.06]'>
-        <div className='flex flex-wrap items-center gap-4 px-4 py-2'>
-          <h2 className='text-sm font-semibold'>使用统计</h2>
+        <div className='flex flex-wrap items-center gap-4 px-4 py-2 max-md:gap-2'>
+          <h2 className='text-sm font-semibold max-md:w-full'>使用统计</h2>
           {dimensions.length > 1 ? (
             <div
               role='group'
@@ -398,7 +398,7 @@ export function StatisticsChartCard({
         <div
           role='group'
           aria-label='时间范围'
-          className='flex flex-wrap items-center border-t border-border/50 sm:border-t-0 sm:border-l dark:border-white/[0.06]'
+          className='flex flex-wrap items-center border-t border-border/50 max-md:w-full sm:border-t-0 sm:border-l dark:border-white/[0.06] max-md:[&>button]:flex-auto max-md:[&>button]:px-2'
         >
           {STATS_RANGES.map((option) => (
             <button
@@ -426,7 +426,7 @@ export function StatisticsChartCard({
       <div
         role='group'
         aria-label='统计指标'
-        className='grid grid-cols-1 divide-y border-b border-border/50 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:border-white/[0.06]'
+        className='grid grid-cols-1 divide-y border-b border-border/50 max-md:grid-cols-3 max-md:divide-x max-md:divide-y-0 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:border-white/[0.06]'
       >
         {METRIC_TABS.map((tab) => {
           const total = visible.reduce(
@@ -441,7 +441,7 @@ export function StatisticsChartCard({
               aria-pressed={metric === tab.id}
               onClick={() => setMetric(tab.id)}
               className={cn(
-                'flex cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors',
+                'flex min-w-0 cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors max-md:px-2.5 max-md:text-start',
                 'hover:bg-muted/30 dark:hover:bg-white/[0.02]',
                 'data-[active=true]:bg-muted/50 dark:data-[active=true]:bg-white/[0.04]'
               )}
@@ -541,7 +541,7 @@ export function StatisticsChartCard({
               </button>
             ))}
           </div>
-          <div className='max-h-[72px] overflow-y-auto'>
+          <div className='max-h-[72px] overflow-y-auto max-md:max-h-none'>
             <div
               role='group'
               aria-label='图例系列筛选'
@@ -571,7 +571,7 @@ export function StatisticsChartCard({
                     <SeriesName
                       series={s}
                       dimension={activeDimension}
-                      className='max-w-[80px] truncate font-medium'
+                      className='max-w-[80px] truncate font-medium max-md:max-w-[40vw]'
                     />
                     <span className='text-muted-foreground'>
                       {formatMetric(metric, totalsOf(s)?.[metric] ?? 0)}

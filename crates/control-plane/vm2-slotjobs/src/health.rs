@@ -199,7 +199,17 @@ pub fn locked_principal(h: Option<&Value>) -> String {
     }
 }
 
-/// `kernelJobsRunning(exec, health)`; `configured` = kernel.json `slots_per_worker`.
+/// The slot count the running kernel reports: `capacity` (crag) or its native host's `slots` (wrap).
+pub fn running_slots(h: Option<&Value>) -> Option<f64> {
+    let slots = num(match get(h, "capacity") {
+        None | Some(Value::Null) => h?.pointer("/memory/native_host/slots"),
+        some => some,
+    });
+    (process_up(h) && slots > 0.0 && slots.fract() == 0.0).then_some(slots)
+}
+
+/// `kernelJobsRunning(exec, health)`; `configured` = kernel.json `slots_per_worker`, for a kernel
+/// that does not report its own count (the file may already hold the count of the next start).
 pub fn jobs_running(h: Option<&Value>, configured: Option<f64>) -> f64 {
     if !process_up(h) {
         return 0.0;
@@ -230,8 +240,8 @@ pub fn jobs_running(h: Option<&Value>, configured: Option<f64>) -> f64 {
     if !ready.is_finite() {
         return 0.0;
     }
-    let total = configured
-        .filter(|t| *t != 0.0 && !t.is_nan())
+    let total = running_slots(h)
+        .or(configured.filter(|t| *t != 0.0 && !t.is_nan()))
         .unwrap_or(WRAP_SLOT_MAX);
     let closed = num(get(h, "closed_slots"));
     let closed = if closed.is_nan() { 0.0 } else { closed };

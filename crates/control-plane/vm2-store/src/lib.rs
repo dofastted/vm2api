@@ -61,6 +61,8 @@ pub struct Caches {
     pub group_rate: Arc<TypedCache<f64>>,
     pub api_key_auth: Arc<TypedCache<ApiKeyRecord>>,
     pub pool_policy: Arc<TypedCache<Option<String>>>,
+    /// Usage a Codex lifecycle misses on its own row, by lifecycle id.
+    pub lifecycle_recovery: Arc<TypedCache<repos::credential_lifecycles::Recovered>>,
 }
 
 pub(crate) struct StoreInner {
@@ -104,6 +106,10 @@ impl Store {
                 hub.config.api_key_ttl_ms.clamp(1_000, 15_000),
             ),
             pool_policy: hub.domain(cache::POOL_POLICY_PREFIX, cache::POOL_TTL_MS),
+            lifecycle_recovery: hub.domain(
+                cache::LIFECYCLE_RECOVERY_PREFIX,
+                cache::LIFECYCLE_RECOVERY_TTL_MS,
+            ),
         };
         let guards = Arc::new(repos::refusal_guards::GuardSnapshotCell::default());
         {

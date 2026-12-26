@@ -8,6 +8,7 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import { untilNextPoll } from '@/lib/query-poll'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
 import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
@@ -56,11 +57,7 @@ export function geminiInventoryOptions() {
     retry: false,
     refetchInterval: ({ state }) => {
       const interval = geminiInventoryRefetchInterval(state.status, state.data)
-      if (!interval || state.fetchStatus !== 'idle') return false
-      // React Query 每次收到席位变化都会重设计时器。按上次清单响应算剩余时间。
-      const last = Math.max(state.dataUpdatedAt, state.errorUpdatedAt)
-      const elapsed = Math.max(0, Date.now() - last)
-      return Math.max(100, interval - elapsed)
+      return interval && untilNextPoll(state, interval)
     },
   })
 }

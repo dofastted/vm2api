@@ -80,7 +80,7 @@ async fn state(engine: &Arc<SchedulerEngine>) -> State {
     let request = serde_json::from_value(json!({
         "request_id":id, "origin_pool_id":"__virtual_codex__",
         "api_key_scope":{"api_key_id":"fake-key","allowed_pool_ids":["__virtual_codex__"]},
-        "model":"gpt-5", "session_id":id, "skip_session_gate":true
+        "model":"gpt-5", "session_id":id, "skip_session_gate":true, "no_queue":true
     }))
     .unwrap();
     let reading = windows(engine);

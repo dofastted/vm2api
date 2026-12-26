@@ -953,6 +953,65 @@ async fn token_refresh_respects_probe_windows_until_the_generation_changes() {
     }
 }
 
+/// An expired access token answers 401 `gemini_oauth_required`: refresh once, then rerun.
+#[tokio::test]
+async fn plain_401_model_test_refreshes_the_token_and_reruns() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_gemini_admin::testchat::{ModelTest, TestRuns};
+
+    struct ExpiredOnce(Arc<FakeHost>, AtomicUsize);
+    #[async_trait]
+    impl LoopbackPost for ExpiredOnce {
+        async fn post(
+            &self,
+            url: &str,
+            headers: Vec<(String, String)>,
+            body: String,
+        ) -> Result<LoopbackResponse, String> {
+            let mut res = self.0.post(url, headers, body).await?;
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                res.status = 401;
+                res.evidence =
+                    Some(json!({"http_status":401,"error_code":"gemini_oauth_required"}));
+            }
+            Ok(res)
+        }
+    }
+
+    let host = FakeHost::new(base_env("authorized"));
+    *host.refreshed.lock() = Some(base_env("authorized"));
+    let sched = Arc::new(Sched::default());
+    let post = Arc::new(ExpiredOnce(host.clone(), AtomicUsize::new(0)));
+    let runs = Arc::new(TestRuns::new(Arc::new(|| 0)));
+    let target = LoopbackTarget {
+        base_url: "http://localhost".into(),
+        api_key: "test".into(),
+    };
+    let test = ModelTest {
+        credential_generation: None,
+        post: post.clone(),
+        host: host.clone(),
+        scheduler: sched.clone(),
+        refresh: Some(json!({"id": ENV})),
+        automatic: false,
+    };
+    let run_id = runs
+        .start(
+            ENV,
+            "gemini-3-flash",
+            json!({}),
+            &target,
+            "run-1".into(),
+            test,
+        )
+        .unwrap();
+    let run = runs.wait(ENV, &run_id).await.unwrap();
+    assert_eq!(run.state, "completed");
+    assert_eq!(host.payload_of("token-refresh").len(), 1);
+    assert_eq!(post.1.load(Ordering::SeqCst), 2);
+    assert!(*sched.passed.lock());
+}
+
 #[tokio::test]
 async fn full_onboarding_runs_three_steps_then_releases_scheduling() {
     let host = FakeHost::new(base_env("authorized"));

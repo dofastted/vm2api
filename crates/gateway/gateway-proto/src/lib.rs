@@ -1,5 +1,6 @@
 pub mod body_prep;
 pub mod cc_identity;
+pub mod codex_transport;
 pub mod convert;
 pub mod count_tokens;
 pub(crate) mod crypto_util;
@@ -20,6 +21,7 @@ pub mod truncation;
 pub mod wire;
 
 pub use body_prep::*;
+pub use codex_transport::*;
 pub use count_tokens::*;
 pub use error::*;
 pub use headers::*;

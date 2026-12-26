@@ -7,6 +7,7 @@ mod gemini_policy_and_tools;
 mod session_identity_and_codex;
 mod streaming_and_tail;
 mod support;
+mod thinking_signature_repair;
 
 #[test]
 fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
@@ -43,9 +44,9 @@ fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
     streaming_and_tail::committed_stream_log_distinguishes_timeouts_from_other_truncation();
 }
 
-#[test]
-fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
-    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block();
+#[tokio::test]
+async fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block().await;
 }
 
 #[test]
@@ -173,6 +174,11 @@ fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol_and_model(
 #[tokio::test]
 async fn execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_recovery() {
     failover_and_routing::execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_recovery().await;
+}
+
+#[tokio::test]
+async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+    failover_and_routing::execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request().await;
 }
 
 #[tokio::test]

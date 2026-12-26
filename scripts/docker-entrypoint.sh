@@ -117,12 +117,12 @@ else:
 sync_crag_protocol_spec
 
 # ARM64 主机的 amd64 兼容组件依赖宿主 qemu-x86_64 binfmt handler。
-# 静态 amd64 kin-worker 无参数时以 2 退出；shell 返回 126/127 表示无法执行 x86 程序。
+# 静态 amd64 kin-proxy --version 正常以 0 退出；shell 返回 126/127 表示无法执行 x86 程序。
 # 只提示不阻塞：面板仍要能打开。
-X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-worker}"
+X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-proxy}"
 if [ "$(uname -m)" = aarch64 ] && [ -f "$X86_PROBE" ]; then
   probe_rc=0
-  "$X86_PROBE" >/dev/null 2>&1 || probe_rc=$?
+  "$X86_PROBE" --version >/dev/null 2>&1 || probe_rc=$?
   if [ "$probe_rc" -eq 126 ] || [ "$probe_rc" -eq 127 ]; then
     echo "vm2api: 宿主缺少 qemu-x86_64 binfmt handler，amd64 slot 将无法启动。" >&2
     echo "vm2api: 在宿主执行 python3 deploy/prepare-arm64.py（详见 docs/ARM64.md）。" >&2
@@ -153,8 +153,6 @@ sync_shared() {
   ensure_bin kin-kernel
   ensure_bin kin-proxy
   ensure_bin kin-egress
-  ensure_bin kin-slot-gate
-  ensure_bin kin-worker
   ensure_bin kin-gateway
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth
@@ -323,16 +321,23 @@ fi
 
 # Fail-closed SQLite retirement guard (v2.0.0+ is PostgreSQL 18 only):
 # 1. Explicit VM2API_DB_DRIVER=sqlite in env or .env is rejected immediately (exit 78).
-# 2. Unmigrated legacy SQLite database file (data/kin.db or .local/arm64/data/kin.db) with
-#    no explicit PG config in env/.env is rejected instead of booting an empty PG instance.
+# 2. Unmigrated legacy SQLite database file (KIN_DB_PATH, KIN_DATA_DIR/kin.db, data/kin.db or
+#    .local/arm64/data/kin.db) with no explicit PG config in env/.env is rejected instead of
+#    booting an empty PG instance.
 ENV_DB_DRIVER="$(env_get_file VM2API_DB_DRIVER "$ENVF")"
 EFF_DB_DRIVER="$(printf '%s' "${VM2API_DB_DRIVER:-${ENV_DB_DRIVER:-postgres}}" | tr '[:upper:]' '[:lower:]')"
 LEGACY_SQLITE_FILE=""
-if [ -f "${ROOT}/data/kin.db" ]; then
-  LEGACY_SQLITE_FILE="${ROOT}/data/kin.db"
-elif [ -f "${ROOT}/.local/arm64/data/kin.db" ]; then
-  LEGACY_SQLITE_FILE="${ROOT}/.local/arm64/data/kin.db"
-fi
+custom_db="${KIN_DB_PATH:-}"
+case "$custom_db" in
+  '' | /*) ;;
+  *) custom_db="$ROOT/${custom_db#./}" ;;
+esac
+for candidate in "$custom_db" "${KIN_DATA_DIR:+$KIN_DATA_DIR/kin.db}" "$ROOT/data/kin.db" "$ROOT/.local/arm64/data/kin.db"; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+    LEGACY_SQLITE_FILE="$candidate"
+    break
+  fi
+done
 
 fail_sqlite_retired() {
   echo "vm2api: ERROR: $1" >&2
@@ -361,6 +366,9 @@ if [ -n "$LEGACY_SQLITE_FILE" ]; then
     EXPLICIT_PG=1
   fi
   if [ "$EXPLICIT_PG" != 1 ]; then
+    if [ "$LEGACY_SQLITE_FILE" = "$custom_db" ] && [ "$custom_db" != "$ROOT/data/kin.db" ]; then
+      echo "vm2api: KIN_DB_PATH names that file. If PostgreSQL already holds your data, remove KIN_DB_PATH from .env and start again." >&2
+    fi
     fail_sqlite_retired "unmigrated SQLite database detected (${LEGACY_SQLITE_FILE}) with no explicit PostgreSQL configuration in .env."
   fi
 fi

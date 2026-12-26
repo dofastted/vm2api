@@ -21,7 +21,6 @@ use crate::mode::{
     is_setup_token_mode,
 };
 use crate::revocation;
-use crate::worker::{WorkerExecutor, WorkerTarget};
 
 const SENSITIVE_CREDENTIAL_KEYS: [&str; 10] = [
     "access_token",
@@ -757,43 +756,4 @@ pub fn should_enrich_identity(
     truthy(oauth.get("access_token"))
         && !wants_api_key
         && (!exchanged_in_slot || (!truthy(oauth.get("email")) && !proxy_url.is_empty()))
-}
-
-/// `enrichOauthIdentity(cred)` with the identity read by `kin-worker oauth profile` (through the slot's exit)
-/// instead of Node's own bootstrap fetch: flatten first, ask upstream only when email / account / org is still
-/// missing, and keep the credential unchanged on any failure. A Console key is never sent to the profile probe.
-pub async fn enrich_oauth_identity(
-    executor: &WorkerExecutor,
-    target: &WorkerTarget,
-    cred: &Value,
-) -> Value {
-    let from_cred = flatten_oauth_identity(cred);
-    let next = apply_oauth_identity(cred, &from_cred);
-    if oauth_identity_complete(&from_cred) {
-        return next;
-    }
-    let access = js::str_or_empty(or(&[next.get("access_token"), next.get("accessToken")]));
-    if access.is_empty() {
-        return next;
-    }
-    let mode = credential_mode_from_oauth(&next);
-    if mode == "apikey" {
-        return next;
-    }
-    let doc = json!({
-        "type": mode,
-        "authScheme": mode::resolve_auth_scheme(mode, or(&[next.get("auth_scheme"), next.get("authScheme")])),
-        "claudeAiOauth": { "accessToken": access },
-    });
-    let res = executor
-        .run_profile_for_credential(target, &doc, None)
-        .await;
-    if res.get("ok") != Some(&json!(true)) {
-        return next;
-    }
-    let fetched = flatten_oauth_identity(res.get("body").unwrap_or(&Value::Null));
-    if fetched.email.is_none() && fetched.account_uuid.is_none() && fetched.org_uuid.is_none() {
-        return next;
-    }
-    apply_oauth_identity(&next, &fetched)
 }

@@ -37,7 +37,7 @@ import {
   resolveWorktreeGitDir,
   sideOf,
   toLocal,
-} from '../../scripts/wt-gc.mjs'
+} from '../../tools/dev/wt-gc.mjs'
 
 const OK = {
   path: '/mnt/x/vm2api-wt-fix-a',

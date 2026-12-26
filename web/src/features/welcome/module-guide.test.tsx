@@ -21,6 +21,18 @@ describe('API module guide', () => {
     expect(html).not.toContain('直接调用 Anthropic Messages')
   })
 
+  it('explains the machines page and only links it when the user can open it', () => {
+    const html = renderToStaticMarkup(<WelcomeModuleGuide views={null} />)
+    expect(html).toContain('href="/machines"')
+    expect(html).toContain('自己用的 Docker 容器和 KVM 虚拟机')
+
+    const limited = renderToStaticMarkup(
+      <WelcomeModuleGuide views={['cluster']} />
+    )
+    expect(limited).toContain('href="/cluster"')
+    expect(limited).not.toContain('href="/machines"')
+  })
+
   it('renders accessible Radix Tabs with tabpanel and external copy button in ApiDemo and WelcomeClientSnippets', () => {
     const demoHtml = renderToStaticMarkup(
       <ApiDemo baseUrl='https://gateway.example.com' />

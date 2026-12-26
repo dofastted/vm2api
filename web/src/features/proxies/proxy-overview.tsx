@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { useIsMobile } from '@/hooks/use-mobile'
 import {
   type ProxyHover,
   useProxyHoverId,
@@ -81,6 +82,7 @@ export function ProxyOverview({
   /** 无绑定权限时待接代理只展示，不能拖。 */
   canBind?: boolean
 }) {
+  const isMobile = useIsMobile()
   const counts = useMemo(() => {
     const out = Object.fromEntries(
       PROXY_HEALTH_KEYS.map((k) => [k, 0])
@@ -182,7 +184,7 @@ export function ProxyOverview({
                   filter === k
                     ? 'bg-accent/70 font-medium text-foreground'
                     : 'text-muted-foreground',
-                  !counts[k] && filter !== k && 'opacity-45'
+                  !counts[k] && filter !== k && 'opacity-45 max-md:opacity-100'
                 )}
               >
                 <span
@@ -275,7 +277,7 @@ export function ProxyOverview({
             hover={hover}
             byId={byId}
             poolLimit={poolLimit}
-            idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点一个槽位，点地区名筛选，点一列定位到表格行`}
+            idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点一个槽位，点地区名筛选${isMobile ? '' : '，点一列定位到表格行'}`}
           />
         </>
       ) : (
@@ -286,7 +288,7 @@ export function ProxyOverview({
 
       {loose.length ? (
         <div
-          className='mt-2 flex items-center gap-x-3 border-t pt-2'
+          className='mt-2 flex items-center gap-x-3 border-t pt-2 max-md:flex-col max-md:items-stretch max-md:gap-y-2'
           title={
             canBind ? '拖到表格行上即可绑定；已绑的槽位也能拖去换绑' : undefined
           }
@@ -410,7 +412,8 @@ function ProxyDots({
       onMouseLeave={() => hover.set('')}
       onClick={() => onLocate(id)}
       className={cn(
-        'grid grid-flow-col rounded-[3px] p-[2px] outline-offset-1 transition-opacity duration-200',
+        // 一列只有十几像素宽，手机上只看不点；要找某条代理用下面的地区和搜索。
+        'grid grid-flow-col rounded-[3px] p-[2px] outline-offset-1 transition-opacity duration-200 max-md:pointer-events-none max-md:min-h-0',
         lit && 'outline-2 outline-primary',
         dim && !lit && 'opacity-20'
       )}
@@ -451,7 +454,7 @@ function SeatReadout({
   const id = useProxyHoverId(hover)
   const p = id ? byId.get(id) : undefined
   return (
-    <div className='mt-2 flex h-5 min-w-0 items-center gap-2 text-[11px] text-muted-foreground'>
+    <div className='mt-2 flex h-5 min-w-0 items-center gap-2 text-[11px] text-muted-foreground max-md:h-auto'>
       {p ? (
         <>
           <span
@@ -473,7 +476,7 @@ function SeatReadout({
           ) : null}
         </>
       ) : (
-        <span className='truncate'>{idle}</span>
+        <span className='truncate max-md:whitespace-normal'>{idle}</span>
       )}
     </div>
   )

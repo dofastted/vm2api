@@ -13,8 +13,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/admin/routing").done(),
     put("/admin/routing").done(),
     get("/admin/usage/summary").done(),
-    post("/admin/vm/claude-code/update").done(),
-    get("/admin/vm/claude-code/version").done(),
     get("/admin/vm/oauth").done(),
     post("/admin/vm/oauth/refresh").done(),
     get("/admin/vms").done(),

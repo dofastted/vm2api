@@ -132,18 +132,18 @@ export function RiskAuditPage() {
       >
         <TabsList
           aria-label='风险审计视图'
-          className='grid h-auto min-h-12 w-full grid-cols-1 border bg-muted/50 p-1 sm:min-h-13 sm:grid-cols-3'
+          className='grid h-auto min-h-12 w-full grid-cols-1 border bg-muted/50 p-1 max-md:grid-cols-3 sm:min-h-13 sm:grid-cols-3'
         >
           {PAGES.map(({ id, label, icon: Icon, hint }) => (
             <TabsTrigger
               key={id}
               value={id}
-              className='h-full min-w-0 cursor-pointer gap-2 rounded-lg border border-transparent py-2 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none'
+              className='h-full min-w-0 cursor-pointer gap-2 rounded-lg border border-transparent py-2 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:text-foreground data-[state=active]:shadow-none motion-reduce:transition-none max-md:relative max-md:flex-col max-md:gap-1 max-md:px-1 max-md:text-xs'
             >
               <Icon aria-hidden='true' className='size-4 shrink-0' />
               <span className='font-medium'>{label}</span>
               {id === 'bans' && bansBadge > 0 ? (
-                <span className='rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums'>
+                <span className='rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums max-md:absolute max-md:top-1 max-md:right-1 max-md:bg-card'>
                   {bansBadge}
                 </span>
               ) : null}
@@ -291,9 +291,9 @@ function PipelineStrip({
   return (
     <nav
       aria-label='拦截链路实时状态'
-      className='mb-4 flex flex-wrap items-center gap-1.5 rounded-xl border bg-card px-3 py-2'
+      className='mb-4 flex flex-wrap items-center gap-1.5 rounded-xl border bg-card px-3 py-2 max-md:grid max-md:grid-cols-2'
     >
-      <span className='mr-1 text-xs font-medium text-[var(--text-tertiary)]'>
+      <span className='mr-1 text-xs font-medium text-[var(--text-tertiary)] max-md:col-span-2'>
         执行链路
       </span>
       {stages.map((stage, index) => (
@@ -301,14 +301,14 @@ function PipelineStrip({
           {index > 0 ? (
             <ChevronRight
               aria-hidden='true'
-              className='size-3.5 shrink-0 text-muted-foreground/60'
+              className='size-3.5 shrink-0 text-muted-foreground/60 max-md:hidden'
             />
           ) : null}
           <button
             type='button'
             onClick={stage.onClick}
             className={cn(
-              'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+              'inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none max-md:w-full max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-0',
               stage.active
                 ? 'border-select-border/50 bg-select-surface/50 text-foreground'
                 : 'border-transparent bg-muted/40 text-foreground hover:border-border hover:bg-muted/70'

@@ -12,11 +12,9 @@
 //! 3. cross-process host lock `<project>/data/run/oauth-refresh/<slot>.lock` (flock): a second vm2d (blue/green
 //!    overlap) waits here and then sees the rotated token;
 //! 4. optional PG advisory lock ([`OauthStore::try_refresh_advisory_lock`]);
-//! 5. under the locks the credential is re-read: rotated or no longer due ⇒ no process is started;
-//! 6. `kin-worker oauth refresh --attempt-guard`: Go takes `credentials.json.lock` and keeps the
-//!    `.refresh-attempt` journal; an unresolved earlier send is never repeated.
-//!
-//! Nothing here sends a request to the token endpoint (see tests/no_self_refresh.rs).
+//! 5. re-read the credential and skip rotation if another caller already refreshed it;
+//! 6. the in-process executor takes `credentials.json.lock` and keeps the Go-compatible
+//!    `.refresh-attempt` journal. An unresolved earlier send is never repeated.
 
 use std::collections::HashMap;
 use std::fs;
@@ -93,7 +91,7 @@ impl Default for EnsureOptions {
 pub struct EnsureOutcome {
     pub mapped: Value,
     pub raw: Option<Value>,
-    /// A `kin-worker oauth refresh` process was started for this call.
+    /// The guarded refresh executor ran for this call.
     pub spawned: bool,
 }
 
@@ -172,7 +170,7 @@ impl FileLock {
 }
 
 /// Go's `credentials.json.lock` (worker/internal/credential/store.go `Store.LockPath`).
-fn go_lock_path(cred_file: &Path) -> PathBuf {
+pub(crate) fn go_lock_path(cred_file: &Path) -> PathBuf {
     let mut p = cred_file.as_os_str().to_os_string();
     p.push(credfile::LOCK_SUFFIX);
     PathBuf::from(p)
@@ -385,7 +383,7 @@ struct LockedCtx {
 }
 
 impl LockedCtx {
-    /// Bound `kin-worker` timeout so `worker_elapsed + publish_budget` strictly fits inside
+    /// Bound exchange timeout so `worker_elapsed + publish_budget` strictly fits inside
     /// `host_lock_timeout` with [`crate::worker::REFRESH_LOCK_SAFETY_MARGIN`] headroom.
     fn bounded_worker_timeout_ms(&self, requested: Option<u64>) -> Option<u64> {
         let reserved = self
@@ -611,7 +609,7 @@ impl LockedCtx {
         {
             return EnsureOutcome::local(hit);
         }
-        // Gate 6: the Go worker, journal-guarded. The worker only refreshes inside its own 5-minute window,
+        // Gate 6: journal-guarded exchange. The executor only refreshes inside its own 5-minute window,
         // so an early (monitor) refresh has to force it. Timeout is capped inside the 60 s host lock.
         self.spawned.fetch_add(1, Ordering::SeqCst);
         let force = opts.force || opts.skew_ms > REFRESH_SKEW_MS;
@@ -721,7 +719,7 @@ impl RefreshCoordinator {
         }
     }
 
-    /// Number of `kin-worker oauth refresh` processes this coordinator started.
+    /// Number of guarded refresh calls this coordinator started.
     pub fn spawned_refreshes(&self) -> u64 {
         self.spawned.load(Ordering::SeqCst)
     }
@@ -800,7 +798,7 @@ impl RefreshCoordinator {
     }
 
     /// Idempotently retry publishing an already-sealed credential under the slot locks without
-    /// spawning `kin-worker oauth refresh`.
+    /// requesting another rotation.
     pub async fn retry_pending_publish(&self, slot: &SlotRef) -> EnsureOutcome {
         let Some(credential) = credfile::read_worker_credential_file(&slot.home_dir) else {
             clear_pending_publish(&self.pending_publish, slot);
@@ -868,7 +866,7 @@ impl RefreshCoordinator {
 
     /// `ensureWorkerCredential(exec, { force, skewMs })`. The locked part runs as a detached task: if the caller
     /// goes away (HTTP client hung up, monitor timeout) the refresh in flight still finishes and is saved —
-    /// killing kin-worker between the token answer and the save is what loses a rotated grant.
+    /// cancelling between the token answer and the save would lose a rotated grant.
     pub async fn ensure(&self, slot: &SlotRef, opts: &EnsureOptions) -> EnsureOutcome {
         relink(&slot.home_dir);
         let Some(credential) = credfile::read_worker_credential_file(&slot.home_dir) else {

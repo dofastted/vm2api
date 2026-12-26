@@ -8,18 +8,13 @@
 //! - [`ClientWireOptions`] + [`build_client_stream_encoder`] / [`build_client_response_renderer`]:
 //!   Step 5 client wire output (keepalive flavor, `service_tier`, Responses custom/namespaced tools,
 //!   `/v1/responses/compact` compaction rendering).
-//! - [`StreamTranscoder`]: Zero-IO synchronous streaming transcoder composing [`AttemptIdMap`]
-//!   reverse mappings with any [`ClientStreamEncoder`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use compact_str::CompactString;
-use gateway_ir::{
-    AttemptIdMap, CollectedFlatResponse, FlatStreamEvent, NormalizedFlatRequest, RoutingFacts,
-    WireProtocol,
-};
+use gateway_ir::{CollectedFlatResponse, NormalizedFlatRequest, RoutingFacts, WireProtocol};
 use http::HeaderMap;
 use serde_json::Value;
 
@@ -449,100 +444,9 @@ pub fn build_client_response_renderer<'a>(
     EndpointResponseRenderer { flavor, opts }
 }
 
-/// Zero-IO synchronous streaming transcoder: applies [`AttemptIdMap`] reverse mappings
-/// to each canonical [`FlatStreamEvent`] and encodes directly into client wire frames.
-pub struct StreamTranscoder {
-    encoder: Box<dyn ClientStreamEncoder>,
-    id_map: AttemptIdMap,
-    finished: bool,
-}
-
-impl StreamTranscoder {
-    pub fn new(encoder: Box<dyn ClientStreamEncoder>, id_map: AttemptIdMap) -> Self {
-        Self {
-            encoder,
-            id_map,
-            finished: false,
-        }
-    }
-
-    pub fn for_request(
-        endpoint_kind: &InboundEndpointKind,
-        req: &NormalizedFlatRequest,
-        id_map: AttemptIdMap,
-    ) -> Self {
-        let custom_tool_names = req.effective_custom_tool_names();
-        let namespaced_tools = req.effective_namespaced_tools();
-        let encoder = build_client_stream_encoder(
-            endpoint_kind,
-            ClientWireOptions {
-                custom_tool_names: &custom_tool_names,
-                namespaced_tools: &namespaced_tools,
-                ..ClientWireOptions::default()
-            },
-        );
-        Self::new(encoder, id_map)
-    }
-
-    pub fn wire_protocol(&self) -> WireProtocol {
-        self.encoder.wire_protocol()
-    }
-
-    pub fn content_type(&self) -> &'static str {
-        self.encoder.content_type()
-    }
-
-    pub fn set_service_tier(&mut self, tier: Option<CompactString>) {
-        self.encoder.set_service_tier(tier);
-    }
-
-    pub fn set_usage_iterations(&mut self, iterations: Option<Vec<Value>>) {
-        self.encoder.set_usage_iterations(iterations);
-    }
-
-    pub fn id_map(&self) -> &AttemptIdMap {
-        &self.id_map
-    }
-
-    /// Reverse-maps one canonical event and writes encoded client wire bytes into `out`.
-    pub fn push_event(
-        &mut self,
-        mut ev: FlatStreamEvent,
-        out: &mut BytesMut,
-    ) -> Result<(), WireError> {
-        ev.apply_reverse_mappings(&self.id_map);
-        self.encoder.encode(ev, out)
-    }
-
-    /// Reverse-maps and encodes a batch of canonical events into `out`.
-    pub fn push_events<I>(&mut self, events: I, out: &mut BytesMut) -> Result<(), WireError>
-    where
-        I: IntoIterator<Item = FlatStreamEvent>,
-    {
-        for ev in events {
-            self.push_event(ev, out)?;
-        }
-        Ok(())
-    }
-
-    /// Flushes terminal framing (idempotent).
-    pub fn finish(&mut self, out: &mut BytesMut) -> Result<(), WireError> {
-        if !self.finished {
-            self.finished = true;
-            self.encoder.finish(out)?;
-        }
-        Ok(())
-    }
-
-    pub fn keepalive(&mut self, out: &mut BytesMut) {
-        self.encoder.keepalive(out);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gateway_ir::{FlatRole, FlatStopReason};
     use serde_json::json;
 
     #[test]
@@ -612,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn parsed_inbound_caches_single_dom_and_transcoder_restores_tool_names() {
+    fn parsed_inbound_caches_single_dom() {
         let raw = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-opus-5-5",
@@ -645,52 +549,6 @@ mod tests {
         let norm1 = parsed.normalized(&headers).unwrap();
         let norm2 = parsed.normalized(&headers).unwrap();
         assert!(Arc::ptr_eq(&norm1, &norm2));
-
-        let mut id_map = AttemptIdMap::default();
-        id_map.record_tool_name("very_long_ns__my_tool", "short_tool__abcdef123456");
-        let mut transcoder =
-            StreamTranscoder::for_request(&InboundEndpointKind::AnthropicMessages, &norm1, id_map);
-        let mut out = BytesMut::new();
-        transcoder
-            .push_events(
-                [
-                    FlatStreamEvent::MessageStart {
-                        message_id: "msg_1".to_owned(),
-                        model: "claude-opus-5-5".to_owned(),
-                        role: FlatRole::Assistant,
-                    },
-                    FlatStreamEvent::ToolCallStart {
-                        index: 0,
-                        call_id: "toolu_1".to_owned(),
-                        name: "short_tool__abcdef123456".to_owned(),
-                        signature: None,
-                        is_custom: false,
-                        namespace: None,
-                    },
-                    FlatStreamEvent::ToolCallArgsDelta {
-                        index: 0,
-                        call_id: Some("toolu_1".to_owned()),
-                        partial_json: "{}".to_owned(),
-                    },
-                    FlatStreamEvent::ToolCallEnd {
-                        index: 0,
-                        call_id: Some("toolu_1".to_owned()),
-                    },
-                    FlatStreamEvent::Stop {
-                        reason: FlatStopReason::ToolUse,
-                        stop_sequence: None,
-                        safeguard_results: None,
-                    },
-                ],
-                &mut out,
-            )
-            .unwrap();
-        transcoder.finish(&mut out).unwrap();
-        let sse = String::from_utf8(out.to_vec()).unwrap();
-        assert!(
-            sse.contains("very_long_ns__my_tool"),
-            "StreamTranscoder must restore mapped tool name, got: {sse}"
-        );
     }
 
     #[test]

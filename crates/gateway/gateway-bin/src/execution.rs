@@ -4,13 +4,16 @@ use crate::GatewayConfig;
 use futures_util::StreamExt;
 use gateway_store::StoreError;
 use parking_lot::Mutex;
-use redis::{AsyncCommands, Client, aio::ConnectionManager};
+use redis::{
+    AsyncCommands, Client,
+    aio::{ConnectionManager, ConnectionManagerConfig},
+};
 use scheduler_core::execution::{
     Claim, ExecutionBoard, ExecutionPermit, ExecutionUnavailable, ExecutionWait, ReleaseAck,
 };
 use scheduler_proto::NodeKey;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,6 +21,9 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::timeout,
 };
+
+mod queue;
+use queue::{Queue, queue_lua};
 
 const CLAIM: &str = r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
@@ -66,12 +72,16 @@ fn read_claim(board: &str, epoch: &str, node: &str, capacity: u32, owner: &str) 
     cmd
 }
 
-const RELEASE: &str = r#"
+// Every mode offers the unit to the shared line, so a queueing peer need not
+// wait for its next heartbeat. Without a line this is one EXISTS per release.
+const RELEASE: &str = queue_lua!(
+    r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
 local released = 0
 for i = 2,#KEYS-1 do
     local key = KEYS[i]
     local owner = ARGV[2*i-1]
+    local limit = redis.call('HGET',key,'limit')
     if redis.call('HDEL',key,owner) == 1 then
         if #owner==64 then
             local request=string.sub(owner,1,32)
@@ -81,11 +91,13 @@ for i = 2,#KEYS-1 do
         end
         if redis.call('HLEN',key) == 1 then redis.call('DEL',key) end
         redis.call('PUBLISH',ARGV[2],ARGV[2*i])
+        offer(ARGV[2*i],limit)
         released = released + 1
     end
 end
 return released
-"#;
+"#
+);
 
 const RELEASE_BATCH: usize = 64;
 const MAX_HINTS: usize = 8192;
@@ -225,9 +237,37 @@ struct Interest<'a> {
     events: &'a broadcast::Sender<NodeKey>,
     ticket: u64,
     nodes: Vec<NodeKey>,
+    queue: Option<&'a Queue>,
 }
 
 impl ExecutionWait for Interest<'_> {
+    fn update_full(&mut self, blocked: &[NodeKey], full: &[NodeKey]) {
+        let Some(queue) = self.queue else {
+            return self.update(blocked);
+        };
+        let full = &full[..full.len().min(queue::MAX_LINES)];
+        queue.update(self.ticket, full, blocked.len() == 1);
+        // The local order is only for nodes which wait on something else than
+        // the board. A queued ticket there would hide a waiter which can run.
+        let full: std::collections::HashSet<_> = full.iter().collect();
+        let local: Vec<_> = blocked
+            .iter()
+            .filter(|n| !full.contains(n))
+            .cloned()
+            .collect();
+        self.update(&local);
+    }
+
+    fn ticket(&self) -> u64 {
+        self.queue.map_or(0, |_| self.ticket)
+    }
+
+    fn take_turns(&mut self) -> Vec<NodeKey> {
+        self.queue
+            .map(|q| q.take_turns(self.ticket))
+            .unwrap_or_default()
+    }
+
     fn update(&mut self, nodes: &[NodeKey]) {
         if self.nodes == nodes {
             return;
@@ -259,6 +299,11 @@ impl ExecutionWait for Interest<'_> {
     }
 
     fn retry_ready(&self, node: &NodeKey) -> bool {
+        if let Some(queue) = self.queue
+            && queue.registered(self.ticket, node)
+        {
+            return queue.has_turn(self.ticket, node);
+        }
         self.hints.lock().ready(node, self.ticket)
     }
 }
@@ -266,6 +311,9 @@ impl ExecutionWait for Interest<'_> {
 impl Drop for Interest<'_> {
     fn drop(&mut self) {
         self.update(&[]);
+        if let Some(queue) = self.queue {
+            queue.cancel(self.ticket);
+        }
     }
 }
 
@@ -298,10 +346,14 @@ struct Board {
     full_topic: Option<String>,
     flex: bool,
     last_grant: bool,
+    queue: Option<(Arc<Queue>, tokio::task::JoinHandle<()>)>,
 }
 
 impl Drop for Board {
     fn drop(&mut self) {
+        if let Some((_, writer)) = &self.queue {
+            writer.abort();
+        }
         self.listener.abort();
         self.recovery.abort();
     }
@@ -444,6 +496,7 @@ impl ExecutionBoard for Board {
             events: &self.events,
             ticket: hints.next_ticket,
             nodes: Vec::new(),
+            queue: self.queue.as_ref().map(|(q, _)| q.as_ref()),
         }))
     }
 
@@ -458,9 +511,34 @@ impl ExecutionBoard for Board {
         overflow: u32,
         request_id: &'a str,
     ) -> Claim<'a> {
+        self.claim_waiting(node, capacity, overflow, request_id, 0, false)
+    }
+
+    fn shares_queue(&self) -> bool {
+        self.queue.is_some()
+    }
+
+    fn claim_waiting<'a>(
+        &'a self,
+        node: &'a NodeKey,
+        capacity: u32,
+        overflow: u32,
+        request_id: &'a str,
+        ticket: u64,
+        offered: bool,
+    ) -> Claim<'a> {
         Box::pin(async move {
-            // Hints only know the ordinary limit. A returning session always asks Redis.
-            let version = if overflow > 0 {
+            if !offered
+                && overflow == 0
+                && let Some((queue, _)) = &self.queue
+                && queue.not_our_turn(ticket, node)
+            {
+                tracing::debug!(target:"gateway_execution::suppressed", %node, %request_id);
+                return Ok(None);
+            }
+            // Hints only know the ordinary limit. A returning session always asks Redis,
+            // and so does a waiter whose turn it is.
+            let version = if overflow > 0 || offered {
                 Some(0)
             } else {
                 let mut hints = self.hints.lock();
@@ -504,7 +582,12 @@ impl ExecutionBoard for Board {
             // EVAL sends exactly one command, including on a cold server. There
             // is no deferred EVALSHA retry after a cancelled command.
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(CLAIM)
+            let script = if self.queue.is_some() {
+                queue::CLAIM
+            } else {
+                CLAIM
+            };
+            cmd.arg(script)
                 .arg(3)
                 .arg(format!("{}:epoch", self.namespace))
                 .arg(format!("{}:{}", self.namespace, node))
@@ -513,7 +596,9 @@ impl ExecutionBoard for Board {
                 .arg(capacity)
                 .arg(&owner)
                 .arg(overflow);
-            if let Some(topic) = &self.full_topic {
+            if let Some((queue, _)) = &self.queue {
+                cmd.arg(node.as_str()).arg(queue.member(ticket));
+            } else if let Some(topic) = &self.full_topic {
                 cmd.arg(topic).arg(node.as_str());
             } else if self.last_grant {
                 cmd.arg("last");
@@ -561,10 +646,21 @@ impl ExecutionBoard for Board {
                 1 => {
                     probe.completed = true;
                     grant.authorized = true;
+                    if let Some((queue, _)) = &self.queue {
+                        queue.granted(ticket);
+                    }
                     Ok(Some(Box::new(grant) as Box<dyn ExecutionPermit>))
                 }
                 0 => {
                     self.hints.lock().observe_full(node, version);
+                    probe.completed = true;
+                    grant.pending.take();
+                    Ok(None)
+                }
+                -4 => {
+                    // Free, but promised to earlier tickets. They may leave
+                    // without a release, so do not remember this as full.
+                    self.hints.lock().nodes.remove(node);
                     probe.completed = true;
                     grant.pending.take();
                     Ok(None)
@@ -802,21 +898,32 @@ pub(crate) async fn connect(
     let channel = format!("{ns}:available");
     // Keep the release protocol compatible with gateways running the
     // original board. Silence on the extra channel means normal probing.
+    let mut queue = None;
     let (full_topic, flex, last_grant) = match std::env::var("KIN_EXECUTION_MATCH").as_deref() {
         Ok(mode @ ("live" | "flex")) => (Some(format!("{ns}:full")), mode == "flex", false),
         Ok("last") => (None, false, true),
+        Ok("queue") => {
+            queue = Some(Arc::new(Queue::new(&ns)));
+            (None, false, true)
+        }
         Ok("off") | Err(std::env::VarError::NotPresent) => (None, false, false),
         _ => {
             return Err(StoreError::Redis(
-                "KIN_EXECUTION_MATCH must be off, last, live or flex".into(),
+                "KIN_EXECUTION_MATCH must be off, last, live, flex or queue".into(),
             ));
         }
     };
+    let turn_topic = queue.as_ref().map(|q| q.topic());
+    let extra_topic = full_topic.clone().or_else(|| turn_topic.clone());
     let command_timeout = Duration::from_millis(cfg.redis_command_timeout_ms.max(1));
     let connect_timeout = Duration::from_millis(cfg.redis_connect_timeout_ms.max(1));
     let (conn, epoch, mut subscriber) = timeout(connect_timeout, async {
-        let mut conn = client
-            .get_connection_manager()
+        // The default backoff multiplies by 100: after a one second retry fails,
+        // the next one is minutes away and every claim times out until then.
+        let retry = ConnectionManagerConfig::new()
+            .set_connection_timeout(connect_timeout)
+            .set_max_delay(250);
+        let mut conn = ConnectionManager::new_with_config(client.clone(), retry)
             .await
             .map_err(|_| startup_error())?;
         let config: std::collections::HashMap<String, String> = redis::cmd("CONFIG")
@@ -837,7 +944,7 @@ pub(crate) async fn connect(
             }
         }
         let epoch = pinned_epoch(&pool, &mut conn, &ns).await?;
-        let sub = subscribe(&client, &channel, full_topic.as_deref())
+        let sub = subscribe(&client, &channel, extra_topic.as_deref())
             .await
             .map_err(|_| startup_error())?;
         Ok((conn, epoch, sub))
@@ -850,10 +957,20 @@ pub(crate) async fn connect(
     let wake = events.clone();
     let topic = channel.clone();
     let full = full_topic.clone();
+    let line = queue.clone();
     let listener = tokio::spawn(async move {
         loop {
             while let Some(msg) = subscriber.on_message().next().await {
                 if let Ok(node) = msg.get_payload::<String>() {
+                    if let Some(line) = &line
+                        && Some(msg.get_channel_name()) == turn_topic.as_deref()
+                    {
+                        if let Some(node) = line.notice(&node) {
+                            tracing::debug!(target: "gateway_execution::turn", %node);
+                            let _ = wake.send(node);
+                        }
+                        continue;
+                    }
                     if Some(msg.get_channel_name()) == full.as_deref() {
                         if let Some((limit, key)) = node.split_once(':')
                             && let Ok(capacity) = limit.parse::<u32>()
@@ -882,11 +999,17 @@ pub(crate) async fn connect(
             }
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok(Ok(s)) =
-                    timeout(connect_timeout, subscribe(&client, &topic, full.as_deref())).await
+                if let Ok(Ok(s)) = timeout(
+                    connect_timeout,
+                    subscribe(&client, &topic, extra_topic.as_deref()),
+                )
+                .await
                 {
                     subscriber = s;
                     published.lock().reset();
+                    if let Some(line) = &line {
+                        line.resubscribed();
+                    }
                     let _ = wake.send(NodeKey::default());
                     break;
                 }
@@ -954,6 +1077,10 @@ pub(crate) async fn connect(
             batch.clear();
         }
     });
+    let queue = queue.map(|q| {
+        let writer = tokio::spawn(q.clone().run(conn.clone(), command_timeout));
+        (q, writer)
+    });
     Ok(Arc::new(Board {
         conn,
         epoch,
@@ -967,6 +1094,7 @@ pub(crate) async fn connect(
         full_topic,
         flex,
         last_grant,
+        queue,
     }))
 }
 
@@ -1275,6 +1403,332 @@ mod tests {
 
     use super::*;
 
+    struct Line {
+        board: String,
+        conn: ConnectionManager,
+        turns: redis::aio::PubSub,
+    }
+
+    impl Line {
+        async fn open() -> Self {
+            let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+            assert!(url.starts_with("redis://127.0.0.1:"));
+            let client = Client::open(url).unwrap();
+            let board = format!("test:{}:{{execution}}:v1", uuid::Uuid::new_v4());
+            let mut conn = client.get_connection_manager().await.unwrap();
+            let _: () = conn
+                .set_ex(format!("{board}:epoch"), "e1", 120)
+                .await
+                .unwrap();
+            let turns = subscribe(&client, &format!("{board}:queue:turn"), None)
+                .await
+                .unwrap();
+            Self { board, conn, turns }
+        }
+
+        async fn claim(&mut self, node: &str, cap: u32, over: u32, ticket: &str) -> (i32, String) {
+            let owner = execution_owner(&uuid::Uuid::new_v4().to_string());
+            let reply = redis::cmd("EVAL")
+                .arg(queue::CLAIM)
+                .arg(3)
+                .arg(format!("{}:epoch", self.board))
+                .arg(format!("{}:{node}", self.board))
+                .arg(format!("{}:owners", self.board))
+                .arg("e1")
+                .arg(cap)
+                .arg(&owner)
+                .arg(over)
+                .arg(node)
+                .arg(ticket)
+                .query_async(&mut self.conn)
+                .await
+                .unwrap();
+            (reply, owner)
+        }
+
+        async fn release(&mut self, node: &str, owner: String) {
+            let batch = [Release {
+                node: NodeKey::from(node),
+                owner,
+                queued: None,
+                _admission: None,
+                ack: None,
+            }];
+            let n: i32 = release_command(&self.board, "e1", "unused", &batch)
+                .query_async(&mut self.conn)
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+
+        async fn sync(&mut self, queue: &Queue) {
+            assert!(
+                queue
+                    .sync(&mut self.conn, Duration::from_secs(2), false)
+                    .await
+                    .is_ok()
+            );
+        }
+
+        async fn turn(&mut self) -> String {
+            timeout(Duration::from_secs(2), self.turns.on_message().next())
+                .await
+                .expect("no turn notice")
+                .unwrap()
+                .get_payload()
+                .unwrap()
+        }
+
+        async fn quiet(&mut self) {
+            assert!(
+                timeout(Duration::from_millis(100), self.turns.on_message().next())
+                    .await
+                    .is_err()
+            );
+        }
+
+        async fn leftovers(&mut self) -> Vec<String> {
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(format!(
+                    "{}:queue:*",
+                    self.board.replace('{', "\\{").replace('}', "\\}")
+                ))
+                .query_async(&mut self.conn)
+                .await
+                .unwrap();
+            keys.into_iter()
+                .filter(|k| k.contains(":queue:n:") || k.contains(":queue:t:"))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_offered_round_asks_only_for_the_offered_node() {
+        let q = Queue::new("b");
+        let nodes = [NodeKey::from("m"), NodeKey::from("n")];
+        q.update(1, &nodes, false);
+        assert!(q.take_turns(1).is_empty());
+        assert!(!q.not_our_turn(1, &nodes[0]), "no offer, so ask freely");
+        q.notice(&format!("n {}", q.member(1)));
+        assert_eq!(q.take_turns(1), [nodes[1].clone()]);
+        assert!(q.not_our_turn(1, &nodes[0]));
+        assert!(
+            !q.not_our_turn(1, &NodeKey::from("new")),
+            "not in that line"
+        );
+        assert!(q.take_turns(1).is_empty());
+        assert!(
+            !q.not_our_turn(1, &nodes[0]),
+            "the next round starts afresh"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+    async fn line_spans_gateways_and_newcomers_cannot_overtake_it() {
+        let mut l = Line::open().await;
+        let (a, b) = (Queue::new(&l.board), Queue::new(&l.board));
+        let node = NodeKey::from("n");
+        let (one, first) = l.claim("n", 1, 0, "").await;
+        assert_eq!(one, 2);
+        assert_eq!(l.claim("n", 1, 0, "").await.0, 0);
+        a.update(1, std::slice::from_ref(&node), true);
+        l.sync(&a).await;
+        b.update(1, std::slice::from_ref(&node), true);
+        l.sync(&b).await;
+        l.quiet().await;
+        // Released through one gateway, offered to the oldest ticket of the other.
+        l.release("n", first).await;
+        let notice = l.turn().await;
+        assert_eq!(notice, format!("n {}", a.member(1)));
+        assert_eq!(a.notice(&notice), Some(node.clone()));
+        assert_eq!(b.notice(&notice), None);
+        assert!(a.has_turn(1, &node) && !b.has_turn(1, &node));
+        // The unit is free, but neither a newcomer nor the second may take it.
+        assert_eq!(l.claim("n", 1, 0, "").await.0, -4);
+        assert_eq!(l.claim("n", 1, 0, &b.member(1)).await.0, -4);
+        // A returning session above the ordinary limit does not queue.
+        let (over, extra) = l.claim("n", 1, 1, "").await;
+        assert_eq!(over, 2);
+        assert_eq!(l.claim("n", 1, 0, &a.member(1)).await.0, 0);
+        l.release("n", extra).await;
+        assert_eq!(l.turn().await, format!("n {}", a.member(1)));
+        let (won, owner) = l.claim("n", 1, 0, &a.member(1)).await;
+        assert_eq!(won, 2);
+        a.granted(1);
+        a.cancel(1);
+        l.sync(&a).await;
+        l.release("n", owner).await;
+        assert_eq!(l.turn().await, format!("n {}", b.member(1)));
+        assert_eq!(l.claim("n", 1, 0, &b.member(1)).await.0, 2);
+        assert_eq!(l.leftovers().await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+    async fn joining_cancelling_and_crashing_never_strand_a_free_unit() {
+        let mut l = Line::open().await;
+        let (a, b) = (Queue::new(&l.board), Queue::new(&l.board));
+        let nodes = [NodeKey::from("m"), NodeKey::from("n")];
+        let (_, m) = l.claim("m", 1, 0, "").await;
+        let (_, n) = l.claim("n", 1, 0, "").await;
+        // The release came before the registration: joining offers the unit.
+        l.release("m", m).await;
+        l.quiet().await;
+        a.update(1, &nodes, false);
+        l.sync(&a).await;
+        assert_eq!(l.turn().await, format!("m {}", a.member(1)));
+        b.update(1, &nodes, false);
+        l.sync(&b).await;
+        l.turn().await;
+        // Cancelled with the offer in hand: the next ticket gets it.
+        a.cancel(1);
+        l.sync(&a).await;
+        assert_eq!(l.turn().await, format!("m {}", b.member(1)));
+        // One grant leaves every line, so it cannot be offered a second unit.
+        let (won, m) = l.claim("m", 1, 0, &b.member(1)).await;
+        assert_eq!(won, 2);
+        assert_eq!(l.leftovers().await, Vec::<String>::new());
+        l.release("n", n).await;
+        l.quiet().await;
+        // A dead gateway: its lease is gone, and the next look drops its ticket.
+        let (_, n) = l.claim("n", 1, 0, "").await;
+        a.update(2, &nodes, false);
+        l.sync(&a).await;
+        b.granted(1);
+        b.update(1, &nodes, false);
+        l.sync(&b).await;
+        let _: () = l
+            .conn
+            .del(format!(
+                "{}:queue:g:{}",
+                l.board,
+                a.member(2).split(':').next().unwrap()
+            ))
+            .await
+            .unwrap();
+        l.release("n", n).await;
+        assert_eq!(l.turn().await, format!("n {}", b.member(1)));
+        l.release("m", m).await;
+        assert_eq!(l.turn().await, format!("m {}", b.member(1)));
+        b.cancel(1);
+        l.sync(&b).await;
+        assert_eq!(l.leftovers().await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+    async fn narrow_requests_go_first_without_starving_the_oldest() {
+        let mut l = Line::open().await;
+        let q = Queue::new(&l.board);
+        let node = NodeKey::from("n");
+        let (_, mut owner) = l.claim("n", 1, 0, "").await;
+        q.update(1, &[node.clone(), NodeKey::from("other")], false);
+        l.sync(&q).await;
+        for ticket in 2..5 {
+            q.update(ticket, std::slice::from_ref(&node), true);
+            l.sync(&q).await;
+        }
+        // Capacity one: only the next ticket is inside the window of the oldest.
+        for expected in [2, 1, 3, 4] {
+            while timeout(Duration::from_millis(50), l.turns.on_message().next())
+                .await
+                .is_ok()
+            {}
+            l.release("n", owner).await;
+            assert_eq!(l.turn().await, format!("n {}", q.member(expected)));
+            let (won, next) = l.claim("n", 1, 0, &q.member(expected)).await;
+            assert_eq!(won, 2);
+            q.granted(expected);
+            q.cancel(expected);
+            l.sync(&q).await;
+            owner = next;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback VM2API_TEST_REDIS_STATE_URL"]
+    async fn two_gateways_never_exceed_a_full_board_and_serve_every_waiter() {
+        const CAP: u32 = 2;
+        let mut l = Line::open().await;
+        let client = Client::open(std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap()).unwrap();
+        let nodes = [NodeKey::from("m"), NodeKey::from("n")];
+        let running: Arc<[std::sync::atomic::AtomicU32; 2]> = Default::default();
+        let mut work = tokio::task::JoinSet::new();
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let queue = Arc::new(Queue::new(&l.board));
+            writers.push(tokio::spawn(
+                queue.clone().run(l.conn.clone(), Duration::from_secs(2)),
+            ));
+            let (events, _) = broadcast::channel(1024);
+            let mut sub = subscribe(&client, &queue.topic(), None).await.unwrap();
+            let (q, tx) = (queue.clone(), events.clone());
+            writers.push(tokio::spawn(async move {
+                while let Some(m) = sub.on_message().next().await {
+                    if let Some(node) = q.notice(&m.get_payload::<String>().unwrap()) {
+                        let _ = tx.send(node);
+                    }
+                }
+            }));
+            for ticket in 1..=60_u64 {
+                let (queue, nodes, running) = (queue.clone(), nodes.clone(), running.clone());
+                let mut rx = events.subscribe();
+                let mut line = Line {
+                    board: l.board.clone(),
+                    conn: l.conn.clone(),
+                    turns: client.get_async_pubsub().await.unwrap(),
+                };
+                work.spawn(async move {
+                    queue.update(ticket, &nodes, false);
+                    if ticket % 6 == 0 {
+                        tokio::time::sleep(Duration::from_millis(ticket)).await;
+                        queue.cancel(ticket);
+                        return 0;
+                    }
+                    loop {
+                        for node in queue.take_turns(ticket) {
+                            let member = queue.member(ticket);
+                            let (won, owner) = line.claim(&node, CAP, 0, &member).await;
+                            if won < 1 {
+                                continue;
+                            }
+                            queue.granted(ticket);
+                            let slot = &running[usize::from(node == nodes[1])];
+                            let now = slot.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            assert!(now < CAP, "duplicate authorization");
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                            slot.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            line.release(&node, owner).await;
+                            queue.cancel(ticket);
+                            return 1;
+                        }
+                        let _ = rx.recv().await;
+                    }
+                });
+            }
+        }
+        let mut served = 0;
+        timeout(Duration::from_secs(20), async {
+            while let Some(n) = work.join_next().await {
+                served += n.unwrap();
+            }
+        })
+        .await
+        .expect("a waiter was never offered a free unit");
+        assert_eq!(served, 100);
+        timeout(Duration::from_secs(3), async {
+            while !l.leftovers().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cancelled tickets remain in line");
+        for w in writers {
+            w.abort();
+        }
+    }
+
     #[test]
     fn owner_correlates_without_reusing_authority_or_storing_client_text() {
         let request = uuid::Uuid::new_v4();
@@ -1429,6 +1883,7 @@ mod tests {
             events: &events,
             ticket,
             nodes: Vec::new(),
+            queue: None,
         };
         let a = NodeKey::from("a");
         let b = NodeKey::from("b");

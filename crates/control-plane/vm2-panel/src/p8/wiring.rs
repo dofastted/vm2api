@@ -238,6 +238,7 @@ pub async fn boot(b: &CragBoot, runner: &Arc<vm2_jobs::JobRunner>) {
     }
     vm2_crag::shop::jobs::register(runner, b.shop.clone(), b.gemini_shop.clone(), b.crs_mock);
     vm2_crag::shop::jobs::register_subscription_refresh(runner, b.subscription.clone());
+    vm2_crag::shop::jobs::register_seat_settlement(runner, b.subscription.clone());
 }
 
 /// `cragShopActivationEnabled` (server.mjs:2116): off under `KIN_CRS_MOCK=1` or
@@ -328,6 +329,7 @@ pub fn observe_state(doc: Option<&JsValue>) -> vm2_crag::inventory::Physical {
     let p = |s: &str, r: bool| Physical {
         state: s.into(),
         restart_disabled: r,
+        started_at: None,
     };
     let Some(doc) = doc else {
         return p("missing", false);
@@ -345,7 +347,13 @@ pub fn observe_state(doc: Option<&JsValue>) -> vm2_crag::inventory::Physical {
         return p("restarting", false);
     }
     if b("Running") {
-        return p("running", false);
+        return Physical {
+            started_at: st
+                .and_then(|s| s.get("StartedAt"))
+                .and_then(JsValue::as_str)
+                .and_then(vm2_slot::lifecycle::parse_iso_ms),
+            ..p("running", false)
+        };
     }
     let running_false = st.and_then(|s| s.get("Running")) == Some(&JsValue::Bool(false));
     if running_false && matches!(status, "created" | "exited" | "dead") {
@@ -386,7 +394,7 @@ impl<C: DockerConnector + 'static> vm2_crag::inventory::InventoryProbe for Docke
             if name.is_empty() {
                 return Ok(vm2_crag::inventory::Physical {
                     state: "unknown".into(),
-                    restart_disabled: false,
+                    ..Default::default()
                 });
             }
             let fut = self.engine.inspect_container(&name);
@@ -394,7 +402,7 @@ impl<C: DockerConnector + 'static> vm2_crag::inventory::InventoryProbe for Docke
                 Ok(Ok(doc)) => Ok(observe_state(doc.as_ref())),
                 _ => Ok(vm2_crag::inventory::Physical {
                     state: "unknown".into(),
-                    restart_disabled: false,
+                    ..Default::default()
                 }),
             }
         })

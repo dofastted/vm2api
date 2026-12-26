@@ -1011,7 +1011,7 @@ export function GeminiBasicPrefs({
           </div>
           <Link
             to='/pools'
-            className='text-primary underline underline-offset-4'
+            className='m-tap text-primary underline underline-offset-4'
           >
             管理分组池 →
           </Link>
@@ -3101,7 +3101,7 @@ export function GeminiEnvironments({
             >
               <div className='flex flex-wrap items-center justify-between gap-2'>
                 <div className='flex items-center gap-2'>
-                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums'>
+                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
                     2
                   </span>
                   <h3 className='text-sm font-semibold'>授权与导入账号</h3>

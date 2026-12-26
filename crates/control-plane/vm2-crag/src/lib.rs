@@ -34,8 +34,9 @@
 //!   [`shop::ShopService::handle`] (one service per shop, [`shop::ShopConfig::crag`] /
 //!   [`shop::ShopConfig::gemini`]). The response carries `Cache-Control`, `ETag`,
 //!   `X-Snapshot-Cache`, `Set-Cookie`; the panel adds CORS headers (304 included).
-//! - Jobs: [`shop::jobs::register`] (activation 2 s, expiry 60 s, catalog warm 5 min) and
-//!   [`shop::jobs::register_subscription_refresh`] (15 s), all leader-only.
+//! - Jobs: [`shop::jobs::register`] (activation 2 s, credit sync 3 s, expiry 60 s, catalog warm
+//!   5 min), [`shop::jobs::register_subscription_refresh`] and
+//!   [`shop::jobs::register_seat_settlement`] (15 s), all leader-only.
 
 pub mod artifacts;
 pub mod authority;

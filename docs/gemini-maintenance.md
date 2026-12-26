@@ -26,6 +26,24 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 
 维护任务单次运行，页面显示真实阶段、终态和错误；运行中的 Google 授权、终端或推理会阻止修改，不强杀进行中的任务。维护中断的 journal 会封锁新运行请求，直到维护服务完成恢复。新版清单若需要兑换，仍须通过正常兑换入口激活；不要把旧激活标记复制成新版本授权。
 
+## 宿主维护组件的版本要求
+
+面板升级只换控制面，宿主上的维护组件要在宿主机执行 `prepare-gemini` 才会更新。控制面不要求两边版本相同，只看 `crates/control-plane/vm2-gemini-admin/src/gemini_host/maintenance.rs` 里的两个版本号：
+
+| 宿主维护组件的版本 | 面板显示 | 安装、修复、更新 CLI、更新 CRAGGemini |
+| --- | --- | --- |
+| 低于 `MIN_HOST_BUNDLE_VERSION`（最低可用版本），或没有报版本 | 需要更新，并给出同步命令 | 拒绝，返回 409 `gemini_host_bundle_outdated` |
+| 不低于最低可用版本，但低于 `LATEST_HOST_BUNDLE_CHANGE`（最新变更版本） | 「宿主脚本有更新」，不影响使用 | 可以 |
+| 不低于最新变更版本 | 通过 | 可以 |
+
+诊断、恢复和回滚不受版本限制。宿主也会拿自己的 `VERSION` 比较并报告 `host_bundle` 检查项，控制面会用上表的结论覆盖它。
+
+`test/unit/gemini-host-bundle-compat.test.mjs` 记录了 `deploy/install.sh` 复制到维护组件的文件，以及 `deploy/payload.json` 中 `kin-egress` 校验值等宿主会读取的字段的摘要。内容变了而版本号没有处理时，CI 失败。处理方法：
+
+1. 把 `LATEST_HOST_BUNDLE_CHANGE` 改成会带上这次改动的发行版本。
+2. 如果没同步的旧宿主配上新控制面，安装、修复或更新会失败或换错文件，就把 `MIN_HOST_BUNDLE_VERSION` 提高到同一个版本。`kin-egress` 校验值、公钥、`agy` 配对规则或维护流程的不兼容改动属于这一类；只改提示、日志或与换载荷无关的运行逻辑时不提高。
+3. 按失败信息更新测试里记录的版本和摘要。
+
 ## 权限与可信输入
 
 维护服务仅监听 `/run/vm2api-gemini-maintenance/control.sock`，无 TCP 监听。操作只允许 diagnose/install/repair/recover/update_cli/update_native/rollback；只接受受信目录中的 release_id，不接受下载地址、公钥、任意路径、shell 或包名。
@@ -36,7 +54,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 
 ## 管理 API
 
-- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。
+- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。维护服务连不上（`gemini_maintenance_unavailable`）时另带 `host_installed`：`true` 装过 Google 宿主，`false` 没装过，`null` 读取安装目录出错。面板升级结果据此决定是否提示更新宿主。
 - `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。
 
 响应使用面板 `{ok,data}` 包装。不可用状态会区分权限、bootstrap、超时和传输失败；提交任务失败不能当作安装成功。维护结果不包含子进程原始 stdout/stderr、Google 凭据或兑换码。

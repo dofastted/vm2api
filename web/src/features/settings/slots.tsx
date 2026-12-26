@@ -11,6 +11,11 @@ const RedactionRules = lazy(() =>
 const SanitizerRules = lazy(() =>
   import('./rule-slots').then((m) => ({ default: m.SanitizerRules }))
 )
+const ThinkingSignaturePool = lazy(() =>
+  import('./thinking-signature-pool').then((m) => ({
+    default: m.ThinkingSignaturePool,
+  }))
+)
 const ModelPicker = lazy(() =>
   import('./pick-slots').then((m) => ({ default: m.ModelPicker }))
 )
@@ -59,6 +64,8 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return (
         <SanitizerRules kind={row.slot} path={row.path} disabled={disabled} />
       )
+    case 'thinking-signatures':
+      return <ThinkingSignaturePool path={row.path} disabled={disabled} />
     case 'probe-models':
     case 'cache-models':
       return <ModelPicker path={row.path} disabled={disabled} />
@@ -97,6 +104,7 @@ const LISTS: Partial<Record<SlotRow['slot'], { edit: string; unit: string }>> =
     'redaction-rules': { edit: '编辑', unit: '条' },
     'brand-rules': { edit: '编辑', unit: '条' },
     'waf-rules': { edit: '编辑', unit: '条' },
+    'thinking-signatures': { edit: '管理', unit: '条' },
     'probe-models': { edit: '选择', unit: '个' },
     'cache-models': { edit: '选择', unit: '个' },
     'usage-accounts': { edit: '选择', unit: '个' },

@@ -376,7 +376,6 @@ fn sample_unified_ctx(req_id: &str, raw_body: Bytes, headers: HeaderMap) -> Unif
         api_key: sample_api_key(),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: Some(CompactString::const_new("dev-1")),
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -639,11 +638,6 @@ fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     routing_and_policy::wave3_gemini_cross_pool_routing_and_nano_banana_2();
 }
 
-#[test]
-fn wave3_enabled_platforms_api_direct_symmetry() {
-    routing_and_policy::wave3_enabled_platforms_api_direct_symmetry();
-}
-
 #[tokio::test]
 async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     google_and_gemini_failover::wave3_google_429_stop_loss_and_10m_channel_isolated_ban().await;
@@ -804,6 +798,53 @@ async fn gemini_lineage_isolates_concurrent_inflight_requests_before_settlement(
 #[test]
 fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
     gemini_tool_continuation::gemini_lineage_digest_distinguishes_same_length_base64_media();
+}
+
+#[tokio::test]
+async fn gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids() {
+    gemini_tool_continuation::gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids().await;
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard() {
+    gemini_tool_continuation::gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard().await;
+}
+
+#[tokio::test]
+async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
+    gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
+}
+
+#[tokio::test]
+async fn gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries() {
+    gemini_tool_continuation::gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries().await;
+}
+
+#[test]
+fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
+    gemini_tool_continuation::gemini_isolate_trailing_branch_ids_unit_edge_cases();
+}
+
+#[test]
+fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation() {
+    gemini_tool_continuation::gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation();
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths() {
+    gemini_tool_continuation::gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation() {
+    gemini_tool_continuation::gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
+    gemini_tool_continuation::gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation(
+    )
+    .await;
 }
 
 #[tokio::test]

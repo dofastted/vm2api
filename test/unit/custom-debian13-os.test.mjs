@@ -7,11 +7,11 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
-import { scanDirectoryForSecrets, scanTarForSecrets } from '../../scripts/verify-os-image-secrets.mjs'
+import { scanDirectoryForSecrets, scanTarForSecrets } from '../../tools/os-image/verify-os-image-secrets.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-const SCANNER_SCRIPT = path.join(REPO_ROOT, 'scripts', 'verify-os-image-secrets.mjs')
+const SCANNER_SCRIPT = path.join(REPO_ROOT, 'tools', 'os-image', 'verify-os-image-secrets.mjs')
 
 function makeElf(marker = 'elf') {
   const buf = Buffer.alloc(96 + Buffer.byteLength(marker))
@@ -185,7 +185,7 @@ test('verify-os-image-secrets fails closed on plaintext core, private keys, cred
 
 test('crag-debian13 OS builders declare store-managed Claude Code instead of a hardcoded version', () => {
   const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'docker', 'kin-os', 'debian-13', 'Dockerfile'), 'utf8')
-  const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-custom-debian13-os.sh'), 'utf8')
+  const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'tools', 'os-image', 'build-custom-debian13-os.sh'), 'utf8')
   assert.match(dockerfile, /claude-code=store-managed/)
   assert.doesNotMatch(dockerfile, /claude-code=2\.1\.321/)
   assert.match(buildScript, /claude-code=store-managed/)

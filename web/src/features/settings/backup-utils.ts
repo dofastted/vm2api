@@ -58,7 +58,7 @@ export function backupEngineOf(item: BackupItem): BackupDbEngine | null {
   if (name.endsWith('.pgdump') || name.endsWith('.pg.ndjson.gz')) {
     return 'postgres'
   }
-  if (name.endsWith('.db.gz') || name.endsWith('.tar.gz')) {
+  if (name.endsWith('.db.gz')) {
     return 'sqlite'
   }
   return null

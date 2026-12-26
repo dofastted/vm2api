@@ -4,11 +4,15 @@ import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { switchPhoneView } from '@/lib/phone-view'
 import { LS_TOKEN, LS_USER } from '@/lib/session'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
 import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
 import { parseTreePrefs } from '@/features/vm/vm-tree-model'
+import indexHtml from '../../../index.html?raw'
+import { CardMore } from './card-more'
+import { JumpBar } from './jump-bar'
 import {
   MOBILE_VM_DEFAULTS,
   parseMobileVmPrefs,
@@ -17,6 +21,9 @@ import {
 } from './mobile-prefs'
 import { activeTab, badgeText, mobileTabs } from './mobile-tabs'
 import { todoLists } from './todo-model'
+
+const viewport = vi.hoisted(() => ({ mobile: false }))
+vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => viewport.mobile }))
 
 const tabs = (role: string | null, views: string[] | null) =>
   mobileTabs(role == null ? null : { role, views }).map((tab) => tab.to)
@@ -131,9 +138,7 @@ describe('phone view preferences', () => {
     for (const [key, value] of Object.entries(desktop)) storage.set(key, value)
     const next = {
       ...MOBILE_VM_DEFAULTS,
-      view: 'board',
-      metric: '7d',
-      filter: 'unavailable',
+      filter: 'focus',
       platform: 'claude',
     } as const
     writeMobileVmPrefs(next)
@@ -146,16 +151,91 @@ describe('phone view preferences', () => {
   })
 
   it('keeps accounts apart', () => {
-    writeMobileVmPrefs({ ...MOBILE_VM_DEFAULTS, metric: 'cost' })
+    writeMobileVmPrefs({ ...MOBILE_VM_DEFAULTS, sort: 'today' })
     storage.set(LS_USER, 'other')
-    expect(readMobileVmPrefs().metric).toBe(MOBILE_VM_DEFAULTS.metric)
+    expect(readMobileVmPrefs().sort).toBe(MOBILE_VM_DEFAULTS.sort)
   })
 
   it('falls back field by field on unreadable values', () => {
     expect(parseMobileVmPrefs('nope')).toEqual(MOBILE_VM_DEFAULTS)
-    expect(
-      parseMobileVmPrefs('{"view":"board","metric":"9h","sort":3}')
-    ).toEqual({ ...MOBILE_VM_DEFAULTS, view: 'board' })
+    expect(parseMobileVmPrefs('{"filter":"9h","sort":3,"pin":false}')).toEqual({
+      ...MOBILE_VM_DEFAULTS,
+      pin: false,
+    })
+  })
+
+  it('opens the list for someone who had saved the removed board view', () => {
+    storage.set(
+      'kin.vm.mobile:ops',
+      '{"view":"board","metric":"cost","filter":"restricted","platform":"gpt","sort":"today","dir":"desc","supplier":"s1","pin":false,"showCode":false}'
+    )
+    const kept = {
+      filter: 'restricted',
+      platform: 'gpt',
+      sort: 'today',
+      dir: 'desc',
+      supplier: 's1',
+      pin: false,
+      showCode: false,
+    }
+    expect(readMobileVmPrefs()).toEqual(kept)
+    writeMobileVmPrefs(readMobileVmPrefs())
+    expect(JSON.parse(storage.get('kin.vm.mobile:ops') ?? '')).toEqual(kept)
+  })
+})
+
+describe('desktop version on a phone', () => {
+  const MOBILE = 'width=device-width'
+  let storage: Map<string, string>
+  let meta: { content: string; dataset: Record<string, string> }
+  let html: { dataset: Record<string, string> }
+  /** 重新打开页面：跑一遍 index.html 里真正的首屏脚本。 */
+  const open = (phone = true) => {
+    meta = { content: MOBILE, dataset: { desktop: 'width=1280' } }
+    html = { dataset: {} }
+    vi.stubGlobal('window', {
+      scrollTo: () => {},
+      ...(phone && { orientation: 0 }),
+    })
+    vi.stubGlobal('document', {
+      documentElement: html,
+      querySelector: () => meta,
+    })
+    const script = /<script>([\s\S]*?)<\/script>/.exec(indexHtml)?.[1]
+    new Function(script ?? 'throw new Error("no first-paint script")')()
+  }
+  beforeEach(() => {
+    storage = new Map()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    })
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('switches the page width both ways and remembers it before the first paint', () => {
+    open()
+    expect([html.dataset.phone, meta.content]).toEqual(['mobile', MOBILE])
+    switchPhoneView('desktop')
+    expect([html.dataset.phone, meta.content]).toEqual([
+      'desktop',
+      'width=1280',
+    ])
+    open()
+    expect([html.dataset.phone, meta.content]).toEqual([
+      'desktop',
+      'width=1280',
+    ])
+    switchPhoneView('mobile')
+    expect(meta.content).toBe(MOBILE)
+    open()
+    expect([html.dataset.phone, meta.content]).toEqual(['mobile', MOBILE])
+  })
+
+  it('leaves a computer alone even with the choice stored', () => {
+    storage.set('kin.phone-view', 'desktop')
+    open(false)
+    expect([html.dataset.phone, meta.content]).toEqual([undefined, MOBILE])
   })
 })
 
@@ -210,5 +290,45 @@ describe('phone landing page', () => {
   it('quietly leaves 待办 when the account cannot see 虚拟机', async () => {
     expect(await open(['overview', 'logs'], '/todo')).toBe('/overview')
     expect(warn).not.toHaveBeenCalled()
+  })
+})
+
+describe('phone-only parts on shared pages', () => {
+  const render = () =>
+    renderToStaticMarkup(
+      <>
+        <JumpBar
+          items={[
+            { id: 'jump-a', label: '前段' },
+            { id: 'jump-b', label: '后段' },
+          ]}
+        />
+        <table>
+          <tbody>
+            <tr>
+              <td>值</td>
+              <CardMore label='第一行' />
+            </tr>
+          </tbody>
+        </table>
+      </>
+    )
+  afterEach(() => {
+    viewport.mobile = false
+  })
+
+  it('adds no column and no jump bar on the desktop', () => {
+    const html = render()
+    expect(html.match(/<td/g)).toHaveLength(1)
+    expect(html).not.toContain('<nav')
+  })
+
+  it('offers both on a phone, naming the row it opens', () => {
+    viewport.mobile = true
+    const html = render()
+    expect(html.match(/<td/g)).toHaveLength(2)
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('第一行')
+    expect(html).toContain('后段')
   })
 })

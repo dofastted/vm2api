@@ -408,7 +408,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -486,7 +485,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -536,7 +534,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -591,7 +588,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -614,7 +610,6 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -930,7 +925,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
                 api_key: gemini_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -962,7 +956,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1006,7 +999,6 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             api_key: gemini_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1520,7 +1512,6 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1890,7 +1881,6 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2187,7 +2177,6 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
             api_key: key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
     // (`system_prompt_mode`, `custom_agent_profile`) of the last dispatched envelope.

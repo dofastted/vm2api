@@ -16,6 +16,7 @@ export function BentoGrid({
         'grid gap-4 md:gap-6',
         'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4',
         'auto-rows-[minmax(140px,auto)]',
+        'max-md:auto-rows-auto max-md:grid-cols-2 max-md:gap-3',
         className
       )}
     >

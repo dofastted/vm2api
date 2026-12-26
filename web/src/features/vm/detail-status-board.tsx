@@ -351,7 +351,11 @@ export function VmStatusBoard(props: Props) {
         <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:px-5'>
           <h3 className='text-sm font-medium'>额度</h3>
           <div className='mt-3 grid gap-3'>
-            {isCodexVm(vm) ? (
+            {vm.siwc ? (
+              <p className='text-sm text-muted-foreground'>
+                SIWC 账号不参与调度，不读取额度。
+              </p>
+            ) : isCodexVm(vm) ? (
               <>
                 <OpenaiQuotaPanel
                   vm={vm}

@@ -1032,6 +1032,9 @@ pub struct GeminiToolContinuationEntry {
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
+    /// Calls this live conversation already received results for. Some proxies merge those
+    /// earlier results into the next batch, which CRAGGemini accepts.
+    pub resolved_call_ids: Arc<HashSet<String>>,
     pub updated_at: Instant,
 }
 
@@ -1206,7 +1209,16 @@ impl GeminiToolContinuationStore {
             return;
         }
         let now = Instant::now();
+        let mut resolved_call_ids = Arc::default();
         if let Some(prev) = guard.by_conv_id.get(conv).cloned() {
+            resolved_call_ids = prev.entry.resolved_call_ids;
+            let delivered = consumed_call_ids.iter().map(|id| id.trim()).filter(|id| {
+                prev.entry
+                    .pending_tool_calls
+                    .iter()
+                    .any(|tc| tool_call_has_id(tc, id))
+            });
+            Arc::make_mut(&mut resolved_call_ids).extend(delivered.map(str::to_owned));
             for prev_tc in &prev.entry.pending_tool_calls {
                 let cid = prev_tc.call_id.trim();
                 if !cid.is_empty() {
@@ -1228,6 +1240,7 @@ impl GeminiToolContinuationStore {
                 .map(CompactString::from),
             parent_request_id: parent_request_id.trim().to_owned(),
             pending_tool_calls: tool_calls.to_vec(),
+            resolved_call_ids,
             updated_at: now,
         };
         let conv_seq = guard.bump_seq();
@@ -1705,6 +1718,10 @@ pub(super) struct GeminiToolContinuationPlan {
     pub(super) store_update: GeminiToolContinuationStoreUpdate,
 }
 
+fn tool_call_has_id(tc: &GeminiObservedToolCall, id: &str) -> bool {
+    tc.call_id.trim() == id || tc.raw_call_id.as_deref().map(str::trim) == Some(id)
+}
+
 /// Verifies whether an inbound trailing tool-result batch actually matches a
 /// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
 /// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
@@ -1719,9 +1736,7 @@ pub(super) fn continuation_binding_matches_inbound(
     if continuation_call_ids.is_empty() {
         return trailing_tool_result_count == binding.pending_tool_calls.len();
     }
-    if trailing_tool_result_count != binding.pending_tool_calls.len()
-        || continuation_call_ids.len() != binding.pending_tool_calls.len()
-    {
+    if trailing_tool_result_count != continuation_call_ids.len() {
         return false;
     }
     let mut used = vec![false; binding.pending_tool_calls.len()];
@@ -1730,21 +1745,18 @@ pub(super) fn continuation_binding_matches_inbound(
         if cid.is_empty() {
             return false;
         }
-        let Some(pos) = binding
+        let pending = binding
             .pending_tool_calls
             .iter()
             .enumerate()
-            .position(|(idx, tc)| {
-                !used[idx]
-                    && (tc.call_id.trim() == cid
-                        || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
-            })
-        else {
-            return false;
-        };
-        used[pos] = true;
+            .position(|(idx, tc)| !used[idx] && tool_call_has_id(tc, cid));
+        match pending {
+            Some(pos) => used[pos] = true,
+            None if binding.resolved_call_ids.contains(cid) => {}
+            None => return false,
+        }
     }
-    true
+    used.into_iter().all(|matched| matched)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1764,6 +1776,22 @@ impl DraftToolHistoryValidation {
             Self::CleanNoTools | Self::StrictlyPairedWithExplicitIds
         )
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanNoTools => "clean_no_tools",
+            Self::StrictlyPairedWithExplicitIds => "strictly_paired",
+            Self::ContainsIdlessOrSyntheticToolIds => "idless_or_synthetic",
+            Self::UnresolvedPreviousResponseId => "unresolved_prev_resp",
+            Self::BrokenToolPairing => "broken_pairing",
+        }
+    }
+}
+
+pub(crate) fn short_hash_12(raw: &str) -> String {
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+    digest[..12].to_owned()
 }
 
 fn validate_raw_anthropic_tool_history(body: &Value) -> DraftToolHistoryValidation {
@@ -2618,6 +2646,93 @@ pub(crate) fn derive_branched_gemini_conversation_id(
     format!("cs_{}", &digest[..24])
 }
 
+/// Derives a deterministic `call_<32hex>` ID scoped to an isolated branch `conversation_id`
+/// so cold-seeded trailing tool batches never collide with a suspended sibling conversation's
+/// `call_id` ownership table on the same CRAGGemini account.
+pub(crate) fn derive_isolated_branch_tool_call_id(
+    branch_conv_id: &str,
+    orig_call_id: &str,
+) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"vm2_gem_branch_tc_v1\0");
+    hasher.update(branch_conv_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(orig_call_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("call_{}", &digest[..32])
+}
+
+/// Rewrites ONLY the trailing 1:1-paired `(Assistant ToolCall <-> User ToolResult)` batch
+/// onto `branch_conv_id`-scoped `call_<32hex>` IDs without touching `draft.id_map`, so newly
+/// emitted `functionCall`s in the branch response keep normal client-ID mapping.
+///
+/// Strictly fail-open (returns `0` and leaves `draft` untouched) unless the trailing batch
+/// forms an exact bijection of unique, non-empty, non-synthetic call IDs.
+pub(crate) fn isolate_trailing_branch_tool_call_ids(
+    draft: &mut AttemptDraft,
+    branch_conv_id: &str,
+) -> usize {
+    let branch = branch_conv_id.trim();
+    if !is_valid_gemini_conversation_id(branch) {
+        return 0;
+    }
+    let items = draft.items();
+    let Some(last_assistant_idx) = items
+        .iter()
+        .rposition(|item| item.role == FlatRole::Assistant)
+    else {
+        return 0;
+    };
+    let mut asst_start = last_assistant_idx;
+    while asst_start > 0 && items[asst_start - 1].role == FlatRole::Assistant {
+        asst_start -= 1;
+    }
+
+    let mut call_edits: Vec<(usize, String)> = Vec::new();
+    let mut call_set: HashSet<&str> = HashSet::new();
+    for (offset, item) in items[asst_start..=last_assistant_idx].iter().enumerate() {
+        if let FlatBlock::ToolCall { call_id, .. } = &item.block {
+            let cid = call_id.trim();
+            if is_idless_or_synthetic_gemini_call_id(cid) || !call_set.insert(cid) {
+                return 0;
+            }
+            call_edits.push((asst_start + offset, cid.to_owned()));
+        }
+    }
+    if call_edits.is_empty() {
+        return 0;
+    }
+
+    let mut result_edits: Vec<(usize, String)> = Vec::new();
+    let mut result_set: HashSet<&str> = HashSet::new();
+    for (idx, item) in items.iter().enumerate().skip(last_assistant_idx + 1) {
+        if let FlatBlock::ToolResult { call_id, .. } = &item.block {
+            let cid = call_id.trim();
+            if is_idless_or_synthetic_gemini_call_id(cid) || !result_set.insert(cid) {
+                return 0;
+            }
+            result_edits.push((idx, cid.to_owned()));
+        }
+    }
+    if call_edits.len() != result_edits.len() || call_set != result_set {
+        return 0;
+    }
+
+    let isolated_count = call_edits.len();
+    let items_mut = draft.items_mut();
+    for (idx, orig) in call_edits.into_iter().chain(result_edits) {
+        let isolated = derive_isolated_branch_tool_call_id(branch, &orig);
+        match &mut items_mut[idx].block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                *call_id = isolated;
+            }
+            _ => {}
+        }
+    }
+    isolated_count
+}
+
 pub(super) const GEMINI_LINEAGE_INFLIGHT_SAFETY_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug)]
@@ -2646,6 +2761,7 @@ impl Drop for GeminiLineageInflightGuard {
 pub(crate) struct GeminiLineageResolution {
     pub(crate) routed_conv_id: String,
     pub(crate) branched: bool,
+    pub(crate) fresh_branch: bool,
     pub(crate) inflight_guard: Option<GeminiLineageInflightGuard>,
 }
 
@@ -2792,6 +2908,78 @@ fn reserve_inflight_locked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn allocate_unique_branch_conv_id(
+    inner: &Arc<Mutex<GeminiConversationLineageInner>>,
+    guard: &mut GeminiConversationLineageInner,
+    acct: &CompactString,
+    base: &str,
+    full_digest: &str,
+    salt: u8,
+    avoid: Option<&str>,
+    now: Instant,
+) -> GeminiLineageResolution {
+    for _ in 0..64 {
+        let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
+        let cand = derive_branched_gemini_conversation_id(base, &unique_seed, salt);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    for _ in 0..16 {
+        let cand = format!("cs_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    let sweep_limit = guard
+        .head_by_conv
+        .len()
+        .saturating_add(guard.inflight_by_conv.len())
+        .saturating_add(2);
+    let raw_uuid = *uuid::Uuid::new_v4().as_bytes();
+    let rand_suffix = u32::from_be_bytes([raw_uuid[0], raw_uuid[1], raw_uuid[2], raw_uuid[3]]);
+    for _ in 0..sweep_limit {
+        let cand = format!("cs_{:016x}{:08x}", guard.bump_seq(), rand_suffix);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    unreachable!(
+        "pigeonhole sweep over head_by_conv + inflight_by_conv + 2 strictly distinct seq IDs must yield a free non-avoid candidate"
+    )
+}
+
 #[derive(Default)]
 pub struct GeminiConversationLineageStore {
     inner: Arc<Mutex<GeminiConversationLineageInner>>,
@@ -2822,6 +3010,37 @@ impl GeminiConversationLineageStore {
         ))
     }
 
+    pub(crate) fn lookup_prefix_route_conv_id(
+        &self,
+        account_id: &str,
+        base_conv_id: &str,
+        shared_items: &[FlatItem],
+    ) -> Option<String> {
+        let acct = CompactString::new(account_id.trim());
+        let base = base_conv_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(base) {
+            return None;
+        }
+        let prefix_digest = compute_gemini_prefix_through_last_assistant_digest(shared_items)?;
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        guard.prune_heads(now);
+        guard.prune_routes(now);
+        let route_key = (acct.clone(), base.to_owned(), prefix_digest);
+        let active_conv_id = guard
+            .route_by_prefix
+            .get(&route_key)
+            .map(|r| r.active_conv_id.clone())?;
+        if guard
+            .head_by_conv
+            .get(&(acct, active_conv_id.clone()))
+            .is_some_and(|h| h.conflicted)
+        {
+            return None;
+        }
+        Some(active_conv_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_conversation_id(
         &self,
@@ -2833,7 +3052,9 @@ impl GeminiConversationLineageStore {
         continuation_call_ids: &[String],
         trailing_tool_result_count: usize,
         force_branch_salt: Option<u8>,
+        avoid_conv_id: Option<&str>,
     ) -> GeminiLineageResolution {
+        let avoid = avoid_conv_id.map(str::trim).filter(|s| !s.is_empty());
         let head_pending_compatible = |h: &StoredConvHead| -> bool {
             if h.pending_tool_calls.is_empty() {
                 return trailing_tool_result_count == 0;
@@ -2875,6 +3096,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         }
@@ -2885,6 +3107,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         };
@@ -2895,8 +3118,12 @@ impl GeminiConversationLineageStore {
         if let Some(salt) = force_branch_salt {
             for s in salt..=salt.saturating_add(32) {
                 let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+                if avoid == Some(cand.as_str()) {
+                    continue;
+                }
                 let cand_key = (acct.clone(), cand.clone());
                 let inflight = guard.is_conv_inflight(&cand_key, now);
+                let is_fresh = !guard.head_by_conv.contains_key(&cand_key);
                 let usable = !inflight
                     && match guard.head_by_conv.get(&cand_key) {
                         None => true,
@@ -2912,45 +3139,51 @@ impl GeminiConversationLineageStore {
                     return GeminiLineageResolution {
                         routed_conv_id: cand,
                         branched: true,
+                        fresh_branch: is_fresh,
                         inflight_guard: Some(lease),
                     };
                 }
             }
-            let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
-            let cand = derive_branched_gemini_conversation_id(base, &unique_seed, salt);
-            let cand_key = (acct.clone(), cand.clone());
-            let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
-            return GeminiLineageResolution {
-                routed_conv_id: cand,
-                branched: true,
-                inflight_guard: Some(lease),
-            };
+            return allocate_unique_branch_conv_id(
+                &self.inner,
+                &mut guard,
+                &acct,
+                base,
+                &full_digest,
+                salt,
+                avoid,
+                now,
+            );
         }
 
         if let Some(ref pd) = prefix_digest {
             let route_key = (acct.clone(), base.to_owned(), pd.clone());
             if let Some(route) = guard.route_by_prefix.get(&route_key).cloned() {
-                let head_key = (acct.clone(), route.active_conv_id.clone());
-                let inflight = guard.is_conv_inflight(&head_key, now);
-                let head_ok = !inflight
-                    && guard.head_by_conv.get(&head_key).is_some_and(|h| {
-                        !h.conflicted
-                            && h.head_digest.as_deref() == Some(pd.as_str())
-                            && head_pending_compatible(h)
-                            && (route.active_conv_id != base || !base_has_unmatched_pending_tools)
-                    });
-                if head_ok {
-                    if let Some(existing_head) = guard.head_by_conv.get(&head_key).cloned() {
-                        guard.upsert_head(head_key.clone(), existing_head, now);
+                if avoid != Some(route.active_conv_id.as_str()) {
+                    let head_key = (acct.clone(), route.active_conv_id.clone());
+                    let inflight = guard.is_conv_inflight(&head_key, now);
+                    let head_ok = !inflight
+                        && guard.head_by_conv.get(&head_key).is_some_and(|h| {
+                            !h.conflicted
+                                && h.head_digest.as_deref() == Some(pd.as_str())
+                                && head_pending_compatible(h)
+                                && (route.active_conv_id != base
+                                    || !base_has_unmatched_pending_tools)
+                        });
+                    if head_ok {
+                        if let Some(existing_head) = guard.head_by_conv.get(&head_key).cloned() {
+                            guard.upsert_head(head_key.clone(), existing_head, now);
+                        }
+                        let branched = route.active_conv_id != base;
+                        guard.upsert_route(route_key, route.active_conv_id.clone(), now);
+                        let lease = reserve_inflight_locked(&self.inner, &mut guard, head_key, now);
+                        return GeminiLineageResolution {
+                            routed_conv_id: route.active_conv_id,
+                            branched,
+                            fresh_branch: false,
+                            inflight_guard: Some(lease),
+                        };
                     }
-                    let branched = route.active_conv_id != base;
-                    guard.upsert_route(route_key, route.active_conv_id.clone(), now);
-                    let lease = reserve_inflight_locked(&self.inner, &mut guard, head_key, now);
-                    return GeminiLineageResolution {
-                        routed_conv_id: route.active_conv_id,
-                        branched,
-                        inflight_guard: Some(lease),
-                    };
                 }
             }
         }
@@ -2959,6 +3192,7 @@ impl GeminiConversationLineageStore {
         let base_inflight = guard.is_conv_inflight(&base_key, now);
         let base_occupied_or_conflicted = base_has_unmatched_pending_tools
             || base_inflight
+            || avoid == Some(base)
             || guard
                 .head_by_conv
                 .get(&base_key)
@@ -2969,6 +3203,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -2977,14 +3212,19 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         }
 
         for s in 0..=32u8 {
             let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+            if avoid == Some(cand.as_str()) {
+                continue;
+            }
             let cand_key = (acct.clone(), cand.clone());
             let inflight = guard.is_conv_inflight(&cand_key, now);
+            let is_fresh = !guard.head_by_conv.contains_key(&cand_key);
             let usable = !inflight
                 && match guard.head_by_conv.get(&cand_key) {
                     None => true,
@@ -3000,20 +3240,22 @@ impl GeminiConversationLineageStore {
                 return GeminiLineageResolution {
                     routed_conv_id: cand,
                     branched: true,
+                    fresh_branch: is_fresh,
                     inflight_guard: Some(lease),
                 };
             }
         }
 
-        let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
-        let cand = derive_branched_gemini_conversation_id(base, &unique_seed, 0);
-        let cand_key = (acct.clone(), cand.clone());
-        let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
-        GeminiLineageResolution {
-            routed_conv_id: cand,
-            branched: true,
-            inflight_guard: Some(lease),
-        }
+        allocate_unique_branch_conv_id(
+            &self.inner,
+            &mut guard,
+            &acct,
+            base,
+            &full_digest,
+            0,
+            avoid,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

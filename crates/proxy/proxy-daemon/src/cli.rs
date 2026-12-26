@@ -90,7 +90,8 @@ pub fn usage_text() -> &'static str {
     "Usage: kin-proxy [-config PATH] [-socks URL] [-listen HOST:PORT] [-dns HOST:PORT] [-proxy-id ID] \
 [--listen-socks HOST:PORT] [--listen-http HOST:PORT] [--control-sock PATH | --control-listen HOST:PORT] \
 [--snapshot-path PATH] [--token STR | --token-env VAR | --token-file PATH] [--cap-file PATH] \
-[--drain-timeout-ms MS] [--allow-empty-routes] [--version] [--print-capabilities]"
+[--drain-timeout-ms MS] [--allow-empty-routes] [--version] [--print-capabilities]\n\
+       kin-proxy slot-gate -config GATE_JSON  (cluster node: TLS gate in front of slot sockets)"
 }
 
 pub fn version_text() -> String {

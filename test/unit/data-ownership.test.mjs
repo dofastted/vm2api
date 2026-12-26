@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { compare, observedWriters, tablesFromMigrations } from '../../scripts/ci/check-data-ownership.mjs'
+import { compare, observedWriters, tablesFromMigrations } from '../../tools/ci/check-data-ownership.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 

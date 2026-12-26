@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use gateway_ir::FlatItem;
 use parking_lot::{Mutex, RwLock};
@@ -12,7 +13,9 @@ use vm2_jscompat::string::{self, JsString};
 
 use crate::budget::{Budget, BudgetPolicy, Piece, plan_pieces, prompt_budget};
 use crate::cancel::{Cancel, now_ms};
-use crate::config::{Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch};
+use crate::config::{
+    MAX_ATTEMPT_MS, Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch,
+};
 use crate::error::TranslationError;
 use crate::memory::{self, Memory, SentStore, Slot};
 use crate::prompt::{
@@ -165,6 +168,7 @@ impl Settings {
 #[derive(Debug, Default)]
 struct Stats {
     translated: AtomicU64,
+    projected: AtomicU64,
     no_input: AtomicU64,
     tool_result: AtomicU64,
     english: AtomicU64,
@@ -221,6 +225,7 @@ impl Stats {
             .collect();
         json!({
             "translated": self.translated.load(Ordering::Relaxed),
+            "projected": self.projected.load(Ordering::Relaxed),
             "no_input": self.no_input.load(Ordering::Relaxed),
             "tool_result": self.tool_result.load(Ordering::Relaxed),
             "english": self.english.load(Ordering::Relaxed),
@@ -260,10 +265,19 @@ pub struct Request<'a> {
     /// original prompt and rejecting the request. Borrowed for the duration of the call,
     /// like `cancel`.
     pub outbound_filter: Option<OutboundFilter<'a>>,
+    /// The same boundary in an owned form, for the reply side: the response outlives this
+    /// call (the stream task keeps the handle), so the borrowed filter cannot cross.
+    /// `None` keeps the reply translation unbounded — same as a deployment whose
+    /// redaction is off.
+    pub reply_filter: Option<OwnedFilter>,
 }
 
 /// The redaction boundary a cloud provider request is shown to before it leaves.
 pub type OutboundFilter<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+
+/// The owned form of the same boundary for anything that outlives the call (the reply side's
+/// stream task keeps its handle). Shared by the prompt and the reply translation.
+pub type OwnedFilter = std::sync::Arc<dyn for<'x> Fn(&'x str) -> bool + Send + Sync>;
 
 /// A request after the plugin looked at it.
 #[derive(Debug)]
@@ -273,6 +287,278 @@ pub struct Outcome {
     /// Whether the request was rewritten: false when the turn needed no translation or the
     /// translation degraded into forwarding the original.
     pub changed: bool,
+    /// The reply-side translator of this request, when the settings promise one: the response
+    /// path appends each block's Chinese as a verified segment (#4058's `replyTranslator`).
+    /// `None` keeps the response untouched.
+    pub reply: Option<Arc<ReplyHandle>>,
+}
+
+/// The reply side of one request (`replyTranslator`): the settings and key frozen at request
+/// time, a per-request attempt budget, and the echo block of the translated prompt. A settings
+/// change while Claude is generating cannot opt an in-flight request into cloud use — or out
+/// of it.
+pub struct ReplyHandle {
+    transport: Arc<dyn Transport>,
+    validator: Validator,
+    settings: Arc<Settings>,
+    /// `reverse[c.mode]`: the direction a reply is translated in.
+    mode: Mode,
+    /// #4058's `english_fallback`: a script-only mode first translates English to Simplified
+    /// Chinese, then converts.
+    english_fallback: bool,
+    /// The echo block of the translated prompt (`echoText(before, after)`); empty when the
+    /// prompt was not rewritten.
+    echo: String,
+    /// `remaining = 8`: attempts budgeted per request; the first failure stops the whole
+    /// response-side translation.
+    remaining: AtomicUsize,
+    /// Milliseconds this request has waited for reply translations. Retries and blocks add up
+    /// while the slot is held, so the whole request gets [`MAX_ATTEMPT_MS`].
+    spent_ms: AtomicU64,
+    /// The slot's data boundary for the reply direction too: a block the deployment's
+    /// redactor would mask is not sent to the provider (#4058 judges replies with the same
+    /// rule as prompts). The block then passes through untranslated.
+    redaction: Option<OwnedFilter>,
+    /// Counters shared with the engine (`replies`, `reply_fallbacks`, token accounting).
+    stats: Arc<ReplyStats>,
+}
+
+/// The reply-side counters an [`Engine`] keeps; shared with its [`ReplyHandle`]s.
+#[derive(Debug, Default)]
+pub struct ReplyStats {
+    replies: AtomicU64,
+    fallbacks: AtomicU64,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    /// `f64` bits.
+    cost: AtomicU64,
+}
+
+impl std::fmt::Debug for ReplyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplyHandle")
+            .field("mode", &self.mode)
+            .field("echo_len", &self.echo.len())
+            .field("remaining", &self.remaining.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl ReplyHandle {
+    /// 与本轮翻译方向共用同一份设置快照。
+    pub fn final_only(&self) -> bool {
+        self.settings.config.final_only
+    }
+
+    /// The echo block to inject ahead of the first upstream block; empty when there is none.
+    pub fn echo(&self) -> &str {
+        &self.echo
+    }
+
+    /// The translating half of #4058's `suffix(reply, text)`: the Chinese of one block, or an
+    /// empty string when the block passes through unchanged (empty, oversized, cancelled,
+    /// provider failure, or a translation that came back empty or equal).
+    pub async fn translate_block(&self, text: &str, cancel: &Cancel) -> String {
+        const MAX_BLOCK: usize = 512 * 1024;
+        if text.is_empty() || text.len() >= MAX_BLOCK || cancel.is_cancelled() {
+            return String::new();
+        }
+        let Some(translated) = self.translate(text, cancel).await else {
+            return String::new();
+        };
+        // #4058's `suffix`: `trim` judges emptiness only — the segment carries the
+        // translation as it came back, not a trimmed copy.
+        if translated.trim().is_empty() || translated == text {
+            return String::new();
+        }
+        translated
+    }
+
+    /// The sealing half of `suffix`: the digest of `shown`, the English as the client stores
+    /// it, binds the segment to the text it follows.
+    pub fn segment(&self, shown: &str, translated: &str) -> String {
+        string::lossy(&crate::annotation::segment(
+            crate::annotation::SegmentKind::Zh,
+            &string::w(translated),
+            &string::w(&crate::annotation::digest(&string::w(shown))),
+        ))
+    }
+
+    /// `reply(text, signal)`: the translation of one reply block, or `None` when it must pass
+    /// through unchanged (no attempts left, cancelled, or the provider failed — #4058 never
+    /// retries Claude or loses a tool call because translation was unavailable). A failure
+    /// spends the whole remaining budget: `remaining = 0`.
+    pub async fn translate(&self, text: &str, cancel: &Cancel) -> Option<String> {
+        if text.is_empty() || cancel.is_cancelled() {
+            return None;
+        }
+        // The slot's data boundary crosses into the provider call below (`prepare` checks
+        // the candidate through it, like the prompt side).
+        if let Some(blocks) = &self.redaction
+            && blocks(text)
+        {
+            self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()?;
+        let left_ms = MAX_ATTEMPT_MS.saturating_sub(self.spent_ms.load(Ordering::Relaxed));
+        let start = now_ms();
+        // Dropping the attempt on timeout aborts its provider request.
+        let result = if left_ms == 0 {
+            Err(TranslationError::new("translation_timeout"))
+        } else {
+            tokio::time::timeout(
+                Duration::from_millis(left_ms),
+                translate_reply_one(self, text, cancel),
+            )
+            .await
+            .unwrap_or_else(|_| Err(TranslationError::new("translation_timeout")))
+        };
+        self.spent_ms
+            .fetch_add((now_ms() - start).max(0.0).ceil() as u64, Ordering::Relaxed);
+        match result {
+            Ok(translated) => {
+                // A skipped block (nothing to translate) spends no attempt: the tool loop
+                // keeps its budget for the blocks that need it.
+                if translated == text {
+                    self.remaining.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                self.stats.replies.fetch_add(1, Ordering::Relaxed);
+                Some(translated)
+            }
+            Err(error) => {
+                if !cancel.is_cancelled() {
+                    tracing::debug!(
+                        code = error.code,
+                        reason = error.reason,
+                        "[plugin:claude-translation] reply block passthrough"
+                    );
+                }
+                self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+                // The upstream answer is already committed; no more attempts this request.
+                self.remaining.store(0, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+/// One reply block through the provider: #4058's `replyTranslator` inner closure — a
+/// single-message body, the reverse direction, quoted spans translatable (`reply: true`), and
+/// the script conversion after an `en-zh` translation. Unlike the prompt side there is no
+/// adaptive budget: each attempt gets the fixed `timeout_ms`, and the caller stops after the
+/// first failure.
+async fn translate_reply_one(
+    handle: &ReplyHandle,
+    text: &str,
+    cancel: &Cancel,
+) -> Result<String, TranslationError> {
+    let settings = &handle.settings;
+    let config = &settings.config;
+    if cancel.is_cancelled() {
+        return Err(TranslationError::new("translation_cancelled"));
+    }
+    // `const message = (text) => ({ messages: [{ role: 'user', content: text }] })`
+    let one = vec![FlatItem::user_text(0, text)];
+    // A script-only mode with `english_fallback` first translates English to Simplified
+    // Chinese (`preparePrompt(body, undefined, { mode: 'en-zh', reply: true })`); if that
+    // wants no translation, the plain script conversion runs.
+    let mut mode = handle.mode;
+    if mode.is_local() && handle.english_fallback {
+        let fallback = crate::prompt::prepare(
+            &one,
+            &crate::prompt::Options {
+                mode: Mode::EnZh,
+                answers: false,
+                split: false,
+                redaction: handle.redaction.as_deref(),
+            },
+        );
+        if let Ok(Current::Prompt(_)) = &fallback {
+            mode = Mode::EnZh;
+        }
+    }
+    let prepared = match crate::prompt::prepare(
+        &one,
+        &crate::prompt::Options {
+            mode,
+            answers: false,
+            split: false,
+            redaction: handle.redaction.as_deref(),
+        },
+    )? {
+        Current::Skip(_) => return Ok(text.to_owned()),
+        Current::Prompt(prepared) => prepared,
+    };
+    let meta = Meta::new(config, mode, Validator::Legacy);
+    let start = now_ms();
+    let output = if mode.is_local() {
+        string::w(&script::convert_script(
+            &string::lossy(&prepared.text),
+            if mode == Mode::S2t {
+                Script::Hant
+            } else {
+                Script::Hans
+            },
+        ))
+    } else {
+        let key = settings.get_key()?.unwrap_or_default();
+        let translated = provider::request(
+            &*handle.transport,
+            provider::Call {
+                mode,
+                text: &prepared.text,
+                key: &key,
+                reply: true,
+            },
+            config,
+            &meta,
+            None,
+            cancel,
+        )
+        .await?;
+        // #4058's `convert`: an `en-zh` reply (also the `english_fallback` path) gets the
+        // script conversion the settings ask for on top of the translation.
+        if handle.mode.is_local() && handle.english_fallback {
+            string::w(&script::convert_script(
+                &string::lossy(&translated),
+                if handle.mode == Mode::S2t {
+                    Script::Hant
+                } else {
+                    Script::Hans
+                },
+            ))
+        } else {
+            translated
+        }
+    };
+    let (restored, _numbers) = prepared.restore(&output, handle.validator)?;
+    // A single-message body has exactly one slot; the restored text is the translation.
+    let translated = string::lossy(&restored.texts[0].1);
+    // `account(c, meta, start)`: the reply side keeps its own counters.
+    let duration = (now_ms() - start).max(0.0) as u64;
+    let _ = duration;
+    handle
+        .stats
+        .input_tokens
+        .fetch_add(meta.input_tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+    handle.stats.output_tokens.fetch_add(
+        meta.output_tokens.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    let cost = (meta.input_tokens.load(Ordering::Relaxed) as f64 * config.input_price
+        + meta.output_tokens.load(Ordering::Relaxed) as f64 * config.output_price)
+        / 1e6;
+    let _ = handle
+        .stats
+        .cost
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            Some((f64::from_bits(bits) + cost).to_bits())
+        });
+    Ok(translated)
 }
 
 /// A translation that failed closed under the `reject` policy: the gateway answers 503.
@@ -300,6 +586,8 @@ struct Convert {
     split: bool,
     /// Target script of the extra conversion after an `en-zh` translation.
     script: Script,
+    /// The subject of the provider request: the assistant reply instead of the prompt.
+    reply: bool,
 }
 
 fn cancelled() -> TranslationError {
@@ -319,6 +607,8 @@ pub struct Engine {
     validator: Validator,
     stats: Stats,
     memory: Memory,
+    /// The reply-side counters, shared with the [`ReplyHandle`]s handed to responses.
+    reply_stats: Arc<ReplyStats>,
 }
 
 impl Engine {
@@ -329,6 +619,7 @@ impl Engine {
             validator,
             stats: Stats::default(),
             memory: Memory::default(),
+            reply_stats: Arc::new(ReplyStats::default()),
         }
     }
 
@@ -389,7 +680,28 @@ impl Engine {
 
     /// The counters since the process started, as the panel lists them.
     pub fn stats(&self) -> Value {
-        self.stats.to_json()
+        let mut out = self.stats.to_json();
+        if let Some(obj) = out.as_object_mut() {
+            let replies = self.reply_stats.replies.load(Ordering::Relaxed);
+            let fallbacks = self.reply_stats.fallbacks.load(Ordering::Relaxed);
+            obj.insert("replies".into(), json!(replies));
+            obj.insert("reply_fallbacks".into(), json!(fallbacks));
+            obj.insert(
+                "reply_input_tokens".into(),
+                json!(self.reply_stats.input_tokens.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "reply_output_tokens".into(),
+                json!(self.reply_stats.output_tokens.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "reply_cost".into(),
+                json!(f64::from_bits(
+                    self.reply_stats.cost.load(Ordering::Relaxed)
+                )),
+            );
+        }
+        out
     }
 
     /// `translate(body, { … })`: rewrite the current user turn of `items`.
@@ -405,14 +717,31 @@ impl Engine {
             return Ok(Outcome {
                 meta: None,
                 changed: false,
+                reply: None,
             });
         };
         config.mode = mode;
+        // 在还原历史之前保留用户实际输入，避免工具轮和重试丢失原语言。
+        let echo_before = (config.translate_replies && mode == Mode::ZhEn).then(|| items.to_vec());
+        // 先去掉展示段，确保历史缓存用原始助理回复定位，不把译文当上下文。
+        let mut projected = false;
+        if let Some((next, segments, _)) = crate::annotation::project(items)
+            && next.len() == items.len()
+        {
+            self.stats.projected.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
+            for (item, rewritten) in items.iter_mut().zip(next) {
+                if item.role == gateway_ir::FlatRole::Assistant || mode == Mode::ZhEn {
+                    projected |= item.block != rewritten.block;
+                    item.block = rewritten.block;
+                }
+            }
+        }
         // History first: the turns this gateway translated go out again as they were sent. The
         // current turn may be among them (a client retry, or a side request of the same turn).
         let slots = memory::slots(items, mode);
         let done = self.memory.recall(items, &slots).await;
-        let mut recalled = !done.is_empty();
+        let mut recalled = projected || !done.is_empty();
         let turn = last_run(items).map_or(0, |run| run.start);
         self.stats
             .recalled
@@ -440,6 +769,7 @@ impl Engine {
                 return Ok(Outcome {
                     meta: None,
                     changed: recalled,
+                    reply: None,
                 });
             }
             return Err(Failure {
@@ -543,6 +873,7 @@ impl Engine {
                     budget,
                     split,
                     script: Script::Hans,
+                    reply: false,
                 },
                 &cancel,
             );
@@ -583,7 +914,7 @@ impl Engine {
             Ok(true)
         };
         let start = now_ms();
-        match run.await {
+        let mut outcome = match run.await {
             Ok(changed) => {
                 if changed {
                     self.account(&config, &meta, start);
@@ -594,6 +925,7 @@ impl Engine {
                 Ok(Outcome {
                     meta: Some(meta),
                     changed: changed || recalled,
+                    reply: None,
                 })
             }
             Err(error) => {
@@ -618,6 +950,7 @@ impl Engine {
                     return Ok(Outcome {
                         meta: Some(meta),
                         changed: recalled,
+                        reply: None,
                     });
                 }
                 meta.status = "failed";
@@ -628,7 +961,47 @@ impl Engine {
                     meta: Box::new(meta),
                 })
             }
+        };
+        // 只看本轮是否翻译或命中缓存；仅历史被改写不能为英文新问题开启回复翻译。
+        let human_foreign = echo_before
+            .as_deref()
+            .is_some_and(crate::annotation::last_prompt_foreign);
+        if config.translate_replies
+            && mode != Mode::EnZh
+            && let Ok(outcome) = outcome.as_mut()
+            && (outcome
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.status == "translated")
+                || done.iter().any(|&index| index >= turn)
+                || (human_foreign
+                    && outcome.meta.as_ref().is_some_and(|m| {
+                        matches!(
+                            m.status,
+                            "no_input" | "tool_result" | "unchanged" | "english"
+                        )
+                    })))
+        {
+            let echo = echo_before.as_deref().map_or_else(String::new, |before| {
+                string::lossy(&crate::annotation::echo_text(before, items))
+            });
+            // The slot's data boundary the request was judged through, in its owned form:
+            // the reply direction honours it too, and the handle outlives this call.
+            let redaction = req.reply_filter.clone();
+            outcome.reply = Some(Arc::new(ReplyHandle {
+                transport: Arc::clone(&self.transport),
+                validator: self.validator,
+                settings: Arc::clone(&settings),
+                mode: mode.reverse(),
+                english_fallback: config.english_fallback,
+                echo,
+                remaining: AtomicUsize::new(8),
+                spent_ms: AtomicU64::new(0),
+                redaction,
+                stats: Arc::clone(&self.reply_stats),
+            }));
         }
+        outcome
     }
 
     /// Translate the turns an account with another direction was sent, once: from the next request
@@ -682,6 +1055,7 @@ impl Engine {
                         Current::Prompt(prepared) => prepared,
                     };
                     let how = Convert {
+                        reply: false,
                         key: None,
                         budget: None,
                         split: false,
@@ -781,6 +1155,7 @@ impl Engine {
                                 mode,
                                 text: &text,
                                 key,
+                                reply: how.reply,
                             },
                             config,
                             meta,
@@ -811,6 +1186,7 @@ impl Engine {
                         mode,
                         text: &prepared.text,
                         key: &key,
+                        reply: how.reply,
                     },
                     &settings.config,
                     meta,
@@ -902,6 +1278,7 @@ impl Engine {
                     budget: None,
                     split: false,
                     script: Script::Hans,
+                    reply: false,
                 },
                 &Cancel::new(),
             )
@@ -1105,6 +1482,113 @@ mod tests {
                 (text_at(&items, 0), last_text(&items)),
                 ("Continue", current)
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_distinguishes_a_retried_prompt_from_recalled_history() {
+        let s = service(
+            TranslationConfig {
+                translate_replies: true,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("Continue")],
+        );
+        for _ in 0..2 {
+            let mut items = talk(&["继续"]);
+            let result = run(&s.engine, &mut items).await.unwrap();
+            assert_eq!(last_text(&items), "Continue");
+            assert!(!result.reply.unwrap().echo().is_empty());
+        }
+        let mut items = talk(&["继续", "Done.", "One more."]);
+        let result = run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(text_at(&items, 0), "Continue");
+        assert!(result.changed && result.reply.is_none());
+        assert_eq!(s.mock.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_blocks_share_one_time_limit_per_request() {
+        let s = service(
+            TranslationConfig {
+                translate_replies: true,
+                timeout_ms: MAX_ATTEMPT_MS,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![
+                Step::Ok("Continue"),
+                Step::Delayed {
+                    ms: 30_000,
+                    content: string::w("检查日志"),
+                    finish: Some("stop"),
+                },
+                Step::Stall,
+            ],
+        );
+        let reply = run(&s.engine, &mut talk(&["继续"]))
+            .await
+            .unwrap()
+            .reply
+            .unwrap();
+        let cancel = Cancel::new();
+        let start = now_ms();
+        assert_eq!(
+            reply.translate_block("Check logs", &cancel).await,
+            "检查日志"
+        );
+        assert_eq!(reply.translate_block("Read files", &cancel).await, "");
+        let waited = now_ms() - start;
+        assert!(
+            (waited - MAX_ATTEMPT_MS as f64).abs() < 10.0,
+            "waited {waited} ms"
+        );
+        assert_eq!(reply.translate_block("Run tests", &cancel).await, "");
+        assert_eq!(now_ms() - start, waited);
+        assert_eq!(s.mock.calls().len(), 3);
+        assert_eq!(stat(&s.engine, "reply_fallbacks"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_uses_the_selected_direction_even_after_a_settings_change() {
+        use crate::config::{RuleAction, RuleScope};
+        for scope in [RuleScope::Account, RuleScope::ApiKey] {
+            let rules = [
+                ("tw".to_owned(), RuleAction::Translate(Mode::T2s)),
+                ("skip".to_owned(), RuleAction::Off),
+            ];
+            let cfg = TranslationConfig {
+                mode: Mode::ZhEn,
+                rule_scope: scope,
+                account_rules: rules.clone().into(),
+                api_key_rules: rules.into(),
+                translate_replies: true,
+                english_fallback: true,
+                ..enabled()
+            };
+            let s = service(cfg, Some("mock"), vec![Step::Ok("检查日志")]);
+            let mut items = talk(&["檢查日誌"]);
+            let req = |id| Request {
+                account_id: (scope == RuleScope::Account).then_some(id),
+                api_key_id: (scope == RuleScope::ApiKey).then_some(id),
+                ..Request::default()
+            };
+            let off = s.engine.translate(&mut items, req("skip")).await.unwrap();
+            assert!(!off.changed && off.reply.is_none());
+            let result = s.engine.translate(&mut items, req("tw")).await.unwrap();
+            assert_eq!(last_text(&items), "检查日志");
+            let reply = result.reply.unwrap();
+            s.engine.configure(enabled(), None);
+            assert_eq!(reply.mode, Mode::S2t);
+            assert_eq!(
+                reply
+                    .translate("Check logs", &Cancel::new())
+                    .await
+                    .as_deref(),
+                Some("檢查日誌")
+            );
+            assert_eq!(s.mock.calls().len(), 1);
         }
     }
 

@@ -151,7 +151,7 @@ export function BillingPage() {
       >
         <section aria-label='当前筛选汇总'>
           <h2 className='mb-2 text-sm font-medium'>当前筛选汇总</h2>
-          <div className='mb-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+          <div className='mb-4 grid gap-3 max-md:grid-cols-2 sm:grid-cols-2 xl:grid-cols-4'>
             <StatCard label='请求' value={fmtNum(totals.requests || 0)} />
             <StatCard label='成功' value={fmtNum(totals.ok || 0)} />
             <StatCard label='失败' value={fmtNum(totals.fail || 0)} />
@@ -163,7 +163,7 @@ export function BillingPage() {
             <h2 className='mb-2 text-sm font-medium'>
               平台费用对比（不受平台筛选影响）
             </h2>
-            <div className='grid gap-3 sm:grid-cols-3'>
+            <div className='grid gap-3 max-md:grid-cols-2 sm:grid-cols-3'>
               <StatCard
                 label='Claude 费用'
                 value={fmtUsd(split.claude.cost_usd)}
@@ -196,7 +196,7 @@ export function BillingPage() {
               aria-label={
                 groupBy === 'vm' ? '按虚拟机计费明细' : '按密钥计费明细'
               }
-              className='space-y-2 sm:hidden'
+              className='space-y-2 md:hidden'
             >
               {visible.map((item, index) => {
                 const id =
@@ -212,7 +212,7 @@ export function BillingPage() {
                           item.kind === 'gemini' || id.startsWith('gemini:') ? (
                             <Link
                               to='/vm'
-                              className='inline-flex min-w-0 hover:underline'
+                              className='m-tap -my-2.5 min-w-0 hover:underline'
                             >
                               <SlotIdentity vm={item.vm} vmId={id} />
                             </Link>
@@ -220,7 +220,7 @@ export function BillingPage() {
                             <Link
                               to='/vm/$id'
                               params={{ id }}
-                              className='inline-flex min-w-0 hover:underline'
+                              className='m-tap -my-2.5 min-w-0 hover:underline'
                             >
                               <SlotIdentity vm={item.vm} vmId={id} />
                             </Link>
@@ -256,7 +256,7 @@ export function BillingPage() {
                 )
               })}
             </ul>
-            <div className='hidden sm:block'>
+            <div className='hidden md:block'>
               <Table>
                 <TableCaption className='sr-only'>
                   {groupBy === 'vm' ? '按虚拟机计费明细' : '按密钥计费明细'}

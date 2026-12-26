@@ -1,4 +1,4 @@
-//! The per-exit helper (kin-proxy, or Go kin-egress) — pure parts of
+//! The per-exit helper (kin-proxy, shipped as `kin-egress` too) — pure parts of
 //! `vm/egress.mjs`: container spec and digest (:1459-1544), bin fingerprint
 //! (:1565), inspect format (:1586-1607), cmdline ownership (:635-660), listen
 //! port pairs (:352, :696-751) and the process-runtime reuse decision
@@ -58,9 +58,14 @@ pub fn egress_rebuild_key(body: &str) -> String {
 /// `egressBinFingerprint(bin)`: first 16 hex of sha256(file bytes), `""` when unreadable.
 pub fn egress_bin_fingerprint(bin: &Path) -> String {
     match std::fs::read(bin) {
-        Ok(bytes) => hex::encode(Sha256::digest(&bytes))[..16].to_string(),
+        Ok(bytes) => egress_fingerprint(&bytes),
         Err(_) => String::new(),
     }
+}
+
+/// The form `egress.binfp` and the `kin.egress.bin` label use: first 16 hex of sha256.
+pub fn egress_fingerprint(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))[..16].to_string()
 }
 
 /// Inputs of `egressContainerSpec`.

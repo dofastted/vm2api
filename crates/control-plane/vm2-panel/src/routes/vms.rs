@@ -6,6 +6,8 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/afo/mode").done(),
     put("/api/panel/afo/mode").done(),
     patch("/api/panel/afo/mode").done(),
+    get("/api/panel/codex/batch/capacity").done(),
+    post("/api/panel/codex/batch/preview").done(),
     get("/api/panel/credentials/lifecycles").done(),
     get("/api/panel/credentials/lifecycles/events").done(),
     post("/api/panel/fleet/reconcile").same_origin().done(),

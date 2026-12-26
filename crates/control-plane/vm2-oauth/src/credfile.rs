@@ -263,27 +263,45 @@ pub fn atomic_write(file: &Path, data: &[u8], mode: u32) -> std::io::Result<()> 
         std::process::id(),
         random_hex(8)
     ));
-    let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, file)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result?;
+    replace_file(file, &tmp, data, mode)?;
     let _ = chmod(file, mode);
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// The journal must be durable before the exchange, and the rotation before journal removal.
+pub(crate) fn write_refresh_file(file: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let id = uuid::Uuid::new_v4();
+    let tmp = if file.ends_with(CREDENTIAL_FILE) {
+        dir.join(format!(".credentials-{id}.tmp"))
+    } else {
+        dir.join(format!("{CREDENTIAL_FILE}{ATTEMPT_SUFFIX}.tmp-{id}"))
+    };
+    replace_file(file, &tmp, data, 0o600)?;
+    fs::File::open(dir)?.sync_all()
+}
+
+fn replace_file(file: &Path, tmp: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)?;
+    let result = (|| {
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(tmp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 /// `stripWorkerCredentialEmail(homeDir, {uid, gid})`.

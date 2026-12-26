@@ -243,7 +243,7 @@ export function WeightTierBadge({
       className={cn(
         'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums',
         high
-          ? 'bg-primary/15 text-primary ring-1 ring-primary/40 ring-inset'
+          ? 'bg-primary/15 text-primary ring-1 ring-primary/40 ring-inset max-md:text-foreground'
           : mid
             ? 'bg-muted text-foreground ring-1 ring-border ring-inset'
             : 'bg-muted/60 text-muted-foreground',

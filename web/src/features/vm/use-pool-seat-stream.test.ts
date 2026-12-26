@@ -3,14 +3,22 @@ import {
   QueryClient,
   QueryObserver,
 } from '@tanstack/react-query'
-import type { PoolProxySnapshot, PoolSeatSnapshot, Vm } from '@/types/panel-vm'
-import { describe, expect, it, vi } from 'vitest'
+import type {
+  PoolProxySnapshot,
+  PoolSeatLive,
+  PoolSeatSnapshot,
+  Vm,
+} from '@/types/panel-vm'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { untilNextPoll } from '@/lib/query-poll'
+import { LS_TOKEN } from '@/lib/session'
 import { seatTitle, vmSessionOccupancy } from '@/lib/vm-status'
 import type {
   GeminiEnvironment,
   GeminiInventory,
 } from '@/features/import/gemini-environments'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   mergeGeminiEnvironmentSeat,
   mergeQuotaVm,
@@ -22,7 +30,24 @@ import {
   updateGeminiSeats,
   patchVmList,
   isLiveSeatQueryKey,
+  usePoolSeatStream,
 } from './use-pool-seat-stream'
+
+const hook = vi.hoisted(() => ({
+  client: undefined as unknown,
+  effects: [] as Array<() => void | (() => void)>,
+}))
+
+vi.mock('react', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('react')>()),
+  useEffect: (effect: () => void | (() => void)) => {
+    hook.effects.push(effect)
+  },
+}))
+vi.mock('@tanstack/react-query', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-query')>()),
+  useQueryClient: () => hook.client,
+}))
 
 describe('seat stream frames', () => {
   it('updates only the reported VM and replaces the Codex window used by the meter', () => {
@@ -211,6 +236,42 @@ describe('seat snapshot merge', () => {
     expect(vmSessionOccupancy(mergeSeatVm(expanded, frame(0)))?.max).toBeNull()
   })
 
+  it('follows the live request limit and why returning sessions get fewer extra ones', () => {
+    const short = {
+      effective_max_concurrency: 5,
+      sticky_overflow: 3,
+      sticky_overflow_usable: 0,
+      sticky_overflow_limit: 'kernel_not_reloaded' as const,
+    }
+    const full = {
+      effective_max_concurrency: 8,
+      sticky_overflow: 3,
+      sticky_overflow_usable: 3,
+    }
+    const seat = { seats_used: 0, seats_max: 2, queue_depth: 0 }
+    const seats = (live?: Partial<PoolSeatLive>): PoolSeatSnapshot['seats'] =>
+      live ? { 'vm-1': { ...seat, ...live } } : {}
+    const cases: [Vm, (live?: Partial<PoolSeatLive>) => PoolSeatSnapshot][] = [
+      [{ ...claude, max_concurrency: 8 }, (live) => snap(seats(live))],
+      [
+        { id: 'vm-1', platform: 'openai', max_concurrency: 8 },
+        (live) => ({ ...snap({}), codex_seats: seats(live) }),
+      ],
+    ]
+    for (const [vm, frame] of cases) {
+      const lowered = mergeSeatVm(vm, frame(short))
+      expect(lowered).toMatchObject({ ...short, max_concurrency: 8 })
+      expect(mergeSeatVm(lowered, frame(short))).toBe(lowered)
+      // 帧里没有这台、或旧网关的帧不带这些字段：上限不变。
+      expect(mergeSeatVm(lowered, frame())).toMatchObject(short)
+      expect(mergeSeatVm(lowered, frame({}))).toMatchObject(short)
+      // 内核换上新槽数后，帧里不再带原因。
+      const restored = mergeSeatVm(lowered, frame(full))
+      expect(restored).toMatchObject(full)
+      expect(restored.sticky_overflow_limit).toBeUndefined()
+    }
+  })
+
   it('updates and clears the weekly limit before the next Codex list poll', () => {
     const vm: Vm = { id: 'vm-1', platform: 'openai', has_token: true }
     const frame = (until?: number) => ({
@@ -336,6 +397,18 @@ describe('proxy health merge', () => {
       status: 'dead',
       last_error: 'timeout',
     })
+  })
+
+  it('keeps the latency measured from the node the VM runs on', () => {
+    const onNode = {
+      ...vm,
+      proxy: { ...vm.proxy, latency_scope: 'node' },
+    } as Vm
+    const next = mergeProxyVm(
+      onNode,
+      frame({ 'vm-1': { id: 'px-1', status: 'dead', latency_ms: 300 } })
+    )
+    expect(next.proxy).toMatchObject({ status: 'dead', latency_ms: 80 })
   })
 
   it('ignores a frame for a different proxy or a missing VM', () => {
@@ -519,6 +592,9 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
         availability_state: 'available',
         restricted: true,
         restrict_reasons: ['seats_full'],
+        sticky_overflow: 2,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
       },
     },
     global_queue_depth: 0,
@@ -530,7 +606,22 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
   expect(updated.effective_max_concurrency).toBe(1)
   expect(updated.restricted).toBe(true)
   expect(updated.restrict_reasons).toEqual(['seats_full'])
+  expect(updated).toMatchObject({
+    max_concurrency: 20,
+    sticky_overflow: 2,
+    sticky_overflow_usable: 0,
+    sticky_overflow_limit: 'kernel_not_reloaded',
+  })
   expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
+
+  const { sticky_overflow_limit: _gone, ...seat } =
+    frame.gemini_seats!['gemini-001']
+  const reloaded = mergeGeminiEnvironmentSeat(updated, {
+    ...frame,
+    gemini_seats: { 'gemini-001': { ...seat, sticky_overflow_usable: 2 } },
+  })
+  expect(reloaded.sticky_overflow_usable).toBe(2)
+  expect(reloaded.sticky_overflow_limit).toBeUndefined()
 })
 
 it('propagates Codex session items, live rpm, and auto weight_tier (for Codex and Gemini) without overriding manual mode', () => {
@@ -645,6 +736,7 @@ it('zeros stale Gemini live counts when gemini_seats frame omits the environment
     billing_ready: true,
     kernel_version: '0.6.14',
     effective_max_concurrency: 4,
+    sticky_overflow_limit: 'kernel_capacity',
     schedule_level: 6,
     schedule_level_mode: 'auto',
     inflight: 3,
@@ -682,6 +774,7 @@ it('zeros stale Gemini live counts when gemini_seats frame omits the environment
   expect(cleared.rpm).toBe(0)
   expect(cleared.active_sessions).toBe(0)
   expect(cleared.effective_max_concurrency).toBe(4)
+  expect(cleared.sticky_overflow_limit).toBe('kernel_capacity')
   expect(cleared.schedule_level).toBe(6)
   // Second omitted frame preserves object identity.
   expect(mergeGeminiEnvironmentSeat(cleared, omittedFrame)).toBe(cleared)
@@ -817,5 +910,283 @@ describe('patchVmList & patchDashboardVms reference stability', () => {
     expect(nextList?.items[1]).not.toBe(vm2)
     expect(nextList?.items[1].seats_used).toBe(2)
     expect(nextList?.pool_queue).toBe(prevList.pool_queue)
+  })
+})
+
+describe('the seat stream and the list it writes into', () => {
+  const onServer = environmentManager.isServer()
+  const listKey = vmsListQueryOptions().queryKey
+  let client: QueryClient
+  let out: ReadableStreamDefaultController<Uint8Array>
+  let send: (event: string, data: unknown) => Promise<void>
+  let close: () => void
+  /** 执行 hook 登记的 effect，留下它的清理函数。 */
+  const mount = async (run: () => void) => {
+    hook.effects.length = 0
+    run()
+    close = hook.effects[0]() as () => void
+    await vi.advanceTimersByTimeAsync(0)
+  }
+
+  const row = (over: Partial<Vm> = {}) =>
+    ({
+      id: 'vm-1',
+      seats_max: 4,
+      seats_used: 0,
+      inflight: 0,
+      max_concurrency: 2,
+      ...over,
+    }) as Vm
+  const seats = (inflight: number): PoolSeatSnapshot => ({
+    seats: {
+      'vm-1': { seats_used: inflight, seats_max: 4, queue_depth: 0, inflight },
+    },
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 1,
+  })
+  /** 打开着的 VM 页：每 5 秒读一次列表。 */
+  const watch = (load: () => Promise<{ items: Vm[] }>) => {
+    const observer = new QueryObserver(client, {
+      ...vmsListQueryOptions(5000),
+      queryFn: load as never,
+    })
+    observer.subscribe(() => {})
+    return () => observer.getCurrentResult()
+  }
+
+  beforeEach(async () => {
+    environmentManager.setIsServer(() => false)
+    vi.useFakeTimers()
+    vi.stubGlobal('location', { hostname: 'panel.test' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === LS_TOKEN ? 'token' : null),
+    })
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) => {
+              out = controller
+            },
+          })
+        )
+    )
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    hook.client = client
+    await mount(() => usePoolSeatStream())
+    send = async (event, data) => {
+      out.enqueue(
+        new TextEncoder().encode(
+          `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+        )
+      )
+      await vi.advanceTimersByTimeAsync(0)
+    }
+  })
+  afterEach(() => {
+    close()
+    client.clear()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+    environmentManager.setIsServer(() => onServer)
+  })
+
+  it('reads the list every 5 seconds while seats change every second', async () => {
+    let limit = 2
+    const load = vi.fn(async () => ({
+      items: [row({ max_concurrency: limit })],
+    }))
+    const list = watch(load)
+    await vi.advanceTimersByTimeAsync(0)
+    limit = 5
+    for (let i = 1; i <= 10; i++) {
+      await vi.advanceTimersByTimeAsync(1000)
+      await send('seats', seats(i % 2))
+      expect(load).toHaveBeenCalledTimes(1 + Math.floor(i / 5))
+      expect(list().data?.items[0].inflight).toBe(i % 2)
+    }
+    expect(list().data?.items[0].max_concurrency).toBe(5)
+  })
+
+  it('leaves the load time, the refresh mark and the read error to the list itself', async () => {
+    const load = vi
+      .fn<() => Promise<{ items: Vm[] }>>()
+      .mockResolvedValueOnce({ items: [row()] })
+      .mockRejectedValue(new Error('upstream 502'))
+    const list = watch(load)
+    await vi.advanceTimersByTimeAsync(0)
+    const loadedAt = list().dataUpdatedAt
+    await vi.advanceTimersByTimeAsync(1000)
+    await send('seats', seats(1))
+    expect(list().data?.items[0].inflight).toBe(1)
+    expect(list().dataUpdatedAt).toBe(loadedAt)
+
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(list().error?.message).toBe('upstream 502')
+    void client.invalidateQueries({ queryKey: listKey, refetchType: 'none' })
+    await send('seats', seats(2))
+    expect(list().data?.items[0].inflight).toBe(2)
+    expect(list().error?.message).toBe('upstream 502')
+    expect(client.getQueryState(listKey)?.isInvalidated).toBe(true)
+
+    // 读取失败后也隔 5 秒再读。
+    await vi.advanceTimersByTimeAsync(4900)
+    expect(load).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(load).toHaveBeenCalledTimes(3)
+  })
+
+  it('schedules no further read while one is on its way', () => {
+    const state = { dataUpdatedAt: 0, errorUpdatedAt: 0 }
+    expect(untilNextPoll({ ...state, fetchStatus: 'fetching' }, 5000)).toBe(
+      false
+    )
+  })
+
+  it('puts pushed quota and exit health back over a list the server built earlier', async () => {
+    const proxy = { id: 'px-1', status: 'ok' } as Vm['proxy']
+    let used = 20
+    const list = watch(async () => ({
+      items: [row({ utilization_5h: used, proxy })],
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+    await send('seats', seats(1))
+    await send('quota', { 'vm-1': { utilization_5h: 21 } })
+    await send('proxy', {
+      proxies: { 'vm-1': { id: 'px-1', status: 'dead' } },
+    })
+    const shown = () => {
+      const vm = list().data?.items[0]
+      return [vm?.inflight, vm?.utilization_5h, vm?.proxy?.status]
+    }
+    expect(shown()).toEqual([1, 21, 'dead'])
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(shown()).toEqual([1, 21, 'dead'])
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(shown()).toEqual([1, 21, 'dead'])
+
+    // 列表最多旧 15 秒，再往后额度和代理以列表为准。
+    used = 23
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(shown()).toEqual([1, 23, 'ok'])
+  })
+
+  it('keeps a quota pushed while a slow list read was on its way', async () => {
+    close()
+    const list = watch(
+      () =>
+        new Promise((resolve) => {
+          const items = [row({ utilization_5h: 20 })]
+          setTimeout(() => resolve({ items }), 20_000)
+        })
+    )
+    const shown = () => list().data?.items[0].utilization_5h
+    // 页面先发出读取，再连上推送。
+    await mount(() => usePoolSeatStream())
+    await vi.advanceTimersByTimeAsync(1000)
+    await send('quota', { 'vm-1': { utilization_5h: 21 } })
+    await vi.advanceTimersByTimeAsync(19_000)
+    expect(shown()).toBe(21)
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await send('quota', { 'vm-1': { utilization_5h: 22 } })
+    await vi.advanceTimersByTimeAsync(19_000)
+    expect(shown()).toBe(22)
+
+    // 再下一次读取发出时，22 已经推送过 24 秒。
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(shown()).toBe(20)
+  })
+
+  it('does not let a slow read of another page undo what the list just read', async () => {
+    await send('quota', { 'vm-1': { utilization_5h: 21 } })
+    // 列表读到的已经是 21 之后的值，此时总览还在等更早发出的请求。
+    await vi.advanceTimersByTimeAsync(10_000)
+    const overview = new QueryObserver(client, {
+      queryKey: ['panel', 'dashboard'],
+      queryFn: () =>
+        new Promise((resolve) => {
+          setTimeout(
+            () => resolve({ vms: [row({ utilization_5h: 20 })] }),
+            8000
+          )
+        }),
+    })
+    overview.subscribe(() => {})
+    await vi.advanceTimersByTimeAsync(7000)
+    const list = watch(async () => ({ items: [row({ utilization_5h: 3 })] }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(list().data?.items[0].utilization_5h).toBe(3)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(overview.getCurrentResult().data).toMatchObject({
+      vms: [{ utilization_5h: 21 }],
+    })
+    expect(list().data?.items[0].utilization_5h).toBe(3)
+  })
+
+  it('drops what was pushed before the connection was lost', async () => {
+    vi.stubGlobal('window', globalThis)
+    let used = 20
+    const list = watch(async () => ({ items: [row({ utilization_5h: used })] }))
+    await vi.advanceTimersByTimeAsync(0)
+    await send('seats', seats(1))
+    await send('quota', { 'vm-1': { utilization_5h: 21 } })
+    // 断线期间请求结束、额度也变了，都没有推送。5 秒后重连，再过 5 秒读列表。
+    out.close()
+    used = 3
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(list().data?.items[0]).toMatchObject({
+      inflight: 0,
+      utilization_5h: 3,
+    })
+    await send('seats', seats(2))
+    expect(list().data?.items[0].inflight).toBe(2)
+  })
+
+  it('lets the list read after a write win over what was pushed before it', async () => {
+    let answer = row({
+      utilization_5h: 20,
+      proxy: { id: 'px-1', status: 'ok' } as Vm['proxy'],
+    })
+    const list = watch(async () => ({ items: [answer] }))
+    await vi.advanceTimersByTimeAsync(0)
+    await send('quota', { 'vm-1': { utilization_5h: 90 } })
+    await send('proxy', { proxies: { 'vm-1': { id: 'px-1', status: 'dead' } } })
+    expect(list().data?.items[0]).toMatchObject({
+      utilization_5h: 90,
+      proxy: { status: 'dead' },
+    })
+
+    answer = { ...answer, utilization_5h: 3 }
+    void client.invalidateQueries({ queryKey: listKey })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(list().data?.items[0]).toMatchObject({
+      utilization_5h: 3,
+      proxy: { status: 'ok' },
+    })
+  })
+
+  it('leaves the list alone when a frame repeats what it already shows', async () => {
+    watch(async () => ({
+      items: [row({ proxy: { id: 'px-1' } as Vm['proxy'] })],
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+    const frames = async () => {
+      await send('seats', seats(1))
+      await send('quota', { 'vm-1': { utilization_5h: 21 } })
+      await send('proxy', {
+        proxies: { 'vm-1': { id: 'px-1', status: 'dead' } },
+      })
+    }
+    let writes = 0
+    client.getQueryCache().subscribe(({ type }) => {
+      if (type === 'updated') writes++
+    })
+    await frames()
+    expect(writes).toBe(3)
+    await frames()
+    expect(writes).toBe(3)
   })
 })

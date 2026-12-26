@@ -190,6 +190,9 @@ pub fn classify_upstream_400_with_stop_details(
     stop_reason: Option<&str>,
     stop_details_category: Option<&str>,
 ) -> Option<Upstream400Verdict> {
+    if http_status != 400 {
+        return None;
+    }
     if stop_reason
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("refusal"))
@@ -209,17 +212,23 @@ pub fn classify_upstream_400_with_stop_details(
     classify_upstream_400_error(http_status, error_code, error_message, stop_reason)
 }
 
-/// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
-/// write-back action. Non-poisoning categories (`account_disabled`, `auth_credential`,
-/// `billing_credit`, `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`,
-/// `gateway_local`, `context_too_long`, `tool_reference_missing`) return `block_session: false`
-/// so caller sessions are never falsely poisoned.
+/// Classify a genuine upstream HTTP 400 error into a Risk DB write-back action.
+/// Non-400 statuses (including HTTP 200 `stop_reason == "refusal"`, 403, and 422) never trigger
+/// session/device bans, preventing false-positive bans on benign prompts.
+/// Non-poisoning categories (`account_disabled`, `auth_credential`, `billing_credit`,
+/// `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`, `gateway_local`,
+/// `context_too_long`, `tool_reference_missing`) return `block_session: false` so caller sessions
+/// are never falsely poisoned.
 pub fn classify_upstream_400_error(
     http_status: u16,
     error_code: Option<&str>,
     error_message: &str,
     stop_reason: Option<&str>,
 ) -> Option<Upstream400Verdict> {
+    if http_status != 400 {
+        return None;
+    }
+
     let lower_msg = error_message.to_ascii_lowercase();
     let msg_is_reasoning_extraction = lower_msg.contains("reasoning_extraction")
         || lower_msg.contains("reverse engineering or duplicating model outputs");
@@ -242,10 +251,6 @@ pub fn classify_upstream_400_error(
                 block_session: true,
             });
         }
-    }
-
-    if !matches!(http_status, 400 | 403 | 422) {
-        return None;
     }
 
     let code = error_code.unwrap_or("").trim().to_ascii_lowercase();
@@ -681,6 +686,8 @@ pub struct PreDispatchSelectionOutcome {
     /// What a `refusal_guard` block matched (`x-vm2-refusal-kind`): `device`, `exact`,
     /// `similar`, `session`, `cooldown` or `chunk`.
     pub refusal_kind: Option<&'static str>,
+    /// Structured metadata explaining specifically what was blocked (scope, key, reason, expiry).
+    pub block_details: Option<serde_json::Value>,
 }
 
 /// The stored-match kind of a fused-engine refusal block.
@@ -803,6 +810,7 @@ pub trait PreDispatchGate: Send + Sync {
             intercept: None,
             block_labels: None,
             refusal_kind: None,
+            block_details: None,
         })
     }
 
@@ -1323,17 +1331,16 @@ impl UnifiedPreDispatchGate {
             return;
         }
 
+        if input.http_status != 400 {
+            return;
+        }
         let is_policy_refusal = classify_upstream_400_error(
             input.http_status,
             input.error_code,
             input.error_message,
             input.stop_reason,
         )
-        .is_some_and(|v| v.is_policy_refusal)
-            || (input.http_status == 200
-                && input
-                    .stop_reason
-                    .is_some_and(|sr| sr.to_ascii_lowercase().starts_with("refusal")));
+        .is_some_and(|v| v.is_policy_refusal);
         if !is_policy_refusal {
             return;
         }
@@ -1503,10 +1510,24 @@ impl UnifiedPreDispatchGate {
         if let Ok(mut cache) = self.ban_cache.write() {
             cache.clear();
         }
+        tracing::warn!(
+            target: "gateway_risk::ban_recorded",
+            request_id = %request_id,
+            http_status = 429u16,
+            ban_scope = %ban.scope,
+            ban_key = %ban.key,
+            ban_reason = %ban.reason,
+            model = %model,
+            expires_at_ms = ?ban.expires_at_ms,
+            session_id = ?principal.session_id.as_deref(),
+            device_id = ?principal.device_id.as_deref(),
+            api_key_id = ?principal.api_key_id.as_deref(),
+            "gemini 429 session ban recorded"
+        );
         Ok(Some(ban))
     }
 
-    /// Persist upstream HTTP 400/403/422 policy refusal (`record_violation` + 10m session ban)
+    /// Persist genuine upstream HTTP 400 policy refusal (`record_violation` + session ban)
     /// or blockable upstream-400 session cooldown (`record_session_ban`) into the Risk DB,
     /// clearing the local ban cache immediately so subsequent turns are intercepted pre-dispatch.
     pub async fn record_upstream_400_refusal_or_session_ban(
@@ -1518,6 +1539,9 @@ impl UnifiedPreDispatchGate {
         error_message: &str,
         stop_reason: Option<&str>,
     ) -> Result<Option<BanRecord>, RiskError> {
+        if http_status != 400 {
+            return Ok(None);
+        }
         let Some(verdict) =
             classify_upstream_400_error(http_status, error_code, error_message, stop_reason)
         else {
@@ -1697,10 +1721,25 @@ impl UnifiedPreDispatchGate {
             }
         }
 
-        if recorded.is_some() {
+        if let Some(ref ban) = recorded {
             if let Ok(mut cache) = self.ban_cache.write() {
                 cache.clear();
             }
+            tracing::warn!(
+                target: "gateway_risk::ban_recorded",
+                request_id = %request_id,
+                http_status = http_status,
+                ban_scope = %ban.scope,
+                ban_key = %ban.key,
+                ban_reason = %ban.reason,
+                category = verdict.category,
+                is_policy_refusal = verdict.is_policy_refusal,
+                expires_at_ms = ?ban.expires_at_ms,
+                session_id = ?principal.session_id.as_deref(),
+                device_id = ?principal.device_id.as_deref(),
+                api_key_id = ?principal.api_key_id.as_deref(),
+                "upstream 400 risk ban recorded"
+            );
         }
         Ok(recorded)
     }
@@ -2908,7 +2947,7 @@ pub(crate) fn extract_custom_system_texts_from_json(
 /// hard rules (full user/attachment content + custom `system` prompts across all 4 protocols).
 ///
 /// NOTE: Tier-3 JEV MUST NOT call this helper; Tier-3 JEV strictly reads pure user+attachment
-/// text capped at the first 8,000 tokens without system prompts.
+/// text capped at 8,000 tokens without system prompts.
 fn extract_tier2_hard_rules_text(
     input: &PreDispatchInput<'_>,
     body_ctx: Option<&PreDispatchBodyContext<'_>>,
@@ -3062,6 +3101,7 @@ impl UnifiedPreDispatchGate {
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         labels_out: &mut Option<BlockLabels>,
         intercept_out: &mut Option<String>,
+        block_details_out: &mut Option<serde_json::Value>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
         refusal_kind_out: &mut Option<&'static str>,
     ) -> Result<PreDispatchDecision, RiskError> {
@@ -3085,7 +3125,8 @@ impl UnifiedPreDispatchGate {
 
         // Keep identity and duplicate protection tied to the complete request.
         // Every content check, including fallback text and the OpenAI bridge,
-        // must see the same bounded prefix.
+        // must see the same bounded view. `refusal_text` stays: it is the whole
+        // user text or nothing, at most 8 KiB, and matches what was fingerprinted.
         let original_input = input;
         let original_body = body_ctx.and_then(|c| c.inbound_json);
         let prefix = body_ctx.and_then(|ctx| {
@@ -3105,13 +3146,9 @@ impl UnifiedPreDispatchGate {
                 normalized_flat: None,
                 ..*ctx
             });
-        let review_input = prefix.as_ref().map(|body| {
-            let text = refusal_user_text(body);
-            PreDispatchInput {
-                messages_tail_text: text.clone().unwrap_or_default(),
-                refusal_text: text,
-                ..input.clone()
-            }
+        let review_input = prefix.as_ref().map(|body| PreDispatchInput {
+            messages_tail_text: refusal_user_text(body).unwrap_or_default(),
+            ..input.clone()
         });
         let input = review_input.as_ref().unwrap_or(input);
         let body_ctx = review_ctx.as_ref().or(body_ctx);
@@ -3212,8 +3249,16 @@ impl UnifiedPreDispatchGate {
         }
 
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
-            if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
+            if let Some(gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
                 *refusal_kind_out = Some("session");
+                let exp = format_expires_iso(gem_ban.expires_at_ms);
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": "session",
+                    "ban_scope": gem_ban.scope.as_str(),
+                    "ban_key": gem_ban.key.as_str(),
+                    "ban_reason": gem_ban.reason.as_str(),
+                    "expires_at": (!exp.is_empty()).then_some(exp),
+                }));
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("gemini_429_stop_loss"),
@@ -3324,6 +3369,20 @@ impl UnifiedPreDispatchGate {
                             );
                             refusal_copy_for_protocol(message, &input.protocol, &input.model)
                         }
+                    } else if copy_policy.commercial_400_notice_enabled
+                        && (ban.reason.starts_with("upstream:")
+                            || ban.reason.starts_with("upstream_400:")
+                            || ban.reason == "upstream_refusal"
+                            || ban.reason == "refusal")
+                    {
+                        let message = resolve_session_block_copy(
+                            &ban.reason,
+                            ban.expires_at_ms,
+                            &copy_policy,
+                            false,
+                            true,
+                        );
+                        refusal_copy_for_protocol(message, &input.protocol, &input.model)
                     } else if ban.reason.is_empty() {
                         format!("{refusal_guard_message} 该设备此前已被封禁。")
                     } else {
@@ -3346,6 +3405,19 @@ impl UnifiedPreDispatchGate {
                     } else {
                         CompactString::const_new("refusal_guard")
                     };
+                    let msg = if msg.trim().is_empty() {
+                        format!("{refusal_guard_message} 该会话或设备已被封禁。")
+                    } else {
+                        msg
+                    };
+                    let exp = format_expires_iso(ban.expires_at_ms);
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": ban.scope.as_str(),
+                        "ban_scope": ban.scope.as_str(),
+                        "ban_key": ban.key.as_str(),
+                        "ban_reason": ban.reason.as_str(),
+                        "expires_at": (!exp.is_empty()).then_some(exp),
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: status,
                         code: block_code,
@@ -3375,6 +3447,23 @@ impl UnifiedPreDispatchGate {
             ) {
                 let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
                 *refusal_kind_out = engine_refusal_kind(&decision);
+                let reason = decision
+                    .reason
+                    .as_deref()
+                    .map(vm2_jscompat::string::lossy)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| code.to_string());
+                let final_state = decision
+                    .final_state
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(code.as_str());
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": final_state,
+                    "ban_scope": if final_state == "refusal_device" { "device" } else { "prompt" },
+                    "ban_reason": reason,
+                    "ban_key": principal.device_id.as_deref().or(principal.session_id.as_deref()),
+                }));
                 return Ok(PreDispatchDecision::Block {
                     http_status,
                     code,
@@ -3412,16 +3501,29 @@ impl UnifiedPreDispatchGate {
                 .map_err(|e| RiskError::Internal(format!("refusal guard join error: {e}")))?;
 
                 if let Some(matched) = guard_match {
-                    *refusal_kind_out = Some(match matched {
+                    *refusal_kind_out = Some(match &matched {
                         RefusalGuardMatch::Exact { .. } => "exact",
                         RefusalGuardMatch::Similar { .. } => "similar",
                     });
-                    let message = match matched {
-                        RefusalGuardMatch::Exact { .. } => {
+                    let message = match &matched {
+                        RefusalGuardMatch::Exact { fingerprint } => {
+                            *block_details_out = Some(serde_json::json!({
+                                "blocked_by": "exact",
+                                "ban_scope": "prompt",
+                                "ban_key": fingerprint,
+                                "ban_reason": "refusal_guard_exact",
+                            }));
                             format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
                         }
-                        RefusalGuardMatch::Similar { score, .. } => {
+                        RefusalGuardMatch::Similar { fingerprint, score } => {
                             let pct = (score * 100.0).round() as u32;
+                            *block_details_out = Some(serde_json::json!({
+                                "blocked_by": "similar",
+                                "ban_scope": "prompt",
+                                "ban_key": fingerprint,
+                                "ban_reason": format!("refusal_guard_similar:{pct}%"),
+                                "similarity_pct": pct,
+                            }));
                             format!(
                                 "{refusal_guard_message} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
                             )
@@ -3451,6 +3553,11 @@ impl UnifiedPreDispatchGate {
                 account_platform,
             ) {
                 *refusal_kind_out = Some("chunk");
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": "chunk",
+                    "ban_scope": "chunk",
+                    "ban_reason": chunk_match.match_kind,
+                }));
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
@@ -3479,6 +3586,11 @@ impl UnifiedPreDispatchGate {
                         ctx.path,
                         raw_body,
                     ) {
+                        *block_details_out = Some(serde_json::json!({
+                            "blocked_by": "replay400",
+                            "ban_scope": "request",
+                            "ban_reason": "upstream_400_replay",
+                        }));
                         return Ok(PreDispatchDecision::Block {
                             http_status,
                             code,
@@ -3506,6 +3618,12 @@ impl UnifiedPreDispatchGate {
                 .traffic_guard
                 .check_rpm_at(&principal, &hard_policy, now_u64)
             {
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": "rpm_limit",
+                    "ban_scope": "traffic",
+                    "ban_reason": rej.code.as_str(),
+                    "max_rpm": hard_policy.max_rpm,
+                }));
                 return Ok(PreDispatchDecision::Block {
                     http_status: rej.http_status,
                     code: rej.code,
@@ -3520,6 +3638,12 @@ impl UnifiedPreDispatchGate {
             {
                 Ok(g) => local_conc_guard = g,
                 Err(rej) => {
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": "concurrency_limit",
+                        "ban_scope": "traffic",
+                        "ban_reason": rej.code.as_str(),
+                        "max_concurrency": hard_policy.max_concurrency,
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: rej.http_status,
                         code: rej.code,
@@ -3531,9 +3655,15 @@ impl UnifiedPreDispatchGate {
             // ③ Malicious: blocked tools + system prompt rewrite
             tracing::debug!(target: "gateway_dispatch::tier2_traffic", request_id = %input.request_id);
             if hard_policy.is_malicious_active() {
-                if let Some((_tool_name, tool_msg)) =
+                if let Some((tool_name, tool_msg)) =
                     detect_blocked_risk_tool(&input.headers, &snapshot.settings)
                 {
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": "risk_tool",
+                        "ban_scope": "request",
+                        "ban_reason": format!("risk_tool:{tool_name}"),
+                        "tool_name": tool_name,
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: 400,
                         code: CompactString::const_new("risk_tool_blocked"),
@@ -3547,6 +3677,11 @@ impl UnifiedPreDispatchGate {
                     .unwrap_or(true);
                 if block_sys_rewrite {
                     if system_rewrite(tier2_text.trim()).is_some() {
+                        *block_details_out = Some(serde_json::json!({
+                            "blocked_by": "system_prompt_rewrite",
+                            "ban_scope": "request",
+                            "ban_reason": "system_prompt_rewrite_blocked",
+                        }));
                         return Ok(PreDispatchDecision::Block {
                             http_status: 400,
                             code: CompactString::const_new("system_prompt_rewrite_blocked"),
@@ -3616,6 +3751,7 @@ impl UnifiedPreDispatchGate {
                     hard_policy.is_nsfw_active(),
                     hard_policy.is_malicious_active(),
                 ) {
+                    let mut recorded_ban: Option<BanRecord> = None;
                     if hit.category == "nsfw" || is_jailbreak_force_ban_hard_rule(&hit) {
                         if refusal_enabled {
                             let mut scoped_principal = principal.clone();
@@ -3626,7 +3762,7 @@ impl UnifiedPreDispatchGate {
                                 || scoped_principal.session_id.is_some()
                             {
                                 let kind_str = format!("hard_regex:{}", hit.category);
-                                if let Ok(Some(_)) = self
+                                if let Ok(Some(ban)) = self
                                     .store
                                     .record_violation(ViolationEvent {
                                         request_id: input.request_id.clone(),
@@ -3641,6 +3777,21 @@ impl UnifiedPreDispatchGate {
                                     if let Ok(mut g) = self.ban_cache.write() {
                                         g.clear();
                                     }
+                                    tracing::warn!(
+                                        target: "gateway_risk::ban_recorded",
+                                        request_id = %input.request_id,
+                                        ban_scope = %ban.scope,
+                                        ban_key = %ban.key,
+                                        ban_reason = %ban.reason,
+                                        category = %hit.category,
+                                        keyword = %hit.keyword,
+                                        expires_at_ms = ?ban.expires_at_ms,
+                                        session_id = ?principal.session_id.as_deref(),
+                                        device_id = ?principal.device_id.as_deref(),
+                                        api_key_id = ?principal.api_key_id.as_deref(),
+                                        "tier2 hard-rule risk ban recorded"
+                                    );
+                                    recorded_ban = Some(ban);
                                 }
                             }
                         }
@@ -3650,6 +3801,15 @@ impl UnifiedPreDispatchGate {
                     } else {
                         hit.category.to_string()
                     };
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": "hard_rule",
+                        "ban_scope": recorded_ban.as_ref().map(|b| b.scope.as_str()).unwrap_or("request"),
+                        "ban_key": recorded_ban.as_ref().map(|b| b.key.as_str()),
+                        "ban_reason": format!("hard_regex:{}", hit.category),
+                        "category": hit.category.as_str(),
+                        "keyword": (!hit.keyword.is_empty()).then_some(hit.keyword.as_str()),
+                        "rule_id": (!hit.evidence.is_empty()).then_some(hit.evidence.as_str()),
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: 400,
                         code: CompactString::const_new("policy_blocked"),
@@ -3666,6 +3826,11 @@ impl UnifiedPreDispatchGate {
                 let distill_cfg =
                     DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
                 if let Some(hit) = scan.distill(&distill_cfg, &self.regex_cache) {
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": "distill_rule",
+                        "ban_scope": "request",
+                        "ban_reason": hit.code.as_str(),
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: hit.http_status,
                         code: hit.code,
@@ -3712,6 +3877,12 @@ impl UnifiedPreDispatchGate {
                     &hard_policy,
                     now_u64,
                 ) {
+                    *block_details_out = Some(serde_json::json!({
+                        "blocked_by": "duplicate_flood",
+                        "ban_scope": "traffic",
+                        "ban_reason": rej.code.as_str(),
+                        "model": input.model.as_str(),
+                    }));
                     return Ok(PreDispatchDecision::Block {
                         http_status: rej.http_status,
                         code: rej.code,
@@ -3727,6 +3898,11 @@ impl UnifiedPreDispatchGate {
                 &principal_hash,
                 now_u64,
             ) {
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": "dynamic_rule",
+                    "ban_scope": "request",
+                    "ban_reason": hit.code.as_str(),
+                }));
                 return Ok(PreDispatchDecision::Block {
                     http_status: hit.http_status,
                     code: hit.code,
@@ -3747,6 +3923,7 @@ impl UnifiedPreDispatchGate {
                     input.is_auto_mode_classifier,
                     input.account.as_deref(),
                     body_ctx,
+                    original_body.filter(|_| prefix.is_some()),
                 )
                 .await;
             tracing::debug!(target: "gateway_dispatch::gate_done", request_id = %input.request_id);
@@ -3763,6 +3940,18 @@ impl UnifiedPreDispatchGate {
                 }
                 let (dec, intercept) =
                     resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
+                let gate_reason = outcome
+                    .decision
+                    .reason
+                    .as_deref()
+                    .map(vm2_jscompat::string::lossy)
+                    .filter(|s| !s.is_empty());
+                *block_details_out = Some(serde_json::json!({
+                    "blocked_by": outcome.decision.via.as_deref().unwrap_or("jev"),
+                    "final_state": outcome.decision.final_state.as_deref(),
+                    "category": outcome.decision.category.as_deref(),
+                    "ban_reason": gate_reason.as_deref().or(outcome.decision.category.as_deref()),
+                }));
                 *intercept_out = intercept;
                 *refusal_kind_out = engine_refusal_kind(&outcome.decision);
                 *labels_out = Some((
@@ -3908,6 +4097,7 @@ impl UnifiedPreDispatchGate {
                 }
             }
 
+            let mut recorded_ban: Option<BanRecord> = None;
             if verdict.category.eq_ignore_ascii_case("distill") {
                 if session_block_enabled {
                     if let Some(sid) = principal
@@ -3916,7 +4106,7 @@ impl UnifiedPreDispatchGate {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if let Ok(Some(_)) = self
+                        if let Ok(Some(ban)) = self
                             .store
                             .record_session_ban(
                                 &principal,
@@ -3931,13 +4121,27 @@ impl UnifiedPreDispatchGate {
                             if let Ok(mut g) = self.ban_cache.write() {
                                 g.clear();
                             }
+                            tracing::warn!(
+                                target: "gateway_risk::ban_recorded",
+                                request_id = %input.request_id,
+                                ban_scope = %ban.scope,
+                                ban_key = %ban.key,
+                                ban_reason = %ban.reason,
+                                category = %verdict.category,
+                                expires_at_ms = ?ban.expires_at_ms,
+                                session_id = ?principal.session_id.as_deref(),
+                                device_id = ?principal.device_id.as_deref(),
+                                api_key_id = ?principal.api_key_id.as_deref(),
+                                "tier3 jev session ban recorded"
+                            );
+                            recorded_ban = Some(ban);
                         }
                     }
                 }
             } else if should_escalate_jev_ban(&verdict, &snapshot.jev_config)
                 && (device_block_enabled || session_block_enabled)
             {
-                let mut scoped_principal = principal;
+                let mut scoped_principal = principal.clone();
                 if !device_block_enabled {
                     scoped_principal.device_id = None;
                 }
@@ -3946,7 +4150,7 @@ impl UnifiedPreDispatchGate {
                 }
                 if scoped_principal.device_id.is_some() || scoped_principal.session_id.is_some() {
                     let kind_str = format!("jev:{}", verdict.category);
-                    if let Ok(Some(_)) = self
+                    if let Ok(Some(ban)) = self
                         .store
                         .record_violation(ViolationEvent {
                             request_id: input.request_id.clone(),
@@ -3961,10 +4165,32 @@ impl UnifiedPreDispatchGate {
                         if let Ok(mut g) = self.ban_cache.write() {
                             g.clear();
                         }
+                        tracing::warn!(
+                            target: "gateway_risk::ban_recorded",
+                            request_id = %input.request_id,
+                            ban_scope = %ban.scope,
+                            ban_key = %ban.key,
+                            ban_reason = %ban.reason,
+                            category = %verdict.category,
+                            expires_at_ms = ?ban.expires_at_ms,
+                            session_id = ?principal.session_id.as_deref(),
+                            device_id = ?principal.device_id.as_deref(),
+                            api_key_id = ?principal.api_key_id.as_deref(),
+                            "tier3 jev risk ban recorded"
+                        );
+                        recorded_ban = Some(ban);
                     }
                 }
             }
 
+            *block_details_out = Some(serde_json::json!({
+                "blocked_by": "jev",
+                "ban_scope": recorded_ban.as_ref().map(|b| b.scope.as_str()).unwrap_or("request"),
+                "ban_key": recorded_ban.as_ref().map(|b| b.key.as_str()),
+                "ban_reason": format!("jev:{}", verdict.category),
+                "category": verdict.category.as_str(),
+                "detail": verdict.detail.as_deref(),
+            }));
             return Ok(PreDispatchDecision::Block {
                 http_status: 400,
                 code: CompactString::const_new("policy_blocked"),
@@ -3996,6 +4222,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         self.evaluate_inner(
             input,
             None,
+            &mut None,
             &mut None,
             &mut None,
             &mut conc_guard,
@@ -4057,6 +4284,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             context,
             &mut None,
             &mut None,
+            &mut None,
             &mut conc_guard,
             &mut None,
         )
@@ -4070,6 +4298,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
     ) -> Result<PreDispatchSelectionOutcome, RiskError> {
         let mut labels = None;
         let mut intercept = None;
+        let mut block_details = None;
         let mut conc_guard = None;
         let mut refusal_kind = None;
         let decision = self
@@ -4078,6 +4307,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 Some(context),
                 &mut labels,
                 &mut intercept,
+                &mut block_details,
                 &mut conc_guard,
                 &mut refusal_kind,
             )
@@ -4087,6 +4317,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             intercept,
             block_labels: labels,
             refusal_kind,
+            block_details,
         })
     }
 
@@ -4103,6 +4334,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
     > {
         let mut labels = None;
         let mut intercept = None;
+        let mut block_details = None;
         let mut conc_guard = None;
         let mut refusal_kind = None;
         let decision = self
@@ -4111,6 +4343,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 Some(context),
                 &mut labels,
                 &mut intercept,
+                &mut block_details,
                 &mut conc_guard,
                 &mut refusal_kind,
             )
@@ -4121,6 +4354,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 intercept,
                 block_labels: labels,
                 refusal_kind,
+                block_details,
             },
             conc_guard,
         ))

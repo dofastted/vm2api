@@ -24,6 +24,9 @@ const defaults: ClaudeTranslationConfig = {
   timeout_ms: 8000,
   adaptive_prompt: false,
   split_prompt: false,
+  translate_replies: false,
+  final_only: false,
+  english_fallback: false,
   prompt_window_ms: 0,
   reply_reserve_ms: 15000,
   max_retries: 1,
@@ -208,8 +211,6 @@ it('sets a direction per key, masked, with the provider a rule needs', () => {
 })
 
 it('offers four directions and a local test without cloud controls', () => {
-  // #4058 "offers local preview and separate reply consent without cloud controls"; the
-  // reply direction is not ported.
   const html = render(
     plugin({
       enabled: true,
@@ -270,4 +271,63 @@ it('explains why a key cannot be saved without a database secret', () => {
   const html = render(plugin({ config: { can_store: false } }))
   expect(html).toContain('未配置数据库密钥（VM2API_DB_SECRET）')
   expect(html).toMatch(/data-masked="true"[^>]*disabled=""/)
+})
+
+it('offers the reply-translation switch only for the bilingual and script modes', () => {
+  // zh-en: the bilingual transcript; s2t/t2s: the script modes with the English
+  // fallback; en-zh: Claude already answers in Chinese, nothing to append.
+  const zhEn = render(plugin({ enabled: true, config: { mode: 'zh-en' } }))
+  expect(zhEn).toContain('回复翻译（双语转录）')
+  expect(zhEn).toContain('只翻译最终答复')
+  const finalSwitch = (html: string) =>
+    html.match(/<button[^>]*id="claude-translation-final-only"[^>]*>/)?.[0]
+  expect(finalSwitch(zhEn)).toContain(' disabled=')
+  const final = render(
+    plugin({
+      enabled: true,
+      config: { mode: 'zh-en', translate_replies: true, final_only: true },
+    })
+  )
+  expect(finalSwitch(final)).toContain('aria-checked="true"')
+  expect(finalSwitch(final)).not.toContain(' disabled=')
+  expect(zhEn).not.toContain('简繁模式先译英文')
+
+  const s2t = render(
+    plugin({
+      enabled: true,
+      config: { mode: 's2t', translate_replies: true },
+    })
+  )
+  expect(s2t).toContain('回复翻译（双语转录）')
+  expect(s2t).toContain('简繁模式先译英文')
+
+  const enZh = render(plugin({ enabled: true, config: { mode: 'en-zh' } }))
+  expect(enZh).not.toContain('回复翻译（双语转录）')
+  expect(enZh).not.toContain('只翻译最终答复')
+})
+
+it('按实际账号和 Key 方向显示回复选项，而不是只看全局方向', () => {
+  const account = render(
+    plugin({
+      config: {
+        mode: 'en-zh',
+        rule_scope: 'account',
+        rule_fallback: 'off',
+        account_rules: { a: 's2t' },
+      },
+    })
+  )
+  expect(account).toContain('回复翻译（双语转录）')
+  expect(account).toContain('简繁模式先译英文')
+  const key = render(
+    plugin({
+      config: {
+        mode: 'zh-en',
+        rule_scope: 'api_key',
+        rule_fallback: 'off',
+        api_key_rules: { k: 'off' },
+      },
+    })
+  )
+  expect(key).not.toContain('回复翻译（双语转录）')
 })
