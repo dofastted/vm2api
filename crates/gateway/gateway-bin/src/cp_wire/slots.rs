@@ -306,8 +306,32 @@ pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
         let row = found
             .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
             .ok()??;
-        let mut row: vm2_oauth::lifecycle::LifecycleRow =
-            serde_json::from_value(serde_json::to_value(row).ok()?).ok()?;
+        let mut row = vm2_oauth::lifecycle::LifecycleRow {
+            lifecycle_id: row.lifecycle_id,
+            credential_key: row.credential_key,
+            provider: row.provider,
+            auth_method: row.auth_method,
+            slot_id: row.slot_id,
+            slot_code: row.slot_code,
+            external_account_id: row.external_account_id,
+            email: row.email,
+            owner_user_id: row.owner_user_id,
+            load_source: row.load_source,
+            end_detail: row.end_detail,
+            actor: row.actor,
+            status: row.status,
+            loaded_at: row.loaded_at,
+            ended_at: row.ended_at,
+            end_reason: row.end_reason,
+            active_since: row.active_since,
+            active_ms: row.active_ms,
+            last_state: row.last_state.unwrap_or_else(|| "ok".into()),
+            refresh_count: row.refresh_count,
+            refresh_fail_count: row.refresh_fail_count,
+            last_refreshed_at: row.last_refreshed_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        };
         if row.provider == c.provider
             && bare_credential_key(&row.credential_key)
                 .eq_ignore_ascii_case(bare_credential_key(&c.credential_key))

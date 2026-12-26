@@ -209,7 +209,7 @@ mod tests {
                 "INSERT INTO credential_lifecycles
                     (lifecycle_id,credential_key,provider,slot_id,email,load_source,total_cost,
                      last_state,loaded_at,created_at,updated_at)
-                SELECT id,key,'openai',split_part(id,'-',1),email,source,5,'ok',at,at,at FROM (VALUES
+                SELECT id,key,'openai',split_part(id,'-',1),email,source,5,NULLIF(id,'same-auto'),at,at,at FROM (VALUES
                     ('same-auto','openai:slot:same',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
                     ('mixed-auto','openai:slot:mixed',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
                     ('swap-auto','openai:old',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
