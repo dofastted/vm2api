@@ -428,30 +428,28 @@ impl RefreshMonitor {
                 run.items.push(item);
             }
         }
-        // Slots parked on an old worker: a worker that now keeps the journal clears the park (no upstream call).
-        let waiting: Vec<&Value> = vms
+        // The in-process executor always journals refreshes. Recheck the old marker under
+        // the slot writer in case a different refresh error arrived since list_targets().
+        for vm in vms
             .iter()
             .filter(|vm| is_credential_refresh_target(vm, ipv6) && is_upgrade_parked(vm))
-            .collect();
-        if !waiting.is_empty() && self.coordinator.executor.probe_attempt_guard().await {
-            for vm in waiting {
-                let id = js::str_or_empty(vm.get("id"));
-                let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = Arc::clone(&cleared);
-                let _ = self
-                    .records
-                    .update_vm(
-                        &id,
-                        Box::new(move |doc| {
-                            if revocation::clear_upgrade_required(doc, js::now_ms()) {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                        }),
-                    )
-                    .await;
-                if cleared.load(std::sync::atomic::Ordering::SeqCst) {
-                    run.revived.push(id);
-                }
+        {
+            let id = js::str_or_empty(vm.get("id"));
+            let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&cleared);
+            let _ = self
+                .records
+                .update_vm(
+                    &id,
+                    Box::new(move |doc| {
+                        if revocation::clear_upgrade_required(doc, js::now_ms()) {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }),
+                )
+                .await;
+            if cleared.load(std::sync::atomic::Ordering::SeqCst) {
+                run.revived.push(id);
             }
         }
         // Idle local slots too: the in-slot CLI's write-then-rename turns the alias back into a file.
