@@ -13,6 +13,61 @@ export type OpenAiDegradationSignals = {
   request_specified_top_p?: boolean
   reason?: string | null
   detail?: string | null
+  html?: string | null
+  svg_truncated?: boolean | null
+  manual_verdict?: 'normal' | 'degraded' | 'clear' | null
+  has_svg?: boolean | null
+  sample?: string | null
+  char_count?: number | null
+  duration_ms?: number | null
+  normal_score?: number | null
+  dumbed_score?: number | null
+  hits?: Array<{
+    word: string
+    side: 'normal' | 'dumbed'
+    count: number
+  }> | null
+  inherited_from?: string | null
+  top_model?: string | null
+  top_model_name?: string | null
+  top_display_name?: string | null
+  display_name?: string | null
+  target_model?: string | null
+  valid?: number | null
+  top_model_family?: string | null
+  top_probability?: number | null
+  target_rank?: number | null
+  target_probability?: number | null
+  valid_samples?: number | null
+  candidates?: number | null
+  bank?: string | null
+  method?: string | null
+  code?: string | null
+  confidence?: number | null
+  reported_model?: string | null
+  prediction?: string | null
+  synced_openai_degraded?: boolean | null
+}
+
+export type DubiasFingerprintConfig = {
+  interval_sec: number
+  model: string
+  min_confidence: number
+  concurrency: number
+  sync_manual_suspect: boolean
+}
+
+export type PelicanBicycleConfig = {
+  interval_sec: number
+  model: string
+  reasoning_effort: string
+  prompt: string
+  keywords_dumbed: string[]
+  keywords_normal: string[]
+  sample_paragraphs: number
+  sample_max_chars: number
+  timeout_ms: number
+  concurrency: number
 }
 
 export type ProbeQuestion = {
@@ -226,7 +281,7 @@ export type PluginSlotState = {
   status: OpenAiDegradationStatus
   consecutive_degraded: number
   last_probe_at: string | null
-  last_probe_result: 'normal' | 'degraded' | 'error' | null
+  last_probe_result: 'normal' | 'degraded' | 'inconclusive' | 'error' | null
   last_probe_detail: string | null
   last_error: string | null
   last_error_at: string | null
@@ -247,6 +302,8 @@ export type PluginSlotState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  suspected_recovered?: boolean | null
+  automatic_rest?: boolean | null
 }
 
 export type PluginRunRecord = {
@@ -292,5 +349,15 @@ export type PluginRunSlotResult = {
 export type PluginRunResponse = {
   plugin_id: string
   run: PluginRunRecord
+  results: PluginRunSlotResult[]
+}
+
+export type DubiasRunResponse = {
+  plugin_id: string
+  started?: boolean
+  async?: boolean
+  total?: number
+  concurrency?: number
+  run?: PluginRunRecord
   results: PluginRunSlotResult[]
 }

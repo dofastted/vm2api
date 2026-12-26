@@ -87,6 +87,8 @@ pub struct ChatInputs<'a> {
     pub extra_input_content: Option<&'a [Value]>,
     /// Skip `gpt_model_policy` enabled-list check for internal probe models (still requires `is_gpt`).
     pub skip_model_policy_check: bool,
+    /// Optional cap on returned `text` length in UTF-16 code units (defaults to 4000).
+    pub max_text_chars: Option<usize>,
 }
 
 fn str_or_empty(v: Option<&Value>) -> String {
@@ -1725,7 +1727,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     } else {
         90_000.0
     })
-    .clamp(10_000.0, 180_000.0) as u64;
+    .clamp(10_000.0, 600_000.0) as u64;
     for (k, v) in i.extra_headers {
         let k = k.to_lowercase();
         headers.retain(|(h, _)| *h != k);
@@ -1925,7 +1927,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         "status": consumed.status,
         "stop_reason": stop,
         "usage": usage,
-        "text": if text.is_empty() { Value::Null } else if final_only { json!(text) } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, 4000)) },
+        "text": if text.is_empty() { Value::Null } else if final_only { json!(text) } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, i.max_text_chars.unwrap_or(4000))) },
         "body": if consumed.ok { consumed.body.clone() } else { Value::Null },
         "error": if consumed.ok { Value::Null } else { err },
         "duration_ms": duration,
@@ -2136,6 +2138,7 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport,
         )
@@ -2188,6 +2191,7 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport,
         )
@@ -2278,6 +2282,7 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport,
         )
@@ -2313,6 +2318,7 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport,
         )
@@ -2352,6 +2358,7 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &no_term,
         )
@@ -2415,6 +2422,7 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport_401,
         )
@@ -2444,6 +2452,7 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport_401,
         )
@@ -2474,6 +2483,7 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
             },
             &transport_401,
         )
@@ -2545,6 +2555,7 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: true,
+                max_text_chars: None,
             },
             &transport,
         )
@@ -2623,6 +2634,7 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: Some(&audio_blocks),
                 skip_model_policy_check: true,
+                max_text_chars: None,
             },
             &transport,
         )
