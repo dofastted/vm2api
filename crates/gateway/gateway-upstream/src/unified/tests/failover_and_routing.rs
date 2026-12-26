@@ -2007,6 +2007,56 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         class_of(404, "not_found_error", "nope", false),
         ErrorClass::Client4xx
     );
+
+    // Single-model Codex capacity error (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
+    // classifies as model-scoped RateLimit429 and refuses frame-observation upgrade to
+    // account-wide QuotaExhausted.
+    let single_model_cap = PendingAttemptFailure::from_canonical(
+        CanonicalStreamError {
+            code: CompactString::const_new("turn_rate_limit_exceeded"),
+            message: "Codex is at capacity, please try again later".to_owned(),
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        None,
+        true,
+    );
+    assert_eq!(single_model_cap.error_class, ErrorClass::RateLimit429);
+    assert_eq!(
+        single_model_cap.scheduler_signature.as_deref(),
+        Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
+    );
+    assert!(!single_model_cap.retry_same_account);
+    assert_eq!(single_model_cap.quota_exhausted_confirmed, Some(false));
+
+    let rejected_5h_obs = crate::codex_rate_limits::FrameQuotaObservation {
+        quota: Some(scheduler_proto::QuotaHeaders {
+            rejected_5h: true,
+            resets_at_ms: Some(1_700_018_000_000),
+            ..Default::default()
+        }),
+        retry_after_sec: Some(18_000),
+    };
+    let after_obs = single_model_cap.with_frame_observation(Some(&rejected_5h_obs), None);
+    assert_eq!(after_obs.error_class, ErrorClass::RateLimit429);
+    assert_eq!(after_obs.retry_after_sec, None);
+
+    // Control: a non-model-capacity 429 still upgrades to account-wide QuotaExhausted on rejected_5h.
+    let generic_429 = PendingAttemptFailure::from_canonical(
+        CanonicalStreamError {
+            code: CompactString::const_new("rate_limit_exceeded"),
+            message: "Too many requests".to_owned(),
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        None,
+        true,
+    )
+    .with_frame_observation(Some(&rejected_5h_obs), None);
+    assert_eq!(generic_429.error_class, ErrorClass::QuotaExhausted);
+    assert_eq!(generic_429.retry_after_sec, Some(18_000));
 }
 
 /// R4/R5: a ban-triggered switch is queued for `slot_switch_enqueue_buffer_ms` and the new slot

@@ -3870,6 +3870,10 @@ impl FailoverRunner {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
                         } else if local_cooldown_sec.is_some() {
                             Some(scheduler_core::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE.into())
+                        } else if class.reason.as_str()
+                            == scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+                        {
+                            Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
                                 scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()

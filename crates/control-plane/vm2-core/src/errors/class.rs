@@ -216,6 +216,9 @@ const SLA_OK_EXTRA: &[&str] = &[
     "pool_wait_queue_full",
     "pool_queue_timeout",
     "pool_overload_cooldown",
+    // Codex media: the MCP server answered, but the tool refused what it was asked to do.
+    "mcp_error",
+    "mcp_tool_error",
 ];
 
 /// `SLA_OK_ERROR_CODES` in Set insertion order.
@@ -808,6 +811,22 @@ mod tests {
         }
         for bad in ["rejected", "incomplete", "exhausted", "error", ""] {
             assert!(!is_ok_final_state(bad), "{bad} must not be ok final_state");
+        }
+    }
+
+    #[test]
+    fn a_media_tool_refusing_its_arguments_is_an_error_but_not_an_outage() {
+        let sla_ok = sla_ok_error_codes();
+        for (code, ok) in [
+            ("mcp_error", true),
+            ("mcp_tool_error", true),
+            ("upstream_invalid_body", false),
+            ("upstream_error", false),
+        ] {
+            assert_eq!(sla_ok.contains(&code), ok, "{code}");
+            assert!(is_error_row(Some(
+                &json!({ "status": 502, "error_code": code })
+            )));
         }
     }
 }

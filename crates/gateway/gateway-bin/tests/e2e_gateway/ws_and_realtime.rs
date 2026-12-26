@@ -412,10 +412,15 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             CragLicenseVerdict::Allowed
         }
     }
-    struct DummySink;
+    #[derive(Default)]
+    struct RowSink(std::sync::Mutex<Vec<(String, i32, Option<f64>)>>);
     #[async_trait]
-    impl LogSink for DummySink {
-        fn enqueue_usage(&self, _: UsageLogRow) {}
+    impl LogSink for RowSink {
+        fn enqueue_usage(&self, row: UsageLogRow) {
+            if let (Some(model), Some(status)) = (row.model, row.status) {
+                self.0.lock().unwrap().push((model, status, row.total_cost));
+            }
+        }
         fn enqueue_attempt(&self, _: RequestAttemptRow) {}
         fn enqueue_debug(&self, _: RequestDebugRow) {}
         fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
@@ -1009,7 +1014,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         Arc::clone(&fleet),
         Arc::clone(&api_direct),
     ));
-    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let rows = Arc::new(RowSink::default());
+    let log_sink: Arc<dyn LogSink> = rows.clone();
     let failover = Arc::new(
         FailoverRunner::new(
             Arc::clone(&engine),
@@ -1925,6 +1931,27 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         .unwrap();
     assert_eq!(hang_again.status(), StatusCode::NOT_FOUND);
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 1);
+
+    // Steering a call is logged, whether or not the upstream takes it.
+    let steering: Vec<_> = {
+        let rows = rows.0.lock().unwrap();
+        let live = rows.iter().filter(|(model, ..)| model.starts_with("live."));
+        live.map(|(model, status, cost)| (model.clone(), *status, *cost))
+            .collect()
+    };
+    let row = |model: &str, status| (model.to_owned(), status, Some(0.0));
+    assert_eq!(
+        steering,
+        [
+            row("live.hangup", 403),
+            row("live.sideband", 403),
+            row("live.sideband", 101),
+            row("live.sideband", 410),
+            row("live.hangup", 404),
+            row("live.hangup", 200),
+            row("live.hangup", 404),
+        ]
+    );
 
     // Key isolation covers call create, its sideband and the video tools' `_meta`.
     for isolated in [false, true] {
@@ -2935,4 +2962,495 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
 
     gw_task.abort();
     codex_task.abort();
+}
+
+/// Every media operation leaves one row, only a successful `video_view` or live call is charged,
+/// and no row or debug record holds a signed URL.
+#[cfg(unix)]
+pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
+    use axum::extract::Path;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    let Some(pg) = TestPg::open("media_billing").await else {
+        return;
+    };
+    let tmp = TempDir::new("media-billing");
+    let run_dir = tmp.path.join("vms/run");
+    let routing_file = tmp.path.join("routing.json");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(tmp.path.join("data")).unwrap();
+    fs::write(run_dir.join("codex-shared-kernel.token"), "tok\n").unwrap();
+    fs::write(
+        &routing_file,
+        r#"{"claude_code_only":false,"codex":{"media_prices":{"video_view":0.02}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path.join("vms/cvm.json"),
+        json!({"id": "cvm", "account_type": "codex",
+            "codex": {"chatgpt_account_id": "acct_media", "plan_type": "plus"}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // Kernel: the JSON-RPC id picks the reply, and a "slow" one waits for `resume`.
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let resume = Arc::new(Notify::new());
+    let ops = {
+        let (hits, resume) = (Arc::clone(&hits), Arc::clone(&resume));
+        move |Path((_, op)): Path<(String, String)>, Json(envelope): Json<Value>| async move {
+            let id = envelope["body"]["id"].clone();
+            hits.lock().unwrap().push(format!("{op}:{id}"));
+            if id.as_str().is_some_and(|id| id.starts_with("slow")) {
+                resume.notified().await;
+            }
+            let reply = match (op.as_str(), id.as_str()) {
+                ("video_create", _) => {
+                    json!({"file_id": "file_v", "upload_url": "https://blob.invalid/put?sig=s"})
+                }
+                ("video_confirm", _) => {
+                    json!({"status": "success", "download_url": "https://blob.invalid/get?sig=s"})
+                }
+                (_, Some("rpc-error")) => json!({"jsonrpc": "2.0", "id": id, "error":
+                    {"code": -32000, "message": "https://blob.invalid/get?sig=s"}}),
+                (_, Some("tool-error")) => {
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"isError": true, "content": []}})
+                }
+                (_, Some("denied")) => {
+                    let body = json!({"error": {"code": "https://blob.invalid/get?sig=s"}});
+                    return (StatusCode::FORBIDDEN, Json(body));
+                }
+                _ => json!({"jsonrpc": "2.0", "id": id, "result": {"content": []}}),
+            };
+            (StatusCode::OK, Json(reply))
+        }
+    };
+    let kernel = Router::new()
+        .route(
+            "/internal/v1/describe",
+            get(|| async {
+                Json(json!({"abi": 2, "kernel": "kin-codex-kernel", "capabilities":
+                    ["responses", "files_upload", "realtime_calls", "video_files_v1", "video_mcp_v1"]}))
+            }),
+        )
+        .route(
+            "/internal/v1/accounts",
+            get(|| async {
+                Json(json!({"accounts": [
+                    {"ref": "cvm", "env_generation": 1, "binding_generation": 7}]}))
+            }),
+        )
+        .route("/internal/v1/accounts/{acct}/ops/{op}", post(ops))
+        .fallback(|req: axum::extract::Request| async move {
+            let path = req.uri().path();
+            if path.ends_with("/files") {
+                Json(json!({"file_id": "file_a", "download_url": "https://blob.invalid/a?sig=s"}))
+                    .into_response()
+            } else if path.ends_with("/realtime/calls") {
+                let headers = [("x-kin-realtime-call-id", "rtc_media")];
+                (StatusCode::CREATED, headers, "v=0\r\n").into_response()
+            } else if path.ends_with("/hangup") {
+                Json(json!({"ok": true})).into_response()
+            } else if path.ends_with("/sideband") {
+                let headers = [
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                ];
+                (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+    let listener =
+        tokio::net::UnixListener::bind(run_dir.join("codex-shared-kernel.sock")).unwrap();
+    let kernel = tokio::spawn(async move { axum::serve(listener, kernel).await });
+
+    let key = "sk-media-billing";
+    seed_e2e_pg(&pg.pool, key, "http://127.0.0.1:1").await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "DELETE FROM api_key_pool_bindings;
+         UPDATE groups SET rate_multiplier=1.5;
+         UPDATE api_keys SET quota=10, quota_requests=50, group_type='openai';",
+    )
+    .await
+    .unwrap();
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: tmp.path.join("data"),
+        routing_file,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        external_topology: true,
+        ..Default::default()
+    };
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+        .await
+        .unwrap();
+    wired.stop_background_jobs();
+    wired.store.runtime_view.refresh_files_now();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-media"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(wired.dataplane.clone()),
+    ));
+
+    let send = |path: &str, mime: &str, body: String| {
+        let request = Request::post(path)
+            .header("x-api-key", key)
+            .header("x-kin-log", "debug")
+            .header("x-kin-file-name", "a.wav")
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let status = |path: &'static str, body: Value| {
+        let sent = send(
+            &format!("/v1/openai/backend-api/{path}"),
+            "application/json",
+            body.to_string(),
+        );
+        async move { sent.await.status().as_u16() }
+    };
+    let tool = |id: &str, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": format!("video_understanding.{name}"), "arguments": arguments}})
+    };
+    let view = |id: &str| tool(id, "video_view", json!({"source_ref": "sediment://file_v"}));
+    let method = |id: &str, method: &str| json!({"jsonrpc": "2.0", "id": id, "method": method});
+    // (requests used, USD used, units held)
+    let usage = || async {
+        wired.flush_scheduler_and_observability().await;
+        let row = db
+            .query_one(
+                "SELECT quota_requests_used, quota_used,
+                        (SELECT count(*) FROM request_quota_holds WHERE terminal_delta IS NULL)
+                 FROM api_keys WHERE id='ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            row.get::<_, i64>(0),
+            (row.get::<_, f64>(1) * 1e6).round() / 1e6,
+            row.get::<_, i64>(2),
+        )
+    };
+    // Charges and refunds settle in the background.
+    let settles_at = |want: (i64, f64, i64)| async move {
+        let mut seen = usage().await;
+        for _ in 0..100 {
+            if seen == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            seen = usage().await;
+        }
+        assert_eq!(seen, want, "(requests, usd, held)");
+    };
+
+    // Helpers around the billable call cost nothing and use no request.
+    assert_eq!(
+        status("files", json!({"file_name": "a.mp4", "file_size": 9})).await,
+        200
+    );
+    assert_eq!(status("files/file_v/uploaded", json!({})).await, 200);
+    let metadata = json!({"path":
+        {"file_id": "file_v", "download_url": "https://blob.invalid/get?sig=s"}});
+    assert_eq!(
+        status("ps/mcp", tool("m", "get_metadata", metadata)).await,
+        200
+    );
+    assert_eq!(status("ps/mcp", method("i", "initialize")).await, 200);
+    assert_eq!(status("ps/mcp", method("l", "tools/list")).await, 200);
+    assert_eq!(status("ps/mcp", method("p", "ping")).await, 200);
+    let uploaded = send("/v1/files", "audio/wav", "RIFF".into()).await;
+    assert_eq!(uploaded.status(), 200);
+    settles_at((0, 0.0, 0)).await;
+
+    // 0.02 USD at the group's 1.5 multiplier.
+    assert_eq!(status("ps/mcp", view("ok")).await, 200);
+    settles_at((1, 0.03, 0)).await;
+
+    // A failed tool keeps its HTTP status, costs nothing and gives the request back.
+    assert_eq!(status("ps/mcp", view("rpc-error")).await, 200);
+    assert_eq!(status("ps/mcp", view("tool-error")).await, 200);
+    assert_eq!(status("ps/mcp", view("denied")).await, 403);
+    settles_at((1, 0.03, 0)).await;
+
+    // Unpriced calls still use a request; only the call itself does, not its hangup.
+    let call = send("/v1/realtime/calls", "application/sdp", "v=0\r\n".into()).await;
+    assert_eq!(call.status(), 201);
+    settles_at((2, 0.03, 0)).await;
+    let hangup = send(
+        "/v1/realtime/calls/rtc_media/hangup",
+        "application/json",
+        String::new(),
+    )
+    .await;
+    assert_eq!(hangup.status(), 200);
+
+    // The client leaves while the upstream is still working.
+    for body in [view("slow-view"), method("slow-list", "tools/list")] {
+        let hit = format!("video_mcp:{}", body["id"]);
+        let leaving = tokio::spawn(status("ps/mcp", body));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hits.lock().unwrap().contains(&hit) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the operation reaches the kernel");
+        leaving.abort();
+        let _ = leaving.await;
+        resume.notify_one();
+    }
+    settles_at((2, 0.03, 0)).await;
+
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        let _ = wired.store.logs.flush_one_batch().await;
+        rows = db
+            .query(
+                "SELECT model, via, status, error_code, total_cost, actual_cost, price_source,
+                        pricing_model, account_id, attempt_count, final_state
+                 FROM usage_logs ORDER BY created_at, id",
+                &[],
+            )
+            .await
+            .unwrap();
+        if rows.len() == 14 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (list, video, mcp) = (
+        "video_understanding.tools_list",
+        "video_understanding.video_view",
+        "codex-video",
+    );
+    // model, via, status, error, total and charged USD
+    type Row<'a> = (&'a str, &'a str, i32, Option<&'a str>, f64, f64);
+    let mut want: Vec<Row> = vec![
+        ("files.create", mcp, 200, None, 0.0, 0.0),
+        ("files.confirm", mcp, 200, None, 0.0, 0.0),
+        ("video_understanding.get_metadata", mcp, 200, None, 0.0, 0.0),
+        ("video_understanding.initialize", mcp, 200, None, 0.0, 0.0),
+        (list, mcp, 200, None, 0.0, 0.0),
+        ("files.upload", "codex-files", 200, None, 0.0, 0.0),
+        (video, mcp, 200, None, 0.02, 0.03),
+        (video, mcp, 502, Some("mcp_error"), 0.0, 0.0),
+        (video, mcp, 502, Some("mcp_tool_error"), 0.0, 0.0),
+        (video, mcp, 403, Some("video_request_failed"), 0.0, 0.0),
+        ("gpt-realtime", "codex-live", 201, None, 0.0, 0.0),
+        ("live.hangup", "codex-live", 200, None, 0.0, 0.0),
+        (video, mcp, 499, Some("client_cancelled"), 0.0, 0.0),
+        (list, mcp, 499, Some("client_cancelled"), 0.0, 0.0),
+    ];
+    let mut seen: Vec<Row> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.get::<_, &str>("price_source"), "media_per_call");
+            assert_eq!(
+                row.get::<_, &str>("pricing_model"),
+                row.get::<_, &str>("model")
+            );
+            assert_eq!(row.get::<_, &str>("account_id"), "acct_media");
+            assert_eq!(row.get::<_, i32>("attempt_count"), 1);
+            let cancelled = row.get::<_, i32>("status") == 499;
+            assert_eq!(row.get::<_, &str>("final_state") == "cancelled", cancelled);
+            (
+                row.get("model"),
+                row.get("via"),
+                row.get("status"),
+                row.get("error_code"),
+                row.get("total_cost"),
+                row.get("actual_cost"),
+            )
+        })
+        .collect();
+    for rows in [&mut want, &mut seen] {
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    assert_eq!(seen, want);
+
+    let stored: Vec<String> = db
+        .query(
+            "SELECT to_jsonb(u)::text FROM usage_logs u
+             UNION ALL SELECT record_json FROM request_log_debug",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(stored.len() > rows.len(), "debug records are written too");
+    for record in stored {
+        assert!(!record.contains("blob.invalid"), "{record}");
+    }
+
+    // A call that used up the key can still be joined and hung up, by that key and only it.
+    fs::write(
+        &cfg.routing_file,
+        r#"{"claude_code_only":false,"codex":{"media_prices":{"live_call":0.02}}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.refresh_files_now();
+    let other = "sk-media-other";
+    let secret = gateway_store::resolve_api_key_hash_secret(None);
+    db.execute(
+        "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id,
+                               group_type, quota_requests, quota_requests_used)
+         VALUES ('ak_other', 'other', 'sk-other-redacted', $1, 'active', 4, 1, 'openai', 1, 1)",
+        &[&gateway_store::hmac_sha256_hex(
+            secret.as_bytes(),
+            other.as_bytes(),
+        )],
+    )
+    .await
+    .unwrap();
+    let set_key = |columns: &'static str| {
+        let (db, cache) = (&db, &wired.store.cache);
+        async move {
+            let sql = format!("UPDATE api_keys SET {columns} WHERE id='ak_e2e_1'");
+            db.batch_execute(&sql).await.unwrap();
+            cache.invalidate_prefixes(&["apikey:".into()], Some("media"));
+        }
+    };
+    let steer = |key: &'static str, call: &'static str, hangup: bool| {
+        let path = format!("/v1/realtime/calls/{call}");
+        let request = if hangup {
+            Request::post(format!("{path}/hangup"))
+        } else {
+            Request::get(path)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+        };
+        let request = request.header("x-api-key", key).body(Body::empty());
+        let app = app.clone();
+        async move {
+            let (status, _, body) =
+                resp_json_and_status(app.oneshot(request.unwrap()).await.unwrap()).await;
+            let code = body["error"]["code"].as_str().unwrap_or_default();
+            (status.as_u16(), code.to_owned())
+        }
+    };
+    let refused = |status: u16, code: &str| (status, code.to_owned());
+    for (limit, code) in [
+        (
+            "quota=0, quota_requests=quota_requests_used+1",
+            "api_key_quota_exhausted",
+        ),
+        ("quota=quota_used+0.03, quota_requests=0", "quota_exhausted"),
+        (
+            "quota=0, quota_requests=0, rate_limit_5h=0.03, usage_5h=0, window_5h_start=NULL",
+            "rate_limit_exceeded",
+        ),
+    ] {
+        set_key("status='active'").await;
+        set_key(limit).await;
+        let (requests, usd, _) = usage().await;
+        let start = || send("/v1/realtime/calls", "application/sdp", "v=0\r\n".into());
+        assert_eq!(start().await.status(), 201, "{code}");
+        settles_at((requests + 1, ((usd + 0.03) * 1e6).round() / 1e6, 0)).await;
+
+        let (status, _, body) = resp_json_and_status(start().await).await;
+        assert_eq!(
+            (status.as_u16(), &body["error"]["code"]),
+            (429, &json!(code))
+        );
+        for hangup in [false, true] {
+            assert_eq!(steer(key, "rtc_unknown", hangup).await, refused(429, code));
+            assert_eq!(
+                steer(other, "rtc_media", hangup).await,
+                refused(429, "api_key_quota_exhausted")
+            );
+        }
+        // Being used up hides neither a disabled key nor an expired one.
+        if code == "api_key_quota_exhausted" {
+            set_key("expires_at='2020-01-01T00:00:00.000Z'").await;
+            assert_eq!(
+                steer(key, "rtc_media", true).await,
+                refused(403, "api_key_expired")
+            );
+            set_key("expires_at=NULL, status='disabled'").await;
+            assert_eq!(
+                steer(key, "rtc_media", true).await,
+                refused(403, "api_key_disabled")
+            );
+            set_key("status='quota_exhausted'").await;
+        }
+        assert_eq!(steer(key, "rtc_media", false).await.0, 101, "{code}");
+        assert_eq!(steer(key, "rtc_media", true).await.0, 200, "{code}");
+        // Hung up, it is no longer a call of this key.
+        assert_eq!(steer(key, "rtc_media", true).await, refused(429, code));
+    }
+
+    kernel.abort();
+    drop(db);
+    pg.cleanup().await;
 }

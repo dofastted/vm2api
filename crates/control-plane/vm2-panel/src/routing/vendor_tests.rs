@@ -791,3 +791,49 @@ async fn codex_workspace_privacy_is_off_by_default_and_saves_for_openai_only() {
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn codex_media_prices_save_one_at_a_time_and_reach_only_the_openai_gateway() {
+    use vm2_core::routing::CodexMediaPrices;
+    let (rt, gateway) = routing_fixture("codex-media-prices", json!({ "codex": {} }));
+    let seen = |vendor: &str| {
+        let store = &gateway.0;
+        let routing = store.routing_for_vendor(store.routing(), vendor);
+        CodexMediaPrices::of(&routing.raw["codex"]).to_json()
+    };
+    let mut want =
+        json!({ "video_view": 0, "live_call": 0, "sound_generate": 0, "sound_extend": 0 });
+    assert_eq!(rt.view().await["data"]["codex"]["media_prices"], want);
+
+    for (key, price) in [
+        ("video_view", json!(0.02)),
+        ("live_call", json!(1)),
+        ("sound_generate", json!(0.000001)),
+        ("video_view", json!(0)),
+    ] {
+        want[key] = price.clone();
+        let mut patch = json!({});
+        patch[key] = price;
+        let saved = rt
+            .put(json!({ "codex": { "media_prices": patch } }))
+            .await
+            .unwrap();
+        assert_eq!(saved["codex"]["media_prices"], want);
+        // The switches next to it are untouched.
+        assert_eq!(saved["codex"]["media"]["video"], true);
+        assert_eq!(rt.view().await["data"]["codex"]["media_prices"], want);
+        assert_eq!(seen("openai"), want);
+    }
+    for bad in [
+        json!(1),
+        json!({ "video_view": -0.01 }),
+        json!({ "video_view": "0.02" }),
+        json!({ "video_view": null }),
+        json!({ "music": 1 }),
+    ] {
+        let err = rt.put(json!({ "codex": { "media_prices": bad } })).await;
+        assert_eq!(err.unwrap_err().status, 400);
+    }
+    assert_eq!(seen("openai"), want);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

@@ -1557,7 +1557,10 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         _ if !codex_oauth && invalid_request => 400,
         "authentication_error" | "authentication" => 401,
         "permission_denied" | "permission_error" | "permission" => 403,
-        "rate_limit_exceeded" | "rate_limit" => 429,
+        "rate_limit_exceeded"
+        | "rate_limit"
+        | "turn_rate_limit_exceeded"
+        | "model_rate_limit_exceeded" => 429,
         _ if !codex_oauth => 502,
         _ => codex_stream_error_status(val, raw_code, err_type, invalid_request),
     };

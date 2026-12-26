@@ -27,10 +27,10 @@ use gateway_store::{
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
+    ImageUsageInput, LeaseGuard, PricingChannelContext, UnifiedCostBreakdown, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
     emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
-    group_id_for_log, resolve_request_log, should_force_sync_flush_for_request,
+    group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
 use scheduler_proto::{
@@ -1073,29 +1073,68 @@ pub(super) fn prepare_redacted_action_body(
     Ok((enabled, id_map))
 }
 
-pub(super) struct ActionBillingLogSpec<'a> {
-    pub(super) request_id: &'a CompactString,
-    pub(super) method: &'static str,
-    pub(super) path: &'a str,
-    pub(super) protocol: &'static str,
-    pub(super) via: &'static str,
-    pub(super) req_model: &'a str,
-    pub(super) up_model: &'a str,
-    pub(super) vm_id: Option<&'a str>,
-    pub(super) account_id: Option<&'a str>,
-    pub(super) status: u16,
-    pub(super) attempt_count: i32,
-    pub(super) duration_ms: i64,
-    pub(super) usage_json: Option<&'a Value>,
-    pub(super) is_images: bool,
+/// How a Codex media call is charged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MediaBilling {
+    /// Only the usage row: no money, and nothing off the key's request quota.
+    LogOnly,
+    /// `price` USD once the call succeeds. It also uses one request, even at price 0.
+    PerCall { key: &'static str, price: f64 },
+}
+
+fn media_cost(
+    billing: MediaBilling,
+    operation: &str,
+    status: u16,
+    rate_multiplier: f64,
+) -> UnifiedCostBreakdown {
+    let (total, version) = match billing {
+        MediaBilling::PerCall { key, price } if status < 300 => {
+            (price, Some(format!("codex.media_prices.{key}={price}")))
+        }
+        _ => (0.0, None),
+    };
+    let multiplier = if rate_multiplier.is_finite() && rate_multiplier > 0.0 {
+        rate_multiplier
+    } else {
+        1.0
+    };
+    UnifiedCostBreakdown {
+        known: true,
+        pricing_model: Some(operation.to_owned()),
+        price_source: Some(vm2_core::routing::MEDIA_PRICE_SOURCE.to_owned()),
+        price_version: version,
+        total_cost: round8(total),
+        actual_cost: round8(total * multiplier),
+        ..Default::default()
+    }
+}
+
+pub(crate) struct ActionBillingLogSpec<'a> {
+    pub(crate) request_id: &'a CompactString,
+    pub(crate) method: &'static str,
+    pub(crate) path: &'a str,
+    pub(crate) protocol: &'static str,
+    pub(crate) via: &'static str,
+    pub(crate) req_model: &'a str,
+    pub(crate) up_model: &'a str,
+    pub(crate) vm_id: Option<&'a str>,
+    pub(crate) account_id: Option<&'a str>,
+    pub(crate) status: u16,
+    pub(crate) attempt_count: i32,
+    pub(crate) duration_ms: i64,
+    pub(crate) usage_json: Option<&'a Value>,
+    pub(crate) is_images: bool,
     /// Images a Codex account produced; the daily limit is restored from it after a restart.
-    pub(super) codex_images: Option<u32>,
-    pub(super) inbound_val: Option<&'a Value>,
-    pub(super) outbound_val: Option<&'a Value>,
-    pub(super) response_val: Option<&'a Value>,
-    pub(super) response_headers: Option<&'a HeaderMap>,
-    pub(super) error_code: Option<String>,
-    pub(super) error_message: Option<String>,
+    pub(crate) codex_images: Option<u32>,
+    /// Set by the Codex media routes only; every other action leaves it empty.
+    pub(crate) media: Option<MediaBilling>,
+    pub(crate) inbound_val: Option<&'a Value>,
+    pub(crate) outbound_val: Option<&'a Value>,
+    pub(crate) response_val: Option<&'a Value>,
+    pub(crate) response_headers: Option<&'a HeaderMap>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 pub(super) async fn acquire_action_conc_and_recheck_quota(
@@ -1272,7 +1311,7 @@ pub(super) fn logged_image_usage(usage: Option<&Value>, images: Option<u32>) -> 
     Some(Value::Object(fields).to_string())
 }
 
-pub(super) async fn record_action_billing_and_log(
+pub(crate) async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
@@ -1297,6 +1336,7 @@ pub(super) async fn record_action_billing_and_log(
         usage_json,
         is_images,
         codex_images,
+        media,
         inbound_val,
         outbound_val,
         response_val,
@@ -1318,7 +1358,14 @@ pub(super) async fn record_action_billing_and_log(
         },
         ..Default::default()
     };
-    let cost = if is_images && status < 300 && usage_json.is_some() {
+    let cost = if let Some(billing) = media {
+        Some(media_cost(
+            billing,
+            up_model,
+            status,
+            api_key.rate_multiplier,
+        ))
+    } else if is_images && status < 300 && usage_json.is_some() {
         Some(dp.price_catalog.calculate_cost(
             up_model,
             &pricing_in,
@@ -1331,6 +1378,7 @@ pub(super) async fn record_action_billing_and_log(
 
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
     if status < 300
+        && !matches!(media, Some(MediaBilling::LogOnly))
         && (actual_cost > 0.0
             || api_key.effective_quota_requests() > 0
             || dp.auth_store.has_request_reservation())
@@ -1440,6 +1488,8 @@ pub(super) async fn record_action_billing_and_log(
         final_state: Some(
             if status < 300 {
                 "verified"
+            } else if media.is_some() && status == 499 {
+                "cancelled"
             } else {
                 "upstream_error"
             }

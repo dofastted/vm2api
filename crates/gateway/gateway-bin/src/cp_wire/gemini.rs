@@ -1612,7 +1612,7 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
 
 /// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
 /// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
-/// so the maintenance gate and its warning compare against this one (#4773).
+/// so the host sync command names this one (#4773).
 fn panel_deps(
     host: Arc<dyn HostApi>,
     maintenance: Arc<dyn MaintenanceApi>,
@@ -3326,9 +3326,10 @@ mod tests {
     }
 
     // #4773: only the image was upgraded, so the host bundle and the host VERSION both still say
-    // 2.0.231. The gate must use the image's VERSION and refuse the payload job.
+    // 2.0.231. The payload job is refused, and the panel must name the image's VERSION as the
+    // release to sync the host to.
     #[tokio::test]
-    async fn maintenance_gate_uses_the_image_version_not_the_host_version() {
+    async fn maintenance_status_names_the_image_version_not_the_host_version() {
         use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
         struct HostOnOldRelease(parking_lot::Mutex<Vec<MaintenanceOp>>);
         #[async_trait]
@@ -3379,6 +3380,20 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
+        let path = "/api/panel/gemini/maintenance";
+        let (_, body) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("GET", path),
+                Some(&admin_auth()),
+                "GET",
+                path,
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["data"]["control_plane_version"], "2.0.238", "{body}");
     }
 
     // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the

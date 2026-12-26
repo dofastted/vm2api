@@ -14,6 +14,7 @@ use gateway_store::{
     ApiKeyAuthRecord, AuthStore, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
     QuotaCheckVerdict, RpmCheckResult, RpmReservation, StoreError, check_api_key_quota,
 };
+use gateway_upstream::CodexRealtimeLookupResult;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -356,9 +357,64 @@ pub(crate) async fn authenticate_and_peek_quota(
         None,
         operation,
         None,
+        None,
     )
     .await
     .map(|(rec, _, _)| rec)
+}
+
+/// Admits a request that steers the open Live call `call_id`. The call was paid for when it
+/// started, so its own key may still join it and hang up after that used up the quota. Every other
+/// check stays, and so does the quota for any call this key did not start.
+pub(crate) async fn authenticate_call_control(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    call_id: &str,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        false,
+        None,
+        None,
+        KeyOperation::Other,
+        None,
+        Some(call_id),
+    )
+    .await
+    .map(|(rec, _, _)| rec)
+}
+
+/// The quota verdict on a key steering its own open call. A used-up key is reported as such before
+/// its expiry is looked at, so that is checked here.
+fn open_call_verdict(
+    api_key: &ApiKeyAuthRecord,
+    verdict: QuotaCheckVerdict,
+    now_ms: u64,
+) -> QuotaCheckVerdict {
+    match verdict {
+        QuotaCheckVerdict::RequestsQuotaExhausted { .. }
+        | QuotaCheckVerdict::UsdQuotaExhausted { .. }
+        | QuotaCheckVerdict::WindowExceeded { .. } => {
+            if api_key.is_expired(now_ms) {
+                QuotaCheckVerdict::Expired {
+                    expires_at: api_key
+                        .effective_expires_at()
+                        .unwrap_or_default()
+                        .to_owned(),
+                }
+            } else {
+                QuotaCheckVerdict::Allowed
+            }
+        }
+        other => other,
+    }
 }
 
 pub(crate) async fn rollback_rpm_bounded(
@@ -446,6 +502,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         None,
         KeyOperation::Other,
         None,
+        None,
     )
     .await
     .map(|(key, rpm, _)| (key, rpm))
@@ -474,6 +531,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         None,
         KeyOperation::Other,
         None,
+        None,
     )
     .await
     .map(|(key, rpm, _)| (key, rpm))
@@ -491,6 +549,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
     ingress: Option<&str>,
+    open_call: Option<&str>,
 ) -> Result<
     (
         ApiKeyAuthRecord,
@@ -614,7 +673,19 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     }
 
     let now_ms = current_time_ms();
-    match check_api_key_quota(&api_key, now_ms) {
+    let mut verdict = check_api_key_quota(&api_key, now_ms);
+    if verdict != QuotaCheckVerdict::Allowed
+        && let Some(call_id) = open_call
+        && matches!(
+            dp.failover
+                .codex_realtime_registry()
+                .lookup_checked(call_id, &api_key.id),
+            CodexRealtimeLookupResult::Owned(_)
+        )
+    {
+        verdict = open_call_verdict(&api_key, verdict, now_ms);
+    }
+    match verdict {
         QuotaCheckVerdict::Allowed => {}
         QuotaCheckVerdict::StatusDisabled { status } => {
             return Err(localized_error_response(
