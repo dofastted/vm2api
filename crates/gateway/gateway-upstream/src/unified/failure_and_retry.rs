@@ -822,6 +822,12 @@ impl AttemptDiagnostics {
                     "source",
                     "root_cause",
                     "sub_category",
+                    // CRAG answered from its own principal cooldown; nothing went upstream.
+                    // Log-only: this `error_scope` is CRAG's, not the attempt row's column, and
+                    // these stay out of `PARTIAL_CONTINUATION_DETAIL_KEYS`, which reaches clients.
+                    "error_scope",
+                    "cooldown_source",
+                    "cooldown_remaining_sec",
                 ]) {
                     if let Some(v) = details.get(key) {
                         match v {

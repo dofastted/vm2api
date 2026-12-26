@@ -275,12 +275,22 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                         r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
                     )))
                     .unwrap()
-            } else {
+            } else if n == 2 {
                 http::Response::builder()
                     .status(200)
                     .header("content-type", "application/json")
                     .body(http_body_util::Full::new(Bytes::from(
                         r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                    )))
+                    .unwrap()
+            } else {
+                // CRAG's principal cooldown gate (6.0.46): a 429 that never went upstream.
+                http::Response::builder()
+                    .status(429)
+                    .header("content-type", "application/json")
+                    .header("retry-after", "2")
+                    .body(http_body_util::Full::new(Bytes::from(
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 2s","details":{"retry_after_sec":2,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":2}}}"#,
                     )))
                     .unwrap()
             }
@@ -411,6 +421,10 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     //    `retry_after_sec = Some(2)` + `quota_headers`, enter timed cooldown (no sink), and
     //    answer the client with the pool-busy 429 (`client_canonical`) plus Retry-After.
     let out1 = runner.execute_unified(req_ctx("req-429-a")).await.unwrap();
+    let plain_429_body = match &out1 {
+        UnifiedExecutionOutcome::Immediate(resp) => resp.body.clone(),
+        other => panic!("expected Immediate 429, got {other:?}"),
+    };
     match out1 {
         UnifiedExecutionOutcome::Immediate(resp) => {
             assert_eq!(resp.status.as_u16(), 429);
@@ -510,6 +524,59 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
         other => panic!("expected Immediate 200 after cooldown recovery, got {other:?}"),
     }
+
+    // 3) A CRAG local-gate 429 gets the same client reply and the same scheduler cooldown as the
+    //    plain upstream 429 above; only the attempt log keeps the gate's fields.
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let runner_logged = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        log_sink.clone(),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(QaStubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let out4 = runner_logged
+        .execute_unified(req_ctx("req-429-gate"))
+        .await
+        .unwrap();
+    match out4 {
+        UnifiedExecutionOutcome::Immediate(resp) => {
+            assert_eq!(resp.status.as_u16(), 429);
+            assert_eq!(resp.body, plain_429_body);
+            assert_eq!(
+                resp.headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("2")
+            );
+        }
+        other => panic!("expected Immediate 429 from the local gate, got {other:?}"),
+    }
+    let snap_gate = engine.live_snapshot();
+    let view_gate = snap_gate
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "api_endpoint:anth-097")
+        .expect("node runtime present");
+    assert!(view_gate.restricted);
+    assert_eq!(view_gate.restriction_until_ms, Some(16_200));
+    assert_eq!(view_gate.sink_seq, 0);
+    let attempts = log_sink.take_attempt_rows();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].error_scope.as_deref(), Some("upstream"));
+    let details: Value =
+        serde_json::from_str(attempts[0].error_details_json.as_deref().unwrap()).unwrap();
+    assert_eq!(details["error_scope"], "principal_cooldown");
+    assert_eq!(details["cooldown_source"], "crag_local_gate");
+    assert_eq!(details["cooldown_remaining_sec"], 2);
     srv_handle.abort();
 }
 
