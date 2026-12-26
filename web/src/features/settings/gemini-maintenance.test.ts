@@ -146,6 +146,44 @@ describe('maintenanceQueryOptions', () => {
   })
 })
 
+describe('host component sync', () => {
+  const answer = (host_sync: Record<string, unknown>) => ({
+    available: true,
+    job: null,
+    payload: { state: 'installed' },
+    host_sync,
+  })
+
+  it('never sends a version and accepts answers without a job', async () => {
+    apiMock.mockResolvedValue(answer({ state: 'syncing' }))
+    await startMaintenance({ action: 'sync_host' })
+    expect(apiMock).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/maintenance/jobs',
+      { method: 'POST', body: '{"action":"sync_host"}' }
+    )
+
+    const update = { action: 'update_native', release_id: 'r1' } as const
+    await expect(startMaintenance(update)).rejects.toThrow()
+    apiMock.mockResolvedValue(answer({ state: 'syncing', queued_update: true }))
+    await expect(startMaintenance(update)).resolves.toBeTruthy()
+  })
+
+  it('keeps reading while something is still going to change', () => {
+    const interval = maintenanceQueryOptions.refetchInterval as unknown as (
+      query: unknown
+    ) => number | false
+    const every = (data: unknown) => interval({ state: { data } })
+    expect(every(answer({ state: 'syncing' }))).toBe(1500)
+    expect(every(answer({ state: 'current', queued_update: true }))).toBe(1500)
+    expect(every({ available: false, host_syncing: true })).toBe(1500)
+    expect(every(answer({ state: 'waiting_idle' }))).toBe(30_000)
+    expect(every(answer({ state: 'failed', gave_up: false }))).toBe(30_000)
+    expect(every(answer({ state: 'failed', gave_up: true }))).toBe(false)
+    expect(every(answer({ state: 'manual' }))).toBe(false)
+    expect(every(answer({ state: 'current' }))).toBe(false)
+  })
+})
+
 describe('agy version check labels', () => {
   it('names the check and explains each failing code', () => {
     expect(geminiCheckLabels.agy_version).toBe('Antigravity CLI 版本')
