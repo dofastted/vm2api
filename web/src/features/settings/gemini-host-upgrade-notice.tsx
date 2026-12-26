@@ -31,7 +31,18 @@ export function GeminiHostUpgradeNotice() {
     )
   }
 
-  const { command } = hint
+  if (hint.kind === 'syncing') {
+    return (
+      <Alert>
+        <AlertTitle>{hint.sync?.title ?? '正在同步宿主组件'}</AlertTitle>
+        <AlertDescription>
+          {hint.sync?.detail ?? '宿主维护服务正在切换到新版本，稍等片刻。'}
+        </AlertDescription>
+      </Alert>
+    )
+  }
+
+  const { command, sync } = hint
   return (
     <Alert>
       <AlertTitle>
@@ -46,6 +57,7 @@ export function GeminiHostUpgradeNotice() {
           {hint.kind === 'outdated'
             ? '同步前不能安装、修复或更新 CRAGGemini。'
             : '不影响使用，可在方便时同步。'}
+          {sync?.detail}
           {command
             ? '请在宿主机执行下面的命令：'
             : '没有读到安装目录，请到「设置 › Google › 宿主」复制命令。'}
