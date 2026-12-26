@@ -165,8 +165,16 @@ pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> 
 /// respond") judges the prompt, not the account. It keeps its request-level handling even when
 /// it arrives with a 403 that the status-only classifier files under `AuthError`.
 pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
+    if canonical.code.as_str() == "refusal_guard" {
+        return true;
+    }
+    let check_status = if canonical.status == 403 {
+        400
+    } else {
+        canonical.status
+    };
     gateway_risk::pre_dispatch::classify_upstream_400_error(
-        canonical.status,
+        check_status,
         Some(canonical.code.as_str()),
         canonical.message.as_str(),
         None,

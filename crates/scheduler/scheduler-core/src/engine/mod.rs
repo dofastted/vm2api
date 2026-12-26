@@ -88,6 +88,13 @@ struct WaitablePoolPlan {
 struct SelectionProbeBudget {
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
+    /// The part of `blocked` where only the shared board has no unit left.
+    full: Vec<NodeKey>,
+    /// Compatible nodes beyond the probe limit. Collected for a shared line only.
+    unprobed: Vec<NodeKey>,
+    /// Place in the shared line, and the nodes it offered for this round.
+    ticket: u64,
+    turns: Vec<NodeKey>,
     /// Nodes this session may return to above their ordinary limit.
     returning: SmallVec<[NodeKey; 2]>,
     blocked_index: std::collections::HashSet<NodeKey>,
@@ -124,7 +131,26 @@ impl SelectionProbeBudget {
         }
     }
 
+    fn block_full(&mut self, key: &NodeKey) {
+        if !self.is_blocked(key) {
+            self.full.push(key.clone());
+            self.block(key);
+        }
+    }
+
+    /// This gateway already runs all units it may. If the board nevertheless
+    /// offered one, step out of the line so that a peer can take it.
+    fn block_local(&mut self, key: &NodeKey) {
+        if self.turns.contains(key) {
+            self.block(key);
+        } else {
+            self.block_full(key);
+        }
+    }
+
     fn clear_blocked(&mut self) {
+        self.full.clear();
+        self.unprobed.clear();
         self.blocked.clear();
         self.blocked_index.clear();
     }

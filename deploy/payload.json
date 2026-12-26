@@ -75,22 +75,10 @@
       "sha256": "c7cf82e42f932353c5f6bd1396b8a524a3b27f02bcd07c9b87c9b024ead4bf45"
     },
     {
-      "path": "bin/kin-worker",
-      "asset": "kin-worker",
-      "size": 16850365,
-      "sha256": "d111d1342cf05af6182ccd0519b74aa7d71a97f63c2d3e3d58aa50c9bb624393"
-    },
-    {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
       "size": 7005128,
       "sha256": "8092dbaffc5b245cd2bab185e6d62c0a87521e19689370b36455c340367468ee"
-    },
-    {
-      "path": "bin/kin-slot-gate",
-      "asset": "kin-slot-gate",
-      "size": 8498145,
-      "sha256": "855dba38128b2cde23724e949ead13a19e146d49fce5cb6cf2db22624e71943d"
     },
     {
       "path": "share/wrap-cli/cli-node",

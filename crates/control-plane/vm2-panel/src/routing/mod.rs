@@ -790,6 +790,18 @@ impl RoutingRuntime {
                 let v = is_true(nc.get("preserve_pruned_tool_results"));
                 set(&mut nc, "preserve_pruned_tool_results", Value::Bool(v));
             }
+            if cpm.contains_key("preserve_thinking_signatures") {
+                let v = not_false(nc.get("preserve_thinking_signatures"));
+                set(&mut nc, "preserve_thinking_signatures", Value::Bool(v));
+            }
+            if cpm.contains_key("preserve_thinking_signatures_on_switch") {
+                let v = is_true(nc.get("preserve_thinking_signatures_on_switch"));
+                set(
+                    &mut nc,
+                    "preserve_thinking_signatures_on_switch",
+                    Value::Bool(v),
+                );
+            }
             if cpm.contains_key("materialize_remote_images")
                 || is_nullish(nc.get("materialize_remote_images"))
             {
@@ -1388,6 +1400,18 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "auto_compact_window", wv);
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
+    let preserve_sigs = not_false(out.get("preserve_thinking_signatures"));
+    set(
+        &mut out,
+        "preserve_thinking_signatures",
+        Value::Bool(preserve_sigs),
+    );
+    let preserve_sigs_on_switch = is_true(out.get("preserve_thinking_signatures_on_switch"));
+    set(
+        &mut out,
+        "preserve_thinking_signatures_on_switch",
+        Value::Bool(preserve_sigs_on_switch),
+    );
     let mib = config::normalize_prune_cache_mib(out.get("tool_result_prune_cache_mib"));
     let limits = config::min_max_tokens(out.get("min_max_tokens"));
     set(&mut out, "min_max_tokens", limits);
@@ -1863,6 +1887,84 @@ mod tests {
         assert_eq!(
             present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
             json!("coding-agent")
+        );
+        // Thinking signature defaults: inbound preserve = true, on-switch preserve = false.
+        let default_compat = present_compatibility(Some(&json!({})));
+        assert_eq!(default_compat["preserve_thinking_signatures"], json!(true));
+        assert_eq!(
+            default_compat["preserve_thinking_signatures_on_switch"],
+            json!(false)
+        );
+        assert_eq!(
+            present_compatibility(Some(&json!({
+                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures_on_switch": true
+            })))["preserve_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
+            present_compatibility(Some(&json!({
+                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures_on_switch": true
+            })))["preserve_thinking_signatures_on_switch"],
+            json!(true)
+        );
+
+        // GET view projects both effective booleans when omitted on disk.
+        let initial_view = rt.view().await;
+        assert_eq!(
+            initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
+            json!(true)
+        );
+        assert_eq!(
+            initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(false)
+        );
+
+        // Partial PUT persists each toggle independently and rejects non-boolean values with 400.
+        for bad_key in [
+            "preserve_thinking_signatures",
+            "preserve_thinking_signatures_on_switch",
+        ] {
+            for bad_val in [json!("true"), json!(1), Value::Null] {
+                let rej = rt
+                    .put(json!({ "compatibility": { (bad_key): bad_val } }))
+                    .await
+                    .unwrap_err();
+                assert_eq!(rej.status, 400, "{bad_key}={bad_val}");
+            }
+        }
+        let rec1 = rt
+            .put(json!({ "compatibility": { "preserve_thinking_signatures": false } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec1["compatibility"]["preserve_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
+            rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(false)
+        );
+        let rec2 = rt
+            .put(json!({ "compatibility": { "preserve_thinking_signatures_on_switch": true } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec2["compatibility"]["preserve_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
+            rec2["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(true)
+        );
+        assert_eq!(
+            rt.current()["compatibility"]["preserve_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
+            rt.current()["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(true)
         );
 
         // Name-only change is persisted and broadcast to the Gemini host for rolling prewarm.

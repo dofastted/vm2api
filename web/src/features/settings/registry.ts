@@ -22,6 +22,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { validTimezone } from '@/lib/timezone'
+import { sessionLimitMax } from './quota-values'
 
 export type VendorId = 'anthropic' | 'openai' | 'google'
 export type ScopeId = VendorId | 'system'
@@ -56,8 +57,8 @@ type RowBase = {
   path: string
   /** 一句话说明改了会怎样；名称能说清的不写。 */
   hint?: string
-  /** 上级开关的 path，关着时本项不可改。 */
-  needs?: string
+  /** 上级开关或选项的 path；数组表示任一开启/保留即可，全关时本项不可改。 */
+  needs?: string | readonly string[]
   /** 接口原始值与页面取值不同形时的互转。 */
   read?: (raw: unknown) => unknown
   write?: (value: unknown) => unknown
@@ -98,7 +99,10 @@ export type DurationRow = RowBase & {
 }
 export type ChoiceRow = RowBase & {
   t: 'choice'
-  options: readonly (readonly [value: string | number | null, label: string])[]
+  options: readonly (readonly [
+    value: string | number | boolean | null,
+    label: string,
+  ])[]
   /** 选中后显示的一句话。 */
   say?: Record<string, string>
 }
@@ -304,9 +308,10 @@ export function capacityRows(table: unknown, v: VendorId): CapacityTable {
 
 /** 与后端 capacity::validate 一致。 */
 function capacityRange(plan: string, field: string): [number, number] {
-  if (field === 'max_subagents_per_session' || field === 'sticky_overflow') {
-    return [0, 20]
+  if (field === 'sticky_overflow') {
+    return [0, sessionLimitMax(plan.startsWith(CAPACITY_PREFIX.openai))]
   }
+  if (field === 'max_subagents_per_session') return [0, 20]
   if (field === 'session_slots') return [1, 20]
   if (field === 'max_concurrency' && plan.startsWith('gemini_')) return [1, 64]
   return [1, 256]
@@ -491,13 +496,25 @@ function scheduler(v: VendorId): SettingPage {
     more: groups([
       G('账号', [
         S('快重置的账号先用', p('reset_priority')),
-        N('主会话上限', p('max_primary_sessions'), '个', 1, 20, {
-          empty: o ? '不限' : '按套餐',
-        }),
+        N(
+          '主会话上限',
+          p('max_primary_sessions'),
+          '个',
+          1,
+          sessionLimitMax(o),
+          {
+            empty: o ? '不限' : '按套餐',
+          }
+        ),
         !a &&
-          N('每会话子代理上限', p('max_subagents_per_session'), '个', 0, 20, {
-            empty: '不限',
-          }),
+          N(
+            '每会话子代理上限',
+            p('max_subagents_per_session'),
+            '个',
+            0,
+            sessionLimitMax(o),
+            { empty: '不限' }
+          ),
         o &&
           N('单账号并发上限', p('account_max_concurrency'), '个', 1, 1024, {
             empty: '不限',
@@ -696,10 +713,42 @@ function session(v: VendorId): SettingPage {
       ]),
       a &&
         G('思考签名', [
-          S('保留历史思考签名', 'compatibility.preserve_thinking_signatures'),
+          C(
+            '入站请求思考签名',
+            'compatibility.preserve_thinking_signatures',
+            [
+              [true, '不剥离'],
+              [false, '剥离'],
+            ],
+            {
+              read: (raw) => (raw == null ? true : raw),
+              say: {
+                true: '正常请求保留历史思考签名。',
+                false: '正常请求剥离历史思考签名。',
+              },
+            }
+          ),
+          C(
+            '切换槽位思考签名',
+            'compatibility.preserve_thinking_signatures_on_switch',
+            [
+              [true, '不剥离'],
+              [false, '剥离'],
+            ],
+            {
+              read: (raw) => (raw == null ? false : raw),
+              say: {
+                true: '切换槽位或换号时保留历史思考签名。',
+                false: '切换槽位或换号时剥离历史思考签名，避免跨账号报错。',
+              },
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
-            needs: 'compatibility.preserve_thinking_signatures',
-            hint: '清理出错的历史后重试一次。',
+            needs: [
+              'compatibility.preserve_thinking_signatures',
+              'compatibility.preserve_thinking_signatures_on_switch',
+            ],
+            hint: '保留签名触发上游报错时，清理出错的历史后重试一次。',
           }),
         ]),
       g &&
@@ -1035,6 +1084,20 @@ const ACCESS_OPENAI: SettingPage = {
       S('Codex 客户端', 'codex.clients.official_codex', allow),
       S('OpenAI 兼容客户端', 'codex.clients.openai_compatible', allow),
       S('Claude Code', 'codex.clients.claude_code', allow),
+    ]),
+    G('媒体', [
+      S('视频', 'codex.media.video', {
+        ...byCodex,
+        hint: '关闭后不能再上传和分析视频，正在上传的可以收尾。',
+      }),
+      S('语音通话', 'codex.media.live', {
+        ...byCodex,
+        hint: '关闭后不能再发起通话，进行中的可以继续和挂断。',
+      }),
+      S('Sound', 'codex.media.sound', {
+        ...byCodex,
+        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+      }),
     ]),
   ],
   more: [

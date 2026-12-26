@@ -722,6 +722,7 @@ impl FailoverRunner {
             native_redactor,
             mut anthropic_sanitizer_cfg,
             preserve_thinking_signatures,
+            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -1389,6 +1390,7 @@ impl FailoverRunner {
                         message,
                         intercept,
                         labels,
+                        block_details,
                     } => {
                         self.record_pre_dispatch_block_log(
                             &ctx,
@@ -1409,6 +1411,7 @@ impl FailoverRunner {
                                 total_hops as i32,
                                 labels.as_ref(),
                             )),
+                            block_details.as_ref(),
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
@@ -1568,6 +1571,7 @@ impl FailoverRunner {
                             &rendered,
                             Some(r#"{"kind":"block","by":"foreign_session"}"#),
                             Some((&logged_vm_id, &account_id, total_hops as i32, None)),
+                            None,
                         );
                         return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
@@ -1902,6 +1906,8 @@ impl FailoverRunner {
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
                     preserve_thinking_signatures && !thinking_sig_retried;
+                anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch =
+                    preserve_thinking_signatures_on_switch && !thinking_sig_retried;
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,
@@ -3629,26 +3635,19 @@ impl FailoverRunner {
                     } else {
                         None
                     };
-                    let failure_snapshot = || LastAttemptLogSnapshot {
-                        upstream_error_message: Some(raw_upstream_error_message),
-                        error_details: gem_error_details.clone(),
-                        ..make_post_dispatch_log_snap(
-                            Some(up_status.as_u16() as i32),
-                            extract_upstream_error_type(&err_text),
-                            class.refusal,
-                        )
-                    };
+                    let mut refusal_block_details: Option<String> = None;
 
-                    // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
-                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`),
-                    // and replace client-facing copy with the localized 400/refusal explanation.
+                    // Persist genuine upstream HTTP 400 policy refusals & blockable 400 session
+                    // cooldowns back into the Risk DB (`refusal_device_blocks` /
+                    // `refusal_session_blocks`), and replace client-facing copy with the localized
+                    // 400/refusal explanation. Non-400 statuses never ban sessions/devices.
                     let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
                         && matches!(
                             canonical.code.as_str(),
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
                     let mut replaced_with_400_copy = false;
-                    if matches!(up_status.as_u16(), 400 | 403 | 422)
+                    if up_status.as_u16() == 400
                         && !image_blocked
                         && !is_ctx_overflow
                         && !canonical.retryable
@@ -3766,18 +3765,57 @@ impl FailoverRunner {
                                             session_blocked,
                                             device_blocked,
                                         );
-                                    canonical.code = CompactString::const_new("refusal_guard");
-                                    canonical.message = gateway_risk::refusal_copy_for_protocol(
+                                    let final_msg = gateway_risk::refusal_copy_for_protocol(
                                         client_msg,
                                         inbound_proto.as_str(),
                                         &facts.requested_model,
                                     );
+                                    canonical.code = CompactString::const_new("refusal_guard");
+                                    canonical.message = if final_msg.trim().is_empty() {
+                                        "Request blocked by the refusal guard.".to_owned()
+                                    } else {
+                                        final_msg
+                                    };
                                     canonical.status = 400;
+                                    canonical.retryable = false;
                                     replaced_with_400_copy = true;
+                                    let ban_scope = if device_blocked {
+                                        "device"
+                                    } else if session_blocked {
+                                        "session"
+                                    } else {
+                                        "upstream"
+                                    };
+                                    let ban_key = recorded_ban.ban().map(|b| b.key.as_str());
+                                    refusal_block_details = Some(
+                                        json!({
+                                            "blocked_by": ban_scope,
+                                            "ban_scope": ban_scope,
+                                            "ban_key": ban_key,
+                                            "ban_reason": verdict.reason,
+                                            "category": verdict.category,
+                                            "is_policy_refusal": verdict.is_policy_refusal,
+                                            "upstream_status": 400,
+                                            "expires_at_ms": expires_at_ms,
+                                        })
+                                        .to_string(),
+                                    );
                                 }
                             }
                         }
                     }
+
+                    let failure_snapshot = || LastAttemptLogSnapshot {
+                        upstream_error_message: Some(raw_upstream_error_message),
+                        error_details: refusal_block_details
+                            .clone()
+                            .or_else(|| gem_error_details.clone()),
+                        ..make_post_dispatch_log_snap(
+                            Some(up_status.as_u16() as i32),
+                            extract_upstream_error_type(&err_text),
+                            class.refusal,
+                        )
+                    };
 
                     let non_2xx_quota_headers = if target_channel == TargetChannel::CodexOAuth {
                         codex_quota

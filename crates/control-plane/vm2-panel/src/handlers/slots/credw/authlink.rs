@@ -67,7 +67,7 @@ fn slice240(s: &str) -> String {
     vm2_oauth::js::slice_utf16(s, 240)
 }
 
-fn codex_err_response(e: super::port::CodexCredError) -> Response {
+pub(super) fn codex_err_response(e: super::port::CodexCredError) -> Response {
     if let Some(data) = e.data {
         return json(
             st(e.status),

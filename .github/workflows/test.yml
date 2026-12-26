@@ -36,7 +36,6 @@ jobs:
       # PR caches are scoped to one merge ref. Only seed them for workflow changes
       # so a rerun can measure warm caches without writing three copies per PR.
       rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
-      go_worker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go_worker == 'true' }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
       wrap_reader: ${{ inputs.full || steps.filter.outputs.wrap_reader == 'true' }}
@@ -89,9 +88,6 @@ jobs:
               - 'deploy/payload.json'
               - 'contracts/**'
               - 'tools/ci/**'
-              - '.github/workflows/test.yml'
-            go_worker:
-              - 'worker/**'
               - '.github/workflows/test.yml'
             web:
               - 'web/**'
@@ -248,6 +244,14 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+      redis-state:
+        image: redis:8-alpine
+        ports:
+          - 6380:6379
     steps:
       - *rust-checkout
       - *rust-merge
@@ -265,6 +269,16 @@ jobs:
           cargo test --workspace --locked --no-fail-fast
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+      # The step above has no Redis and skips ignored tests. This one adds them and
+      # repeats only the four fault cases, serially and with their passes counted.
+      - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
+          QUOTA_AFTER_WORKSPACE: '1'
+        run: bash tools/ci/quota-pg.sh
 
   rust-gateway:
     needs: changes
@@ -308,33 +322,6 @@ jobs:
         with:
           workspaces: .
       - run: cargo build --release --locked --bin kin-gateway --bin kin-proxy
-
-  go:
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.go_worker == 'true' || inputs.full) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: merge current base
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: worker/go.sum
-      - name: Go worker tests
-        if: needs.changes.outputs.go_worker == 'true' || inputs.full
-        run: (cd worker && go test -race ./...)
-      - name: Go formatting check
-        if: inputs.full
-        run: test -z "$(gofmt -l worker)" || { gofmt -l worker; exit 1; }
 
   web:
     needs: changes
@@ -397,7 +384,7 @@ jobs:
           fi
 
   ci:
-    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, go, web]
+    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, web]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -411,7 +398,6 @@ jobs:
           RUST_TEST_RESULT: ${{ needs.rust-test.result }}
           RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
-          GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
         run: |
           test "$CHANGES_RESULT" = success
@@ -423,7 +409,7 @@ jobs:
           for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
             test "$r" = "$expected"
           done
-          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$GO_RESULT" "$WEB_RESULT"; do
+          for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
 

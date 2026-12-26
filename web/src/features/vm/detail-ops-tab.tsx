@@ -67,7 +67,7 @@ export function KernelRepairChoices({
               value: 'keep',
               title: '保留原数据重建',
               detail:
-                '留下凭证、指纹和统计，只换 kernel、cli-node 与 kin-worker / kin-egress。',
+                '留下凭证、指纹和统计，只换 kernel、cli-node 与 kin-egress。',
             },
             {
               value: 'traits',

@@ -7,8 +7,8 @@
 //! 404 for the container). A failed destroy returns with the intent still `proven: false` (the host
 //! stays `sync_pending` and the next delete resumes it); an unconfirmed one fails with
 //! `crag_subscription_teardown_unconfirmed`; an error never reaches the release. Start-time reclaim
-//! takes a seat only from a slot whose stop is confirmed, and (deviation, DIFFERENCES.md) never treats
-//! a slot whose permit cannot be read as an orphan.
+//! and the release on a stop (`seats.rs`) take a seat only from a slot whose stop is confirmed, and
+//! (deviation, DIFFERENCES.md) never treat a slot whose permit cannot be read as an orphan.
 
 use super::files::MAX_DEFERRED_RELEASE_BYTES;
 use super::rights::{Confirmed, LocalRights, Previous};
@@ -871,6 +871,9 @@ impl HostSubscription {
         if outcome.is_err() && roster && !reissue && !committed {
             self.clear_roster_intent()?;
         }
+        if outcome.is_ok() {
+            self.forget_released(vm_id(vm));
+        }
         outcome
     }
 
@@ -1109,6 +1112,18 @@ impl HostSubscription {
     /// `teardown(vm, destroy)`: destroy a slot; when it holds a host-subscription seat, release
     /// that seat only after the destroy is confirmed.
     pub async fn teardown<D>(&self, vm: &Value, destroy: D) -> CragResult<TeardownResult>
+    where
+        D: FnOnce(bool) -> BoxFut<'static, CragResult<TeardownResult>> + Send,
+    {
+        let result = self.teardown_seat(vm, destroy).await;
+        if result.as_ref().is_ok_and(|r| r.ok) {
+            // A slot created later under the same id did not hold the seat.
+            self.forget_released(vm_id(vm));
+        }
+        result
+    }
+
+    async fn teardown_seat<D>(&self, vm: &Value, destroy: D) -> CragResult<TeardownResult>
     where
         D: FnOnce(bool) -> BoxFut<'static, CragResult<TeardownResult>> + Send,
     {

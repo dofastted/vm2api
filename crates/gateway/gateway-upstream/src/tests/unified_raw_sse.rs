@@ -506,14 +506,17 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
 }
 
 #[tokio::test]
-async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_threshold() {
-    // Below the distinct-session threshold: the risk store only bans the session.
+async fn mid_stream_reasoning_extraction_error_frame_does_not_record_ban_on_http_200() {
+    // HTTP 200 SSE streams (even with a mid-stream `event: error` refusal frame) must NOT
+    // record session/device bans or write to `refusal_guards`; only genuine upstream HTTP 400
+    // responses may ban a session.
     #[derive(Default)]
-    struct SessionBanGate {
-        device_trusted: Mutex<Vec<bool>>,
+    struct RecordingGate {
+        ban_calls: Mutex<Vec<u16>>,
+        remember_calls: Mutex<Vec<u16>>,
     }
     #[async_trait]
-    impl PreDispatchGate for SessionBanGate {
+    impl PreDispatchGate for RecordingGate {
         async fn evaluate(
             &self,
             _input: &PreDispatchInput<'_>,
@@ -524,27 +527,19 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
             &self,
             _principal: &gateway_store::RiskPrincipal,
             _request_id: &str,
-            _http_status: u16,
+            http_status: u16,
             _error_code: Option<&str>,
             _error_message: &str,
             _stop_reason: Option<&str>,
         ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
-            Ok(Some(gateway_store::BanRecord {
-                scope: CompactString::const_new("session"),
-                key: CompactString::const_new("sess-re"),
-                reason: "upstream:reasoning_extraction".to_owned(),
-                http_status: 400,
-                expires_at_ms: None,
-            }))
+            self.ban_calls.lock().unwrap().push(http_status);
+            Ok(None)
         }
         async fn remember_upstream_refusal_body(
             &self,
             input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
         ) -> Result<Option<String>, RiskError> {
-            self.device_trusted
-                .lock()
-                .unwrap()
-                .push(input.device_trusted);
+            self.remember_calls.lock().unwrap().push(input.http_status);
             Ok(None)
         }
     }
@@ -552,7 +547,7 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
     // `convert` drives the decoded stream task, otherwise the raw SSE one.
     for convert in [false, true] {
         let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
-        let gate = Arc::new(SessionBanGate::default());
+        let gate = Arc::new(RecordingGate::default());
         let (runner, ..) = raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
         let response = runner
             .execute_unified(keepalive_request(convert, true))
@@ -569,10 +564,13 @@ async fn mid_stream_reasoning_extraction_error_frame_keeps_the_device_ban_thresh
         tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
             .await
             .unwrap();
-        assert_eq!(
-            *gate.device_trusted.lock().unwrap(),
-            [false],
-            "convert={convert}: a session-scoped ban must not start a device cooldown"
+        assert!(
+            gate.ban_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not record any ban"
+        );
+        assert!(
+            gate.remember_calls.lock().unwrap().is_empty(),
+            "convert={convert}: HTTP 200 mid-stream error must not poison refusal_guards"
         );
         server.abort();
     }

@@ -557,6 +557,8 @@ async fn run_patch(
     } else {
         None
     };
+    let vendor = if is_codex { "openai" } else { "anthropic" };
+    let session_max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let checks: Vec<(bool, &Value, f64, f64, &str)> = vec![
         (
             has_conc && !next_conc.is_null(),
@@ -590,14 +592,14 @@ async fn run_patch(
             has_primary && !b["max_primary_sessions"].is_null(),
             b.get("max_primary_sessions").unwrap_or(&Value::Null),
             1.0,
-            20.0,
+            session_max,
             "max_primary_sessions",
         ),
         (
             has_sub && !b["max_subagents_per_session"].is_null(),
             b.get("max_subagents_per_session").unwrap_or(&Value::Null),
             0.0,
-            20.0,
+            session_max,
             "max_subagents_per_session",
         ),
         (

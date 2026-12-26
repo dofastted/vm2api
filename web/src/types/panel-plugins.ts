@@ -219,6 +219,8 @@ export type ClaudeTranslationConfig = {
   split_prompt: boolean
   /** Also translate Claude's replies back (the bilingual transcript's response side). */
   translate_replies: boolean
+  /** 仅正常结束且无工具调用时合译整轮正文。 */
+  final_only: boolean
   /** With a script-only mode, first translate the English reply into Simplified Chinese. */
   english_fallback: boolean
   prompt_window_ms: number

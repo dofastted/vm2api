@@ -64,6 +64,7 @@ COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
@@ -92,7 +93,6 @@ ENV HOST=0.0.0.0 \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \

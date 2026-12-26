@@ -56,8 +56,10 @@ if crag.exists():
         elf(crag / member, 183)
         subprocess.run([str(crag / member), '--version'], check=True, timeout=30)
 
-elf(root / 'image-bin' / 'kin-worker', 183, static=True)
-elf(root / 'cluster-bin-amd64' / 'kin-worker', 62, static=True)
+# The Go helpers are gone from the image.
+for retired in ('kin-worker', 'kin-slot-gate'):
+    for directory in ('image-bin', 'cluster-bin-amd64'):
+        assert not (root / directory / retired).exists(), directory + '/' + retired
 # The exit proxy under its old file name is the same native program as kin-proxy.
 assert (root / 'image-bin' / 'kin-egress').read_bytes() == (root / 'image-bin' / 'kin-proxy').read_bytes()
 assert not (root / 'cluster-bin-amd64' / 'kin-egress').exists()
@@ -143,7 +145,7 @@ try:
         assert db_info.get('engine') == 'postgres', f'expected postgres engine, got {db_info}'
         assert db_info.get('ok') is True, f'expected healthy postgres, got {db_info}'
         assert 'redis' in str(cache_info.get('mode') or '').lower(), f'expected redis cache mode, got {cache_info}'
-    for name in ('kin-worker', 'kin-egress', 'kin-proxy'):
+    for name in ('kin-egress', 'kin-proxy'):
         elf(root / 'bin' / name, 183, static=True)
         assert (root / 'bin' / name).read_bytes() == (root / 'image-bin' / name).read_bytes()
     elf(root / 'bin' / 'kin-gateway', 183)

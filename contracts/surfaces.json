@@ -1,13 +1,10 @@
 {
  "schema": 1,
- "doc": "Business surfaces of the Rust services, checked by tools/ci/check-surfaces.mjs. Every Rust crate under crates/<domain>/<crate>, every Go module (worker/), every file under scripts/ and tools/, every web feature under web/src/features/, every route group in contracts/routes.json and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing).",
+ "doc": "Business surfaces of the Rust services, checked by tools/ci/check-surfaces.mjs. Every Rust crate under crates/<domain>/<crate>, every file under scripts/ and tools/, every web feature under web/src/features/, every route group in contracts/routes.json and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under crates/; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing).",
  "shared_runtime": {
   "shared_schema_and_config": [
    "config/",
    "migrations/"
-  ],
-  "retained_go": [
-   "worker/"
   ],
   "rust_infra_crates": [
    "proxy-core",
@@ -37,35 +34,21 @@
    "scripts/panel-upgrade.sh"
   ],
   "repo_tooling_and_ci": [
+   "tools/bench/bench-20k/",
+   "tools/test/check-slot.sh",
+   "tools/ci/",
    "scripts/fetch-payload.mjs",
    "scripts/lib/",
-   "tools/bench/bench-20k/",
    "tools/bench/perf/pg-redis-inheritance/",
    "tools/bench/perf/replay-window/",
-   "tools/ci/",
-   "tools/dev/check-gofmt.mjs",
+   "tools/test/run-isolated-tests.mjs",
    "tools/dev/rust-cache-gc.sh",
-   "tools/dev/wt-gc.mjs",
-   "tools/dubias/LICENSE",
-   "tools/dubias/lmfpd/__init__.py",
-   "tools/dubias/lmfpd/_analysis.py",
-   "tools/dubias/lmfpd/_challenge.py",
-   "tools/dubias/lmfpd/_codec.py",
-   "tools/dubias/lmfpd/_context.py",
-   "tools/dubias/lmfpd/_features.py",
-   "tools/dubias/lmfpd/_ranker.py",
-   "tools/dubias/lmfpd/_rerank.py",
-   "tools/dubias/lmfpd/_sequence.py",
-   "tools/dubias/lmfpd/_types.py",
-   "tools/dubias/lmfpd/templates.json",
-   "tools/dubias/reference.json",
-   "tools/dubias/worker.py",
-   "tools/os-image/verify-os-image-secrets.mjs",
    "tools/spec/sync-agy-acp-spec.mjs",
    "tools/spec/sync-claude-code-spec.mjs",
-   "tools/test/check-slot.sh",
-   "tools/test/run-isolated-tests.mjs",
-   "tools/test/test-budgets.mjs"
+   "tools/test/test-budgets.mjs",
+   "tools/os-image/verify-os-image-secrets.mjs",
+   "tools/dev/wt-gc.mjs",
+   "tools/dubias/"
   ]
  },
  "surfaces": [

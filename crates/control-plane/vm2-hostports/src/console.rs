@@ -67,6 +67,13 @@ pub trait ConsoleSlot: Send + Sync {
     fn local_running<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, bool>;
     /// `stageBundledAuthClaude(projectRoot, vm)` → `Err((code, message))`.
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)>;
+    /// Zero-restart push of the verified CRAG v2 tree onto a remote slot's `/opt/kin-live`
+    /// bind mount when `assert_auth_login_ready` finds the bundled Claude binary missing.
+    /// Returns `Ok(true)` when a sync completed (caller will re-probe), `Ok(false)` when
+    /// unsupported or no package is staged.
+    fn push_remote_auth_cli<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
     /// `prepareClaudeClientCredentials(slotExec(projectRoot, vm))` → `{ ok, error? }`;
     /// `Err(())` = it threw.
     fn prepare_client_credentials<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<Value, ()>>;
@@ -101,6 +108,8 @@ pub struct DockerSlotConsole {
     /// `loginCommitDeadlineMs()` (read once; `KIN_LOGIN_COMMIT_DEADLINE_MS`).
     pub commit_deadline: Duration,
     sessions: Mutex<HashMap<String, Session>>,
+    /// Per-VM single-flight lock for zero-restart remote CRAG auth CLI self-heal pushes.
+    auth_push_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -122,7 +131,31 @@ impl DockerSlotConsole {
             env,
             commit_deadline,
             sessions: Mutex::new(HashMap::new()),
+            auth_push_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn auth_push_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.auth_push_locks.lock();
+        if locks.len() > 256 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn probe_auth_cli(
+        &self,
+        docker: &SlotDocker,
+        vm: &Value,
+        container: &str,
+        argv: &[String],
+    ) -> bool {
+        self.capture(docker, vm, container, argv, Duration::from_secs(30), 65_536)
+            .await
+            .is_ok_and(|r| r.exit_code == 0)
     }
 
     fn js(vm: &Value) -> JsValue {
@@ -211,17 +244,39 @@ impl DockerSlotConsole {
             .docker_for(vm)
             .await
             .map_err(|m| fail("docker_unavailable", &m))?;
-        let present = self
-            .capture(
-                &docker,
-                vm,
-                &container,
-                &argv,
-                Duration::from_secs(30),
-                65_536,
-            )
-            .await
-            .is_ok_and(|r| r.exit_code == 0);
+        let mut present = self.probe_auth_cli(&docker, vm, &container, &argv).await;
+        let remote_live_crag_prefix =
+            format!("{}/crag-v2/", vm2_slot::kernel_config::REMOTE_LIVE_DIR);
+        if !present
+            && self.slot.baked_kernel(vm)
+            && !self.slot.native(vm)
+            && bin.starts_with(&remote_live_crag_prefix)
+        {
+            let lock_key = s(vm, "id");
+            let lock_key = if lock_key.is_empty() {
+                container.as_str()
+            } else {
+                lock_key
+            };
+            let gate = self.auth_push_lock(lock_key);
+            let _guard = gate.lock().await;
+            present = self.probe_auth_cli(&docker, vm, &container, &argv).await;
+            if !present {
+                match self.slot.push_remote_auth_cli(vm).await {
+                    Ok(true) => {
+                        present = self.probe_auth_cli(&docker, vm, &container, &argv).await;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            vm = %lock_key,
+                            error = %err,
+                            "[slot-shell] remote CRAG auth CLI self-heal push failed"
+                        );
+                    }
+                }
+            }
+        }
         if !present {
             return Err(fail(
                 "claude_cli_missing",
@@ -763,5 +818,228 @@ mod tests {
             Some("/opt/kin/store/claude/current")
         );
         assert_eq!(res, Ok(()));
+    }
+
+    struct RemotePushSlot {
+        vm: Value,
+        env: SlotEnv,
+        push_calls: Arc<std::sync::atomic::AtomicUsize>,
+        present: Arc<std::sync::atomic::AtomicBool>,
+        push_result: Result<bool, String>,
+        reveal_on_push: bool,
+        delay: Duration,
+    }
+
+    impl ConsoleSlot for RemotePushSlot {
+        fn get(&self, _id: &str) -> Option<Value> {
+            Some(self.vm.clone())
+        }
+        fn exec_user(&self, vm: &Value) -> String {
+            crate::slothost::exec_user(vm, &self.env)
+        }
+        fn cli_bin(&self, vm: &Value) -> String {
+            crate::slothost::active_crag_claude_bin(
+                "",
+                vm,
+                crate::host::node_id(vm).is_some(),
+                crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+                "x64",
+                &self.env,
+            )
+        }
+        fn local_running<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn stage_auth_claude(&self, _vm: &Value) -> Result<(), (String, String)> {
+            Ok(())
+        }
+        fn push_remote_auth_cli<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Result<bool, String>> {
+            Box::pin(async move {
+                self.push_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                if self.reveal_on_push {
+                    self.present
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.push_result.clone()
+            })
+        }
+        fn prepare_client_credentials<'a>(
+            &'a self,
+            _vm: &'a Value,
+        ) -> BoxFut<'a, Result<Value, ()>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn import_oauth<'a>(
+            &'a self,
+            _vm_id: &'a str,
+            _existing: &'a Value,
+            _oauth: Value,
+            _actor: &'a str,
+        ) -> BoxFut<'a, Result<Value, (Option<String>, String)>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn now_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn check_claude_self_heals_remote_docker_missing_cli_and_dedupes_concurrent_pushes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-rheal-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = Arc::new(AtomicBool::new(false));
+        let present_docker = present.clone();
+        let want = format!(
+            "/opt/kin-live/crag-v2/claude-code-{}/claude",
+            crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION
+        );
+        let want_c = want.clone();
+        let docker = start_mock_docker(&dir.join("docker.sock"), move |cmd, _| {
+            let ok = cmd.last().map(String::as_str) == Some(want_c.as_str())
+                && present_docker.load(Ordering::SeqCst);
+            (if ok { 0 } else { 1 }, String::new(), String::new())
+        });
+        let push_calls = Arc::new(AtomicUsize::new(0));
+        let vm = json!({
+            "id": "vm-remote-heal",
+            "node_id": "node-1",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker", "user": "10010:987" },
+        });
+        let console = Arc::new(DockerSlotConsole::new(
+            Arc::new(RemotePushSlot {
+                vm,
+                env: SlotEnv::empty(),
+                push_calls: push_calls.clone(),
+                present: present.clone(),
+                push_result: Ok(true),
+                reveal_on_push: true,
+                delay: Duration::from_millis(60),
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        ));
+
+        let (r1, r2) = tokio::join!(
+            console.check_claude("vm-remote-heal"),
+            console.check_claude("vm-remote-heal")
+        );
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(()));
+        assert_eq!(
+            push_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent check_claude calls on the same remote slot must push only once"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_claude_fails_closed_when_remote_docker_push_fails_or_binary_stays_missing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for (tag, push_result) in [
+            ("push-err", Err("ssh unreachable".to_owned())),
+            ("push-ok-still-missing", Ok(true)),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "vm2-hostports-console-{tag}-{}-{}",
+                std::process::id(),
+                vm2_slot::slot_agent::new_request_id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let docker = start_mock_docker(&dir.join("docker.sock"), |_, _| {
+                (1, String::new(), String::new())
+            });
+            let push_calls = Arc::new(AtomicUsize::new(0));
+            let vm = json!({
+                "id": "vm-remote-fail",
+                "node_id": "node-1",
+                "kernel": "ubuntu-24.04",
+                "runtime_type": "docker",
+                "runtime": { "type": "docker", "user": "10011:987" },
+            });
+            let console = DockerSlotConsole::new(
+                Arc::new(RemotePushSlot {
+                    vm,
+                    env: SlotEnv::empty(),
+                    push_calls: push_calls.clone(),
+                    present: Arc::new(AtomicBool::new(false)),
+                    push_result,
+                    reveal_on_push: false,
+                    delay: Duration::ZERO,
+                }),
+                docker.docker_hosts(),
+                SlotEnv::empty(),
+            );
+            let err = console
+                .check_claude("vm-remote-fail")
+                .await
+                .expect_err("missing remote binary must fail closed");
+            drop(docker);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(err.0, "claude_cli_missing", "case {tag}: {err:?}");
+            assert_eq!(push_calls.load(Ordering::SeqCst), 1, "case {tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_claude_does_not_push_for_remote_custom_os_kvm_shared_store() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-rkvm-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = start_mock_docker(&dir.join("docker.sock"), |_, _| {
+            (1, String::new(), String::new())
+        });
+        let push_calls = Arc::new(AtomicUsize::new(0));
+        let vm = json!({
+            "id": "vm-remote-kvm",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "kvm",
+            "runtime": { "type": "kvm", "user": "10012:987" },
+        });
+        let console = DockerSlotConsole::new(
+            Arc::new(RemotePushSlot {
+                vm,
+                env: SlotEnv::empty(),
+                push_calls: push_calls.clone(),
+                present: Arc::new(AtomicBool::new(false)),
+                push_result: Ok(true),
+                reveal_on_push: true,
+                delay: Duration::ZERO,
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        );
+        let err = console
+            .check_claude("vm-remote-kvm")
+            .await
+            .expect_err("missing shared-store binary on remote KVM must fail closed");
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.0, "claude_cli_missing");
+        assert_eq!(
+            push_calls.load(Ordering::SeqCst),
+            0,
+            "remote custom-OS KVM shared-store path must not trigger slot-bin push"
+        );
     }
 }

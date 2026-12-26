@@ -309,6 +309,25 @@ pub trait SlotCredRuntime: Send + Sync {
         ))
     }
 
+    /// Accounts recognized in `files: [{ name, text }]`, without tokens. Read-only.
+    async fn codex_batch_preview(&self, _body: &Value) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
+    /// `{ max, available, message }`: Codex slots this node can still take, on the given exit
+    /// row or on any auto-allocated one.
+    async fn codex_batch_capacity(&self, _proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex OAuth runtime not configured",
+        ))
+    }
+
     /// `exchangeCodexAuthCode` + `commitImportedCodexVm` → response `data` payload.
     async fn codex_exchange_auth_code(
         &self,

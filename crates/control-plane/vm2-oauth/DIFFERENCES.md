@@ -7,11 +7,11 @@ Node 路径都指线上同版 `src/lib/`。
 
 | # | Node（文件:行） | Node 行为 | Rust 行为 | 理由 / 测试 |
 |---|---|---|---|---|
-| 1 | transport/slot-oauth.mjs:379-382 | `--attempt-guard` 被旧 kin-worker 拒（invalid_arguments）后，**不带该参数再跑一次 refresh**（无 journal 保护） | 不回落；返回 `worker_upgrade_required`（`attempt_guard:false`），只起 1 个进程；vm.json 记 `refresh_error=worker_upgrade_required`，巡检用 guard-probe 等升级后自动解除 | 旧 worker 丢答复时会重发同一个 RT 而吊销账号。golden `refresh_old_worker`、`old_worker_is_never_run_without_attempt_guard` |
-| 2 | oauth-credentials.mjs:121-194（进程内 Promise 链） | 同槽串行只在本进程内；Redis 锁生产不用 | 另加跨进程宿主锁 `data/run/oauth-refresh/<槽>.lock`（flock），可选 PG 咨询锁（`OauthStore`，vm2-store 接入前为空实现）；锁内重读凭据，已轮换/未到期就不起进程 | 蓝绿重叠时第二个 vm2d 不会再起 kin-worker。`two_processes_start_one_refresh`；对照组 `control_without_shared_host_lock_double_refreshes` 证明测试有效 |
-| 3 | （无） | 启动不看 `.refresh-attempt` | 启动自检：在 Go 的 `credentials.json.lock` 下读 journal，若记的是当前 RT（或文件写坏）就挂起该槽刷新并上报，直到重新授权换了 RT 自动解除；只读不删（删 journal 仍归 Go） | 设计 §4.3。`unresolved_journal_blocks_refresh_until_reimport` |
+| 1 | transport/slot-oauth.mjs:379-382 | 旧程序拒绝 `--attempt-guard` 时再次执行刷新 | 进程内刷新始终维护日志，guard-probe 直接返回 true，巡检可解除旧的 `worker_upgrade_required` | `guard_probe_needs_neither_executable_nor_config` |
+| 2 | oauth-credentials.mjs:121-194（进程内 Promise 链） | 同槽串行只在本进程内；Redis 锁生产不用 | 另加跨进程宿主锁 `data/run/oauth-refresh/<槽>.lock`（flock），可选 PG 咨询锁（`OauthStore`，vm2-store 接入前为空实现）；锁内重读凭据，已轮换/未到期就跳过刷新 | 蓝绿重叠时第二个 vm2d 会复用新凭据。`two_processes_start_one_refresh`；对照组 `control_without_shared_host_lock_double_refreshes` 证明测试有效 |
+| 3 | （无） | 启动不看 `.refresh-attempt` | 启动自检：在与 Go 共用的 `credentials.json.lock` 下读 journal，若记的是当前 RT（或文件写坏）就挂起该槽刷新并上报，直到重新授权换了 RT 自动解除；过期日志由下一次刷新在文件锁内清除 | 设计 §4.3。`unresolved_journal_blocks_refresh_until_reimport` |
 | 4 | oauth-credentials.mjs:1055 / go-worker-client.mjs `importWorkerCredential` | 导入只持进程内锁 | 导入还持宿主锁 + Go 的 `credentials.json.lock` | 防止另一进程正在刷新旧号，刷新结果在导入之后落盘把新导入的号盖掉 |
-| 5 | （调用方取消） | Node 调用方放弃等待时子进程照跑 | 锁内刷新放进独立任务（tokio::spawn），调用方断开/超时不会杀掉进行中的 kin-worker | Rust 的 future 被丢弃会连带 kill 子进程；在拿到新 RT 与落盘之间被杀就丢号。`dropped_caller_does_not_kill_refresh_in_flight` |
+| 5 | （调用方取消） | Node 调用方放弃等待时子进程照跑 | 锁内刷新放进独立任务（tokio::spawn），调用方断开后完成落盘 | `cancelled_leader_finishes_once_and_follower_uses_rotation_then_forced_refresh_runs` |
 | 6 | （锁等待超时） | — | 拿不到锁 → `oauth_refresh_lock_busy`，消息含 temporarily，被分类为 retryable，不写 vm.json、不起进程 | 本地锁忙不是凭据结论，不能把槽判死。`busy_host_lock_is_retryable_and_not_a_verdict` |
 
 ## 二、其它行为差异
@@ -25,7 +25,7 @@ Node 路径都指线上同版 `src/lib/`。
 | 11 | credential-refresh-monitor.mjs | 没有外层等待上限 | 每槽等待上限 180 s（只是不再等，刷新任务照跑完） | 防巡检被异常挂死 |
 | 12 | credential-refresh-monitor.mjs:61、oauth-credentials.mjs 各处 `isCodexVm` | Codex 槽排除 | Codex 全删，provider 只按 `platform/family === 'openai'` 判 | 用户决定 |
 | 13 | oauth-credentials.mjs:822 `resolveCredentialPublicMachineProfile`、:1343 `ensureVmSlotMachineProfile` | 内部读 CRAG manifest、生成机器画像 | 作为输入/钩子（`MachineProfileSource`、`PersistOptions.machine_profile`），由 vm2-slot（S2）提供 | 归属 S2；golden 比较时去掉 `machine_profile/timezone/locale/fingerprint` |
-| 15 | oauth-identity.mjs:189 `fetchOauthBootstrapAccount`（被 :214 `enrichOauthIdentity`、panel-routes.mjs:10087 调用） | 导入时身份不全，Node 自己带 access token 经出口 GET `api.anthropic.com/api/claude_cli/bootstrap` 补 email/account/org | 改为 `kin-worker oauth profile`（GET `/api/oauth/profile`，Go Chrome TLS、走槽出口）：token 写进 `data/run/tmp/kin-panel-identity-<槽>-<uuid>/credentials.json`（0600，只含 accessToken/type/authScheme），`--config` 与 Node 的 profile 调用相同仅 `credential_path` 指向它，用完删；返回体仍经同一个 `flattenOauthIdentity`/`applyOauthIdentity` 合并；Console Key 不送 | 主会话 12-10 决定：vm2-oauth 不带 HTTP 客户端。golden `identity_fill_via_kin_worker_profile`：同一上游返回体下合并结果与 Node 逐字段相同、只在 Node 会去取时才调用 |
+| 15 | oauth-identity.mjs:189 `fetchOauthBootstrapAccount` | 导入时补全身份 | 当前导入路径沿用导入凭据提供的身份字段，刷新成功后可通过 profile 更新订阅信息 | 已移除无调用方的临时凭据探测函数 |
 | 14 | oauth-auth-url.mjs `exchangeAuthCode` 等 | `prepareSlotOAuth`（选控制面/槽内、解析出口）在本模块 | 作为输入 `AuthContext`（Controller{proxy_url} / Guest{…}），槽内执行走 `GuestExec` trait | 归属 vm2-slot；golden 校验了两条路径的 stdin/env/超时 |
 
 ## 三、未移植（留给后续或其它包）

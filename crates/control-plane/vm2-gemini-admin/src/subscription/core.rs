@@ -1383,6 +1383,42 @@ impl GeminiCragSubscription {
         Ok(self.format_status(Some(&host), Some(&authority), local.as_ref(), None, None))
     }
 
+    /// Fetch the host's rights from the Authority and store them. `Ok` only when the Authority
+    /// answered and this host holds its active rights: `status(true)` also answers when it did
+    /// not, from what is stored here.
+    pub async fn sync_credit(&self) -> GResult<()> {
+        let authority = self.ensure_package_authority().await?;
+        let _g = self.lock()?;
+        let synced = self.sync_locked(&authority).await?;
+        if let Some(recovery) = synced.credential_recovery {
+            let mut e = gfail("auth_forbidden", 403);
+            e.recovery = Some(recovery);
+            return Err(e);
+        }
+        if synced.remote.is_none() {
+            return Err(gfail(
+                if synced.local.is_some() {
+                    "gemini_subscription_authority_unavailable"
+                } else {
+                    "gemini_subscription_not_active"
+                },
+                503,
+            ));
+        }
+        if self.has_sync_marker() {
+            return Err(gfail("gemini_subscription_sync_pending", 409));
+        }
+        let now = self.now_s();
+        if !synced
+            .local
+            .is_some_and(|l| (l.claims.issued_at..l.claims.expires_at).contains(&now))
+        {
+            return Err(gfail("gemini_subscription_not_active", 409));
+        }
+        self.auto_bind_backoff.lock().clear();
+        Ok(())
+    }
+
     /// `redeem(redemptionCode)`.
     pub async fn redeem(&self, code: Option<&Value>) -> GResult<Value> {
         let code = code
@@ -1821,7 +1857,31 @@ impl GeminiCragSubscription {
         ]))
     }
 
-    /// `reconcileEnvironmentSeats(environments, { payloadMode })` -> bound ids.
+    /// The background half of [`Self::reconcile_environment_seats`]: seats for the bound Google
+    /// OAuth environments that lack one, without anyone opening the environment list.
+    pub async fn reconcile_seats(&self) -> GResult<Vec<String>> {
+        if !self.can_auto_bind_local() {
+            return Ok(Vec::new());
+        }
+        let view = self.host.call("list", Value::Object(Map::new())).await?;
+        if view.get("payload_mode").and_then(Value::as_str) != Some("crag_subscription") {
+            return Ok(Vec::new());
+        }
+        let envs: Vec<Value> = view
+            .get("environments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.get("auth_state").and_then(Value::as_str) == Some("authorized"))
+            .cloned()
+            .collect();
+        Ok(self
+            .reconcile_environment_seats(&envs, Some("crag_subscription"))
+            .await)
+    }
+
+    /// `reconcileEnvironmentSeats(environments, { payloadMode })` -> bound ids. The environment
+    /// connected first is served first: the seats may not be enough for all.
     pub async fn reconcile_environment_seats(
         &self,
         envs: &[Value],
@@ -1838,11 +1898,17 @@ impl GeminiCragSubscription {
         if envs.is_empty() || !self.can_auto_bind_local() {
             return Vec::new();
         }
+        let mut waiting: Vec<&Value> = envs
+            .iter()
+            .filter(|env| Self::needs_auto_seat_bind(env, payload_mode))
+            .collect();
+        waiting.sort_by_key(|env| {
+            let at = |k: &str| env.get(k).and_then(Value::as_str).unwrap_or("");
+            // ISO timestamps of one writer sort as text; an unknown one goes last.
+            (at("created_at").is_empty(), at("created_at"), at("id"))
+        });
         let mut bound = Vec::new();
-        for env in envs {
-            if !Self::needs_auto_seat_bind(env, payload_mode) {
-                continue;
-            }
+        for env in waiting {
             let id = env["id"].as_str().unwrap_or("").to_owned();
             let outcome = self
                 .ensure_environment_seat(&id, Some(env), payload_mode)
@@ -2469,6 +2535,11 @@ impl crate::background::SubscriptionMaintenance for GeminiCragSubscription {
     }
     async fn refresh_expired_entitlement(&self) -> Result<(), PanelError> {
         GeminiCragSubscription::refresh_expired_entitlement(self)
+            .await
+            .map(|_| ())
+    }
+    async fn reconcile_seats(&self) -> Result<(), PanelError> {
+        GeminiCragSubscription::reconcile_seats(self)
             .await
             .map(|_| ())
     }

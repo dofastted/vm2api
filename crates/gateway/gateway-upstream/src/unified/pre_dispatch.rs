@@ -1646,6 +1646,12 @@ impl FailoverRunner {
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
             let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            let admission_details = serde_json::json!({
+                "blocked_by": "admission",
+                "ban_scope": "request",
+                "ban_reason": code.as_str(),
+                "model": pre_input.model.as_str(),
+            });
             self.record_pre_dispatch_block_log(
                 ctx,
                 facts,
@@ -1660,6 +1666,7 @@ impl FailoverRunner {
                 &rendered,
                 None,
                 None,
+                Some(&admission_details),
             );
             return PreDispatchGateOutcome::ShortCircuit(UnifiedExecutionOutcome::Immediate(
                 rendered,
@@ -1776,6 +1783,7 @@ impl FailoverRunner {
                 message,
                 intercept: outcome.intercept,
                 labels: outcome.block_labels,
+                block_details: outcome.block_details,
             },
         })
     }
@@ -1812,6 +1820,8 @@ impl FailoverRunner {
         let anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
         let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
+        let preserve_thinking_signatures_on_switch =
+            anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -2022,6 +2032,7 @@ impl FailoverRunner {
             native_redactor,
             anthropic_sanitizer_cfg,
             preserve_thinking_signatures,
+            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -2092,6 +2103,8 @@ pub(super) enum SelectedAccountVerdict {
         intercept: Option<String>,
         /// `via` / `final_state` of the usage row when the gate names them.
         labels: Option<gateway_risk::BlockLabels>,
+        /// Structured metadata explaining specifically what was blocked.
+        block_details: Option<Value>,
     },
     TimedOut,
 }
@@ -2150,11 +2163,20 @@ fn render_risk_block(
     code: &CompactString,
     message: &str,
 ) -> RenderedClientResponse {
+    let effective_message = if message.trim().is_empty() {
+        if code.as_str() == "refusal_guard" {
+            "Request blocked by the refusal guard.".to_owned()
+        } else {
+            format!("Request blocked by gateway policy ({code}).")
+        }
+    } else {
+        message.to_owned()
+    };
     let mut rendered = write_error_as(
         proto,
         &CanonicalStreamError {
             code: code.clone(),
-            message: message.to_owned(),
+            message: effective_message,
             status: http_status,
             retryable: false,
             is_context_length_exceeded: false,
@@ -2238,6 +2260,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) native_redactor: NativeRedactor,
     pub(super) anthropic_sanitizer_cfg: AnthropicSanitizerConfig,
     pub(super) preserve_thinking_signatures: bool,
+    pub(super) preserve_thinking_signatures_on_switch: bool,
     pub(super) gemini_waf_cfg: GeminiWafConfig,
     pub(super) official_cc_passthrough_enabled: bool,
     pub(super) global_persona_preset: Option<String>,

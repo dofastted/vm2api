@@ -94,15 +94,17 @@ if [[ ${1:-} == --dual || ${1:-} == --dual-compare || ${1:-} == --dual-ingress |
       sha256sum "$bin" >"$out/versions.log"
       case ${DISPATCH_MATCH:-live} in
         live|flex) overflow=live_overflow_before_eof ;;
-        last)
+        last|queue)
           overflow=last_grant_before_eof
           KIN_EXECUTION_MATCH=off timeout 60s "$bin" --exact "$test_path::dual::$overflow" --ignored --nocapture >"$out/$overflow-off.log" 2>&1
           grep -q 'test result: ok. 1 passed' "$out/$overflow-off.log"
           ;;
-        *) echo 'expected live, flex or last' >&2; exit 2 ;;
+        *) echo 'expected live, flex, last or queue' >&2; exit 2 ;;
       esac
       export KIN_EXECUTION_MATCH=${DISPATCH_MATCH:-live}
-      for name in "$overflow" repeated_caller_id; do
+      cases=("$overflow" repeated_caller_id)
+      if [[ $KIN_EXECUTION_MATCH == queue ]]; then cases+=(saturated_board_serves_one_line_across_gateways); fi
+      for name in "${cases[@]}"; do
         timeout 60s "$bin" --exact "$test_path::dual::$name" --ignored --nocapture >"$out/$name.log" 2>&1
         grep -q 'test result: ok. 1 passed' "$out/$name.log"
       done

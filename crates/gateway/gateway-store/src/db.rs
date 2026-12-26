@@ -635,6 +635,11 @@ pub(crate) mod test_pg {
 
     pub(crate) use super::test_pg_url;
 
+    /// The ignored cases which start processes only accept a local PG.
+    pub(crate) fn is_loopback(url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"))
+    }
+
     pub(crate) fn with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };
         format!("{base_url}{sep}options=-csearch_path%3D{schema}")

@@ -161,6 +161,11 @@ impl<S: Subscriber> Layer<S> for Probe {
         };
         let mut f = Fields::default();
         e.record(&mut f);
+        // Batch, lease and commit events carry other identities. They are not
+        // phases of one request, and would all collide on the empty ID.
+        if f.request_id.is_empty() {
+            return;
+        }
         self.mark(std::mem::take(&mut f.request_id), phase, now, f);
     }
 }
@@ -218,6 +223,7 @@ async fn upstream(pg: &TestPg, probe: Probe) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
 }
 
+#[track_caller]
 fn us(t: Instant, start: Instant) -> u64 {
     t.checked_duration_since(start).unwrap().as_micros() as u64
 }
@@ -290,7 +296,7 @@ async fn one(
         // A local pool rejection has no upstream body and will never signal EOF.
         // Do not infer a refund from an ambiguous timeout or transport error.
         let rejected =
-            status == StatusCode::SERVICE_UNAVAILABLE && text.contains("pool_exhausted") && {
+            status == StatusCode::TOO_MANY_REQUESTS && text.contains("pool_overloaded") && {
                 let timelines = probe.0.lock();
                 timelines
                     .get(&ingress_id)

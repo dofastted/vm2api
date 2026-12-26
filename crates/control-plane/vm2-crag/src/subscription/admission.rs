@@ -207,6 +207,12 @@ impl HostSubscription {
         Ok(confirmed)
     }
 
+    /// A slot that gave its seat back by stopping takes one again when it is started, whoever
+    /// starts it: `code` (its license check) is one a new seat repairs.
+    pub fn rebinds_on_start(&self, id: &str, code: &str) -> bool {
+        REBINDABLE.contains(&code) && self.released_by_stop(id)
+    }
+
     fn deny_runtime_license(lic: &crate::license::LicenseView) -> Value {
         json!({ "ok": false, "status": 403, "code": lic.code(), "error": lic.message() })
     }
@@ -214,6 +220,9 @@ impl HostSubscription {
     /// `withRuntimeAdmission(vm, { install, bindSubscription }, start)`: start a host-bound CRAG
     /// slot only while the running seats stay within the signed limit; reserve the seat for the
     /// duration of `start`.
+    ///
+    /// A slot whose seat was released when it stopped takes a free seat again as if
+    /// `bind_subscription` were set.
     ///
     /// Includes `withCragRuntimeAdmission`'s re-entry rule (slot-runtime-admission.mjs:14-29):
     /// a call made from inside an admitted `start` of the same subscription and the same slot
@@ -247,7 +256,10 @@ impl HostSubscription {
             return self.admitted_start(&id, start).await;
         }
         let rebind = |c: Option<&str>| c.is_some_and(|c| REBINDABLE.contains(&c));
-        if !lic.valid() && !((bind_subscription || install) && rebind(lic.code())) {
+        let rebinds = lic
+            .code()
+            .is_some_and(|c| !lic.valid() && self.rebinds_on_start(&id, c));
+        if !lic.valid() && !rebinds && !((bind_subscription || install) && rebind(lic.code())) {
             return Self::deny_runtime_license(&lic);
         }
         {
@@ -348,6 +360,11 @@ impl HostSubscription {
     ) -> CragResult<Option<Value>> {
         let rights = self.read_local_rights()?;
         let checked = self.license.get_license(vm, prefer);
+        // Read after the license: a stop may have released the seat since the caller looked.
+        let bind_subscription = bind_subscription
+            || checked
+                .code()
+                .is_some_and(|c| !checked.valid() && self.rebinds_on_start(vm_id(vm), c));
         let needs_binding =
             REBINDABLE.contains(&checked.code().unwrap_or("")) && (bind_subscription || install);
         if !checked.valid() && !needs_binding {

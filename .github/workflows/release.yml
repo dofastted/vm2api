@@ -51,7 +51,7 @@ jobs:
       - name: stage pinned payload
         run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-          # Every amd64 asset, Go helpers included, is the pinned production build.
+          # Every amd64 asset is the pinned production build.
           node scripts/fetch-payload.mjs --crag-arch all
           node scripts/fetch-payload.mjs --crag-arch all --stage dist
       - uses: actions/upload-artifact@v7
@@ -183,7 +183,7 @@ jobs:
           mkdir -p dist-arm64
           cid=$(docker create --platform linux/arm64 "${{ steps.meta.outputs.image }}")
           trap 'docker rm "$cid" >/dev/null' EXIT
-          for name in kin-worker kin-proxy; do
+          for name in kin-proxy; do
             docker cp "$cid:/opt/vm2api/image-bin/$name" "dist-arm64/$name-linux-arm64"
           done
           python3 - dist-arm64/*-linux-arm64 <<'PY'
@@ -226,7 +226,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist-arm64/kin-worker-linux-arm64 dist-arm64/kin-proxy-linux-arm64 --clobber
+        run: gh release upload "${GITHUB_REF_NAME}" dist-arm64/kin-proxy-linux-arm64 --clobber
 
   manifest:
     runs-on: ubuntu-latest

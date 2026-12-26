@@ -51,7 +51,7 @@ use super::{
 };
 
 /// `KEEP_HOME` (vm-recreate.mjs:44).
-pub const KEEP_HOME: [&str; 15] = [
+pub const KEEP_HOME: [&str; 16] = [
     "cli-home/.claude.json",
     "cli-home/.claude/.claude.json",
     "cli-home/.claude/settings.json",
@@ -64,6 +64,7 @@ pub const KEEP_HOME: [&str; 15] = [
     "cli-home/.claude/.credentials.json",
     "cli-home/.codex/auth.json",
     "codex-credentials.json",
+    crate::siwc::CREDENTIAL_FILE,
     "run/codex-installation-id",
     "machine-id",
     "kvm/fingerprint",

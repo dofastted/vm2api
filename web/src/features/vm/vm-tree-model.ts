@@ -6,7 +6,7 @@ import { groupSlots, type SlotGroup } from './vm-brief-model'
 import { PLATFORM_LABELS, VM_PLATFORMS } from './vm-platform'
 import { moveCol } from './vm-table-columns'
 
-/** 列表页的两套主题：默认的列表，和按机器或厂牌展开的方格树。 */
+/** 列表页的两套主题：默认的列表，和按机器、厂牌或分组池展开的方格树。 */
 export const VM_THEMES = [
   ['list', '列表'],
   ['tree', '方格树'],
@@ -16,8 +16,18 @@ export type VmTheme = (typeof VM_THEMES)[number][0]
 export const TREE_GROUPS = [
   ['node', '按机器'],
   ['platform', '按厂牌'],
+  ['pool', '按分组池'],
 ] as const
 export type TreeGroupBy = (typeof TREE_GROUPS)[number][0]
+
+export function visibleTreeGroup(
+  preferred: TreeGroupBy,
+  revealNode: boolean,
+  poolsReady: boolean
+): TreeGroupBy {
+  if (!revealNode || (preferred === 'pool' && !poolsReady)) return 'platform'
+  return preferred
+}
 
 /** 主题和方格树的个人偏好，刷新、新开标签页都沿用。 */
 export type TreePrefs = {
@@ -58,7 +68,7 @@ export function parseTreePrefs(raw: string | null): TreePrefs {
   const order = strings(o.order)
   return {
     theme: o.theme === 'tree' ? 'tree' : 'list',
-    groupBy: o.groupBy === 'platform' ? 'platform' : 'node',
+    groupBy: TREE_GROUPS.find(([key]) => key === o.groupBy)?.[0] ?? 'node',
     manual: o.manual === true && order.length > 0,
     order,
     branches: strings(o.branches),
@@ -98,28 +108,57 @@ export function useTreePrefs() {
 export type TreeBranch = {
   key: string
   label: string
-  /** 名称之外还要写的机器 ID。 */
+  /** 机器 ID 或分组池状态。 */
   hint: string | null
   vms: Vm[]
   groups: SlotGroup[]
+}
+
+/** 多池账号有多个详情按钮。优先回到点击处，原按钮已卸载时才找首个可见副本。 */
+export function rememberTreeTrigger(button: HTMLElement | null) {
+  document.querySelector('[data-vm-origin]')?.removeAttribute('data-vm-origin')
+  button?.setAttribute('data-vm-origin', '')
+}
+
+export function vmOpenButton(id: string) {
+  const selector = `[data-vm-open="${CSS.escape(id)}"]`
+  return (
+    document.querySelector<HTMLElement>(`${selector}[data-vm-origin]`) ??
+    document.querySelector<HTMLElement>(selector)
+  )
 }
 
 /** 状态组的键，收起和拖动范围都用它。 */
 export const groupKey = (branch: TreeBranch, group: SlotGroup) =>
   `${branch.key}/${group.state}`
 
-function branchOf(vm: Vm, by: TreeGroupBy) {
+function branchesOf(vm: Vm, by: TreeGroupBy) {
+  if (by === 'pool') {
+    if (!vm.pools?.length)
+      return [{ key: 'pool:', label: '未分组', hint: null }]
+    // 同一账号可加入多个池；按池 ID 去重，不按可能重名的显示名合并。
+    const pools = new Map(vm.pools.map((pool) => [pool.id, pool]))
+    return [...pools.values()].map((pool) => ({
+      key: `pool:${pool.id}`,
+      label: pool.name || pool.id,
+      hint: pool.enabled === false ? '已停用' : null,
+    }))
+  }
   if (by === 'platform') {
     const platform = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
-    return {
-      key: `platform:${platform}`,
-      label: PLATFORM_LABELS[platform],
-      hint: null,
-    }
+    return [
+      {
+        key: `platform:${platform}`,
+        label: PLATFORM_LABELS[platform],
+        hint: null,
+      },
+    ]
   }
   const id = vm.node_id || ''
   const name = id ? vm.node_name || id : '本机'
-  return { key: `node:${id}`, label: name, hint: id && id !== name ? id : null }
+  return [
+    { key: `node:${id}`, label: name, hint: id && id !== name ? id : null },
+  ]
 }
 
 /** 按存下的顺序排；没存过的排在后面，保持原来的先后。 */
@@ -135,7 +174,7 @@ function byStored<T>(
 }
 
 /**
- * 分支（机器或厂牌）→ 状态 → 方格。`vms` 已经筛选、排序好；状态组的先后和简明列表
+ * 分支（机器、厂牌或分组池）→ 状态 → 方格。`vms` 已经筛选、排序好；状态组的先后和简明列表
  * 一致。拖动只改同一状态组里的先后：状态由后端决定，不能拖过去。
  */
 export function buildTree(
@@ -150,10 +189,11 @@ export function buildTree(
 ): TreeBranch[] {
   const map = new Map<string, Omit<TreeBranch, 'groups'>>()
   for (const vm of vms) {
-    const at = branchOf(vm, groupBy)
-    const branch = map.get(at.key)
-    if (branch) branch.vms.push(vm)
-    else map.set(at.key, { ...at, vms: [vm] })
+    for (const at of branchesOf(vm, groupBy)) {
+      const branch = map.get(at.key)
+      if (branch) branch.vms.push(vm)
+      else map.set(at.key, { ...at, vms: [vm] })
+    }
   }
   const platformAt = (key: string) =>
     VM_PLATFORMS.findIndex((platform) => key === `platform:${platform}`)
@@ -161,6 +201,7 @@ export function buildTree(
     groupBy === 'platform'
       ? platformAt(a.key) - platformAt(b.key)
       : Number(b.key === 'node:') - Number(a.key === 'node:') ||
+        Number(a.key === 'pool:') - Number(b.key === 'pool:') ||
         a.label.localeCompare(b.label, undefined, { numeric: true })
   )
   return byStored(sorted, (branch) => branch.key, branches).map((branch) => ({
@@ -172,12 +213,37 @@ export function buildTree(
   }))
 }
 
+/** 按已去重的池分支计数，不受折叠影响；手机全景图的非命中方格仍要显示归属。 */
+export function poolMembershipStats(
+  tree: readonly TreeBranch[],
+  hits?: ReadonlySet<string>
+) {
+  const names = new Map<string, string[]>()
+  for (const branch of tree) {
+    for (const { id } of branch.vms) {
+      const pools = names.get(id) ?? []
+      if (branch.key !== 'pool:') pools.push(branch.label)
+      names.set(id, pools)
+    }
+  }
+  let members = 0
+  let unique = 0
+  let shared = 0
+  for (const [id, pools] of names) {
+    if (hits && !hits.has(id)) continue
+    members += pools.length
+    unique++
+    if (pools.length > 1) shared++
+  }
+  return { members, unique, shared, names }
+}
+
 /** 屏幕上从上到下的槽位顺序；传了 `collapsed` 就跳过收起来的。 */
 export function treeIds(
   tree: readonly TreeBranch[],
   collapsed: readonly string[] = []
 ): string[] {
-  return tree.flatMap((branch) =>
+  const ids = tree.flatMap((branch) =>
     collapsed.includes(branch.key)
       ? []
       : branch.groups.flatMap((group) =>
@@ -186,6 +252,8 @@ export function treeIds(
             : group.vms.map((vm) => vm.id)
         )
   )
+  // 同一账号只参与一次抽屉导航和手动排序，以第一个未折叠的位置为准。
+  return [...new Set(ids)]
 }
 
 export type TreeMove = {

@@ -1,4 +1,4 @@
-// Every file of migrations/ (001..066, no 065), embedded byte for byte from the single
+// Every file of migrations/ (001..067, no 065), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
@@ -66,4 +66,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("063_request_recovery.sql", include_str!("../../../../migrations/063_request_recovery.sql")),
     ("064_execution_board_epochs.sql", include_str!("../../../../migrations/064_execution_board_epochs.sql")),
     ("066_api_endpoint_max_concurrency.sql", include_str!("../../../../migrations/066_api_endpoint_max_concurrency.sql")),
+    ("067_request_commit_order.sql", include_str!("../../../../migrations/067_request_commit_order.sql")),
 ];

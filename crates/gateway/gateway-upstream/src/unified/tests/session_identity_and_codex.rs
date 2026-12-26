@@ -1760,8 +1760,8 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
             log[2].1
         );
         assert!(
-            !log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-            "Anthropic default policy must also strip ant-b's own verified signature: {}",
+            log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+            "Anthropic default policy (inbound=true, on_switch=false) must preserve ant-b's own verified signature on post-switch Turn 3 while stripping residual unknown signatures: {}",
             log[2].1
         );
     }

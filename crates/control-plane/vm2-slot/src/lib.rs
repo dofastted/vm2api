@@ -106,6 +106,7 @@ pub mod recreate;
 pub mod runfiles;
 pub mod runner_image;
 pub mod schedule_state;
+pub mod siwc;
 pub mod slot_agent;
 pub mod slot_code;
 pub mod slot_exec;

@@ -299,7 +299,7 @@ pub struct HostInventoryProbe {
 fn unknown() -> vm2_crag::inventory::Physical {
     vm2_crag::inventory::Physical {
         state: "unknown".into(),
-        restart_disabled: false,
+        ..Default::default()
     }
 }
 

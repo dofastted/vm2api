@@ -1295,14 +1295,80 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
     ant_ctx.session_purified = true;
     ant_ctx.needs_signature_strip = true;
 
+    let ant_shared = Arc::new(ant_req);
     let ant_out = AnthropicApiDirectBuilder::default()
-        .fill(&AttemptDraft::from_shared(Arc::new(ant_req)), &ant_ctx)
+        .fill(
+            &AttemptDraft::from_shared(Arc::clone(&ant_shared)),
+            &ant_ctx,
+        )
         .unwrap();
     let ant_json = serde_json::to_string(&ant_out.payload).unwrap();
     assert!(
         !ant_json.contains("sig_unknown_ant_direct_12345678")
             && !ant_json.contains("redacted_unknown_direct_12345678"),
         "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
+    );
+
+    // 2b) On an explicit slot_switched turn, `preserve_thinking_signatures == false` strips even
+    //     same-account signatures, while `preserve_thinking_signatures == true` keeps them.
+    let mut ant_owned_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    ant_owned_req.items.push(FlatItem::user_text(0, "Hi"));
+    ant_owned_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("owned thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("ep-ant-2")),
+                "sig_owned_ant_direct_switch_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    ant_owned_req
+        .items
+        .push(FlatItem::assistant_text(1, "reply"));
+    ant_owned_req.after_parse();
+    let ant_owned_shared = Arc::new(ant_owned_req);
+
+    let mut ant_sw_ctx = ant_ctx.clone();
+    ant_sw_ctx.slot_switched = true;
+
+    let sw_strip_draft = AttemptDraft::from_shared(Arc::clone(&ant_owned_shared));
+    let sw_strip_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&sw_strip_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        !sw_strip_json.contains("sig_owned_ant_direct_switch_1234"),
+        "slot_switched with preserve_thinking_signatures=false must strip even same-account signature: {sw_strip_json}"
+    );
+
+    let mut sw_keep_draft = AttemptDraft::from_shared(ant_owned_shared);
+    sw_keep_draft.preserve_thinking_signatures = true;
+    let sw_keep_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&sw_keep_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        sw_keep_json.contains("sig_owned_ant_direct_switch_1234"),
+        "slot_switched with preserve_thinking_signatures=true must preserve signature: {sw_keep_json}"
     );
 }
 

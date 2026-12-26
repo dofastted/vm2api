@@ -427,6 +427,16 @@ fn credw_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             post(credw::import::import),
         ),
         (
+            Method::Post,
+            "/api/panel/codex/batch/preview",
+            post(credw::batch::preview),
+        ),
+        (
+            Method::Get,
+            "/api/panel/codex/batch/capacity",
+            axum::routing::get(credw::batch::capacity),
+        ),
+        (
             Method::Get,
             "/api/panel/vms/:id/seed-settings",
             axum::routing::get(credw::seed::get_seed_settings),

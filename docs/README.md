@@ -2,12 +2,12 @@
 
 ## 部署、构建与基础设施
 
-> 架构分层定位：控制面与数据面是 Rust（`crates/`）；Go `worker/`（`kin-worker` / `kin-slot-gate`）仍负责 OAuth TLS 与集群门禁。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
+> 架构分层定位：控制面、数据面、出口代理与节点接入全部是 Rust（`crates/`，程序为 `kin-gateway` 与 `kin-proxy`）；仓库已无 Go 模块。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
 
 - [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新、CRAG `5.0.0`、`panel-upgrade.sh` 与防火墙）
-- [BUILD.md](BUILD.md) — 版本、payload 钉选、Go/Rust 自编二进制与本机验证
+- [BUILD.md](BUILD.md) — 版本、payload 钉选、Rust 自编二进制与本机验证
 - [ARM64.md](ARM64.md) — 实验性 Linux ARM64 控制平面部署与 Native CLI overlay
-- [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
+- [MACOS_NODE.md](MACOS_NODE.md) — Apple Silicon macOS 原生节点接入（仅 `legacy-node` 分支，主线不支持）
 - [UPGRADE_NO_NODE.md](UPGRADE_NO_NODE.md) — 升级到不含 Node 的版本前要做的三件事
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
 - [POSTGRES_MIGRATION.md](POSTGRES_MIGRATION.md) — PostgreSQL 18 + Redis 8 安装与多级缓存运维；存量 SQLite 要先升到 v2.0.251 迁移
@@ -53,8 +53,8 @@
 ## 开发、CI 与历史记录
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 分支（`dev` 开发 / `main` 发布）、工作树、验证、CI 触发与发版流程
-- [开发验证与 CI](../README.md#开发验证与-ci) — 日常 CI 的改动检测、后端与前端核心集、Rust 与 Go 检查
-- [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / gofmt / Prettier 配置（LF）
+- [开发验证与 CI](../README.md#开发验证与-ci) — 日常 CI 的改动检测、后端与前端核心集、Rust 检查
+- [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / Prettier 配置（LF）
 - [M3 调度对照](archive/scheduler-m3-parity.md) — JS 调度规则向 Rust 调度器迁移的历史对照
 - [CRAG 面板历史复用](archive/performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界
 - [干净度基准评测](benchmarks/README.md) — 公开纯净度测试套件与评测报告

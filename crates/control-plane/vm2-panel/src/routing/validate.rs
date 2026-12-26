@@ -269,6 +269,18 @@ pub fn websocket(body: &Value) -> VResult {
             "invalid_codex_analytics",
         )?;
     }
+    if codex.contains_key("media") {
+        let code = "invalid_codex_media";
+        let Some(media) = plain_object(codex.get("media")) else {
+            return Err(bad(code, "codex.media 必须是对象"));
+        };
+        for key in media.keys() {
+            if !vm2_core::routing::CodexMedia::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media.{key} 不受支持")));
+            }
+            v_bool(media, key, "codex.media", code)?;
+        }
+    }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));
@@ -2097,6 +2109,16 @@ pub fn persona(body: &Value) -> Vec<String> {
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");
+    if c.contains_key("preserve_thinking_signatures")
+        && !is_bool(c.get("preserve_thinking_signatures"))
+    {
+        p.push("preserve_thinking_signatures 必须是布尔".into());
+    }
+    if c.contains_key("preserve_thinking_signatures_on_switch")
+        && !is_bool(c.get("preserve_thinking_signatures_on_switch"))
+    {
+        p.push("preserve_thinking_signatures_on_switch 必须是布尔".into());
+    }
     if c.contains_key("tool_result_prune_cache_mib")
         && !is_nullish(c.get("tool_result_prune_cache_mib"))
     {

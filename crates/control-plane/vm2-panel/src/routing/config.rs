@@ -525,6 +525,10 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         norm_toggle(g("client_features"), false),
     );
     out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert(
+        "media".into(),
+        vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert(
         "convert".into(),
@@ -559,6 +563,7 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "media"
                 | "protocols"
                 | "convert"
                 | "clients"
@@ -1027,6 +1032,11 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     let kernel = from_serde(routing);
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
     let compat = &mut data["compatibility"];
+    let ant_sig_cfg =
+        gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
+    compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
+    compat["preserve_thinking_signatures_on_switch"] =
+        json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
     compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
     let admission = vm2_admission::AdmissionRouting::from_routing(routing);
     compat["claude_client_policy"] = json!(admission.policy.as_str());
