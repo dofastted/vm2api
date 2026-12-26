@@ -297,11 +297,6 @@ impl PoolStreamHub {
     pub fn is_active(&self) -> bool {
         self.shared.inner.lock().driver.is_some()
     }
-
-    /// `invalidateVisibleVmCache()`.
-    pub fn invalidate_visible_cache(&self) {
-        self.shared.visible.clear();
-    }
 }
 
 impl Shared {

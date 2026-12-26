@@ -539,16 +539,6 @@ fn applicable_quota_windows(quotas: &AccountQuotas<'_>, resolved: &Resolved) -> 
     windows
 }
 
-/// Authoritative quota admission evaluation for one resolved model (`evaluateGeminiQuota`).
-pub fn evaluate_gemini_quota(
-    account: Option<&Value>,
-    resolved: &Resolved,
-    now_ms: i64,
-) -> (bool, Option<i64>) {
-    let windows = applicable_quota_windows(&AccountQuotas::new(account), resolved);
-    evaluate_windows(&windows, now_ms)
-}
-
 fn evaluate_windows(windows: &[QuotaWindow], now_ms: i64) -> (bool, Option<i64>) {
     let exhausted: Vec<&QuotaWindow> = windows
         .iter()

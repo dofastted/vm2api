@@ -368,17 +368,6 @@ impl UsageProbeMonitor {
             .map(|(_, f)| f.clone())
     }
 
-    /// `runSingleProbe(env, { manual, reason, timeoutMs })`.
-    pub fn run_single(
-        self: &Arc<Self>,
-        env: Value,
-        manual: bool,
-        reason: &str,
-        timeout_ms: Option<i64>,
-    ) -> SharedOutcome {
-        self.start_probe(env, manual, reason, timeout_ms, true)
-    }
-
     fn start_probe(
         self: &Arc<Self>,
         env: Value,
