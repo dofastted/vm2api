@@ -359,7 +359,7 @@ describe('VM today sort wording and query convergence', () => {
 
   it.each([
     ['桌面列表', <VmListPage />],
-    ['手机列表', <MobileVmPage />],
+    ['手机列表', <MobileVmPage onPlatformChange={vi.fn()} />],
     ['手机待办', <TodoPage />],
     ['详情', <VmDetailPage />],
   ])('%s：后面一次读取失败时保留已有内容', (_, page) => {
@@ -2241,6 +2241,39 @@ describe('列表页的两种模式、平台和抽屉', () => {
       expect(page.onPlatformChange).toHaveBeenLastCalledWith(undefined)
     } finally {
       page.unmount()
+    }
+  })
+
+  it('手机从平台链接进来后，切换和清除时同步更新网址与偏好', async () => {
+    const browser = stubBrowser({ mobile: true })
+    const h = await setupStatefulQueryHarness()
+    vi.doMock('@/lib/phone-view', () => ({ usePhoneView: () => true }))
+    h.apiMock.mockResolvedValue({})
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms'], { items })
+    const { MobileVmPage } = await import('../mobile/vm-page')
+    const onPlatformChange = vi.fn()
+    const choose = (platform: 'claude' | 'gpt', label: string) => {
+      const tree = h.render(MobileVmPage, { platform, onPlatformChange })
+      const button = findAll(tree, (el) =>
+        String(el.props['aria-label']).startsWith(`${label}，`)
+      )[0]
+      call(button.props.onClick)
+    }
+    try {
+      choose('claude', 'OpenAI')
+      expect(onPlatformChange).toHaveBeenLastCalledWith('gpt')
+      expect(JSON.parse(browser.local.get('kin.vm.mobile')!).platform).toBe(
+        'gpt'
+      )
+      choose('gpt', '全部')
+      expect(onPlatformChange).toHaveBeenLastCalledWith(undefined)
+      expect(JSON.parse(browser.local.get('kin.vm.mobile')!).platform).toBe(
+        'all'
+      )
+    } finally {
+      vi.doUnmock('@/lib/phone-view')
+      h.unmount()
     }
   })
 

@@ -772,9 +772,6 @@
   font-size: 14px;
   color: var(--muted-foreground);
 }
-.m-sheet > header p .ve-mk {
-  margin-inline-end: 4px;
-}
 .m-sheet > footer {
   display: flex;
   flex: none;
