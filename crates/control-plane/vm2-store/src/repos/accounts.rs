@@ -374,6 +374,16 @@ impl AccountsRepo {
             .collect())
     }
 
+    pub async fn allocation_count(&self, account_id: &str) -> Result<i64> {
+        let c = self.store.db().hot().await?;
+        Ok(c.query_one(
+            "SELECT COUNT(*)::int AS c FROM account_allocations WHERE account_id = $1",
+            &[&account_id],
+        )
+        .await?
+        .get::<_, i32>(0) as i64)
+    }
+
     /// `_applyQuotaBatchToPg(accounts, windows, allocs)`: dirty accounts as one UNNEST upsert
     /// (counters never go backwards: `GREATEST`), session windows as one UNNEST update (+ runtime
     /// vm binding), allocations as one UNNEST insert and a lateral trim for `trim` accounts.
