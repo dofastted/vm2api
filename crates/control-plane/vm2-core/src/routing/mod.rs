@@ -10,13 +10,40 @@ pub mod tz;
 pub mod vendors;
 
 use crate::jscompat_local::json::{parse, stringify_pretty};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub use normalize::normalize_routing;
 pub use regex_check::{assert_safe_tool_description_regex, compile_js_regexp};
+
+/// OpenAI media switches (`codex.media`). A missing or malformed value keeps its default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexMedia {
+    pub video: bool,
+    pub sound: bool,
+    pub live: bool,
+}
+
+impl CodexMedia {
+    pub const KEYS: [&str; 3] = ["video", "sound", "live"];
+
+    /// Reads the switches from the `codex` section of a routing document.
+    pub fn of(codex: &Value) -> Self {
+        let media = &codex["media"];
+        let on = |key: &str, default| media[key].as_bool().unwrap_or(default);
+        Self {
+            video: on("video", true),
+            sound: on("sound", false),
+            live: on("live", true),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({ "video": self.video, "sound": self.sound, "live": self.live })
+    }
+}
 
 /// Startup-fatal routing.json problems, with Node's exact wording (core/config.mjs:100,
 /// admin/routing-runtime.mjs:1046).

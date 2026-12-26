@@ -665,3 +665,54 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn codex_media_switches_save_one_at_a_time_and_reach_the_gateway() {
+    use vm2_core::routing::CodexMedia;
+    let (rt, gateway) = routing_fixture("codex-media", json!({ "codex": {} }));
+    let seen = || {
+        let store = &gateway.0;
+        let openai = store.routing_for_vendor(store.routing(), "openai");
+        CodexMedia::of(&openai.raw["codex"]).to_json()
+    };
+    let defaults = json!({ "video": true, "sound": false, "live": true });
+    assert_eq!(rt.view().await["data"]["codex"]["media"], defaults);
+    assert_eq!(seen(), defaults);
+
+    // Each save sends one switch and must leave the others alone.
+    for (patch, want) in [
+        (
+            json!({ "video": false }),
+            json!({ "video": false, "sound": false, "live": true }),
+        ),
+        (
+            json!({ "sound": true }),
+            json!({ "video": false, "sound": true, "live": true }),
+        ),
+        (
+            json!({ "live": false }),
+            json!({ "video": false, "sound": true, "live": false }),
+        ),
+        (
+            json!({ "video": true }),
+            json!({ "video": true, "sound": true, "live": false }),
+        ),
+    ] {
+        let saved = rt
+            .put(json!({ "codex": { "media": patch } }))
+            .await
+            .unwrap();
+        assert_eq!(saved["codex"]["media"], want);
+        assert_eq!(rt.view().await["data"]["codex"]["media"], want);
+        assert_eq!(seen(), want);
+    }
+    for bad in [
+        json!(true),
+        json!({ "video": "off" }),
+        json!({ "music": true }),
+    ] {
+        let err = rt.put(json!({ "codex": { "media": bad } })).await;
+        assert_eq!(err.unwrap_err().status, 400);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

@@ -29,7 +29,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::StreamExt;
-use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_ir::{
+    CanonicalStreamError, MediaKind, WireProtocol, audio_video_mime_from_name, media_kind_from_mime,
+};
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
@@ -45,6 +47,7 @@ use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vm2_core::routing::CodexMedia;
 
 const MAX_GEMINI_SESSION_BODY_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_SESSION_TEXT_BYTES: usize = 4096;
@@ -1796,6 +1799,25 @@ fn parse_codex_file_upload_payload(
     ))
 }
 
+/// `/v1/files` also carries audio and documents, so the video switch only covers uploads that say
+/// they are video. The kernel goes by the name, hence an audio type is all that overrules it.
+fn is_video_upload(payload: &CodexFileUploadPayload) -> bool {
+    let (mime, name) = match payload {
+        CodexFileUploadPayload::Raw {
+            content_type,
+            file_name,
+            ..
+        } => (content_type.as_deref(), file_name.as_str()),
+        CodexFileUploadPayload::Json(body) => (None, body["file_name"].as_str().unwrap_or("")),
+    };
+    match mime.map(media_kind_from_mime) {
+        Some(MediaKind::Video) => true,
+        Some(MediaKind::Audio) => false,
+        _ => audio_video_mime_from_name(name.trim())
+            .is_some_and(|(kind, _)| kind == MediaKind::Video),
+    }
+}
+
 fn enrich_codex_file_response(mut val: Value) -> (Option<String>, Value) {
     let file_id = val
         .get("file_id")
@@ -1976,6 +1998,9 @@ async fn handle_codex_files_upload_inner(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if !CodexMedia::of(&routing.raw["codex"]).video && is_video_upload(&payload) {
+        return super::codex_video::video_disabled();
+    }
     let sched_model = if let Some(ref hm) = hosted_model {
         match check_codex_key_scope(&api_key, Some(hm.as_str()), "gpt-5.4") {
             Ok(m) => m,
@@ -2323,6 +2348,14 @@ async fn handle_codex_realtime_create_inner(
             400,
             "codex_disabled",
             "Codex routing is disabled",
+        );
+    }
+    if !CodexMedia::of(&routing.raw["codex"]).live {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "codex_live_disabled",
+            "Codex voice calls are disabled by the administrator",
         );
     }
 

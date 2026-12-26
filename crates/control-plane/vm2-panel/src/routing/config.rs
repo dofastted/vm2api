@@ -525,6 +525,10 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         norm_toggle(g("client_features"), false),
     );
     out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert(
+        "media".into(),
+        vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert(
         "convert".into(),
@@ -559,6 +563,7 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "media"
                 | "protocols"
                 | "convert"
                 | "clients"

@@ -483,11 +483,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     struct TwoVmFleet {
         vms: std::sync::Mutex<Vec<Arc<VmRuntimeRecord>>>,
-        routing: Arc<RoutingSnapshot>,
+        routing: std::sync::Mutex<Arc<RoutingSnapshot>>,
     }
     impl FleetSnapshotStore for TwoVmFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
-            Arc::clone(&self.routing)
+            Arc::clone(&self.routing.lock().unwrap())
         }
         fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
             let vms = self.vms.lock().unwrap();
@@ -883,8 +883,14 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     });
     let slots = Arc::new(TwoVmFleet {
         vms: std::sync::Mutex::new(vec![vm_a, vm_b]),
-        routing: Arc::new(RoutingSnapshot::default()),
+        routing: Default::default(),
     });
+    let set_media = |media: Value| {
+        *slots.routing.lock().unwrap() = Arc::new(RoutingSnapshot {
+            raw: json!({"codex": {"media": media}}),
+            ..Default::default()
+        });
+    };
     let fleet: Arc<dyn FleetSnapshotStore> = slots.clone();
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -1302,8 +1308,48 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         assert_eq!(st, 404, "{body}");
         assert_eq!(body["error"]["code"], "video_file_unavailable");
     }
+    // With video off nothing new starts, but the upload above can still be confirmed.
+    set_media(json!({"video": false}));
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    for (path, body) in [
+        ("files", create("clip.mp4")),
+        ("ps/mcp", list),
+        ("ps/mcp", view.clone()),
+        ("ps/mcp", metadata("https://blob.invalid/get")),
+    ] {
+        let (st, body) = video(a, path, body).await;
+        assert_eq!(
+            (st, &body["error"]["code"]),
+            (403, &json!("codex_video_disabled")),
+            "{path}"
+        );
+    }
+    // `/v1/files` also carries audio, which stays available.
+    let uploads = file_upload_hits.load(Ordering::SeqCst);
+    for (name, mime, status) in [
+        ("clip.MP4", "application/octet-stream", 403),
+        ("clip", "video/webm", 403),
+        ("voice.webm", "audio/webm", 200),
+        ("a.wav", "application/octet-stream", 200),
+    ] {
+        let sent = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/files")
+                    .header("x-api-key", a)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header("x-kin-file-name", name)
+                    .body(Body::from("RIFF"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.status().as_u16(), status, "{name} {mime}");
+    }
+    assert_eq!(file_upload_hits.load(Ordering::SeqCst), uploads + 2);
     let (st, confirmed) = video(a, uploaded, json!({"extension": true})).await;
     assert_eq!(st, 200, "{confirmed}");
+    set_media(json!({"video": true}));
     for (key, body) in [
         (b, view.clone()),
         (a, metadata("https://blob.invalid/other")),
@@ -1683,6 +1729,24 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(body_xsb["error"]["code"], "realtime_call_forbidden");
     assert_eq!(realtime_sideband_hits.load(Ordering::SeqCst), 0);
 
+    // With voice calls off no new call starts; the open one keeps its sideband and can hang up.
+    set_media(json!({"live": false}));
+    let new_call = || {
+        app.clone().oneshot(
+            Request::post("/v1/realtime/calls?intent=quicksilver&architecture=avas")
+                .header("x-api-key", "sk-tenant-a")
+                .header(header::CONTENT_TYPE, "application/sdp")
+                .body(Body::from("v=0\r\ns=offer\r\n"))
+                .unwrap(),
+        )
+    };
+    let (st, _, body) = resp_json_and_status(new_call().await.unwrap()).await;
+    assert_eq!(
+        (st, &body["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("codex_live_disabled"))
+    );
+    assert_eq!(realtime_create_hits.load(Ordering::SeqCst), 1);
+
     // Real TCP server for full bidirectional WebSocket relay over `/v1/realtime?call_id=rtc_e2e_1`
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = tcp_listener.local_addr().unwrap();
@@ -1776,6 +1840,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(hang_after_410.status(), StatusCode::NOT_FOUND);
     assert_eq!(realtime_hangup_hits.load(Ordering::SeqCst), 0);
 
+    set_media(json!({"live": true}));
     // Create second call -> hangup succeeds with bound account & binding_generation -> clears registry!
     let create2 = app
         .clone()
@@ -1793,6 +1858,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         create2.headers().get("x-kin-realtime-call-id").unwrap(),
         "rtc_e2e_2"
     );
+    set_media(json!({"live": false}));
     let hang_ok = app
         .clone()
         .oneshot(

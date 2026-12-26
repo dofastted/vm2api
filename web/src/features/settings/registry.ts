@@ -1085,6 +1085,20 @@ const ACCESS_OPENAI: SettingPage = {
       S('OpenAI 兼容客户端', 'codex.clients.openai_compatible', allow),
       S('Claude Code', 'codex.clients.claude_code', allow),
     ]),
+    G('媒体', [
+      S('视频', 'codex.media.video', {
+        ...byCodex,
+        hint: '关闭后不能再上传和分析视频，正在上传的可以收尾。',
+      }),
+      S('语音通话', 'codex.media.live', {
+        ...byCodex,
+        hint: '关闭后不能再发起通话，进行中的可以继续和挂断。',
+      }),
+      S('Sound', 'codex.media.sound', {
+        ...byCodex,
+        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+      }),
+    ]),
   ],
   more: [
     G('接口', [
