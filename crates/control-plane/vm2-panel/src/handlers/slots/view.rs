@@ -574,32 +574,23 @@ impl ProxyIndex {
         if proxies.len() != self.len {
             return find_proxy_linear(proxies, vid, id);
         }
-        if !vid.is_empty()
-            && let Some(&n) = self.by_vm.get(vid)
-        {
-            return Some(&proxies[n]);
-        }
         if truthy(id) {
             if let Some(Value::String(s)) = id {
                 return self.by_id.get(s.as_str()).map(|&n| &proxies[n]);
             }
             return proxies.iter().find(|p| p.get("id") == id);
         }
-        None
+        self.by_vm.get(vid).map(|&n| &proxies[n])
     }
 }
 
 fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) -> Option<&'a Value> {
+    if truthy(id) {
+        return proxies.iter().find(|p| p.get("id") == id);
+    }
     proxies
         .iter()
         .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
-        .or_else(|| {
-            if truthy(id) {
-                proxies.iter().find(|p| p.get("id") == id)
-            } else {
-                None
-            }
-        })
 }
 
 /// `mergeVmProxy(v, poolSnap, { role, nodes })`.
@@ -611,7 +602,7 @@ fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) 
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let id = or(&[v.get("proxy_id"), path(Some(v), &["proxy", "id"])]);
+    let id = or(&[path(Some(v), &["proxy", "id"]), v.get("proxy_id")]);
     let vid = string(v.get("id"));
     let hit = if list.is_empty() {
         None
@@ -3821,5 +3812,13 @@ mod codex_computer_profile_tests {
         );
         assert!(i.proxy_index.get().is_some());
         assert_eq!(out["proxy"]["host"], "2.2.2.2");
+        // A leftover reverse listing must not replace the slot's current or deleted exit.
+        for id in ["px-free", "px-missing"] {
+            let vm = json!({"id":"vm-2", "proxy_id":"px-2", "proxy":{"id":id}});
+            let out = enrich_vm(&vm, &i, "admin", 0.0);
+            assert_eq!(out["proxy_id"], id);
+            assert_ne!(out["proxy"]["host"], "2.2.2.2");
+            assert_eq!(ix.find(&proxies[..2], "vm-2", Some(&json!(id))), None);
+        }
     }
 }

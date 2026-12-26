@@ -78,28 +78,25 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
         crate::js::path(Some(vm), &["proxy", "id"]),
         prop(Some(vm), "proxy_id"),
     );
-    let vm_id = prop(Some(vm), "id")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| to_js_string(Some(v)));
-    let mut hit = if truthy(pid) {
+    // A stale reverse listing cannot stand in for a deleted, explicitly named exit.
+    let hit = if truthy(pid) {
         let id = to_js_string(pid);
         pool.rows
             .iter()
             .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str()))
     } else {
-        None
+        prop(Some(vm), "id")
+            .and_then(Value::as_str)
+            .and_then(|vid| {
+                pool.rows.iter().find(|r| {
+                    vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
+                        .iter()
+                        .any(|b| b == vid)
+                })
+            })
     };
-    if hit.is_none() {
-        if let Some(vid) = &vm_id {
-            hit = pool.rows.iter().find(|r| {
-                vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
-                    .iter()
-                    .any(|b| b == vid)
-            });
-        }
-    }
     let Some(row) = hit else {
-        return true;
+        return !truthy(pid);
     };
     let row_v = JsValue::Object(row.clone());
     if vm2_sched_helpers::slot::socks::proxy_blocked_reason(Some(&row_v), pool.ipv6_enabled)
@@ -107,7 +104,8 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
     {
         return false;
     }
-    let enabled = row.get("enabled") != Some(&JsValue::Bool(false));
+    // PG row_to_json supplies INTEGER 0/1, the in-memory pool supplies booleans.
+    let enabled = row.get("enabled").is_some_and(JsValue::truthy);
     if vm2_sched_helpers::slot::naming::is_local_egress_proxy(Some(&row_v)) {
         return enabled;
     }
@@ -600,6 +598,28 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_readiness_uses_reverse_bindings_only_for_legacy_slots() {
+        use vm2_sched_helpers::slot::json_bridge::object_from_serde;
+        let ready = |vm: &Value, row: Value| {
+            let rows = [object_from_serde(&row).unwrap()];
+            let pool = ProxyView {
+                rows: &rows,
+                ipv6_enabled: false,
+            };
+            claude_update(vm, None, 0., false, Some(&pool), None).unwrap()["proxy_ready"] == true
+        };
+        let vm = json!({"id":"vm-1", "status":"running", "proxy":{"id":"px-1"}});
+        let stale = json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":1});
+        assert!(!ready(&vm, stale));
+        assert!(ready(&vm, json!({"id":"px-1", "enabled":1})));
+        let legacy = json!({"id":"vm-1", "status":"running"});
+        assert!(!ready(
+            &legacy,
+            json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":false})
+        ));
+    }
 
     fn update(vm: Value) -> Value {
         claude_update_live(
