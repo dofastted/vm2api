@@ -674,7 +674,7 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.268";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
 /// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.274";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.275";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";

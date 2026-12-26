@@ -14,7 +14,7 @@ const PAYLOAD = 'deploy/payload.json'
 
 // The bundle content as of release `latestChange`.
 const RECORDED = {
-  latestChange: '2.0.274',
+  latestChange: '2.0.275',
   digests: {
     'config/capacity-defaults.json': '97bc72e36c5ab6b9b39265f141dbbccfceec57dfca69fc6ae35806f150225ab2',
     'deploy/gemini-host.service.example': 'dee23b2fa1d21ff6b9f9aa313e0e31d0d05efb5c270e1874b4241bbb689d0ac9',
