@@ -835,6 +835,10 @@ pub fn compute_jev_margin(verdict: &Verdict, threshold: f64, block_if_below: boo
     margin.is_finite().then_some(margin)
 }
 
+/// Pass reason: the review view was clipped and lost every user text of the request.
+/// Unlike `user_empty` (nothing to review) it is written to the logged verdict.
+pub const PREFIX_CLIPPED: &str = "prefix_clipped";
+
 /// S9 after the judge answered (intercept-gate.mjs:736-829).
 pub fn after_judge(
     cfg: &GateConfig,
@@ -997,6 +1001,8 @@ pub fn after_judge(
             Some(v) if v.truthy() => vm2_jscompat::json::to_js_string(v),
             _ => Vec::new(),
         }
+    } else if reason_is(PREFIX_CLIPPED) {
+        w(PREFIX_CLIPPED)
     } else {
         Vec::new()
     };

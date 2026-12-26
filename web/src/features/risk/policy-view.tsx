@@ -1006,8 +1006,8 @@ function Tier3Section({
               />
               <span>
                 送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
-                <strong>不发送系统提示词与普通历史</strong>，顺序截断至{' '}
-                <strong>前 8,000 tokens</strong> 送审。
+                <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
+                <strong>8,000 tokens</strong>，优先保留最新一轮。
               </span>
             </p>
 
