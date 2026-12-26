@@ -5,8 +5,8 @@ import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import {
   proxyBindLimit,
   proxyBoundIds,
+  proxyHostText,
   proxyIsLocal,
-  proxyMatchesQuery,
   readPositive,
   sortedProxies,
 } from '@/features/proxies/proxy-sort'
@@ -46,6 +46,14 @@ export function canSwitchTo(proxy: VmProxySnap | null, limit: number): boolean {
   )
 }
 
+/** 只比地址和名称；带冒号才比「地址:端口」。否则搜 192 会连端口、出口 IP 一起命中。 */
+function matchesAddressOrLabel(proxy: VmProxySnap, query: string): boolean {
+  const address = query.includes(':') ? proxyHostText(proxy) : proxy.host
+  return [proxy.host, proxy.label, address].some((s) =>
+    s?.toLowerCase().includes(query)
+  )
+}
+
 /** 可以放进名单、又符合搜索词的节点。本地代理不能放进名单。 */
 export function searchPoolChoices(
   proxies: VmProxySnap[],
@@ -54,7 +62,10 @@ export function searchPoolChoices(
   const query = search.trim().toLowerCase()
   return sortedProxies(
     proxies.filter(
-      (p) => !!p.id && !proxyIsLocal(p) && proxyMatchesQuery(p, query, () => '')
+      (p) =>
+        !!p.id &&
+        !proxyIsLocal(p) &&
+        (!query || matchesAddressOrLabel(p, query))
     ),
     'host',
     'asc'
@@ -118,7 +129,10 @@ export type DegradedPoolImport = {
   matched_ids?: string[]
 }
 
-/** 导入后要探测的节点：新增的，加上命中的已有节点里状态还不正常的。 */
+/**
+ * 导入后要探测的节点：新增的，加上命中的已有节点里状态还不正常的。
+ * 手动停用的（没有 last_error）不探测：探测通过也不会恢复启用。
+ */
 export function importProbeTargets(
   { items = [], matched_ids = [] }: DegradedPoolImport,
   proxies: VmProxySnap[]
@@ -129,7 +143,11 @@ export function importProbeTargets(
     ...items,
     ...proxies.filter(
       (p) =>
-        !!p.id && matched.has(p.id) && !added.has(p.id) && p.status !== 'ok'
+        !!p.id &&
+        matched.has(p.id) &&
+        !added.has(p.id) &&
+        p.status !== 'ok' &&
+        (p.enabled !== false || !!p.last_error)
     ),
   ]
 }

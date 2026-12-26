@@ -576,6 +576,24 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     })
   })
 
+  it('searches the picker by address or name only', () => {
+    const rows = [
+      ...proxies,
+      node('px-port', '198.51.100.1', { port: 19201, label: '东京-01' }),
+      node('px-exit', '198.51.100.2', { geo: { ip: '192.0.2.8' } }),
+      node('px-bound', '198.51.100.3', { bound_vm_ids: ['vm-192'] }),
+    ]
+    const ids = (search: string) =>
+      searchPoolChoices(rows, search).map((p) => p.id)
+    expect(ids('192')).toEqual(['px-a', 'px-b'])
+    expect(ids('198.51.100.2')).toEqual(['px-exit'])
+    expect(ids('东京')).toEqual(['px-port'])
+    expect(ids('192.0.2.1:1080')).toEqual(['px-a'])
+    expect(ids('198.51.100.1:19201')).toEqual(['px-port'])
+    expect(ids('2001:DB8::1')).toEqual(['px-v6'])
+    expect(ids('[2001:db8::1]:1080')).toEqual(['px-v6'])
+  })
+
   it('drops picked nodes deleted meanwhile, and probes matched nodes that are not healthy', () => {
     // px-gone was listed before it was deleted; px-lost was ticked and then deleted.
     const listed = new Set(['px-gone', 'px-v6'])
@@ -591,11 +609,22 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     ).toEqual(['px-gone'])
 
     const added = node('px-new', '192.0.2.3', { status: 'unknown' })
+    // Both are off: px-off by hand, px-down after failed probes (it keeps last_error).
+    const off = { enabled: false, status: 'dead' }
+    const matched = ['px-a', 'px-b', 'px-b', 'px-new', 'px-off', 'px-down']
     const targets = importProbeTargets(
-      { items: [added], matched_ids: ['px-a', 'px-b', 'px-b', 'px-new'] },
-      [...proxies, added]
+      { items: [added], matched_ids: matched },
+      [
+        ...proxies,
+        added,
+        node('px-off', '192.0.2.4', off),
+        node('px-down', '192.0.2.5', {
+          ...off,
+          last_error: 'proxy_probe_failed',
+        }),
+      ]
     )
-    expect(targets.map((p) => p.id)).toEqual(['px-new', 'px-b'])
+    expect(targets.map((p) => p.id)).toEqual(['px-new', 'px-b', 'px-down'])
   })
 })
 

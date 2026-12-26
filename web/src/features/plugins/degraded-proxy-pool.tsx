@@ -137,7 +137,7 @@ function PickerForm({
           type='search'
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder='搜索地址、名称或地区'
+          placeholder='搜索地址或名称'
           aria-label='搜索代理节点'
         />
         <Button
