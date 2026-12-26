@@ -850,7 +850,7 @@ mod tests {
         let status = (MaintenanceOp::Status, json!({}));
 
         let forced = json!({"action": "update_native", "release_id": "r1", "force": true});
-        let (code, calls) = post(&forced, "2.0.238").await;
+        let (code, calls) = post(&forced, "2.0.999").await;
         assert_eq!(code, 200);
         assert_eq!(
             calls,
@@ -868,7 +868,7 @@ mod tests {
             json!({"action": "diagnose", "force": true}),
             json!({"action": "rollback", "extra": true}),
         ] {
-            let (code, calls) = post(&body, "2.0.238").await;
+            let (code, calls) = post(&body, "2.0.999").await;
             assert_eq!(code, 400, "{body}");
             assert!(calls.is_empty(), "{body}");
         }
