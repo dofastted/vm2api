@@ -2,6 +2,8 @@
 //! (:48), `stripReminders` (:143, including the 2.1.337+ id-paired tags), `expandBase64` (:262)
 //! and `prepareInterceptText` (:278).
 
+use std::collections::HashMap;
+
 use vm2_jscompat::encoding::{base64_decode_lenient, base64_encode};
 use vm2_jscompat::regexp::{CodePointSet, Re};
 use vm2_jscompat::string::{JsString, code_points, is_blank, join, split_str, trim, w};
@@ -11,7 +13,6 @@ use crate::node_consts::jev_prepare::{ENV_HEADING, ENV_META};
 use vm2_jscompat::json::Object;
 
 const REMINDER_OPEN_PREFIX: &str = "<system-reminder";
-const REMINDER_CLOSE: &str = "</system-reminder>";
 const REMINDER_CLOSE_PREFIX: &str = "</system-reminder";
 const MIN_RUN: usize = 32;
 const MAX_RUN: usize = 64 * 1024;
@@ -69,14 +70,14 @@ fn is_ascii_hex(c: u16) -> bool {
     matches!(c, 48..=57 | 65..=70 | 97..=102)
 }
 
-/// (opener length, lowercased hex id) of a reminder opener at `open` (:82).
-fn parse_reminder_open_tag(text: &[u16], open: usize) -> Option<(usize, Option<JsString>)> {
-    let after = open + REMINDER_OPEN_PREFIX.len();
+/// (tag length, lowercased hex id) of the reminder tag at `at`, which starts with `prefix` (:82).
+fn parse_reminder_tag(text: &[u16], at: usize, prefix: &str) -> Option<(usize, Option<JsString>)> {
+    let after = at + prefix.len();
     if after >= text.len() {
         return None;
     }
     if text[after] == 62 {
-        return Some((REMINDER_OPEN_PREFIX.len() + 1, None));
+        return Some((prefix.len() + 1, None));
     }
     if !is_ascii_ws(text[after]) {
         return None;
@@ -109,97 +110,58 @@ fn parse_reminder_open_tag(text: &[u16], open: usize) -> Option<(usize, Option<J
         .iter()
         .map(|&c| lower_ascii(c))
         .collect();
-    Some((hex_end + 2 - open, Some(id)))
+    Some((hex_end + 2 - at, Some(id)))
 }
 
-/// (close index, close length) of the matching `</system-reminder id="…">` (:113).
-fn find_matching_id_close(after: &[u16], id: &[u16]) -> Option<(usize, usize)> {
+/// `(start, len)` of every closing tag, by lowercased id (empty for a plain one) (:113). Collected
+/// once: searching ahead from each opener is quadratic when the openers have no match.
+fn reminder_closes(text: &[u16]) -> HashMap<JsString, Vec<(usize, usize)>> {
     let prefix = w(REMINDER_CLOSE_PREFIX);
+    let mut closes: HashMap<JsString, Vec<(usize, usize)>> = HashMap::new();
     let mut from = 0;
-    loop {
-        let pos = index_fold(after, &prefix, from)?;
-        let mut i = pos + prefix.len();
-        if i < after.len() && is_ascii_ws(after[i]) {
-            while i < after.len() && is_ascii_ws(after[i]) {
-                i += 1;
-            }
-            if i + 3 + id.len() + 2 <= after.len()
-                && lower_ascii(after[i]) == 105
-                && lower_ascii(after[i + 1]) == 100
-                && after[i + 2] == 61
-                && after[i + 3] == 34
-            {
-                let id_start = i + 4;
-                let id_end = id_start + id.len();
-                // Node reads `charCodeAt(idEnd + 1)` past the end as NaN (no match); the bounds
-                // check above already guarantees both indices exist.
-                if after[id_end] == 34
-                    && after[id_end + 1] == 62
-                    && after[id_start..id_end]
-                        .iter()
-                        .map(|&c| to_lower_unit(c))
-                        .eq(id.iter().copied())
-                {
-                    return Some((pos, id_end + 2 - pos));
-                }
-            }
+    while let Some(pos) = index_fold(text, &prefix, from) {
+        if let Some((len, id)) = parse_reminder_tag(text, pos, REMINDER_CLOSE_PREFIX) {
+            closes
+                .entry(id.unwrap_or_default())
+                .or_default()
+                .push((pos, len));
         }
         from = pos + prefix.len();
     }
-}
-
-/// One unit of `slice(...).toLowerCase()` compared with a lowercase ASCII hex id: only ASCII can
-/// equal ASCII hex after lowering (non-ASCII letters never lower into `[0-9a-f]`, except
-/// U+0130 'İ' → "i̇", two units, which cannot equal a hex digit either).
-fn to_lower_unit(c: u16) -> u16 {
-    if c < 128 { lower_ascii(c) } else { 0xFFFF }
+    closes
 }
 
 /// :143 `stripReminders`.
 pub fn strip_reminders(text: &[u16]) -> JsString {
     let open_prefix = w(REMINDER_OPEN_PREFIX);
-    let close = w(REMINDER_CLOSE);
-    let mut rest: &[u16] = text;
-    if index_fold(rest, &open_prefix, 0).is_none() {
-        return rest.to_vec();
+    if index_fold(text, &open_prefix, 0).is_none() {
+        return text.to_vec();
     }
+    let closes = reminder_closes(text);
+    let mut pos = 0;
     let mut out: JsString = Vec::new();
     let mut saw_valid_open = false;
-    loop {
-        let Some(open) = index_fold(rest, &open_prefix, 0) else {
-            out.extend_from_slice(rest);
-            break;
-        };
-        let Some((open_len, hex_id)) = parse_reminder_open_tag(rest, open) else {
-            out.extend_from_slice(&rest[..open + open_prefix.len()]);
-            rest = &rest[open + open_prefix.len()..];
+    while let Some(open) = index_fold(text, &open_prefix, pos) {
+        let Some((open_len, id)) = parse_reminder_tag(text, open, REMINDER_OPEN_PREFIX) else {
+            let after = open + open_prefix.len();
+            out.extend_from_slice(&text[pos..after]);
+            pos = after;
             continue;
         };
         saw_valid_open = true;
-        let after = &rest[open + open_len..];
-        match hex_id {
-            None => match index_fold(after, &close, 0) {
-                None => {
-                    out.extend_from_slice(&rest[..open + open_len]);
-                    rest = after;
-                }
-                Some(c) => {
-                    out.extend_from_slice(&rest[..open]);
-                    rest = &after[c + close.len()..];
-                }
-            },
-            Some(id) => match find_matching_id_close(after, &id) {
-                None => {
-                    out.extend_from_slice(&rest[..open + open_len]);
-                    rest = after;
-                }
-                Some((c, len)) => {
-                    out.extend_from_slice(&rest[..open]);
-                    rest = &after[c + len..];
-                }
-            },
+        let after = open + open_len;
+        let close = closes
+            .get(&id.unwrap_or_default())
+            .and_then(|at| at.get(at.partition_point(|&(start, _)| start < after)));
+        if let Some(&(start, len)) = close {
+            out.extend_from_slice(&text[pos..open]);
+            pos = start + len;
+        } else {
+            out.extend_from_slice(&text[pos..after]);
+            pos = after;
         }
     }
+    out.extend_from_slice(&text[pos..]);
     if saw_valid_open {
         trim(&out).to_vec()
     } else {

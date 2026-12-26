@@ -853,27 +853,28 @@ struct UserDoc {
 }
 
 impl UserDoc {
-    /// `clipped_from` is the complete body when `text` was read from a clipped view.
-    fn new(text: Vec<u16>, clipped_from: Option<&JsonValue>) -> Self {
-        let lost = clipped_from.is_some_and(|body| {
-            user_only_doc_has_no_user_text(&text)
-                && !crate::text_prepare::extract_jev_user_and_attachment_text(
-                    Some(body),
-                    None,
-                    true,
-                    false,
-                )
-                .trim()
-                .is_empty()
-        });
-        Self {
-            text,
-            empty_reason: if lost {
-                vm2_gate::evaluate::PREFIX_CLIPPED
-            } else {
-                "user_empty"
-            },
-        }
+    /// Largest request searched again for text the clipped view lost.
+    const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    /// `clipped_from` is the complete body and its raw size when `text` was read from a
+    /// clipped view.
+    fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
+        use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
+        let has_text = |body| {
+            let text = crate::text_prepare::extract_jev_user_and_attachment_text(
+                Some(body),
+                None,
+                true,
+                false,
+            );
+            !text.trim().is_empty()
+        };
+        let empty_reason = match clipped_from.filter(|_| user_only_doc_has_no_user_text(&text)) {
+            Some((_, bytes)) if bytes > Self::RECHECK_MAX_BYTES => PREFIX_UNVERIFIED,
+            Some((body, _)) if has_text(body) => PREFIX_CLIPPED,
+            _ => "user_empty",
+        };
+        Self { text, empty_reason }
     }
 }
 
@@ -1650,7 +1651,11 @@ impl Vm2RiskEngine {
         // Use the same policy snapshot as Gate::run. With JEV disabled the
         // evaluator returns before the judge, but refusal and regex still run.
         let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
-            let doc = UserDoc::new(review.user_document(&cfg, body_ctx), clipped_from);
+            let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
+            let doc = UserDoc::new(
+                review.user_document(&cfg, body_ctx),
+                clipped_from.map(|body| (body, raw_len)),
+            );
             self.user_jev_docs.insert(request_id.to_owned(), doc);
             UserDocCleanupGuard {
                 map: &self.user_jev_docs,
@@ -2344,15 +2349,20 @@ mod tests {
 
         let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
         // The same empty document passes for two reasons: nothing was typed, or the clipped
-        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart.
+        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart,
+        // and says so when the request is too large to search again.
         let attachment_raw = json!({"messages": [{"role": "user", "content": [{
             "type": "document",
             "source": { "type": "text", "media_type": "text/plain", "data": "quarterly notes" }
         }]}]});
         for (clipped_from, keyword) in [
             (None, ""),
-            (Some(&tool_only_raw), ""),
-            (Some(&attachment_raw), "prefix_clipped"),
+            (Some((&tool_only_raw, 0)), ""),
+            (Some((&attachment_raw, 0)), "prefix_clipped"),
+            (
+                Some((&attachment_raw, UserDoc::RECHECK_MAX_BYTES + 1)),
+                "prefix_unverified",
+            ),
         ] {
             user_docs.insert(rid.to_owned(), UserDoc::new(user_doc.clone(), clipped_from));
             let outcome = gate.run(&cfg, &req).await;
