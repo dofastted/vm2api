@@ -60,6 +60,8 @@ jobs:
               - 'deploy/payload.json'
               # bg-deploy.sh is tested against the handover events this file emits.
               - 'crates/gateway/gateway-bin/src/events.rs'
+              # gemini-host-bundle-compat.test.mjs reads the host bundle versions here.
+              - 'crates/control-plane/vm2-gemini-admin/src/gemini_host/maintenance.rs'
               - 'test/unit/**'
               - 'test/fixtures/**'
               - 'scripts/**'

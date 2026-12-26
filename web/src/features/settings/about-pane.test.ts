@@ -255,6 +255,17 @@ describe('release check display', () => {
   })
 })
 
+const hostBundle = (code: string | null) => ({
+  checks: [
+    {
+      id: 'host_bundle',
+      state: code === 'gemini_host_bundle_outdated' ? 'warning' : 'pass',
+      code,
+    },
+  ],
+})
+const outdated = hostBundle('gemini_host_bundle_outdated')
+
 function hostSnapshot(
   host: string | null,
   extra: Record<string, unknown> = {}
@@ -299,7 +310,10 @@ const upgraded = (state: 'running' | 'succeeded' | 'failed' = 'succeeded') => ({
 describe('Google host notice in the panel upgrade result', () => {
   it('says the host is behind and gives the command for the real directory', () => {
     for (const state of ['succeeded', 'failed'] as const) {
-      const html = renderStatus(upgraded(state), hostSnapshot('2.0.261'))
+      const html = renderStatus(
+        upgraded(state),
+        hostSnapshot('2.0.261', outdated)
+      )
       expect(html).toContain('Google 宿主还没更新')
       expect(html).toContain('v2.0.261')
       expect(html).toContain('cd /srv/vm2api')
@@ -308,12 +322,24 @@ describe('Google host notice in the panel upgrade result', () => {
     }
   })
 
+  it('says an update that blocks nothing can wait', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', hostBundle('gemini_host_bundle_update_available'))
+    )
+    expect(html).toContain('Google 宿主脚本有更新')
+    expect(html).toContain('不影响使用')
+    expect(html).not.toContain('还没更新')
+    expect(html).not.toContain('不能安装')
+  })
+
   it('stays quiet when current, not installed, still upgrading or never upgraded', () => {
     for (const html of [
-      renderStatus(upgraded(), hostSnapshot('2.0.262')),
+      // An older version number alone means nothing: the control plane decides.
+      renderStatus(upgraded(), hostSnapshot('2.0.261', hostBundle(null))),
       renderStatus(upgraded(), unreachable(false)),
-      renderStatus(upgraded('running'), hostSnapshot('2.0.261')),
-      renderStatus({}, hostSnapshot('2.0.261')),
+      renderStatus(upgraded('running'), hostSnapshot('2.0.261', outdated)),
+      renderStatus({}, hostSnapshot('2.0.261', outdated)),
     ]) {
       expect(html).not.toContain('Google 宿主')
     }
@@ -323,7 +349,7 @@ describe('Google host notice in the panel upgrade result', () => {
     for (const host of [
       unreachable(true),
       unreachable(null),
-      hostSnapshot('2.0.261', { control_plane_version: null }),
+      hostSnapshot('2.0.261'),
     ]) {
       const html = renderStatus(upgraded(), host)
       expect(html).toContain('无法确认')
@@ -344,7 +370,7 @@ describe('Google host notice in the panel upgrade result', () => {
   it('does not guess the directory when the host does not report it', () => {
     const html = renderStatus(
       upgraded(),
-      hostSnapshot('2.0.261', { install_dir: null })
+      hostSnapshot('2.0.261', { ...outdated, install_dir: null })
     )
     expect(html).toContain('Google 宿主还没更新')
     expect(html).not.toContain('prepare-gemini')
@@ -364,7 +390,7 @@ describe('Google host notice in the panel upgrade result', () => {
           { mode: 0o755 }
         )
         const hint = geminiHostUpgradeHint(
-          hostSnapshot('2.0.261', { install_dir: dir }),
+          hostSnapshot('2.0.261', { ...outdated, install_dir: dir }),
           false
         )
         if (hint?.kind !== 'outdated' || !hint.command) {

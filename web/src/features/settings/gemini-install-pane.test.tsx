@@ -357,6 +357,13 @@ describe('CRAGGemini one-click download and system install UI', () => {
       baseSnapshot({
         host_bundle_version: '0.1.0',
         control_plane_version: '0.2.0',
+        checks: [
+          {
+            id: 'host_bundle',
+            state: 'warning',
+            code: 'gemini_host_bundle_outdated',
+          },
+        ],
       })
     )
     try {
