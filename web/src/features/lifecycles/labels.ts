@@ -56,6 +56,7 @@ export const LIFECYCLE_STATUS_META: Record<string, BadgeToneMeta> = {
 
 export const LIFECYCLE_END_REASON_ZH: Record<string, string> = {
   account_swapped: '换号替换',
+  owner_changed: '换租户，重新计费',
   credential_cleared: '手动清除凭证',
   vm_deleted: '槽位删除',
   vm_reset: '槽位重置',
@@ -219,6 +220,7 @@ export const LIFECYCLE_LOAD_SOURCE_ZH: Record<string, string> = {
   manual: '手动导入',
   backfill: '历史回填',
   reconcile: '状态同步',
+  owner_changed: '换租户，重新计费',
 }
 
 export const LIFECYCLE_EVENT_TYPE_META: Record<string, BadgeToneMeta> = {
@@ -232,6 +234,10 @@ export const LIFECYCLE_EVENT_TYPE_META: Record<string, BadgeToneMeta> = {
   },
   swapped: {
     label: '换号',
+    cls: 'bg-[color:var(--status-warn-bg)] text-[color:var(--status-warn)]',
+  },
+  owner_changed: {
+    label: '换租户',
     cls: 'bg-[color:var(--status-warn-bg)] text-[color:var(--status-warn)]',
   },
   migrated: {
@@ -292,6 +298,7 @@ export const EVENT_TYPE_FILTER_OPTIONS = [
   'imported',
   'reimported',
   'swapped',
+  'owner_changed',
   'migrated',
   'cleared',
   'disabled',

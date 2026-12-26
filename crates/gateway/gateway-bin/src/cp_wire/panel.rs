@@ -538,10 +538,12 @@ impl FileSlotData {
             }
             None => (None, None, None),
         };
+        let (lifecycles, billing_restarted) = lifecycles.unzip();
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
             routing: (self.routing)(),
             lifecycles,
+            billing_restarted: billing_restarted.unwrap_or_default(),
             slot_identities,
             phase_ms: phases,
             supplier_tags: self

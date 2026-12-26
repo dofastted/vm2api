@@ -5177,22 +5177,7 @@ impl SlotCredRuntime for P6Runtime {
             .await?;
         // `vm` is the record before the import, the last place that names the account a row the
         // gateway auto-opened was counting for.
-        let text = |path: &str| {
-            let v = vm.pointer(path).and_then(Value::as_str).map(str::trim);
-            v.filter(|s| !s.is_empty())
-        };
-        let (slot, email) = (text("/id").unwrap_or_default(), text("/codex/email"));
-        if let Some(account) = text("/codex/chatgpt_account_id").or(email) {
-            let key = gateway_store::canonical_openai_usage_account_id(slot, account);
-            if let Err(error) = self
-                .store
-                .credential_lifecycles()
-                .name_auto_opened_codex(slot, &key, email)
-                .await
-            {
-                tracing::warn!(%error, slot, "[lifecycle] auto-opened row not named");
-            }
-        }
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }

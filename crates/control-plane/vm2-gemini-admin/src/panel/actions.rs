@@ -345,10 +345,7 @@ impl GeminiPanel {
                     return Ok(Some(fail(404, "user_not_found", "user not found")));
                 }
                 if let Some(o) = self.deps.owners.as_ref() {
-                    match &next {
-                        Some(n) => o.set_owner(id, Some(n)),
-                        None => o.remove(id),
-                    }
+                    o.change_owner(id, next.as_deref());
                 }
                 sched.sync_config_now("gemini_owner").await;
                 return Ok(Some(ok(obj([
@@ -817,10 +814,7 @@ impl GeminiPanel {
             }
         }
         if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
-            match o {
-                Some(n) => owners.set_owner(id, Some(n)),
-                None => owners.remove(id),
-            }
+            owners.change_owner(id, o.as_deref());
         }
         let view = self.to_env_view(
             &existing,
