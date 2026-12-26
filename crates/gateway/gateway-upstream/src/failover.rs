@@ -495,6 +495,55 @@ pub struct FailoverRunner {
 /// takes it time in proportion to its length.
 const MAX_GOOGLE_MODEL_NAME: usize = 128;
 
+/// Old names the account's kernel turns into another model and the switch does not know, or knows
+/// only without a tier suffix (`nano-banana-3`). Copied from `normalize_known_base_alias` in
+/// `src/models.rs` of `antigravity-cli-proxy`, without the renames the switch reads by itself.
+/// A rename added there has to be added here, or the old name reaches a model that is switched off.
+const KERNEL_RENAMED_MODELS: [(&str, &str); 8] = [
+    ("nano-banana-2", "gemini-3.1-flash-image"),
+    ("nano-banana-3", "gemini-nano-banana-3"),
+    ("nano-banana-3-preview", "gemini-nano-banana-3"),
+    ("claude-4-6-opus", "claude-opus-4-6"),
+    ("claude-4-6-sonnet", "claude-sonnet-4-6"),
+    ("claude-4-5-sonnet", "claude-sonnet-4-5"),
+    ("claude-4-5-haiku", "claude-haiku-4-5"),
+    ("claude-5-5-opus", "claude-opus-5-5"),
+];
+
+/// The model the kernel makes of an old name, and the tier suffix the name carried. Same order as
+/// the kernel's `parse_model_spec`; the caller has taken off what comes before the tier.
+fn kernel_renamed_model(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let lower = name.to_ascii_lowercase();
+    let mut base = lower.strip_prefix("ag-").unwrap_or(&lower).to_owned();
+    // `claude-4.6-opus`. The kernel looks at dots between digits only; no model has one elsewhere.
+    if base.starts_with("claude-") {
+        base = base.replace('.', "-");
+    }
+    let renamed = |base: &str| {
+        KERNEL_RENAMED_MODELS
+            .iter()
+            .find(|(old, _)| *old == base)
+            .map(|(_, new)| *new)
+    };
+    if let Some(model) = renamed(&base) {
+        return Some((model, None));
+    }
+    [
+        "extra-high",
+        "minimal",
+        "medium",
+        "xhigh",
+        "high",
+        "low",
+        "max",
+    ]
+    .into_iter()
+    .find_map(|tier| {
+        let base = base.strip_suffix(tier)?.strip_suffix('-')?;
+        Some((renamed(base)?, Some(tier)))
+    })
+}
+
 /// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
 /// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
 /// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
@@ -511,11 +560,14 @@ fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) ->
     let mut effort: Option<String> = None;
     for _ in 0..8 {
         let segment = last_segment(&name);
+        let ask = |name: &str, effort: Option<&str>| match effort {
+            Some(effort) => disabled(&format!("{name}({effort})")),
+            None => disabled(name),
+        };
         let asked = segment.len() <= MAX_GOOGLE_MODEL_NAME
-            && match &effort {
-                Some(effort) => disabled(&format!("{segment}({effort})")),
-                None => disabled(segment),
-            };
+            && (ask(segment, effort.as_deref())
+                || kernel_renamed_model(segment)
+                    .is_some_and(|(model, tier)| ask(model, effort.as_deref().or(tier))));
         if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
             return true;
         }

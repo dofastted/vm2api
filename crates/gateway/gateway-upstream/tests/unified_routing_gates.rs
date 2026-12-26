@@ -4677,6 +4677,12 @@ mod pre_first_frame_failure_exits {
             "gemini-2.5-flash-lite",
             "gemini-nano-banana-3",
             "nano-banana-3",
+            // Old names that only the account's kernel turns into the model.
+            "anti-claude-4-6-opus",
+            "anti-claude-4-6-opus-high",
+            "anti-claude-4.6-opus",
+            "nano-banana-3-preview",
+            "nano-banana-3-high",
         ] {
             for stream in [false, true] {
                 for ctx in gemini_policy_requests(model, stream, &key) {
