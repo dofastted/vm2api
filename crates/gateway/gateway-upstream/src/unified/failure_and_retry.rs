@@ -293,6 +293,8 @@ impl PendingAttemptFailure {
         // Keep these in step with `classify_upstream_http_response`, which sorts the same upstream
         // failures when they arrive as a plain HTTP error instead of a pre-first-frame SSE error.
         let lower_msg = canonical.message.to_ascii_lowercase();
+        let single_model_capacity = matches!(canonical.status, 429 | 502 | 503)
+            && crate::quota_headers::is_single_model_capacity_body(&combined);
         let error_class = if canonical.is_context_length_exceeded
             || is_context_length_exceeded_message(&canonical.message)
         {
@@ -303,6 +305,8 @@ impl PendingAttemptFailure {
             || lower_msg.contains("runtime queue is full")
         {
             ErrorClass::KernelBusy
+        } else if single_model_capacity {
+            ErrorClass::RateLimit429
         } else if matches!(canonical.status, 500..=599)
             && crate::quota_headers::is_overloaded_text(&combined)
         {
@@ -358,16 +362,20 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class,
-            scheduler_signature: None,
+            scheduler_signature: single_model_capacity.then(|| {
+                CompactString::const_new(
+                    scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE,
+                )
+            }),
             retry_after_sec: None,
             quota_headers,
             cooldown_scope,
-            retry_same_account,
+            retry_same_account: retry_same_account && !single_model_capacity,
             wording_only_ban,
             upstream_reason,
             action_url,
             html_or_edge_403,
-            quota_exhausted_confirmed: None,
+            quota_exhausted_confirmed: single_model_capacity.then_some(false),
             auth_dead,
             auth_dead_reason,
         }
@@ -543,11 +551,25 @@ impl PendingAttemptFailure {
         obs: Option<&crate::codex_rate_limits::FrameQuotaObservation>,
         header_retry_after_sec: Option<u64>,
     ) -> Self {
+        let single_model_capacity = self.scheduler_signature.as_deref()
+            == Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
+            || self.canonical.code.as_str()
+                == scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+            || (matches!(self.canonical.status, 429 | 502 | 503)
+                && crate::quota_headers::is_single_model_capacity_body(
+                    &format!("{} {}", self.canonical.code, self.canonical.message)
+                        .to_ascii_lowercase(),
+                ));
         let frame_retry = obs.and_then(|o| o.retry_after_sec);
         if self.retry_after_sec.is_none() {
-            self.retry_after_sec = frame_retry.or(header_retry_after_sec);
+            self.retry_after_sec = if single_model_capacity {
+                header_retry_after_sec
+            } else {
+                frame_retry.or(header_retry_after_sec)
+            };
         }
-        if self.error_class == ErrorClass::RateLimit429
+        if !single_model_capacity
+            && self.error_class == ErrorClass::RateLimit429
             && let Some(q) = obs.and_then(|o| o.quota.as_ref())
         {
             if q.rejected_5h || q.rejected_7d {
@@ -1704,16 +1726,23 @@ pub(super) fn pending_from_pre_commit_sse_error(
     // Same account-side bookkeeping as `PendingAttemptFailure::from_canonical`, keyed on the
     // class the SSE processor already assigned.
     let combined = format!("{} {}", sse_err.error_type, sse_err.message).to_ascii_lowercase();
-    let wording_only_ban = sse_err.error_class == ErrorClass::PermanentBan
+    let single_model_capacity = matches!(status, 429 | 502 | 503)
+        && crate::quota_headers::is_single_model_capacity_body(&combined);
+    let error_class = if single_model_capacity {
+        ErrorClass::RateLimit429
+    } else {
+        sse_err.error_class
+    };
+    let wording_only_ban = error_class == ErrorClass::PermanentBan
         && !crate::quota_headers::is_openai_unauthorized_detail(&sse_err.message)
         && crate::quota_headers::is_wording_only_ban_text(&combined);
     let upstream_reason = crate::quota_headers::extract_structured_upstream_reason(&combined);
     let auth_dead = matches!(
-        sse_err.error_class,
+        error_class,
         ErrorClass::AuthError | ErrorClass::PermanentBan
     ) && !wording_only_ban;
     let auth_dead_reason = auth_dead.then(|| {
-        if sse_err.error_class == ErrorClass::PermanentBan {
+        if error_class == ErrorClass::PermanentBan {
             CompactString::const_new("permanent_ban")
         } else {
             CompactString::const_new("auth_dead")
@@ -1733,23 +1762,26 @@ pub(super) fn pending_from_pre_commit_sse_error(
                 sse_err.message
             },
             status,
-            retryable,
+            retryable: retryable || single_model_capacity,
             is_context_length_exceeded: false,
         },
-        error_class: sse_err.error_class,
-        scheduler_signature: None,
+        error_class,
+        scheduler_signature: single_model_capacity.then(|| {
+            CompactString::const_new(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
+        }),
         retry_after_sec: None,
         quota_headers,
         cooldown_scope,
-        retry_same_account: matches!(
-            sse_err.error_class,
-            ErrorClass::Overloaded529 | ErrorClass::Server5xx | ErrorClass::Timeout
-        ),
+        retry_same_account: !single_model_capacity
+            && matches!(
+                error_class,
+                ErrorClass::Overloaded529 | ErrorClass::Server5xx | ErrorClass::Timeout
+            ),
         wording_only_ban,
         upstream_reason,
         action_url: None,
         html_or_edge_403: false,
-        quota_exhausted_confirmed: None,
+        quota_exhausted_confirmed: single_model_capacity.then_some(false),
         auth_dead,
         auth_dead_reason,
     }

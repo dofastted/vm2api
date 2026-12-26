@@ -1899,7 +1899,9 @@ pub fn classify_node_with_state(
                 let mut earliest_mc: Option<u64> = None;
                 let mut any_overloaded = false;
                 for mc in st.model_cooldowns.values() {
-                    if mc.until_ms > now_ms {
+                    if mc.until_ms > now_ms
+                        && !crate::health::is_single_model_only_cooldown_reason(mc.reason.as_str())
+                    {
                         earliest_mc = Some(match earliest_mc {
                             Some(prev) => prev.min(mc.until_ms),
                             None => mc.until_ms,
