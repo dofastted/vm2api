@@ -108,7 +108,7 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **工具**：仅开放 `video_understanding.get_metadata`（`path.file_id` + `path.download_url`）与 `video_understanding.video_view`（`source_ref: "sediment://<file_id>"`）。请求正文上限 128 KiB，工具结果上限取决于内核：0.5.25 起为 64 MiB，0.5.23 / 0.5.24 为 8 MiB；超限返回 502，不返回截断内容。
 - **归属**：创建时登记 API Key、槽位、上游账号和内核的 `binding_generation`，确认成功后再记下 `download_url` 的 SHA-256。确认和调用只允许原 Key，并固定回原账号；文件不存在、已过期、属于其他 Key、槽位已换绑其他账号、尚未确认或 `download_url` 不符时，一律返回 `404 video_file_unavailable`，不发往上游。存放与有效期同上。
 - **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；除上游 401 按账号登录失效处理外，视频失败对账号健康没有影响：不冷却账号，也不清除已有的失败记录。上游拒绝返回 `video_request_failed`，保留状态码（上游 401 转为 502，避免误认为是调用方的 Key 失效），不透出上游正文。
-- 暂不写用量日志，也不计费。
+- 用量日志与计费见 [Codex 媒体用量与计费](#codex-媒体用量与计费)。
 
 ### Codex Realtime 语音 `/v1/realtime/*`
 
@@ -117,6 +117,23 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp`、`text/plain`（SDP 文本）或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
 - **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
 - **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
+
+### Codex 媒体用量与计费
+
+适用于上面三节的 `/v1/files`、视频和 Realtime 接口。每次操作在用量日志里记一行，渠道分别为 `codex-files`、`codex-video`、`codex-live`，模型列显示工具名（通话显示实际的 Live 模型）。日志和调试记录不保存正文，因此不会留下签名地址。
+
+| 操作 | 费用 | 请求数额度 |
+|------|------|------------|
+| `video_understanding.video_view` 成功 | `codex.media_prices.video_view` | 计 1 次 |
+| Realtime 建链成功 | `codex.media_prices.live_call` | 计 1 次 |
+| 创建和确认上传、`/v1/files`、`get_metadata`、`initialize`、`tools/list`、sideband、挂断 | 0 | 不计 |
+| 本地应答的 `ping`、`notifications/initialized` | 不记日志 | 不计 |
+
+- **单价**：在面板「设置 → OpenAI → 接入 → 媒体」填写，单位美元/次，默认都是 0，不能为负。实际扣费为单价 × 密钥倍率。单价为 0 时不扣钱，仍计 1 次请求数。`sound_generate`、`sound_extend` 两项为 Sound 预留，目前不生效。
+- **失败**：记 0 元和 `error_code`，不计请求数。JSON-RPC 返回 `error` 或 `result.isError` 为 `true` 也算失败：客户端仍收到上游的 HTTP 200，日志里记 502 与 `mcp_error` / `mcp_tool_error`。
+- **客户端提前断开**：结果交回之前断开的，记 499 `client_cancelled`、0 元，不计请求数。已发出的 `video_view` 和建链会在后台执行完，期间仍占用并发。
+- 在确定要执行哪项操作之前就被拒绝的请求（密钥无效、额度或 RPM 不足、开关已关、正文不合法）不记用量日志。
+- 重新计算价格时跳过这些记录。
 
 ### Anthropic 工具续接
 

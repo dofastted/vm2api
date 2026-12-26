@@ -128,7 +128,9 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport
     codex.session_isolation_by_key codex.convert.completions_to_codex
     codex.convert.chat_to_codex
-    codex.media.video codex.media.live codex.media.sound codex.workspace_privacy.enabled`),
+    codex.media.video codex.media.live codex.media.sound codex.workspace_privacy.enabled
+    codex.media_prices.video_view codex.media_prices.live_call
+    codex.media_prices.sound_generate codex.media_prices.sound_extend`),
   google: words(`gemini.shm gemini.pool.accounts_per_daemon
     gemini.pool.timeout_ms gemini.pool.usage_probe_account_ids
     gemini.waf_sanitizer.enabled gemini.waf_sanitizer.text_data_url_mode

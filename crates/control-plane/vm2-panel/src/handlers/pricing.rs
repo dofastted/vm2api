@@ -92,7 +92,10 @@ fn compute_batch(engine: &dyn PriceEngine, rows: &[Value]) -> (RepriceResult, Ve
     let mut out = RepriceResult::default();
     let mut updates = Vec::new();
     for r in rows {
-        if r["image_locked"] == true || !r["image_billing_snapshot"].is_null() {
+        if r["image_locked"] == true
+            || !r["image_billing_snapshot"].is_null()
+            || r["price_source"] == vm2_core::routing::MEDIA_PRICE_SOURCE
+        {
             out.skipped_locked += 1;
             continue;
         }
@@ -221,6 +224,7 @@ const UPDATE_SQL: &str = "
               long_context
             )
            WHERE u.id = v.id AND u.image_billing_snapshot IS NULL
+             AND u.price_source IS DISTINCT FROM 'media_per_call'
         ";
 
 /// `_applyPgRepriceUpdatesAsync(pool, updates)` (id-sorted, one statement).
@@ -474,10 +478,19 @@ mod tests {
                 "total_cost": null,
                 "pricing_model": "unpriced",
             }),
+            // A media call keeps its per-call price.
+            json!({
+                "id": "r3",
+                "created_at": "2026-12-17T00:00:02.000Z",
+                "model": "video_understanding.video_view",
+                "total_cost": 0.02,
+                "pricing_model": "video_understanding.video_view",
+                "price_source": "media_per_call",
+            }),
         ];
 
         let (res, updates) = compute_batch(&MockFallbackEngine, &rows);
-        assert_eq!(res.rows, 2);
+        assert_eq!((res.rows, res.skipped_locked), (2, 1));
         assert_eq!(res.changed, 2);
         assert_eq!(res.still_unpriced, 0);
         assert_eq!(updates.len(), 2);

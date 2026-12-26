@@ -785,6 +785,7 @@ describe('in-flight log helpers and stable row key', () => {
     expect(viaLabel('gemini_api_key')).toBe('Gemini API Key (gemini_api_key)')
     expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
     expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')
+    expect(viaLabel('codex-video')).toBe('Codex 视频 (codex-video)')
     expect(viaLabel('crag-gemini')).toContain('CRAGGemini')
 
     const validated = validateLogsSearch({ q: '  rate_limit  ' })

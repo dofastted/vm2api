@@ -1094,6 +1094,18 @@ const ACCESS_ANTHROPIC: SettingPage = {
 
 const byCodex = { needs: 'codex.enabled' }
 const allow = { ...byCodex, onValue: 'allow', offValue: 'reject' }
+/** 每成功一次扣多少，对应开关关闭时不可改。 */
+const mediaPrice = (
+  label: string,
+  key: string,
+  media: string,
+  hint?: string
+): NumRow =>
+  N(label, `codex.media_prices.${key}`, '美元/次', 0, 1000, {
+    decimal: true,
+    needs: `codex.media.${media}`,
+    hint,
+  })
 const ACCESS_OPENAI: SettingPage = {
   id: 'access',
   label: '接入',
@@ -1118,6 +1130,20 @@ const ACCESS_OPENAI: SettingPage = {
         ...byCodex,
         hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
       }),
+      mediaPrice(
+        '看视频单价',
+        'video_view',
+        'video',
+        '模型每取一段画面或声音算一次。填 0 不扣钱，仍计入请求数。'
+      ),
+      mediaPrice(
+        '语音通话单价',
+        'live_call',
+        'live',
+        '每接通一次算一次，与通话时长无关。'
+      ),
+      mediaPrice('Sound 生成单价', 'sound_generate', 'sound'),
+      mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],
   more: [

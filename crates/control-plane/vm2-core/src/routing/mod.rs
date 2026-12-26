@@ -9,7 +9,7 @@ mod regex_check;
 pub mod tz;
 pub mod vendors;
 
-use crate::jscompat_local::json::{parse, stringify_pretty};
+use crate::jscompat_local::json::{num, parse, stringify_pretty};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::Write as _;
@@ -42,6 +42,49 @@ impl CodexMedia {
 
     pub fn to_json(self) -> Value {
         json!({ "video": self.video, "sound": self.sound, "live": self.live })
+    }
+}
+
+/// `usage_logs.price_source` of every Codex media row. A reprice works from tokens, which these
+/// rows do not have, so it skips them by this value.
+pub const MEDIA_PRICE_SOURCE: &str = "media_per_call";
+
+/// USD per call of the billable media operations (`codex.media_prices`). A missing or malformed
+/// price is 0: the call is logged and counted, but costs nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodexMediaPrices {
+    pub video_view: f64,
+    pub live_call: f64,
+    pub sound_generate: f64,
+    pub sound_extend: f64,
+}
+
+impl CodexMediaPrices {
+    pub const KEYS: [&str; 4] = ["video_view", "live_call", "sound_generate", "sound_extend"];
+
+    pub fn parse_price(value: &Value) -> Option<f64> {
+        value.as_f64().filter(|p| p.is_finite() && *p >= 0.0)
+    }
+
+    /// Reads the prices from the `codex` section of a routing document.
+    pub fn of(codex: &Value) -> Self {
+        let prices = &codex["media_prices"];
+        let price = |key: &str| Self::parse_price(&prices[key]).unwrap_or(0.0);
+        Self {
+            video_view: price("video_view"),
+            live_call: price("live_call"),
+            sound_generate: price("sound_generate"),
+            sound_extend: price("sound_extend"),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "video_view": num(self.video_view),
+            "live_call": num(self.live_call),
+            "sound_generate": num(self.sound_generate),
+            "sound_extend": num(self.sound_extend),
+        })
     }
 }
 
