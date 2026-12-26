@@ -118,6 +118,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
     anthropic.thinking_signature_pool.enabled
     anthropic.thinking_signature_pool.signatures
+    anthropic.thinking_signature_pool.account_ids
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
@@ -1479,15 +1480,18 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
 
     const enPath = 'anthropic.thinking_signature_pool.enabled'
     const sigsPath = 'anthropic.thinking_signature_pool.signatures'
+    const acctsPath = 'anthropic.thinking_signature_pool.account_ids'
     const omitted = docsOf({ anthropic: {} })
     expect(serverValue(omitted, 'anthropic', enPath)).toBe(false)
     expect(serverValue(omitted, 'anthropic', sigsPath)).toEqual([])
+    expect(serverValue(omitted, 'anthropic', acctsPath)).toEqual([])
     expect(
       buildRequests(
         omitted,
         edit(omitted, 'anthropic', {
           [enPath]: true,
           [sigsPath]: ['sig_a', 'sig_b'],
+          [acctsPath]: ['cf-pro-1', 'cf-pro-2'],
         }),
         'anthropic'
       ).routing
@@ -1496,6 +1500,7 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
         thinking_signature_pool: {
           enabled: true,
           signatures: ['sig_a', 'sig_b'],
+          account_ids: ['cf-pro-1', 'cf-pro-2'],
         },
       },
     })

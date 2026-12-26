@@ -4355,6 +4355,130 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
 }
 
 #[test]
+fn thinking_signature_pool_account_ids_allowlist_scopes_replacement_and_preserves_unlisted_slots() {
+    let routing_scoped = json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": ["POOL_SCOPED_SIG_1", "POOL_SCOPED_SIG_2"],
+                "account_ids": [
+                    "  cf-pro-target-1  ",
+                    "acct-uuid-target-2",
+                    "cf-pro-target-1",
+                    "",
+                    "bad id with space"
+                ]
+            }
+        }
+    });
+    let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_scoped);
+    assert!(cfg.is_thinking_signature_replace_active());
+    assert_eq!(
+        cfg.thinking_signature_pool.account_ids.as_ref(),
+        &[
+            "cf-pro-target-1".to_owned(),
+            "acct-uuid-target-2".to_owned()
+        ]
+    );
+
+    // Serde round-trip keeps account_ids, and legacy JSON omitting account_ids defaults to [].
+    let serialized = serde_json::to_value(&cfg.thinking_signature_pool).unwrap();
+    assert_eq!(
+        serialized,
+        json!({
+            "enabled": true,
+            "signatures": ["POOL_SCOPED_SIG_1", "POOL_SCOPED_SIG_2"],
+            "account_ids": ["cf-pro-target-1", "acct-uuid-target-2"]
+        })
+    );
+    let legacy_pool: AnthropicThinkingSignaturePool = serde_json::from_value(json!({
+        "enabled": true,
+        "signatures": ["LEGACY_SIG"]
+    }))
+    .unwrap();
+    assert!(legacy_pool.account_ids.is_empty());
+
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-5-5",
+        false,
+    ));
+    req.items.push(FlatItem::user_text(0, "hello"));
+    req.items.push(FlatItem {
+        block: FlatBlock::Thinking {
+            text: Some("thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some("max-prod-uuid".into()),
+                "ORIG_SIG_KEEP",
+            )),
+            sealed: None,
+        },
+        readonly_protected: true,
+        ..FlatItem::assistant_text(1, "")
+    });
+    req.items.push(FlatItem::user_text(2, "next"));
+    let shared = Arc::new(req);
+
+    // 1. Slot matched by `slot_id` (VM ID like `cf-pro-target-1`) has its signature replaced.
+    let mut ctx_by_slot = SlotContext::new(TargetChannel::CcNativeCrag, "cf-pro-target-1");
+    ctx_by_slot.account_id = "some-other-uuid".into();
+    assert!(cfg.should_replace_thinking_signatures(&ctx_by_slot));
+    let mut draft_slot = AttemptDraft::from_shared(Arc::clone(&shared));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_slot, &ctx_by_slot, &cfg)
+        .unwrap();
+    let replaced_slot_sig = draft_slot.items().iter().find_map(|it| match &it.block {
+        FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => Some(sig.raw_signature.as_str()),
+        _ => None,
+    });
+    assert!(matches!(
+        replaced_slot_sig,
+        Some("POOL_SCOPED_SIG_1" | "POOL_SCOPED_SIG_2")
+    ));
+
+    // 2. Slot matched by `account_id` (Anthropic account_uuid) also has its signature replaced.
+    let mut ctx_by_acct = SlotContext::new(TargetChannel::CcNativeCrag, "cf-unlisted-slot");
+    ctx_by_acct.account_id = "acct-uuid-target-2".into();
+    assert!(cfg.should_replace_thinking_signatures(&ctx_by_acct));
+    let mut draft_acct = AttemptDraft::from_shared(Arc::clone(&shared));
+    let direct_count = AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+        &mut draft_acct,
+        &ctx_by_acct,
+        &cfg.thinking_signature_pool,
+    );
+    assert_eq!(direct_count, 1);
+
+    // 3. Unlisted production Max account is completely untouched (both sanitize & direct helper).
+    let mut ctx_other = SlotContext::new(TargetChannel::CcNativeCrag, "cf-max-prod-999");
+    ctx_other.account_id = "max-prod-uuid".into();
+    assert!(!cfg.should_replace_thinking_signatures(&ctx_other));
+    let mut draft_other = AttemptDraft::from_shared(Arc::clone(&shared));
+    assert_eq!(
+        AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+            &mut draft_other,
+            &ctx_other,
+            &cfg.thinking_signature_pool,
+        ),
+        0
+    );
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_other, &ctx_other, &cfg)
+        .unwrap();
+    let untouched_sig = draft_other.items().iter().find_map(|it| match &it.block {
+        FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => Some(sig.raw_signature.as_str()),
+        _ => None,
+    });
+    assert_eq!(untouched_sig, Some("ORIG_SIG_KEEP"));
+}
+
+#[test]
 fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
     // Representative signatures across the four protobuf/base64 schema families observed on
     // real Claude 4.5 / 4.6 / 4.7 / 5 / Fable upstreams (synthetic payloads, same prefixes):

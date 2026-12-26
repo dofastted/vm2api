@@ -1081,14 +1081,16 @@ pub fn anthropic(body: &Value) -> VResult {
 
 pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
     use vm2_core::routing::normalize::{
-        MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS, MAX_ANTHROPIC_THINKING_SIGNATURES,
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS, MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURES,
     };
     let code = "invalid_anthropic_thinking_signature_pool";
     let Some(o) = plain_object(Some(raw)) else {
         return Err(bad(code, format!("{p} 必须是对象")));
     };
     for k in keys(o) {
-        if !matches!(k.as_str(), "enabled" | "signatures") {
+        if !matches!(k.as_str(), "enabled" | "signatures" | "account_ids") {
             return Err(bad(code, format!("{p}.{k} 不受支持")));
         }
     }
@@ -1127,6 +1129,44 @@ pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
                 return Err(bad(
                     code,
                     format!("{p}.signatures[{i}] 不能包含空白或控制字符"),
+                ));
+            }
+        }
+    }
+    if let Some(ids_val) = o.get("account_ids") {
+        let Some(items) = ids_val.as_array() else {
+            return Err(bad(code, format!("{p}.account_ids 必须是字符串数组")));
+        };
+        if items.len() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+            return Err(bad(
+                code,
+                format!(
+                    "{p}.account_ids 最多允许 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS} 个"
+                ),
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 必须是字符串")));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 不能为空")));
+            }
+            if trimmed.chars().count() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS {
+                return Err(bad(
+                    code,
+                    format!(
+                        "{p}.account_ids[{i}] 长度不能超过 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS} 字符"
+                    ),
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(bad(
+                    code,
+                    format!("{p}.account_ids[{i}] 不能包含空白或控制字符"),
                 ));
             }
         }
