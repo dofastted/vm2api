@@ -73,7 +73,8 @@ impl SchedulerEngine {
             if let Some(rt) = self.nodes.get(node_key) {
                 let mut st = rt.inner.lock();
                 st.gemini_health = Some(Arc::new(health.clone()));
-                if health.available() && st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                if health.available() && st.node_cooldown_reason.as_deref() == Some("ban_suspected")
+                {
                     st.node_cooldown_until_ms = 0;
                     st.node_cooldown_reason = None;
                 }
@@ -385,9 +386,7 @@ impl SchedulerEngine {
                 );
             } else if matches!(
                 eff_class,
-                ErrorClass::QuotaExhausted
-                    | ErrorClass::RateLimit429
-                    | ErrorClass::Overloaded529
+                ErrorClass::QuotaExhausted | ErrorClass::RateLimit429 | ErrorClass::Overloaded529
             ) {
                 health::apply_gemini_host_scoped_cooldown(
                     lease,

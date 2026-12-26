@@ -935,8 +935,8 @@ mod stop_proxy_egress_tests {
         ContainerDetails, DockerApi, DockerError, ExecOutput, ExecRequest, MemoryDocker,
         NetworkInfo, UpdateRequest,
     };
-    use crate::spec::ContainerSpec;
     use crate::egress::{CmdOut, ContainerRow, EgressContainerState};
+    use crate::spec::ContainerSpec;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -1108,7 +1108,6 @@ mod stop_proxy_egress_tests {
             pool_config: None,
             runtime: Runtime::Process,
             bin: "/bin/true",
-            engine_go: true,
             internal_probe_env: false,
             host_root: &root,
             platform: "",
@@ -1142,15 +1141,19 @@ mod stop_proxy_egress_tests {
         assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
         let partial_calls = host.calls.lock().unwrap().clone();
         assert!(
-            partial_calls.iter().any(|args| args.iter().any(|a| a == "-D")
-                && args.iter().any(|a| a == "INPUT")
-                && args.windows(2).any(|w| w[0] == "-p" && w[1] == "udp")),
+            partial_calls
+                .iter()
+                .any(|args| args.iter().any(|a| a == "-D")
+                    && args.iter().any(|a| a == "INPUT")
+                    && args.windows(2).any(|w| w[0] == "-p" && w[1] == "udp")),
             "non-colliding UDP INPUT rule must still be deleted: {partial_calls:?}"
         );
         assert!(
-            partial_calls.iter().all(|args| !(args.iter().any(|a| a == "-D")
-                && args.iter().any(|a| a == "INPUT")
-                && args.windows(2).any(|w| w[0] == "-p" && w[1] == "tcp"))),
+            partial_calls
+                .iter()
+                .all(|args| !(args.iter().any(|a| a == "-D")
+                    && args.iter().any(|a| a == "INPUT")
+                    && args.windows(2).any(|w| w[0] == "-p" && w[1] == "tcp"))),
             "colliding TCP INPUT rule must be skipped: {partial_calls:?}"
         );
 
@@ -1175,15 +1178,19 @@ mod stop_proxy_egress_tests {
         assert!(egress.stop_proxy_egress(target_id, None).await.unwrap());
         let bridge_calls = host.calls.lock().unwrap().clone();
         assert!(
-            bridge_calls.iter().any(|args| args.iter().any(|a| a == "-D")
-                && args.iter().any(|a| a == "INPUT")
-                && args.windows(2).any(|w| w[0] == "-i" && w[1] == target_bridge)),
+            bridge_calls
+                .iter()
+                .any(|args| args.iter().any(|a| a == "-D")
+                    && args.iter().any(|a| a == "INPUT")
+                    && args
+                        .windows(2)
+                        .any(|w| w[0] == "-i" && w[1] == target_bridge)),
             "target bridge rule must be deleted via -S INPUT inspection: {bridge_calls:?}"
         );
         assert!(
-            bridge_calls
-                .iter()
-                .all(|args| !args.windows(2).any(|w| w[0] == "-i" && w[1] == other_bridge)),
+            bridge_calls.iter().all(|args| !args
+                .windows(2)
+                .any(|w| w[0] == "-i" && w[1] == other_bridge)),
             "other bridge rule must never be deleted: {bridge_calls:?}"
         );
         host.input_rules_stdout.lock().unwrap().clear();
@@ -1244,7 +1251,6 @@ mod stop_proxy_egress_tests {
             pool_config: None,
             runtime: Runtime::Process,
             bin: "/bin/true",
-            engine_go: true,
             internal_probe_env: false,
             host_root: &root,
             platform: "",

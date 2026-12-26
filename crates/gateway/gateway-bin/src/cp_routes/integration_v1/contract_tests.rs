@@ -1652,12 +1652,24 @@ async fn pool_mortality_accepts_overview_or_analytics_read_and_denies_other_scop
     let rt = runtime(store.clone(), panel);
 
     set_scopes(&store, &["vms:read"]).await;
-    let (status, out) = send(&rt, "GET", "analytics/pool-mortality?window=24h", Value::Null).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=24h",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(out["error"]["code"], "scope_denied");
 
     set_scopes(&store, &["overview:read"]).await;
-    let (status, out) = send(&rt, "GET", "analytics/pool-mortality?window=6h", Value::Null).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=6h",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         out["data"]["forwarded"],

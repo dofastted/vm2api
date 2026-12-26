@@ -1,4 +1,8 @@
 mod review_prefix;
+use crate::afo_policy::{
+    detect_high_confidence_abuse_combo, detect_safety_classifier_pollution,
+    is_heuristic_stop_reason_refusal,
+};
 use crate::auto_backfill::{
     AutoBackfillEngine, RefusalLearnEvent, auto_backfill_enabled, extract_refusal_learning_slices,
     principal_hash_hex,
@@ -7,10 +11,6 @@ use crate::error::RiskError;
 use crate::minhash::{
     REFUSAL_SIMILARITY, RefusalGuardIndex, RefusalGuardMatch, find_refusal_guard_match,
     normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
-};
-use crate::afo_policy::{
-    detect_high_confidence_abuse_combo, detect_safety_classifier_pollution,
-    is_heuristic_stop_reason_refusal,
 };
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
@@ -1375,7 +1375,7 @@ impl UnifiedPreDispatchGate {
 
         let learn_session_id = gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
             .iter()
-            .find_map(|name| header_ci(&input.headers, name))
+            .find_map(|name| header_ci(input.headers, name))
             .map(ToOwned::to_owned);
         let learn_device_id = input
             .headers
@@ -3095,6 +3095,7 @@ impl UnifiedPreDispatchGate {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_inner(
         &self,
         input: &PreDispatchInput<'_>,
@@ -3243,8 +3244,9 @@ impl UnifiedPreDispatchGate {
             return Ok(PreDispatchDecision::Block {
                 http_status: 400,
                 code: CompactString::const_new("refusal_guard"),
-                message: "当前会话已触发上游安全分类器中止，请开启新会话并修改内容，勿在原会话继续重试。"
-                    .to_owned(),
+                message:
+                    "当前会话已触发上游安全分类器中止，请开启新会话并修改内容，勿在原会话继续重试。"
+                        .to_owned(),
             });
         }
 

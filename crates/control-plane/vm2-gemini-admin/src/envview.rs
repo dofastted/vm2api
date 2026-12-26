@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn disabled_env_preserves_terminal_reasons_by_priority_without_collapsing_to_model_test_pending()
-    {
+     {
         // Case 1: auth_state == "disabled", models not discovered, live_node has initializing/model_test_pending
         // alongside terminal reasons in health_verdict / credential_health / account_health / remediation.
         let cases: &[(&str, Value, Value, &str)] = &[
@@ -606,7 +606,8 @@ mod tests {
         assert_eq!(view["recommended_action"], "rebind_proxy_first");
 
         // verification_required + clean proxy -> verify
-        let env_verify_clean = json!({"id": "e3", "auth_state": "authorized", "proxy_id": "px-clean"});
+        let env_verify_clean =
+            json!({"id": "e3", "auth_state": "authorized", "proxy_id": "px-clean"});
         opts.shared_slash24 = false;
         let view = environment_view(&env_verify_clean, &opts).unwrap();
         assert_eq!(view["proxy_risk_flags"], json!([]));
@@ -1424,8 +1425,8 @@ pub fn shared_slash24_env_ids(
             continue;
         };
         let owner = owner_of(id);
-        let row = proxy_record_for(pool, proxy_id, owner.as_deref())
-            .or_else(|| pool.with_auth(proxy_id));
+        let row =
+            proxy_record_for(pool, proxy_id, owner.as_deref()).or_else(|| pool.with_auth(proxy_id));
         let Some(row) = row else {
             continue;
         };
@@ -1773,14 +1774,8 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let cred_action = cred["action"].as_str();
     let proxy_missing =
         proxy_id.is_some() && o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none();
-    let reason = resolve_unschedulable_reason(
-        value,
-        o,
-        auth_state,
-        retired,
-        operator_off,
-        proxy_missing,
-    );
+    let reason =
+        resolve_unschedulable_reason(value, o, auth_state, retired, operator_off, proxy_missing);
     let raw_google_status = health["status"].as_str().unwrap_or("initializing");
     let google_status = if retired {
         raw_google_status

@@ -23,7 +23,8 @@
    "scripts/gemini_host_apparmor.py",
    "scripts/gemini_host_inference.py",
    "scripts/gemini_host_native.py",
-   "scripts/codex-video-mcp.py"
+   "scripts/codex-video-mcp.py",
+   "scripts/reap-account-anomalies.py"
   ],
   "retained_shell_and_ops": [
    "tools/os-image/build-custom-debian13-kernel.sh",
@@ -39,6 +40,8 @@
    "tools/ci/",
    "scripts/fetch-payload.mjs",
    "scripts/lib/",
+   "scripts/test_reap_account_anomalies.py",
+   "scripts/verify_afo_contract.py",
    "tools/bench/perf/pg-redis-inheritance/",
    "tools/bench/perf/replay-window/",
    "tools/test/probe-anthropic-thinking-signatures.mjs",
@@ -331,6 +334,8 @@
     "vm_cluster"
    ],
    "tables": [
+    "account_remediation_actions",
+    "afo_sync_outbox",
     "cluster_node_direct_links",
     "cluster_nodes",
     "slot_identities",

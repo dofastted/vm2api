@@ -1051,10 +1051,8 @@ impl ControlPlaneRuntime {
             sched_events: Arc::clone(&sched_hub),
             http_client: http_direct.clone(),
             pg_notify_active,
-            remediation_recovery: Some(
-                Arc::clone(&remediation_rt)
-                    as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>,
-            ),
+            remediation_recovery: Some(Arc::clone(&remediation_rt)
+                as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>),
         });
 
         // 9b. Build monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`,
@@ -1116,11 +1114,8 @@ impl ControlPlaneRuntime {
             let proxies_weak = Arc::downgrade(&slot_plane.proxies);
             let engine_weak = Arc::downgrade(&engine);
             let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
-            let _ = wired
-                .dataplane
-                .failover
-                .claude_auth_dead_hook
-                .set(Arc::new(move |node_key, reason| {
+            let _ = wired.dataplane.failover.claude_auth_dead_hook.set(Arc::new(
+                move |node_key, reason| {
                     let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
                         return;
                     };
@@ -1138,7 +1133,8 @@ impl ControlPlaneRuntime {
                         let pid = row
                             .get("id")
                             .map(vm2_slot::jscompat_local::json::JsValue::to_js_string);
-                        let rv = serde_json::Value::Object(vm2_slot::json_bridge::obj_to_serde(row));
+                        let rv =
+                            serde_json::Value::Object(vm2_slot::json_bridge::obj_to_serde(row));
                         let Some(subnet) = vm2_slot::proxy_risk::proxy_slash24(&rv) else {
                             continue;
                         };
@@ -1210,7 +1206,8 @@ impl ControlPlaneRuntime {
                             "recorded Claude /24 ban with no surviving Claude peers"
                         );
                     }
-                }));
+                },
+            ));
         }
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),

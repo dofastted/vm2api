@@ -529,12 +529,12 @@ impl<S: SlotRecords> ExitController<S> {
             return Err(ControlError::VmNotFound);
         };
         let plat = slot_bind_platform(&vm);
-        let row = self
-            .pool
-            .pool
-            .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
-                self.slots.get(id).map(|v| slot_bind_platform(&v))
-            })?;
+        let row =
+            self.pool
+                .pool
+                .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
+                    self.slots.get(id).map(|v| slot_bind_platform(&v))
+                })?;
         let audit = self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_bind", actor)?;
         let id = str_or_empty(row.get("id"));
         Ok(ExplicitOutcome {

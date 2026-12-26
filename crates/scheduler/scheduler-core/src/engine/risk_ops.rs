@@ -275,10 +275,10 @@ impl SchedulerEngine {
                 paused_node_keys: Vec::new(),
             };
         }
-        let ban_count_24h = self
-            .subnet_cascade_tracker
-            .lock()
-            .record_ban(dead_subnet, dead_node_key, now_ms);
+        let ban_count_24h =
+            self.subnet_cascade_tracker
+                .lock()
+                .record_ban(dead_subnet, dead_node_key, now_ms);
         let fleet_breaker_tripped = self
             .health_tracker
             .is_breaker_tripped(Platform::Claude, now_ms);
@@ -666,18 +666,16 @@ mod tests {
 
         // 1. Default config is dry_run=true; first ban on /24 stays below threshold (2) -> alert only.
         let default_cfg = SubnetCascadeConfig::default();
-        assert!(default_cfg.dry_run, "subnet cascade must default to dry_run");
+        assert!(
+            default_cfg.dry_run,
+            "subnet cascade must default to dry_run"
+        );
         let cfg = SubnetCascadeConfig {
             dry_run: false,
             ..SubnetCascadeConfig::default()
         };
-        let out1 = engine.handle_claude_subnet_cascade(
-            "claude_vm:vm1",
-            "192.0.2.0/24",
-            &peers,
-            now,
-            &cfg,
-        );
+        let out1 =
+            engine.handle_claude_subnet_cascade("claude_vm:vm1", "192.0.2.0/24", &peers, now, &cfg);
         assert_eq!(out1.ban_count_24h, 1);
         assert!(out1.paused_node_keys.is_empty());
 

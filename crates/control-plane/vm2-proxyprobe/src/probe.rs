@@ -1400,11 +1400,7 @@ impl ProbeLoop {
     /// Spawn a non-blocking background `refresh_stale_geo` task if no sweep is already running.
     /// Returns `true` if a new background sweep was spawned, `false` if skipped due to re-entrancy
     /// or `max_per_tick == 0`.
-    pub fn spawn_refresh_stale_geo(
-        self: &Arc<Self>,
-        max_age_ms: i64,
-        max_per_tick: usize,
-    ) -> bool {
+    pub fn spawn_refresh_stale_geo(self: &Arc<Self>, max_age_ms: i64, max_per_tick: usize) -> bool {
         if max_per_tick == 0 {
             return false;
         }
@@ -1417,11 +1413,7 @@ impl ProbeLoop {
         let lp = Arc::clone(self);
         tokio::spawn(async move {
             let _ = lp
-                .refresh_stale_geo_with_budget(
-                    max_age_ms,
-                    max_per_tick,
-                    GEO_AUTO_REFRESH_BUDGET_MS,
-                )
+                .refresh_stale_geo_with_budget(max_age_ms, max_per_tick, GEO_AUTO_REFRESH_BUDGET_MS)
                 .await;
         });
         true
@@ -1694,10 +1686,8 @@ impl ProbeLoop {
                             if other_vms.is_empty() {
                                 continue;
                             }
-                            let other_ip = other
-                                .get("geo_ip")
-                                .and_then(JsValue::as_str)
-                                .map(str::trim);
+                            let other_ip =
+                                other.get("geo_ip").and_then(JsValue::as_str).map(str::trim);
                             if other_ip == Some(cur_ip.as_str()) {
                                 collision_peers.push((other_id, other_vms));
                             }
@@ -2158,7 +2148,8 @@ mod geo_drift_tests {
     #[tokio::test]
     async fn refresh_stale_geo_caps_per_tick_records_drift_and_warns_on_collision() {
         let now_ms = Arc::new(AtomicI64::new(1_800_000_000_000_i64));
-        let stale_iso = iso_from_ms(now_ms.load(Ordering::SeqCst) - GEO_AUTO_REFRESH_MAX_AGE_MS - 60_000);
+        let stale_iso =
+            iso_from_ms(now_ms.load(Ordering::SeqCst) - GEO_AUTO_REFRESH_MAX_AGE_MS - 60_000);
         let fresh_iso = iso_from_ms(now_ms.load(Ordering::SeqCst) - 60_000);
 
         let rows = vec![
@@ -2223,7 +2214,8 @@ mod geo_drift_tests {
             calls: AtomicUsize::new(0),
             v6_calls: AtomicUsize::new(0),
         });
-        let warnings: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let warnings: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
         let warnings_sink = Arc::clone(&warnings);
         let clock_ref = Arc::clone(&now_ms);
 
@@ -2282,11 +2274,15 @@ mod geo_drift_tests {
 
         let logs = warnings.lock().clone();
         assert!(
-            logs.iter().any(|m| m.contains("[proxy-geo-drift]") && m.contains("198.18.0.10") && m.contains("203.0.113.50")),
+            logs.iter().any(|m| m.contains("[proxy-geo-drift]")
+                && m.contains("198.18.0.10")
+                && m.contains("203.0.113.50")),
             "expected drift warning, got: {logs:?}"
         );
         assert!(
-            logs.iter().any(|m| m.contains("[proxy-geo-collision]") && m.contains("px-active") && m.contains("203.0.113.50")),
+            logs.iter().any(|m| m.contains("[proxy-geo-collision]")
+                && m.contains("px-active")
+                && m.contains("203.0.113.50")),
             "expected collision warning, got: {logs:?}"
         );
     }

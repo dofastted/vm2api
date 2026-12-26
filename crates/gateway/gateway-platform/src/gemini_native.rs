@@ -3967,7 +3967,8 @@ impl GeminiUpstreamEventDecoder {
         let mut frame_finish_reason: Option<String> = None;
         if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
             if cands.is_empty() {
-                self.diag_empty_candidates_frames = self.diag_empty_candidates_frames.saturating_add(1);
+                self.diag_empty_candidates_frames =
+                    self.diag_empty_candidates_frames.saturating_add(1);
             }
             if let Some(cand) = cands.first() {
                 self.ensure_message_start(&chunk, out);
@@ -4004,9 +4005,13 @@ impl GeminiUpstreamEventDecoder {
                     });
                 }
 
-                if let Some(raw_fr) = cand.get("finishReason").and_then(Value::as_str).map(str::trim)
+                if let Some(raw_fr) = cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
                 {
-                    if raw_fr.is_empty() || raw_fr.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED") {
+                    if raw_fr.is_empty() || raw_fr.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+                    {
                         self.diag_saw_unspecified_finish_reason = true;
                     } else {
                         frame_finish_reason = Some(raw_fr.to_owned());

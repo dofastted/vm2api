@@ -368,7 +368,8 @@ fn vm_platform(vm: &Value) -> &'static str {
         }
     }
     if vm.get("codex_kernel") == Some(&Value::Bool(true))
-        || (vm.get("codex").is_some_and(Value::is_object) && !vm.get("claude").is_some_and(Value::is_object))
+        || (vm.get("codex").is_some_and(Value::is_object)
+            && !vm.get("claude").is_some_and(Value::is_object))
     {
         return "openai";
     }
@@ -1573,10 +1574,22 @@ mod tests {
 
     #[test]
     fn vm_platform_classifies_codex_and_claude() {
-        assert_eq!(vm_platform(&json!({ "id": "v1", "platform": "openai" })), "openai");
-        assert_eq!(vm_platform(&json!({ "id": "v2", "family": "codex" })), "openai");
-        assert_eq!(vm_platform(&json!({ "id": "v3", "codex_kernel": true })), "openai");
-        assert_eq!(vm_platform(&json!({ "id": "v4", "platform": "anthropic" })), "anthropic");
+        assert_eq!(
+            vm_platform(&json!({ "id": "v1", "platform": "openai" })),
+            "openai"
+        );
+        assert_eq!(
+            vm_platform(&json!({ "id": "v2", "family": "codex" })),
+            "openai"
+        );
+        assert_eq!(
+            vm_platform(&json!({ "id": "v3", "codex_kernel": true })),
+            "openai"
+        );
+        assert_eq!(
+            vm_platform(&json!({ "id": "v4", "platform": "anthropic" })),
+            "anthropic"
+        );
         assert_eq!(vm_platform(&json!({ "id": "v5" })), "anthropic");
     }
 

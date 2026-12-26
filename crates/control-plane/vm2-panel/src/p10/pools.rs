@@ -1279,8 +1279,12 @@ fn evaluate_pool_proxy_risk(
             }
         }
     }
-    let conflicts =
-        vm2_slot::proxy_risk::audit_pool_member_subnets(pool_id, pool_name, &vm_subnets, claude_ids);
+    let conflicts = vm2_slot::proxy_risk::audit_pool_member_subnets(
+        pool_id,
+        pool_name,
+        &vm_subnets,
+        claude_ids,
+    );
     if enforce {
         if let Some(first) = conflicts.first() {
             return Err(PoolErr {
@@ -4041,15 +4045,9 @@ mod saturation_attribute_tests {
         let members = vec!["vm-a".to_owned(), "vm-b".to_owned()];
 
         // Default warn-only mode (enforce=false): allows pool mutation and returns structured warnings.
-        let warnings = super::evaluate_pool_proxy_risk(
-            "pool-zero",
-            "零注入池",
-            true,
-            &members,
-            &rows,
-            false,
-        )
-        .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
+        let warnings =
+            super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, false)
+                .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
         assert_eq!(warnings.len(), 2);
         assert_eq!(warnings[0]["code"], json!("proxy_subnet_conflict"));
         assert_eq!(warnings[0]["severity"], json!("danger"));
@@ -4057,15 +4055,9 @@ mod saturation_attribute_tests {
         assert_eq!(warnings[1]["severity"], json!("danger"));
 
         // Explicit enforce=true returns 409 CONFLICT.
-        let err_subnet = super::evaluate_pool_proxy_risk(
-            "pool-zero",
-            "零注入池",
-            true,
-            &members,
-            &rows,
-            true,
-        )
-        .expect_err("enforce=true must reject /24 conflict with 409");
+        let err_subnet =
+            super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, true)
+                .expect_err("enforce=true must reject /24 conflict with 409");
         assert_eq!(err_subnet.status, Some(http::StatusCode::CONFLICT.as_u16()));
         assert_eq!(err_subnet.code, "proxy_subnet_conflict");
 

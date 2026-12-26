@@ -46,8 +46,7 @@ pub enum BindPlatform {
 /// Clamp a per-platform bind limit (`bind_limit_codex` allows `0..=32`, `bind_limit_gemini` `1..=32`).
 /// Null or empty string falls back to `fallback`.
 pub fn clamp_platform_bind_limit(value: &JsValue, min: f64, fallback: f64) -> f64 {
-    if matches!(value, JsValue::Null)
-        || matches!(value, JsValue::String(s) if s.trim().is_empty())
+    if matches!(value, JsValue::Null) || matches!(value, JsValue::String(s) if s.trim().is_empty())
     {
         return fallback;
     }
@@ -432,7 +431,9 @@ impl ProxyPool {
         force: bool,
     ) -> Result<JsObject, BindError> {
         let vm = jsjson::js_trim(vm_id);
-        let platform = (!vm.is_empty()).then(|| (self.vm_platform_of)(vm)).flatten();
+        let platform = (!vm.is_empty())
+            .then(|| (self.vm_platform_of)(vm))
+            .flatten();
         self.bind_with_platform(proxy_id, vm_id, force, platform)
     }
 

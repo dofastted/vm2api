@@ -1009,7 +1009,8 @@ pub fn after_judge(
     }
     let by = if reason_is("fallback_safe")
         || reason_is("fallback_replay")
-        || (reason_is("replay") && matches!(verdict.fields.get("fallback"), Some(Value::Bool(true))))
+        || (reason_is("replay")
+            && matches!(verdict.fields.get("fallback"), Some(Value::Bool(true))))
     {
         "jev_fallback"
     } else if reason_is("safe") || reason_is("replay") {

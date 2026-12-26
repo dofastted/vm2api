@@ -197,6 +197,7 @@ fn derive_codex_credential_key(
 /// Post-commit bookkeeping shared by `POST /vms/import` and `POST /vms/:id/oauth/exchange-code`
 /// for Codex slots: ensures slot code/seq, syncs slot metadata, emits `CredentialLoaded`,
 /// clears auth cooldowns, invalidates live credentials, and attaches supplier tag.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_codex_credential_commit(
     cx: &super::commit::CommitCtx,
     vm_id: &str,
@@ -213,14 +214,11 @@ pub(super) fn finalize_codex_credential_commit(
             .and_then(|v| opt_nonempty(path(Some(v), &["codex", "email"])))
             .or_else(|| data.get("vm").and_then(|v| opt_nonempty(v.get("email"))))
     });
-    let chatgpt_account_id = opt_nonempty(path(
-        Some(&latest_vm),
-        &["codex", "chatgpt_account_id"],
-    ))
-    .or_else(|| {
-        data.get("vm")
-            .and_then(|v| opt_nonempty(path(Some(v), &["codex", "chatgpt_account_id"])))
-    });
+    let chatgpt_account_id = opt_nonempty(path(Some(&latest_vm), &["codex", "chatgpt_account_id"]))
+        .or_else(|| {
+            data.get("vm")
+                .and_then(|v| opt_nonempty(path(Some(v), &["codex", "chatgpt_account_id"])))
+        });
     let display_name = opt_nonempty(latest_vm.get("name"));
     let ensured_slot = cx
         .rt
@@ -255,12 +253,8 @@ pub(super) fn finalize_codex_credential_commit(
     }
     cx.rt
         .sync_slot_metadata(vm_id, email.as_deref(), email.is_none());
-    let cred_key = derive_codex_credential_key(
-        vm_id,
-        chatgpt_account_id.as_deref(),
-        email.as_deref(),
-        body,
-    );
+    let cred_key =
+        derive_codex_credential_key(vm_id, chatgpt_account_id.as_deref(), email.as_deref(), body);
     cx.rt
         .lifecycle(TrackerCall::CredentialLoaded(CredentialLoaded {
             slot_id: vm_id.to_owned(),

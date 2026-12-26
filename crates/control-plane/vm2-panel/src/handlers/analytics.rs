@@ -302,8 +302,8 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
 
 fn format_rfc3339_secs(ms: i64) -> String {
     let whole_secs_ms = ms.div_euclid(1_000) * 1_000;
-    let iso = try_iso_from_ms(whole_secs_ms)
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+    let iso =
+        try_iso_from_ms(whole_secs_ms).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
     if iso.len() >= 24 && iso.ends_with('Z') && iso.as_bytes()[19] == b'.' {
         format!("{}Z", &iso[..19])
     } else {
@@ -322,7 +322,10 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-pub fn parse_pool_mortality_query(search: &str, now_ms: i64) -> Result<PoolMortalityQuery, QueryError> {
+pub fn parse_pool_mortality_query(
+    search: &str,
+    now_ms: i64,
+) -> Result<PoolMortalityQuery, QueryError> {
     let mut window = String::new();
     let mut from_raw = String::new();
     let mut to_raw = String::new();
@@ -701,9 +704,14 @@ pub fn aggregate_pool_mortality(
 
         // Account age bucket & migration source dimension.
         let age_bucket = compute_age_bucket(&m.vm_created_at, now_ms).to_owned();
-        let migration_source = compute_migration_source(&m.vm_created_at, &m.joined_pool_at).to_owned();
+        let migration_source =
+            compute_migration_source(&m.vm_created_at, &m.joined_pool_at).to_owned();
         let a_row = age_map
-            .entry((m.pool_id.clone(), age_bucket.clone(), migration_source.clone()))
+            .entry((
+                m.pool_id.clone(),
+                age_bucket.clone(),
+                migration_source.clone(),
+            ))
             .or_insert_with(|| PoolMortalityAgeMigrationRow {
                 pool_id: m.pool_id.clone(),
                 pool_name,
@@ -857,9 +865,7 @@ async fn query_pool_mortality(
           spm.created_at ASC";
 
     let map_pg_err = |e: tokio_postgres::Error| {
-        let is_timeout = e
-            .as_db_error()
-            .is_some_and(|d| d.code().code() == "57014");
+        let is_timeout = e.as_db_error().is_some_and(|d| d.code().code() == "57014");
         if is_timeout {
             (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -1228,7 +1234,9 @@ mod tests {
         assert_eq!(custom.to_rfc3339, "2026-12-22T12:30:00Z");
 
         assert_eq!(
-            parse_pool_mortality_query("?window=30d", now).unwrap_err().code,
+            parse_pool_mortality_query("?window=30d", now)
+                .unwrap_err()
+                .code,
             "invalid_window"
         );
         assert_eq!(
@@ -1277,7 +1285,10 @@ mod tests {
             "window_too_large"
         );
         // Reject > 100 pool IDs.
-        let many = (0..101).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+        let many = (0..101)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
         assert_eq!(
             parse_pool_mortality_query(&format!("?pool_ids={many}"), now)
                 .unwrap_err()
@@ -1453,22 +1464,50 @@ mod tests {
 
         // Email domain grouping.
         assert_eq!(res.email_domains.len(), 3);
-        assert!(res.email_domains.iter().any(|d| d.domain_group == "gmail.com" && d.upstream_200_reqs == 1000));
-        assert!(res.email_domains.iter().any(|d| d.domain_group == "outlook" && d.upstream_200_reqs == 500));
-        assert!(res.email_domains.iter().any(|d| d.domain_group == "privaterelay.appleid.com" && d.dead_accounts == 0));
+        assert!(
+            res.email_domains
+                .iter()
+                .any(|d| d.domain_group == "gmail.com" && d.upstream_200_reqs == 1000)
+        );
+        assert!(
+            res.email_domains
+                .iter()
+                .any(|d| d.domain_group == "outlook" && d.upstream_200_reqs == 500)
+        );
+        assert!(
+            res.email_domains
+                .iter()
+                .any(|d| d.domain_group == "privaterelay.appleid.com" && d.dead_accounts == 0)
+        );
 
         // Subscription plans.
         assert_eq!(res.subscription_plans.len(), 2);
-        let max_plan = res.subscription_plans.iter().find(|x| x.plan == "max_20x").unwrap();
+        let max_plan = res
+            .subscription_plans
+            .iter()
+            .find(|x| x.plan == "max_20x")
+            .unwrap();
         assert_eq!(max_plan.total_accounts, 2);
         assert_eq!(max_plan.dead_accounts, 2);
         assert_eq!(max_plan.upstream_200_reqs, 1500);
 
         // Age & migration cohorts.
         assert_eq!(res.age_migrations.len(), 3);
-        assert!(res.age_migrations.iter().any(|a| a.age_bucket == "1-7d" && a.migration_source == "created_in_pool"));
-        assert!(res.age_migrations.iter().any(|a| a.age_bucket == "7-30d" && a.migration_source == "migrated_cross_pool"));
-        assert!(res.age_migrations.iter().any(|a| a.age_bucket == "<24h" && a.migration_source == "created_in_pool"));
+        assert!(
+            res.age_migrations
+                .iter()
+                .any(|a| a.age_bucket == "1-7d" && a.migration_source == "created_in_pool")
+        );
+        assert!(
+            res.age_migrations
+                .iter()
+                .any(|a| a.age_bucket == "7-30d" && a.migration_source == "migrated_cross_pool")
+        );
+        assert!(
+            res.age_migrations
+                .iter()
+                .any(|a| a.age_bucket == "<24h" && a.migration_source == "created_in_pool")
+        );
     }
 
     #[test]
@@ -1486,7 +1525,10 @@ mod tests {
             normalize_subnet_24("2001:db8:abcd:1234::1"),
             "2001:db8:abcd:1234::/64"
         );
-        assert_eq!(normalize_email_domain_group("user@googlemail.com"), "gmail.com");
+        assert_eq!(
+            normalize_email_domain_group("user@googlemail.com"),
+            "gmail.com"
+        );
         assert_eq!(normalize_email_domain_group("user@corp.example"), "custom");
         assert_eq!(normalize_email_domain_group("missing-at"), "unknown");
     }

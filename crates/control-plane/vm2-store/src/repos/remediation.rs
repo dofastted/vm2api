@@ -207,10 +207,7 @@ impl RemediationRepo {
 
     /// Idempotently insert a remediation action. Returns `Ok(Some(id))` if newly inserted,
     /// or `Ok(None)` if `idempotency_key` already existed.
-    pub async fn insert_action_idempotent(
-        &self,
-        a: &NewRemediationAction,
-    ) -> Result<Option<i64>> {
+    pub async fn insert_action_idempotent(&self, a: &NewRemediationAction) -> Result<Option<i64>> {
         let c = self.store.db().write().await?;
         let reclaim_secs = a.reclaim_after_hours.map(|h| h.max(1) as f64 * 3600.0);
         let row = c
@@ -314,7 +311,12 @@ impl RemediationRepo {
                 &[&id_or_vm_id],
             )
             .await?;
-        Ok(row.map(|r| (r.get::<_, String>("id"), r.get::<_, Option<String>>("vm_id"))))
+        Ok(row.map(|r| {
+            (
+                r.get::<_, String>("id"),
+                r.get::<_, Option<String>>("vm_id"),
+            )
+        }))
     }
 
     /// Resolve all open/reclaiming remediation actions for a node.
@@ -1021,16 +1023,20 @@ mod tests {
     #[test]
     fn claude_remediation_outcome_tracks_account_and_vm_changes() {
         assert!(!ClaudeRemediationOutcome::default().any_changed());
-        assert!(ClaudeRemediationOutcome {
-            account_changed: true,
-            vm_changed: false,
-        }
-        .any_changed());
-        assert!(ClaudeRemediationOutcome {
-            account_changed: false,
-            vm_changed: true,
-        }
-        .any_changed());
+        assert!(
+            ClaudeRemediationOutcome {
+                account_changed: true,
+                vm_changed: false,
+            }
+            .any_changed()
+        );
+        assert!(
+            ClaudeRemediationOutcome {
+                account_changed: false,
+                vm_changed: true,
+            }
+            .any_changed()
+        );
     }
 
     #[test]
@@ -1041,7 +1047,10 @@ mod tests {
             .find(|f| f.name == "065_account_remediation.sql")
             .expect("065_account_remediation.sql must be embedded");
         assert_eq!(m.version, "065");
-        assert!(m.sql.contains("CREATE TABLE IF NOT EXISTS account_remediation_actions"));
+        assert!(
+            m.sql
+                .contains("CREATE TABLE IF NOT EXISTS account_remediation_actions")
+        );
         assert!(m.sql.contains("CREATE TABLE IF NOT EXISTS afo_sync_outbox"));
         let stmts = crate::sql_split::split_sql_statements(&m.sql);
         assert_eq!(stmts.len(), 5, "2 tables + 3 indexes");

@@ -4282,10 +4282,7 @@ async fn structural_400_and_gemini_429_use_distinct_error_codes_from_policy_refu
         ..MockRiskStore::new(RefusalPolicySnapshot::default())
     });
     let gate_400 = UnifiedPreDispatchGate::new(store_400);
-    let dec_400 = gate_400
-        .evaluate(&base_input(&key, "hello"))
-        .await
-        .unwrap();
+    let dec_400 = gate_400.evaluate(&base_input(&key, "hello")).await.unwrap();
     assert!(
         matches!(
             dec_400,
@@ -4438,6 +4435,9 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         .map(|i| format!("segment {i:02} body"))
         .collect::<Vec<_>>()
         .join(" ");
+    let key = base_api_key();
+    let principal_id =
+        gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(&key, None, None, None));
     let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
         RefusalPolicySnapshot::default(),
     )));
@@ -4452,7 +4452,7 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         stop_reason: None,
         device_trusted: true,
         is_auto_mode_classifier: false,
-        principal_id: None,
+        principal_id: Some(principal_id.as_str()),
     })
     .await
     .unwrap();
@@ -4477,7 +4477,6 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         routing_raw: None,
         normalized_flat: None,
     };
-    let key = base_api_key();
     let decision = gate
         .evaluate_with_context(&base_input(&key, &smuggled), Some(&ctx))
         .await

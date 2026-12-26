@@ -500,11 +500,11 @@ impl GeminiPanel {
             }
             let _ = self.deps.prefs.patch(id, &merged);
             if let Some((pid, purl, egress)) = bound_proxy_info {
-            self.test_runs.invalidate(id);
-            self.deps.scheduler.credential_replaced(id).await;
-            self.post_proxy_bind_recovery(id, &host_env, &pid, &purl, egress);
-        }
-        self.deps.scheduler.invalidate_catalog_cache();
+                self.test_runs.invalidate(id);
+                self.deps.scheduler.credential_replaced(id).await;
+                self.post_proxy_bind_recovery(id, &host_env, &pid, &purl, egress);
+            }
+            self.deps.scheduler.invalidate_catalog_cache();
             return Err(err);
         }
         if pref_patch.contains_key("display_name") {

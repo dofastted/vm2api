@@ -677,15 +677,12 @@ impl Background {
                 .as_i64()
                 .is_some_and(|at| at <= now)
                 || group_due;
-            let quota_or_rate_limited = health["reason"]
-                .as_str()
-                .is_some_and(|r| {
-                    let lower = r.to_ascii_lowercase();
-                    lower.contains("quota_exhausted")
-                        || lower.contains("rate_limit")
-                        || lower == "resource_exhausted"
-                })
-                || !groups.is_empty();
+            let quota_or_rate_limited = health["reason"].as_str().is_some_and(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.contains("quota_exhausted")
+                    || lower.contains("rate_limit")
+                    || lower == "resource_exhausted"
+            }) || !groups.is_empty();
             let missing = due && health["last_test"]["http_status"] == 404;
             let proxy_retry =
                 due && health["runtime_fault"] == "gemini_proxy_unavailable" && !groups.is_empty();
@@ -1114,10 +1111,18 @@ mod quarantine_tests {
             "credential": "valid",
             "gemini": { "status": "ok" }
         })));
-        assert!(is_quarantined_health_verdict(&json!({ "quarantined": true })));
-        assert!(is_quarantined_health_verdict(&json!({ "credential": "banned" })));
-        assert!(is_quarantined_health_verdict(&json!({ "credential": "revoked" })));
-        assert!(is_quarantined_health_verdict(&json!({ "credential": "needs_user_action" })));
+        assert!(is_quarantined_health_verdict(
+            &json!({ "quarantined": true })
+        ));
+        assert!(is_quarantined_health_verdict(
+            &json!({ "credential": "banned" })
+        ));
+        assert!(is_quarantined_health_verdict(
+            &json!({ "credential": "revoked" })
+        ));
+        assert!(is_quarantined_health_verdict(
+            &json!({ "credential": "needs_user_action" })
+        ));
         assert!(is_quarantined_health_verdict(&json!({
             "credential": { "needs_user_action": { "action": "verify_account" } }
         })));
@@ -1362,7 +1367,8 @@ mod quarantine_tests {
             "models_discovered": true,
             "models": ["gemini-helium", "gemini-2.5-flash"]
         }]);
-        let mut deps2 = GeminiPanelDeps::new(Arc::new(MockHost { envs: envs2 }), Arc::new(DummyMaint));
+        let mut deps2 =
+            GeminiPanelDeps::new(Arc::new(MockHost { envs: envs2 }), Arc::new(DummyMaint));
         deps2.proxy_pool = Some(Arc::new(MockProxyPool));
         deps2.scheduler = Arc::new(QuotaScheduler {
             restrictions: HashMap::new(),

@@ -441,9 +441,10 @@ fn default_action_url(platform: &str, reason_code: &str) -> &'static str {
         ("gemini", "verify_account") => "https://accounts.google.com/ServiceLogin",
         ("gemini", "account_banned") => "https://support.google.com/accounts/contact/disabled2",
         ("claude", "account_banned") => "https://claude.ai/",
-        ("openai" | "codex", "account_banned" | "credential_revoked" | "reauth" | "verify_account") => {
-            "https://chatgpt.com/"
-        }
+        (
+            "openai" | "codex",
+            "account_banned" | "credential_revoked" | "reauth" | "verify_account",
+        ) => "https://chatgpt.com/",
         _ => "",
     }
 }
@@ -521,8 +522,7 @@ impl RemediationRuntime {
         let mut active = 0i64;
         for e in envs {
             if let Some(id) = e.get("id").and_then(Value::as_str) {
-                let auth_ok =
-                    e.get("auth_state").and_then(Value::as_str) == Some("authorized");
+                let auth_ok = e.get("auth_state").and_then(Value::as_str) == Some("authorized");
                 let sched_ok = self.gemini_plane.prefs.resolved(id)["schedulable"] != false;
                 if auth_ok && sched_ok {
                     active += 1;
@@ -711,194 +711,183 @@ impl RemediationRuntime {
             .map_err(|e| format!("list_gemini_terminal_candidates: {e}"))?;
 
         if !gemini_candidates.is_empty() {
-            let env_list = self
-                .gemini_plane
-                .host
-                .call("list", json!({}))
-                .await
-                .ok();
+            let env_list = self.gemini_plane.host.call("list", json!({})).await.ok();
             let envs_arr = env_list
                 .as_ref()
                 .and_then(|v| v.get("environments"))
                 .and_then(Value::as_array);
             if let Some(arr) = envs_arr {
-            let (mut gem_active, gem_total) = self.gemini_pool_watermark(arr);
-            let shared_slash24_envs = vm2_gemini_admin::envview::shared_slash24_env_ids(
-                arr,
-                self.gemini_plane.proxy_view.as_ref(),
-                |id| self.gemini_plane.panel.env_owner_of(id),
-            );
-            let env_by_id: HashMap<&str, &Value> = arr
-                .iter()
-                .filter_map(|e| e.get("id").and_then(Value::as_str).map(|id| (id, e)))
-                .collect();
+                let (mut gem_active, gem_total) = self.gemini_pool_watermark(arr);
+                let shared_slash24_envs = vm2_gemini_admin::envview::shared_slash24_env_ids(
+                    arr,
+                    self.gemini_plane.proxy_view.as_ref(),
+                    |id| self.gemini_plane.panel.env_owner_of(id),
+                );
+                let env_by_id: HashMap<&str, &Value> = arr
+                    .iter()
+                    .filter_map(|e| e.get("id").and_then(Value::as_str).map(|id| (id, e)))
+                    .collect();
 
-            for cand in gemini_candidates {
-                let Some(sev) = classify_severity(&cand.code) else {
-                    continue;
-                };
-                // Skip orphan health rows not present on the live Gemini host (reaper cleans them).
-                let Some(env_val) = env_by_id.get(cand.node_id.as_str()).copied() else {
-                    continue;
-                };
-                let current_auth = env_val
-                    .get("auth_state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let current_sched = self.gemini_plane.prefs.resolved(&cand.node_id)["schedulable"] != false;
+                for cand in gemini_candidates {
+                    let Some(sev) = classify_severity(&cand.code) else {
+                        continue;
+                    };
+                    // Skip orphan health rows not present on the live Gemini host (reaper cleans them).
+                    let Some(env_val) = env_by_id.get(cand.node_id.as_str()).copied() else {
+                        continue;
+                    };
+                    let current_auth = env_val
+                        .get("auth_state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let current_sched =
+                        self.gemini_plane.prefs.resolved(&cand.node_id)["schedulable"] != false;
 
-                let needs_action = if sev == "A" {
-                    current_auth != "disabled" || current_sched
-                } else {
-                    current_sched
-                };
-                if !needs_action {
-                    continue;
-                }
+                    let needs_action = if sev == "A" {
+                        current_auth != "disabled" || current_sched
+                    } else {
+                        current_sched
+                    };
+                    if !needs_action {
+                        continue;
+                    }
 
-                let mut actions_taken: Vec<String> = Vec::new();
-                if sev == "A" {
-                    if current_auth != "disabled" {
-                        if let Err(e) = self
-                            .gemini_plane
-                            .panel
-                            .release_proxy_seat_for_env(&cand.node_id)
-                            .await
-                        {
-                            warn!(
-                                env_id = %cand.node_id,
-                                code = %e.code(),
-                                "[remediation] failed to disable/release proxy seat for gemini env"
-                            );
-                        } else {
-                            actions_taken.push("auth_state=disabled".into());
-                            actions_taken.push("proxy_seat_released".into());
+                    let mut actions_taken: Vec<String> = Vec::new();
+                    if sev == "A" {
+                        if current_auth != "disabled" {
+                            if let Err(e) = self
+                                .gemini_plane
+                                .panel
+                                .release_proxy_seat_for_env(&cand.node_id)
+                                .await
+                            {
+                                warn!(
+                                    env_id = %cand.node_id,
+                                    code = %e.code(),
+                                    "[remediation] failed to disable/release proxy seat for gemini env"
+                                );
+                            } else {
+                                actions_taken.push("auth_state=disabled".into());
+                                actions_taken.push("proxy_seat_released".into());
+                            }
                         }
                     }
-                }
-                if current_sched {
-                    let _ = self.gemini_plane.prefs.patch(
-                        &cand.node_id,
-                        &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
-                    );
-                    actions_taken.push("schedulable=0".into());
-                    mutated_topology = true;
-                    gem_active = (gem_active - 1).max(0);
-                }
-                if actions_taken.is_empty() {
-                    continue;
-                }
+                    if current_sched {
+                        let _ = self.gemini_plane.prefs.patch(
+                            &cand.node_id,
+                            &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
+                        );
+                        actions_taken.push("schedulable=0".into());
+                        mutated_topology = true;
+                        gem_active = (gem_active - 1).max(0);
+                    }
+                    if actions_taken.is_empty() {
+                        continue;
+                    }
 
-                let raw_email = env_val
-                    .pointer("/account/email")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let email_masked = mask_email(raw_email);
-                let ownership = resolve_ownership(
-                    "gemini",
-                    &cand.node_id,
-                    None,
-                    None,
-                    &supplier_tags,
-                );
-                let idempotency_key = format!(
-                    "gemini:{}:{}:{}",
-                    cand.node_id, cand.code, cand.observed_at_ms
-                );
-                let action_url = default_action_url("gemini", &cand.code).to_owned();
-                let evidence_summary = format!("source={}", cand.source);
-                let inserted = self
-                    .store
-                    .remediation()
-                    .insert_action_idempotent(&NewRemediationAction {
-                        idempotency_key,
-                        platform: "gemini".into(),
-                        pool: cand.pool_name.clone(),
-                        node_type: "gemini_env".into(),
-                        node_id: cand.node_id.clone(),
-                        email_masked: email_masked.clone(),
-                        ownership_type: ownership.ownership_type.clone(),
-                        supplier_id: ownership.supplier_id.clone(),
-                        supplier_name: ownership.supplier_name.clone(),
-                        severity_class: sev.into(),
-                        reason_code: cand.code.clone(),
-                        evidence_summary: evidence_summary.clone(),
-                        action_url: action_url.clone(),
-                        trigger_source: "reconciler".into(),
-                        actions_taken_json: json!(actions_taken),
-                        reclaim_after_hours: (sev == "A").then_some(grace_hours),
-                    })
-                    .await
-                    .map_err(|e| format!("insert_action_idempotent(gemini): {e}"))?;
-
-                if let Some(action_id) = inserted {
-                    let event_type = if sev == "A" {
-                        "account.class_a_banned"
-                    } else {
-                        "account.class_b_action_required"
-                    };
-                    let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
-                    let proxy_id = env_val.get("proxy_id").and_then(Value::as_str);
-                    let owner = self.gemini_plane.panel.env_owner_of(&cand.node_id);
-                    let proxy_row = proxy_id.and_then(|pid| {
-                        vm2_gemini_admin::envview::proxy_record_for(
-                            self.gemini_plane.proxy_view.as_ref(),
-                            pid,
-                            owner.as_deref(),
-                        )
-                        .or_else(|| {
-                            use vm2_gemini_admin::collab::ProxyPoolView;
-                            self.gemini_plane.proxy_view.with_auth(pid)
-                        })
-                    });
-                    let proxy_risk_flags = vm2_gemini_admin::envview::proxy_risk_flags_for(
-                        proxy_row.as_ref(),
-                        shared_slash24_envs.contains(&cand.node_id),
+                    let raw_email = env_val
+                        .pointer("/account/email")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let email_masked = mask_email(raw_email);
+                    let ownership =
+                        resolve_ownership("gemini", &cand.node_id, None, None, &supplier_tags);
+                    let idempotency_key = format!(
+                        "gemini:{}:{}:{}",
+                        cand.node_id, cand.code, cand.observed_at_ms
                     );
-                    let payload = build_remediation_event_payload_with_risk(
-                        &event_id,
-                        event_type,
-                        "gemini",
-                        &cand.pool_name,
-                        "gemini_env",
-                        &cand.node_id,
-                        None,
-                        &email_masked,
-                        &ownership,
-                        sev,
-                        &cand.code,
-                        &evidence_summary,
-                        &action_url,
-                        &actions_taken,
-                        gem_active,
-                        gem_total,
-                        &proxy_risk_flags,
-                    );
-                    let _ = self
+                    let action_url = default_action_url("gemini", &cand.code).to_owned();
+                    let evidence_summary = format!("source={}", cand.source);
+                    let inserted = self
                         .store
                         .remediation()
-                        .enqueue_outbox(&event_id, event_type, &payload)
-                        .await;
-                    alerts.push(RemediationAlertItem {
-                        platform: "gemini".into(),
-                        pool: cand.pool_name,
-                        node_id: cand.node_id,
-                        email_masked,
-                        ownership_type: ownership.ownership_type,
-                        supplier_name: ownership.supplier_name,
-                        severity_class: sev.into(),
-                        reason_code: cand.code,
-                        actions_taken,
-                        action_url,
-                        pool_active: gem_active,
-                        pool_total: gem_total,
-                    });
+                        .insert_action_idempotent(&NewRemediationAction {
+                            idempotency_key,
+                            platform: "gemini".into(),
+                            pool: cand.pool_name.clone(),
+                            node_type: "gemini_env".into(),
+                            node_id: cand.node_id.clone(),
+                            email_masked: email_masked.clone(),
+                            ownership_type: ownership.ownership_type.clone(),
+                            supplier_id: ownership.supplier_id.clone(),
+                            supplier_name: ownership.supplier_name.clone(),
+                            severity_class: sev.into(),
+                            reason_code: cand.code.clone(),
+                            evidence_summary: evidence_summary.clone(),
+                            action_url: action_url.clone(),
+                            trigger_source: "reconciler".into(),
+                            actions_taken_json: json!(actions_taken),
+                            reclaim_after_hours: (sev == "A").then_some(grace_hours),
+                        })
+                        .await
+                        .map_err(|e| format!("insert_action_idempotent(gemini): {e}"))?;
+
+                    if let Some(action_id) = inserted {
+                        let event_type = if sev == "A" {
+                            "account.class_a_banned"
+                        } else {
+                            "account.class_b_action_required"
+                        };
+                        let event_id = format!("rem_{action_id}_{}", cand.observed_at_ms);
+                        let proxy_id = env_val.get("proxy_id").and_then(Value::as_str);
+                        let owner = self.gemini_plane.panel.env_owner_of(&cand.node_id);
+                        let proxy_row = proxy_id.and_then(|pid| {
+                            vm2_gemini_admin::envview::proxy_record_for(
+                                self.gemini_plane.proxy_view.as_ref(),
+                                pid,
+                                owner.as_deref(),
+                            )
+                            .or_else(|| {
+                                use vm2_gemini_admin::collab::ProxyPoolView;
+                                self.gemini_plane.proxy_view.with_auth(pid)
+                            })
+                        });
+                        let proxy_risk_flags = vm2_gemini_admin::envview::proxy_risk_flags_for(
+                            proxy_row.as_ref(),
+                            shared_slash24_envs.contains(&cand.node_id),
+                        );
+                        let payload = build_remediation_event_payload_with_risk(
+                            &event_id,
+                            event_type,
+                            "gemini",
+                            &cand.pool_name,
+                            "gemini_env",
+                            &cand.node_id,
+                            None,
+                            &email_masked,
+                            &ownership,
+                            sev,
+                            &cand.code,
+                            &evidence_summary,
+                            &action_url,
+                            &actions_taken,
+                            gem_active,
+                            gem_total,
+                            &proxy_risk_flags,
+                        );
+                        let _ = self
+                            .store
+                            .remediation()
+                            .enqueue_outbox(&event_id, event_type, &payload)
+                            .await;
+                        alerts.push(RemediationAlertItem {
+                            platform: "gemini".into(),
+                            pool: cand.pool_name,
+                            node_id: cand.node_id,
+                            email_masked,
+                            ownership_type: ownership.ownership_type,
+                            supplier_name: ownership.supplier_name,
+                            severity_class: sev.into(),
+                            reason_code: cand.code,
+                            actions_taken,
+                            action_url,
+                            pool_active: gem_active,
+                            pool_total: gem_total,
+                        });
+                    }
                 }
-            }
             } else {
-                warn!(
-                    "[remediation] gemini host list unavailable; skipping gemini reconcile pass"
-                );
+                warn!("[remediation] gemini host list unavailable; skipping gemini reconcile pass");
             }
         }
 
@@ -1044,15 +1033,21 @@ impl RemediationRuntime {
             {
                 let tg_only = vec!["telegram".to_owned()];
                 if alerts.len() == 1 {
-                    let msg =
-                        render_remediation_alert_message(&alerts[0], &notify_cfg, &self.public_base_url);
+                    let msg = render_remediation_alert_message(
+                        &alerts[0],
+                        &notify_cfg,
+                        &self.public_base_url,
+                    );
                     let _ = self
                         .notify_backend
                         .dispatch_message(&notify_cfg, &msg, Some(&tg_only))
                         .await;
                 } else {
-                    let summary =
-                        render_remediation_batch_summary(&alerts, &notify_cfg, &self.public_base_url);
+                    let summary = render_remediation_batch_summary(
+                        &alerts,
+                        &notify_cfg,
+                        &self.public_base_url,
+                    );
                     let _ = self
                         .notify_backend
                         .dispatch_message(&notify_cfg, &summary, Some(&tg_only))
@@ -1115,11 +1110,7 @@ impl RemediationRuntime {
 
             match res {
                 Ok(resp) if resp.status().is_success() => {
-                    let _ = self
-                        .store
-                        .remediation()
-                        .mark_outbox_delivered(row.id)
-                        .await;
+                    let _ = self.store.remediation().mark_outbox_delivered(row.id).await;
                 }
                 Ok(resp) => {
                     let err_text = format!("http_{}", resp.status().as_u16());
@@ -1150,13 +1141,11 @@ impl RemediationRuntime {
             .await
             .ok()
             .and_then(|v| {
-                v.get("environments")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
-                            .collect()
-                    })
+                v.get("environments").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
             });
 
         // 2. Orphan scheduler_credential_health_states cleanup.
@@ -1279,7 +1268,10 @@ impl RemediationRecoveryHook for RemediationRuntime {
         force_unban: bool,
     ) -> Result<Value, (StatusCode, &'static str, String)> {
         let is_gemini = matches!(platform, "gemini" | "google");
-        let is_codex = matches!(platform, "openai" | "codex" | "codex_vm" | "gpt" | "chatgpt");
+        let is_codex = matches!(
+            platform,
+            "openai" | "codex" | "codex_vm" | "gpt" | "chatgpt"
+        );
         let norm_platform = if is_gemini {
             "gemini"
         } else if is_codex {
@@ -1384,7 +1376,10 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     (
                         StatusCode::BAD_GATEWAY,
                         "gemini_enable_failed",
-                        format!("Failed to enable Gemini environment {node_id}: {}", e.code()),
+                        format!(
+                            "Failed to enable Gemini environment {node_id}: {}",
+                            e.code()
+                        ),
                     )
                 })?;
 
@@ -1854,21 +1849,40 @@ mod tests {
             "vm:cf-dunder": { "supplier_id": "__platform__", "supplier_name": "Platform" },
             "vm:cf-name-only": { "supplier_name": "平台自有-测试" }
         });
-        let p_self = resolve_ownership("claude", "acc-5", Some("cf-self"), Some("platform"), &platform_tags);
+        let p_self = resolve_ownership(
+            "claude",
+            "acc-5",
+            Some("cf-self"),
+            Some("platform"),
+            &platform_tags,
+        );
         assert_eq!(p_self.ownership_type, "owned");
         assert_eq!(p_self.supplier_id.as_deref(), Some("platform-self"));
         assert_eq!(p_self.supplier_name.as_deref(), Some("平台自有"));
 
-        let p_zero = resolve_ownership("claude", "acc-6", Some("cf-zero"), Some("platform"), &platform_tags);
+        let p_zero = resolve_ownership(
+            "claude",
+            "acc-6",
+            Some("cf-zero"),
+            Some("platform"),
+            &platform_tags,
+        );
         assert_eq!(p_zero.ownership_type, "owned");
         assert_eq!(p_zero.supplier_id.as_deref(), Some("platform-zero"));
         assert_eq!(p_zero.supplier_name.as_deref(), Some("平台自有-零注入"));
 
-        let p_dunder = resolve_ownership("claude", "acc-7", Some("cf-dunder"), None, &platform_tags);
+        let p_dunder =
+            resolve_ownership("claude", "acc-7", Some("cf-dunder"), None, &platform_tags);
         assert_eq!(p_dunder.ownership_type, "owned");
         assert_eq!(p_dunder.supplier_id.as_deref(), Some("__platform__"));
 
-        let p_name = resolve_ownership("claude", "acc-8", Some("cf-name-only"), None, &platform_tags);
+        let p_name = resolve_ownership(
+            "claude",
+            "acc-8",
+            Some("cf-name-only"),
+            None,
+            &platform_tags,
+        );
         assert_eq!(p_name.ownership_type, "owned");
         assert_eq!(p_name.supplier_name.as_deref(), Some("平台自有-测试"));
     }
@@ -1891,9 +1905,10 @@ mod tests {
             .expect("route must match");
         assert_eq!(r.panel_path, "/api/panel/remediation/recover");
         assert_eq!(r.scopes, &["vms:write"]);
-        assert!(ext
-            .match_route(&http::Method::GET, &["remediation", "recover"])
-            .is_none());
+        assert!(
+            ext.match_route(&http::Method::GET, &["remediation", "recover"])
+                .is_none()
+        );
     }
 
     #[test]
@@ -1928,11 +1943,17 @@ mod tests {
         assert_eq!(claude_p["node_id"], "acc-1");
         assert_eq!(claude_p["vm_id"], "vm-9");
         assert_eq!(claude_p["evidence_summary"], "source=runtime_403");
-        assert_eq!(claude_p["remediation_action"], "status=disabled,schedulable=0");
+        assert_eq!(
+            claude_p["remediation_action"],
+            "status=disabled,schedulable=0"
+        );
         assert_eq!(claude_p["actions_taken"], json!(actions));
         assert_eq!(claude_p["pool_active"], 5);
         assert_eq!(claude_p["pool_total"], 10);
-        assert_eq!(claude_p["pool_watermark"], json!({ "active": 5, "total": 10 }));
+        assert_eq!(
+            claude_p["pool_watermark"],
+            json!({ "active": 5, "total": 10 })
+        );
         assert_eq!(claude_p["supplier_id"], "sup-42");
         assert_eq!(claude_p["supplier_name"], "Acme");
         assert_eq!(claude_p["supplier_user_id"], "sup-42");
@@ -2066,7 +2087,10 @@ mod tests {
         assert_eq!(rec_p["supplier_id"], "sup-42");
         assert_eq!(rec_p["supplier_name"], "Acme");
         assert_eq!(rec_p["supplier_user_id"], "sup-42");
-        assert_eq!(rec_p["evidence_summary"], "operator_recovery; force_unban=true, trigger_recheck=false");
+        assert_eq!(
+            rec_p["evidence_summary"],
+            "operator_recovery; force_unban=true, trigger_recheck=false"
+        );
 
         // Codex -> external_id = vm_id, platform = openai, node_type = codex_vm
         let codex_p = build_remediation_event_payload(

@@ -675,8 +675,7 @@ impl GoogleAiPlanStore {
 
     fn refresh_lock_for(&self, env_id: &str) -> Arc<AsyncMutex<()>> {
         const MAX_REFRESH_LOCKS: usize = 512;
-        if !self.refresh_locks.contains_key(env_id)
-            && self.refresh_locks.len() >= MAX_REFRESH_LOCKS
+        if !self.refresh_locks.contains_key(env_id) && self.refresh_locks.len() >= MAX_REFRESH_LOCKS
         {
             // Evict idle locks with no active holder/waiter outside the map.
             self.refresh_locks

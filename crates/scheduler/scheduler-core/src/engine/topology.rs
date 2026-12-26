@@ -709,9 +709,9 @@ impl SchedulerEngine {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
                 let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
-                let (verdict, generation_changed) = self
-                    .health_tracker
-                    .bind_gemini(&node.node_key, binding, now);
+                let (verdict, generation_changed) =
+                    self.health_tracker
+                        .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
                 if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
                     st.gemini_recheck = None;

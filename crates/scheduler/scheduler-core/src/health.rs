@@ -1432,8 +1432,7 @@ pub fn apply_failure(
                     st.schedulable = false;
                     st.dataplane_locked_unschedulable = true;
                     st.unschedulable_reason = Some(CompactString::const_new("auth_dead"));
-                    st.credential_lock_generation =
-                        st.credential_lock_generation.wrapping_add(1);
+                    st.credential_lock_generation = st.credential_lock_generation.wrapping_add(1);
                     tracing::warn!(
                         node_key = %lease.node_key,
                         node_type = ?lease.node_type,
@@ -2747,7 +2746,10 @@ mod tests {
             assert_eq!(state.node_cooldown_until_ms, 0);
             assert!(state.model_cooldowns.is_empty());
             assert_eq!(state.consecutive_failures, 0);
-            assert!(state.sink_seq > 0, "kernel busy must apply lightweight sink");
+            assert!(
+                state.sink_seq > 0,
+                "kernel busy must apply lightweight sink"
+            );
             assert!(!state.sink_is_rate_limit);
             assert_eq!(
                 state.sink_expires_at_ms,
@@ -2852,6 +2854,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            daily_image_account_key: None,
             account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,

@@ -469,7 +469,7 @@ pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String,
     if total <= max_tokens {
         return (text.to_owned(), total);
     }
-    let head_budget = (max_tokens / 4).min(2_000).max(1);
+    let head_budget = (max_tokens / 4).clamp(1, 2_000);
     let tail_budget = max_tokens.saturating_sub(head_budget);
     let (head, head_toks) = truncate_first_tokens_utf8(text, head_budget);
 
@@ -512,7 +512,10 @@ pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String,
         .max(head.len());
     let tail = &text[tail_start..];
     let (_, tail_toks) = truncate_first_tokens_utf8(tail, usize::MAX);
-    (format!("{head}\n...[truncated]...\n{tail}"), head_toks + tail_toks)
+    (
+        format!("{head}\n...[truncated]...\n{tail}"),
+        head_toks + tail_toks,
+    )
 }
 
 static SUSPICIOUS_PREFILL_RE: LazyLock<Regex> = LazyLock::new(|| {

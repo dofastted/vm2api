@@ -1781,7 +1781,10 @@ fn normalize_telegram_routes(raw: Js<'_>) -> Option<Value> {
         else {
             continue;
         };
-        let chat_id = slice16(trim(&to_js_string_or_empty(prop(Some(item), "chat_id"))), 80);
+        let chat_id = slice16(
+            trim(&to_js_string_or_empty(prop(Some(item), "chat_id"))),
+            80,
+        );
         let thread_id = slice16(
             trim(&to_js_string_or_empty(prop(Some(item), "thread_id"))),
             32,
@@ -1836,15 +1839,24 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
     let st = |v: Js<'_>| trim(&to_js_string_or_empty(v)).to_owned();
     let tg_value = {
         let mut tg_obj = serde_json::Map::new();
-        tg_obj.insert("enabled".into(), Value::Bool(as_bool(prop(tg, "enabled"), false)));
+        tg_obj.insert(
+            "enabled".into(),
+            Value::Bool(as_bool(prop(tg, "enabled"), false)),
+        );
         tg_obj.insert("bot_token".into(), s(&st(prop(tg, "bot_token"))));
         tg_obj.insert("chat_id".into(), s(&slice16(&st(prop(tg, "chat_id")), 80)));
-        tg_obj.insert("thread_id".into(), s(&slice16(&st(prop(tg, "thread_id")), 32)));
+        tg_obj.insert(
+            "thread_id".into(),
+            s(&slice16(&st(prop(tg, "thread_id")), 32)),
+        );
         tg_obj.insert(
             "parse_mode".into(),
             s(if parse_mode == "TEXT" { "TEXT" } else { "HTML" }),
         );
-        tg_obj.insert("proxy_url".into(), s(&slice16(&st(prop(tg, "proxy_url")), 500)));
+        tg_obj.insert(
+            "proxy_url".into(),
+            s(&slice16(&st(prop(tg, "proxy_url")), 500)),
+        );
         tg_obj.insert(
             "disable_notification_low".into(),
             Value::Bool(as_bool(prop(tg, "disable_notification_low"), true)),
@@ -2046,9 +2058,8 @@ pub fn merge_notify(previous: Js<'_>, patch: Js<'_>) -> Value {
                         .and_then(|r| r.get("bot_token"))
                         .cloned()
                     {
-                        if let Some(target) = merged_routes
-                            .get_mut(key)
-                            .and_then(Value::as_object_mut)
+                        if let Some(target) =
+                            merged_routes.get_mut(key).and_then(Value::as_object_mut)
                         {
                             target.insert("bot_token".into(), prev_tok);
                         }

@@ -57,7 +57,10 @@ pub fn ipv4_slash24(raw: &str) -> Option<String> {
 /// Extract effective exit `/24` from a proxy JSON row (`geo.ip` -> `geo_ip` -> `host`).
 pub fn proxy_slash24(proxy: &Value) -> Option<String> {
     let candidates = [
-        proxy.get("geo").and_then(|g| g.get("ip")).and_then(Value::as_str),
+        proxy
+            .get("geo")
+            .and_then(|g| g.get("ip"))
+            .and_then(Value::as_str),
         proxy.get("geo_ip").and_then(Value::as_str),
         proxy.get("host").and_then(Value::as_str),
     ];
@@ -766,7 +769,9 @@ mod tests {
     #[async_trait]
     impl SchedulerView for RecordingScheduler {
         fn model_result(&self, id: &str, _model: &str, result: &Value) {
-            self.model_results.lock().push((id.to_owned(), result.clone()));
+            self.model_results
+                .lock()
+                .push((id.to_owned(), result.clone()));
         }
         async fn sync_config_now(&self, reason: &str) {
             self.sync_reasons.lock().push(reason.to_owned());
@@ -821,9 +826,11 @@ mod tests {
         assert_eq!(answer.status, 200);
 
         // Stale proxy fault is cleared via gemini_proxy_restored.
-        assert!(model_results.lock().iter().any(|(id, v)| {
-            id == "env-bind-1" && v["error_code"] == "gemini_proxy_restored"
-        }));
+        assert!(
+            model_results.lock().iter().any(|(id, v)| {
+                id == "env-bind-1" && v["error_code"] == "gemini_proxy_restored"
+            })
+        );
 
         // Wait briefly for the spawned discovery task to reach the host `models` call, then release gate.
         tokio::task::yield_now().await;
@@ -843,10 +850,12 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(catalog_synced.load(Ordering::SeqCst));
-        assert!(sync_reasons
-            .lock()
-            .iter()
-            .any(|r| r == "gemini_proxy_models_discovered"));
+        assert!(
+            sync_reasons
+                .lock()
+                .iter()
+                .any(|r| r == "gemini_proxy_models_discovered")
+        );
     }
 
     struct StubPool {

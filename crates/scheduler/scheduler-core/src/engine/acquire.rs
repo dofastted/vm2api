@@ -3076,7 +3076,7 @@ impl SchedulerEngine {
             .opts
             .reserved_headroom_yield_keys
             .iter()
-            .any(|k| k == &req.api_key_scope.api_key_id)
+            .any(|k| *k == req.api_key_scope.api_key_id)
         {
             return false;
         }
@@ -3095,7 +3095,7 @@ impl SchedulerEngine {
             return false;
         }
         let pct = u64::from(self.opts.reserved_headroom_pct.min(90));
-        let reserved = ((total_cap * pct) + 99) / 100;
+        let reserved = (total_cap * pct).div_ceil(100);
         let reserved = reserved.min(total_cap - 1);
         if free_cap <= reserved {
             tracing::debug!(

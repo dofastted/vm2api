@@ -619,16 +619,14 @@ impl GeminiPanel {
                     .unwrap_or(Value::Null)
             };
             let proxy_id = raw.get("proxy_id").and_then(Value::as_str).unwrap_or("");
-            let proxy_digest = pool.and_then(|pool| {
-                inventory_proxy_url(Some(pool), proxy_id, owner.as_deref())
-            });
+            let proxy_digest =
+                pool.and_then(|pool| inventory_proxy_url(Some(pool), proxy_id, owner.as_deref()));
             let proxy_row = pool.and_then(|pool| {
-                proxy_record_for(pool, proxy_id, owner.as_deref()).or_else(|| pool.with_auth(proxy_id))
+                proxy_record_for(pool, proxy_id, owner.as_deref())
+                    .or_else(|| pool.with_auth(proxy_id))
             });
-            let risk_flags = proxy_risk_flags_for(
-                proxy_row.as_ref(),
-                ctx.shared_slash24_envs.contains(&id),
-            );
+            let risk_flags =
+                proxy_risk_flags_for(proxy_row.as_ref(), ctx.shared_slash24_envs.contains(&id));
             let row = Value::Array(vec![
                 Value::from(id.clone()),
                 owner.map_or(Value::Null, Value::from),

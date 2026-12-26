@@ -12,12 +12,22 @@
     "rust"
    ]
   },
+  "account_remediation_actions": {
+   "writers": [
+    "rust"
+   ]
+  },
   "account_runtime": {
    "writers": [
     "rust"
    ]
   },
   "accounts": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "afo_sync_outbox": {
    "writers": [
     "rust"
    ]

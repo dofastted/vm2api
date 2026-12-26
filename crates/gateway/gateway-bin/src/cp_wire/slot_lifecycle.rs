@@ -3409,6 +3409,32 @@ mod tests {
                 fn shared_routes(&self, _node_id: &str) -> usize {
                     0
                 }
+                fn wanted_program(
+                    &self,
+                ) -> Result<vm2_hostports::egress::replace::Program, String> {
+                    Err("unused in test".to_owned())
+                }
+                fn running_program<'a>(
+                    &'a self,
+                    _proxy_id: &'a str,
+                ) -> vm2_hostports::BoxFut<
+                    'a,
+                    Result<Option<vm2_hostports::egress::replace::Program>, String>,
+                > {
+                    Box::pin(async { Ok(None) })
+                }
+                fn restart_helper<'a>(
+                    &'a self,
+                    _proxy_id: &'a str,
+                ) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn forwards<'a>(
+                    &'a self,
+                    _proxy_id: &'a str,
+                ) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+                    Box::pin(async { Ok(()) })
+                }
                 fn helper_status<'a>(&'a self, _proxy_id: &'a str) -> vm2_hostports::BoxFut<'a, vm2_hostports::egress::HelperStatus> {
                     use vm2_hostports::egress::HelperStatus;
                     Box::pin(async move {

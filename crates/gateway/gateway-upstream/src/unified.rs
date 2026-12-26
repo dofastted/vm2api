@@ -285,10 +285,10 @@ use failure_and_retry::{
     is_unsatisfiable_schema_400, merge_gemini_lineage_telemetry_for_error,
     observe_sse_billing_frame, pending_from_pre_commit_sse_error,
     push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
-    release_active_lease_with_failure,
-    render_pending_terminal_response, render_wire_error_response,
-    resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
-    selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
+    release_active_lease_with_failure, render_pending_terminal_response,
+    render_wire_error_response, resolve_unified_pre_commit_failure, scheduler_attempt_timings,
+    scheduler_wait_ms, selection_notes, should_repair_thinking_signature, truncate_utf8,
+    with_no_retry_header,
 };
 pub use failure_and_retry::{
     CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
@@ -435,12 +435,18 @@ mod kin_queue_header_tests {
         for raw in ["off", "OFF", " Off ", "0", "false", "FALSE", "none"] {
             let mut h = HeaderMap::new();
             h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
-            assert!(header_disables_pool_queue(&h), "expected disabled for {raw:?}");
+            assert!(
+                header_disables_pool_queue(&h),
+                "expected disabled for {raw:?}"
+            );
         }
         for raw in ["on", "1", "true", ""] {
             let mut h = HeaderMap::new();
             h.insert("x-kin-queue", HeaderValue::from_str(raw).unwrap());
-            assert!(!header_disables_pool_queue(&h), "expected enabled for {raw:?}");
+            assert!(
+                !header_disables_pool_queue(&h),
+                "expected enabled for {raw:?}"
+            );
         }
         assert!(!header_disables_pool_queue(&HeaderMap::new()));
     }
@@ -3885,13 +3891,12 @@ impl FailoverRunner {
                                         inbound_proto.as_str(),
                                         &facts.requested_model,
                                     );
-                                    canonical.code = CompactString::const_new(
-                                        if verdict.is_policy_refusal {
+                                    canonical.code =
+                                        CompactString::const_new(if verdict.is_policy_refusal {
                                             "refusal_guard"
                                         } else {
                                             "client_protocol_400_guard"
-                                        },
-                                    );
+                                        });
                                     canonical.message = if final_msg.trim().is_empty() {
                                         "Request blocked by the refusal guard.".to_owned()
                                     } else {

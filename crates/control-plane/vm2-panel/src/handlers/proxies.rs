@@ -1298,7 +1298,9 @@ async fn update(
     state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
-        &ok(json!({ "proxy": proxy, "workers": workers, "egress": egress, "risk_warnings": risk_warnings })),
+        &ok(
+            json!({ "proxy": proxy, "workers": workers, "egress": egress, "risk_warnings": risk_warnings }),
+        ),
     )
 }
 
@@ -1612,7 +1614,10 @@ fn enforce_or_warn_proxy_risk(
     if !enforce {
         for w in &warnings {
             let code = w.get("code").and_then(Value::as_str).unwrap_or("unknown");
-            let severity = w.get("severity").and_then(Value::as_str).unwrap_or("danger");
+            let severity = w
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("danger");
             let message = w.get("message").and_then(Value::as_str).unwrap_or("");
             let details = w.get("details").cloned().unwrap_or(Value::Null);
             tracing::warn!(
@@ -1789,9 +1794,8 @@ fn check_proxy_update_against_risk(
         return Ok(Vec::new());
     }
     let mut candidate = existing.clone();
-    let old_host = vm2_slot::socks::normalize_socks_host(&vm2_slot::kind::str_or_empty(
-        existing.get("host"),
-    ));
+    let old_host =
+        vm2_slot::socks::normalize_socks_host(&vm2_slot::kind::str_or_empty(existing.get("host")));
     let new_host_raw = patch
         .get("host")
         .map(|v| vm2_slot::socks::normalize_socks_host(&vm2_slot::kind::str_or_empty(Some(v))));
@@ -1870,8 +1874,7 @@ async fn bind(
     let target_vm_row = ctl.slots.get(&vm_id);
     let mut risk_warnings: Vec<Value> = Vec::new();
     if let Some(target_row) = row_by_id(&ctl, &id).cloned() {
-        if let Err(resp) =
-            check_proxy_owner_match(&id, &target_row, &vm_id, target_vm_row.as_ref())
+        if let Err(resp) = check_proxy_owner_match(&id, &target_row, &vm_id, target_vm_row.as_ref())
         {
             return *resp;
         }
@@ -1892,12 +1895,8 @@ async fn bind(
         .as_ref()
         .map(vm2_slot::exit_control::slot_bind_platform);
     let (limit, kind_label) = match platform {
-        Some(vm2_slot::exit::BindPlatform::Codex) => {
-            (ctl.pool.pool.bind_limit_codex(), "codex")
-        }
-        Some(vm2_slot::exit::BindPlatform::Gemini) => {
-            (ctl.pool.pool.bind_limit_gemini(), "gemini")
-        }
+        Some(vm2_slot::exit::BindPlatform::Codex) => (ctl.pool.pool.bind_limit_codex(), "codex"),
+        Some(vm2_slot::exit::BindPlatform::Gemini) => (ctl.pool.pool.bind_limit_gemini(), "gemini"),
         _ => (
             super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0),
             "claude",
@@ -1925,7 +1924,9 @@ async fn bind(
     state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
-        &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress, "risk_warnings": risk_warnings })),
+        &ok(
+            json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress, "risk_warnings": risk_warnings }),
+        ),
     )
 }
 
@@ -1966,7 +1967,7 @@ fn bind_error(
                 .row(proxy_id)
                 .map(vm2_slot::exit::bound_vm_ids_of)
                 .unwrap_or_default();
-            let vm_kind = ctl
+            let _vm_kind = ctl
                 .slots
                 .get(vm_id)
                 .map(|vm| {
@@ -2421,14 +2422,25 @@ mod proxy_risk_guard_tests {
             Pool::load(&rows, None, 0),
             SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
         );
-        let pools = vec![make_pool("p-zero", "零注入池", "zero_inject", &["vm-1", "vm-2"])];
+        let pools = vec![make_pool(
+            "p-zero",
+            "零注入池",
+            "zero_inject",
+            &["vm-1", "vm-2"],
+        )];
         let existing = ctl.pool.pool.row("px-1").unwrap().clone();
 
         // Default mode (enforce=false): /24 collision & datacenter ISP warn instead of blocking.
         let patch_conflict = js_obj(json!({ "host": "203.0.113.99" }));
-        let warn_conflict =
-            check_proxy_update_against_risk(&pools, &ctl, "px-1", &existing, &patch_conflict, false)
-                .expect("default warn-only mode must allow /24 conflict with structured warning");
+        let warn_conflict = check_proxy_update_against_risk(
+            &pools,
+            &ctl,
+            "px-1",
+            &existing,
+            &patch_conflict,
+            false,
+        )
+        .expect("default warn-only mode must allow /24 conflict with structured warning");
         assert_eq!(warn_conflict.len(), 1);
         assert_eq!(warn_conflict[0]["code"], json!("proxy_subnet_conflict"));
         assert_eq!(warn_conflict[0]["severity"], json!("danger"));
@@ -2465,7 +2477,10 @@ mod proxy_risk_guard_tests {
             enforce_or_warn_proxy_risk("px-dc", &dc_row, "vm-1", &peer_entries, forbid_dc, false)
                 .expect("default warn-only mode allows bind/import and emits both warnings");
         assert_eq!(combined_warnings.len(), 2);
-        assert_eq!(combined_warnings[0]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(
+            combined_warnings[0]["code"],
+            json!("proxy_datacenter_isp_risk")
+        );
         assert_eq!(combined_warnings[1]["code"], json!("proxy_subnet_conflict"));
         let enforced_err =
             enforce_or_warn_proxy_risk("px-dc", &dc_row, "vm-1", &peer_entries, forbid_dc, true)

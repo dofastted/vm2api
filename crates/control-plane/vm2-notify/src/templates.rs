@@ -975,7 +975,12 @@ mod remediation_template_tests {
         let smsg = render_remediation_alert_message(&supplier, &cfg, "");
         assert_eq!(smsg["severity"], "p2");
         assert_eq!(smsg["telegram_route"], "supplier_notice");
-        assert!(smsg["html"].as_str().unwrap().contains("供应商: AlphaSupply"));
+        assert!(
+            smsg["html"]
+                .as_str()
+                .unwrap()
+                .contains("供应商: AlphaSupply")
+        );
 
         let batch = render_remediation_batch_summary(&[owned, supplier], &cfg, "");
         assert_eq!(batch["telegram_route"], "ops_summary");

@@ -81,7 +81,8 @@ pub struct PanelInner {
     /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
     pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
     /// Account remediation recovery hook (`POST /api/panel/remediation/recover`).
-    pub remediation_recovery: Option<Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>>,
+    pub remediation_recovery:
+        Option<Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// Cheap-to-clone handle (`axum::extract::State`).

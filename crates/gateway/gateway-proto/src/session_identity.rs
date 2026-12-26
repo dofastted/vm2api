@@ -4208,6 +4208,9 @@ mod tests {
             },
             Some("gemini-4-carbon"),
         );
-        assert_ne!(resolved_trace.session_id_source.as_deref(), Some("explicit"));
+        assert_ne!(
+            resolved_trace.session_id_source.as_deref(),
+            Some("explicit")
+        );
     }
 }

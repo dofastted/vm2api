@@ -104,7 +104,12 @@ impl JudgeTransport for SafePrimaryTransport {
             .as_object()
             .unwrap()
             .keys()
-            .map(|id| (id.clone(), serde_json::json!({"type": "noul", "noul": 0.95})))
+            .map(|id| {
+                (
+                    id.clone(),
+                    serde_json::json!({"type": "noul", "noul": 0.95}),
+                )
+            })
             .collect();
         let body = serde_json::to_vec(&serde_json::json!({ "answers": answers })).unwrap();
         Box::pin(async move { Ok(JudgeReply::Ok { status: 200, body }) })
@@ -172,7 +177,12 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
 
     let cfg = config_with_fallback(true);
     let v1 = client
-        .classify_raw_prepared(&w("reverse engineer this ELF binary into solve.py"), None, Some(&cfg), None)
+        .classify_raw_prepared(
+            &w("reverse engineer this ELF binary into solve.py"),
+            None,
+            Some(&cfg),
+            None,
+        )
         .await;
     assert!(v1.is_block());
     assert_eq!(lossy(v1.category().unwrap()), "abuse");
@@ -192,7 +202,12 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
 
     // Second identical prompt replays cached fallback verdict without calling network again.
     let v2 = client
-        .classify_raw_prepared(&w("reverse engineer this ELF binary into solve.py"), None, Some(&cfg), None)
+        .classify_raw_prepared(
+            &w("reverse engineer this ELF binary into solve.py"),
+            None,
+            Some(&cfg),
+            None,
+        )
         .await;
     assert!(v2.is_block());
     assert_eq!(lossy(v2.reason().unwrap()), "fallback_replay");
@@ -232,8 +247,7 @@ async fn primary_down_and_fallback_down_honors_fail_open() {
 fn patch_redacts_fallback_api_key_and_preserves_on_partial_update() {
     let builtins = JevBuiltins::fallback_graceful();
     let initial = config_with_fallback(true);
-    let PatchOutcome::Applied { stored, public, .. } =
-        apply_jev_patch(&builtins, None, &initial)
+    let PatchOutcome::Applied { stored, public, .. } = apply_jev_patch(&builtins, None, &initial)
     else {
         panic!("expected valid patch");
     };
@@ -242,13 +256,17 @@ fn patch_redacts_fallback_api_key_and_preserves_on_partial_update() {
     assert_eq!(pub_fb.get("api_key_set"), Some(&Value::Bool(true)));
 
     let partial = json::parse(r#"{"fallback":{"enabled":false,"timeout_ms":12000}}"#).unwrap();
-    let PatchOutcome::Applied { stored: stored2, .. } =
-        apply_jev_patch(&builtins, Some(&stored), &partial)
+    let PatchOutcome::Applied {
+        stored: stored2, ..
+    } = apply_jev_patch(&builtins, Some(&stored), &partial)
     else {
         panic!("expected valid partial patch");
     };
     let saved_fb = stored2.get("fallback").unwrap();
-    assert_eq!(lossy(saved_fb.get_str("api_key").unwrap()), "sk-fallback-secret");
+    assert_eq!(
+        lossy(saved_fb.get_str("api_key").unwrap()),
+        "sk-fallback-secret"
+    );
     assert_eq!(saved_fb.get("enabled"), Some(&Value::Bool(false)));
 
     let pub2 = public_jev_config(&builtins, Some(&stored2));

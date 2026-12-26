@@ -631,7 +631,7 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 const MIN_HOST_BUNDLE_VERSION: &str = "2.0.268";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
 /// minimum only gets a hint.
-const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.268";
+const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.275";
 
 const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
@@ -842,11 +842,18 @@ mod tests {
         let (status, ops) = submit("update_native", (Some("2.0.268"), Some("2.0.272"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
-        // The host compares with its own VERSION and still calls itself outdated.
-        let mut raw = snapshot(Some("2.0.268"), Some("2.0.272"));
-        raw["checks"] = outdated;
+        // The host compares with its own VERSION and still calls itself outdated, while
+        // control plane only emits an advisory update hint when >= MIN and < LATEST.
+        let mut raw = snapshot(Some("2.0.268"), Some("2.0.275"));
+        raw["checks"] = outdated.clone();
         assert_eq!(
-            snapshot_view(&raw, Some("2.0.272")).unwrap()["checks"],
+            snapshot_view(&raw, Some("2.0.275")).unwrap()["checks"],
+            json!([{"id": "host_bundle", "state": "pass", "code": "gemini_host_bundle_update_available"}])
+        );
+        let mut raw_latest = snapshot(Some("2.0.275"), Some("2.0.275"));
+        raw_latest["checks"] = outdated;
+        assert_eq!(
+            snapshot_view(&raw_latest, Some("2.0.275")).unwrap()["checks"],
             json!([{"id": "host_bundle", "state": "pass", "code": null}])
         );
 

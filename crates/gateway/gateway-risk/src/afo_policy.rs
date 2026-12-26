@@ -7,10 +7,7 @@
 /// Returns true when a refusal event should be treated as a heuristic `stop_reason == "refusal"`
 /// (single-session block only; escalates to device ban after repeated distinct sessions),
 /// while preserving `upstream:reasoning_extraction`'s stricter configured threshold.
-pub fn is_heuristic_stop_reason_refusal(
-    verdict_reason: &str,
-    stop_reason: Option<&str>,
-) -> bool {
+pub fn is_heuristic_stop_reason_refusal(verdict_reason: &str, stop_reason: Option<&str>) -> bool {
     if verdict_reason == "upstream:reasoning_extraction" {
         return false;
     }
@@ -66,10 +63,7 @@ pub fn detect_safety_classifier_pollution(body: Option<&serde_json::Value>) -> b
     };
     let start = msgs.len().saturating_sub(6);
     for msg in &msgs[start..] {
-        let role = msg
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or_default();
         if !role.eq_ignore_ascii_case("user") && !role.eq_ignore_ascii_case("assistant") {
             continue;
         }

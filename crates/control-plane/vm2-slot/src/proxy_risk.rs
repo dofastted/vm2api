@@ -334,7 +334,13 @@ pub fn evaluate_subnet_cascade_alert(
 ) -> Option<SubnetCascadeAlert> {
     let threshold = min_bans_in_24h.max(1);
     let auto_pause = !dry_run && !fleet_breaker_tripped && distinct_bans_24h >= threshold;
-    build_subnet_cascade_alert(dead_vm_id, dead_proxy_id, dead_subnet, live_peers, auto_pause)
+    build_subnet_cascade_alert(
+        dead_vm_id,
+        dead_proxy_id,
+        dead_subnet,
+        live_peers,
+        auto_pause,
+    )
 }
 
 /// Guard outcome when switching a legacy `official_full` account to `zero` / `zero_inject`.

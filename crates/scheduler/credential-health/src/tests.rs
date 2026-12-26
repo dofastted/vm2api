@@ -834,7 +834,7 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         verdict(&restored, 5).gemini.unwrap().status,
         "reauth_required"
     );
-    // These codes label any 401, so on their own they keep the 60s retry.
+    // These codes label any 401, so on their own they keep the 300s retry.
     for code in ["gemini_oauth_required", "gemini_auth_failed"] {
         let held = step(
             valid.clone(),
@@ -844,7 +844,7 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         );
         let g = verdict(&held, 4).gemini.expect("gemini projection");
         assert_eq!(g.status, "restricted", "{code}");
-        assert_eq!(g.next_probe_at_ms, Some(60_004), "{code}");
+        assert_eq!(g.next_probe_at_ms, Some(300_004), "{code}");
     }
     let refresh_reauth = step(
         valid,
@@ -1081,14 +1081,17 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         let slots = export_long_lived_slots(&st, 2_000);
         assert!(slots.iter().any(|s| s.code == AccountBanned));
         let restored = hydrate_from_persisted(channel, &slots, 3_000);
-        assert_eq!(verdict(&restored, 3_000).credential, CredentialState::Banned);
+        assert_eq!(
+            verdict(&restored, 3_000).credential,
+            CredentialState::Banned
+        );
     }
 
-    // 2. B-class: gemini_auth_failed (401) -> Reauth / NeedsUserAction (persisted, no 60s Overloaded loop)
+    // 2. B-class: definitive reauth markers (401) -> Reauth / NeedsUserAction (persisted)
     for (source, raw) in [
         (
             Source::ModelTest,
-            json!({"http_status": 401, "error_code": "gemini_auth_failed", "model": "gemini-2.5-pro"}),
+            json!({"http_status": 401, "error_code": "gemini_auth_failed", "upstream_reason": "oauth_reauth_required", "model": "gemini-2.5-pro"}),
         ),
         (
             Source::Inference,
@@ -1248,14 +1251,23 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
         for i in 0..4u64 {
             let at = 1_000 + i * 1_000;
             st = apply(st, obs_403(at, true, "upstream_403"), at).state;
-            assert!(!verdict(&st, at).quarantined, "channel={channel:?} edge={i}");
+            assert!(
+                !verdict(&st, at).quarantined,
+                "channel={channel:?} edge={i}"
+            );
         }
 
         // 2 consecutive non-edge 403 hits -> NOT quarantined
         st = apply(st, obs_403(10_000, false, "upstream_403"), 10_000).state;
-        assert!(!verdict(&st, 10_000).quarantined, "channel={channel:?} hit 1");
+        assert!(
+            !verdict(&st, 10_000).quarantined,
+            "channel={channel:?} hit 1"
+        );
         st = apply(st, obs_403(20_000, false, "permission_denied"), 20_000).state;
-        assert!(!verdict(&st, 20_000).quarantined, "channel={channel:?} hit 2");
+        assert!(
+            !verdict(&st, 20_000).quarantined,
+            "channel={channel:?} hit 2"
+        );
 
         // InferenceSucceeded resets the counter
         st = apply(st, obs_ok(25_000), 25_000).state;
@@ -1264,7 +1276,10 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
         // Next 2 hits after reset -> still NOT quarantined
         st = apply(st, obs_403(30_000, false, "upstream_403"), 30_000).state;
         st = apply(st, obs_403(40_000, false, "upstream_403"), 40_000).state;
-        assert!(!verdict(&st, 40_000).quarantined, "channel={channel:?} post-reset hit 2");
+        assert!(
+            !verdict(&st, 40_000).quarantined,
+            "channel={channel:?} post-reset hit 2"
+        );
 
         // 3rd hit OUTSIDE 10-minute window (from hit 1 at 30_000) prunes hit 1 -> still 2 hits, no quarantine
         let outside = 30_000 + CONSECUTIVE_403_STRIKE_WINDOW_MS + 1;
@@ -1278,7 +1293,10 @@ fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_succes
         let escalate_at = outside + 1_000;
         st = apply(st, obs_403(escalate_at, false, "upstream_403"), escalate_at).state;
         let v = verdict(&st, escalate_at);
-        assert!(v.quarantined, "channel={channel:?} must quarantine on 3rd hit");
+        assert!(
+            v.quarantined,
+            "channel={channel:?} must quarantine on 3rd hit"
+        );
         assert_eq!(
             v.credential,
             CredentialState::NeedsUserAction {
@@ -1513,7 +1531,10 @@ fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strik
         )
         .state;
         let v = verdict(&st, at);
-        assert!(!v.quarantined, "ModelTest strike {i} must not quarantine yet");
+        assert!(
+            !v.quarantined,
+            "ModelTest strike {i} must not quarantine yet"
+        );
         assert_eq!(v.credential, CredentialState::Valid);
     }
     st = apply(
@@ -1649,7 +1670,10 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
         );
         let next = apply(st, obs, 1_000).state;
         let v = verdict(&next, 1_000);
-        assert!(v.quarantined, "status={status} account_on_hold must quarantine");
+        assert!(
+            v.quarantined,
+            "status={status} account_on_hold must quarantine"
+        );
         assert_eq!(v.credential, CredentialState::Banned);
     }
 
@@ -1672,7 +1696,10 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
         },
     );
     let next_msg = apply(st_msg, obs_msg, 2_000).state;
-    assert_eq!(verdict(&next_msg, 2_000).credential, CredentialState::Banned);
+    assert_eq!(
+        verdict(&next_msg, 2_000).credential,
+        CredentialState::Banned
+    );
 
     // 3. Non-edge 403 with `forbidden` / `access_denied` escalates on 3rd strike.
     let mut st_403 = HealthState::new(Channel::ClaudeNode);

@@ -257,7 +257,10 @@ pub fn normalize_fallback_value(raw: Option<&Value>) -> Option<Value> {
         DEFAULT_FALLBACK_TIMEOUT_MS
     };
     let thr_raw = number(obj.get("threshold"));
-    let threshold = if obj.get("threshold").is_some() && thr_raw.is_finite() && (0.0..=1.0).contains(&thr_raw) {
+    let threshold = if obj.get("threshold").is_some()
+        && thr_raw.is_finite()
+        && (0.0..=1.0).contains(&thr_raw)
+    {
         thr_raw
     } else {
         DEFAULT_FALLBACK_THRESHOLD
@@ -624,7 +627,8 @@ pub async fn run_openai_fallback(
     let body = bytes::Bytes::from(serde_json::to_vec(&payload).ok()?);
     let started_ms = clock.now_ms();
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(cfg.timeout_ms.max(FALLBACK_TIMEOUT_MIN_MS) as u64);
+    let deadline =
+        started + Duration::from_millis(cfg.timeout_ms.max(FALLBACK_TIMEOUT_MIN_MS) as u64);
 
     let mut usage_rec = AttemptUsage {
         created_at: vm2_jscompat::time::iso_millis(started_ms as f64).unwrap_or_default(),
@@ -632,7 +636,11 @@ pub async fn run_openai_fallback(
         provider: FALLBACK_PROVIDER_NAME.to_owned(),
         model,
         key_fingerprint: jev_key_fingerprint(&cfg.api_key),
-        phase: if observation_only { "shadow" } else { "primary" },
+        phase: if observation_only {
+            "shadow"
+        } else {
+            "primary"
+        },
         official_typesafe: false,
         http_status: None,
         outcome: "network_error",
@@ -843,7 +851,10 @@ mod tests {
         assert_eq!(map_fallback_category("illegal_other"), Some("usage_policy"));
         assert_eq!(map_fallback_category("benign"), None);
         assert_eq!(map_fallback_category("frontier_llm"), None);
-        assert_eq!(map_fallback_category("totally_unknown_hallucinated_label"), None);
+        assert_eq!(
+            map_fallback_category("totally_unknown_hallucinated_label"),
+            None
+        );
 
         let unknown_body = serde_json::json!({
             "choices": [{

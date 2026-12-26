@@ -54,7 +54,10 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     };
 
     // Establish a sticky session binding on g1 first.
-    let prime = eng.acquire(gem_req("fb_prime", "sess_sticky")).await.unwrap();
+    let prime = eng
+        .acquire(gem_req("fb_prime", "sess_sticky"))
+        .await
+        .unwrap();
     eng.commit(CommitRequest {
         lease_id: prime.lease_id.clone(),
     });
@@ -84,7 +87,10 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
         let (cd_until, sink_seq, perm, consec) = eng.node_health_snapshot("gemini_env:g1");
         assert_eq!(sink_seq, 0, "first-byte timeout #{i} must not sink");
         assert!(!perm, "first-byte timeout #{i} must not permanently ban");
-        assert_eq!(consec, 0, "first-byte timeout #{i} must not increment consecutive_failures");
+        assert_eq!(
+            consec, 0,
+            "first-byte timeout #{i} must not increment consecutive_failures"
+        );
         assert_eq!(
             eng.transient_ban_snapshot("gemini_env:g1").0,
             0,
@@ -110,7 +116,10 @@ pub(super) async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_
     assert_eq!(g1.active_model_cooldowns, 0, "no model cooldown either");
 
     // Sticky session is still bound and a healthy turn resets the first-byte timeout streak.
-    let next = eng.acquire(gem_req("fb_next", "sess_sticky")).await.unwrap();
+    let next = eng
+        .acquire(gem_req("fb_next", "sess_sticky"))
+        .await
+        .unwrap();
     assert_eq!(next.selected_node.node_key, "gemini_env:g1");
     assert_eq!(next.prior_node_key.as_deref(), Some("gemini_env:g1"));
     eng.commit(CommitRequest {
@@ -1975,13 +1984,17 @@ pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until
 }
 
 pub(super) async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
-{
-    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+ {
+    let mut config = gemini_health_pool(&["a", "b"])
+        .config_snapshot()
+        .raw
+        .clone();
     config.credential_health.gemini = CredentialHealthMode::Enforce;
     for id in ["a", "b"] {
-        config
-            .gemini_turn_bindings
-            .insert(format!("gemini_env:{id}").into(), GeminiTurnBinding::default());
+        config.gemini_turn_bindings.insert(
+            format!("gemini_env:{id}").into(),
+            GeminiTurnBinding::default(),
+        );
     }
     let eng = SchedulerEngine::new(EngineOptions::default());
     eng.bootstrap(BootstrapRequest {
@@ -2055,7 +2068,10 @@ pub(super) async fn gemini_host_quota_exhausted_cools_immediately_persists_and_p
 
 pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
     let clock = Arc::new(ManualClock::new(BAN_T0));
-    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    let mut config = gemini_health_pool(&["a", "b"])
+        .config_snapshot()
+        .raw
+        .clone();
     config.nodes[0].weight_tier = 9;
     config.nodes[1].weight_tier = 5;
     config
@@ -2095,10 +2111,30 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
     // 1. C-class transient failures on GeminiHost step through [15s, 30s, 120s, 600s]
     //    without banning or unbinding sticky sessions.
     let cases = [
-        ("gemini_admission_unavailable", ErrorClass::KernelBusy, 503, 15_000u64),
-        ("gemini_submission_uncertain", ErrorClass::Server5xx, 503, 30_000u64),
-        ("gemini_environment_warming", ErrorClass::KernelBusy, 503, 120_000u64),
-        ("gemini_admission_unavailable", ErrorClass::KernelBusy, 503, 600_000u64),
+        (
+            "gemini_admission_unavailable",
+            ErrorClass::KernelBusy,
+            503,
+            15_000u64,
+        ),
+        (
+            "gemini_submission_uncertain",
+            ErrorClass::Server5xx,
+            503,
+            30_000u64,
+        ),
+        (
+            "gemini_environment_warming",
+            ErrorClass::KernelBusy,
+            503,
+            120_000u64,
+        ),
+        (
+            "gemini_admission_unavailable",
+            ErrorClass::KernelBusy,
+            503,
+            600_000u64,
+        ),
     ];
     for (idx, (sig, class, status, expected_dur)) in cases.into_iter().enumerate() {
         let mut r = gemini_health_req(&format!("c_class_{idx}"));
@@ -2158,7 +2194,8 @@ pub(super) async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_
     assert!(live.nodes[0].permanent_unschedulable);
 }
 
-pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown() {
+pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown()
+ {
     let clock = Arc::new(ManualClock::new(BAN_T0));
     let ids = ["n1", "n2", "n3", "n4", "n5", "n6", "n7"];
     let mut config = gemini_health_pool(&ids).config_snapshot().raw.clone();
@@ -2199,8 +2236,14 @@ pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_
             ..Default::default()
         });
         if id == "n6" {
-            assert!(resp.breaker_tripped, "6th quarantine incident must trip Gemini FleetBreaker");
-            assert_eq!(resp.accepted, 0, "tripping node must be protected from quarantine");
+            assert!(
+                resp.breaker_tripped,
+                "6th quarantine incident must trip Gemini FleetBreaker"
+            );
+            assert_eq!(
+                resp.accepted, 0,
+                "tripping node must be protected from quarantine"
+            );
         }
     }
 
@@ -2222,7 +2265,10 @@ pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_
         ..Default::default()
     });
     let (cd_until, _, perm, _) = eng.node_health_snapshot("gemini_env:n7");
-    assert!(!perm, "FleetBreaker must prevent permanent_unschedulable on GeminiHost");
+    assert!(
+        !perm,
+        "FleetBreaker must prevent permanent_unschedulable on GeminiHost"
+    );
     assert_eq!(
         cd_until,
         now + 15_000,
@@ -2309,7 +2355,10 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
     clock.advance_ms(100);
     let live2 = eng.live_snapshot();
     assert!(!live2.nodes[0].permanent_unschedulable);
-    assert!(live2.nodes[0].schedulable, "unrest(clear_ban=true) must make GeminiHost schedulable again");
+    assert!(
+        live2.nodes[0].schedulable,
+        "unrest(clear_ban=true) must make GeminiHost schedulable again"
+    );
 
     // Path 3: credential_generation change in topology reload clears permanent_unschedulable
     ban_node(&eng, &clock, "ban3").await;
@@ -2336,7 +2385,10 @@ pub(super) async fn gemini_host_unbrick_via_credential_replaced_unrest_and_gener
 
 pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
     let clock = Arc::new(ManualClock::new(BAN_T0));
-    let mut config = gemini_health_pool(&["a", "b"]).config_snapshot().raw.clone();
+    let mut config = gemini_health_pool(&["a", "b"])
+        .config_snapshot()
+        .raw
+        .clone();
     config.nodes[0].weight_tier = 9;
     config.nodes[1].weight_tier = 5;
     config
@@ -2376,7 +2428,10 @@ pub(super) async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_
         ..Default::default()
     });
     let (cd_until, _, _, _) = eng.node_health_snapshot("gemini_env:a");
-    assert_eq!(cd_until, 0, "429 on GeminiHost must NOT set node-wide cooldown");
+    assert_eq!(
+        cd_until, 0,
+        "429 on GeminiHost must NOT set node-wide cooldown"
+    );
     let mut flash_req = gemini_health_req("flash_ok");
     flash_req.model = CompactString::const_new("gemini-2.5-flash");
     flash_req.quota_group = None;
@@ -2661,7 +2716,10 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
         .into_iter()
         .find(|n| n.node_key == "gemini_env:n1")
         .unwrap();
-    assert!(!n1_before.schedulable, "n1 must be quarantined before recovery");
+    assert!(
+        !n1_before.schedulable,
+        "n1 must be quarantined before recovery"
+    );
 
     // While FleetBreaker is still tripped, observe_health 200 on n1 must recover it!
     clock.advance_ms(100);

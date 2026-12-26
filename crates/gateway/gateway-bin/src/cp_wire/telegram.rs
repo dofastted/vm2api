@@ -356,7 +356,10 @@ pub fn resolve_route_target(tg: Option<&Value>, message: &Value) -> ResolvedTele
     };
 
     if let Some(rk) = route_key {
-        if let Some(route_obj) = g("routes").and_then(|r| r.get(rk)).and_then(Value::as_object) {
+        if let Some(route_obj) = g("routes")
+            .and_then(|r| r.get(rk))
+            .and_then(Value::as_object)
+        {
             let r_chat = s_or_empty(route_obj.get("chat_id")).trim().to_owned();
             let r_thread = s_or_empty(route_obj.get("thread_id")).trim().to_owned();
             let r_token = s_or_empty(route_obj.get("bot_token")).trim().to_owned();
@@ -656,13 +659,19 @@ mod route_tests {
         assert_eq!(sup.bot_token, "tok-sup");
         assert_eq!(sup.route_key, Some("supplier_notice"));
 
-        let alert = resolve_route_target(Some(&tg), &json!({ "severity": "p1", "category": "incident" }));
+        let alert = resolve_route_target(
+            Some(&tg),
+            &json!({ "severity": "p1", "category": "incident" }),
+        );
         assert_eq!(alert.chat_id, "-100ops");
         assert_eq!(alert.thread_id, "20");
         assert_eq!(alert.bot_token, "tok-default");
         assert_eq!(alert.route_key, Some("ops_alert"));
 
-        let report = resolve_route_target(Some(&tg), &json!({ "category": "report", "severity": "info" }));
+        let report = resolve_route_target(
+            Some(&tg),
+            &json!({ "category": "report", "severity": "info" }),
+        );
         assert_eq!(report.chat_id, "-100summary");
         assert_eq!(report.thread_id, "30");
         assert_eq!(report.route_key, Some("ops_summary"));

@@ -984,8 +984,9 @@ impl GeminiPanel {
         let run_id = match started_run_id {
             Some(run_id) => run_id,
             None => {
-                return Err(last_err
-                    .unwrap_or_else(|| PanelError::host("gemini_model_unavailable", 409)));
+                return Err(
+                    last_err.unwrap_or_else(|| PanelError::host("gemini_model_unavailable", 409))
+                );
             }
         };
         let run = self.test_runs.wait(id, &run_id).await?;

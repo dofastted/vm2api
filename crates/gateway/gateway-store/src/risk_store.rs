@@ -2678,7 +2678,9 @@ mod tests {
             Some("tenant_a_scoped_load".to_string()),
         );
         assert_eq!(loaded_scoped_key, scoped_a_key);
-        store.session_bans.insert(loaded_scoped_key, loaded_scoped_rec);
+        store
+            .session_bans
+            .insert(loaded_scoped_key, loaded_scoped_rec);
         let tenant_a_scoped = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-a")),
             session_id: Some(CompactString::from(scoped_sess)),
@@ -2697,7 +2699,9 @@ mod tests {
             "tenant_a_scoped_load"
         );
         assert!(
-            store.lookup_ban_in_memory(&tenant_b_scoped, now_ms).is_none(),
+            store
+                .lookup_ban_in_memory(&tenant_b_scoped, now_ms)
+                .is_none(),
             "loaded scoped ban for tenant A must never match tenant B"
         );
         store.close();

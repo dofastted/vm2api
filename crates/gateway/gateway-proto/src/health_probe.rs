@@ -1918,7 +1918,9 @@ mod tests {
             HealthProbeProtocol::AnthropicMessages,
             None,
         )
-        .expect("tiny max_tokens=4 short prompt must be blocked by default for non-official traffic");
+        .expect(
+            "tiny max_tokens=4 short prompt must be blocked by default for non-official traffic",
+        );
         assert_eq!(dec_tiny.reason, ProbeBlockReason::TinyMaxTokensProbe);
 
         assert!(
@@ -2009,7 +2011,8 @@ mod tests {
         assert_eq!(resp_dev.reason, ProbeBlockReason::ArithmeticProbe);
 
         // 8. Legitimate multi-turn, tool-bearing, or long-system-prompt classifier requests are NOT blocked.
-        let long_system = "Classify the user message into one of the billing categories. ".repeat(12);
+        let long_system =
+            "Classify the user message into one of the billing categories. ".repeat(12);
         assert!(
             decide_probe_block(
                 &headers,

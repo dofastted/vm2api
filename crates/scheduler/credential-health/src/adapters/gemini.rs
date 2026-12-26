@@ -79,6 +79,9 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         ]
         .into_iter()
         .flatten()
+        // During model_test, `gemini_auth_failed` labels any 401 (including an expired access token);
+        // definitive OAuth reauth is handled by `revoked_cause` above.
+        .filter(|&code| !(origin.source == Source::ModelTest && code == "gemini_auth_failed"))
         .find_map(eligibility)
     };
     if origin.source == Source::Inference {
@@ -136,9 +139,8 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         )]);
     }
     if let Some(code) = deterministic_ab() {
-        let sig = tested(
-            http.decorate(Signal::account(code).with_action_url(host_action_url(code))),
-        );
+        let sig =
+            tested(http.decorate(Signal::account(code).with_action_url(host_action_url(code))));
         return origin.observation(vec![Signal::account(PathRestored), sig]);
     }
     if let Some(path) = http.path_failure() {

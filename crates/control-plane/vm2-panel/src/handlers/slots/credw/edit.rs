@@ -199,15 +199,13 @@ pub async fn put_credential(
     let explicit_source = ["load_source", "source"]
         .into_iter()
         .find_map(|k| {
-            body.get(k)
-                .filter(|v| truthy(Some(v)))
-                .map(|v| {
-                    string_or_empty(Some(v))
-                        .trim()
-                        .chars()
-                        .take(64)
-                        .collect::<String>()
-                })
+            body.get(k).filter(|v| truthy(Some(v))).map(|v| {
+                string_or_empty(Some(v))
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            })
         })
         .filter(|s| !s.is_empty());
     let source = explicit_source

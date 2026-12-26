@@ -2109,11 +2109,12 @@ mod tests {
             None,
         );
 
-        let head_pad = "headword ".repeat(300); // ~675 tokens (< 2,000 head window)
-        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens (pushes middle sentinel past head window)
-        let tail_pad = "tailword ".repeat(3500); // ~7,875 tokens (> 6,000 tail window)
-        let user_msg =
-            format!("{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_DROP {tail_pad} TOKEN_TAIL_KEEP");
+        let head_pad = "headword ".repeat(300); // ~675 tokens (< 8,000 window)
+        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens
+        let tail_pad = "tailword ".repeat(3500); // pushes tail sentinel past 8,000 tokens
+        let user_msg = format!(
+            "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
+        );
 
         // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
@@ -2150,8 +2151,8 @@ mod tests {
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
         assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
         assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
-        assert!(!anth_doc.contains("TOKEN_MID_DROP"));
-        assert!(anth_doc.contains("TOKEN_TAIL_KEEP"));
+        assert!(anth_doc.contains("TOKEN_MID_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
         // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({

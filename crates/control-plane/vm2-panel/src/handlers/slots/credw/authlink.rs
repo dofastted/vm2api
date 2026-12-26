@@ -194,14 +194,7 @@ pub async fn exchange_code(
         let actor = actor_of(&auth);
         return match cx
             .rt
-            .codex_exchange_auth_code(
-                &existing,
-                &session,
-                &code,
-                &proxy_url,
-                &body,
-                &actor,
-            )
+            .codex_exchange_auth_code(&existing, &session, &code, &proxy_url, &body, &actor)
             .await
         {
             Ok(mut data) => {

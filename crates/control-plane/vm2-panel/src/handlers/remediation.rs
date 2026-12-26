@@ -79,7 +79,11 @@ async fn recover_handler(
         Err(_) => {
             return json(
                 StatusCode::BAD_REQUEST,
-                &make_error_body("invalid_request_error", "invalid_body", "Failed to read body"),
+                &make_error_body(
+                    "invalid_request_error",
+                    "invalid_body",
+                    "Failed to read body",
+                ),
             );
         }
     };
@@ -104,7 +108,10 @@ async fn recover_handler(
     };
     let platform = req.platform.trim().to_ascii_lowercase();
     let node_id = req.node_id.trim();
-    if !matches!(platform.as_str(), "claude" | "anthropic" | "gemini" | "google") {
+    if !matches!(
+        platform.as_str(),
+        "claude" | "anthropic" | "gemini" | "google"
+    ) {
         return json(
             StatusCode::BAD_REQUEST,
             &make_error_body(
@@ -125,7 +132,12 @@ async fn recover_handler(
         );
     }
     match hook
-        .recover(&platform, node_id, req.trigger_recheck, req.force_unban.unwrap_or(false))
+        .recover(
+            &platform,
+            node_id,
+            req.trigger_recheck,
+            req.force_unban.unwrap_or(false),
+        )
         .await
     {
         Ok(data) => json(StatusCode::OK, &json_val!({ "ok": true, "data": data })),

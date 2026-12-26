@@ -742,7 +742,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -784,7 +783,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -814,7 +812,6 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -1312,13 +1309,19 @@ mod pre_first_frame_failure_exits {
             "SSE 504 pre-first-frame failure must release with ReleaseOutcome::Timeout"
         );
 
-        // C. Pre-first-frame `stream = true` 503 "runtime queue is full" -> `KernelBusy` (0 cooldown/sink) vs generic 503 -> `Server5xx` (>0 cooldown/sink)
+        // C. Pre-first-frame `stream = true` 503 "runtime queue is full" -> `KernelBusy`
+        //    (0 cooldown, 0 consecutive failures, lightweight expiring sink backoff) vs generic 503 -> `Server5xx` (>0 cooldown/ban)
         let (eng_kb, _, _, _) = run_one_gemini_sse("genv_kb", addr_kb, true).await;
         assert_eq!(eng_kb.health().active_leases, 0);
         assert_eq!(
             eng_kb.node_health_snapshot("gemini_env:genv_kb"),
-            (0, 0, false, 0),
-            "SSE runtime queue is full must map to KernelBusy without cooldown or sink"
+            (0, 1, false, 0),
+            "SSE runtime queue is full must map to KernelBusy with lightweight sink backoff and no cooldown or consecutive failure penalty"
+        );
+        assert_eq!(
+            eng_kb.transient_ban_snapshot("gemini_env:genv_kb"),
+            (0, None, None),
+            "SSE runtime queue is full must not start a 30s transient ban"
         );
         let (eng_503, _, _, _) = run_one_gemini_sse("genv_503", addr_503, true).await;
         assert_eq!(eng_503.health().active_leases, 0);
