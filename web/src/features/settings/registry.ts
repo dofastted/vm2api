@@ -18,6 +18,7 @@ import {
   ScrollText,
   Server,
   ShieldCheck,
+  ShieldQuestion,
   Wrench,
   type LucideIcon,
 } from 'lucide-react'
@@ -166,7 +167,7 @@ export type SettingPage = {
   more: readonly SettingGroup[]
   /** 页面标题旁的实际状态，以及只在这一页出现的操作区。 */
   status?: 'redaction' | 'host'
-  panel?: 'probe' | 'host'
+  panel?: 'probe' | 'host' | 'foreign-session'
 }
 export type SettingScope = {
   id: ScopeId
@@ -852,30 +853,6 @@ function session(v: VendorId): SettingPage {
             }),
         ]),
       a &&
-        G(
-          '外来会话',
-          [
-            C(
-              '不是本平台开始的会话',
-              p('reject_foreign_session'),
-              [
-                ['off', '放行'],
-                ['observe', '只记录'],
-                ['enforce', '拒绝'],
-              ],
-              { hint: '拒绝后，用户需要新建会话。' }
-            ),
-            C('会话记录保留', p('foreign_session_retention_days'), [
-              [7, '7 天'],
-              [30, '30 天'],
-              [90, '90 天'],
-              [180, '180 天'],
-              [0, '永久'],
-            ]),
-          ],
-          '自定义分组池优先使用池自身设置。'
-        ),
-      a &&
         G('实例', [
           N(
             '空闲多久回收',
@@ -887,6 +864,53 @@ function session(v: VendorId): SettingPage {
         ]),
     ]),
   }
+}
+
+export const FOREIGN_SESSION_PATH =
+  'vendors.anthropic.session.reject_foreign_session'
+export const FOREIGN_SESSION_MODES = [
+  ['off', '关闭'],
+  ['observe', '观察'],
+  ['enforce', '拒绝'],
+] as const
+
+const FOREIGN_SESSION: SettingPage = {
+  id: 'foreign-session',
+  label: '外来会话',
+  icon: ShieldQuestion,
+  panel: 'foreign-session',
+  basic: [
+    G(
+      '全局策略',
+      [
+        C('历史未验证时', FOREIGN_SESSION_PATH, FOREIGN_SESSION_MODES, {
+          say: {
+            off: '不检查、不登记，保留已有的信任记录。',
+            observe:
+              '放行并标记未验证的历史。查询失败时也放行，原因会单独记录。',
+            enforce:
+              '未验证的历史会被拒绝（400），用户需新建会话或执行 /clear。查询失败时返回 503，可稍后重试。',
+          },
+        }),
+        C(
+          '信任记录保留时间',
+          'vendors.anthropic.session.foreign_session_retention_days',
+          [
+            [7, '7 天'],
+            [30, '30 天'],
+            [90, '90 天'],
+            [180, '180 天'],
+            [0, '永久'],
+          ],
+          {
+            hint: '所有分组池共用。从最近一次成功登记或续聊算起，缩短期限可能让旧会话立即过期。',
+          }
+        ),
+      ],
+      '仅检查发往 Claude 订阅账号的请求。首次开启建议先观察。'
+    ),
+  ],
+  more: [],
 }
 
 /* ---------- 脱敏 ---------- */
@@ -1856,7 +1880,11 @@ export const SCOPES: readonly SettingScope[] = [
       ACCESS[v],
       probe(v),
       TELEMETRY[v],
-      ...(v === 'anthropic' ? [INIT] : v === 'google' ? [FORWARD, HOST] : []),
+      ...(v === 'anthropic'
+        ? [FOREIGN_SESSION, INIT]
+        : v === 'google'
+          ? [FORWARD, HOST]
+          : []),
     ],
   })),
   { id: 'system', label: SCOPE_LABELS.system, pages: SYSTEM },

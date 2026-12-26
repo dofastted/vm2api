@@ -8,6 +8,7 @@ import { QueryGate } from '@/components/query-gate'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { CapacityApply } from './capacity-apply'
 import { GroupCard, GroupRows, MoreGroup } from './fields'
+import { ForeignSessionPanel } from './foreign-session-panel'
 import {
   backupConfigQueryOptions,
   geminiConfigQueryOptions,
@@ -194,7 +195,9 @@ function PageBody({ page }: { page: SettingPage }) {
             <GroupRows group={group} />
           </GroupCard>
         ))}
-        {page.panel ? (
+        {page.panel === 'foreign-session' ? (
+          <ForeignSessionPanel />
+        ) : page.panel ? (
           <Suspense fallback={<SlotLoading />}>
             {page.panel === 'probe' ? <ProbePanel /> : <HostProcesses />}
           </Suspense>
