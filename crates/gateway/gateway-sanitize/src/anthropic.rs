@@ -298,7 +298,7 @@ pub struct AnthropicSanitizerConfig {
     pub rewrite_mcp_tools: bool,
     #[serde(default)]
     pub preserve_tool_names: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub preserve_thinking_signatures: bool,
     #[serde(default)]
     pub preserve_thinking_signatures_on_switch: bool,
@@ -317,7 +317,7 @@ impl Default for AnthropicSanitizerConfig {
             custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
-            preserve_thinking_signatures: true,
+            preserve_thinking_signatures: false,
             preserve_thinking_signatures_on_switch: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
@@ -355,7 +355,7 @@ impl AnthropicSanitizerConfig {
             .get("compatibility")
             .and_then(|compat| compat.get("preserve_thinking_signatures"))
             .and_then(Value::as_bool)
-            != Some(false);
+            == Some(true);
         config.preserve_thinking_signatures_on_switch = root
             .get("compatibility")
             .and_then(|compat| compat.get("preserve_thinking_signatures_on_switch"))
@@ -552,7 +552,7 @@ impl AnthropicSanitizerConfig {
             custom_rules,
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
-            preserve_thinking_signatures: true,
+            preserve_thinking_signatures: false,
             preserve_thinking_signatures_on_switch: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
@@ -3436,7 +3436,13 @@ impl AnthropicPreSanitizer {
                 return true;
             }
             match policy {
-                ThinkingSignaturePolicy::PreserveAll => true,
+                ThinkingSignaturePolicy::PreserveAll => {
+                    target_acct.is_empty()
+                        || match sig.origin_account_id.as_deref() {
+                            Some(owner) if !owner.is_empty() => owner == target_acct,
+                            _ => true,
+                        }
+                }
                 ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                     !target_acct.is_empty() && sig.origin_account_id.as_deref() == Some(target_acct)
                 }
@@ -3454,7 +3460,13 @@ impl AnthropicPreSanitizer {
                         return false;
                     }
                     match policy {
-                        ThinkingSignaturePolicy::PreserveAll => true,
+                        ThinkingSignaturePolicy::PreserveAll => {
+                            target_acct.is_empty()
+                                || match origin_account_id.as_deref() {
+                                    Some(owner) if !owner.is_empty() => owner == target_acct,
+                                    _ => true,
+                                }
+                        }
                         ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                             !target_acct.is_empty()
                                 && origin_account_id.as_deref() == Some(target_acct)

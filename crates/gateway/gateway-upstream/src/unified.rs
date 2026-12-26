@@ -3154,13 +3154,15 @@ impl FailoverRunner {
                         }
                     }
 
-                    if should_repair_thinking_signature(
-                        eff_cfg.signature_repair,
-                        draft.preserve_thinking_signatures,
-                        target_channel,
-                        up_status,
-                        &err_text,
-                    ) {
+                    if !thinking_sig_retried
+                        && should_repair_thinking_signature(
+                            eff_cfg.signature_repair,
+                            draft.preserve_thinking_signatures,
+                            target_channel,
+                            up_status,
+                            &err_text,
+                        )
+                    {
                         thinking_sig_retried = true;
                         continue;
                     }

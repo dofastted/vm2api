@@ -452,7 +452,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
                     .or_else(|| doc["compatibility"]["eager_tool_streaming"].as_bool())
                     .unwrap_or(true)
             );
-            scheduler["signature_repair"] = json!(fail["signature_repair"] == true);
+            scheduler["signature_repair"] = json!(fail["signature_repair"] != false);
             scheduler["fable_requires_max"] = json!(pool["fable_requires_max"] != false);
             scheduler["fable_7d_gate"] = json!(pool["fable_7d_gate"] == true);
             session["reject_foreign_session"] =

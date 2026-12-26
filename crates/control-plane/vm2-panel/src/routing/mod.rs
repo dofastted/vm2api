@@ -792,7 +792,7 @@ impl RoutingRuntime {
                 set(&mut nc, "preserve_pruned_tool_results", Value::Bool(v));
             }
             if cpm.contains_key("preserve_thinking_signatures") {
-                let v = not_false(nc.get("preserve_thinking_signatures"));
+                let v = is_true(nc.get("preserve_thinking_signatures"));
                 set(&mut nc, "preserve_thinking_signatures", Value::Bool(v));
             }
             if cpm.contains_key("preserve_thinking_signatures_on_switch") {
@@ -1401,7 +1401,7 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "auto_compact_window", wv);
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
-    let preserve_sigs = not_false(out.get("preserve_thinking_signatures"));
+    let preserve_sigs = is_true(out.get("preserve_thinking_signatures"));
     set(
         &mut out,
         "preserve_thinking_signatures",
@@ -1906,23 +1906,23 @@ mod tests {
             present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
             json!("coding-agent")
         );
-        // Thinking signature defaults: inbound preserve = true, on-switch preserve = false.
+        // Thinking signature defaults: inbound preserve = false, on-switch preserve = false.
         let default_compat = present_compatibility(Some(&json!({})));
-        assert_eq!(default_compat["preserve_thinking_signatures"], json!(true));
+        assert_eq!(default_compat["preserve_thinking_signatures"], json!(false));
         assert_eq!(
             default_compat["preserve_thinking_signatures_on_switch"],
             json!(false)
         );
         assert_eq!(
             present_compatibility(Some(&json!({
-                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures": true,
                 "preserve_thinking_signatures_on_switch": true
             })))["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             present_compatibility(Some(&json!({
-                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures": true,
                 "preserve_thinking_signatures_on_switch": true
             })))["preserve_thinking_signatures_on_switch"],
             json!(true)
@@ -1932,7 +1932,7 @@ mod tests {
         let initial_view = rt.view().await;
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
-            json!(true)
+            json!(false)
         );
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1953,12 +1953,12 @@ mod tests {
             }
         }
         let rec1 = rt
-            .put(json!({ "compatibility": { "preserve_thinking_signatures": false } }))
+            .put(json!({ "compatibility": { "preserve_thinking_signatures": true } }))
             .await
             .unwrap();
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1970,7 +1970,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec2["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rec2["compatibility"]["preserve_thinking_signatures_on_switch"],
@@ -1978,7 +1978,7 @@ mod tests {
         );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures_on_switch"],

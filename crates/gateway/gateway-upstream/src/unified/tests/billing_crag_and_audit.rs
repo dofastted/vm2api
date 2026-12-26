@@ -740,7 +740,7 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
             ctx.slot_switched = switched;
             ctx.session_purified = purified;
             ctx.needs_signature_strip = purified;
-            // Omitted keys (`None, None`) default to `(true, false)`, plus all 4 explicit combinations.
+            // Omitted keys (`None, None`) default to `(false, false)`, plus all 4 explicit combinations.
             for (inbound_opt, switch_opt) in [
                 (None, None),
                 (Some(true), Some(false)),
@@ -748,7 +748,7 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                 (Some(false), Some(false)),
                 (Some(false), Some(true)),
             ] {
-                let eff_inbound = inbound_opt.unwrap_or(true);
+                let eff_inbound = inbound_opt.unwrap_or(false);
                 let eff_switch = switch_opt.unwrap_or(false);
                 let mut routing = json!({
                     "compatibility": {
@@ -798,26 +798,32 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                     .unwrap()
                 };
                 assert!(wire.contains("answer") && wire.contains("answer-b"));
-                let (expect_a_and_sealed, expect_b) = if switched {
-                    (eff_switch, eff_switch)
+                // Foreign-owned signatures are always rejected even under PreserveAll:
+                // - on `policy-a` (normal): `owned_b` is foreign (`policy-b != policy-a`)
+                // - on `policy-b` (switched/purified): `owned_a` is foreign (`policy-a != policy-b`)
+                let (expect_a, expect_sealed, expect_b) = if switched {
+                    (false, eff_switch, eff_switch)
                 } else if purified {
                     if eff_switch {
-                        (true, true)
+                        (false, true, true)
                     } else if eff_inbound {
-                        (false, true)
+                        (false, false, true)
                     } else {
-                        (false, false)
+                        (false, false, false)
                     }
                 } else {
-                    (eff_inbound, eff_inbound)
+                    (eff_inbound, eff_inbound, false)
                 };
-                for value in [owned_a, "sealed_policy_data"] {
-                    assert_eq!(
-                        wire.contains(value),
-                        expect_a_and_sealed,
-                        "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {value}"
-                    );
-                }
+                assert_eq!(
+                    wire.contains(owned_a),
+                    expect_a,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {owned_a}"
+                );
+                assert_eq!(
+                    wire.contains("sealed_policy_data"),
+                    expect_sealed,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} sealed_policy_data"
+                );
                 assert_eq!(
                     wire.contains(owned_b),
                     expect_b,
