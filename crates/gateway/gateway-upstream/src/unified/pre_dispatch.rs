@@ -648,10 +648,11 @@ impl FailoverRunner {
 
         // A Gemini model switched off in the panel never reaches a Google account. API endpoints
         // are not covered by that switch, so a key that can reach one keeps the model there.
+        // An API key starts from its virtual pool of endpoints, unless it is bound to a pool of its
+        // own: that one may hold Google accounts.
         let mut exclude_gemini_accounts = false;
         if matches!(model_family, ModelFamily::Gemini | ModelFamily::Other)
-            && key_cat != "api"
-            && !prefer_virtual_api_pool
+            && (explicit_pool.is_some() || (key_cat != "api" && !prefer_virtual_api_pool))
             && let Some(err) = self.gemini_model_disabled_error(effective_routing_model)
         {
             let (accounts, others) = self.gemini_backends(
@@ -665,7 +666,7 @@ impl FailoverRunner {
             );
             let others = others
                 && gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly);
-            if !others && (accounts || model_family == ModelFamily::Gemini) {
+            if !others && (accounts || (model_family == ModelFamily::Gemini && key_cat != "api")) {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
                     UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
                 ));

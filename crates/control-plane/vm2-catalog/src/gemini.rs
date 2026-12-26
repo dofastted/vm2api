@@ -1549,6 +1549,72 @@ mod tests {
     }
 
     #[test]
+    fn a_model_switched_off_takes_its_tiers_along() {
+        use crate::gemini_policy::catalog::gemini_model_switch;
+        let now = "2026-12-26T00:00:00Z";
+        let id = "gemini-3.1-pro";
+        // What the panel sends back for an old deployment: its own switch plus the folded tier.
+        let saved = |model: bool, high: bool| {
+            let (mut policy, _) = load(None, now);
+            let row = &mut policy["models"][id];
+            row["enabled"] = json!(model);
+            row["effort_overrides"] = json!({"high": {"enabled": high, "aliases": ["pro-max"]}});
+            load(Some(&save(&policy, &policy, now)), now).0
+        };
+        let switch = |policy: &Value, name: &str| {
+            gemini_model_switch(&ModelPolicy::from_json(policy), name, None)
+        };
+        let listed = |policy: &Value| {
+            let rows = list_models(policy);
+            rows.as_array().unwrap().iter().any(|m| m["id"] == id)
+        };
+        let base = [id, "gemini-3.1-pro-low"];
+        let high = [
+            "gemini-3.1-pro-high",
+            "gemini-3.1-pro(high)",
+            "gemini-3.1-pro(high)[1m]",
+            "gemini-3.1-pro[1m](high)",
+            "pro-max",
+        ];
+
+        let off = saved(false, true);
+        assert_eq!(
+            off["models"][id]["effort_overrides"]["high"]["enabled"],
+            true
+        );
+        for name in base.iter().chain(&high) {
+            assert_eq!(switch(&off, name), Some(false), "{name}");
+        }
+        assert!(!listed(&off));
+        assert!(!catalog_ids(&off, true).contains(&id.to_owned()));
+
+        let one_tier = saved(true, false);
+        for name in base {
+            assert_eq!(switch(&one_tier, name), Some(true), "{name}");
+        }
+        for name in high {
+            assert_eq!(switch(&one_tier, name), Some(false), "{name}");
+        }
+        assert!(listed(&one_tier));
+
+        // Old rows that only exist per tier: the model is on while one of them is.
+        for (low, high, on) in [(false, true, true), (false, false, false)] {
+            let tiers = json!({
+                "gemini-3.1-pro-low": {"id": "gemini-3.1-pro-low", "enabled": low},
+                "gemini-3.1-pro-high": {"id": "gemini-3.1-pro-high", "enabled": high},
+            });
+            for version in [3, SEED_VERSION] {
+                let doc = json!({"source": "panel", "seed_version": version, "models": tiers});
+                let policy = load(Some(&doc), now).0;
+                assert_eq!(policy["models"][id]["enabled"], on, "v{version}");
+                assert_eq!(switch(&policy, "gemini-3.1-pro-high"), Some(high));
+                assert_eq!(switch(&policy, "gemini-3.1-pro-low"), Some(low));
+                assert_eq!(listed(&policy), on);
+            }
+        }
+    }
+
+    #[test]
     fn seed_includes_gemini_helium_with_alias_and_five_thinking_levels() {
         let doc = seed("2026-12-19T00:00:00Z");
         assert_eq!(doc["seed_version"], json!(SEED_VERSION));

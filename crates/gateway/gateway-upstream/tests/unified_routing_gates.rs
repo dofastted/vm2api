@@ -907,6 +907,7 @@ mod pre_first_frame_failure_exits {
     struct TestFleet {
         routing_raw: Value,
         vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        endpoints: HashMap<String, Arc<ApiEndpointRecord>>,
     }
 
     impl Default for TestFleet {
@@ -914,6 +915,7 @@ mod pre_first_frame_failure_exits {
             Self {
                 routing_raw: json!({}),
                 vms: HashMap::new(),
+                endpoints: HashMap::new(),
             }
         }
     }
@@ -931,11 +933,11 @@ mod pre_first_frame_failure_exits {
         fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
             self.vms.values().cloned().collect()
         }
-        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
-            None
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.endpoints.get(id).cloned()
         }
         fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
-            Vec::new()
+            self.endpoints.values().cloned().collect()
         }
         fn read_token_cached(&self, path: &std::path::Path) -> Result<Arc<str>, StoreError> {
             Err(StoreError::NotFound(path.display().to_string()))
@@ -1423,6 +1425,7 @@ mod pre_first_frame_failure_exits {
                         ..Default::default()
                     }),
                 )]),
+                ..Default::default()
             });
             FailoverRunner::new(
                 engine,
@@ -4429,8 +4432,10 @@ mod pre_first_frame_failure_exits {
 
     /// One Google account behind a counting upstream, with the panel's policy: the seed plus
     /// `gemini-3.8-flash` (with two aliases) and `anti-claude-opus-4-6` switched off.
+    /// `endpoint` puts a Gemini API endpoint next to the account, one weight tier below it.
     async fn gemini_policy_rig(
         id: &str,
+        endpoint: Option<std::net::SocketAddr>,
     ) -> (
         Arc<SchedulerEngine>,
         FailoverRunner,
@@ -4469,6 +4474,41 @@ mod pre_first_frame_failure_exits {
             }
         });
 
+        let mut fleet = TestFleet::default();
+        let mut nodes = vec![make_gemini_env_node(id, 10)];
+        let mut members = vec![make_gemini_member(id, 1)];
+        if let Some(addr) = endpoint {
+            nodes.push(BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                node_type: NodeType::ApiEndpoint,
+                protocol: Some(CompactString::const_new("gemini")),
+                ..make_gemini_env_node("ep_gem", 5)
+            });
+            members.push(PoolMemberConfig {
+                node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                node_type: NodeType::ApiEndpoint,
+                ..make_gemini_member("ep_gem", 2)
+            });
+            fleet.endpoints.insert(
+                "ep_gem".to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::const_new("ep_gem"),
+                    node_key: CompactString::const_new("api_endpoint:ep_gem"),
+                    base_url: format!("http://{addr}"),
+                    api_key: "sk-ep".to_owned(),
+                    protocol: CompactString::const_new("gemini"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let pool = |id: &'static str, members| PoolConfig {
+            id: CompactString::const_new(id),
+            provider_scope: scheduler_proto::ProviderScope::Google,
+            queue_wait_ms: 0,
+            members,
+            ..Default::default()
+        };
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::from(format!("ep-{id}")),
@@ -4476,19 +4516,15 @@ mod pre_first_frame_failure_exits {
             config_version: Some(1),
             config_snapshot: ConfigSnapshot {
                 config_version: 1,
-                nodes: vec![make_gemini_env_node(id, 10)],
-                pools: vec![PoolConfig {
-                    id: CompactString::const_new("pool_policy"),
-                    provider_scope: scheduler_proto::ProviderScope::Google,
-                    queue_wait_ms: 0,
-                    members: vec![make_gemini_member(id, 1)],
-                    ..Default::default()
-                }],
+                nodes,
+                pools: vec![
+                    pool("pool_policy", members),
+                    pool("pool_accounts", vec![make_gemini_member(id, 1)]),
+                ],
                 ..Default::default()
             },
             ..Default::default()
         });
-        let mut fleet = TestFleet::default();
         fleet.vms.insert(
             id.to_owned(),
             Arc::new(VmRuntimeRecord {
@@ -4580,7 +4616,7 @@ mod pre_first_frame_failure_exits {
 
     #[tokio::test]
     async fn gemini_model_switched_off_is_rejected_in_every_spelling_and_protocol() {
-        let (engine, runner, key, hits) = gemini_policy_rig("genv_policy_off").await;
+        let (engine, runner, key, hits) = gemini_policy_rig("genv_policy_off", None).await;
         for model in [
             "gemini-3.8-flash",
             "Gemini-3.8-Flash",
@@ -4635,8 +4671,65 @@ mod pre_first_frame_failure_exits {
     }
 
     #[tokio::test]
+    async fn gemini_model_switched_off_stays_on_the_api_endpoints_of_a_mixed_pool() {
+        let (addr, endpoint) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "application/json")],
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"FROM_ENDPOINT"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}"#,
+        )
+        .await;
+        let (_engine, runner, key, hits) = gemini_policy_rig("genv_policy_mixed", Some(addr)).await;
+        let calls = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        for category in ["oauth", "all", "api"] {
+            let bound = |pool: &str| ApiKeyAuthRecord {
+                allowed_pool_ids: vec![CompactString::from(pool)],
+                tier_policy: Some(json!({
+                    "category": category,
+                    "pool_binding_mode": "strict_pool",
+                    "default_pool_id": pool,
+                })),
+                ..key.clone()
+            };
+            // (pool, model, status, reply, Google account used)
+            for (pool, model, status, reply, google) in [
+                ("pool_policy", "gemini-3.1-pro", 200, "OK", true),
+                (
+                    "pool_policy",
+                    "gemini-3.8-flash",
+                    200,
+                    "FROM_ENDPOINT",
+                    false,
+                ),
+                ("pool_accounts", "gemini-3.1-pro", 200, "OK", true),
+                (
+                    "pool_accounts",
+                    "gemini-3.8-flash",
+                    400,
+                    "disabled by the administrator",
+                    false,
+                ),
+            ] {
+                for ctx in gemini_policy_requests(model, false, &bound(pool)) {
+                    let before = calls();
+                    let entry = format!("{category} {pool} {model} {}", ctx.path);
+                    let UnifiedExecutionOutcome::Immediate(resp) =
+                        runner.execute_unified(ctx).await.unwrap()
+                    else {
+                        panic!("{entry}: expected a buffered reply");
+                    };
+                    let body = String::from_utf8_lossy(&resp.body);
+                    assert_eq!(resp.status.as_u16(), status, "{entry}: {body}");
+                    assert!(body.contains(reply), "{entry}: {body}");
+                    assert_eq!(calls() - before, usize::from(google), "{entry}");
+                }
+            }
+        }
+        endpoint.abort();
+    }
+
+    #[tokio::test]
     async fn gemini_models_without_a_policy_row_and_model_tests_are_let_through() {
-        let (_engine, runner, key, hits) = gemini_policy_rig("genv_policy_on").await;
+        let (_engine, runner, key, hits) = gemini_policy_rig("genv_policy_on", None).await;
         let calls = || hits.load(std::sync::atomic::Ordering::SeqCst);
         for model in [
             "gemini-9-unseen",
