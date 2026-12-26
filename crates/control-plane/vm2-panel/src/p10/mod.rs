@@ -152,6 +152,11 @@ pub trait ModelCatalog: Send + Sync {
     fn reset_policy(&self, platform: Platform) -> Value;
     /// `listPolicyModels()` / `listGeminiPolicyModels()`.
     fn policy_models(&self, platform: Platform) -> Value;
+    /// Policy ids at least one usable account was probed to offer, switched off ones included.
+    /// `None` = nothing is known, so every policy row counts.
+    fn available_models(&self, _platform: Platform) -> Option<Vec<String>> {
+        None
+    }
     /// `listOfficialModels()` (the Claude `effective` list).
     fn official_models(&self) -> Value;
     /// `listImageToolModels()` (OpenAI/GPT `image_tools` list).

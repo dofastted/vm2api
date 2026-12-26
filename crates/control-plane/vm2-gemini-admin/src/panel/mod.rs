@@ -206,13 +206,15 @@ impl EnvCatalog for UnportedCatalog {
             .collect::<Vec<_>>()
         };
         let models = list("models");
+        let call_visible = env
+            .get("call_models")
+            .and_then(Value::as_array)
+            .map(|_| list("call_models"));
         ModelProjection {
             raw_enabled: models.clone(),
+            testable: call_visible.clone().unwrap_or_else(|| models.clone()),
             visible: models,
-            call_visible: env
-                .get("call_models")
-                .and_then(Value::as_array)
-                .map(|_| list("call_models")),
+            call_visible,
             model_efforts: serde_json::Map::new(),
         }
     }

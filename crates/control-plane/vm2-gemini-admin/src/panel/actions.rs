@@ -889,9 +889,8 @@ impl GeminiPanel {
         after: Option<&str>,
         allowed: impl Fn(&str) -> bool,
     ) -> Option<String> {
-        let models = self.deps.catalog.project_models(env);
-        let visible = models.call_visible.as_ref().unwrap_or(&models.visible);
-        let mut candidates: Vec<_> = visible
+        let models = self.deps.catalog.project_models(env).testable;
+        let mut candidates: Vec<_> = models
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")

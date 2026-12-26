@@ -576,6 +576,7 @@ impl FailoverRunner {
             panel_diagnostics,
             codex_mapped_model,
             model_family,
+            exclude_gemini_accounts,
             gemini_transport_override,
             gap_client,
             gap_config,
@@ -897,6 +898,7 @@ impl FailoverRunner {
             jev_downgrade_pool_id: None,
             panel_diagnostics,
             pinned_node_key: pinned_node_key.as_ref(),
+            exclude_gemini_accounts,
             codex_slot_pin: codex_slot_pin.as_ref(),
             codex_response_node: codex_response_owner.map(|owner| &owner.node_key),
             sched_model,
@@ -1376,6 +1378,14 @@ impl FailoverRunner {
                             sched_model = model;
                             acq_req_ctx.sched_model = model;
                         }
+                        // The switch was asked about the original model and pool only.
+                        acq_req_ctx.exclude_gemini_accounts =
+                            matches!(model_family, ModelFamily::Gemini | ModelFamily::Other)
+                                && self
+                                    .gemini_model_disabled_error(
+                                        target.model.as_deref().unwrap_or(effective_routing_model),
+                                    )
+                                    .is_some();
                         home_node_key = None;
                         // The reviewed account was never used: the reselection is this attempt.
                         attempt_idx -= 1;

@@ -1421,6 +1421,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-catalog",
  "vm2-sched-helpers",
  "zeroize",
 ]

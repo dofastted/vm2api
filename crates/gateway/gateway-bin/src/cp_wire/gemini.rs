@@ -1192,9 +1192,21 @@ impl EnvCatalog for GeminiEnvCatalog {
                 .map(|c| c.public_id)
                 .collect()
         });
+        // Blocked upstream ids are dropped by the collapse itself.
+        let probed = env
+            .get("call_models")
+            .and_then(Value::as_array)
+            .map_or(raw_models, |_| extract("call_models"));
+        let testable =
+            vm2_catalog::gemini_policy::catalog::collapse_antigravity_models(&probed, &idx)
+                .into_iter()
+                .map(|c| c.public_id)
+                .filter(|id| vm2_catalog::gemini::is_syncable(id))
+                .collect();
         let model_efforts = vm2_catalog::gemini_policy::loopback::env_model_efforts(&policy, env);
         ModelProjection {
             raw_enabled,
+            testable,
             visible,
             call_visible,
             model_efforts,
@@ -2897,6 +2909,48 @@ mod tests {
         let restriction = environment_restriction_of(Some(&locked), 2_000);
         assert_eq!(restriction["restriction"]["reason"], "VALIDATION_REQUIRED");
         assert_eq!(restriction["restriction"]["until"], 4000);
+    }
+
+    #[test]
+    fn policy_switch_never_changes_which_models_an_account_is_tested_with() {
+        use vm2_gemini_admin::testchat::{PolicyTestChatModels, TestChatModels};
+        let env = json!({"models": [
+            "gemini-4-neon-low", "gemini-3.8-flash-high", "gemini-9-unseen", "tab_flash",
+        ]});
+        let project = |policy: &vm2_catalog::gemini_policy::policy::ModelPolicy| {
+            GeminiEnvCatalog {
+                policy: Arc::new(vm2_catalog::Live::new(policy.clone())),
+            }
+            .project_models(&env)
+        };
+        let seed = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+        let mut off = seed.clone();
+        off.allow_third_party_models = false;
+        for row in &mut off.rows {
+            row.enabled = false;
+        }
+        let expected = ["gemini-4-neon", "gemini-3.8-flash", "gemini-9-unseen"];
+        assert_eq!(project(&seed).testable, expected);
+        let disabled = project(&off);
+        assert_eq!(disabled.testable, expected);
+        assert!(disabled.visible.is_empty());
+
+        let off = Arc::new(off);
+        let models = PolicyTestChatModels {
+            policy: Arc::new(move || off.clone()),
+        };
+        assert_eq!(
+            models.resolve("gemini-3.8-flash", None, false, &env, &Value::Null),
+            Some(("gemini-3.8-flash".into(), Some("high".into())))
+        );
+        for id in expected {
+            assert!(
+                models
+                    .resolve(id, None, false, &env, &Value::Null)
+                    .is_some(),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]

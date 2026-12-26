@@ -128,6 +128,7 @@ export function ModelsPage() {
   const [family, setFamily] = useState('all')
   const [beta, setBeta] = useState<BetaFilter>('all')
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [showMissing, setShowMissing] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null
   )
@@ -149,7 +150,14 @@ export function ModelsPage() {
       ) ?? null
   }, [catalogPlatform, pageTab, q.isLoading])
 
-  const all = useMemo(() => listModelEntries(draft), [draft])
+  const rows = useMemo(() => listModelEntries(draft), [draft])
+  // 账号都没有的模型默认收起；配置仍在，账号重新探测到就会回来。
+  const owned = useMemo(() => {
+    const ids = q.data?.available
+    return ids ? rows.filter((m) => ids.includes(m.id)) : rows
+  }, [rows, q.data?.available])
+  const missing = rows.length - owned.length
+  const all = showMissing ? rows : owned
   const effectiveIds = useMemo(() => {
     const ids = new Set<string>()
     for (const row of q.data?.effective || []) {
@@ -369,7 +377,9 @@ export function ModelsPage() {
   function batch(action: 'enable' | 'disable' | 'invert') {
     setDraft((prev) => {
       const next = cloneJson(prev)
-      for (const rec of Object.values(next.models || {})) {
+      for (const { id } of all) {
+        const rec = next.models?.[id]
+        if (!rec) continue
         if (action === 'enable') rec.enabled = true
         else if (action === 'disable') rec.enabled = false
         else rec.enabled = rec.enabled === false
@@ -849,6 +859,17 @@ export function ModelsPage() {
                       >
                         只看可用
                       </Button>
+                      {missing > 0 ? (
+                        <Button
+                          size='sm'
+                          className='cursor-pointer'
+                          variant={showMissing ? 'secondary' : 'ghost'}
+                          aria-pressed={showMissing}
+                          onClick={() => setShowMissing((on) => !on)}
+                        >
+                          显示账号没有的模型（{missing}）
+                        </Button>
+                      ) : null}
                       {claudePool ? (
                         <div
                           role='group'
