@@ -8,6 +8,7 @@ type GuideTo =
   | '/statistics'
   | '/logs'
   | '/cluster'
+  | '/machines'
   | '/vm'
   | '/import'
   | '/specs'
@@ -61,6 +62,13 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         view: 'cluster',
         to: '/cluster',
         summary: '多机节点和接入。',
+      },
+      {
+        title: '机器',
+        view: 'machines',
+        to: '/machines',
+        summary: '自己用的 Docker 容器和 KVM 虚拟机。放网站、装软件、跑程序。',
+        detail: '选个用途就能建。跑账号的槽位不在这里，在虚拟机页。',
       },
       {
         title: '虚拟机',
