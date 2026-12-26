@@ -20,10 +20,10 @@ use tokio_rustls::TlsConnector;
 
 use super::credential::Credential;
 use super::{
-    WorkerExecutor, WorkerOp, WorkerTarget, error, failure, normalize_panel_cli_version,
+    WorkerExecutor, WorkerOp, error, failure, normalize_panel_cli_version,
     normalize_panel_oauth_user_agent, read_existing_worker_config, resolve_panel_oauth_egress,
 };
-use crate::{contract::CLIENT_ID, credfile, js, mode};
+use crate::{contract::CLIENT_ID, credfile, js, mode, refresh::SlotRef};
 
 const API: &str = "api.anthropic.com";
 const TOKEN: &str = "platform.claude.com";
@@ -73,11 +73,8 @@ pub(super) struct TransportError {
 }
 
 impl Client {
-    pub fn new(_executor: &WorkerExecutor, target: &WorkerTarget) -> Result<Self, Value> {
-        let home = target
-            .home_dir
-            .as_deref()
-            .ok_or_else(|| error("credential_required", 0))?;
+    pub fn new(_executor: &WorkerExecutor, target: &SlotRef) -> Result<Self, Value> {
+        let home = &target.home_dir;
         let file = credfile::assert_safe_slot_credential_paths(home)
             .map_err(|e| failure(&e.code, Some(&e.message)))?;
         let egress = resolve_panel_oauth_egress(&target.egress)
