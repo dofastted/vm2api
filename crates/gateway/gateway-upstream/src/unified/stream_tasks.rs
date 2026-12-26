@@ -2117,10 +2117,15 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             )
         } else if target_channel == TargetChannel::CodexOAuth
             && let Some(error) = stream_error
-            && matches!(error.status, 400 | 413 | 415 | 422)
+            && (matches!(error.status, 400 | 413 | 415 | 422)
+                || (matches!(error.status, 429 | 502 | 503)
+                    && crate::quota_headers::is_single_model_capacity_body(
+                        &format!("{} {}", error.code, error.message).to_ascii_lowercase(),
+                    )))
         {
-            // Input validation belongs to the request regardless of the downstream UA.
-            // Use the same account-specific exceptions as the pre-commit and collected paths.
+            // Input validation belongs to the request regardless of the downstream UA, and
+            // single-model capacity errors (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
+            // must cool only the requested model instead of triggering a whole-node 502 ban.
             super::PendingAttemptFailure::from_canonical(error, quota_hdrs, false)
                 .with_codex_account_model_unsupported(target_channel)
                 .to_failure_report(exit_id)

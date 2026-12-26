@@ -294,6 +294,10 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 - **Codex 内核 ABI 2 `/files` 与 `/realtime` 桥接**：
   - UDS 客户端在派发前探测 `/internal/v1/describe` 能力（`files_upload` / `realtime_calls`），缺失能力明确返回 `501` 而不静默降级；ABI 1 走 `/internal/v1/codex/{files,realtime/calls}`，ABI 2 共享模式走 `/internal/v1/accounts/{ref}/{files,realtime/calls}` 并透传 `x-kin-account-ref` / `x-kin-env-generation` / `x-kin-binding-generation`（仅 `409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时单次刷新代次重试）。
   - Realtime Sideband 在独立 UDS HTTP/1.1 连接上完成 WebSocket Upgrade 并双向透传帧；`call_id` 归属表采用 1 小时有界 TTL + 单调登记序号防陈旧挂断误删复用的 `call_id`，`sideband` 与 `hangup` 均强制比对 `api_key_id` 防止跨租户劫持或挂断。
+- **Codex 内核 ABI 2 视频与 Sound 账号操作**：
+  - 视频走 `video_create` / `video_confirm`（`video_files_v1`）和 `video_mcp`（`video_mcp_v1`）；Sound 走 `sound_create` / `sound_mcp`（`sound_mcp_v1`，内核 0.5.26 起），确认上传沿用 `video_confirm`。缺哪个能力就只让哪一类返回 `501`。
+  - 每次操作都带 `binding_generation`。操作已有文件或任务时用登记的值，内核返回 `409 account_binding_changed` 时网关改回 `404`，不改发新账号。
+  - `sound.generate_audio` 与 `sound.extend_audio` 只派发一次。仅当内核明确表示请求未发往上游（`x-kin-upstream-sent: 0` 的代次不符或账号未注册）时，才在同一账号上重新提交。
 - **Gemini 出站**：
   - 音视频 MIME 归一后发 `inlineData`（base64）或 `fileData`（远程 URI / `file_id`），并带上 `videoMetadata` / `mediaResolution`。
   - CRAGGemini 通道不接受 `videoMetadata` / `mediaResolution` 与外链 `fileData`：这两个键不下发，远程引用改成一段文字标注 `[Attached <mime> by reference (not fetched by this channel): <url>]`，不静默丢弃。音视频 `inlineData` 原样下发，但当前 CRAGGemini 仅放行图片 `inlineData`，会返回 400。

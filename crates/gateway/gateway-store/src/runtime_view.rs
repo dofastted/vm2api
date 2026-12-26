@@ -1036,15 +1036,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        obj.get("codex")
-            .and_then(|c| c.get("plan_type"))
-            .or_else(|| obj.get("plan_type"))
-            .or_else(|| obj.get("chatgpt_plan_type"))
-            .or_else(|| obj.get("account_tier"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
+        // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
+        let codex = obj.get("codex");
+        [
+            codex.and_then(|c| c.get("plan_type")),
+            codex.and_then(|c| c.get("chatgpt_plan_type")),
+            obj.get("plan_type"),
+            obj.get("chatgpt_plan_type"),
+            obj.get("account_tier"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
@@ -2607,6 +2613,33 @@ mod tests {
             ))
         );
         assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
+    }
+
+    #[test]
+    fn a_fresh_codex_login_has_a_plan_before_its_first_usage_refresh() {
+        for (codex, plan) in [
+            (
+                serde_json::json!({"plan_type": null, "chatgpt_plan_type": "plus"}),
+                Some("plus"),
+            ),
+            (
+                serde_json::json!({"plan_type": "", "chatgpt_plan_type": "free"}),
+                Some("free"),
+            ),
+            (
+                serde_json::json!({"plan_type": "pro", "chatgpt_plan_type": "plus"}),
+                Some("pro"),
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-codex", "account_type": "codex", "codex": codex
+            });
+            let rec =
+                parse_vm_runtime_record(Path::new("/opt/vm2api"), &raw, &serde_json::json!({}))
+                    .expect("codex vm record");
+            assert_eq!(rec.plan_tier.as_deref(), plan, "{raw}");
+        }
     }
 
     #[test]

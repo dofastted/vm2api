@@ -1856,6 +1856,8 @@ fn codex_response_failed_classifies_input_codes_without_message_matching() {
     for (code, status, retryable) in [
         (Some("server_error"), 502, true),
         (Some("rate_limit_exceeded"), 429, true),
+        (Some("turn_rate_limit_exceeded"), 429, true),
+        (Some("model_rate_limit_exceeded"), 429, true),
         (Some("insufficient_quota"), 502, true),
         (Some("authentication_error"), 401, false),
     ] {

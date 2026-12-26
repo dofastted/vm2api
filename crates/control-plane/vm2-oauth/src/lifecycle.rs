@@ -211,9 +211,28 @@ struct State {
     dirty: Vec<LifecycleRow>,
     events: Vec<Value>,
     idem: HashSet<String>,
-    /// Slots whose lifecycle ended in this process: the end may still be on its way to the store,
-    /// so the next load must not read the old row back.
+    /// Lifecycle ids that ended in this process: the end may still be on its way to the store,
+    /// so a load must not take that row back. Another row of the same slot stays readable.
     ended: HashSet<String>,
+}
+
+/// A batch on its way to the store. Whatever was not handed over when the flush fails or is
+/// cancelled goes back in front of the buffer, so the next flush writes it.
+struct Unsent<'a> {
+    state: &'a Mutex<State>,
+    rows: Vec<LifecycleRow>,
+    events: Vec<Value>,
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if self.rows.is_empty() && self.events.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.dirty.splice(0..0, self.rows.drain(..));
+        st.events.splice(0..0, self.events.drain(..));
+    }
 }
 
 /// The stored active row of the slot a credential is loaded into, already matched to it: the row
@@ -254,14 +273,6 @@ impl LifecycleTracker {
             state: Mutex::new(State::default()),
             now_iso: clock,
             cold: None,
-        }
-    }
-
-    /// Seed the index from the store.
-    pub fn hydrate(&self, rows: Vec<LifecycleRow>) {
-        let mut st = self.state.lock();
-        for r in rows {
-            st.active.insert(r.slot_id.clone(), r);
         }
     }
 
@@ -309,22 +320,23 @@ impl LifecycleTracker {
         row.active_since = None;
     }
 
-    /// Takes the buffered rows and events for the store.
-    pub fn drain(&self) -> (Vec<LifecycleRow>, Vec<Value>) {
-        let mut st = self.state.lock();
-        (
-            std::mem::take(&mut st.dirty),
-            std::mem::take(&mut st.events),
-        )
-    }
-
+    /// Hands the buffered rows and events to the store. Cancel safe: see [`Unsent`].
     pub async fn flush(&self, store: &dyn LifecycleStore) -> Result<(), String> {
-        let (rows, events) = self.drain();
-        if !rows.is_empty() {
-            store.upsert_lifecycles(rows).await?;
+        let mut unsent = {
+            let mut st = self.state.lock();
+            Unsent {
+                state: &self.state,
+                rows: std::mem::take(&mut st.dirty),
+                events: std::mem::take(&mut st.events),
+            }
+        };
+        if !unsent.rows.is_empty() {
+            store.upsert_lifecycles(unsent.rows.clone()).await?;
+            unsent.rows.clear();
         }
-        if !events.is_empty() {
-            store.insert_events(events).await?;
+        if !unsent.events.is_empty() {
+            store.insert_events(unsent.events.clone()).await?;
+            unsent.events.clear();
         }
         Ok(())
     }
@@ -338,15 +350,22 @@ impl LifecycleTracker {
     }
 
     fn loaded(&self, c: CredentialLoaded) {
-        let unseen = {
-            let st = self.state.lock();
-            !st.active.contains_key(&c.slot_id) && !st.ended.contains(&c.slot_id)
-        };
-        if unseen && let Some(row) = self.cold.as_ref().and_then(|cold| cold(&c)) {
-            self.hydrate(vec![row]);
-        }
+        let unseen = !self.state.lock().active.contains_key(&c.slot_id);
+        let stored = self
+            .cold
+            .as_ref()
+            .filter(|_| unseen)
+            .and_then(|cold| cold(&c));
         let at = (self.now_iso)();
         let mut st = self.state.lock();
+        // The read ran without the lock: another load may have filled the slot meanwhile, and the
+        // row itself may have ended here with the end not stored yet.
+        if let Some(row) = stored
+            && !st.active.contains_key(&c.slot_id)
+            && !st.ended.contains(&row.lifecycle_id)
+        {
+            st.active.insert(c.slot_id.clone(), row);
+        }
         if let Some(existing) = st.active.get_mut(&c.slot_id)
             && Self::same_account(existing, &c)
         {
@@ -423,6 +442,7 @@ impl LifecycleTracker {
         };
         let actor = c.actor.clone().unwrap_or_else(|| "system".into());
         if let Some(prev) = &swapped {
+            st.ended.insert(prev.lifecycle_id.clone());
             st.dirty.push(prev.clone());
             let ev = LifecycleEvent {
                 slot_id: c.slot_id.clone(),
@@ -508,7 +528,7 @@ impl LifecycleTracker {
         let Some(mut row) = st.active.remove(&e.slot_id) else {
             return;
         };
-        st.ended.insert(e.slot_id.clone());
+        st.ended.insert(row.lifecycle_id.clone());
         let status = if TERMINAL_STATUSES.contains(&e.status.to_lowercase().as_str()) {
             e.status.to_lowercase()
         } else {

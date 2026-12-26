@@ -1128,7 +1128,7 @@ const ACCESS_OPENAI: SettingPage = {
       }),
       S('Sound', 'codex.media.sound', {
         ...byCodex,
-        hint: 'Sound 音频生成尚未接入，打开后暂无变化。',
+        hint: '生成和续写音频，只用付费账号，会消耗账号额度。关闭后不能再调用。',
       }),
       mediaPrice(
         '看视频单价',
@@ -1142,7 +1142,12 @@ const ACCESS_OPENAI: SettingPage = {
         'live',
         '每接通一次算一次，与通话时长无关。'
       ),
-      mediaPrice('Sound 生成单价', 'sound_generate', 'sound'),
+      mediaPrice(
+        'Sound 生成单价',
+        'sound_generate',
+        'sound',
+        '每成功一次算一次，与时长无关。查询结果不收费。'
+      ),
       mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],

@@ -1586,10 +1586,30 @@ fn video_ownership() -> CodexFileOwnership {
         env_generation: 2,
         binding_generation: None,
         video: Some(CodexVideoFile {
+            kind: CodexMediaKind::Video,
             model: "gpt-5.4".into(),
             download_hash: Some("00ff".into()),
         }),
+        sound_task: None,
     }
+}
+
+#[test]
+fn file_records_without_a_kind_are_videos() {
+    let mut old = serde_json::to_value(video_ownership()).unwrap();
+    old["video"].as_object_mut().unwrap().remove("kind");
+    assert!(old.get("sound_task").is_none());
+    let read: CodexFileOwnership = serde_json::from_value(old).unwrap();
+    assert_eq!(read, video_ownership());
+
+    let mut sound = video_ownership();
+    sound.video.as_mut().unwrap().kind = CodexMediaKind::Sound;
+    sound.sound_task = Some(CodexSoundTask { charged: true });
+    let raw = serde_json::to_string(&sound).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CodexFileOwnership>(&raw).unwrap(),
+        sound
+    );
 }
 
 #[tokio::test]
@@ -1655,6 +1675,7 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
         env_generation: 2,
         binding_generation: Some(7),
         video: None,
+        sound_task: None,
     };
     file_reg
         .record("sediment://file_1", own_a.clone())
@@ -2290,6 +2311,7 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
                 account_id: Some("W1".into()),
                 binding_generation,
                 video: None,
+                sound_task: None,
                 ..video_ownership()
             };
             let mut envelope = sample_codex_envelope();
@@ -2426,6 +2448,7 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
         account_id: Some("W1".into()),
         binding_generation: Some(7),
         video: None,
+        sound_task: None,
         ..video_ownership()
     };
     let timeout = Duration::from_secs(2);
