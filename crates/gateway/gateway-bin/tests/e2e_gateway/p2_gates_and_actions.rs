@@ -1240,11 +1240,13 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let raw_ant = "sk-p2-act-ant";
     let raw_free_only = "sk-p2-act-free";
     let raw_rpm1 = "sk-p2-act-rpm1";
+    let raw_other = "sk-p2-act-other";
     seed_e2e_pg(&pg.pool, raw_all, "http://127.0.0.1:1").await;
     let secret = resolve_api_key_hash_secret(None);
     let h_ant = hmac_sha256_hex(secret.as_bytes(), raw_ant.as_bytes());
     let h_free = hmac_sha256_hex(secret.as_bytes(), raw_free_only.as_bytes());
     let h_rpm1 = hmac_sha256_hex(secret.as_bytes(), raw_rpm1.as_bytes());
+    let h_other = hmac_sha256_hex(secret.as_bytes(), raw_other.as_bytes());
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1257,8 +1259,9 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                  VALUES
                  ('ak_ant', 'ant', 'k_ant', $1, 'active', 'oauth', 'anthropic', '[]', 0),
                  ('ak_free', 'free', 'k_free', $2, 'active', 'oauth', 'openai', '[\"cvm_free\"]', 0),
-                 ('ak_rpm1', 'rpm1', 'k_rpm1', $3, 'active', 'oauth', 'all', '[]', 1)",
-                &[&h_ant, &h_free, &h_rpm1],
+                 ('ak_rpm1', 'rpm1', 'k_rpm1', $3, 'active', 'oauth', 'all', '[]', 1),
+                 ('ak_other', 'other', 'k_other', $4, 'active', 'oauth', 'all', '[]', 0)",
+                &[&h_ant, &h_free, &h_rpm1, &h_other],
             )
             .await
             .unwrap();
@@ -1703,6 +1706,91 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 .starts_with("data:image/gif;base64,")
         );
     }
+
+    // Key isolation: two keys naming the same session reach the account under different IDs.
+    let mut gemini_sent = Vec::new();
+    for isolated in [false, true] {
+        fs::write(
+            config_dir.join("routing.json"),
+            json!({"claude_code_only": false, "codex": {"session_isolation_by_key": isolated}})
+                .to_string(),
+        )
+        .unwrap();
+        wired.store.runtime_view.reload_routing_now();
+        for (uri, mut body) in [
+            (
+                "/v1/alpha/search",
+                json!({"model": "gpt-5.4", "query": "hi", "id": "fixed-session"}),
+            ),
+            (
+                "/v1/images/generations",
+                json!({"model": "gpt-image-2", "prompt": "hi"}),
+            ),
+        ] {
+            body["session_id"] = json!("fixed-session");
+            let mut sent = Vec::new();
+            for key in [raw_all, raw_other, raw_all] {
+                let (status, _, reply) = resp_json_and_status(
+                    app_risk
+                        .clone()
+                        .oneshot(
+                            Request::post(uri)
+                                .header("x-api-key", key)
+                                .header(
+                                    "x-codex-turn-metadata",
+                                    r#"{"session_id":"fixed-session","turn_id":"turn-1"}"#,
+                                )
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {reply}");
+                let envelope = codex_captured.lock().unwrap().last().unwrap().1.clone();
+                let turn = envelope["headers"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap();
+                let turn = serde_json::from_str::<Value>(turn).unwrap();
+                assert_eq!(turn["turn_id"], "turn-1");
+                sent.push([
+                    turn["session_id"].clone(),
+                    envelope["body"]["id"].clone(),
+                    envelope["body"]["session_id"].clone(),
+                ]);
+            }
+            assert_eq!(sent[0], sent[2], "{uri}: one key keeps its IDs");
+            for (a, b) in sent[0].iter().zip(&sent[1]) {
+                assert_eq!(!a.is_null() && a != b, !a.is_null() && isolated, "{uri}");
+                assert_eq!(a == "fixed-session", !a.is_null() && !isolated, "{uri}");
+            }
+        }
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post("/v1/images/generations")
+                        .header("x-api-key", raw_all)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"model":"gemini-3.1-flash-image","prompt":"hi","session_id":"fixed-session"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        gemini_sent.push(gem_captured.lock().unwrap().last().unwrap().1.clone());
+    }
+
+    assert_eq!(
+        gemini_sent[0], gemini_sent[1],
+        "Google requests are unaffected"
+    );
 
     // E) An `rpm=1` key: read-only routes leave the slot for the image request.
     let app_rpm = build_gateway_router(GatewayHttpState::new(

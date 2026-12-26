@@ -834,6 +834,10 @@ function session(v: VendorId): SettingPage {
                 }
               : undefined
           ),
+          v === 'openai' &&
+            S('按 API Key 隔离会话标识', 'codex.session_isolation_by_key', {
+              hint: '不同 Key 传相同会话标识时互不共用；打开后已有会话的缓存会重建一次。',
+            }),
         ]),
       a &&
         G(

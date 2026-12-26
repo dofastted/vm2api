@@ -516,6 +516,10 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         "skip_session_gate".into(),
         Value::Bool(g("skip_session_gate") == Some(&Value::Bool(true))),
     );
+    out.insert(
+        "session_isolation_by_key".into(),
+        Value::Bool(g("session_isolation_by_key") == Some(&Value::Bool(true))),
+    );
     out.insert("catalog_client_version".into(), json!(catalog_ver));
     out.insert("user_agent".into(), json!(ua));
     out.insert("upstream_transport".into(), json!(transport));

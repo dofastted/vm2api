@@ -716,3 +716,48 @@ async fn codex_media_switches_save_one_at_a_time_and_reach_the_gateway() {
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn codex_key_isolation_is_off_by_default_and_reaches_the_gateway_when_saved() {
+    let (rt, gateway) = routing_fixture("codex-key-isolation", json!({}));
+    let before = rt.current();
+    assert_eq!(
+        rt.view().await["data"]["codex"]["session_isolation_by_key"],
+        false
+    );
+
+    let saved = rt
+        .put(json!({"codex": {"session_isolation_by_key": true}}))
+        .await
+        .unwrap();
+    assert_eq!(saved["codex"]["session_isolation_by_key"], true);
+    assert_eq!(
+        rt.view().await["data"]["codex"]["session_isolation_by_key"],
+        true
+    );
+    assert_eq!(
+        gateway.0.routing().raw["codex"]["session_isolation_by_key"],
+        true
+    );
+    for vendor in ["anthropic", "google"] {
+        assert_eq!(
+            rt.current()["vendors"][vendor],
+            before["vendors"][vendor],
+            "{vendor}"
+        );
+    }
+
+    // Saving another codex setting keeps the switch.
+    let kept = rt
+        .put(json!({"codex": {"user_agent": "auto"}}))
+        .await
+        .unwrap();
+    assert_eq!(kept["codex"]["session_isolation_by_key"], true);
+
+    let err = rt
+        .put(json!({"codex": {"session_isolation_by_key": "true"}}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

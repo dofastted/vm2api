@@ -3765,5 +3765,8 @@ fn sealed_thinking_to_responses_item_for_slot(
 mod decoder;
 pub use decoder::ResponsesUpstreamEventDecoder;
 
+mod key_scope;
+pub use key_scope::CodexKeyScope;
+
 #[cfg(test)]
 mod tests;

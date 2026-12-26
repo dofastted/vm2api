@@ -201,6 +201,14 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.skip_session_gate 必须是布尔",
         ));
     }
+    if codex.contains_key("session_isolation_by_key")
+        && !is_bool(codex.get("session_isolation_by_key"))
+    {
+        return Err(bad(
+            "invalid_codex_session_isolation_by_key",
+            "codex.session_isolation_by_key 必须是布尔",
+        ));
+    }
     if codex.contains_key("websocket") {
         validate_enabled_toggle(
             codex.get("websocket"),
