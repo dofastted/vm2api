@@ -139,6 +139,19 @@ vi.mock('react', async (importOriginal) => {
 })
 
 vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    to,
+    children,
+    ...rest
+  }: {
+    to?: string
+    children?: ReactNode
+    className?: string
+  }) => (
+    <a href={to} {...rest}>
+      {children}
+    </a>
+  ),
   useBlocker: () =>
     modelsHarness.blockerStatus === 'blocked'
       ? {
@@ -1331,6 +1344,125 @@ describe('Google Gemini model row', () => {
       modelsHarness.alertCloseAutoFocus = null
       modelsHarness.alertEscapeKeyDown = null
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears search and availability filters when returning from API tab to the same platform', () => {
+    vi.stubGlobal('location', { origin: 'http://localhost' })
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(modelPolicyQueryOptions('anthropic', true).queryKey, {
+      policy: {
+        models: {
+          'claude-live': {
+            display_name: 'Claude Live',
+            family: 'claude',
+            enabled: true,
+            capabilities: { context_window: 200_000 },
+            params: { max_tokens_default: 4096, max_tokens_cap: 8192 },
+          },
+          'claude-hidden': {
+            display_name: 'Claude Hidden',
+            family: 'claude',
+            enabled: false,
+            capabilities: { context_window: 200_000 },
+            params: { max_tokens_default: 4096, max_tokens_cap: 8192 },
+          },
+        },
+      },
+      effective: [{ id: 'claude-live' }],
+      image_tools: [],
+    })
+    client.setQueryData(['panel', 'pricing'], { policy: {} })
+    client.setQueryData(['panel', 'api-endpoints', 'view-models'], {
+      items: [
+        {
+          id: 'ep-ds',
+          name: 'DeepSeek',
+          protocol: 'openai',
+          prefix: 'ds',
+          disabled: false,
+          available: true,
+          models: [{ name: 'deepseek-chat', alias: 'ds-chat', pricing: null }],
+        },
+      ],
+    })
+    modelsHarness.hooks = {
+      values: [],
+      cursor: 0,
+      refs: [],
+      refCursor: 0,
+      effectDeps: [],
+      effectCursor: 0,
+    }
+    modelsHarness.runEffects = true
+    modelsHarness.pendingEffects.length = 0
+    const renderPage = () => {
+      modelsHarness.hooks!.cursor = 0
+      modelsHarness.hooks!.refCursor = 0
+      modelsHarness.hooks!.effectCursor = 0
+      modelsHarness.buttonClicks = []
+      modelsHarness.tabsProps = []
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelsPage />
+        </QueryClientProvider>
+      )
+      while (modelsHarness.pendingEffects.length > 0) {
+        modelsHarness.pendingEffects.shift()?.()
+      }
+      return html
+    }
+    try {
+      renderPage() // flush initial hydration effect from query data into draft
+      const initialHtml = renderPage()
+      expect(initialHtml).toContain('Claude Live')
+      expect(initialHtml).toContain('Claude Hidden')
+
+      // Switch anthropic -> api
+      const switchTo = (value: string) => {
+        const tabs = modelsHarness.tabsProps.find(
+          (t) =>
+            t.value === 'anthropic' ||
+            t.value === 'openai' ||
+            t.value === 'google' ||
+            t.value === 'api'
+        )
+        tabs?.onValueChange?.(value)
+      }
+      switchTo('api')
+      const apiHtml = renderPage()
+      expect(apiHtml).toContain('ds/ds-chat')
+
+      // Enable 只看可用 on API tab
+      const onlyLiveBtn = modelsHarness.buttonClicks.find(
+        (b) => b.label === '只看可用'
+      )
+      onlyLiveBtn?.onClick?.()
+      const apiFilteredHtml = renderPage()
+      expect(apiFilteredHtml).toMatch(
+        /aria-pressed="true"[^>]*>(?:<[^>]+>)*只看可用/
+      )
+
+      // Switch back to the SAME platform (anthropic) -> filter must be cleared
+      switchTo('anthropic')
+      const backHtml = renderPage()
+      expect(backHtml).toContain('Claude Live')
+      expect(backHtml).toContain('Claude Hidden')
+      expect(backHtml).not.toMatch(
+        /aria-pressed="true"[^>]*>(?:<[^>]+>)*只看可用/
+      )
+    } finally {
+      modelsHarness.hooks = null
+      modelsHarness.runEffects = false
+      modelsHarness.pendingEffects.length = 0
+      vi.unstubAllGlobals()
+      client.clear()
     }
   })
 })
