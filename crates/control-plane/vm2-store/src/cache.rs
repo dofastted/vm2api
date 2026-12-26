@@ -48,6 +48,11 @@ pub const GROUP_TTL_MS: i64 = 30_000;
 pub const POOL_TTL_MS: i64 = 15_000;
 pub const API_KEY_NEG_TTL_MS: i64 = 30_000;
 
+/// Usage recovered from retained logs per lifecycle. New usage counts on the row itself, so a stale
+/// entry only delays the recovered part.
+pub const LIFECYCLE_LOGS_PREFIX: &str = "lifecycle:logs:";
+pub const LIFECYCLE_LOGS_TTL_MS: i64 = 60_000;
+
 /// `_applyJitter(ttl, 0, true)`: ±10 %, never below 500 ms.
 pub fn apply_jitter(ttl_ms: i64) -> i64 {
     if ttl_ms <= 0 {

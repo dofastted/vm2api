@@ -276,6 +276,48 @@ impl vm2_oauth::lifecycle::LifecycleStore for FlusherLifecycleStore {
     }
 }
 
+/// Hand the tracker's buffer to the flusher and write it to PG in one transaction, so a swapped
+/// row, its successor and their events land together.
+pub async fn flush_lifecycles(
+    tracker: &vm2_oauth::lifecycle::LifecycleTracker,
+    store: &FlusherLifecycleStore,
+) -> Result<(), String> {
+    tracker.flush(store).await?;
+    store.0.flush().await.map(drop).map_err(|e| e.to_string())
+}
+
+/// The account part of a lifecycle key. The gateway auto-opens rows under the usage account id
+/// (bare for Claude, `gemini:sub:` / `gemini:email:` for Gemini), a load reports `claude:<uuid>`
+/// and the bare Gemini id.
+fn bare_credential_key(key: &str) -> &str {
+    ["claude:", "gemini:sub:", "gemini:email:"]
+        .iter()
+        .find_map(|p| key.strip_prefix(p))
+        .unwrap_or(key)
+}
+
+/// The tracker's [`vm2_oauth::lifecycle::ColdLookup`] over PG.
+pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
+    Arc::new(move |c| {
+        let (store, slot) = (store.clone(), c.slot_id.clone());
+        let found = crate::cp_wire::hot::block(async move {
+            store.credential_lifecycles().take_over_active(&slot).await
+        })?;
+        let row = found
+            .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
+            .ok()??;
+        let mut row: vm2_oauth::lifecycle::LifecycleRow =
+            serde_json::from_value(serde_json::to_value(row).ok()?).ok()?;
+        if row.provider == c.provider
+            && bare_credential_key(&row.credential_key)
+                .eq_ignore_ascii_case(bare_credential_key(&c.credential_key))
+        {
+            row.credential_key = c.credential_key.clone();
+        }
+        Some(row)
+    })
+}
+
 /// The lifecycle's scheduler side effects on the embedded [`SchedulerEngine`].
 pub struct EngineSchedulerPort {
     pub engine: Arc<SchedulerEngine>,
@@ -1225,7 +1267,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         }),
         clock.clone(),
     ));
-    let tracker = Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new());
+    let tracker = Arc::new(
+        vm2_oauth::lifecycle::LifecycleTracker::new()
+            .with_cold_lookup(stored_lifecycle(store.clone())),
+    );
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),

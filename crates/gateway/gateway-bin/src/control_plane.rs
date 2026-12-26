@@ -1511,7 +1511,11 @@ impl ControlPlaneRuntime {
         self.role.set_role(Vm2Role::Draining);
         self.cluster.demote(false).await;
         let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
         self.panel_state.streams.close_all();
@@ -1668,7 +1672,11 @@ impl ControlPlaneRuntime {
             _ => self.codex_supervisor.stop_all_codex_kernels().await,
         }
         let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
         self.cluster.set_leader(false);

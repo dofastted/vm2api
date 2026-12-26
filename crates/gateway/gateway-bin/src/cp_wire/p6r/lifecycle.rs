@@ -170,4 +170,151 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_import_ends_the_stored_row_and_later_usage_follows_the_account() {
+        use crate::cp_wire::slots::{FlusherLifecycleStore, flush_lifecycles, stored_lifecycle};
+        use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
+        use vm2_oauth::lifecycle::{
+            CredentialLoaded, LifecycleSink as _, LifecycleTracker, TrackerCall,
+        };
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        // One connection, temporary tables only. No writes to the test database's schema.
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE usage_logs(vm_id text, usage_account_id text,
+                    final_account_id text, account_id text, created_at text);
+                SET search_path = pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            // What a restarted process finds: `same` and `mixed` were opened by a failed attempt
+            // (no account), `overlap` still has the row an older version never closed.
+            c.batch_execute(
+                "INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,load_source,total_cost,
+                     last_state,loaded_at,created_at,updated_at)
+                SELECT id,key,'openai',split_part(id,'-',1),email,source,5,'ok',at,at,at FROM (VALUES
+                    ('same-auto','openai:slot:same',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
+                    ('mixed-auto','openai:slot:mixed',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
+                    ('swap-auto','openai:old',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
+                    ('member-json','openai:org','other@x.io','json','2026-01-01T00:00:00.000Z'),
+                    ('overlap-auto','openai:org',NULL,'traffic_auto_open','2026-01-01T00:00:00.000Z'),
+                    ('overlap-json','openai:org','me@x.io','json','2026-01-02T00:00:00.000Z')
+                ) t(id,key,email,source,at);
+                INSERT INTO usage_logs(vm_id,usage_account_id,created_at) VALUES
+                    ('same','openai:org','2026-01-03T00:00:00.000Z'),
+                    ('mixed','openai:org','2026-01-03T00:00:00.000Z'),
+                    ('mixed','openai:earlier','2026-01-02T00:00:00.000Z');",
+            )
+            .await
+            .unwrap();
+        }
+        let repo = store.credential_lifecycles();
+        let tracker = LifecycleTracker::new().with_cold_lookup(stored_lifecycle(store.clone()));
+        let flusher =
+            FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store.clone()));
+        let evidence = std::env::temp_dir().join(format!("lc-{}", uuid::Uuid::new_v4()));
+        let gateway = gateway_store::GatewayObservabilityStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            None,
+            evidence,
+        );
+        let spend = async |slot: &str| {
+            gateway.record_lifecycle_delta(CredentialLifecycleDelta {
+                slot_id: slot.into(),
+                provider: "openai".into(),
+                credential_key: Some("openai:org".into()),
+                is_success: true,
+                http_status: 200,
+                total_cost: 2.0,
+                ..Default::default()
+            });
+            gateway.flush().await.unwrap();
+        };
+
+        // The slots held `me@x.io` of `org` before the import, except the swapped ones.
+        for slot in ["same", "mixed"] {
+            repo.name_auto_opened_codex(slot, "openai:org", Some("me@x.io"))
+                .await
+                .unwrap();
+        }
+        let slots = ["same", "mixed", "swap", "member", "overlap", "race"];
+        for slot in slots {
+            tracker.call(TrackerCall::CredentialLoaded(CredentialLoaded {
+                slot_id: slot.into(),
+                provider: "openai".into(),
+                credential_key: "openai:org".into(),
+                auth_method: "oauth".into(),
+                external_account_id: Some("org".into()),
+                email: Some("me@x.io".into()),
+                owner_user_id: None,
+                load_source: Some("json".into()),
+                actor: Some("admin".into()),
+                slot_code: None,
+                healthy: true,
+            }));
+        }
+        // A request between the import and the flush auto-opens a second row.
+        spend("race").await;
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        for slot in slots {
+            spend(slot).await;
+        }
+
+        let c = pool.get().await.unwrap();
+        for (slot, active, ended) in [
+            // Same account: one row, its spend goes on.
+            ("same", vec![("same-auto", 7.0)], vec![]),
+            (
+                "overlap",
+                vec![("overlap-json", 7.0)],
+                vec![("overlap-auto", 5.0)],
+            ),
+            // Another account, another member, or an unprovable one: spend starts over.
+            ("mixed", vec![("", 2.0)], vec![("mixed-auto", 5.0)]),
+            ("swap", vec![("", 2.0)], vec![("swap-auto", 5.0)]),
+            ("member", vec![("", 2.0)], vec![("member-json", 5.0)]),
+            ("race", vec![("", 2.0)], vec![("", 2.0)]),
+        ] {
+            let rows = c
+                .query(
+                    "SELECT lifecycle_id,total_cost,status,ended_at IS NOT NULL,end_reason
+                     FROM credential_lifecycles WHERE slot_id=$1",
+                    &[&slot],
+                )
+                .await
+                .unwrap();
+            let pick = |want_active: bool| {
+                rows.iter()
+                    .filter(|r| (r.get::<_, &str>(2) == "active") == want_active)
+                    .map(|r| {
+                        assert_eq!(r.get::<_, bool>(3), !want_active, "{slot}");
+                        let id = r.get::<_, &str>(0);
+                        (
+                            if id.starts_with(slot) { id } else { "" },
+                            r.get::<_, f64>(1),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(pick(true), active, "{slot}");
+            assert_eq!(pick(false), ended, "{slot}");
+        }
+    }
 }

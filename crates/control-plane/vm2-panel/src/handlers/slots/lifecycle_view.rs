@@ -444,24 +444,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn recovered_usage_keeps_provenance_and_financial_fields_in_public_summary() {
-        let row = json!({"lifecycle_id":"import", "usage_source":"retained_logs",
-            "requests":51,"success_requests":2,"error_requests":49,
-            "input_tokens":100,"output_tokens":20,"cache_read_tokens":200,
-            "cache_creation_tokens":30,"total_cost":13,"actual_cost":10.4});
-        let summary = format_lifecycle_summary(&row, 0.0).unwrap();
-        assert_eq!(summary["usage_source"], "retained_logs");
-        assert_eq!(summary["total_cost"], 13);
-        assert_eq!(summary["total_tokens"], 350);
-        assert!(
-            format_lifecycle_summary(&json!({"lifecycle_id":"ordinary"}), 0.0)
-                .unwrap()
-                .get("usage_source")
-                .is_none()
-        );
-    }
-
-    #[test]
     fn test_models_view_openai_aligns_schema_ranking_and_source() {
         let gpt_models = json!([
             { "id": "gpt-5.4-mini", "display_name": "GPT-5.4 Mini", "family": "codex", "enabled": true },

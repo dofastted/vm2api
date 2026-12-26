@@ -1161,7 +1161,11 @@ pub fn register(
             .timeout(Duration::from_secs(10)),
         job(move |_ctx| {
             let (t, s) = (Arc::clone(&tracker), Arc::clone(&lstore));
-            async move { t.flush(s.as_ref()).await.map(|()| JobOutcome::Done) }
+            async move {
+                crate::cp_wire::slots::flush_lifecycles(&t, &s)
+                    .await
+                    .map(|()| JobOutcome::Done)
+            }
         }),
     );
 

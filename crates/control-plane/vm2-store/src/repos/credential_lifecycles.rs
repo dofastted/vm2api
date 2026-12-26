@@ -318,6 +318,65 @@ pub struct Lifecycle {
     pub usage_source: Option<String>,
 }
 
+/// One lifecycle's usage summed from retained request logs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogUsage {
+    requests: i64,
+    success_requests: i64,
+    error_requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
+    total_cost: f64,
+    actual_cost: f64,
+    duration_ms_sum: i64,
+    ttft_ms_sum: i64,
+    ttft_count: i64,
+    first_used_at: Option<String>,
+    last_used_at: Option<String>,
+}
+
+impl LogUsage {
+    /// Independent lower bounds: pruned logs and a slower observability flush must never reduce
+    /// durable counters. Never sum two overlapping sources.
+    fn raise(self, l: &mut Lifecycle) {
+        if self.total_cost > l.total_cost
+            || self.input_tokens > l.input_tokens
+            || self.output_tokens > l.output_tokens
+            || self.cache_read_tokens > l.cache_read_tokens
+            || self.cache_creation_tokens > l.cache_creation_tokens
+        {
+            l.usage_source = Some("retained_logs".into());
+        }
+        l.success_requests = l.success_requests.max(self.success_requests);
+        l.error_requests = l.error_requests.max(self.error_requests);
+        l.requests = l
+            .requests
+            .max(self.requests)
+            .max(l.success_requests + l.error_requests);
+        l.input_tokens = l.input_tokens.max(self.input_tokens);
+        l.output_tokens = l.output_tokens.max(self.output_tokens);
+        l.cache_read_tokens = l.cache_read_tokens.max(self.cache_read_tokens);
+        l.cache_creation_tokens = l.cache_creation_tokens.max(self.cache_creation_tokens);
+        l.total_cost = l.total_cost.max(self.total_cost);
+        l.actual_cost = l.actual_cost.max(self.actual_cost);
+        l.duration_ms_sum = l.duration_ms_sum.max(self.duration_ms_sum);
+        l.ttft_ms_sum = l.ttft_ms_sum.max(self.ttft_ms_sum);
+        l.ttft_count = l.ttft_count.max(self.ttft_count);
+        if let Some(first) = self.first_used_at
+            && l.first_used_at.as_ref().is_none_or(|s| first < *s)
+        {
+            l.first_used_at = Some(first);
+        }
+        if let Some(last) = self.last_used_at
+            && l.last_used_at.as_ref().is_none_or(|s| last > *s)
+        {
+            l.last_used_at = Some(last);
+        }
+    }
+}
+
 impl Lifecycle {
     fn counter(&self, k: &str) -> i64 {
         match k {
@@ -983,6 +1042,79 @@ impl CredentialLifecyclesRepo {
             .remove(slot_id))
     }
 
+    /// The slot's active row for a tracker that does not hold it, right before a credential load.
+    /// Older rows still active beside it (left by versions that never closed them) end here.
+    pub async fn take_over_active(&self, slot_id: &str) -> Result<Option<Lifecycle>> {
+        let c = self.store.db().write().await?;
+        c.execute(
+            "UPDATE credential_lifecycles SET status = 'swapped', last_state = 'swapped', ended_at = $2, \
+             end_reason = 'account_swapped', end_detail = 'overlapping active row', active_since = NULL, updated_at = $2 \
+             WHERE slot_id = $1 AND status = 'active' AND lifecycle_id <> (SELECT lifecycle_id FROM credential_lifecycles \
+               WHERE slot_id = $1 AND status = 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT 1)",
+            &[&slot_id, &self.store.now_iso()],
+        )
+        .await?;
+        Ok(c.query_opt(
+            &format!(
+                "SELECT {SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1 AND status = 'active' \
+                 ORDER BY loaded_at DESC, created_at DESC LIMIT 1"
+            ),
+            &[&slot_id],
+        )
+        .await?
+        .as_ref()
+        .and_then(Lifecycle::decode))
+    }
+
+    /// A row the gateway auto-opened never learned the member's email, nor the account when it
+    /// opened on a failed attempt (`openai:slot:<slot>`). Name it after the account the slot held
+    /// (`key`, `email`), unless its retained logs show another account's requests.
+    pub async fn name_auto_opened_codex(
+        &self,
+        slot_id: &str,
+        key: &str,
+        email: Option<&str>,
+    ) -> Result<u64> {
+        let c = self.store.db().write().await?;
+        Ok(c.execute(
+            "UPDATE credential_lifecycles AS t SET credential_key = $2, email = $3 \
+             WHERE t.lifecycle_id = (SELECT lifecycle_id FROM credential_lifecycles \
+               WHERE slot_id = $1 AND status = 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT 1) \
+             AND t.load_source = 'traffic_auto_open' AND t.email IS NULL \
+             AND t.credential_key IN ($2, 'openai:slot:' || t.slot_id) \
+             AND NOT EXISTS (SELECT 1 FROM usage_logs u WHERE u.vm_id = t.slot_id AND u.created_at >= t.loaded_at \
+               AND COALESCE(NULLIF(u.usage_account_id, ''), 'openai:' || NULLIF(COALESCE(NULLIF(u.final_account_id, ''), \
+                 u.account_id), u.vm_id)) <> $2)",
+            &[&slot_id, &key, &email],
+        )
+        .await?)
+    }
+
+    /// Inside the flush: a lifecycle written for the first time closes whatever is still active on
+    /// its slot, e.g. a row the gateway auto-opened between the import and this flush.
+    async fn end_superseded_on(
+        c: &impl tokio_postgres::GenericClient,
+        recs: &[Lifecycle],
+        now: &str,
+    ) -> Result<()> {
+        let fresh: Vec<&Lifecycle> = recs.iter().filter(|l| l.status == "active").collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = fresh.iter().map(|l| l.lifecycle_id.as_str()).collect();
+        let slots: Vec<&str> = fresh.iter().map(|l| l.slot_id.as_str()).collect();
+        c.execute(
+            "UPDATE credential_lifecycles AS t SET status = 'swapped', last_state = 'swapped', ended_at = $3, \
+             end_reason = 'account_swapped', active_since = NULL, updated_at = $3 \
+             FROM UNNEST($1::text[], $2::text[]) AS n(lifecycle_id, slot_id) \
+             WHERE t.slot_id = n.slot_id AND t.status = 'active' AND t.lifecycle_id <> n.lifecycle_id \
+             AND NOT EXISTS (SELECT 1 FROM credential_lifecycles e WHERE e.lifecycle_id = n.lifecycle_id)",
+            &[&ids, &slots, &now],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// `listActiveCredentialLifecyclesPgAsync({ provider })`.
     pub async fn list_active(&self, provider: Option<&str>) -> Result<Vec<Lifecycle>> {
         match normalize_provider(provider.map(|p| Value::String(p.into())).as_ref()) {
@@ -1045,22 +1177,46 @@ impl CredentialLifecyclesRepo {
         Ok(out)
     }
 
-    /// Old gateway auto-open rows can overlap a later JSON import on the same slot.
+    /// Until imported rows were flushed as they happened, traffic after a Codex import kept
+    /// counting on the slot's previous row, so the imported one can read $0.
     /// Recover a *retained-log lower bound*, never an organization/slot lifetime total:
     /// another member of a Business organization or a previous credential must not leak in.
     /// This is a read projection; neither lifecycle nor billing records are rewritten.
+    /// The log scan of each lifecycle (including "nothing to recover") is cached: the slot list
+    /// polls every 5 seconds.
     async fn recover_overlapping_codex_usage(
         &self,
         active: &mut BTreeMap<String, Lifecycle>,
     ) -> Result<()> {
-        let ids: Vec<&str> = active
-            .values()
-            .filter(|l| l.provider == "openai")
-            .map(|l| l.lifecycle_id.as_str())
-            .collect();
-        if ids.is_empty() {
-            return Ok(());
+        let cache = &self.store.caches().lifecycle_logs;
+        let mut found: Vec<(String, LogUsage)> = Vec::new();
+        let mut stale: Vec<(&str, &str)> = Vec::new();
+        for l in active.values().filter(|l| l.provider == "openai") {
+            match cache.get(&l.lifecycle_id) {
+                Some(usage) => found.extend(usage.map(|u| (l.slot_id.clone(), u))),
+                None => stale.push((&l.lifecycle_id, &l.slot_id)),
+            }
         }
+        if !stale.is_empty() {
+            let ids: Vec<&str> = stale.iter().map(|(id, _)| *id).collect();
+            let mut scanned = self.scan_misattributed_logs(&ids).await?;
+            for (id, slot) in stale {
+                let usage = scanned.remove(id);
+                cache.put(id, &usage);
+                found.extend(usage.map(|u| (slot.to_owned(), u)));
+            }
+        }
+        for (slot, usage) in found {
+            if let Some(l) = active.get_mut(&slot) {
+                usage.raise(l);
+            }
+        }
+        Ok(())
+    }
+
+    /// Per lifecycle id: the retained requests its own account and owner made on its slot since it
+    /// was loaded, for lifecycles whose slot kept counting on another row after that.
+    async fn scan_misattributed_logs(&self, ids: &[&str]) -> Result<BTreeMap<String, LogUsage>> {
         let c = self.store.db().heavy().await?;
         let rows = c.query(
             "WITH candidates AS MATERIALIZED (
@@ -1068,15 +1224,12 @@ impl CredentialLifecyclesRepo {
              WHERE current.lifecycle_id = ANY($1::text[]) AND current.status = 'active'
                 AND EXISTS (SELECT 1 FROM credential_lifecycles old
                     WHERE old.slot_id = current.slot_id AND old.provider = current.provider
-                        AND old.owner_user_id IS NOT DISTINCT FROM current.owner_user_id
-                        AND old.lifecycle_id <> current.lifecycle_id AND old.status = 'active'
-                        AND old.load_source IN ('traffic_auto_open', 'backfill')
-                        AND old.loaded_at <= current.loaded_at AND old.last_used_at >= current.loaded_at
-                        AND old.credential_key IN (current.credential_key, 'openai:slot:' || current.slot_id)
+                        AND old.lifecycle_id <> current.lifecycle_id
+                        AND old.last_used_at >= current.loaded_at
                         AND (old.total_cost > 0 OR old.input_tokens > 0 OR old.output_tokens > 0
                             OR old.cache_read_tokens > 0 OR old.cache_creation_tokens > 0))
              )
-             SELECT current.slot_id,
+             SELECT current.lifecycle_id,
                 COUNT(*)::bigint AS requests,
                 COUNT(*) FILTER (WHERE u.status >= 200 AND u.status < 300
                     AND COALESCE(BTRIM(u.error_code), '') = '')::bigint AS success_requests,
@@ -1099,65 +1252,31 @@ impl CredentialLifecyclesRepo {
                 AND u.vm_owner_user_id IS NOT DISTINCT FROM current.owner_user_id
                 AND COALESCE(NULLIF(u.usage_account_id, ''),
                     'openai:' || COALESCE(NULLIF(u.final_account_id, ''), u.account_id)) = current.credential_key
-             GROUP BY current.slot_id",
+             GROUP BY current.lifecycle_id",
             &[&ids],
         ).await?;
-        for row in rows {
-            let Some(l) = active.get_mut(&row.get::<_, String>("slot_id")) else {
-                continue;
-            };
-            if row.get::<_, f64>("total_cost") > l.total_cost
-                || [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_creation_tokens",
-                ]
-                .iter()
-                .any(|name| row.get::<_, i64>(*name) > l.counter(name))
-            {
-                l.usage_source = Some("retained_logs".into());
-            }
-            // Independent lower bounds: pruned logs and a slower observability flush must
-            // never reduce durable counters. Never sum two overlapping sources.
-            for name in [
-                "requests",
-                "success_requests",
-                "error_requests",
-                "input_tokens",
-                "output_tokens",
-                "cache_read_tokens",
-                "cache_creation_tokens",
-            ] {
-                let n = row.get::<_, i64>(name);
-                match name {
-                    "requests" => l.requests = l.requests.max(n),
-                    "success_requests" => l.success_requests = l.success_requests.max(n),
-                    "error_requests" => l.error_requests = l.error_requests.max(n),
-                    "input_tokens" => l.input_tokens = l.input_tokens.max(n),
-                    "output_tokens" => l.output_tokens = l.output_tokens.max(n),
-                    "cache_read_tokens" => l.cache_read_tokens = l.cache_read_tokens.max(n),
-                    _ => l.cache_creation_tokens = l.cache_creation_tokens.max(n),
-                }
-            }
-            l.total_cost = l.total_cost.max(row.get("total_cost"));
-            l.actual_cost = l.actual_cost.max(row.get("actual_cost"));
-            l.requests = l.requests.max(l.success_requests + l.error_requests);
-            l.duration_ms_sum = l.duration_ms_sum.max(row.get("duration_ms_sum"));
-            l.ttft_ms_sum = l.ttft_ms_sum.max(row.get("ttft_ms_sum"));
-            l.ttft_count = l.ttft_count.max(row.get("ttft_count"));
-            if let Some(first) = row.get::<_, Option<String>>("first_used_at")
-                && l.first_used_at.as_ref().is_none_or(|s| first < *s)
-            {
-                l.first_used_at = Some(first);
-            }
-            if let Some(last) = row.get::<_, Option<String>>("last_used_at")
-                && l.last_used_at.as_ref().is_none_or(|s| last > *s)
-            {
-                l.last_used_at = Some(last);
-            }
-        }
-        Ok(())
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let usage = LogUsage {
+                    requests: r.get("requests"),
+                    success_requests: r.get("success_requests"),
+                    error_requests: r.get("error_requests"),
+                    input_tokens: r.get("input_tokens"),
+                    output_tokens: r.get("output_tokens"),
+                    cache_read_tokens: r.get("cache_read_tokens"),
+                    cache_creation_tokens: r.get("cache_creation_tokens"),
+                    total_cost: r.get("total_cost"),
+                    actual_cost: r.get("actual_cost"),
+                    duration_ms_sum: r.get("duration_ms_sum"),
+                    ttft_ms_sum: r.get("ttft_ms_sum"),
+                    ttft_count: r.get("ttft_count"),
+                    first_used_at: r.get("first_used_at"),
+                    last_used_at: r.get("last_used_at"),
+                };
+                (r.get("lifecycle_id"), usage)
+            })
+            .collect())
     }
 
     /// `listSlotCredentialLifecyclesPgAsync(slotId, { includeActive, limit, offset })`.
@@ -1600,6 +1719,7 @@ impl CredentialLifecyclesRepo {
     ) -> Result<Committed<(usize, usize, u64)>> {
         let mut conn = self.store.db().write().await?;
         let tx = conn.transaction().await?;
+        Self::end_superseded_on(&*tx, structural, &self.store.now_iso()).await?;
         let s = Self::upsert_structural_on(&*tx, structural).await?;
         let d = Self::apply_deltas_on(&*tx, deltas).await?;
         let e = Self::insert_events_on(&*tx, events).await?;
@@ -1783,6 +1903,11 @@ mod overlapping_usage_tests {
             .batch_execute("DROP TABLE usage_logs")
             .await
             .unwrap();
+        // The log scan is cached: the next list poll does not read `usage_logs` again.
+        let cached = repo.list_active_by_slots(&slots).await.unwrap();
+        assert_eq!(cached["slot-a"].total_cost, 13.0);
+        assert_eq!(cached["swapped"].usage_source, None);
+        store.caches().lifecycle_logs.remove("slot-a-json");
         let unavailable = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
         assert_eq!(unavailable.lifecycle_id, "slot-a-json");
         assert_eq!(unavailable.requests, 49);

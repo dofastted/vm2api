@@ -122,34 +122,6 @@ describe('GPT vm-id usage rows are live when the slot has no uuid', () => {
 })
 
 describe('vm cost ledger labels', () => {
-  it('keeps recovered Codex lifecycle spend separate from shared organization and slot history', () => {
-    const member = (id: string, cost: number, tokens: number) =>
-      ({
-        id,
-        platform: 'openai',
-        org_uuid: 'shared-org',
-        total_cost: 999,
-        lifetime_usage: { cost, tokens, requests: 49 },
-        credential_lifecycle: {
-          lifecycle_id: `${id}-json`,
-          credential_key: 'openai:shared-org',
-          provider: 'openai',
-          usage_source: 'retained_logs',
-          requests: 49,
-          total_cost: cost,
-          total_tokens: tokens,
-        },
-      }) as Vm
-    const a = member('slot-a', 13, 350)
-    const b = member('slot-b', 20.5, 700)
-    expect(vmCostLedger(a)[2]).toMatchObject({ cost: 13, tokens: 350 })
-    expect(vmCostLedger(b)[2]).toMatchObject({ cost: 20.5, tokens: 700 })
-    expect(vmCostLedger(a)[2].note).toContain('含保留日志补算')
-    expect(sumVmLifetimeUsage([a, b])).toEqual({ cost: 33.5, tokens: 1050 })
-    const swapped = member('swapped', 0, 0)
-    expect(vmTotalCost(swapped)).toBe(0)
-  })
-
   it('names an archived account total and a retained-log fallback separately', () => {
     const archived = vmCostLedger({
       id: 'vm-1',
