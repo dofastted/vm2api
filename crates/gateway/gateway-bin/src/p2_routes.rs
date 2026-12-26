@@ -21,7 +21,7 @@ mod user_usage;
 
 pub(crate) use action_common::{
     ActionAcquireSpec, ActionBillingLogSpec, MediaBilling, action_timeouts_for_codex,
-    build_action_acquire_request, codex_account_ref, codex_billing_account_id,
+    build_action_acquire_request, codex_account_ref, codex_billing_account_id, codex_free_plan,
     read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
     schedule_error_to_response,
 };
