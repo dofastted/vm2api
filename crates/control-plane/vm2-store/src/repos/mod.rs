@@ -25,7 +25,6 @@ pub mod scheduler_pools;
 pub mod settings;
 pub mod similarity;
 pub mod slot_identities;
-pub mod thinking_owners;
 pub mod users;
 pub mod vm_pools;
 pub mod vms;

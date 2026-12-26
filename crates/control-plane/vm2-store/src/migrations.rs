@@ -36,7 +36,6 @@ pub use gateway_store::migrations::{
 };
 
 pub const MIGRATION_LOCK_KEY: &str = "vm2api_schema_migrations_v1";
-pub const DEFAULT_LOCK_TIMEOUT_MS: i64 = 3_000;
 pub const DEFAULT_MAX_LOCK_RETRIES: u32 = 5;
 pub const DEFAULT_LOCK_RETRY_DELAY_MS: u64 = 400;
 const ADVISORY_LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -651,62 +650,6 @@ async fn apply_notx(
         let _ = client.batch_execute("RESET statement_timeout").await;
     }
     res
-}
-
-/// Read-only verification (no DDL): which files are pending and whether stored checksums match.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VerifyReport {
-    pub verified: usize,
-    pub pending: Vec<String>,
-    pub non_canonical: Vec<String>,
-}
-
-/// Standby check: wait for the same advisory lock as [`apply_migrations`] (so a leader or Node
-/// migrating right now finishes first), read the ledger, release. Fails on a checksum mismatch or
-/// a registered checksum that does not match the embedded set; never writes.
-pub async fn verify_migrations(
-    config: &StoreConfig,
-    opts: &MigrateOptions,
-) -> Result<VerifyReport> {
-    let files = load_migrations(&opts.source)?;
-    let client = connect_with_retry(config, opts).await?;
-    let key = lock_key_for(&client, opts.lock_scope).await?;
-    acquire_advisory_lock(&client, &key).await?;
-    let result = verify_locked(&client, files).await;
-    release_advisory_lock(&client, &key).await;
-    result
-}
-
-async fn verify_locked(
-    client: &tokio_postgres::Client,
-    files: Vec<MigrationFile>,
-) -> Result<VerifyReport> {
-    let exists: bool = client
-        .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])
-        .await?
-        .get(0);
-    let mut report = VerifyReport::default();
-    if !exists {
-        report.pending = files.into_iter().map(|f| f.name).collect();
-        return Ok(report);
-    }
-    let applied = read_ledger(client).await?;
-    for f in files {
-        let sums = migration_checksums(&f.sql);
-        match applied.get(&f.version) {
-            None => report.pending.push(f.name),
-            Some(stored) => {
-                if !stored.is_empty() && !sums.variants.contains(stored) {
-                    return Err(checksum_mismatch(&f, stored, &sums.canonical));
-                }
-                if stored != &sums.canonical {
-                    report.non_canonical.push(f.name);
-                }
-                report.verified += 1;
-            }
-        }
-    }
-    Ok(report)
 }
 
 #[tokio::test]

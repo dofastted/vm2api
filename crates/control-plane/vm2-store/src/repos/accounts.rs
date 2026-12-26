@@ -344,46 +344,6 @@ impl AccountsRepo {
         Ok(committed_if(n > 0, n > 0, &["accounts"]))
     }
 
-    /// `addAllocationAsync(accountId, alloc, { max })`: insert, then keep the newest `max`.
-    pub async fn add_allocation(
-        &self,
-        account_id: &str,
-        alloc: &AllocationInput,
-        max: Option<i64>,
-    ) -> Result<()> {
-        let max = max.unwrap_or(MAX_ALLOCATIONS_PER_ACCOUNT);
-        let at = alloc
-            .at
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.store.now_iso());
-        let c = self.store.db().write().await?;
-        c.execute(
-            "INSERT INTO account_allocations (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[
-                &account_id,
-                &at,
-                &alloc.source,
-                &alloc.util_5h,
-                &alloc.util_7d,
-                &alloc.status_5h,
-                &alloc.status_7d,
-                &alloc.claim,
-                &alloc.tokens_in.map(crate::loose::to_i64).transpose()?,
-                &alloc.tokens_out.map(crate::loose::to_i64).transpose()?,
-            ],
-        )
-        .await?;
-        c.execute(
-            "DELETE FROM account_allocations WHERE account_id = $1 AND id NOT IN (\
-             SELECT id FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2)",
-            &[&account_id, &max],
-        )
-        .await?;
-        Ok(())
-    }
-
     /// `recentAllocationsAsync(accountId, limit = 5)`: oldest → newest.
     pub async fn recent_allocations(
         &self,
@@ -412,16 +372,6 @@ impl AccountsRepo {
                 tokens_out: r.get("tokens_out"),
             })
             .collect())
-    }
-
-    pub async fn allocation_count(&self, account_id: &str) -> Result<i64> {
-        let c = self.store.db().hot().await?;
-        Ok(c.query_one(
-            "SELECT COUNT(*)::int AS c FROM account_allocations WHERE account_id = $1",
-            &[&account_id],
-        )
-        .await?
-        .get::<_, i32>(0) as i64)
     }
 
     /// `_applyQuotaBatchToPg(accounts, windows, allocs)`: dirty accounts as one UNNEST upsert

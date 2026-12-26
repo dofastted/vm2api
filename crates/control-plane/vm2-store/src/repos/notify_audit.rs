@@ -510,20 +510,6 @@ impl NotifyAuditRepo {
         Ok(Some(Incident::from_row(&row)))
     }
 
-    pub async fn delete_incident_state(&self, fingerprint: &str) -> Result<bool> {
-        let fp = js_trim(fingerprint);
-        if fp.is_empty() {
-            return Ok(false);
-        }
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM notify_incident_state WHERE fingerprint = $1",
-            &[&fp],
-        )
-        .await?
-            > 0)
-    }
-
     /// `listDeliveriesAsync({ decision, category, channel, limit, cursor })`: keyset pages on
     /// `(created_at, id)` descending; cursor `"<created_at>|<id>"`.
     pub async fn list_deliveries(&self, f: &DeliveryFilter) -> Result<DeliveryPage> {
