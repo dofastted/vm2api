@@ -665,3 +665,129 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
     }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn codex_media_switches_save_one_at_a_time_and_reach_the_gateway() {
+    use vm2_core::routing::CodexMedia;
+    let (rt, gateway) = routing_fixture("codex-media", json!({ "codex": {} }));
+    let seen = || {
+        let store = &gateway.0;
+        let openai = store.routing_for_vendor(store.routing(), "openai");
+        CodexMedia::of(&openai.raw["codex"]).to_json()
+    };
+    let defaults = json!({ "video": true, "sound": false, "live": true });
+    assert_eq!(rt.view().await["data"]["codex"]["media"], defaults);
+    assert_eq!(seen(), defaults);
+
+    // Each save sends one switch and must leave the others alone.
+    for (patch, want) in [
+        (
+            json!({ "video": false }),
+            json!({ "video": false, "sound": false, "live": true }),
+        ),
+        (
+            json!({ "sound": true }),
+            json!({ "video": false, "sound": true, "live": true }),
+        ),
+        (
+            json!({ "live": false }),
+            json!({ "video": false, "sound": true, "live": false }),
+        ),
+        (
+            json!({ "video": true }),
+            json!({ "video": true, "sound": true, "live": false }),
+        ),
+    ] {
+        let saved = rt
+            .put(json!({ "codex": { "media": patch } }))
+            .await
+            .unwrap();
+        assert_eq!(saved["codex"]["media"], want);
+        assert_eq!(rt.view().await["data"]["codex"]["media"], want);
+        assert_eq!(seen(), want);
+    }
+    for bad in [
+        json!(true),
+        json!({ "video": "off" }),
+        json!({ "music": true }),
+    ] {
+        let err = rt.put(json!({ "codex": { "media": bad } })).await;
+        assert_eq!(err.unwrap_err().status, 400);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn codex_key_isolation_is_off_by_default_and_reaches_the_gateway_when_saved() {
+    let (rt, gateway) = routing_fixture("codex-key-isolation", json!({}));
+    let before = rt.current();
+    assert_eq!(
+        rt.view().await["data"]["codex"]["session_isolation_by_key"],
+        false
+    );
+
+    let saved = rt
+        .put(json!({"codex": {"session_isolation_by_key": true}}))
+        .await
+        .unwrap();
+    assert_eq!(saved["codex"]["session_isolation_by_key"], true);
+    assert_eq!(
+        rt.view().await["data"]["codex"]["session_isolation_by_key"],
+        true
+    );
+    assert_eq!(
+        gateway.0.routing().raw["codex"]["session_isolation_by_key"],
+        true
+    );
+    for vendor in ["anthropic", "google"] {
+        assert_eq!(
+            rt.current()["vendors"][vendor],
+            before["vendors"][vendor],
+            "{vendor}"
+        );
+    }
+
+    // Saving another codex setting keeps the switch.
+    let kept = rt
+        .put(json!({"codex": {"user_agent": "auto"}}))
+        .await
+        .unwrap();
+    assert_eq!(kept["codex"]["session_isolation_by_key"], true);
+
+    let err = rt
+        .put(json!({"codex": {"session_isolation_by_key": "true"}}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn codex_workspace_privacy_is_off_by_default_and_saves_for_openai_only() {
+    let (rt, _) = routing_fixture("codex-workspace-privacy", json!({}));
+    let before = rt.view().await["data"].clone();
+    assert_eq!(before["codex"]["workspace_privacy"]["enabled"], false);
+
+    let saved = rt
+        .put(json!({ "codex": { "workspace_privacy": { "enabled": true } } }))
+        .await
+        .unwrap();
+    let reloaded = rt.view().await["data"].clone();
+    let disk: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    for doc in [&saved, &reloaded, &disk] {
+        assert_eq!(doc["codex"]["workspace_privacy"]["enabled"], true);
+    }
+    // Nothing else moves: not the other vendors, not OpenAI's own redaction or analytics.
+    for field in ["vendors", "gemini", "anthropic", "redaction"] {
+        assert_eq!(reloaded[field], before[field], "{field}");
+    }
+    let mut codex = before["codex"].clone();
+    codex["workspace_privacy"]["enabled"] = json!(true);
+    assert_eq!(reloaded["codex"], codex);
+
+    for bad in [json!(true), json!({ "enabled": "yes" })] {
+        let patch = json!({ "codex": { "workspace_privacy": bad } });
+        assert_eq!(rt.put(patch).await.unwrap_err().status, 400);
+    }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}

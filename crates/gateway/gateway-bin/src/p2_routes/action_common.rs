@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::{AttemptIdMap, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_risk::{
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, RiskApplicability,
 };
@@ -974,10 +975,19 @@ pub(super) fn classify_action_failed_node(
     }
 }
 
+pub(super) fn codex_workspace_privacy_enabled(dp: &GatewayDataPlane) -> bool {
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
+    gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw)
+}
+
 pub(super) fn build_sanitized_codex_op_headers(
     headers: &HeaderMap,
     sanitize_identity: bool,
+    strip_workspace_metadata: bool,
     vm_id: &str,
+    key_scope: Option<CodexKeyScope<'_>>,
 ) -> BTreeMap<String, String> {
     let mut op_headers = BTreeMap::new();
     if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata")
@@ -995,10 +1005,18 @@ pub(super) fn build_sanitized_codex_op_headers(
         if let Some(id) = installation {
             turn["installation_id"] = Value::String(id);
         }
-        if sanitize_identity && let Some(obj) = turn.as_object_mut() {
-            for k in ["turn_id", "thread_id", "session_id", "window_id"] {
-                obj.remove(k);
+        if let Some(obj) = turn.as_object_mut() {
+            if sanitize_identity {
+                for k in ["turn_id", "thread_id", "session_id", "window_id"] {
+                    obj.remove(k);
+                }
             }
+            if strip_workspace_metadata {
+                gateway_platform::codex_oauth::strip_codex_workspace_keys(obj);
+            }
+        }
+        if let Some(scope) = key_scope {
+            scope.metadata(&mut turn);
         }
         op_headers.insert("x-codex-turn-metadata".to_owned(), turn.to_string());
     }

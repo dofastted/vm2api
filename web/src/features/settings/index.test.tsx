@@ -9,6 +9,8 @@ import {
   backupsQueryOptions,
   routingQueryOptions,
 } from './queries'
+import { SettingsContext, type SettingsStore } from './settings-context'
+import { ThinkingSignaturePool } from './thinking-signature-pool'
 
 type Click = {
   text: string
@@ -30,6 +32,12 @@ const ui = vi.hoisted(() => ({
   values: [] as unknown[],
   cursor: 0,
   clicks: [] as unknown[],
+  inputs: [] as {
+    tag: string
+    type?: unknown
+    label?: unknown
+    onChange?: (event: unknown) => void
+  }[],
   switches: new Map<string, (on: boolean) => void>(),
   dialogs: [] as unknown[],
   leave: null as null | ((to: string) => boolean),
@@ -82,6 +90,14 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
           label: props['aria-label'],
           disabled: props.disabled,
           run: props.onClick,
+        })
+      }
+      if (type === 'input' || type === 'textarea') {
+        ui.inputs.push({
+          tag: type,
+          type: props.type,
+          label: props['aria-label'],
+          onChange: props.onChange as ((event: unknown) => void) | undefined,
         })
       }
       return (actual.jsxDEV as (...args: unknown[]) => unknown)(
@@ -240,6 +256,7 @@ beforeEach(() => {
   client.setQueryData(routingQueryOptions().queryKey, structuredClone(SERVER))
   ui.tab = ''
   ui.values.length = 0
+  ui.inputs.length = 0
   api.mockReset()
   reply()
 })
@@ -263,6 +280,32 @@ describe('SettingsPage', () => {
     expect(saved).toContain('其他厂牌没有变化。')
     expect(saved).toContain('配置版本 5')
     expect(saved).not.toContain('有未保存的改动')
+  })
+
+  it('saves the workspace privacy switch for OpenAI only and shows it back', async () => {
+    const name = '清理工作区元数据'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      codex: { workspace_privacy: { enabled: false } },
+    })
+    const before = render('openai-telemetry')
+    expect(before).toContain(`data-switch="${name}" data-on="false"`)
+    expect(before).toContain(
+      '仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。'
+    )
+    ui.switches.get(name)!(true)
+    render()
+    const saved = await press('保存 OpenAI')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        { codex: { workspace_privacy: { enabled: true } } },
+      ],
+    ])
+    expect(saved).toContain(`data-switch="${name}" data-on="true"`)
+    for (const tab of ['anthropic-telemetry', 'google-telemetry']) {
+      expect(render(tab)).not.toContain(name)
+    }
   })
 
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
@@ -422,20 +465,25 @@ describe('SettingsPage', () => {
     expect(initial).toContain(
       '切换槽位或换号时剥离历史思考签名，避免跨账号报错。'
     )
-    expect(initial).not.toContain(
-      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
-    )
+    const lockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
+    expect(initial).not.toContain(lockHint)
 
-    // 把入站请求改为「剥离」后，两项均为剥离，签名报错自动修复被锁定。
+    // 把入站请求改为「剥离」后，两项均为剥离且随机替换关闭，签名报错自动修复被锁定。
     const stripButtons = (ui.clicks as Click[]).filter(
       (item) => item.text === '剥离'
     )
     expect(stripButtons).toHaveLength(2)
     stripButtons[0].run()
     const bothStripped = render()
-    expect(bothStripped).toContain(
-      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
-    )
+    expect(bothStripped).toContain(lockHint)
+
+    // 开启「随机替换思考签名」后，即使两项均为剥离，签名报错自动修复也会解锁。
+    ui.switches.get('随机替换思考签名')?.(true)
+    const poolUnlocked = render()
+    expect(poolUnlocked).not.toContain(lockHint)
+    ui.switches.get('随机替换思考签名')?.(false)
+    render()
 
     // 再把切换槽位改为「不剥离」，签名报错自动修复重新解锁。
     const keepButtons = (ui.clicks as Click[]).filter(
@@ -444,9 +492,7 @@ describe('SettingsPage', () => {
     expect(keepButtons).toHaveLength(2)
     keepButtons[1].run()
     const switchKept = render()
-    expect(switchKept).not.toContain(
-      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
-    )
+    expect(switchKept).not.toContain(lockHint)
     expect(switchKept).toContain('Anthropic · 改了 2 项')
 
     const saved = await press('保存 Anthropic')
@@ -462,6 +508,216 @@ describe('SettingsPage', () => {
       ],
     ])
     expect(saved).toContain('Anthropic 已生效')
+  })
+
+  it('renders and saves Anthropic thinking signature pool toggle and library summary', async () => {
+    const server = structuredClone(SERVER) as Record<string, unknown>
+    server.anthropic = {
+      ...(server.anthropic as Record<string, unknown>),
+      thinking_signature_pool: {
+        enabled: false,
+        signatures: ['EpMCCos_POOL_1', 'EvUCCos_POOL_2'],
+      },
+    }
+    client.setQueryData(routingQueryOptions().queryKey, server)
+
+    const initial = render('anthropic-session')
+    expect(initial).toContain('随机替换思考签名')
+    expect(initial).toContain('思考指纹库')
+    expect(initial).toContain('2 条')
+
+    ui.switches.get('随机替换思考签名')?.(true)
+    const dirty = render()
+    expect(dirty).toContain('Anthropic · 改了 1 项')
+
+    const saved = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      [
+        '/api/panel/routing',
+        {
+          anthropic: {
+            thinking_signature_pool: {
+              enabled: true,
+            },
+          },
+        },
+      ],
+    ])
+    expect(saved).toContain('Anthropic 已生效')
+  })
+
+  it('renders ThinkingSignaturePool controls and exercises text-block, JSON import, export, delete, and clear', async () => {
+    let currentSignatures: string[] = []
+    const changes: [string, unknown][] = []
+    const renderPool = (enabled: boolean) => {
+      ui.cursor = 0
+      ui.clicks.length = 0
+      ui.inputs.length = 0
+      const fakeStore = {
+        value: (path: string) =>
+          path === 'anthropic.thinking_signature_pool.enabled'
+            ? enabled
+            : currentSignatures,
+        change: (path: string, value: unknown) => {
+          changes.push([path, value])
+          if (Array.isArray(value)) currentSignatures = value as string[]
+        },
+      } as unknown as SettingsStore
+      return renderToStaticMarkup(
+        <SettingsContext.Provider value={fakeStore}>
+          <ThinkingSignaturePool
+            path='anthropic.thinking_signature_pool.signatures'
+            disabled={false}
+          />
+        </SettingsContext.Provider>
+      )
+    }
+
+    const emptyWarn = renderPool(true)
+    expect(emptyWarn).toContain('导入 JSON 文件')
+    expect(emptyWarn).toContain('识别并添加')
+    expect(emptyWarn).toContain('指纹库为空时不会执行替换')
+
+    // 1. Add a single thinking fingerprint block via textarea + click `识别并添加`.
+    const textarea = ui.inputs.find((item) => item.tag === 'textarea')
+    expect(textarea?.onChange).toBeDefined()
+    textarea!.onChange!({
+      target: {
+        value: JSON.stringify({
+          type: 'thinking',
+          thinking: 'plan',
+          signature: 'EpMCCos_TEXT_1',
+        }),
+      },
+    })
+    renderPool(true)
+    const addBtn = (ui.clicks as Click[]).find((item) =>
+      item.text.includes('识别并添加')
+    )
+    expect(addBtn?.disabled).toBe(false)
+    addBtn!.run()
+    const afterTextAdd = renderPool(true)
+    expect(currentSignatures).toEqual(['EpMCCos_TEXT_1'])
+    expect(afterTextAdd).toContain('已识别并添加 1 条指纹')
+    expect(afterTextAdd).not.toContain('指纹库为空时不会执行替换')
+
+    // 2. Import valid JSON file via `<input type="file">`.
+    const fileInput = ui.inputs.find(
+      (item) => item.tag === 'input' && item.type === 'file'
+    )
+    expect(fileInput?.onChange).toBeDefined()
+    const validFile = {
+      size: 128,
+      text: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          signatures: ['EpMCCos_TEXT_1', 'EvUCCos_FILE_2', 'EswECos_FILE_3'],
+        })
+      ),
+    }
+    const fileEvent = { target: { files: [validFile], value: 'sigs.json' } }
+    fileInput!.onChange!(fileEvent)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fileEvent.target.value).toBe('')
+    expect(currentSignatures).toEqual([
+      'EpMCCos_TEXT_1',
+      'EvUCCos_FILE_2',
+      'EswECos_FILE_3',
+    ])
+    const afterFileImport = renderPool(true)
+    expect(afterFileImport).toContain('已从 JSON 导入 2 条指纹')
+    expect(afterFileImport).toContain('跳过 1 条重复')
+    expect(afterFileImport).toContain('当前 3 / 2048 条')
+
+    // 3. Reject invalid JSON file and oversized (>64 MiB) file without mutating pool.
+    const badFile = {
+      size: 16,
+      text: vi.fn().mockResolvedValue('{bad json'),
+    }
+    const prevChangeCount = changes.length
+    const fileInput2 = ui.inputs.find(
+      (item) => item.tag === 'input' && item.type === 'file'
+    )
+    fileInput2!.onChange!({ target: { files: [badFile], value: 'bad.json' } })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(changes.length).toBe(prevChangeCount)
+    expect(renderPool(true)).toContain('JSON 格式无效')
+
+    const hugeFile = {
+      size: 65 * 1024 * 1024,
+      text: vi.fn(),
+    }
+    const fileInput3 = ui.inputs.find(
+      (item) => item.tag === 'input' && item.type === 'file'
+    )
+    fileInput3!.onChange!({ target: { files: [hugeFile], value: 'huge.json' } })
+    await Promise.resolve()
+    expect(hugeFile.text).not.toHaveBeenCalled()
+    expect(renderPool(true)).toContain('64 MiB')
+
+    // 4. Delete single item, export JSON (with deferred revokeObjectURL), then clear all.
+    const delFirst = (ui.clicks as Click[]).find(
+      (item) => item.label === '删除第 1 条指纹'
+    )
+    expect(delFirst).toBeDefined()
+    delFirst!.run()
+    expect(currentSignatures).toEqual(['EvUCCos_FILE_2', 'EswECos_FILE_3'])
+
+    renderPool(true)
+    const createUrl = vi.fn().mockReturnValue('blob:mock-sigs')
+    const revokeUrl = vi.fn()
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    const origDoc = globalThis.document
+    const anchorClick = vi.fn()
+    const fakeAnchor = { href: '', download: '', click: anchorClick }
+    URL.createObjectURL = createUrl
+    URL.revokeObjectURL = revokeUrl
+    ;(globalThis as unknown as { document: unknown }).document = {
+      createElement: () => fakeAnchor,
+    }
+    vi.useFakeTimers()
+    try {
+      const exportBtn = (ui.clicks as Click[]).find((item) =>
+        item.text.includes('导出 JSON')
+      )
+      exportBtn!.run()
+      expect(createUrl).toHaveBeenCalledTimes(1)
+      expect(fakeAnchor.download).toBe('anthropic-thinking-signatures.json')
+      expect(anchorClick).toHaveBeenCalledTimes(1)
+      expect(revokeUrl).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1000)
+      expect(revokeUrl).toHaveBeenCalledWith('blob:mock-sigs')
+    } finally {
+      vi.useRealTimers()
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+      ;(globalThis as unknown as { document: unknown }).document = origDoc
+    }
+
+    const clearBtn = (ui.clicks as Click[]).find(
+      (item) => item.text.trim() === '清空'
+    )
+    clearBtn!.run()
+    expect(currentSignatures).toEqual([])
+    expect(renderPool(true)).toContain('已清空思考指纹库')
+
+    // 5. Large pool (>100 items) paginates initial DOM rows and expands via `显示更多`.
+    currentSignatures = Array.from({ length: 135 }, (_, i) => `EpMCCos_P_${i}`)
+    ui.values.length = 0
+    const paged = renderPool(true)
+    expect(paged).toContain('当前 135 / 2048 条')
+    expect(paged).toContain('显示更多（还有 35 条）')
+    expect(paged).not.toContain('EpMCCos_P_120')
+    const moreBtn = (ui.clicks as Click[]).find((item) =>
+      item.text.includes('显示更多')
+    )
+    expect(moreBtn).toBeDefined()
+    moreBtn!.run()
+    const expanded = renderPool(true)
+    expect(expanded).toContain('EpMCCos_P_120')
+    expect(expanded).not.toContain('显示更多')
   })
 
   it('saves settings with their own endpoint there', async () => {

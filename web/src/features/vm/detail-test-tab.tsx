@@ -1,4 +1,6 @@
+import { lazy, Suspense, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import { ChevronDown, Fingerprint } from 'lucide-react'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -19,6 +21,8 @@ import {
 } from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
+
+const FingerprintPanel = lazy(() => import('./fingerprint/panel'))
 
 type VmTestTabProps = {
   vm: Vm
@@ -88,8 +92,52 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     schedule,
   } = props
 
+  const [showFingerprint, setShowFingerprint] = useState(false)
+  const selectedFingerprintModel = model || models[0]?.id || ''
   return (
     <>
+      {isCodex && (
+        <Card className={props.className}>
+          <CardHeader className='py-3'>
+            <button
+              type='button'
+              aria-expanded={showFingerprint}
+              className='flex w-full items-center gap-2 rounded-md text-left text-sm font-medium'
+              onClick={() => setShowFingerprint((s) => !s)}
+            >
+              <Fingerprint className='size-4 text-primary' />
+              模型指纹 · Dubias
+              <ChevronDown
+                className={
+                  showFingerprint
+                    ? 'ml-auto size-4 rotate-180'
+                    : 'ml-auto size-4'
+                }
+              />
+            </button>
+          </CardHeader>
+          {showFingerprint && (
+            <CardContent className='pt-0'>
+              <Suspense fallback={<p role='status'>正在加载指纹检测…</p>}>
+                <FingerprintPanel
+                  key={JSON.stringify([
+                    vm.id,
+                    vm.account_uuid,
+                    vm.email,
+                    vm.has_token,
+                    selectedFingerprintModel,
+                  ])}
+                  vm={vm}
+                  model={selectedFingerprintModel}
+                  effort={reasoningEffort || 'low'}
+                  busy={running}
+                  allowed={Boolean(vm.has_token)}
+                />
+              </Suspense>
+            </CardContent>
+          )}
+        </Card>
+      )}
       <Card className={props.className}>
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm'>发一条测试对话</CardTitle>

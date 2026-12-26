@@ -1418,6 +1418,9 @@ fn serialize_flat_item_block(
             if let Some(sealed_blob) = sealed {
                 match sealed_blob {
                     SealedBlob::AnthropicRedactedThinking { data, .. } => {
+                        if data.is_empty() {
+                            return None;
+                        }
                         let mut obj = Map::new();
                         obj.insert(
                             "type".to_owned(),
@@ -1454,7 +1457,7 @@ fn serialize_flat_item_block(
                 }
             }
             let sig = signature.as_ref()?;
-            if sig.proto != VendorProto::Anthropic {
+            if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
                 return None;
             }
             let mut obj = Map::new();

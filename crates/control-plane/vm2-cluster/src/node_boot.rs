@@ -822,6 +822,47 @@ pub async fn push_slot_binaries(
     Ok(hex::encode(sha2::Digest::finalize(digest)))
 }
 
+/// Zero-restart push of the verified CRAG v2 tree onto a running remote slot's `slot-bin`
+/// mount (`/opt/kin-live/crag-v2`) so Claude Code auth login can self-heal when the bundled
+/// native Claude binary is missing or stale. Returns `Ok(true)` when a verified payload was
+/// pushed, `Ok(false)` when the slot is Codex or no CRAG package is staged on the control plane.
+pub async fn push_auth_crag_slot(
+    bs: &BootSession<'_>,
+    st: &BootState,
+    env: &dyn NodeBootEnv,
+    vm: &JsValue,
+) -> ClusterResult<bool> {
+    if is_codex_vm(vm) {
+        return Ok(false);
+    }
+    let id = js_s(vm, "id");
+    if id.is_empty() {
+        return Err(ClusterError::new(400, "vm_required", "vm id missing"));
+    }
+    let payload = env.crag_payload_for(vm, false)?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let dir = crate::manager::remote_slot_dir(bs.host(), &id);
+    let owner = owner_for(bs.host(), vm, env.env());
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
+    push_crag_slot(
+        bs.s(),
+        bs.rng,
+        &st.sha,
+        &dir,
+        &bs.host().root,
+        owner,
+        Some(payload),
+        vm2_slot::spec::SeccompProfile::CragV2.text().as_bytes(),
+    )
+    .await?;
+    Ok(true)
+}
+
 /// `pushSlotFiles(vm, slotDir, sets, session)` → pushed rels.
 pub async fn push_slot_files(
     bs: &BootSession<'_>,

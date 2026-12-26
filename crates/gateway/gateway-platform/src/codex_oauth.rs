@@ -365,6 +365,9 @@ pub struct CodexKernelEnvelopeConfig {
     pub request_id: Option<String>,
     pub account: Option<CodexKernelAccount>,
     pub options: CodexKernelOptions,
+    /// `codex.workspace_privacy.enabled`: drop workspace metadata from everything sent upstream.
+    /// Gateway policy only, so it stays out of the serialized [`CodexKernelOptions`].
+    pub strip_workspace_metadata: bool,
     pub use_packed: bool,
     /// Original parsed inbound JSON body for native OpenAI Responses / Responses Lite 1:1
     /// passthrough (used only when `inbound_proto == OpenAiResponses` and `!responses_prev_expanded`).
@@ -567,6 +570,11 @@ impl CodexOAuthBuilder {
                 request_id.as_deref(),
                 false,
             );
+        }
+
+        // Last step, so no earlier rebuild or injection can put the fields back.
+        if self.envelope_config.strip_workspace_metadata {
+            strip_envelope_workspace_metadata(&mut payload, &mut headers);
         }
 
         CodexKernelEnvelope {
@@ -1250,6 +1258,79 @@ fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
         obj.remove(key);
     }
     serialize_ascii_json_string(&val)
+}
+
+/// Removes the workspace description Codex puts in its turn metadata: `workspaces` (keyed by
+/// absolute repository path) and the Git fields it holds, should a client send those flat.
+pub fn strip_codex_workspace_keys(metadata: &mut Map<String, Value>) {
+    metadata.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "workspaces" | "associated_remote_urls" | "latest_git_commit_hash" | "has_changes"
+        )
+    });
+}
+
+/// [`strip_codex_workspace_keys`] for turn metadata in its serialized form. Returns `None` when
+/// `raw` is not a JSON object: it cannot be cleaned, so it must not be sent.
+pub fn strip_codex_turn_metadata_workspace(raw: &[u8]) -> Option<String> {
+    let mut turn = serde_json::from_slice::<Map<String, Value>>(raw).ok()?;
+    strip_codex_workspace_keys(&mut turn);
+    serialize_ascii_json_string(&Value::Object(turn))
+}
+
+/// Cleans every turn metadata copy held directly in `map`, whichever spelling its key uses
+/// (`x-codex-turn-metadata`, `turn_metadata`, `turnMetadata`).
+fn strip_nested_turn_metadata_workspace(map: &mut Map<String, Value>) {
+    map.retain(|key, value| {
+        let name = key.to_ascii_lowercase().replace(['-', '_'], "");
+        if !name.ends_with("turnmetadata") {
+            return true;
+        }
+        match value {
+            Value::Object(turn) => {
+                strip_codex_workspace_keys(turn);
+                true
+            }
+            Value::String(raw) => match strip_codex_turn_metadata_workspace(raw.as_bytes()) {
+                Some(clean) => {
+                    *raw = clean;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    });
+}
+
+fn strip_envelope_workspace_metadata(
+    payload: &mut CodexOAuthPayload,
+    headers: &mut BTreeMap<String, String>,
+) {
+    if let Some(raw) = headers.remove("x-codex-turn-metadata") {
+        if let Some(clean) = strip_codex_turn_metadata_workspace(raw.as_bytes()) {
+            headers.insert("x-codex-turn-metadata".to_owned(), clean);
+        }
+    }
+    let strip_client_metadata = |value: &mut Value| {
+        if let Some(map) = value.as_object_mut() {
+            strip_codex_workspace_keys(map);
+            strip_nested_turn_metadata_workspace(map);
+        }
+    };
+    if let Some(client_metadata) = payload.client_metadata.as_mut() {
+        strip_client_metadata(client_metadata);
+    }
+    if let Some(raw) = payload.raw_passthrough.as_mut() {
+        strip_nested_turn_metadata_workspace(raw);
+        if let Some(client_metadata) = raw.get_mut("client_metadata") {
+            strip_client_metadata(client_metadata);
+        }
+        if let Some(Value::Object(metadata)) = raw.get_mut("metadata") {
+            strip_nested_turn_metadata_workspace(metadata);
+        }
+    }
 }
 
 fn lookup_codex_inbound_header_raw(
@@ -3764,6 +3845,9 @@ fn sealed_thinking_to_responses_item_for_slot(
 
 mod decoder;
 pub use decoder::ResponsesUpstreamEventDecoder;
+
+mod key_scope;
+pub use key_scope::CodexKeyScope;
 
 #[cfg(test)]
 mod tests;

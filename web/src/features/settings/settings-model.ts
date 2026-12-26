@@ -192,20 +192,35 @@ function isParentOpen(row: ParentRow, value: unknown): boolean {
 }
 
 function closedFor(parents: readonly ParentRow[]): ClosedParent {
-  const names = parents.map((item) => `「${item.label}」`).join('或')
-  const choiceLabels = parents.every((item) => item.t === 'choice')
+  const choices = parents.filter(
+    (item): item is ChoiceRow => item.t === 'choice'
+  )
+  const switches = parents.filter(
+    (item): item is SwitchRow => item.t === 'switch'
+  )
+  const formatNames = (items: readonly ParentRow[]) =>
+    items.map((item) => `「${item.label}」`).join('或')
+  const choiceLabels = choices.length
     ? new Set(
-        parents.map(
+        choices.map(
           (item) => item.options.find(([option]) => option === true)?.[1]
         )
       )
     : null
   const choiceLabel =
     choiceLabels?.size === 1 ? [...choiceLabels][0] : undefined
+  let hint: string
+  if (choices.length && switches.length && choiceLabel) {
+    hint = `先将${formatNames(choices)}设为${choiceLabel}，或打开${formatNames(switches)}。`
+  } else if (choices.length === parents.length && choiceLabel) {
+    hint = `先将${formatNames(parents)}设为${choiceLabel}。`
+  } else {
+    hint = `先打开${formatNames(parents)}。`
+  }
   return {
     path: parents.map((item) => item.path).join('|'),
     label: parents.map((item) => item.label).join('、'),
-    hint: choiceLabel ? `先将${names}设为${choiceLabel}。` : `先打开${names}。`,
+    hint,
   }
 }
 

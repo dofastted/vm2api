@@ -516,6 +516,10 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         "skip_session_gate".into(),
         Value::Bool(g("skip_session_gate") == Some(&Value::Bool(true))),
     );
+    out.insert(
+        "session_isolation_by_key".into(),
+        Value::Bool(g("session_isolation_by_key") == Some(&Value::Bool(true))),
+    );
     out.insert("catalog_client_version".into(), json!(catalog_ver));
     out.insert("user_agent".into(), json!(ua));
     out.insert("upstream_transport".into(), json!(transport));
@@ -525,6 +529,14 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         norm_toggle(g("client_features"), false),
     );
     out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert(
+        "media".into(),
+        vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
+    out.insert(
+        "workspace_privacy".into(),
+        norm_toggle(g("workspace_privacy"), false),
+    );
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert(
         "convert".into(),
@@ -559,6 +571,8 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "media"
+                | "workspace_privacy"
                 | "protocols"
                 | "convert"
                 | "clients"
@@ -878,6 +892,27 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
         base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
     };
     set(&mut next, "brand_sanitizer", bs);
+    let tsp = if pm.contains_key("thinking_signature_pool") {
+        let base_pool =
+            core::normalize_anthropic_thinking_signature_pool(base.get("thinking_signature_pool"));
+        match plain_object(pm.get("thinking_signature_pool")) {
+            None => base_pool,
+            Some(pp) => {
+                let mut m = base_pool.as_object().cloned().unwrap_or_default();
+                for k in ["enabled", "signatures"] {
+                    if let Some(v) = pp.get(k) {
+                        set(&mut m, k, v.clone());
+                    }
+                }
+                core::normalize_anthropic_thinking_signature_pool(Some(&Value::Object(m)))
+            }
+        }
+    } else {
+        base.get("thinking_signature_pool")
+            .cloned()
+            .unwrap_or_else(|| core::normalize_anthropic_thinking_signature_pool(None))
+    };
+    set(&mut next, "thinking_signature_pool", tsp);
     core::normalize_anthropic_routing(Some(&Value::Object(next)))
 }
 
@@ -1026,9 +1061,21 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
     let kernel = from_serde(routing);
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
-    let compat = &mut data["compatibility"];
     let ant_sig_cfg =
         gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
+    if !data.get("anthropic").is_some_and(Value::is_object)
+        || !data["anthropic"]
+            .get("brand_sanitizer")
+            .is_some_and(Value::is_object)
+    {
+        data["anthropic"] =
+            vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+    }
+    data["anthropic"]["thinking_signature_pool"] = json!({
+        "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
+        "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),
+    });
+    let compat = &mut data["compatibility"];
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
     compat["preserve_thinking_signatures_on_switch"] =
         json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);

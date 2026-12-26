@@ -19,6 +19,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageModelSpec, ImageOperation, ImageProvider, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, VmRuntimeRecord};
 use gateway_upstream::{CodexBodyStream, LeaseGuard};
 use serde_json::{Value, json};
@@ -87,12 +88,17 @@ impl ImageRequest {
             return Err(error(400, "image_stream_unsupported"));
         }
         let include_usage = body["stream_options"]["include_usage"] == true;
+        let animation = !bridge && model.provider == ImageProvider::Openai;
         for (name, v) in body.as_object().ok_or_else(invalid)? {
             let valid = match name.as_str() {
                 "model" | "n" | "stream" => true,
                 "size" | "quality" | "background" | "output_format" | "moderation"
                 | "input_fidelity" => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
                 "output_compression" => v.as_u64().is_some_and(|n| n <= 100),
+                "frame_count" => animation && v.as_u64().is_some_and(|n| (1..=60).contains(&n)),
+                "frame_duration_ms" => {
+                    animation && v.as_u64().is_some_and(|n| (1..=10_000).contains(&n))
+                }
                 "partial_images" => !bridge && stream && v.as_u64().is_some_and(|n| n <= 3),
                 "aspect_ratio" | "aspectRatio" => !bridge && v.is_string(),
                 "response_format" => !bridge && matches!(v.as_str(), Some("b64_json" | "url")),
@@ -240,6 +246,9 @@ impl ImageRequest {
             if google { "google" } else { "openai" },
         );
         let (redacted, map) = prepare_redacted_action_body(&routing.raw, &mut self.body)?;
+        if !google && let Some(scope) = CodexKeyScope::from_routing(&routing.raw, key.id.as_str()) {
+            scope.body(&mut self.body);
+        }
         let pool = acquire.origin_pool_id.clone();
         let selected = dp
             .engine
@@ -339,7 +348,13 @@ impl ImageRequest {
                 .as_deref()
                 .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
             let generation = resolve_codex_env_generation(dp, vm).await;
-            let headers = build_sanitized_codex_op_headers(&parts.headers, false, &vm.vm_id);
+            let headers = build_sanitized_codex_op_headers(
+                &parts.headers,
+                false,
+                gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw),
+                &vm.vm_id,
+                CodexKeyScope::from_routing(&routing.raw, key.id.as_str()),
+            );
             dp.failover
                 .codex_client()
                 .dispatch_account_op(

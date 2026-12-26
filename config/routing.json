@@ -92,12 +92,14 @@
   "codex": {
     "enabled": true,
     "skip_session_gate": false,
+    "session_isolation_by_key": false,
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
     "websocket": { "enabled": true },
     "client_features": { "enabled": false },
     "analytics": { "enabled": false },
+    "workspace_privacy": { "enabled": false },
     "protocols": {
       "openai.responses": { "mode": "native", "enabled": true },
       "openai.chat": { "mode": "convert", "enabled": true },
@@ -189,6 +191,10 @@
       "clean_open_source_models": true,
       "sanitize_tools_description": true,
       "custom_rules": []
+    },
+    "thinking_signature_pool": {
+      "enabled": false,
+      "signatures": []
     }
   },
 

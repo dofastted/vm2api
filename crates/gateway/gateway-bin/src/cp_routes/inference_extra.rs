@@ -29,7 +29,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::StreamExt;
-use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_ir::{
+    CanonicalStreamError, MediaKind, WireProtocol, audio_video_mime_from_name, media_kind_from_mime,
+};
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::{
@@ -45,6 +48,7 @@ use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vm2_core::routing::CodexMedia;
 
 const MAX_GEMINI_SESSION_BODY_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_SESSION_TEXT_BYTES: usize = 4096;
@@ -1796,6 +1800,25 @@ fn parse_codex_file_upload_payload(
     ))
 }
 
+/// `/v1/files` also carries audio and documents, so the video switch only covers uploads that say
+/// they are video. The kernel goes by the name, hence an audio type is all that overrules it.
+fn is_video_upload(payload: &CodexFileUploadPayload) -> bool {
+    let (mime, name) = match payload {
+        CodexFileUploadPayload::Raw {
+            content_type,
+            file_name,
+            ..
+        } => (content_type.as_deref(), file_name.as_str()),
+        CodexFileUploadPayload::Json(body) => (None, body["file_name"].as_str().unwrap_or("")),
+    };
+    match mime.map(media_kind_from_mime) {
+        Some(MediaKind::Video) => true,
+        Some(MediaKind::Audio) => false,
+        _ => audio_video_mime_from_name(name.trim())
+            .is_some_and(|(kind, _)| kind == MediaKind::Video),
+    }
+}
+
 fn enrich_codex_file_response(mut val: Value) -> (Option<String>, Value) {
     let file_id = val
         .get("file_id")
@@ -1976,6 +1999,9 @@ async fn handle_codex_files_upload_inner(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if !CodexMedia::of(&routing.raw["codex"]).video && is_video_upload(&payload) {
+        return super::codex_video::video_disabled();
+    }
     let sched_model = if let Some(ref hm) = hosted_model {
         match check_codex_key_scope(&api_key, Some(hm.as_str()), "gpt-5.4") {
             Ok(m) => m,
@@ -2325,6 +2351,14 @@ async fn handle_codex_realtime_create_inner(
             "Codex routing is disabled",
         );
     }
+    if !CodexMedia::of(&routing.raw["codex"]).live {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "codex_live_disabled",
+            "Codex voice calls are disabled by the administrator",
+        );
+    }
 
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
@@ -2451,6 +2485,18 @@ async fn handle_codex_realtime_create_inner(
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
+    let mut call_headers = parts.headers.clone();
+    if gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw)
+        && let Some(raw) = call_headers.remove("x-codex-turn-metadata")
+        && let Some(clean) =
+            gateway_platform::codex_oauth::strip_codex_turn_metadata_workspace(raw.as_bytes())
+        && let Ok(value) = HeaderValue::from_str(&clean)
+    {
+        call_headers.insert("x-codex-turn-metadata", value);
+    }
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.headers(&mut call_headers);
+    }
 
     for attempt_idx in 1..=max_attempts {
         let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2546,7 +2592,7 @@ async fn handle_codex_realtime_create_inner(
             query: query.clone(),
             content_type: ct.clone(),
             body: plain_bytes.clone(),
-            extra_headers: parts.headers.clone(),
+            extra_headers: call_headers.clone(),
         };
 
         let dispatch_res = dp
@@ -2859,6 +2905,18 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
         });
     let req_id = resolve_request_id(req.headers());
     let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut call_headers = req.headers().clone();
+    if let Some(scope) =
+        CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str())
+    {
+        scope.headers(&mut call_headers);
+        // Joining an existing call names it by the ID the upstream issued.
+        if header_trimmed(req.headers(), "x-session-id") == Some(call_id.as_str())
+            && let Ok(value) = HeaderValue::from_str(&call_id)
+        {
+            call_headers.insert("x-session-id", value);
+        }
+    }
     let sideband_req = CodexRealtimeSidebandRequest {
         call_id: call_id.clone(),
         style,
@@ -2872,7 +2930,7 @@ pub(crate) async fn handle_codex_realtime_sideband_ws(
             header::SEC_WEBSOCKET_PROTOCOL.as_str(),
         )
         .map(str::to_owned),
-        extra_headers: req.headers().clone(),
+        extra_headers: call_headers,
     };
 
     let connected = match dp

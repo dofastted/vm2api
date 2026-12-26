@@ -2223,4 +2223,136 @@ mod tests {
         assert!(hooks.broadcasts.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn anthropic_thinking_signature_pool_defaults_partial_put_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-thinking-sig-pool-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = RoutingRuntime::new(
+            dir.join("routing.json"),
+            json!({ "anthropic": {} }),
+            Arc::new(NoRoutingHooks),
+        );
+
+        // Omitted on disk projects canonical default `{ enabled: false, signatures: [] }`.
+        let initial = rt.view().await;
+        assert_eq!(
+            initial["data"]["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": false, "signatures": [] })
+        );
+
+        // Reject invalid payloads with 400.
+        for bad_patch in [
+            json!({ "anthropic": { "thinking_signature_pool": "nope" } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "enabled": "true" } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "signatures": "sig1" } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "signatures": [123] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["   "] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has space"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "signatures": ["has\nnewline"] } } }),
+            json!({ "anthropic": { "thinking_signature_pool": { "unknown_key": true } } }),
+        ] {
+            let rej = rt.put(bad_patch.clone()).await.unwrap_err();
+            assert_eq!(rej.status, 400, "expected 400 for {bad_patch}");
+        }
+
+        // Partial PUT for signatures trims & deduplicates while keeping enabled=false.
+        let rec1 = rt
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "signatures": ["  sig_a_123  ", "sig_b_456", "sig_a_123"]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec1["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": false, "signatures": ["sig_a_123", "sig_b_456"] })
+        );
+
+        // Partial PUT toggling enabled preserves existing signatures.
+        let rec2 = rt
+            .put(json!({
+                "anthropic": { "thinking_signature_pool": { "enabled": true } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec2["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+        );
+
+        // Unrelated brand_sanitizer patch preserves thinking_signature_pool intact.
+        let rec3 = rt
+            .put(json!({
+                "anthropic": { "brand_sanitizer": { "enabled": false } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec3["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+        );
+        assert_eq!(
+            rec3["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+
+        // Capacity action receipt must project complete `anthropic` (both brand_sanitizer and
+        // thinking_signature_pool) so frontend shallow-merge cache updates never drop brand_sanitizer.
+        let mut cap_defaults = vm2_core::routing::capacity::table(&rt.current()).clone();
+        cap_defaults["anthropic_pro"]["max_concurrency"] = json!(3);
+        let cap_rec = rt
+            .put(json!({
+                "capacity_action": "save",
+                "capacity_vendor": "anthropic",
+                "capacity_defaults": cap_defaults
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cap_rec["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": true, "signatures": ["sig_a_123", "sig_b_456"] })
+        );
+        assert_eq!(
+            cap_rec["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false),
+            "capacity_action receipt must preserve anthropic.brand_sanitizer alongside thinking_signature_pool"
+        );
+
+        // Partial on-disk `anthropic` carrying only `thinking_signature_pool` (no `brand_sanitizer`)
+        // must still project complete `anthropic` on unrelated PUT receipts.
+        let rt_partial = RoutingRuntime::new(
+            dir.join("routing-partial.json"),
+            json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "enabled": true,
+                        "signatures": ["sig_disk_only"]
+                    }
+                }
+            }),
+            Arc::new(NoRoutingHooks),
+        );
+        let unrelated = rt_partial
+            .put(json!({ "compatibility": { "preserve_thinking_signatures": true } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            unrelated["anthropic"]["thinking_signature_pool"],
+            json!({ "enabled": true, "signatures": ["sig_disk_only"] })
+        );
+        assert!(
+            unrelated["anthropic"]["brand_sanitizer"].is_object(),
+            "unrelated PUT receipt must project normalized brand_sanitizer when omitted on disk"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

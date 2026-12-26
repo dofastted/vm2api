@@ -248,6 +248,7 @@ export type OpenAiDegradationState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  manual_hold?: boolean | null
 }
 
 export type CragLicenseStatus = {
