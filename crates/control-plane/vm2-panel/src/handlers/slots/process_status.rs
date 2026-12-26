@@ -14,7 +14,9 @@ use super::detail::{crag_telemetry_status, named_kernel, to_public_kernel_health
 use super::js::Obj;
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use vm2_slot::kernel_config::{CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, GuestIdentity};
+use vm2_slot::kernel_config::{
+    CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, CAP_CRAG_SHM_INMEM_TELEMETRY_V1, GuestIdentity,
+};
 
 /// The kernel side of `readSlotProcessStatus`.
 #[async_trait]
@@ -27,10 +29,25 @@ pub trait ProcessProbe: Send + Sync {
     fn guest_identity(&self) -> GuestIdentity;
 }
 
+fn health_has_native_telemetry_cap(h: &Value) -> bool {
+    is_true(h, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+        || is_true(h, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+        || h.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    matches!(
+                        c.as_str(),
+                        Some(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1 | CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+                    )
+                })
+            })
+}
+
 /// Why a live apply must not turn telemetry on: the slot reports its guest's identity and the
 /// running kernel is not known to read it. Turning telemetry off is never held back.
 pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option<&'static str> {
-    if health.is_some_and(|h| is_true(h, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) {
+    if health.is_some_and(health_has_native_telemetry_cap) {
         return None;
     }
     match slot {
@@ -49,13 +66,15 @@ pub fn telemetry_held_off(slot: GuestIdentity, health: Option<&Value>) -> Option
 const GUEST_KERNEL_BOOTED_OFF: &str =
     "虚拟机内核重启后遥测仍为关闭；解锁后点一次「写入配置」即可开启";
 
-/// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`).
-pub const APPLY_SCOPES: [&str; 5] = [
+/// `scope` values of an apply answer (CRAG 6.0.44 answers `native_tui`; zero-PTY SHM answers
+/// `shm_inmem`).
+pub const APPLY_SCOPES: [&str; 6] = [
     "native_claude_launch",
     "headless_bridge",
     "native_tui",
     "native_cc",
     "companion_pty",
+    "shm_inmem",
 ];
 
 const UNCONFIRMED: &str = "未能核验 CRAG 启动策略";
@@ -584,5 +603,127 @@ mod tests {
             assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
             assert_eq!(sent, vec![json!({ "enabled": true })]);
         }
+    }
+
+    struct ShmInmemKernel {
+        health: Value,
+        sent: Mutex<Vec<Value>>,
+        slot: GuestIdentity,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessProbe for ShmInmemKernel {
+        fn guest_identity(&self) -> GuestIdentity {
+            self.slot
+        }
+
+        async fn health(&self) -> Result<Value, ()> {
+            Ok(self.health.clone())
+        }
+
+        async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
+            self.sent.lock().unwrap().push(body.clone());
+            let enabled = body
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "applied": true,
+                    "enabled": enabled,
+                    "scope": "shm_inmem",
+                    "backend": "shm_inmem",
+                    "companion_pid": Value::Null,
+                    "upload_confirmed": enabled,
+                }),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn status_page_accepts_shm_inmem_capability_scope_and_null_companion_pid() {
+        let vm = json!({
+            "id": "vm-shm-inmem-1",
+            "kernel_dataplane": "crag",
+            "seed_policy": { "telemetry_disabled": false },
+        });
+
+        // 1. Live apply path: `crag_shm_inmem_telemetry_v1` (bool or capabilities array) unlocks
+        //    guest-identity slots and accepts `scope: "shm_inmem"` with `companion_pid: null`.
+        for health in [
+            json!({
+                "ok": true,
+                "runtime_variant": "crag-v2",
+                "crag_telemetry_apply_v1": true,
+                "crag_telemetry_upload_v1": true,
+                "crag_shm_inmem_telemetry_v1": true,
+                "companion_pid": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "runtime_variant": "crag-v2",
+                "crag_telemetry_apply_v1": true,
+                "crag_telemetry_upload_v1": true,
+                "capabilities": [CAP_CRAG_SHM_INMEM_TELEMETRY_V1],
+            }),
+        ] {
+            for slot in [
+                GuestIdentity::NotUsed,
+                GuestIdentity::PushedKernel,
+                GuestIdentity::SharedStoreKernel,
+            ] {
+                assert_eq!(telemetry_held_off(slot, Some(&health)), None);
+                let probe = ShmInmemKernel {
+                    health: health.clone(),
+                    sent: Mutex::new(Vec::new()),
+                    slot,
+                };
+                let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+                assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+                assert_eq!(out["telemetry"]["enabled"], true, "{out}");
+                assert_eq!(out["telemetry"]["upload_confirmed"], true, "{out}");
+                assert_eq!(
+                    *probe.sent.lock().unwrap(),
+                    vec![json!({ "enabled": true })]
+                );
+            }
+        }
+
+        // 2. Inline runtime telemetry status with `backend: "shm_inmem"` and `companion_pid: null`.
+        let inline_health = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "crag_telemetry_apply_v1": true,
+            "crag_telemetry_log_v1": true,
+            "crag_shm_inmem_telemetry_v1": true,
+            "telemetry": {
+                "enabled": true,
+                "opted_out": false,
+                "upload_confirmed": true,
+                "backend": "shm_inmem",
+                "scope": "shm_inmem",
+                "companion_pid": Value::Null,
+                "pending_events": 0,
+                "sent_events_total": 14,
+                "failed_batches_total": 0,
+                "last_upload_at": "2026-12-26T09:00:00Z",
+                "last_attempt_at": "2026-12-26T09:00:00Z",
+                "last_error": Value::Null,
+                "audit_write_error": Value::Null,
+            }
+        });
+        let probe = ShmInmemKernel {
+            health: inline_health,
+            sent: Mutex::new(Vec::new()),
+            slot: GuestIdentity::PushedKernel,
+        };
+        let out = read_slot_process_status(&vm, &json!({}), false, &probe).await;
+        assert_eq!(out["telemetry"]["error"], Value::Null, "{out}");
+        assert_eq!(out["telemetry"]["enabled"], true, "{out}");
+        assert_eq!(out["telemetry"]["upload_confirmed"], true, "{out}");
+        assert_eq!(out["telemetry"]["sent_events_total"], 14, "{out}");
+        assert!(probe.sent.lock().unwrap().is_empty());
     }
 }

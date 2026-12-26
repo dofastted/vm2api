@@ -93,6 +93,8 @@ mod tests {
     #[test]
     fn telemetry_paths_match_node_parity() {
         assert!(is_telemetry_path("/api/event_logging/batch"));
+        assert!(is_telemetry_path("/api/event_logging/v2/batch"));
+        assert!(is_telemetry_path("/event_logging/v2/batch"));
         assert!(is_telemetry_path("/api/eval/sdk-123"));
         assert!(is_telemetry_path("/api/claude_code/metrics"));
         assert!(is_telemetry_path(
@@ -107,6 +109,10 @@ mod tests {
         );
         assert_eq!(
             telemetry_intercept_response("/api/event_logging/batch"),
+            json!({})
+        );
+        assert_eq!(
+            telemetry_intercept_response("/api/event_logging/v2/batch"),
             json!({})
         );
     }
@@ -159,7 +165,7 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert!(body.get("role").is_none());
 
-        // 2. Telemetry path short-circuit
+        // 2. Telemetry path short-circuit (including CC 2.1.337+ v2 event_logging batch)
         let resp = app
             .clone()
             .oneshot(
@@ -175,6 +181,23 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["metrics_logging_enabled"], true);
+
+        let resp_v2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/event_logging/v2/batch")
+                    .body(Body::from(r#"{"events":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_v2.status(), StatusCode::OK);
+        let body_v2: Value =
+            serde_json::from_slice(&resp_v2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_v2, json!({}));
 
         // 3. A panel route no Rust handler answers is a 404
         let resp = app
