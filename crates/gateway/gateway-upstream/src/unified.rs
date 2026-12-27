@@ -1903,6 +1903,7 @@ impl FailoverRunner {
             let mut hop1_state_mismatch_error: Option<&'static str> = None;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
+            let mut thinking_sig_pool_retried = false;
             let mut thinking_sig_retried = false;
             let mut advisor_result_retried = false;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
@@ -1990,6 +1991,12 @@ impl FailoverRunner {
                         stripped.thinking_signature_pool =
                             gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
                         std::borrow::Cow::Owned(stripped)
+                    }
+                    Some(cfg) if thinking_sig_pool_retried => {
+                        let mut forced = cfg.clone();
+                        forced.thinking_signature_pool.mode =
+                            gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Always;
+                        std::borrow::Cow::Owned(forced)
                     }
                     Some(cfg) => std::borrow::Cow::Borrowed(cfg),
                     None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
@@ -3301,17 +3308,50 @@ impl FailoverRunner {
                         }
                     }
 
-                    if !thinking_sig_retried
-                        && should_repair_thinking_signature(
-                            eff_cfg.signature_repair,
-                            draft.preserve_thinking_signatures,
-                            target_channel,
-                            up_status,
-                            &err_text,
-                        )
-                    {
-                        thinking_sig_retried = true;
-                        continue;
+                    if should_repair_thinking_signature(
+                        eff_cfg.signature_repair,
+                        draft.preserve_thinking_signatures,
+                        target_channel,
+                        up_status,
+                        &err_text,
+                    ) {
+                        if !thinking_sig_pool_retried
+                            && !thinking_sig_retried
+                            && attempt_anthropic_sanitizer_cfg.thinking_signature_pool.mode
+                                == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                            && attempt_anthropic_sanitizer_cfg
+                                .should_replace_thinking_signatures(&slot_ctx)
+                            && draft.items().iter().any(|it| {
+                                matches!(
+                                    &it.block,
+                                    FlatBlock::Thinking {
+                                        signature: Some(sig),
+                                        ..
+                                    } if sig.proto == gateway_ir::VendorProto::Anthropic
+                                        && !sig.raw_signature.is_empty()
+                                )
+                            })
+                        {
+                            for it in draft.items() {
+                                if let FlatBlock::Thinking {
+                                    signature: Some(sig),
+                                    ..
+                                } = &it.block
+                                    && sig.proto == gateway_ir::VendorProto::Anthropic
+                                    && !sig.raw_signature.is_empty()
+                                {
+                                    gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                        &sig.raw_signature,
+                                    );
+                                }
+                            }
+                            thinking_sig_pool_retried = true;
+                            continue;
+                        }
+                        if !thinking_sig_retried {
+                            thinking_sig_retried = true;
+                            continue;
+                        }
                     }
 
                     // Anthropic `Advisor tool result content could not be processed` 400 (foreign /
@@ -4455,6 +4495,56 @@ impl FailoverRunner {
                             }
                             Err(err) => {
                                 cancel_state.reset_attempt_observed_billing();
+                                if let Ok(st) = StatusCode::from_u16(err.status)
+                                    && should_repair_thinking_signature(
+                                        eff_cfg.signature_repair,
+                                        draft.preserve_thinking_signatures,
+                                        target_channel,
+                                        st,
+                                        &err.message,
+                                    )
+                                {
+                                    if !thinking_sig_pool_retried
+                                        && !thinking_sig_retried
+                                        && attempt_anthropic_sanitizer_cfg
+                                            .thinking_signature_pool
+                                            .mode
+                                            == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                                        && attempt_anthropic_sanitizer_cfg
+                                            .should_replace_thinking_signatures(&slot_ctx)
+                                        && draft.items().iter().any(|it| {
+                                            matches!(
+                                                &it.block,
+                                                FlatBlock::Thinking {
+                                                    signature: Some(sig),
+                                                    ..
+                                                } if sig.proto
+                                                    == gateway_ir::VendorProto::Anthropic
+                                                    && !sig.raw_signature.is_empty()
+                                            )
+                                        })
+                                    {
+                                        for it in draft.items() {
+                                            if let FlatBlock::Thinking {
+                                                signature: Some(sig),
+                                                ..
+                                            } = &it.block
+                                                && sig.proto == gateway_ir::VendorProto::Anthropic
+                                                && !sig.raw_signature.is_empty()
+                                            {
+                                                gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                                    &sig.raw_signature,
+                                                );
+                                            }
+                                        }
+                                        thinking_sig_pool_retried = true;
+                                        continue;
+                                    }
+                                    if !thinking_sig_retried {
+                                        thinking_sig_retried = true;
+                                        continue;
+                                    }
+                                }
                                 let pending = PendingAttemptFailure::from_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -5324,6 +5414,55 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
+                            if let Ok(st) = StatusCode::from_u16(pending.canonical.status)
+                                && should_repair_thinking_signature(
+                                    eff_cfg.signature_repair,
+                                    draft.preserve_thinking_signatures,
+                                    target_channel,
+                                    st,
+                                    &pending.canonical.message,
+                                )
+                            {
+                                if !thinking_sig_pool_retried
+                                    && !thinking_sig_retried
+                                    && attempt_anthropic_sanitizer_cfg
+                                        .thinking_signature_pool
+                                        .mode
+                                        == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                                    && attempt_anthropic_sanitizer_cfg
+                                        .should_replace_thinking_signatures(&slot_ctx)
+                                    && draft.items().iter().any(|it| {
+                                        matches!(
+                                            &it.block,
+                                            FlatBlock::Thinking {
+                                                signature: Some(sig),
+                                                ..
+                                            } if sig.proto == gateway_ir::VendorProto::Anthropic
+                                                && !sig.raw_signature.is_empty()
+                                        )
+                                    })
+                                {
+                                    for it in draft.items() {
+                                        if let FlatBlock::Thinking {
+                                            signature: Some(sig),
+                                            ..
+                                        } = &it.block
+                                            && sig.proto == gateway_ir::VendorProto::Anthropic
+                                            && !sig.raw_signature.is_empty()
+                                        {
+                                            gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                                &sig.raw_signature,
+                                            );
+                                        }
+                                    }
+                                    thinking_sig_pool_retried = true;
+                                    continue;
+                                }
+                                if !thinking_sig_retried {
+                                    thinking_sig_retried = true;
+                                    continue;
+                                }
+                            }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,

@@ -101,6 +101,8 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
     Some(hex_encode_lower(&digest)[..32].to_owned())
 }
 
+pub const FOREIGN_ANTHROPIC_SIG_OWNER: &str = "__foreign__";
+
 /// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
 /// issuing `account_id` without mutating wire signature bytes (#69 #2).
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
@@ -127,6 +129,16 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
             }
             guard.order.push_back(key);
         }
+    }
+}
+
+/// Marks an unowned inbound Anthropic `thinking.signature` as foreign after an upstream
+/// `400 Invalid signature in thinking` rejection so follow-up turns in `compat` mode
+/// proactively replace it without repeating the 400 roundtrip, while never overwriting
+/// an already-recorded real account owner.
+pub fn record_foreign_anthropic_signature_if_unknown(raw_sig_or_data: &str) {
+    if lookup_anthropic_signature_owner(raw_sig_or_data).is_none() {
+        record_anthropic_signature_owner(raw_sig_or_data, FOREIGN_ANTHROPIC_SIG_OWNER);
     }
 }
 

@@ -1509,6 +1509,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         let mut keepalive = StreamKeepalive::new(conv_keepalive_interval_ms);
 
         loop {
+            // A Codex turn can end in the initial batch or a later chunk. Waiting for
+            // transport EOF after its terminal event delays logging and lease release.
+            if target_channel == TargetChannel::CodexOAuth
+                && (decoder.responses_has_emitted_stop() || saw_error_event)
+            {
+                break;
+            }
             enum DecodedReadSignal<T> {
                 Chunk(T),
                 DownstreamClosed,
