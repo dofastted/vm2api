@@ -22,6 +22,7 @@ pub struct IndexedSnapshot {
     node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
+    exclusive_pool_nodes: HashMap<NodeKey, PoolId>,
     trusted_downgrade_pools: HashSet<PoolId>,
     overlay_reenabled_nodes: HashSet<NodeKey>,
     overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
@@ -85,12 +86,21 @@ impl IndexedSnapshot {
 
         let mut node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>> =
             HashMap::with_capacity(raw.nodes.len());
+        let mut exclusive_pool_nodes: HashMap<NodeKey, PoolId> = HashMap::new();
         for pool in &raw.pools {
+            let is_exclusive_custom = pool.enabled
+                && pool.exclusive_members
+                && !Self::is_builtin_virtual_pool_id(&pool.id);
             for member in &pool.members {
                 if member.enabled {
                     let pools_list = node_pools.entry(member.node_key.clone()).or_default();
                     if !pools_list.contains(&pool.id) {
                         pools_list.push(pool.id.clone());
+                    }
+                    if is_exclusive_custom {
+                        exclusive_pool_nodes
+                            .entry(member.node_key.clone())
+                            .or_insert_with(|| pool.id.clone());
                     }
                 }
             }
@@ -146,6 +156,7 @@ impl IndexedSnapshot {
             nodes_by_key,
             node_rts,
             node_pools,
+            exclusive_pool_nodes,
             trusted_downgrade_pools,
             overlay_reenabled_nodes,
             overlay_added_models,
@@ -307,6 +318,26 @@ impl IndexedSnapshot {
                 | "__virtual_api__"
                 | "__virtual_all__"
         )
+    }
+
+    /// Nodes belonging to an enabled custom pool with `exclusive_members == true` must not be
+    /// poached by unbound requests scheduling through built-in `__virtual_*` pools.
+    /// Only explicit routing through that custom pool, admin diagnostic probes, and explicit
+    /// `pin_node_key` probes may address those nodes.
+    #[inline]
+    pub fn excluded_from_virtual_by_exclusive_pool(
+        &self,
+        pool_id: &str,
+        node_key: &NodeKey,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> Option<&PoolId> {
+        if !Self::is_builtin_virtual_pool_id(pool_id)
+            || req.is_admin_diagnostic
+            || req.pin_node_key.as_ref() == Some(node_key)
+        {
+            return None;
+        }
+        self.exclusive_pool_nodes.get(node_key)
     }
 
     /// Fail-Closed pool authorization and liveness validation.
