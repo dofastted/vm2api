@@ -2506,9 +2506,37 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         Vec<String>,
         PreparedSanitizerPrefix,
     )> = prefix_meta.as_ref().and_then(|(ch, ns, skey, pdigest)| {
-        if ch.is_exempt() || skey.is_empty() {
+        // Snapshots carry text, not the live attempt's reverse mappings.
+        if slot_ctx.redaction_enabled || ch.is_exempt() || skey.is_empty() {
             return None;
         }
+        // Session hits deliberately freeze prompt/placement across reloads, unlike
+        // shared hits which already check pdigest. Never freeze a privacy setting.
+        // Dynamic per-attempt WAF overrides are merged inside the sanitizer.
+        let privacy_digest = if target_channel == TargetChannel::GeminiCrag {
+            let extra = &draft.passthrough().extra_fields;
+            if extra.contains_key("gemini_inbound_policy")
+                || extra.contains_key("gemini_routing_config")
+            {
+                return None;
+            }
+            compute_policy_digest(&serde_json::json!([
+                gemini_cfg.waf_enabled,
+                gemini_cfg.prompt_normalization,
+                gemini_cfg.strip_billing_headers,
+                gemini_cfg.strip_sdk_intro,
+                gemini_cfg.strip_ctf_policy,
+                gemini_cfg.rewrite_agent_guidelines,
+                gemini_cfg.rewrite_codemode,
+                gemini_cfg.sanitize_tools_description,
+                gemini_cfg.data_url_mode,
+                gemini_cfg.min_data_url_bytes,
+                gemini_cfg.waf_custom_rules,
+            ]))
+        } else {
+            pdigest.clone()
+        };
+        let scoped_session = format!("{skey}:privacy:{privacy_digest}");
         let raw_sys = (!draft.directives().is_empty())
             .then(|| serde_json::to_value(draft.directives()).ok())
             .flatten();
@@ -2544,7 +2572,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,
-            skey,
+            &scoped_session,
             PreparePrefixRequest {
                 system_digest: sys_digest.as_deref(),
                 tools_digest: tools_digest.as_deref(),

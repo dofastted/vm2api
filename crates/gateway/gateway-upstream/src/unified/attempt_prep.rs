@@ -609,7 +609,21 @@ impl FailoverRunner {
             }
         };
 
-        // Universal Fail-Closed Native Redactor
+        // CRAG can echo retained history. Never let an old numbered token resolve
+        // against this attempt's secrets. Other channels own their replay policy.
+        let scoped_redactor = (slot_ctx.redaction_enabled
+            && matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag
+                    | TargetChannel::CcNativeShm
+                    | TargetChannel::GeminiCrag
+            ))
+        .then(|| {
+            native_redactor
+                .clone()
+                .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+        });
+        let native_redactor = scoped_redactor.as_ref().unwrap_or(native_redactor);
         if let Err(red_err) = native_redactor.sanitize(&mut draft, slot_ctx) {
             let err = CanonicalStreamError {
                 code: CompactString::const_new("redaction_failed_closed"),

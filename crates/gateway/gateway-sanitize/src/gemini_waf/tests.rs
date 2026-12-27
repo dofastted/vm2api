@@ -4508,6 +4508,61 @@ fn zero_mode_preserves_inline_image_and_matches_official_data_url_policy() {
         .unwrap();
     assert_eq!(media_count(&zero_enabled), media_count(&off_enabled));
     assert_eq!(media_count(&zero_enabled), 2);
+
+    for mode in ["keep", "omit", "attach"] {
+        for ctx in [&ctx_off, &ctx_zero] {
+            let mut draft = make_draft(true);
+            let policy =
+                json!({"gemini":{"waf_sanitizer":{"enabled":true,"text_data_url_mode":mode}}});
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&policy))
+                .sanitize(&mut draft, ctx)
+                .unwrap();
+            let kept = draft.items().iter().any(
+                |i| matches!(&i.block, FlatBlock::Text{text,..} if text.contains(&big_data_url)),
+            );
+            assert_eq!(kept, mode == "keep");
+            assert_eq!(media_count(&draft), 1 + usize::from(mode == "attach"));
+        }
+    }
+}
+
+#[test]
+fn waf_policy_selector_preserves_the_requested_scope() {
+    let intro = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts.";
+    for mode in ["off", "harness_only", "auto", "all"] {
+        for harness in [false, true] {
+            let policy =
+                json!({"gemini":{"waf_sanitizer":{"enabled":true,"strip_ctf_policy":mode}}});
+            let cfg = GeminiWafConfig::from_routing_json(&policy);
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Gemini,
+                "gemini-4-neon",
+                true,
+            ));
+            let tail = if harness {
+                "\n# Harness\nKeep content."
+            } else {
+                "\nKeep content."
+            };
+            req.directives
+                .push(SystemDirective::custom_leading(format!("{intro}{tail}")));
+            req.items.push(FlatItem::user_text(0, "Hello"));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            GeminiWafPreSanitizer::new(cfg)
+                .apply_waf_v2_three_tracks(&mut draft, &make_gemini_ctx());
+            let text = &draft.directives()[0].text;
+            assert!(text.contains("Keep content."));
+            assert_eq!(
+                text.contains("CTF challenges"),
+                mode == "off" || (!harness && mode == "harness_only")
+            );
+            assert_eq!(
+                text.contains("authorized defensive security"),
+                !harness && mode == "auto"
+            );
+        }
+    }
 }
 
 fn zero_mode_leading_system_after_waf(system: &str) -> String {

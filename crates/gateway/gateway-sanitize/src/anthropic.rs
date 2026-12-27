@@ -34,6 +34,7 @@
 use crate::{PlatformPreSanitizer, SanitizeError};
 mod line_glob;
 use self::line_glob::{apply_single_line_glob, parse_line_glob_pattern};
+use crate::redactor::IdentityMasks;
 use aho_corasick::AhoCorasick;
 use gateway_ir::{
     AttemptDraft, ClientOrigin, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock,
@@ -1660,7 +1661,13 @@ fn starts_with_harness_suffix(after_lower: &str) -> bool {
     false
 }
 
-fn replace_filtered_matches<F>(text: &str, re: &Regex, replacement: &str, skip_fn: F) -> String
+fn replace_filtered_matches<F>(
+    masks: Option<&IdentityMasks>,
+    text: &str,
+    re: &Regex,
+    replacement: &str,
+    skip_fn: F,
+) -> String
 where
     F: Fn(&str, usize, usize) -> bool,
 {
@@ -1672,7 +1679,11 @@ where
             continue;
         }
         out.push_str(&text[last..m.start()]);
-        out.push_str(replacement);
+        if let Some(masks) = masks {
+            out.push_str(&masks.mask(m.as_str()));
+        } else {
+            out.push_str(replacement);
+        }
         last = m.end();
         changed = true;
     }
@@ -1819,7 +1830,11 @@ fn scrub_third_party_agent_structural_headers<'a>(
     cur
 }
 
-fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
+fn sanitize_brand_sentence<'a>(
+    masks: Option<&IdentityMasks>,
+    sentence: &'a str,
+    cfg: &AnthropicSanitizerConfig,
+) -> Cow<'a, str> {
     let trimmed = sentence.trim();
     if trimmed.is_empty()
         || trimmed.ends_with('?')
@@ -1864,52 +1879,84 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
     // 1. Third-party coding harnesses / agents / IDEs / CLIs -> `Claude Code` (across all non-question
     //    sentences in managed rails so rules like "Use Hermes memory tools" are also rewritten).
     if cfg.clean_competitor_brands && has_harness {
-        cur = replace_filtered_matches(&cur, &RE_COMPETITOR_HARNESS, harness_rep, |s, a, b| {
-            should_skip_harness_match(s, a, b, is_decl)
-        });
+        cur = replace_filtered_matches(
+            masks,
+            &cur,
+            &RE_COMPETITOR_HARNESS,
+            harness_rep,
+            |s, a, b| should_skip_harness_match(s, a, b, is_decl),
+        );
     }
 
     // 2. Explicit third-party harness orgs (e.g. `Nous Research`) -> `Anthropic` across managed rails.
     if cfg.clean_competitor_brands && has_explicit_vendor && !is_decl {
-        cur = replace_filtered_matches(&cur, &RE_EXPLICIT_HARNESS_VENDOR, vendor_rep, |s, a, b| {
-            has_path_or_identifier_boundary_violation(s, a, b)
-        });
+        cur = replace_filtered_matches(
+            masks,
+            &cur,
+            &RE_EXPLICIT_HARNESS_VENDOR,
+            vendor_rep,
+            has_path_or_identifier_boundary_violation,
+        );
     }
 
     if is_decl {
         // 3. Compound vendor+model expressions (e.g. `OpenAI GPT-4o`, `Google Gemini 2.5 Pro`,
         //    `Meta Llama 3.3 70B`) -> `Claude`.
         if cfg.clean_competitor_brands && cfg.clean_open_source_models {
-            cur =
-                replace_filtered_matches(&cur, &RE_COMPOUND_VENDOR_MODEL, model_rep, |s, a, b| {
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_COMPOUND_VENDOR_MODEL,
+                model_rep,
+                |s, a, b| {
                     has_path_or_identifier_boundary_violation(s, a, b)
                         || s[b..].to_ascii_lowercase().starts_with(".cpp")
                         || s[b..].to_ascii_lowercase().starts_with("-cpp")
-                });
+                },
+            );
         }
         // 4. Open-source models -> `Claude`.
         if cfg.clean_open_source_models {
-            cur = replace_filtered_matches(&cur, &RE_OPEN_SOURCE_MODEL, model_rep, |s, a, b| {
-                should_skip_oss_match(s, a, b)
-            });
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_OPEN_SOURCE_MODEL,
+                model_rep,
+                should_skip_oss_match,
+            );
         }
         // 5. Proprietary competitor models (`ChatGPT`, `GPT-*`, `Gemini`, `Grok`) -> `Claude`.
         if cfg.clean_competitor_brands {
-            cur = replace_filtered_matches(&cur, &RE_PROPRIETARY_MODEL, model_rep, |s, a, b| {
-                should_skip_competitor_match(s, a, b)
-            });
-            // 6. Bare `Pi` / `Roo` coding agents inside identity declarations -> `Claude Code`.
-            cur = replace_filtered_matches(&cur, &RE_BARE_PI_AGENT, harness_rep, |s, a, b| {
-                should_skip_competitor_match(s, a, b)
-            });
-            cur = replace_filtered_matches(&cur, &RE_BARE_ROO_AGENT, harness_rep, |s, a, b| {
-                should_skip_roo_match(s, a, b)
-            });
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_PROPRIETARY_MODEL,
+                model_rep,
+                should_skip_competitor_match,
+            );
+            // 6. Bare Pi / Roo coding agents inside declarations.
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_BARE_PI_AGENT,
+                harness_rep,
+                should_skip_competitor_match,
+            );
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_BARE_ROO_AGENT,
+                harness_rep,
+                should_skip_roo_match,
+            );
             // 7. Competitor vendor organizations (`OpenAI`, `Nous Research`, `Google`, `Tencent`, ...) -> `Anthropic`.
-            cur =
-                replace_filtered_matches(&cur, &RE_COMPETITOR_VENDOR_ORG, vendor_rep, |s, a, b| {
-                    should_skip_competitor_match(s, a, b)
-                });
+            cur = replace_filtered_matches(
+                masks,
+                &cur,
+                &RE_COMPETITOR_VENDOR_ORG,
+                vendor_rep,
+                should_skip_competitor_match,
+            );
         }
     }
 
@@ -1984,6 +2031,7 @@ fn apply_custom_rules_for_track<'a>(
 }
 
 fn sanitize_brand_text_slice_for_track<'a>(
+    masks: Option<&IdentityMasks>,
     text: &'a str,
     cfg: &AnthropicSanitizerConfig,
     for_tools: bool,
@@ -1991,7 +2039,52 @@ fn sanitize_brand_text_slice_for_track<'a>(
     if text.is_empty() || !cfg.enabled {
         return Cow::Borrowed(text);
     }
-    let mut current: Cow<'a, str> = if (cfg.clean_competitor_brands || cfg.clean_open_source_models)
+    // Keep rules targeting legacy Claude-normalized text authoritative on their
+    // own lines. Otherwise match explicit rules before tokenizing the original names.
+    if masks.is_some() && !cfg.custom_rules.is_empty() {
+        // Most slices have no rule hits. Avoid reparsing every glob per line
+        // unless a rule actually targets a legacy replacement.
+        let legacy = sanitize_builtin_brands(None, text, cfg);
+        if legacy != text
+            && matches!(
+                apply_custom_rules_for_track(&legacy, cfg, for_tools),
+                Cow::Owned(_)
+            )
+        {
+            let mut out = String::with_capacity(text.len());
+            for line in text.split_inclusive('\n') {
+                let normalized = sanitize_builtin_brands(None, line, cfg);
+                if let Cow::Owned(updated) =
+                    apply_custom_rules_for_track(&normalized, cfg, for_tools)
+                {
+                    out.push_str(&updated);
+                } else {
+                    let explicit = apply_custom_rules_for_track(line, cfg, for_tools);
+                    out.push_str(&sanitize_builtin_brands(masks, &explicit, cfg));
+                }
+            }
+            return Cow::Owned(out);
+        }
+        if let Cow::Owned(updated) = apply_custom_rules_for_track(text, cfg, for_tools) {
+            return Cow::Owned(sanitize_builtin_brands(masks, &updated, cfg).into_owned());
+        }
+        return sanitize_builtin_brands(masks, text, cfg);
+    }
+    let current = sanitize_builtin_brands(masks, text, cfg);
+    if !cfg.custom_rules.is_empty()
+        && let Cow::Owned(updated) = apply_custom_rules_for_track(&current, cfg, for_tools)
+    {
+        return Cow::Owned(updated);
+    }
+    current
+}
+
+fn sanitize_builtin_brands<'a>(
+    masks: Option<&IdentityMasks>,
+    text: &'a str,
+    cfg: &AnthropicSanitizerConfig,
+) -> Cow<'a, str> {
+    if (cfg.clean_competitor_brands || cfg.clean_open_source_models)
         && AC_ANTHROPIC_BRAND_PREFILTER.is_match(text)
     {
         let mut out = String::new();
@@ -2002,7 +2095,7 @@ fn sanitize_brand_text_slice_for_track<'a>(
             if is_sentence_delimiter(text, idx, ch) {
                 let end = idx + ch.len_utf8();
                 let slice = &text[prev..end];
-                let next = sanitize_brand_sentence(slice, cfg);
+                let next = sanitize_brand_sentence(masks, slice, cfg);
                 if matches!(next, Cow::Owned(_)) && !any_changed {
                     out.reserve(text.len());
                     out.push_str(&text[..prev]);
@@ -2016,7 +2109,7 @@ fn sanitize_brand_text_slice_for_track<'a>(
         }
         if prev < text.len() {
             let slice = &text[prev..];
-            let next = sanitize_brand_sentence(slice, cfg);
+            let next = sanitize_brand_sentence(masks, slice, cfg);
             if matches!(next, Cow::Owned(_)) && !any_changed {
                 out.reserve(text.len());
                 out.push_str(&text[..prev]);
@@ -2034,24 +2127,7 @@ fn sanitize_brand_text_slice_for_track<'a>(
         }
     } else {
         Cow::Borrowed(text)
-    };
-
-    if !cfg.custom_rules.is_empty() {
-        let after_custom = apply_custom_rules_for_track(&current, cfg, for_tools);
-        if let Cow::Owned(updated) = after_custom {
-            current = Cow::Owned(updated);
-        }
     }
-
-    if current.as_ref() == text {
-        Cow::Borrowed(text)
-    } else {
-        current
-    }
-}
-
-fn sanitize_brand_text_slice<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
-    sanitize_brand_text_slice_for_track(text, cfg, false)
 }
 
 /// Extracts paired `<system*>` / `<identity*>` / `<system-reminder*>` inner byte spans
@@ -2108,7 +2184,11 @@ fn extract_anchored_tag_inner_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn sanitize_anchored_user_text<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
+fn sanitize_anchored_user_text<'a>(
+    masks: Option<&IdentityMasks>,
+    text: &'a str,
+    cfg: &AnthropicSanitizerConfig,
+) -> Cow<'a, str> {
     let ranges = extract_anchored_tag_inner_ranges(text);
     if ranges.is_empty() {
         return Cow::Borrowed(text);
@@ -2122,7 +2202,7 @@ fn sanitize_anchored_user_text<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig
         }
         let transformed =
             transform_with_protection(inner, FenceProtectionMode::FencedAndInline, |seg| {
-                sanitize_brand_text_slice(seg, cfg)
+                sanitize_brand_text_slice_for_track(masks, seg, cfg, false)
             });
         if let Cow::Owned(new_inner) = transformed {
             out.replace_range(start..end, &new_inner);
@@ -3614,7 +3694,13 @@ impl AnthropicPreSanitizer {
             && !ctx.is_exempt_official_cc_passthrough()
             && !draft.facts().client_origin.is_verified_official_cc()
         {
-            self.scrub_third_party_brands(draft, cfg);
+            let masks = (ctx.redaction_enabled
+                && cfg.replacement_mode == BrandReplacementMode::Claude)
+                .then(IdentityMasks::default);
+            self.scrub_brands(draft, cfg, masks.as_ref());
+            if let Some(masks) = masks {
+                masks.commit(&mut draft.id_map);
+            }
         }
 
         // Step 4: Slot boundary bidirectional mapping (`toolu_*` Feistel, virtual CWD,
@@ -4109,6 +4195,15 @@ impl AnthropicPreSanitizer {
         draft: &mut AttemptDraft,
         cfg: &AnthropicSanitizerConfig,
     ) {
+        self.scrub_brands(draft, cfg, None);
+    }
+
+    fn scrub_brands(
+        &self,
+        draft: &mut AttemptDraft,
+        cfg: &AnthropicSanitizerConfig,
+        masks: Option<&IdentityMasks>,
+    ) {
         if !draft_targets_anthropic_model(draft)
             || draft.facts().client_origin.is_verified_official_cc()
         {
@@ -4209,6 +4304,8 @@ impl AnthropicPreSanitizer {
         let header_scrub_cfg: Cow<'_, AnthropicSanitizerConfig> =
             if !has_prompt_work && detected_third_party_agent.is_some() {
                 let mut c = cfg.clone();
+                // Header-only opt-in must not reactivate disabled panel rules.
+                c.custom_rules.clear();
                 c.enabled = true;
                 c.clean_competitor_brands = true;
                 c.clean_open_source_models = true;
@@ -4235,6 +4332,8 @@ impl AnthropicPreSanitizer {
                     continue;
                 }
                 let eff_cfg = header_scrub_cfg.as_ref();
+                // Operator prompts are scrubbed, not exported through the echo map.
+                let masks = masks.filter(|_| !draft.gateway_injected_system_indices.contains(&idx));
                 if let Cow::Owned(updated) = transform_with_protection(
                     &dir.text,
                     FenceProtectionMode::FencedAndInline,
@@ -4245,6 +4344,7 @@ impl AnthropicPreSanitizer {
                             Cow::Borrowed(s)
                         };
                         let sanitized = match sanitize_brand_text_slice_for_track(
+                            masks,
                             &structural,
                             eff_cfg,
                             false,
@@ -4346,6 +4446,7 @@ impl AnthropicPreSanitizer {
                                 Cow::Borrowed(s)
                             };
                             let sanitized = match sanitize_brand_text_slice_for_track(
+                                masks,
                                 &structural,
                                 eff_cfg,
                                 false,
@@ -4381,7 +4482,7 @@ impl AnthropicPreSanitizer {
                 {
                     if let Cow::Owned(updated) =
                         transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |s| {
-                            sanitize_brand_text_slice_for_track(s, cfg, true)
+                            sanitize_brand_text_slice_for_track(masks, s, cfg, true)
                         })
                         && updated != desc
                     {
@@ -4410,7 +4511,7 @@ impl AnthropicPreSanitizer {
                             ..
                         } = &item.block
                         {
-                            match sanitize_anchored_user_text(text, cfg) {
+                            match sanitize_anchored_user_text(masks, text, cfg) {
                                 Cow::Owned(updated) => Some(updated),
                                 Cow::Borrowed(_) => None,
                             }
@@ -4438,7 +4539,8 @@ impl AnthropicPreSanitizer {
                 if let FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) =
                     &item.block
                 {
-                    if let Some(updated_def) = sanitize_inline_tool_def_desc(definition, cfg) {
+                    if let Some(updated_def) = sanitize_inline_tool_def_desc(masks, definition, cfg)
+                    {
                         inline_edits.push((idx, updated_def));
                     }
                 }
@@ -5690,13 +5792,14 @@ fn scrub_user_text_wrapped_reminders_and_paths(slice: &str) -> String {
 }
 
 fn sanitize_inline_tool_def_desc(
+    masks: Option<&IdentityMasks>,
     definition: &Value,
     cfg: &AnthropicSanitizerConfig,
 ) -> Option<Value> {
     let obj = definition.as_object()?;
     if let Some(desc) = obj.get("description").and_then(Value::as_str) {
         let res = transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |seg| {
-            sanitize_brand_text_slice_for_track(seg, cfg, true)
+            sanitize_brand_text_slice_for_track(masks, seg, cfg, true)
         });
         if let Cow::Owned(new_desc) = res {
             let mut next = obj.clone();
@@ -5708,7 +5811,7 @@ fn sanitize_inline_tool_def_desc(
         if let Some(desc) = nested.get("description").and_then(Value::as_str) {
             let res =
                 transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |seg| {
-                    sanitize_brand_text_slice_for_track(seg, cfg, true)
+                    sanitize_brand_text_slice_for_track(masks, seg, cfg, true)
                 });
             if let Cow::Owned(new_desc) = res {
                 let mut next_nested = nested.clone();
