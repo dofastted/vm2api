@@ -4805,6 +4805,12 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
             if truncate_first && attempt == 0 {
                 assert!(text.contains("partial"));
                 assert!(!text.contains("response.completed"));
+                assert_eq!(
+                    text.matches("event: response.failed\n").count(),
+                    1,
+                    "{text}"
+                );
+                assert!(text.contains(r#""code":"server_error""#), "{text}");
             } else {
                 assert!(text.contains("response.completed"));
             }
