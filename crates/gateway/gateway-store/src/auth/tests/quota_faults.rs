@@ -21,6 +21,8 @@ enum Cut {
 struct Fault {
     armed: parking_lot::Mutex<Option<(&'static str, Cut)>>,
     fired: AtomicUsize,
+    /// Every connection closes at its next use, and new ones at once.
+    down: AtomicBool,
 }
 
 impl Fault {
@@ -74,6 +76,9 @@ async fn forward(
     target: (String, u16),
     fault: &Fault,
 ) -> std::io::Result<()> {
+    if fault.down.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let mut server = TcpStream::connect(target).await?;
     let (mut up, mut down) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
     let mut frames = Vec::new();
@@ -85,6 +90,7 @@ async fn forward(
                 let sent = &up[..n?];
                 if sent.is_empty()
                     || broken
+                    || fault.down.load(Ordering::SeqCst)
                     || (sent.ends_with(b"COMMIT\0") && fault.fire(&tags, Cut::Unsent))
                 {
                     return Ok(());
@@ -360,6 +366,134 @@ async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
         assert_eq!(ledger(&pg).await, [1, 1, 42, 1, 0, 0], "{tag} {cut:?}");
         pg.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn unknown_commit_of_a_shared_batch_charges_every_key_exactly_once() {
+    for (tag, cut, charged) in [
+        ("UPDATE 2", Cut::Unacknowledged, 0),
+        ("DELETE 2", Cut::Unsent, 0),
+        ("DELETE 2", Cut::Unacknowledged, 1),
+    ] {
+        let Some(pg) = fixture().await else { return };
+        set_quota(&pg, 1).await;
+        let (url, fault) = relay(&pg).await;
+        let auth = gateway(&url);
+        let first = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+        let other = auth
+            .reserve_request_quota("other", "b")
+            .await
+            .unwrap()
+            .unwrap();
+        let second = BillingDelta {
+            api_key_id: "other".into(),
+            ..usage()
+        };
+        // The second key joins the batch which the first one starts.
+        assert!(other.stage_billing_overlay(&second));
+        fault.arm(tag, cut);
+        assert!(first.record_billing_delta(usage()).await.is_err());
+        assert_eq!(fault.fired(), 1, "{tag} {cut:?}");
+        let totals = || async {
+            let row = pg
+                .pool
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT sum(requests)::bigint,min(requests)::bigint,sum(tokens_in)::bigint,
+                     (SELECT count(*) FROM billing_applied_ops),
+                     (SELECT count(*) FROM request_quota_holds) FROM api_keys",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (0..5).map(|i| row.get::<_, i64>(i)).collect::<Vec<_>>()
+        };
+        let n = 2 * charged;
+        assert_eq!(
+            totals().await,
+            [n, charged, 42 * n, n, 2 - n],
+            "{tag} {cut:?}"
+        );
+        // Unknown is not success, and the same ids settle it either way.
+        let (a, b) = tokio::join!(
+            first.record_billing_delta_with_stage(usage(), true),
+            other.record_billing_delta_with_stage(second, true)
+        );
+        a.unwrap();
+        b.unwrap();
+        for held in [&first, &other] {
+            let outcome = *held.settlement_receipt().unwrap().borrow();
+            assert_eq!(outcome, SettlementOutcome::Applied);
+        }
+        assert_eq!(totals().await, [2, 1, 84, 2, 0], "{tag} {cut:?}");
+        pg.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn database_outage_isolates_no_key_and_charges_once_after_it() {
+    use crate::auth::pg::CommitError;
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let mut held = Vec::new();
+    for key in ["k", "other"] {
+        let hold = auth.reserve_request_quota(key, "a").await.unwrap().unwrap();
+        let delta = BillingDelta {
+            api_key_id: key.into(),
+            ..usage()
+        };
+        assert!(hold.stage_billing_overlay(&delta));
+        held.push((hold, delta));
+    }
+    fault.down.store(true, Ordering::SeqCst);
+    // More failures in a row than it takes to suspect one operation.
+    for _ in 0..3 {
+        for (hold, delta) in &held {
+            let call = hold.record_billing_delta_with_stage(delta.clone(), true);
+            assert!(call.await.is_err());
+        }
+        assert!(auth.flush_pending_billing(64).await.is_err());
+    }
+    assert!(auth.settlements.isolated.lock().is_empty());
+    assert_eq!(ledger(&pg).await[..4], [0, 0, 0, 0]);
+    fault.down.store(false, Ordering::SeqCst);
+    auth.drain_billing_with_timeout(Duration::from_secs(10))
+        .await
+        .unwrap();
+    let db = pg.pool.get().await.unwrap();
+    let row = db
+        .query_one(
+            "SELECT sum(requests)::bigint,min(requests)::bigint,sum(tokens_in)::bigint,
+             (SELECT count(*) FROM billing_applied_ops),
+             (SELECT count(*) FROM request_quota_holds) FROM api_keys",
+            &[],
+        )
+        .await
+        .unwrap();
+    let totals: [i64; 5] = std::array::from_fn(|i| row.get(i));
+    assert_eq!(totals, [2, 1, 84, 2, 0]);
+    assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
+
+    // Errors which PG reports, but which no single operation can cause.
+    for code in [
+        "08006", "25006", "40001", "40P01", "53200", "57P01", "58030",
+    ] {
+        let raised = db
+            .batch_execute(&format!(
+                "DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE='{code}'; END $$"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(raised.code().unwrap().code(), code);
+        let class = CommitError::from(raised);
+        assert!(matches!(class, CommitError::Retry(_)), "{code} {class:?}");
+    }
+    drop(db);
+    pg.cleanup().await;
 }
 
 const PEER: &str = "VM2_TEST_HOT_KEY_PEER_PORT";

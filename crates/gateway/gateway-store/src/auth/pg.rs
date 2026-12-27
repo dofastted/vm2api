@@ -3,7 +3,7 @@ use crate::error::StoreError;
 use crate::models::{ApiKeyAuthRecord, KeyMode, WindowQuotaState};
 use compact_str::CompactString;
 use scheduler_proto::PoolId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct AppliedBillingBatch {
@@ -722,10 +722,11 @@ pub(super) async fn ensure_billing_ops_table_pg(
     Ok(())
 }
 
-// The client is absent while a commit is running or after it failed. Only a
-// confirmed commit puts it back, so an unproven client is never passed on.
+// Unproven while a commit is running or after it failed. Only a confirmed
+// commit proves the client again, so an unproven one is never passed on.
 pub(super) struct BillingCheckout {
     client: Option<deadpool_postgres::Client>,
+    proven: bool,
     waited: std::time::Duration,
     writer: Option<std::sync::Arc<super::request_quota::Lane>>,
 }
@@ -747,9 +748,26 @@ impl BillingCheckout {
         };
         Ok(Self {
             client: Some(client),
+            proven: true,
             waited: start.elapsed(),
             writer: writer.filter(|_| !donated),
         })
+    }
+
+    // The journal and the accounting transaction share one client in turn.
+    fn begin(&mut self) -> Result<&mut deadpool_postgres::Client, CommitError> {
+        self.proven = false;
+        self.client.as_mut().ok_or_else(|| {
+            CommitError::Retry(StoreError::Database("billing checkout already used".into()))
+        })
+    }
+
+    /// After a cancelled commit PG may still be busy with it. Close the
+    /// connection instead of handing it to the next borrower.
+    pub(super) fn discard(self) {
+        if let Some(client) = self.client {
+            drop(deadpool_postgres::Object::take(client));
+        }
     }
 
     /// Read the committed keys on the client which committed them, then hand
@@ -760,7 +778,8 @@ impl BillingCheckout {
         pool: &deadpool_postgres::Pool,
         key_ids: &[String],
     ) -> AppliedBillingBatch {
-        let Some(client) = self.client.take().filter(|c| !c.is_closed()) else {
+        let usable = self.client.take().filter(|c| self.proven && !c.is_closed());
+        let Some(client) = usable else {
             return refresh_api_keys_pg(pool, key_ids).await;
         };
         let applied = refresh_with_client(&client, key_ids).await;
@@ -776,12 +795,162 @@ impl BillingCheckout {
 
     /// Offer the client to a same-key waiter, or return it to the pool.
     pub(super) fn release(mut self) {
+        if !self.proven {
+            return;
+        }
         if let (Some(client), Some(writer)) = (self.client.take(), self.writer.take()) {
             writer.offer_committed(client);
         }
     }
 }
 
+/// Why nothing of a batch was charged.
+#[derive(Debug)]
+pub(super) enum CommitError {
+    /// PG named a data or constraint problem and rolled back. One operation
+    /// may be the cause for all of them, so the batch can be halved.
+    Refused(StoreError),
+    /// A lock or statement timeout, rolled back. Somebody else holds a key, so
+    /// halving helps only between keys.
+    Busy(StoreError),
+    /// These operations, or their stored evidence, can never be charged as they
+    /// are. The rest of the batch is fine without them.
+    Invalid(Vec<String>),
+    /// Any other error PG named, with its SQLSTATE, and rolled back. It may pass
+    /// by itself. If it stays the same, treat it as `Refused`.
+    Reported(String, StoreError),
+    /// No connection, a deadlock, an unknown COMMIT, or a server which is
+    /// closing or out of resources. No operation is at fault: repeat the same ids.
+    Retry(StoreError),
+}
+
+impl From<tokio_postgres::Error> for CommitError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        let state = err.code().map(|code| code.code().to_owned());
+        let err = StoreError::Database(err.to_string());
+        let Some(code) = state else {
+            return Self::Retry(err);
+        };
+        match (code.as_str(), code.get(..2).unwrap_or_default()) {
+            ("55P03" | "57014", _) => Self::Busy(err),
+            (_, "22" | "23") => Self::Refused(err),
+            // 25006: a read-only server, as after a failover.
+            ("25006", _) | (_, "08" | "40" | "53" | "57" | "58") => Self::Retry(err),
+            _ => Self::Reported(code, err),
+        }
+    }
+}
+
+impl From<CommitError> for StoreError {
+    fn from(err: CommitError) -> Self {
+        match err {
+            CommitError::Refused(err)
+            | CommitError::Busy(err)
+            | CommitError::Reported(_, err)
+            | CommitError::Retry(err) => err,
+            CommitError::Invalid(ops) => {
+                Self::Database(format!("invalid billing operations: {ops:?}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Committed {
+    pub(super) keys: Vec<String>,
+    /// Reserved operations with neither a usable hold nor a ledger entry.
+    pub(super) unresolved: Vec<String>,
+}
+
+/// Checked before an operation may share a batch, and again on stored evidence.
+pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool {
+    !delta.key_id.is_empty()
+        && !delta.key_id.contains('\0')
+        && !op.contains('\0')
+        && delta.cost_usd.is_finite()
+        && (!op.starts_with("req:") || (delta.requests == 1 && delta.quota_requests_used == 1))
+}
+
+/// Commit terminal evidence on its own and return every operation whose hold
+/// carries evidence. A failed accounting transaction must not erase its own
+/// replay source, and concurrent replays cannot replace it.
+pub(super) async fn journal_billing_ops_pg(
+    ops: &[(String, AccumulatedBillingDelta)],
+    checkout: &mut BillingCheckout,
+) -> Result<HashSet<String>, CommitError> {
+    let invalid: Vec<String> = ops
+        .iter()
+        .filter(|(op, delta)| !delta.is_empty() && !valid_operation(op, delta))
+        .map(|(op, _)| op.clone())
+        .collect();
+    if !invalid.is_empty() {
+        return Err(CommitError::Invalid(invalid));
+    }
+    let mut reserved: BTreeMap<&str, &AccumulatedBillingDelta> = BTreeMap::new();
+    for (op, delta) in ops {
+        if op.starts_with("req:") && !delta.is_empty() {
+            reserved.entry(op).or_insert(delta);
+        }
+    }
+    if reserved.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut op_ids = Vec::with_capacity(reserved.len());
+    let mut key_ids = Vec::with_capacity(reserved.len());
+    let mut payloads = Vec::with_capacity(reserved.len());
+    for (op, delta) in reserved {
+        op_ids.push(op);
+        key_ids.push(delta.key_id.as_str());
+        payloads.push(
+            serde_json::to_string(delta).map_err(|e| CommitError::Retry(StoreError::Serde(e)))?,
+        );
+    }
+    let journal = checkout.begin()?.transaction().await?;
+    let setup = journal.batch_execute(
+        "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
+         SET LOCAL statement_timeout='3s'",
+    );
+    let write = async {
+        // Holds are always locked in op_id order, here and in the accounting.
+        let stmt = journal
+            .prepare_cached(
+                "WITH due AS MATERIALIZED (
+                    SELECT h.op_id,o.payload FROM request_quota_holds h
+                    JOIN unnest($1::text[],$2::text[],$3::text[]) AS o(op_id,key_id,payload)
+                      ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                    WHERE h.prepare_until IS NULL AND h.terminal_delta IS NULL
+                    ORDER BY h.op_id FOR UPDATE OF h
+                 ) UPDATE request_quota_holds h SET terminal_delta=due.payload,
+                     recover_after=clock_timestamp()+interval '5 seconds'
+                   FROM due WHERE h.op_id=due.op_id",
+            )
+            .await?;
+        // Evidence from an earlier attempt with an unknown COMMIT counts too.
+        let recorded = journal
+            .prepare_cached(
+                "SELECT h.op_id FROM request_quota_holds h
+                 JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                   ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                 WHERE h.terminal_delta IS NOT NULL",
+            )
+            .await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
+        let held: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids];
+        let (_, rows) = tokio::try_join!(
+            biased;
+            journal.execute(&stmt, params),
+            journal.query(&recorded, held)
+        )?;
+        Ok::<_, tokio_postgres::Error>(rows)
+    };
+    let (_, rows) = tokio::try_join!(biased; setup, write)?;
+    journal.commit().await?;
+    checkout.proven = true;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+}
+
+/// Consume the journaled holds, write the ledger and debit the keys in one
+/// transaction. [`journal_billing_ops_pg`] must have committed before.
 pub(super) async fn commit_billing_ops_pg(
     pool: &deadpool_postgres::Pool,
     ops: &[(String, AccumulatedBillingDelta)],
@@ -789,10 +958,7 @@ pub(super) async fn commit_billing_ops_pg(
     strong_commit: bool,
     table_ready: &AtomicBool,
     checkout: Option<&mut BillingCheckout>,
-) -> Result<Vec<String>, StoreError> {
-    if ops.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> Result<Committed, CommitError> {
     // Deduplicate by op_id in sorted order so each op_id appears at most once in `incoming`
     // and `billing_applied_ops` row locks are acquired deterministically.
     let mut deduped: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
@@ -805,117 +971,112 @@ pub(super) async fn commit_billing_ops_pg(
             .or_insert_with(|| entry.clone());
     }
     if deduped.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Committed::default());
     }
 
     // A release racing settlement must have one winner. Consume only the exact
     // (op, key) pairs still held, in the same transaction as the op ledger,
     // usage counters and money. A replay after release cannot debit the key.
-    let mut reserved_ops = Vec::new();
-    let mut reserved_keys = Vec::new();
-    let mut payloads = Vec::new();
-    for (op, delta) in &deduped {
-        if op.starts_with("req:") {
-            if delta.requests != 1 || delta.quota_requests_used != 1 {
-                return Err(StoreError::Database("invalid request hold delta".into()));
-            }
-            reserved_ops.push(op.clone());
-            reserved_keys.push(delta.key_id.clone());
-            payloads.push(
-                serde_json::to_string(delta)
-                    .map_err(|e| StoreError::Database(format!("encode terminal billing: {e}")))?,
-            );
-        }
-    }
+    let (reserved_ops, reserved_keys): (Vec<String>, Vec<String>) = deduped
+        .iter()
+        .filter(|(op, _)| op.starts_with("req:"))
+        .map(|(op, delta)| (op.clone(), delta.key_id.clone()))
+        .unzip();
     let mut own = None;
     let checkout = match checkout {
         Some(checkout) => checkout,
-        None => own.insert(BillingCheckout::get(pool, None).await?),
+        None => own.insert(
+            BillingCheckout::get(pool, None)
+                .await
+                .map_err(CommitError::Retry)?,
+        ),
     };
     let waited = checkout.waited;
-    let mut client = checkout
-        .client
-        .take()
-        .ok_or_else(|| StoreError::Database("billing checkout already used".into()))?;
-    ensure_billing_ops_table_pg(&client, table_ready).await?;
+    let client = checkout.begin()?;
+    ensure_billing_ops_table_pg(client, table_ready)
+        .await
+        .map_err(CommitError::Retry)?;
 
     tracing::debug!(target:"gateway_dispatch::settlement_pool", wait_us=waited.as_micros() as u64, size=deduped.len());
-    if !reserved_ops.is_empty() {
-        // Commit evidence separately: a failed accounting transaction must not
-        // erase its own replay source. Concurrent replays cannot replace it.
-        let journal = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let setup = journal
-            .batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
-        let write = async {
-            let stmt = journal
-                .prepare_cached(
-                    "UPDATE request_quota_holds h SET terminal_delta=o.payload,
-                    recover_after=clock_timestamp()+interval '5 seconds'
-             FROM unnest($1::text[],$2::text[],$3::text[]) AS o(op_id,key_id,payload)
-             WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.prepare_until IS NULL
-               AND h.terminal_delta IS NULL",
-                )
-                .await?;
-            journal
-                .execute(&stmt, &[&reserved_ops, &reserved_keys, &payloads])
-                .await
-        };
-        tokio::try_join!(biased; setup, write).map_err(|e| StoreError::Database(e.to_string()))?;
-        journal
-            .commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-    }
-    let mut transaction = if strong_commit || !reserved_ops.is_empty() {
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        Some(tx)
+    let tx = client.transaction().await?;
+    // One locked key must not hold up a whole batch for long.
+    let setup = tx.batch_execute(if strong_commit || !reserved_ops.is_empty() {
+        "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
+         SET LOCAL statement_timeout='3s'"
     } else {
-        None
-    };
-    // Prepare the accounting statement before locking any terminal rows.
+        "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='3s'"
+    });
+    // Prepare the accounting statements before locking any terminal rows.
     // Keep the journal's separate synchronous commit as the replay boundary.
-    let mut apply = None;
-    if let Some(tx) = &transaction {
-        let setup = tx.batch_execute("SET LOCAL synchronous_commit = on");
-        let prepare = tx.prepare_cached(APPLY_BILLING_OPS_PG_SQL);
-        let consume = async {
-            if reserved_ops.is_empty() {
-                return Ok(Vec::new());
-            }
-            let stmt = tx.prepare_cached("DELETE FROM request_quota_holds h
-                 USING unnest($1::text[], $2::text[]) AS o(op_id,key_id)
-                 WHERE h.op_id=o.op_id AND h.api_key_id=o.key_id AND h.terminal_delta IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM api_keys k WHERE k.id=h.api_key_id AND k.deleted_at IS NULL)
-                 RETURNING h.op_id,h.terminal_delta").await?;
-            tx.query(&stmt, &[&reserved_ops, &reserved_keys]).await
-        };
-        let (_, stmt, consumed) = tokio::try_join!(biased; setup, prepare, consume)
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        apply = Some(stmt);
-        let mut accepted = std::collections::HashSet::new();
-        for row in consumed {
-            let op: String = row.get(0);
-            let durable: AccumulatedBillingDelta = serde_json::from_str(row.get(1))
-                .map_err(|_| StoreError::Database("invalid terminal billing journal".into()))?;
-            if durable.requests != 1
-                || durable.quota_requests_used != 1
-                || durable.key_id != deduped[&op].key_id
-            {
-                return Err(StoreError::Database(
-                    "terminal billing identity mismatch".into(),
-                ));
-            }
-            accepted.insert(op.clone());
-            deduped.insert(op, durable);
+    let prepare = tx.prepare_cached(APPLY_BILLING_OPS_PG_SQL);
+    // The accounting UPDATE itself guarantees no lock order.
+    let lock = tx.prepare_cached(
+        "SELECT 1 FROM api_keys WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
+    );
+    let consume = async {
+        if reserved_ops.is_empty() {
+            return Ok(Vec::new());
         }
-        deduped.retain(|op, _| !op.starts_with("req:") || accepted.contains(op));
+        let stmt = tx
+            .prepare_cached(
+                "WITH due AS MATERIALIZED (
+                    SELECT h.op_id FROM request_quota_holds h
+                    JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                      ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                    WHERE h.terminal_delta IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM api_keys k WHERE k.id=h.api_key_id AND k.deleted_at IS NULL)
+                    ORDER BY h.op_id FOR UPDATE OF h
+                 ) DELETE FROM request_quota_holds h USING due WHERE h.op_id=due.op_id
+                   RETURNING h.op_id,h.terminal_delta",
+            )
+            .await?;
+        tx.query(&stmt, &[&reserved_ops, &reserved_keys]).await
+    };
+    let (_, apply, lock, consumed) = tokio::try_join!(biased; setup, prepare, lock, consume)?;
+    let mut unresolved = Vec::new();
+    let mut accepted = HashSet::new();
+    let mut invalid = Vec::new();
+    for row in consumed {
+        let op: String = row.get(0);
+        let durable = serde_json::from_str::<AccumulatedBillingDelta>(row.get(1))
+            .ok()
+            .filter(|d| valid_operation(&op, d) && d.key_id == deduped[&op].key_id);
+        match durable {
+            Some(durable) => {
+                accepted.insert(op.clone());
+                deduped.insert(op, durable);
+            }
+            None => invalid.push(op),
+        }
     }
+    if !invalid.is_empty() {
+        // Rolls back. The bad evidence stays with its hold for inspection.
+        return Err(CommitError::Invalid(invalid));
+    }
+    if accepted.len() < reserved_ops.len() {
+        // Another settlement deletes the hold and writes the ledger in one
+        // commit. The DELETE above waited for it, so this later snapshot
+        // tells a duplicate from an operation which was never charged.
+        let stmt = tx
+            .prepare_cached(
+                "SELECT a.op_id FROM billing_applied_ops a
+                 JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                   ON a.op_id=o.op_id AND a.api_key_id=o.key_id",
+            )
+            .await?;
+        let charged: HashSet<String> = tx
+            .query(&stmt, &[&reserved_ops, &reserved_keys])
+            .await?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        unresolved = reserved_ops
+            .iter()
+            .filter(|op| !accepted.contains(*op) && !charged.contains(*op))
+            .cloned()
+            .collect();
+    }
+    deduped.retain(|op, _| !op.starts_with("req:") || accepted.contains(op));
 
     let n = deduped.len();
     let mut op_ids = Vec::with_capacity(n);
@@ -945,67 +1106,50 @@ pub(super) async fn commit_billing_ops_pg(
                 .unwrap_or_else(|| now_iso_str.to_string()),
         );
     }
+    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+        &now_iso_str,
+        &op_ids,
+        &ids,
+        &requests,
+        &quota_requests_used,
+        &tokens_in,
+        &tokens_out,
+        &cache_read_tokens,
+        &cache_creation_tokens,
+        &costs,
+        &last_used_ats,
+    ];
 
-    let rows = if let Some(tx) = transaction.take() {
-        let stmt = apply.ok_or_else(|| StoreError::Database("missing billing statement".into()))?;
-        let started = std::time::Instant::now();
-        let rows = tx
-            .query(
-                &stmt,
-                &[
-                    &now_iso_str,
-                    &op_ids,
-                    &ids,
-                    &requests,
-                    &quota_requests_used,
-                    &tokens_in,
-                    &tokens_out,
-                    &cache_read_tokens,
-                    &cache_creation_tokens,
-                    &costs,
-                    &last_used_ats,
-                ],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let updated = std::time::Instant::now();
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        tracing::debug!(target:"gateway_dispatch::settlement_pg", update_us=(updated-started).as_micros() as u64,commit_us=updated.elapsed().as_micros() as u64);
-        drop(transaction);
-        rows
-    } else {
-        drop(transaction);
-        let stmt = client
-            .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        client
-            .query(
-                &stmt,
-                &[
-                    &now_iso_str,
-                    &op_ids,
-                    &ids,
-                    &requests,
-                    &quota_requests_used,
-                    &tokens_in,
-                    &tokens_out,
-                    &cache_read_tokens,
-                    &cache_creation_tokens,
-                    &costs,
-                    &last_used_ats,
-                ],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?
+    // Sent together: the accounting snapshot still follows the row locks.
+    let started = std::time::Instant::now();
+    let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
+    let (_, rows) = tokio::try_join!(biased; tx.query(&lock, keys), tx.query(&apply, params))?;
+    let updated = std::time::Instant::now();
+    let debited: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
+    let unpaid: Vec<String> = {
+        let known: HashSet<&str> = debited.iter().map(String::as_str).collect();
+        op_ids
+            .iter()
+            .zip(&ids)
+            .filter(|(op, key)| accepted.contains(*op) && !known.contains(key.as_str()))
+            .map(|(op, _)| op.clone())
+            .collect()
     };
+    if !unpaid.is_empty() {
+        // Rolls back. A consumed hold without a debit would lose the charge.
+        tracing::error!(?unpaid, "consumed holds did not debit their keys");
+        return Err(CommitError::Invalid(unpaid));
+    }
+    tx.commit().await?;
+    tracing::debug!(target:"gateway_dispatch::settlement_pg", update_us=(updated-started).as_micros() as u64,commit_us=updated.elapsed().as_micros() as u64);
 
     // Only a confirmed accounting commit may service the key refresh and a
     // same-key waiter. An ambiguous commit or the journal alone never does.
-    checkout.client = Some(client);
-    Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    checkout.proven = true;
+    Ok(Committed {
+        keys: debited,
+        unresolved,
+    })
 }
 
 pub(super) async fn refresh_api_keys_pg(

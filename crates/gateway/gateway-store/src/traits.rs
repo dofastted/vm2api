@@ -27,6 +27,13 @@ pub trait AuthStore: Send + Sync {
         key.needs_request_hold()
     }
 
+    /// The outcome of this handle's own reserved request, for as long as it is billed.
+    fn settlement_receipt(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<crate::auth::SettlementOutcome>> {
+        None
+    }
+
     fn has_request_reservation(&self) -> bool {
         false
     }
