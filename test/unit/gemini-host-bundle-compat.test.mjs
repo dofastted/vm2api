@@ -14,7 +14,7 @@ const PAYLOAD = 'deploy/payload.json'
 
 // The bundle content as of release `latestChange`.
 const RECORDED = {
-  latestChange: '2.0.276',
+  latestChange: '2.0.277',
   digests: {
     'config/capacity-defaults.json': '97bc72e36c5ab6b9b39265f141dbbccfceec57dfca69fc6ae35806f150225ab2',
     'deploy/gemini-host.service.example': 'dee23b2fa1d21ff6b9f9aa313e0e31d0d05efb5c270e1874b4241bbb689d0ac9',
@@ -22,7 +22,7 @@ const RECORDED = {
     'deploy/payload.json': '3773cb7762aa29ce024f2e059ddba6ec37e0c6b492cda34ad4f9dc85468c7631',
     'scripts/fetch-default-gemini.py': '3de02ee4eec72fb78c09b6b2bd772e924ae5b3c8ea5dc754a6001cba252858cc',
     'scripts/gemini-host-egress.sh': 'a25938a104b3769b57ba4ba8785ac5998d080a6e4083974e0527f49a60d723a2',
-    'scripts/gemini-host.py': '8a19fe012838e2b80ee5bc9122ee7c603bbf4b3dd7ce85a1de42a8b8e538d73d',
+    'scripts/gemini-host.py': '6bea21a5fe9ac6afb4f4ffb0b78c4d41ac1302d54fdd85e65693df7d17260d76',
     'scripts/gemini-maintenance.py': '308f3cf54518ca626b29f5a4999fd7ba7578f0775a569e69ffb7355eeb4adb3f',
     'scripts/gemini_agy_patch.py': 'a248a7a826a5298609066ee8f7db2f8b0b19766fd9c9d789045f10ef19ca9399',
     'scripts/gemini_host_account.py': '89c552c29e16e0ae0955aa6deaf0684ff1e5f79f06c14d6ac625ca646034a98c',

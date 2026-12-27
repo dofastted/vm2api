@@ -12,10 +12,12 @@ reaches the persisted state or the view.
 import hashlib
 import json
 import os
+import signal
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -1479,7 +1481,249 @@ def test_refresh_account_flushes_save_outside_host_lock():
         host.close()
 
 
+class StateWrites:
+    """Counts environments.json writes of one host; `failing` makes them hit a full disk."""
+
+    def __init__(self, host):
+        self.host = host
+        self.count = 0
+        self.lock_held = []
+        self.failing = False
+        self.real = host_mod.private_json
+
+    def __call__(self, target, contents):
+        if target == self.host.state_file:
+            self.count += 1
+            self.lock_held.append(self.host.lock._is_owned())
+            if self.failing:
+                raise OSError(28, "No space left on device")
+        return self.real(target, contents)
+
+    def saved(self):
+        return json.loads(self.host.state_file.read_bytes())
+
+
+@contextmanager
+def probed_host():
+    """A host whose usage probes answer at once with probe.pct, on a clock the test moves."""
+    record = env_record(
+        ENV_ID, 0, call_models=["gemini-3-flash"],
+        account={"state": "ok", "models": [], "expires_at": "2100-01-01T00:00:00.000Z"},
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="gh-", dir="/tmp") as tmp,
+        patch.object(host_mod, "check_root_owned"),
+    ):
+        host = make_host(Path(tmp), {ENV_ID: record})
+        clock = SimpleNamespace(now=0.0)
+        host._state_clock = lambda: clock.now
+        host._remember_runtime_proxy(host.environments[ENV_ID], PROXY)
+        clock.now = 1000.0
+        writes = StateWrites(host)
+
+        def probe(pct, *, error=None):
+            result = {"state": "completed", "parsed": {"groups": [{"id": "g", "pct": pct}]}}
+            if error:
+                result = {"state": "failed", "error": {"code": error}}
+            run = SimpleNamespace(poll=lambda: result, close=lambda: None)
+            with patch.object(host, "_start_usage_probe_run", return_value=run):
+                try:
+                    host.request("usage-probe", {"id": ENV_ID, "proxy_url": PROXY})
+                except host_mod.Failure as failure:
+                    assert failure.code == error
+                else:
+                    assert error is None
+
+        def check_account(**fields):
+            account = {"state": "ok", "checked_at": host_mod.now(), "models": [],
+                       "expires_at": "2100-01-01T00:00:00.000Z", **fields}
+            with (
+                patch.object(host_mod, "read_account", return_value=account),
+                patch.object(host, "_profile_token_state", return_value=(False, False)),
+            ):
+                host.refresh_account(host.environments[ENV_ID], PROXY, auto_pull_models=False)
+
+        with (
+            patch.object(host_mod, "private_json", side_effect=writes),
+            patch.object(host, "operation_account", return_value=(0, None, None)),
+            patch.object(host, "_sync_profile_token", return_value=True),
+            patch.object(host, "_sync_live_runtime_token"),
+            patch.object(host, "_profile_expiry_iso", return_value="2100-01-01T00:00:00.000Z"),
+        ):
+            yield SimpleNamespace(
+                host=host, writes=writes, clock=clock, probe=probe, check_account=check_account
+            )
+
+
+def saved_pct(writes):
+    return writes.saved()[ENV_ID]["account"]["usage_groups"][0]["pct"]
+
+
+def test_probe_readings_share_one_state_write_per_interval():
+    with probed_host() as f:
+        f.probe(1)
+        assert (f.writes.count, saved_pct(f.writes)) == (1, 1), "an idle host writes at once"
+        f.check_account()
+        assert f.writes.count == 1, "an account check with new readings only"
+        for pct in range(2, 20):
+            f.clock.now += 0.2
+            f.probe(pct)
+            f.probe(pct, error="gemini_location_unsupported")
+        f.host._flush_deferred_state()
+        assert (f.writes.count, saved_pct(f.writes)) == (1, 1)
+
+        f.clock.now = 1005.0
+        f.host._flush_deferred_state()
+        assert f.writes.count == 2
+        assert f.writes.saved() == f.host.environments
+        account = f.writes.saved()[ENV_ID]["account"]
+        assert account["usage_groups"][0]["pct"] == 19
+        assert account["usage_probe_error"]["code"] == "gemini_location_unsupported"
+        assert f.writes.lock_held[-1] is False, "the catch-up fsync ran under host.lock"
+
+        f.clock.now += 60
+        f.host._flush_deferred_state()
+        assert f.writes.count == 2, "nothing was waiting"
+        f.host.close()
+        assert f.writes.count == 2
+
+
+def test_strong_changes_are_written_at_once_and_carry_waiting_readings():
+    with probed_host() as f:
+        env = f.host.environments[ENV_ID]
+        f.probe(1)
+        f.probe(2)
+        assert (f.writes.count, saved_pct(f.writes)) == (1, 1)
+        f.host.save_environment(env, {**env, "max_concurrency": 3})
+        assert (f.writes.count, saved_pct(f.writes)) == (2, 2)
+        assert f.writes.saved()[ENV_ID]["max_concurrency"] == 3
+
+        f.check_account(plan="Pro")
+        assert (f.writes.count, f.writes.saved()[ENV_ID]["account"]["plan"]) == (3, "Pro")
+        f.check_account(plan="Pro", state="reauth_required")
+        assert f.writes.count == 4
+        assert f.writes.saved()[ENV_ID]["account"]["state"] == "reauth_required"
+        with patch.object(f.host, "_profile_expiry_iso", return_value="2100-02-02T00:00:00.000Z"):
+            f.probe(3)
+            assert f.writes.count == 5, "a rotated token's expiry"
+            assert f.writes.saved()[ENV_ID]["account"]["expires_at"].startswith("2100-02-02")
+            env["account"].pop("state")
+            f.probe(4)
+        assert (f.writes.count, f.writes.saved()[ENV_ID]["account"]["state"]) == (6, "ok")
+
+        # Everything that waited was carried along.
+        f.clock.now += 60
+        f.host._flush_deferred_state()
+        assert f.writes.count == 6
+        f.host.close()
+
+
+def test_close_writes_waiting_readings_even_when_a_child_does_not_stop():
+    with probed_host() as f:
+        f.probe(1)
+        f.probe(2)
+        assert saved_pct(f.writes) == 1
+
+        def stuck():
+            raise OSError("child does not stop")
+
+        f.host.native_sessions[ENV_ID] = SimpleNamespace(close=stuck)
+        try:
+            f.host.close()
+        except RuntimeError as error:
+            assert str(error) == "Gemini child cleanup failed"
+        else:
+            raise AssertionError("the failed child cleanup must still be reported")
+        assert saved_pct(f.writes) == 2
+
+
+def test_failed_immediate_account_write_is_made_up_for_by_cleanup():
+    with probed_host() as f:
+        f.probe(1)
+        f.writes.failing = True
+        try:
+            f.check_account(plan="Pro")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the failed write must still be reported")
+        assert f.writes.count == 2
+        assert "plan" not in f.writes.saved()[ENV_ID]["account"]
+        f.writes.failing = False
+        f.clock.now += 5
+        f.host._flush_deferred_state()
+        assert f.writes.count == 3, "cleanup did not know that a write is missing"
+        assert f.writes.saved()[ENV_ID]["account"]["plan"] == "Pro"
+        f.host.close()
+        assert f.writes.count == 3
+
+
+def test_service_survives_a_failed_catch_up_write_and_writes_later():
+    with probed_host() as f:
+        root = f.host.directory
+        argv = ["gemini-host.py", "--gateway-group", "fixture", "--uid-base", "30000"]
+        for name in ("state", "payload", "public-key", "egress", "socket"):
+            path = {"state": root, "socket": root / "s.sock"}.get(name, root / name)
+            argv += [f"--{name}", str(path)]
+        problems = []
+
+        def wait_for(condition, message):
+            deadline = time.monotonic() + 10
+            while not condition():
+                assert time.monotonic() < deadline, message
+                time.sleep(0.02)
+
+        def drive():
+            try:
+                f.probe(1)
+                f.probe(2)
+                f.writes.failing = True
+                for attempt in (2, 3):
+                    f.clock.now += 5
+                    wait_for(lambda: f.writes.count == attempt, "the cleanup loop did not try")
+                    time.sleep(0.6)
+                    assert f.writes.count == attempt, "a failed write was retried at once"
+                assert saved_pct(f.writes) == 1
+                f.writes.failing = False
+                f.clock.now += 5
+                wait_for(lambda: saved_pct(f.writes) == 2, "the write was not made up for")
+            except BaseException as error:
+                problems.append(error)
+            finally:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        driver = threading.Thread(target=drive)
+        # Keep the signal harmless if main() has already left.
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        umask = os.umask(0o077)
+        try:
+            with (
+                patch.object(host_mod.sys, "argv", argv),
+                patch.object(host_mod.os, "geteuid", return_value=0),
+                patch.object(host_mod.os, "chown"),
+                patch.object(host_mod.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=0)),
+                patch.object(host_mod, "Host", return_value=f.host),
+                patch.object(host_mod, "remove_stale_socket"),
+                patch.object(host_mod, "socket_identity", return_value="fixture"),
+                patch.object(f.host, "_schedule_warm_locked"),
+            ):
+                driver.start()
+                host_mod.main()
+        finally:
+            driver.join(30)
+            os.umask(umask)
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+        assert not problems, problems
+
+
 if __name__ == "__main__":
+    test_probe_readings_share_one_state_write_per_interval()
+    test_strong_changes_are_written_at_once_and_carry_waiting_readings()
+    test_close_writes_waiting_readings_even_when_a_child_does_not_stop()
+    test_failed_immediate_account_write_is_made_up_for_by_cleanup()
+    test_service_survives_a_failed_catch_up_write_and_writes_later()
     test_usage_timeout_persists_rotation_before_home_cleanup()
     test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()

@@ -514,6 +514,13 @@ RUN_TTL = 150
 NATIVE_SESSION_TTL = 1800
 NATIVE_HEALTH_FAIL_THRESHOLD = 3
 NATIVE_HEALTH_POLL_INTERVAL = 15.0
+# Probe readings alone rewrite environments.json at most this often.
+READINGS_SAVE_INTERVAL = 5.0
+# Account fields that every probe or account check reads again.
+ACCOUNT_READINGS = frozenset({
+    "checked_at", "data_at", "quotas", "quota_groups", "credits",
+    "usage_groups", "usage_source", "usage_probed_at", "usage_probe_error",
+})
 NATIVE_WARM_BACKOFF_MIN = 2.0
 NATIVE_WARM_BACKOFF_MAX = 60.0
 NATIVE_DEFAULT_MODEL = "gemini-3.8-flash-medium"
@@ -9055,29 +9062,84 @@ class Host:
             self._save_lock = lock
         return lock
 
-    def _snapshot_for_save_locked(self):
+    # Bound here so that tests patching time.monotonic do not move it.
+    _state_clock = staticmethod(time.monotonic)
+    _state_written_at = float("-inf")
+    # First save sequence number that carries the readings still missing on disk.
+    _deferred_save_seq = 0
+
+    def _next_save_seq_locked(self):
         seq = getattr(self, "_save_seq", 0) + 1
         self._save_seq = seq
-        return seq, copy.deepcopy(self.environments)
+        # Taken already now: a reading that arrives during a slow fsync waits its turn.
+        self._state_written_at = self._state_clock()
+        return seq
+
+    def _store_state(self, seq, contents):
+        try:
+            private_json(self.state_file, contents)
+            self._flushed_save_seq = seq
+        finally:
+            self._state_written_at = self._state_clock()
+
+    def _snapshot_for_save_locked(self):
+        return self._next_save_seq_locked(), copy.deepcopy(self.environments)
 
     def _flush_saved_state(self, seq, snapshot):
         with self._save_sync_state():
             if seq <= getattr(self, "_flushed_save_seq", 0):
                 return
-            private_json(self.state_file, snapshot)
-            self._flushed_save_seq = seq
+            self._store_state(seq, snapshot)
 
     def save(self):
         self._write_state_locked(self.environments)
 
+    def _state_save_due(self):
+        return self._state_clock() - self._state_written_at >= READINGS_SAVE_INTERVAL
+
+    def _defer_save_locked(self):
+        self._deferred_save_seq = getattr(self, "_save_seq", 0) + 1
+
+    def _has_deferred_state(self):
+        return self._deferred_save_seq > getattr(self, "_flushed_save_seq", 0)
+
+    def _save_readings_locked(self):
+        """save() for a change the next probe would bring back anyway. At most one write per
+        READINGS_SAVE_INTERVAL; every other save carries what is waiting."""
+        self._defer_save_locked()
+        if self._state_save_due():
+            self.save()
+
+    def _flush_deferred_state(self):
+        """Cleanup loop: write readings that have waited long enough, fsync outside host.lock.
+        An exception here would stop the service, so a failed write only stays deferred."""
+        if not self._has_deferred_state() or not self._state_save_due():
+            return
+        try:
+            if not self.lock.acquire(timeout=0.25):
+                return
+            try:
+                save_req = self._snapshot_for_save_locked()
+            finally:
+                self.lock.release()
+            self._flush_saved_state(*save_req)
+        except Exception as error:
+            print(f"Gemini host state write failed, will retry: {error}", file=sys.stderr)
+
+    @staticmethod
+    def _state_beyond_readings(env):
+        """What a change of must reach the disk at once, as comparable text."""
+        account = env.get("account")
+        if isinstance(account, dict):
+            account = {k: v for k, v in account.items() if k not in ACCOUNT_READINGS}
+        return json.dumps({**env, "account": account, "updated_at": None}, sort_keys=True)
+
     def _write_state_locked(self, contents):
         # Every state_file writer takes a sequence number, or a snapshot still waiting
         # in _flush_saved_state could replace this newer state on disk.
-        seq = getattr(self, "_save_seq", 0) + 1
-        self._save_seq = seq
+        seq = self._next_save_seq_locked()
         with self._save_sync_state():
-            private_json(self.state_file, contents)
-            self._flushed_save_seq = seq
+            self._store_state(seq, contents)
 
     def network(self, action, network, lock):
         argv = ["bash", str(ROOT / "scripts/gemini-host-egress.sh"), action, *network]
@@ -10407,7 +10469,7 @@ class Host:
             return False
         # Read the actual winner from the profile. A failed command can still renew OAuth.
         expiry = self._profile_expiry_iso(live)
-        if expiry is not None:
+        if expiry is not None and expiry != (live.get("account") or {}).get("expires_at"):
             live["account"] = {**(live.get("account") or {}), "expires_at": expiry}
             self.touch_environment(live, invalidate_business=False)
             self.save()
@@ -10554,7 +10616,7 @@ class Host:
             self._headless_target_locked(live, snapshot)
             live["account"] = {**(live.get("account") or {}), "usage_probe_error": err_entry}
             self.touch_environment(live, invalidate_business=False)
-            self.save()
+            self._save_readings_locked()
 
     def usage_probe_request(self, body, *, locked=False):
         self._reject_if_maintenance_draining()
@@ -10682,13 +10744,17 @@ class Host:
             updated_account["quota_groups"] = normalized_groups
             updated_account["usage_groups"] = parsed_groups
             updated_account["usage_probe_error"] = None
-            if updated_account.get("state") in (None, "", "unknown"):
+            first_state = updated_account.get("state") in (None, "", "unknown")
+            if first_state:
                 updated_account["state"] = "ok"
                 for err_key in ("error_code", "error_message", "http_status"):
                     updated_account.pop(err_key, None)
             current["account"] = updated_account
             self.touch_environment(current, invalidate_business=False)
-            self.save()
+            if first_state:
+                self.save()
+            else:
+                self._save_readings_locked()
             return {
                 "ok": True,
                 "id": identifier,
@@ -11893,6 +11959,17 @@ class Host:
         return {"ok": True}
 
     def close(self):
+        try:
+            self._close_children()
+        finally:
+            with self.lock:
+                if self._has_deferred_state():
+                    try:
+                        self.save()
+                    except OSError as error:
+                        print(f"Gemini host lost its last readings: {error}", file=sys.stderr)
+
+    def _close_children(self):
         failed = False
         with self.lock:
             for identifier in list(self.active_infers):
@@ -13134,6 +13211,7 @@ class Host:
             env = self._refresh_target_locked(env, refresh_target)
             if self.environments.get(env["id"]) is not env:
                 return self.view(env)
+            before = self._state_beyond_readings(env)
             if account.get("state") in ("error", "reauth_required") and env.get("account"):
                 previous = env["account"]
                 if previous.get("state") in ("ok", "partial") and not previous.get(
@@ -13223,7 +13301,15 @@ class Host:
                         env["call_models"] = discovered
             self.touch_environment(env, invalidate_business=False)
             self._sync_account_meta_into_computer_profile(env)
-            save_req = self._snapshot_for_save_locked()
+            save_req = None
+            # Marked in every case: cleanup then makes up for a failed write below.
+            self._defer_save_locked()
+            if (
+                token_refreshed
+                or self._state_beyond_readings(env) != before
+                or self._state_save_due()
+            ):
+                save_req = self._snapshot_for_save_locked()
             existing_session = self.native_sessions.get(env["id"])
             session_poisoned = (
                 existing_session is not None
@@ -13242,7 +13328,8 @@ class Host:
                         env["id"], http_status=account.get("http_status")
                     )
             view_snap = self._view_snapshot_locked(env)
-        self._flush_saved_state(*save_req)
+        if save_req is not None:
+            self._flush_saved_state(*save_req)
         view = self._finish_view_unlocked(view_snap)
         if token_refreshed:
             view["token_refreshed"] = True
@@ -16305,6 +16392,7 @@ def main():
                             if acquired:
                                 host.lock.release()
                             log_slow_cleanup("slice", now_mono)
+                        host._flush_deferred_state()
                 except BaseException as error:
                     # Hand it to the main thread: the service must exit and restart,
                     # not keep serving with cleanup broken.
