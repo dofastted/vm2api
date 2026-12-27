@@ -3704,3 +3704,203 @@ fn workspace_privacy_strips_every_turn_metadata_copy_and_keeps_native_passthroug
         clean_text
     );
 }
+
+#[test]
+fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary_parts() {
+    use bytes::BytesMut;
+    use gateway_ir::FlatResultCollector;
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+    };
+    use gateway_proto::wire::{ClientResponseRenderer as _, ClientStreamEncoder as _};
+
+    let rs_id = "rs_058901d0000000000000000000000000000000000000000001";
+    let msg_id = "msg_071333290e5f2321016b51bb0e22f08194b4d2a64c236fd0a7";
+    let fc_id = "fc_05a999990e5f2321016b51bb0e22f08194b4d2a64c236fd0a8";
+    let ctc_id = "ctc_0e1234560e5f2321016b51bb0e22f08194b4d2a64c236fd0a9";
+    let ig_id = "ig_0a9988770e5f2321016b51bb0e22f08194b4d2a64c236fd0aa";
+
+    let frames: Vec<(&str, Value)> = vec![
+        (
+            "response.created",
+            json!({"type": "response.created", "response": {"id": "resp_up_1", "model": "gpt-6.3-astra"}}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": rs_id, "summary": []}}),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": rs_id, "delta": "part-1"}),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": rs_id, "delta": "part-2"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": rs_id,
+                    "summary": [
+                        {"type": "summary_text", "text": "part-1"},
+                        {"type": "summary_text", "text": "part-2"}
+                    ],
+                    "encrypted_content": "enc_blob_1"
+                }
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"type": "message", "id": msg_id, "role": "assistant", "status": "in_progress", "phase": "commentary", "content": []}
+            }),
+        ),
+        (
+            "response.content_part.added",
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 1,
+                "item_id": msg_id,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+            }),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "output_index": 1, "item_id": msg_id, "delta": "Checking now."}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "type": "message",
+                    "id": msg_id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "Checking now.", "annotations": [], "logprobs": []}]
+                }
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": fc_id, "call_id": "call_fn_1", "name": "lookup", "arguments": "", "status": "in_progress"}
+            }),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            json!({"type": "response.function_call_arguments.delta", "output_index": 2, "item_id": fc_id, "delta": "{\"q\":\"ok\"}"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": fc_id, "call_id": "call_fn_1", "name": "lookup", "arguments": "{\"q\":\"ok\"}", "status": "completed"}
+            }),
+        ),
+        (
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 3,
+                "item": {"type": "custom_tool_call", "id": ctc_id, "call_id": "call_ct_1", "name": "apply_patch", "input": "", "status": "in_progress"}
+            }),
+        ),
+        (
+            "response.custom_tool_call_input.delta",
+            json!({"type": "response.custom_tool_call_input.delta", "output_index": 3, "item_id": ctc_id, "delta": "*** End"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 3,
+                "item": {"type": "custom_tool_call", "id": ctc_id, "call_id": "call_ct_1", "name": "apply_patch", "input": "*** End", "status": "completed"}
+            }),
+        ),
+        (
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 4,
+                "item": {"type": "image_generation_call", "id": ig_id, "status": "completed", "revised_prompt": "a clean diagram", "result": "AA=="}
+            }),
+        ),
+        (
+            "response.completed",
+            json!({"type": "response.completed", "response": {"id": "resp_up_1", "status": "completed", "output": []}}),
+        ),
+    ];
+
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-1");
+    let mut events = Vec::new();
+    for (ev_name, payload) in &frames {
+        decoder
+            .decode_chunk(Some(ev_name), &payload.to_string(), &mut events)
+            .unwrap();
+    }
+    decoder.finish(&mut events).unwrap();
+
+    // 1) Streaming SSE encoder preserves all 5 real item IDs, output_text.logprobs, revised_prompt, and summary parts.
+    let mut sse_enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut sse_buf = BytesMut::new();
+    let mut collector = FlatResultCollector::new();
+    for ev in events {
+        collector.push(ev.clone());
+        sse_enc.encode(ev, &mut sse_buf).unwrap();
+    }
+    sse_enc.finish(&mut sse_buf).unwrap();
+
+    let sse_text = String::from_utf8(sse_buf.to_vec()).unwrap();
+    let completed = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v["type"] == "response.completed")
+        .expect("completed event");
+    let out = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0]["id"], rs_id);
+    assert_eq!(
+        out[0]["summary"],
+        json!([
+            {"type": "summary_text", "text": "part-1"},
+            {"type": "summary_text", "text": "part-2"}
+        ])
+    );
+    assert_eq!(out[1]["id"], msg_id);
+    assert_eq!(out[1]["phase"], "commentary");
+    assert_eq!(out[1]["content"][0]["logprobs"], json!([]));
+    assert_eq!(out[2]["id"], fc_id);
+    assert_eq!(out[3]["id"], ctc_id);
+    assert_eq!(out[4]["id"], ig_id);
+    assert_eq!(out[4]["revised_prompt"], "a clean diagram");
+
+    // 2) Non-streaming renderer preserves the exact same IDs, logprobs, revised_prompt, and summary parts.
+    let rendered = OpenAiResponsesResponseRenderer
+        .render(&collector.finish().unwrap())
+        .unwrap();
+    let non_stream: Value = serde_json::from_slice(&rendered.body).unwrap();
+    let ns_out = non_stream["output"].as_array().unwrap();
+    assert_eq!(ns_out.len(), 5);
+    assert_eq!(ns_out[0]["id"], rs_id);
+    assert_eq!(ns_out[0]["summary"], out[0]["summary"]);
+    assert_eq!(ns_out[1]["id"], msg_id);
+    assert_eq!(ns_out[1]["content"][0]["logprobs"], json!([]));
+    assert_eq!(ns_out[2]["id"], fc_id);
+    assert_eq!(ns_out[3]["id"], ctc_id);
+    assert_eq!(ns_out[4]["id"], ig_id);
+    assert_eq!(ns_out[4]["revised_prompt"], "a clean diagram");
+}

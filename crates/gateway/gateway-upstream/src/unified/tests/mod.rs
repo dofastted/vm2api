@@ -35,6 +35,11 @@ fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {
 }
 
 #[test]
+fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress() {
+    streaming_and_tail::keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress();
+}
+
+#[test]
 fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
     streaming_and_tail::responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents();
 }

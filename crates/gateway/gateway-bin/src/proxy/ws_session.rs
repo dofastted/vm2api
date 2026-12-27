@@ -863,6 +863,14 @@ async fn run_responses_ws_session(
             device_id: device_id.clone(),
         };
 
+        let ws_ping_ms = gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
+        let mut ws_ping_interval = (ws_ping_ms > 0).then(|| {
+            let period = std::time::Duration::from_millis(ws_ping_ms);
+            let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv
+        });
+
         let mut exec_fut = Box::pin(
             dp.failover
                 .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
@@ -896,6 +904,19 @@ async fn run_responses_ws_session(
                 }
                 res = &mut exec_fut => {
                     break Some(res);
+                }
+                _ = async {
+                    match ws_ping_interval.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if socket.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                        client_closed = true;
+                        break None;
+                    }
                 }
             }
         };
@@ -1005,6 +1026,19 @@ async fn run_responses_ws_session(
                                 }
                             }
                             if stream_closed || (stream_cancelled && observer.terminal.is_some()) {
+                                break;
+                            }
+                        }
+                        _ = async {
+                            match ws_ping_interval.as_mut() {
+                                Some(iv) => {
+                                    iv.tick().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if socket.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                                stream_closed = true;
                                 break;
                             }
                         }

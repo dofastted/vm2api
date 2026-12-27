@@ -410,6 +410,7 @@ impl ReplyStream {
             FlatStreamEvent::KeepAlive
             | FlatStreamEvent::Usage(_)
             | FlatStreamEvent::MessageStart { .. }
+            | FlatStreamEvent::ItemMeta { .. }
             | FlatStreamEvent::ThinkingDelta { .. }
             | FlatStreamEvent::ThinkingSignature { .. }
             | FlatStreamEvent::ToolCallArgsDelta { .. }

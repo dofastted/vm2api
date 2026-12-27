@@ -2015,6 +2015,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::TextCitation { .. }
+            | FlatStreamEvent::ItemMeta { .. }
             | FlatStreamEvent::SearchResult { .. } => {}
             FlatStreamEvent::MediaOutput { media, .. } => {
                 if let Some(md) = markdown_image_for_media(&media) {
