@@ -154,15 +154,13 @@ impl RoutingHooks for ProcessRoutingHooks {
                 }
                 let codex = vm2_slot::kind::is_codex_vm(&vm);
                 let raw = to_serde(&vm);
-                let account = raw
-                    .pointer("/claude/account_uuid")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(&id);
+                let account = vm2_schedcfg::claude::resolve_account_session_key(&raw);
                 let acc = if codex {
                     None
                 } else {
-                    d.p6r.accounts.get(account).map(Value::Object)
+                    vm2_sched_helpers::claude::lookup(&account, &id, |k| {
+                        d.p6r.accounts.get(k).map(Value::Object)
+                    })
                 };
                 let limits = Capacity::resolve(routing, &raw, acc.as_ref(), codex);
                 custom = limits.concurrency.is_some()
@@ -630,15 +628,9 @@ pub mod tiers {
     }
 
     pub fn vm_tier_key(w: &dyn TierWorld, vm: &Value) -> &'static str {
-        let id = [
-            path(vm, &["claude", "account_uuid"]),
-            vm.get("account_uuid"),
-            vm.get("id"),
-        ]
-        .into_iter()
-        .find(|v| truthy(*v))
-        .flatten();
-        let acc = w.account(&str_of(id)).map(Value::Object);
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        let id = str_of(vm.get("id"));
+        let acc = vm2_sched_helpers::claude::lookup(&key, &id, |k| w.account(k).map(Value::Object));
         let stored = [
             vm.get("account_tier"),
             path(vm, &["claude", "account_tier"]),
@@ -670,10 +662,7 @@ pub mod tiers {
             p.insert("rpmOverride".into(), Value::Bool(override_));
         })?;
         if !is_codex(&vm) && truthy(vm.get("claude")) {
-            let acc = path(&vm, &["claude", "account_uuid"])
-                .filter(|v| truthy(Some(v)))
-                .map(|v| str_of(Some(v)))
-                .unwrap_or_else(|| str_of(vm.get("id")));
+            let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
             w.set_max_rpm(&acc, value, override_);
         }
         Some(vm)
@@ -685,7 +674,7 @@ pub mod tiers {
             skip.push(str_of(vm.get("account_uuid")));
         }
         if with_claude && truthy(path(vm, &["claude", "account_uuid"])) {
-            skip.push(str_of(path(vm, &["claude", "account_uuid"])));
+            skip.push(vm2_schedcfg::claude::resolve_account_session_key(vm));
         }
     }
 

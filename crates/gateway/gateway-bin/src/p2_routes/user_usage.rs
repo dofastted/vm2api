@@ -462,8 +462,13 @@ async fn build_usage_response_for_selected_node(
     match sel.node_type {
         NodeType::ClaudeVm => {
             let vm_id = sel.node_id.as_str();
+            let snapshot = dp.engine.config_snapshot();
             let vm_rec = dp.fleet_store.get_vm(vm_id);
-            let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
+            let acct_id = snapshot
+                .get_node(&sel.node_key)
+                .and_then(|n| n.account_session_key.as_deref())
+                .filter(|key| !key.is_empty())
+                .or_else(|| vm_rec.as_ref().and_then(|v| v.account_id.as_deref()));
             let extra = dp
                 .auth_store
                 .load_account_extra_json(acct_id, Some(vm_id))

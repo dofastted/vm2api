@@ -803,7 +803,16 @@ pub async fn cooldown_clear(
             let accounts = inputs.account_snapshot.as_ref().and_then(|s| s.get("accounts")).and_then(Value::as_array).cloned().unwrap_or_default();
             let acc = super::view::find_account(&accounts, &v).cloned();
             let mut keys: Vec<String> = Vec::new();
-            for k in [v.get("account_uuid"), super::js::path(Some(&v), &["claude", "account_uuid"]), acc.as_ref().and_then(|a| a.get("account_id")), v.get("id")] {
+            let key = vm2_schedcfg::claude::resolve_account_session_key(&v);
+            let scoped = vm2_sched_helpers::claude::scoped_identity(&key).is_some();
+            let key = Value::String(key);
+            let selected = acc.as_ref().and_then(|a| a.get("account_id"));
+            let ids = if scoped {
+                [Some(&key), None]
+            } else {
+                [v.get("account_uuid"), v.pointer("/claude/account_uuid")]
+            };
+            for k in ids.into_iter().chain([selected, v.get("id")]) {
                 if truthy(k) {
                     let s = super::js::string(k);
                     if !keys.contains(&s) {
