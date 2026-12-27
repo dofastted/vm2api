@@ -370,6 +370,11 @@ pub trait SlotSync: Send + Sync {
     fn lifecycle_event(&self, _event: Value) {}
     /// `syncGeminiSlotAndLifecycle(env, { loaded, ownerUserId, loadSource, actor })`.
     fn sync_slot_and_lifecycle(&self, _env: &Value, _opts: &Value) {}
+    /// A person is enabling this environment: automatic stops made before now are undone and only
+    /// newer evidence may stop it again.
+    fn manual_enabled<'a>(&'a self, _env_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NoSlotSync;

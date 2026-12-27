@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use http::StatusCode;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::{HealthCredentialReplacedRequest, NodeKey, UnrestRequest};
+use scheduler_proto::{
+    CredentialHealthMode, HealthCredentialReplacedRequest, HealthShadowReportResponse, NodeKey,
+    UnrestRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -469,9 +472,25 @@ pub struct RemediationRuntime {
     pub slots: std::sync::OnceLock<Arc<crate::cp_wire::slots::SlotPlane>>,
     pub usage: std::sync::OnceLock<Arc<crate::cp_wire::usage::Usage>>,
     pub p6r: std::sync::OnceLock<Arc<crate::cp_wire::p6r::P6Runtime>>,
+    /// The routing document the gateway serves right now.
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+}
+
+/// `failover.account_auto_stop`: off unless it is exactly `true`.
+fn auto_stop_enabled(routing: &Value) -> bool {
+    routing.pointer("/failover/account_auto_stop") == Some(&Value::Bool(true))
+}
+
+/// The verdicts of a platform may stop accounts only while its health mode is `enforce` and no
+/// fleet-wide incident is open (`platform`: `claude`, `codex`, `gemini`).
+fn may_stop(health: &HealthShadowReportResponse, platform: &str) -> bool {
+    health.platforms.iter().any(|p| {
+        p.platform == platform && p.mode == CredentialHealthMode::Enforce && !p.breaker_tripped
+    })
 }
 
 impl RemediationRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Vm2Store,
         engine: Arc<SchedulerEngine>,
@@ -480,6 +499,7 @@ impl RemediationRuntime {
         notify_backend: Arc<ProcessNotify>,
         on_resync: ResyncCallback,
         public_base_url: Option<String>,
+        routing: Arc<dyn Fn() -> Value + Send + Sync>,
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -498,6 +518,7 @@ impl RemediationRuntime {
             slots: std::sync::OnceLock::new(),
             usage: std::sync::OnceLock::new(),
             p6r: std::sync::OnceLock::new(),
+            routing,
         })
     }
 
@@ -724,8 +745,13 @@ impl RemediationRuntime {
             .await;
     }
 
-    /// Reconciler pass (every 30s, leader-only).
+    /// Reconciler pass (every 30s, leader-only). With `failover.account_auto_stop` off it stops
+    /// nothing and records nothing.
     pub async fn run_reconciler_once(&self) -> Result<(), String> {
+        if !auto_stop_enabled(&(self.routing)()) {
+            return Ok(());
+        }
+        let health = self.engine.health_shadow_report();
         let reaper_cfg = self.read_reaper_config().await;
         let grace_hours = reaper_cfg.grace_hours.max(1);
         let supplier_tags = self
@@ -741,12 +767,15 @@ impl RemediationRuntime {
         let mut mutated_topology = false;
 
         // 1. Reconcile Claude accounts with terminal health states.
-        let claude_candidates = self
-            .store
-            .remediation()
-            .list_claude_terminal_candidates()
-            .await
-            .map_err(|e| format!("list_claude_terminal_candidates: {e}"))?;
+        let claude_candidates = if may_stop(&health, "claude") {
+            self.store
+                .remediation()
+                .list_claude_terminal_candidates()
+                .await
+                .map_err(|e| format!("list_claude_terminal_candidates: {e}"))?
+        } else {
+            Vec::new()
+        };
 
         for cand in claude_candidates {
             let Some(sev) = classify_severity(&cand.code) else {
@@ -877,12 +906,15 @@ impl RemediationRuntime {
         }
 
         // 2. Reconcile Gemini environments with terminal health states.
-        let gemini_candidates = self
-            .store
-            .remediation()
-            .list_gemini_terminal_candidates()
-            .await
-            .map_err(|e| format!("list_gemini_terminal_candidates: {e}"))?;
+        let gemini_candidates = if may_stop(&health, "gemini") {
+            self.store
+                .remediation()
+                .list_gemini_terminal_candidates()
+                .await
+                .map_err(|e| format!("list_gemini_terminal_candidates: {e}"))?
+        } else {
+            Vec::new()
+        };
 
         if !gemini_candidates.is_empty() {
             let env_list = self.gemini_plane.host.call("list", json!({})).await.ok();
@@ -1092,12 +1124,15 @@ impl RemediationRuntime {
         }
 
         // 2b. Reconcile Codex VMs with terminal health states.
-        let codex_candidates = self
-            .store
-            .remediation()
-            .list_codex_terminal_candidates()
-            .await
-            .map_err(|e| format!("list_codex_terminal_candidates: {e}"))?;
+        let codex_candidates = if may_stop(&health, "codex") {
+            self.store
+                .remediation()
+                .list_codex_terminal_candidates()
+                .await
+                .map_err(|e| format!("list_codex_terminal_candidates: {e}"))?
+        } else {
+            Vec::new()
+        };
 
         for cand in codex_candidates {
             let Some(sev) = classify_severity(&cand.code) else {
@@ -2168,6 +2203,21 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_total = wm.total;
         }
 
+        // Evidence up to now must not stop the node again.
+        let (stamp_type, stamp_id) = if node_type == "account" {
+            (
+                "claude_vm",
+                resolved_vm_id.as_deref().unwrap_or(&canonical_node_id),
+            )
+        } else {
+            (node_type, canonical_node_id.as_str())
+        };
+        self.store
+            .remediation()
+            .stamp_manual_enable(stamp_type, stamp_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+
         // Enqueue `account.recovered` into `afo_sync_outbox`.
         let ts = now_unix_secs();
         let event_id = format!("rec_{norm_platform}_{canonical_node_id}_{ts}");
@@ -2339,6 +2389,41 @@ impl IntegrationExt for RemediationIntegrationExt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_are_stopped_only_when_the_switch_is_on() {
+        for routing in [
+            json!({}),
+            json!({"failover": {"max_total_attempts": 12}}),
+            json!({"failover": {"account_auto_stop": false}}),
+            json!({"failover": {"account_auto_stop": "true"}}),
+        ] {
+            assert!(!auto_stop_enabled(&routing), "{routing}");
+        }
+        assert!(auto_stop_enabled(
+            &json!({"failover": {"account_auto_stop": true}})
+        ));
+    }
+
+    #[test]
+    fn verdicts_stop_accounts_only_in_enforce_mode_without_an_open_breaker() {
+        let report = |mode: &str, tripped: bool| -> HealthShadowReportResponse {
+            serde_json::from_value(json!({
+                "ok": true,
+                "platforms": [{
+                    "platform": "codex", "mode": mode, "observations": 0, "diffs": 0,
+                    "quarantined_nodes": 0, "breaker_tripped": tripped
+                }],
+                "recent_diffs": []
+            }))
+            .unwrap()
+        };
+        assert!(may_stop(&report("enforce", false), "codex"));
+        assert!(!may_stop(&report("enforce", true), "codex"));
+        assert!(!may_stop(&report("shadow", false), "codex"));
+        assert!(!may_stop(&report("off", false), "codex"));
+        assert!(!may_stop(&report("enforce", false), "claude"));
+    }
 
     #[test]
     fn hmac_signature_matches_expected_format_and_determinism() {

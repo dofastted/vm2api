@@ -726,7 +726,8 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
 #[tokio::test]
 async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_logs_audit() {
     let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
-        "logging": { "mode": "summary" }
+        "logging": { "mode": "summary" },
+        "health_probe": { "block": { "enabled": true } }
     })));
     let sink = Arc::new(RecordingLogSink::default());
     let (_engine, runner) = build_runner_with_log_sink(Arc::clone(&fleet), sink.clone());
@@ -822,6 +823,39 @@ async fn probe_block_hard_rejects_arithmetic_and_tiny_max_tokens_with_403_and_lo
         panic!("expected immediate 403 even with spoofed x-kin-health-real + system message");
     };
     assert_eq!(resp_spoof.status, StatusCode::FORBIDDEN);
+
+    // 4. The Claude Desktop connection test still gets its local 200 while the switch is on.
+    let mut desktop_headers = HeaderMap::new();
+    desktop_headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+    );
+    desktop_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let out_desktop = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-probe-block-desktop"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: desktop_headers,
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp_desktop) = out_desktop else {
+        panic!("expected the local desktop connection test answer");
+    };
+    assert_eq!(resp_desktop.status, StatusCode::OK);
+    let rows = sink.usage.lock().unwrap();
+    assert_eq!(
+        rows.last().unwrap().via.as_deref(),
+        Some("desktop-connection-probe")
+    );
 }
 
 #[tokio::test]

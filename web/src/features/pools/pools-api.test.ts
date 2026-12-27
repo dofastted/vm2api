@@ -16,6 +16,7 @@ import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   listSchedulerPools,
   POOLS_BACKEND_NOT_READY,
+  replacePoolMembers,
   updateSchedulerPool,
 } from './api'
 import { PoolDetailPage } from './detail-page'
@@ -434,6 +435,45 @@ describe('listSchedulerPools', () => {
     })
     expect(updated.intra_tier_strategy).toBe('inherit')
     expect(updated.unbound_idle_first_window_seconds).toBe(180)
+  })
+
+  it('asks before moving old accounts into zero inject and resends only once confirmed', async () => {
+    const confirm = vi.fn<(message?: string) => boolean>()
+    vi.stubGlobal('window', { confirm })
+    const sent: Array<Record<string, unknown>> = []
+    next = (_path?: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body))
+      sent.push(body)
+      if (body.confirm_legacy_persona_switch !== true)
+        throw new ApiError('blocked', 409, 'legacy_persona_switch_blocked')
+      return { pool: { id: 'p-zero', provider_scope: 'anthropic' } }
+    }
+    try {
+      confirm.mockReturnValueOnce(false)
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('已取消')
+      expect(sent).toEqual([{ members: [] }])
+
+      sent.length = 0
+      confirm.mockReturnValue(true)
+      const patch = { system_prompt_mode: 'zero_inject' }
+      await replacePoolMembers('p-zero', [])
+      await updateSchedulerPool('p-zero', patch)
+      expect(sent).toEqual([
+        { members: [] },
+        { members: [], confirm_legacy_persona_switch: true },
+        patch,
+        { ...patch, confirm_legacy_persona_switch: true },
+      ])
+
+      confirm.mockClear()
+      next = () => {
+        throw new ApiError('conflict', 409, 'pool_member_conflict')
+      }
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('conflict')
+      expect(confirm).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('preserves foreign-session overrides and restores inheritance with null', async () => {

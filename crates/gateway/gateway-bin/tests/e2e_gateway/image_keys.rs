@@ -1907,6 +1907,28 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
         .unwrap();
     assert_eq!(total.get::<_, f64>(0), 0.16);
     assert_eq!(total.get::<_, String>(1), "quota_exhausted");
+    // Late evidence still counts while the hold exists, and only once.
+    client
+        .batch_execute("UPDATE api_keys SET status='active',quota=1 WHERE id='images'")
+        .await
+        .unwrap();
+    reserve_image(&pg.pool, &key, "late", &quote, Some(8_000_000), -1)
+        .await
+        .unwrap();
+    let late = UsageLogRow {
+        id: "late".into(),
+        request_id: "late".into(),
+        ..replay
+    };
+    assert!(settle_image(&pg.pool, &late).await.unwrap());
+    assert_eq!(recover_image_holds(&pg.pool).await.unwrap(), 0);
+    assert!(!settle_image(&other, &late).await.unwrap());
+    let used: f64 = client
+        .query_one("SELECT quota_used FROM api_keys WHERE id='images'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(used, 0.24);
     drop(client);
     other.close();
     wired.stop_background_jobs();
@@ -1930,6 +1952,9 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
     let google = UnixListener::bind(dir.join("craggemini.sock")).unwrap();
     static CODEX_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // The upstream has the request, and the test lets it answer.
+    static OUTAGE_ENTERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static OUTAGE_ANSWER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     async fn codex_images(Json(v): Json<Value>) -> axum::response::Response {
         CODEX_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let body = &v["body"];
@@ -1940,6 +1965,10 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
             _ => "gpt-image-2.6-flare",
         };
         assert_eq!(body["model"], expected_model);
+        if prompt.starts_with("outage") {
+            OUTAGE_ENTERED.add_permits(1);
+            OUTAGE_ANSWER.acquire().await.unwrap().forget();
+        }
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
         if body["stream"] == true && prompt != "wrong model" {
             if prompt == "empty stream" {
@@ -1971,7 +2000,7 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         let output = match prompt {
             "codex base" | "codex flare" => codex_image_response(),
             "wrong model" => json!({"model":"gpt-image-2","data":[{"b64_json":PNG}]}),
-            "empty" => json!({"data":[]}),
+            "empty" | "outage empty" => json!({"data":[]}),
             "error" => json!({"error":{"message":"failed"},"data":[{"b64_json":PNG}]}),
             "disconnect" => {
                 json!({"data":[{"b64_json":PNG,"revised_prompt":"x".repeat(8*1024*1024)}],"usage":usage})
@@ -2176,12 +2205,71 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert_eq!(log["delivered_images"], delivered, "{body} {log}");
         assert_eq!(log["actual_usd"], 0.04 * delivered as f64);
         assert_eq!(log["charged_requests"], delivered.min(1));
+        // Nothing stays reserved, whether or not an image was delivered.
+        let held: i64 = db
+            .query_one("SELECT count(*) FROM image_billing_holds", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(held, 0, "{body}");
     }
     let request = |body: Value| {
         http.post(format!("http://{addr}/v1/{image}"))
             .bearer_auth(IMAGE)
             .json(&body)
     };
+    // The billing table is away for longer than two attempts of eight seconds.
+    let used = async || -> f64 {
+        db.query_one("SELECT quota_used FROM api_keys WHERE id='images'", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let before = used().await;
+    let (one, none) = tokio::join!(
+        request(json!({"model":gpt,"prompt":"outage"})).send(),
+        async {
+            let failed = request(json!({"model":gpt,"prompt":"outage empty"})).send();
+            let outage = async {
+                OUTAGE_ENTERED.acquire_many(2).await.unwrap().forget();
+                db.batch_execute("ALTER TABLE image_billing_holds RENAME TO image_holds_away")
+                    .await
+                    .unwrap();
+                OUTAGE_ANSWER.add_permits(2);
+            };
+            tokio::join!(failed, outage).0
+        }
+    );
+    let mut outage_ids = Vec::new();
+    for (response, status) in [(one.unwrap(), 200), (none.unwrap(), 502)] {
+        assert_eq!(response.status(), status);
+        let id = response.headers()["x-request-id"].to_str().unwrap();
+        outage_ids.push(id.to_owned());
+        response.bytes().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    assert_eq!(used().await, before);
+    db.batch_execute("ALTER TABLE image_holds_away RENAME TO image_billing_holds")
+        .await
+        .unwrap();
+    for (id, delivered) in outage_ids.iter().zip([1, 0]) {
+        let log = wait_log(id).await;
+        assert_eq!(log["delivered_images"], delivered, "{log}");
+        assert_eq!(log["charged_requests"], delivered, "{log}");
+    }
+    assert!((used().await - before - 0.04).abs() < 1e-9);
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM image_billing_holds),
+             (SELECT count(*) FROM billing_applied_ops WHERE op_id=ANY($1::text[]))",
+            &[&outage_ids
+                .iter()
+                .map(|id| format!("img:{id}"))
+                .collect::<Vec<_>>()],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 1));
     // A borderline JEV score asks for a downgrade. The key is bound to one pool and model, so any
     // other target is a conflict: nothing is dispatched and the lease goes back.
     let jev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2335,6 +2423,148 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     server.abort();
     a.abort();
     b.abort();
+    wired.stop_background_jobs();
+    pg.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn image_stream_failing_midway_charges_only_confirmed_images() {
+    use axum::{Json, routing::post};
+    use futures_util::{StreamExt, stream};
+    use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+    use std::time::Duration;
+    use tokio::net::{TcpListener, UnixListener};
+    use tokio::sync::Semaphore;
+    let Some(pg) = TestPg::open("image_midway").await else {
+        return;
+    };
+    seed(&pg).await;
+    let tmp = TempDir::new("img-midway");
+    let dir = tmp.path.join("data/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
+    // The clients have read the first frame, so the upstream may fail.
+    static FAIL: Semaphore = Semaphore::const_new(0);
+    async fn codex_images(Json(v): Json<Value>) -> Body {
+        let prompt = v["body"]["prompt"].as_str().unwrap().to_owned();
+        let first = if prompt == "none" {
+            "data: {\"type\":\"image_generation.in_progress\"}\n\n".to_owned()
+        } else {
+            format!("data: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{PNG}\"}}\n\n")
+        };
+        let end = async move {
+            if prompt == "hang" {
+                std::future::pending::<()>().await;
+            }
+            FAIL.acquire().await.unwrap().forget();
+            Ok("event: image_generation.failed\ndata: {}\n\n".to_owned())
+        };
+        let first = stream::once(async move { Ok::<_, std::io::Error>(first) });
+        Body::from_stream(first.chain(stream::once(end)))
+    }
+    let mock = Router::new().route(
+        "/internal/v1/accounts/o/ops/{op}",
+        post(|body: Json<Value>| async move {
+            (
+                [("content-type", "text/event-stream")],
+                codex_images(body).await,
+            )
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
+    let mut wired = image_runtime(&pg, &tmp).await;
+    std::fs::write(
+        tmp.path.join("routing.json"),
+        r#"{"failover":{"total_retry_deadline_ms":5000}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    wire_image_clients(&mut wired, &tmp);
+    image_topology(&wired.dataplane.engine, true);
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(wired.dataplane.clone()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            GatewayListener(listener),
+            build_gateway_router(state).into_make_service_with_connect_info::<GatewayConnection>(),
+        )
+        .await
+        .unwrap()
+    });
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE api_keys SET rpm=0 WHERE id='images'")
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    // Together, because the first failure takes the node out for a while.
+    let begin = async |prompt: &str| {
+        let mut response = http
+            .post(format!("http://{addr}/v1/images/generations"))
+            .bearer_auth(IMAGE)
+            .json(&json!({"model":"gpt-image-2.6-flare","prompt":prompt,"stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{prompt}");
+        let mut text = Vec::new();
+        while !text.ends_with(b"\n\n") {
+            text.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        response
+    };
+    let (failed, hung, none) = tokio::join!(begin("fail"), begin("hang"), begin("none"));
+    FAIL.add_permits(2);
+    for (response, delivered) in [(failed, 1), (none, 0), (hung, 1)] {
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let rest = response.text().await.unwrap();
+        assert!(rest.contains("image_stream_failed"), "{rest}");
+        let row = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = db
+                    .query_opt(
+                        "SELECT image_billing_snapshot,status::bigint,final_state,actual_cost,
+                         (SELECT count(*) FROM image_billing_holds WHERE request_id=$1)
+                         FROM usage_logs WHERE request_id=$1",
+                        &[&id],
+                    )
+                    .await
+                    .unwrap();
+                if let Some(row) = row {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let log: Value = row.get(0);
+        let cost = 0.04 * f64::from(delivered);
+        assert_eq!(log["outcome"], "failed", "{log}");
+        assert_eq!(log["delivered_images"], delivered, "{log}");
+        assert_eq!(log["charged_requests"], delivered, "{log}");
+        assert_eq!(log["actual_usd"], cost, "{log}");
+        assert_eq!(row.get::<_, i64>(1), 502);
+        assert_eq!(row.get::<_, String>(2), "failed");
+        assert_eq!(row.get::<_, f64>(3), cost);
+        assert_eq!(row.get::<_, i64>(4), 0, "{log}");
+    }
+    let used: f64 = db
+        .query_one("SELECT quota_used FROM api_keys WHERE id='images'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!((used - 0.08).abs() < 1e-9, "{used}");
+    drop(db);
+    server.abort();
+    upstream.abort();
     wired.stop_background_jobs();
     pg.cleanup().await;
 }

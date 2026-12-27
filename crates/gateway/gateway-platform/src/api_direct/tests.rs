@@ -2805,3 +2805,116 @@ fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_f
         "CcNativeBuilder must drop empty redacted_thinking blocks"
     );
 }
+
+#[test]
+fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pairs() {
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-dirty",
+    );
+
+    // 1. Non-advisor server tool `model` stripped + root `type: object` + `anyOf` flattened +
+    //    orphan `tool_use` gets synthesized `tool_result` + invalid `server_tool_use.id` normalized.
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        false,
+    ));
+    req.items.push(FlatItem::user_text(0, "go"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": "bad/srv-id",
+                    "name": "web_search",
+                    "input": {}
+                }),
+            }),
+        },
+        cache_ttl: None,
+        cache_scope: None,
+        block_boundary: true,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_direct_orphan".to_owned(),
+            name: "lookup".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        cache_ttl: None,
+        cache_scope: None,
+        block_boundary: true,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    let mut bash = FlatToolDef::function("bash", None, Value::Null);
+    bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
+    bash.raw_server_spec = Some(json!({
+        "type": "bash_20250124",
+        "name": "bash",
+        "model": "group/ds-km"
+    }));
+    req.tools.push(bash);
+    req.tools.push(FlatToolDef::function(
+        "lookup",
+        Some("Lookup item".to_owned()),
+        json!({
+            "type": "object",
+            "anyOf": [
+                { "properties": { "id": { "type": "string" } }, "required": ["id"] },
+                { "properties": { "slug": { "type": "string" } }, "required": ["slug"] }
+            ]
+        }),
+    ));
+    req.after_parse();
+
+    let out = AnthropicApiDirectBuilder::default()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let tools = out.payload.tools.as_ref().unwrap();
+    assert!(tools[0].get("model").is_none());
+    assert!(tools[1]["input_schema"].get("anyOf").is_none());
+    assert!(tools[1]["input_schema"]["properties"].get("id").is_some());
+    assert!(tools[1]["input_schema"]["properties"].get("slug").is_some());
+    let srv_id = out.payload.messages[1]["content"][0]["id"]
+        .as_str()
+        .unwrap();
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(srv_id));
+    let last = out.payload.messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][0]["tool_use_id"], "toolu_direct_orphan");
+
+    // 2. Advisor tool with internal router model `group/ds-km` is rejected locally.
+    let mut bad_adv = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        false,
+    ));
+    bad_adv.items.push(FlatItem::user_text(0, "hi"));
+    let mut adv = FlatToolDef::function("advisor", None, Value::Null);
+    adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km"
+    }));
+    bad_adv.tools.push(adv);
+    bad_adv.after_parse();
+    assert!(
+        AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_adv)), &ctx)
+            .is_err()
+    );
+}

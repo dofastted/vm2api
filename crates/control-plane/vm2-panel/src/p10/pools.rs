@@ -1171,13 +1171,50 @@ pub fn evaluate_member_conflicts(
     Ok(warnings)
 }
 
+/// Whether a pool sends its members' requests without the official system prompt.
+fn is_zero_inject(pool: &Value) -> bool {
+    pool.get("system_prompt_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("zero_inject"))
+}
+
+/// The Claude slots this write moves into zero-inject: every member when the pool is created with
+/// it or switches to it, otherwise only the members it did not have. Disabled members count, so
+/// enabling one later needs no second check.
+fn slots_entering_zero_inject(
+    existing: Option<&Value>,
+    target: &Value,
+    members: &[Value],
+) -> Vec<String> {
+    if !is_zero_inject(target) {
+        return Vec::new();
+    }
+    let claude_ids = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .filter(|m| m.get("node_type").and_then(Value::as_str) == Some("claude_vm"))
+            .filter_map(|m| m.get("node_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    };
+    let known = existing
+        .filter(|pool| is_zero_inject(pool))
+        .and_then(|pool| pool.get("members").and_then(Value::as_array))
+        .map(|list| claude_ids(list))
+        .unwrap_or_default();
+    let mut entering = claude_ids(members);
+    entering.retain(|id| !known.contains(id));
+    entering
+}
+
 /// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
 /// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
 ///
 /// Prefers the in-memory `ProxyService::cached_copy()` snapshot when available to avoid
 /// full-table `proxies().load_all()` PG queries on every pool write.
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_pool_risk_guards(
     p7: &crate::p7::P7Deps,
+    existing: Option<&Value>,
     target: &Value,
     members: &[Value],
     vm_by_id: &HashMap<String, Value>,
@@ -1190,7 +1227,7 @@ async fn evaluate_pool_risk_guards(
     let mut warnings = Vec::new();
     let pool_id = str_of(target, "id");
     let pool_name = str_of(target, "name");
-    let target_is_zero = str_of(target, "system_prompt_mode").eq_ignore_ascii_case("zero_inject");
+    let target_is_zero = is_zero_inject(target);
 
     if target_is_zero
         && str_of(target, "session_overflow_policy").eq_ignore_ascii_case("spill_immediately")
@@ -1201,19 +1238,10 @@ async fn evaluate_pool_risk_guards(
         }));
     }
 
-    let claude_ids: Vec<String> = members
-        .iter()
-        .filter(|m| not_false(m.get("enabled")) && str_of(m, "node_type") == "claude_vm")
-        .map(|m| str_of(m, "node_id"))
-        .filter(|id| !id.is_empty())
-        .collect();
-    if claude_ids.is_empty() {
-        return Ok(warnings);
-    }
-
-    if target_is_zero {
+    let entering = slots_entering_zero_inject(existing, target, members);
+    if !entering.is_empty() {
         let routing_js = vm2_slot::json_bridge::from_serde(routing);
-        for vm_id in &claude_ids {
+        for vm_id in &entering {
             let Some(vm) = vm_by_id.get(vm_id) else {
                 continue;
             };
@@ -1246,6 +1274,16 @@ async fn evaluate_pool_risk_guards(
                 }));
             }
         }
+    }
+
+    let claude_ids: Vec<String> = members
+        .iter()
+        .filter(|m| not_false(m.get("enabled")) && str_of(m, "node_type") == "claude_vm")
+        .map(|m| str_of(m, "node_id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    if claude_ids.is_empty() {
+        return Ok(warnings);
     }
 
     let rows: Option<Vec<Map<String, Value>>> = if let Some(svc) = p7.proxies.as_deref() {
@@ -3366,6 +3404,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
             warnings.extend(
                 evaluate_pool_risk_guards(
                     &p7,
+                    None,
                     &target,
                     &list,
                     &ctx.vm_by_id,
@@ -3481,6 +3520,7 @@ async fn pool_patch(
             warnings.extend(
                 evaluate_pool_risk_guards(
                     &p7,
+                    Some(&existing),
                     &target,
                     members,
                     &ctx.vm_by_id,
@@ -3582,6 +3622,7 @@ async fn pool_members(
         warnings.extend(
             evaluate_pool_risk_guards(
                 &p7,
+                Some(&existing),
                 &existing,
                 &members,
                 &ctx.vm_by_id,
@@ -4145,6 +4186,32 @@ mod saturation_attribute_tests {
         );
         assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_p1["base_weight_tier"], json!(1));
+    }
+
+    #[test]
+    fn an_existing_zero_inject_pool_only_checks_the_members_it_gains() {
+        let member = |id: &str| json!({"node_type": "claude_vm", "node_id": id, "enabled": true});
+        let pool = |mode: &str, ids: &[&str]| {
+            let members: Vec<_> = ids.iter().map(|id| member(id)).collect();
+            json!({"system_prompt_mode": mode, "enabled": true, "members": members})
+        };
+        let entering = |existing: Option<&serde_json::Value>, target: &serde_json::Value| {
+            let members = target["members"].as_array().unwrap();
+            super::slots_entering_zero_inject(existing, target, members)
+        };
+        let zero = pool("zero_inject", &["vm-a", "vm-b"]);
+        let mut disabled = zero.clone();
+        disabled["enabled"] = json!(false);
+        assert!(entering(Some(&zero), &disabled).is_empty());
+        assert!(entering(Some(&disabled), &zero).is_empty());
+        assert!(entering(Some(&zero), &pool("zero_inject", &["vm-b"])).is_empty());
+        let grown = pool("zero_inject", &["vm-a", "vm-b", "vm-c"]);
+        assert_eq!(entering(Some(&zero), &grown), ["vm-c"]);
+
+        let passthrough = pool("passthrough", &["vm-a", "vm-b"]);
+        assert_eq!(entering(Some(&passthrough), &zero), ["vm-a", "vm-b"]);
+        assert_eq!(entering(None, &zero), ["vm-a", "vm-b"]);
+        assert!(entering(Some(&zero), &passthrough).is_empty());
     }
 
     #[test]

@@ -1784,8 +1784,13 @@ impl GatewaySlotCredRuntime {
         {
             return Ok(out);
         }
-        let now_ms = automatic.map_or_else(CpRoutesState::now_ms, |c| c.now_ms);
-        if let Some(rem_ms) = self.refresh_backoff.remaining_ms(vm_id, now_ms) {
+        // Automatic renewal is already paced by its own interval; it records failures below but
+        // is not held back by them.
+        if automatic.is_none()
+            && let Some(rem_ms) = self
+                .refresh_backoff
+                .remaining_ms(vm_id, CpRoutesState::now_ms())
+        {
             return Err(CodexCredError::new(
                 429,
                 "refresh_backoff",
@@ -2474,6 +2479,18 @@ impl GatewaySlotCredRuntime {
                     source: Some(source.into()),
                     observed_at_ms: Some(CpRoutesState::now_ms() as u64),
                 });
+            if let Some(store) = &self.grant_store {
+                match store
+                    .remediation()
+                    .finish_manual_enable("codex_vm", vm_id, None)
+                    .await
+                {
+                    Ok(c) => {
+                        c.publish(store.cache().as_ref());
+                    }
+                    Err(e) => tracing::warn!(vm_id, error = %e, "manual enable was not recorded"),
+                }
+            }
         }
         self.trigger_resync("codex_credential_updated");
 
@@ -3215,8 +3232,13 @@ impl GatewaySlotCredRuntime {
         {
             return Ok(out);
         }
-        let now_ms = automatic.map_or_else(CpRoutesState::now_ms, |c| c.now_ms);
-        if let Some(rem_ms) = self.refresh_backoff.remaining_ms(vm_id, now_ms) {
+        // Automatic renewal is already paced by its own interval; it records failures below but
+        // is not held back by them.
+        if automatic.is_none()
+            && let Some(rem_ms) = self
+                .refresh_backoff
+                .remaining_ms(vm_id, CpRoutesState::now_ms())
+        {
             return Err(CodexCredError::new(
                 429,
                 "refresh_backoff",

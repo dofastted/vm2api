@@ -1468,6 +1468,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
     p10.pool_live = Arc::new(ProcessPoolLive::new(
         i.engine.clone(),

@@ -815,11 +815,15 @@ impl<S: SlotRecords> ExitController<S> {
         let uses = std::mem::replace(&mut self.pool.uses_host_egress, Box::new(|_, _| true));
         let now_fn = std::mem::replace(&mut self.pool.pool.now_ms, Box::new(|| 0));
         let node_of = std::mem::replace(&mut self.pool.pool.vm_node_of, Box::new(|_| None));
+        let platform_of = std::mem::replace(&mut self.pool.pool.vm_platform_of, Box::new(|_| None));
+        let eligibility = self.pool.pool.eligibility.take();
         self.pool = Pool::load(rows, stored_config, boot_at_ms);
         self.pool.new_id = new_id;
         self.pool.uses_host_egress = uses;
         self.pool.pool.now_ms = now_fn;
         self.pool.pool.vm_node_of = node_of;
+        self.pool.pool.vm_platform_of = platform_of;
+        self.pool.pool.eligibility = eligibility;
     }
 }
 

@@ -51,10 +51,22 @@ fn obj(entries: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
-/// Whether a live node's `health_verdict` indicates a quarantined terminal/user-action state
-/// (`AccountBanned` / `CredentialRevoked` / `NeedsUserAction` / `reauth_required`).
+/// Whether an action Google asks for can lift the rejection without a new login. Such accounts
+/// are tested again every hour, so they never count as quarantined here.
+fn is_retested_action(action: &Value) -> bool {
+    matches!(
+        action.as_str(),
+        Some("verify_account" | "change_location" | "change_client" | "check_eligibility")
+    )
+}
+
+/// Whether a live node's `health_verdict` indicates a state no background test can lift
+/// (`AccountBanned` / `CredentialRevoked` / `BanSuspected` / `reauth_required`).
 pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
     if !verdict.is_object() {
+        return false;
+    }
+    if is_retested_action(&verdict["credential"]["action"]) {
         return false;
     }
     if verdict.get("quarantined") == Some(&Value::Bool(true)) {
@@ -64,17 +76,7 @@ pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
         .get("gemini")
         .and_then(|g| g.get("status"))
         .and_then(Value::as_str)
-        .is_some_and(|s| {
-            matches!(
-                s,
-                "reauth_required"
-                    | "account_banned"
-                    | "verification_required"
-                    | "location_unsupported"
-                    | "account_ineligible"
-                    | "client_unsupported"
-            )
-        })
+        .is_some_and(|s| matches!(s, "reauth_required" | "account_banned"))
     {
         return true;
     }
@@ -92,7 +94,11 @@ pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
                 return true;
             }
         } else if let Some(obj) = cred.as_object() {
-            if obj.contains_key("needs_user_action") || obj.contains_key("NeedsUserAction") {
+            if ["needs_user_action", "NeedsUserAction"]
+                .iter()
+                .filter_map(|key| obj.get(*key))
+                .any(|inner| !is_retested_action(&inner["action"]))
+            {
                 return true;
             }
         }
@@ -104,14 +110,9 @@ pub fn is_quarantined_health_verdict(verdict: &Value) -> bool {
                     code,
                     "account_banned"
                         | "credential_revoked"
-                        | "needs_user_action"
-                        | "verify_account"
                         | "reauth"
-                        | "location_unsupported"
-                        | "account_ineligible"
                         | "AccountBanned"
                         | "CredentialRevoked"
-                        | "NeedsUserAction"
                 ) {
                     return true;
                 }
@@ -545,7 +546,11 @@ impl Background {
         }
         let runtime = self.scheduler().environment_restriction(id);
         let verdict = &runtime["liveNode"]["health_verdict"];
-        if is_quarantined_health_verdict(verdict) {
+        let health = &verdict["gemini"];
+        // A revoked credential reports the same status and only differs in its reason.
+        let needs_login =
+            health["status"] == "reauth_required" && health["reason"] != "oauth_revoked";
+        if is_quarantined_health_verdict(verdict) && !needs_login {
             return;
         }
         let changed = after["credential_generation"].is_string()
@@ -555,6 +560,10 @@ impl Background {
                 .sync_config_now("gemini_token_recovered")
                 .await;
         }
+        // A slot an operator stopped is not tested in the background.
+        if self.prefs().resolved(id)["schedulable"] == false {
+            return;
+        }
         if crate::onboarding::resumable(&after["onboarding"]) {
             return;
         }
@@ -563,8 +572,15 @@ impl Background {
         let recovered =
             before["auth_state"] == "reauth_required" && after["auth_state"] == "authorized";
         if !changed && !recovered {
-            let health = &verdict["gemini"];
-            if !health["next_probe_at_ms"].is_null() {
+            // A successful usage probe can renew an authorized host despite a
+            // stale reauth verdict. Only the ensuing model test can admit it.
+            if needs_login {
+                if after["auth_state"] != "authorized"
+                    || after["error_code"] == "gemini_account_ineligible"
+                {
+                    return;
+                }
+            } else if !health["next_probe_at_ms"].is_null() {
                 return;
             }
         }
@@ -1139,8 +1155,26 @@ mod quarantine_tests {
             &json!({ "credential": "needs_user_action" })
         ));
         assert!(is_quarantined_health_verdict(&json!({
-            "credential": { "needs_user_action": { "action": "verify_account" } }
+            "credential": { "needs_user_action": { "action": "reauth" } }
         })));
+        assert!(is_quarantined_health_verdict(&json!({
+            "quarantined": true,
+            "credential": { "kind": "needs_user_action", "action": "reauth" }
+        })));
+        for action in [
+            "verify_account",
+            "change_location",
+            "change_client",
+            "check_eligibility",
+        ] {
+            assert!(
+                !is_quarantined_health_verdict(&json!({
+                    "quarantined": true,
+                    "credential": { "kind": "needs_user_action", "action": action }
+                })),
+                "{action}"
+            );
+        }
         assert!(is_quarantined_health_verdict(&json!({
             "findings": [{ "code": "account_banned" }]
         })));

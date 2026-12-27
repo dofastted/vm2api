@@ -1010,6 +1010,10 @@ impl ControlPlaneRuntime {
             Arc::clone(&notify_backend),
             Arc::clone(&on_resync),
             public_base_url.clone(),
+            {
+                let runtime = Arc::clone(&wired.store.runtime_view);
+                Arc::new(move || runtime.routing().raw.clone())
+            },
         );
         remediation_rt.attach_vm_planes(
             Arc::clone(&slot_plane),

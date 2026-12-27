@@ -110,19 +110,20 @@ pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
 }
 
 /// The healthy non-local rows a degraded slot may be switched to. A non-empty `degraded_pool_ids`
-/// limits them to that list, with no fallback to the rest of the pool.
+/// limits them to that list, with no fallback to the rest of the pool. A row without a free Codex
+/// seat is left out: the switch would be refused.
 fn switch_candidates(
-    rows: &[JsObject],
-    config: &JsObject,
+    pool: &vm2_slot::proxy_pool::Pool,
     running_by_proxy: &HashMap<String, u32>,
 ) -> Vec<ProxyCandidate> {
+    let config = &pool.config;
     let ipv6_enabled = config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
     let bind_limit =
         vm2_panel::handlers::proxy_view::clamp_bind_limit(config.get("bind_limit"), 5.0).max(0.0)
             as u32;
     let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(config);
     let mut out = Vec::new();
-    for row in rows {
+    for row in pool.rows() {
         let row_val = JsValue::Object(row.clone());
         if vm2_slot::naming::is_local_egress_proxy(Some(&row_val)) {
             continue;
@@ -145,6 +146,13 @@ fn switch_candidates(
             continue;
         }
         if !dedicated.is_empty() && !dedicated.contains(&id) {
+            continue;
+        }
+        if pool
+            .pool
+            .open_seats(Some(&id), vm2_slot::exit::BindPlatform::Codex)
+            == 0
+        {
             continue;
         }
         let port = row.get("port").and_then(JsValue::as_f64).unwrap_or(0.0) as u16;
@@ -286,7 +294,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             }
 
             let ctl = self.slots.proxies.ctl.lock().await;
-            switch_candidates(ctl.pool.rows(), &ctl.pool.config, &running_by_proxy)
+            switch_candidates(&ctl.pool, &running_by_proxy)
         })
     }
 
@@ -1646,6 +1654,7 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
 #[cfg(test)]
 mod slot_identity_tests {
     use super::*;
+    use vm2_slot::{exit::BindPlatform, proxy_pool::Pool};
 
     #[test]
     fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
@@ -1677,17 +1686,13 @@ mod slot_identity_tests {
         let ids = |list: &[&str]| {
             let list = list.iter().map(|id| JsValue::from(*id)).collect();
             let config = JsObject::new().with("degraded_pool_ids", JsValue::Array(list));
-            switch_candidates(&rows, &config, &HashMap::new())
+            switch_candidates(&Pool::load(&rows, Some(&config), 0), &HashMap::new())
                 .into_iter()
                 .map(|p| p.id)
                 .collect::<Vec<_>>()
         };
-        let whole: Vec<String> = switch_candidates(&rows, &JsObject::new(), &HashMap::new())
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
+        let whole = ids(&[]);
         assert_eq!(whole, ["px-a", "px-b"]);
-        assert_eq!(ids(&[]), whole);
         assert_eq!(ids(&["px-b", "px-new"]), ["px-b"]);
         // Unprobed or deleted: nothing to switch to, and no fallback to the whole pool.
         assert!(ids(&["px-new"]).is_empty());
@@ -1699,8 +1704,31 @@ mod slot_identity_tests {
             let config = JsObject::new()
                 .with("degraded_pool_ids", vec![JsValue::from("px-v6")])
                 .with("ipv6_enabled", ipv6);
-            let found = switch_candidates(&rows, &config, &HashMap::new());
+            let found = switch_candidates(&Pool::load(&rows, Some(&config), 0), &HashMap::new());
             assert_eq!(found.len(), usize::from(ipv6));
+        }
+
+        // The seat is counted the way the bind counts it: a Codex slot fills a row, a Claude
+        // slot does not, and a Codex limit of 0 leaves no row at all.
+        let bound = |id: &str, host: &str, vm: &str| {
+            row(id, host, "ok").with("bound_vm_ids", vec![JsValue::from(vm)])
+        };
+        let rows = [
+            bound("px-codex", "192.0.2.4", "vm-codex"),
+            bound("px-claude", "192.0.2.5", "vm-claude"),
+        ];
+        for (limit, open) in [(1.0, vec!["px-claude"]), (0.0, vec![])] {
+            let config = JsObject::new().with("bind_limit_codex", limit);
+            let mut pool = Pool::load(&rows, Some(&config), 0);
+            pool.pool.vm_platform_of = Box::new(|id| {
+                Some(match id {
+                    "vm-codex" => BindPlatform::Codex,
+                    _ => BindPlatform::Claude,
+                })
+            });
+            let found = switch_candidates(&pool, &HashMap::new());
+            let found: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(found, open);
         }
     }
 

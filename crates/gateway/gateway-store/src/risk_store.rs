@@ -417,6 +417,15 @@ impl RiskSnapshotStore {
                         return Some(rec.clone());
                     }
                 }
+                // Legacy rows keyed by the raw session id; only the platform principal reads them.
+                if let Some(entry) = self.device_bans.get(sess) {
+                    let rec = entry.value();
+                    if rec.scope == "session"
+                        && rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true)
+                    {
+                        return Some(rec.clone());
+                    }
+                }
             }
         }
 

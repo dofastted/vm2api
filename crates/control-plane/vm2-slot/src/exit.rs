@@ -297,6 +297,17 @@ impl ProxyPool {
         }
     }
 
+    /// Slots of `own` that count against the limit of `platform`. A slot of unknown platform counts:
+    /// it may be the one that holds the exclusive seat.
+    fn same_platform_count<F>(own: &[String], platform: BindPlatform, classify: &F) -> usize
+    where
+        F: Fn(&str) -> Option<BindPlatform>,
+    {
+        own.iter()
+            .filter(|id| classify(id).is_none_or(|other| other == platform))
+            .count()
+    }
+
     fn check_bind_capacity<F>(
         &self,
         own: &[String],
@@ -310,16 +321,7 @@ impl ProxyPool {
         match platform {
             Some(p @ (BindPlatform::Codex | BindPlatform::Gemini)) => {
                 let plat_limit = self.bind_limit_for(Some(p));
-                let same_platform_count = own
-                    .iter()
-                    .filter(|existing| match classify(existing) {
-                        Some(other) => other == p,
-                        // Conservative fallback when existing slot's platform is unknown:
-                        // treat it as potentially occupying the exclusive platform slot.
-                        None => true,
-                    })
-                    .count();
-                if same_platform_count as f64 >= plat_limit {
+                if Self::same_platform_count(own, p, classify) as f64 >= plat_limit {
                     return Err(BindError::BindLimit {
                         max: plat_limit as u32,
                     });
@@ -569,7 +571,7 @@ impl ProxyPool {
         }
     }
 
-    /// Whether a new slot of `owner` may be auto-allocated to this row.
+    /// Whether auto-allocation may use this row for a new slot of `owner`, seats aside.
     fn allocatable(&self, p: &JsObject, owner: Option<&str>, local_target: &str) -> bool {
         if self
             .eligibility
@@ -592,17 +594,21 @@ impl ProxyPool {
         if !enabled(p) || st == "dead" || st == "fail" {
             return false;
         }
-        if self.blocked(p).is_some() {
-            return false;
-        }
-        (bound_vm_ids_of(p).len() as f64) < self.bind_limit()
+        self.blocked(p).is_none()
     }
 
-    /// Slots a controller-local, platform-owned create can still bind: on one picked row
-    /// (the `bind` rules), or over every row auto-allocation may use.
-    pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
-        let limit = self.bind_limit();
-        let free = |p: &JsObject| (limit - bound_vm_ids_of(p).len() as f64).max(0.0) as usize;
+    /// Slots of `platform` a controller-local, platform-owned create can still bind: on one
+    /// picked row (the `bind` rules), or over every row auto-allocation may use.
+    pub fn open_seats(&self, proxy_id: Option<&str>, platform: BindPlatform) -> usize {
+        let free = |p: &JsObject| {
+            let own = bound_vm_ids_of(p);
+            let mut room = self.bind_limit() - own.len() as f64;
+            if platform != BindPlatform::Claude {
+                let used = Self::same_platform_count(&own, platform, &self.vm_platform_of);
+                room = room.min(self.bind_limit_for(Some(platform)) - used as f64);
+            }
+            room.max(0.0) as usize
+        };
         match proxy_id {
             Some(id) => self
                 .row(id)
@@ -749,35 +755,10 @@ impl ProxyPool {
                     }
                 }
             }
-            if self
-                .eligibility
-                .as_ref()
-                .is_some_and(|e| e.reserved(p, owner.as_deref()))
-            {
-                return false;
-            }
-            if self
-                .config
-                .degraded_pool_ids
-                .contains(&str_or_empty(p.get("id")))
-            {
-                return false;
-            }
-            if is_local_egress_proxy(Some(&row_value(p)))
-                && str_or_empty(p.get("id")) != local_target
-            {
-                return false;
-            }
-            let st = status(p);
-            if !enabled(p) || st == "dead" || st == "fail" {
-                return false;
-            }
-            if self.blocked(p).is_some() {
-                return false;
-            }
-            let own = bound_vm_ids_of(p);
-            self.check_bind_capacity(&own, effective_platform, &combined)
-                .is_ok()
+            self.allocatable(p, owner.as_deref(), &local_target)
+                && self
+                    .check_bind_capacity(&bound_vm_ids_of(p), effective_platform, &combined)
+                    .is_ok()
         };
         let mut candidates: Vec<&JsObject> = self
             .rows
@@ -1308,8 +1289,8 @@ mod proxy_geo_tests {
             },
         );
         let id = |r: Option<JsObject>| r.map(|r| str_or_empty(r.get("id")));
-        assert_eq!(pool.open_seats(None), 2);
-        assert_eq!(pool.open_seats(Some("kept")), 1);
+        assert_eq!(pool.open_seats(None, BindPlatform::Claude), 2);
+        assert_eq!(pool.open_seats(Some("kept"), BindPlatform::Claude), 1);
         // The slot already on the row stays there; new slots go elsewhere until none is left.
         assert_eq!(
             id(pool.allocate_for_vm("vm-a", None, true)).as_deref(),
@@ -1327,7 +1308,7 @@ mod proxy_geo_tests {
 
     #[test]
     fn open_seats_counts_only_rows_a_new_slot_can_bind() {
-        let pool = ProxyPool::new(
+        let mut pool = ProxyPool::new(
             vec![
                 obj(
                     r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4","bound_vm_ids":["vm-a"]}"#,
@@ -1344,10 +1325,24 @@ mod proxy_geo_tests {
                 ..PoolConfig::default()
             },
         );
-        assert_eq!(pool.open_seats(None), 3);
-        assert_eq!(pool.open_seats(Some("p1")), 1);
-        assert_eq!(pool.open_seats(Some("dead")), 0);
-        assert_eq!(pool.open_seats(Some("missing")), 0);
+        let claude = BindPlatform::Claude;
+        assert_eq!(pool.open_seats(None, claude), 3);
+        assert_eq!(pool.open_seats(Some("p1"), claude), 1);
+        assert_eq!(pool.open_seats(Some("dead"), claude), 0);
+        assert_eq!(pool.open_seats(Some("missing"), claude), 0);
+
+        // A Codex slot takes the only Codex seat of a row; a Claude slot leaves it open.
+        let codex = BindPlatform::Codex;
+        for (bound, open) in [(BindPlatform::Codex, 0), (BindPlatform::Claude, 1)] {
+            pool.vm_platform_of = Box::new(move |id| (id == "vm-a").then_some(bound));
+            assert_eq!(pool.open_seats(Some("p1"), codex), open);
+            assert_eq!(pool.open_seats(None, codex), open + 1);
+            assert_eq!(
+                pool.check_bind_capacity(&["vm-a".to_owned()], Some(codex), &pool.vm_platform_of)
+                    .is_ok(),
+                open > 0
+            );
+        }
     }
 
     #[test]

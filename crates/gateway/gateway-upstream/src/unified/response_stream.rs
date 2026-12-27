@@ -4,13 +4,14 @@ use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptDraft, AttemptIdMap, BTreeMap, BTreeSet,
     Bytes, BytesMut, CanonicalStreamError, CcIdentity, ClientCancelDropState, ClientOutputLimiter,
     ClientStreamEncoder, CodexBodyStream, CollectedFlatResponse, CompactString,
-    DebugResponseCapture, DecodeError, ExtraBillingUsage, FlatResultCollector, FlatStopReason,
-    FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig, PersonaResponseMaskConfig,
-    PersonaTextStreamMasker, RawSseGateInput, ResolvedRequestLog, SlotContext,
-    SseCollectionDeadline, SseMode, SseProcessorConfig, SseRedactionRestorer, SseStreamProcessor,
-    SseTransformOptions, SseTransformPlan, TargetChannel, UpstreamStreamError, Utf8SseFrameDecoder,
-    Value, WireProtocol, apply_persona_hide_to_flat_usage, evaluate_raw_sse_fast_path_parity,
-    flat_stop_reason_to_log, is_context_length_exceeded_message, mpsc,
+    DebugResponseCapture, DecodeError, Duration, ExtraBillingUsage, FlatResultCollector,
+    FlatStopReason, FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig,
+    PersonaResponseMaskConfig, PersonaTextStreamMasker, RawSseGateInput, ResolvedRequestLog,
+    SlotContext, SseCollectionDeadline, SseMode, SseProcessorConfig, SseRedactionRestorer,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, TargetChannel, UpstreamStreamError,
+    Utf8SseFrameDecoder, Value, WireProtocol, apply_persona_hide_to_flat_usage,
+    evaluate_raw_sse_fast_path_parity, flat_stop_reason_to_log, is_context_length_exceeded_message,
+    mpsc,
 };
 
 use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
@@ -786,11 +787,15 @@ pub(super) async fn hold_until_first_stream_commit(
         upstream_model,
         deadline,
         None,
+        None,
     )
     .await?;
     Ok((evs, eof, framer, utf8_rem))
 }
 
+/// `stall_after`: when the deadline ends the hold, an upstream silent for at least this long counts
+/// as an idle timeout. `None` never counts the deadline as one.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn hold_until_first_stream_commit_with_cancel(
     diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
@@ -798,6 +803,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     upstream_is_sse: bool,
     upstream_model: &str,
     deadline: Instant,
+    stall_after: Option<Duration>,
     mut cancel_state: Option<&mut ClientCancelDropState>,
 ) -> Result<
     (
@@ -879,10 +885,15 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     let mut buffered = Vec::new();
 
     loop {
+        let waiting_since = Instant::now();
         let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
         {
             Ok(opt) => opt,
             Err(_) => {
+                if stall_after.is_some_and(|silence| waiting_since.elapsed() >= silence) {
+                    diagnostics.stream_transport_error =
+                        Some(crate::error::UpstreamTransportKind::IdleTimeout);
+                }
                 return Err(CanonicalStreamError {
                     code: CompactString::const_new("upstream_timeout"),
                     message: "upstream pre-commit deadline exceeded".to_owned(),
@@ -981,6 +992,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                 }
             }
             Some(Err(e)) => {
+                diagnostics.stream_transport_error = Some(e.kind);
                 return Err(CanonicalStreamError {
                     code: CompactString::const_new("upstream_precommit_disconnect"),
                     message: e.to_string(),
@@ -1250,12 +1262,15 @@ pub(super) async fn collect_full_response_from_upstream(
                     Ok(None) => break,
                     Err(_) => return Err(collection.timeout()),
                 };
-            let chunk = chunk_res.map_err(|e| CanonicalStreamError {
-                code: CompactString::const_new("upstream_truncated"),
-                message: e.to_string(),
-                status: 502,
-                retryable: false,
-                is_context_length_exceeded: false,
+            let chunk = chunk_res.map_err(|e| {
+                diagnostics.stream_transport_error = Some(e.kind);
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                }
             })?;
             total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
             if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
@@ -1334,6 +1349,13 @@ pub(super) async fn collect_full_response_from_upstream(
                 &mut explicit_stream_err,
                 cancel_state,
             );
+            // A non-streaming POST can still receive Codex SSE. Its terminal batch
+            // already carries the final usage or error, even if the body stays open.
+            if cancel_state.target_channel == Some(TargetChannel::CodexOAuth)
+                && (decoder.responses_has_emitted_stop() || explicit_stream_err.is_some())
+            {
+                break;
+            }
             if limiter
                 .as_ref()
                 .is_some_and(ClientOutputLimiter::is_triggered)

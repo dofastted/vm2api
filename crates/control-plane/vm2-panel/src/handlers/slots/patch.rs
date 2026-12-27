@@ -1223,6 +1223,11 @@ async fn run_patch(
         if let Err(resp) = apply_afo(lc, rt, id, &cur, &afo, &b).await {
             return resp;
         }
+        if afo.schedulable == Some(true)
+            && let Some(r) = svc.sched_runtime.as_ref()
+        {
+            r.manual_enabled(id).await;
+        }
     }
     // 3. The drawer view.
     let resp = super::list::detail_response(state, svc, id, role, auth).await;

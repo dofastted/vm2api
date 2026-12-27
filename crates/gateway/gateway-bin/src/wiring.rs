@@ -2547,6 +2547,25 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
+        // Team members share chatgpt_account_id. As in batch import, conflicting
+        // known emails rule out a reimport without changing the quota or billing key.
+        for node in &snap.nodes {
+            if node.node_type == NodeType::CodexVm
+                && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
+                && let Some(email) = vm
+                    .pointer("/codex/email")
+                    .or_else(|| vm.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                snap.codex_member_hashes.insert(
+                    node.node_key.clone(),
+                    Sha256::digest(email.to_ascii_lowercase()).into(),
+                );
+            }
+        }
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }

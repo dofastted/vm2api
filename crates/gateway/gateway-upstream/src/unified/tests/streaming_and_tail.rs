@@ -238,6 +238,53 @@ pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_b
     );
 }
 
+pub(super) fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress() {
+    let cfg = FailoverConfig::default().resolve_with_routing(&json!({
+        "failover": {
+            "total_retry_deadline_ms": 120_000,
+            "first_byte_timeout_ms": 600_000
+        }
+    }));
+    let routing = json!({});
+    // OpenAI streaming with active keepalive honors `first_byte_timeout_ms + 10s` margin
+    // rather than truncating to `total_retry_deadline_ms` (120s).
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&cfg, &routing, ModelFamily::Openai, b"{}"),
+        610_000
+    );
+    let shorter = FailoverConfig::default().resolve_with_routing(&json!({
+        "failover": {
+            "total_retry_deadline_ms": 120_000,
+            "first_byte_timeout_ms": 300_000
+        }
+    }));
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&shorter, &routing, ModelFamily::Openai, b"{}"),
+        310_000
+    );
+    assert_eq!(
+        keepalive_pre_commit_deadline_ms_for_family(&cfg, &routing, ModelFamily::Claude, b"{}"),
+        120_000
+    );
+
+    // UnifiedIngress on `/v1/responses` also widens its outer deadline to cover OpenAI's 600s budget.
+    let mut ingress = UnifiedIngress::from(UnifiedRequestContext {
+        request_id: "openai-ingress-dl".into(),
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#,
+        ),
+        api_key: ApiKeyAuthRecord::default(),
+        client_ip: None,
+        device_id: None,
+    });
+    assert!(ingress.keepalive(&routing, false).is_some());
+    assert_eq!(ingress.keepalive_deadline_ms(&cfg, &routing), 610_000);
+}
+
 pub(super) fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
     let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
         let mut encoder = build_client_stream_encoder(

@@ -2810,23 +2810,29 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
 #[tokio::test]
 async fn codex_spent_week_blocks_pinned_tests_and_images_until_reset() {
     use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
-    use scheduler_proto::{BootstrapRequest, RestrictReason, Role, ScheduleError};
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSyncRequest, RestrictReason, Role, ScheduleError,
+        TelemetryBatchRequest, TelemetrySource,
+    };
 
     let now = 1_780_400_000_000;
     let clock = Arc::new(ManualClock::new(now));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
-    let node = codex_node("weekly", None, None);
+    let mut node = codex_node("weekly", None, None);
+    node.account_session_key = Some("openai:weekly".into());
     let key = node.node_key.clone();
+    let config = |version| ConfigSnapshot {
+        config_version: version,
+        pools: vec![pool_with(node.clone())],
+        nodes: vec![node.clone()],
+        codex_grant_versions: [(key.clone(), version)].into(),
+        ..Default::default()
+    };
     engine.bootstrap(BootstrapRequest {
         controller_epoch: "ep1".into(),
         role: Role::Leader,
         config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            pools: vec![pool_with(node.clone())],
-            nodes: vec![node],
-            ..Default::default()
-        },
+        config_snapshot: config(1),
         initial_telemetry: vec![NodeTelemetryUpdate {
             node_key: key.clone(),
             quota_util_7d_pct: Some(100.0),
@@ -2846,6 +2852,34 @@ async fn codex_spent_week_blocks_pinned_tests_and_images_until_reset() {
     req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
     req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
     req.no_queue = true;
+    engine.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: config(2),
+    });
+    engine.update_telemetry_from_at(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: key.clone(),
+                quota_official_probe: Some(true),
+                quota_sampled_at_ms: Some(now),
+                quota_util_5h_pct: Some(5.0),
+                quota_reset_7d_at_ms: Some(Some(now + 90_000)),
+                ..Default::default()
+            }],
+        },
+        now,
+        &engine.config_snapshot().codex_grant(&key).unwrap(),
+    );
+    assert_eq!(
+        engine.live_snapshot().nodes[0].restriction_until_ms,
+        Some(now + 60_000)
+    );
+    assert!(matches!(
+        engine.acquire(req.clone()).await,
+        Err(ScheduleError::PoolExhausted { .. })
+    ));
     req.protocol = "openai.images".into();
     assert!(matches!(
         engine.acquire(req.clone()).await,

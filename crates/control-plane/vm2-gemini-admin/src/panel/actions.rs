@@ -270,7 +270,7 @@ impl GeminiPanel {
                     )));
                 };
                 if schedulable {
-                    self.retest(id, None, None).await?;
+                    self.retest_for_enable(id).await?;
                     self.cancel_auto_stop(id, &actor, "schedule_reopened", None, None, true);
                 }
                 let mut patch = Map::new();
@@ -883,13 +883,8 @@ impl GeminiPanel {
         after: Option<&str>,
         allowed: impl Fn(&str) -> bool,
     ) -> Vec<String> {
-        let models = self.deps.catalog.project_models(env);
-        let pool = if models.testable.is_empty() {
-            &models.visible
-        } else {
-            &models.testable
-        };
-        let mut candidates: Vec<&String> = pool
+        let models = self.deps.catalog.project_models(env).testable;
+        let mut candidates: Vec<&String> = models
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")
@@ -986,6 +981,15 @@ impl GeminiPanel {
         let run = self.test_runs.wait(id, &run_id).await?;
         self.invalidate_inventory_cache(Some(id));
         Ok(run)
+    }
+
+    /// The model test of a manual enable. An earlier ban is lifted first, because a passing test
+    /// cannot replace it; what the test itself reports does not stop the environment again.
+    pub(crate) async fn retest_for_enable(&self, id: &str) -> Result<(), PanelError> {
+        self.deps.slot_sync.manual_enabled(id).await;
+        let run = self.retest(id, None, None).await;
+        self.deps.slot_sync.manual_enabled(id).await;
+        run.map(drop)
     }
 
     async fn start_model_test(
@@ -1187,7 +1191,7 @@ impl GeminiPanel {
         if !patch.is_empty() {
             let reopened = patch.get("schedulable") == Some(&Value::Bool(true));
             if reopened {
-                self.retest(id, None, None).await?;
+                self.retest_for_enable(id).await?;
                 self.cancel_auto_stop(id, actor, "schedule_reopened", None, None, true);
             }
             if let Err(e) = self.deps.prefs.patch(id, &patch) {
@@ -1250,7 +1254,7 @@ impl GeminiPanel {
         self.deps.catalog_sync.sync_discovered_models(&env);
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_enable").await;
-        self.retest(id, None, None).await?;
+        self.retest_for_enable(id).await?;
         self.deps
             .prefs
             .patch(

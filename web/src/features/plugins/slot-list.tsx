@@ -269,7 +269,11 @@ function SlotRow({
                 {fmtClock(probedAt, p.now)}
               </p>
             ) : null}
-            <Schedule slot={slot} enabled={p.enabled} now={p.now} />
+            <Schedule
+              slot={slot}
+              enabled={p.enabled && (p.config.scheduled_probe_enabled ?? true)}
+              now={p.now}
+            />
           </div>
           <div className='min-w-0' data-cell='action'>
             <span className={LABEL}>最近动作与代理</span>

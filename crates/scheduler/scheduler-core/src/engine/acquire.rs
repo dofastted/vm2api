@@ -461,7 +461,7 @@ impl SchedulerEngine {
                     timeout_ms
                 };
                 let first_wait_ms = self
-                    .claude_spill_wait_ms(&snap, start_pool, &gate_key, &req)
+                    .early_spill_wait_ms(&snap, start_pool, &gate_key, &req)
                     .filter(|wait| {
                         wait.saturating_add(start_pool.slot_switch_enqueue_buffer_ms.max(1))
                             < normal_wait_ms
@@ -583,6 +583,7 @@ impl SchedulerEngine {
             };
             let mut overflow_req = req.clone();
             overflow_req.no_queue |= early_spill;
+            overflow_req.self_contained_responses &= early_spill;
             if !overflow_req.exclude_nodes.contains(&holder_node) {
                 overflow_req.exclude_nodes.push(holder_node.clone());
             }
@@ -963,7 +964,15 @@ impl SchedulerEngine {
         })
     }
 
-    fn claude_spill_wait_ms(
+    fn healthy_codex_stand_in(candidate: &AdmittedCandidate<'_>) -> bool {
+        candidate.node_type == NodeType::CodexVm
+            && !candidate.is_probe_one
+            && !candidate.is_ban_probe
+            && candidate.restricted_band == 0
+            && candidate.metrics.has_free_seat()
+    }
+
+    fn early_spill_wait_ms(
         &self,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
@@ -972,9 +981,16 @@ impl SchedulerEngine {
     ) -> Option<u64> {
         const FIRST_SPILL_MS: u64 = 3_000;
         const REUSE_STAND_IN_MS: u64 = 1;
-        if req.model_family != ModelFamily::Claude
+        let codex = req.model_family == ModelFamily::Openai
+            && req.self_contained_responses
+            && !req.has_trailing_tool_results
+            && req.codex_response_node.is_none()
+            && req.pin_node_key.is_none()
+            && pool.session_overflow_policy != SessionOverflowPolicy::Strict;
+        let claude = req.model_family == ModelFamily::Claude
+            && pool.session_overflow_policy == SessionOverflowPolicy::SpillImmediately;
+        if !(codex || claude)
             || req.is_tool_continuation
-            || pool.session_overflow_policy != SessionOverflowPolicy::SpillImmediately
             || self.session_gates.peek(gate_key) != (true, 0)
         {
             return None;
@@ -982,6 +998,9 @@ impl SchedulerEngine {
         let (_, _, holder, true, _, _) = self.find_session_gate_holder(gate_key)? else {
             return None;
         };
+        if codex && snap.get_node(&holder)?.node_type != NodeType::CodexVm {
+            return None;
+        }
         let now = self.now_ms();
         let stick = affinity::get_live_session_stick(&self.session_sticks, gate_key, now)
             .filter(|stick| pool.session_sticky_enabled && stick.pinned_node == holder);
@@ -1000,6 +1019,16 @@ impl SchedulerEngine {
             false,
             Some(&self.account_caps),
         );
+        if codex {
+            // Same-session FIFO, not Scenario C (other sessions occupying a sticky node).
+            // WaitThenSpill always grants the full grace period, even on a reused stand-in.
+            return admitted
+                .iter()
+                .any(|candidate| {
+                    candidate.node_key != holder && Self::healthy_codex_stand_in(candidate)
+                })
+                .then_some(FIRST_SPILL_MS);
+        }
         let stand_in = stick.and_then(|entry| entry.stand_in_node);
         admitted
             .iter()
@@ -1794,6 +1823,13 @@ impl SchedulerEngine {
                         }
                     },
                 );
+            // Recheck after the FIFO grace period and switch buffer. Losing a free seat
+            // must resume FIFO, not select a degraded account or a fallback pool early.
+            if session_gate_overflow_node.is_some() && req.self_contained_responses {
+                admitted.retain(|candidate| {
+                    cur_pool.id == start_pool.id && Self::healthy_codex_stand_in(candidate)
+                });
+            }
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
             if !req.is_ephemeral_probe && !admitted.is_empty() {
@@ -3429,7 +3465,7 @@ mod headroom_tests {
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
         req.is_tool_continuation = false;
 
-        // Non-yielding primary key can use the reserved 30%.
+        // A non-yielding key can use the reserved 30%.
         req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
     }

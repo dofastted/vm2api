@@ -716,6 +716,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     }),
                 );
             }
+            FlatStreamEvent::ItemMeta { .. } => {}
             FlatStreamEvent::ToolCallStart {
                 index,
                 call_id,

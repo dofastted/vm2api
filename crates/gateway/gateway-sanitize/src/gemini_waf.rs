@@ -224,9 +224,16 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
             // DataURL folding/attaching.
             cfg.inbound_system_mode = InboundSystemMode::Default;
             cfg.system_placement = SystemPlacementMode::System;
-            cfg.waf_enabled = true;
-            cfg.rewrite_agent_guidelines = true;
+            // The subscription gate rejects disabled WAF before dispatch. For other
+            // zero callers keep only mandatory identity protection, never implicitly
+            // enable optional rewrites or custom rules (including on a reload).
             if !user_waf_enabled {
+                cfg.waf_enabled = true;
+                cfg.rewrite_agent_guidelines = false;
+                cfg.rewrite_codemode = false;
+                cfg.strip_billing_headers = false;
+                cfg.strip_ctf_policy = CtfPolicyStripMode::Off;
+                cfg.waf_custom_rules.clear();
                 cfg.data_url_mode = DataUrlMode::Keep;
             }
             if cfg.prompt_normalization == PromptNormalizationMode::Off {

@@ -166,9 +166,9 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
         trimmed.to_owned()
     };
 
-    let saved = saved_routing
-        .get("anthropic")
-        .and_then(|a| a.get("brand_sanitizer"));
+    let normalized_anthropic =
+        vm2_core::routing::normalize::normalize_anthropic_routing(saved_routing.get("anthropic"));
+    let saved = normalized_anthropic.get("brand_sanitizer");
     let effective = match input.get("config") {
         Some(patch) => {
             crate::routing::validate::brand_sanitizer_patch(patch, "config")?;
@@ -179,6 +179,7 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
             if let Some(p) = patch.as_object() {
                 for k in [
                     "enabled",
+                    "scrub_third_party_agent_headers",
                     "replacement_mode",
                     "clean_competitor_brands",
                     "clean_open_source_models",
@@ -233,7 +234,11 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
         .as_object()
         .map(AnthropicSanitizerConfig::from_brand_sanitizer_map)
         .unwrap_or_default();
-    if managed && sanitizer_cfg.enabled {
+    let scrub_headers = effective
+        .get("scrub_third_party_agent_headers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if managed && (sanitizer_cfg.enabled || scrub_headers) {
         AnthropicPreSanitizer::new().scrub_third_party_brands(&mut draft, &sanitizer_cfg);
     }
 

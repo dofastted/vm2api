@@ -155,7 +155,8 @@ pub(super) const CODE_PLACEHOLDER_PREFIX: &str = "__PROMPT_SANITIZER_CODE_BLOCK_
 #[serde(rename_all = "snake_case")]
 pub enum PromptNormalizationMode {
     /// Scrubs system directives, Turn 1 leading/anchored system blocks, Turn 2+ `<system-*>`
-    /// envelopes, and tool descriptions, while leaving ordinary user prose untouched.
+    /// envelopes, and tool descriptions. In ordinary user / assistant text it only neutralizes an
+    /// explicit identity declaration opening the block; all other prose stays untouched.
     #[default]
     Auto,
     /// Also scrubs client/vendor persona declarations in ordinary user prose outside fenced code.
@@ -804,6 +805,13 @@ impl GeminiWafConfig {
             .and_then(Value::as_bool)
         {
             self.strip_billing_headers = sb;
+        }
+        if let Some(strip) = waf
+            .get("strip_sdk_intro")
+            .or_else(|| waf.get("stripSdkIntro"))
+            .and_then(Value::as_bool)
+        {
+            self.strip_sdk_intro = strip;
         }
         if let Some(ctf_val) = waf
             .get("strip_ctf_policy")

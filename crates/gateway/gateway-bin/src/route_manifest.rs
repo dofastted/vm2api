@@ -752,6 +752,20 @@ mod tests {
     }
 
     #[test]
+    fn remediation_and_mortality_routes_reach_the_panel() {
+        let o = RouteOwnership::embedded_default();
+        for (method, path) in [
+            ("POST", "/api/panel/remediation/recover"),
+            ("GET", "/api/panel/analytics/pool-mortality"),
+        ] {
+            assert!(
+                o.should_serve_control_plane_http_in_rust(method, path),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn observe_forward_counts_each_class_and_samples_unregistered_once() {
         let o = RouteOwnership::new(manifest(&format!(
             "{},{}",

@@ -929,7 +929,8 @@ fn proxy_totals_follow_the_same_slot_limit_as_binding() {
     let mut pool = Pool::load(&[row], Some(&config), 0);
     pool.pool.bind("px-1", "vm-a", false).unwrap();
     pool.pool.bind("px-1", "vm-b", false).unwrap();
-    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
+    let claude = vm2_slot::exit::BindPlatform::Claude;
+    assert_eq!(pool.pool.open_seats(Some("px-1"), claude), 0);
     let vms = [
         json!({"id":"vm-a"}),
         json!({"id":"vm-b","platform":"codex"}),

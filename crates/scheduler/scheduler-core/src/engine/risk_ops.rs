@@ -396,7 +396,7 @@ impl SchedulerEngine {
     }
 
     /// Dynamic watermark key concurrency cap across the Anthropic (`claude_vm`) nodes visible
-    /// to `pool_ids` (or all configured `claude_vm` nodes when `pool_ids` is empty).
+    /// to `pool_ids`. A key bound to no pool has no pool to protect, so it gets no cap.
     pub fn dynamic_key_concurrency_cap(
         &self,
         pool_ids: &[String],
@@ -431,22 +431,16 @@ impl SchedulerEngine {
             }
         };
 
-        if pool_ids.is_empty() {
-            for cfg in &snap.raw.nodes {
-                visit(cfg.node_key.as_str(), cfg.node_type);
-            }
-        } else {
-            for pid in pool_ids {
-                if let Some(pool) = snap
-                    .raw
-                    .pools
-                    .iter()
-                    .find(|p| p.id.as_str() == pid.as_str())
-                {
-                    for m in &pool.members {
-                        if m.enabled {
-                            visit(m.node_key.as_str(), m.node_type);
-                        }
+        for pid in pool_ids {
+            if let Some(pool) = snap
+                .raw
+                .pools
+                .iter()
+                .find(|p| p.id.as_str() == pid.as_str())
+            {
+                for m in &pool.members {
+                    if m.enabled {
+                        visit(m.node_key.as_str(), m.node_type);
                     }
                 }
             }
@@ -615,6 +609,11 @@ mod tests {
             now,
         );
         assert_eq!(shrunk, Some(6));
+        // A key with no bound pool is not measured against every account of the site.
+        assert_eq!(
+            engine.dynamic_key_concurrency_cap(&[], 128, Some(3), Some(4), now),
+            None
+        );
 
         // 5) Same-/24 cascade protection pauses surviving peers.
         let paused = engine.pause_nodes_for_subnet_cascade(

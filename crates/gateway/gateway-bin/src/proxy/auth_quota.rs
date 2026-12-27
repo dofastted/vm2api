@@ -775,7 +775,12 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                     // A lost Redis reply can leave the original permit in use. Apply the
                     // watermark before issuing it, keeping the authenticated record intact.
                     let mut key = api_key.clone();
-                    key.max_concurrency = effective_key_concurrency(dp, &api_key, proto);
+                    key.max_concurrency = effective_key_concurrency(
+                        &dp.fleet_store.routing().raw,
+                        &dp.engine,
+                        &api_key,
+                        proto,
+                    );
                     (key, id.to_owned())
                 });
                 let submitted = Instant::now();
@@ -933,13 +938,18 @@ fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response
     Some(resp)
 }
 
+/// `concurrency.small_pool_key_cap` (off by default) shrinks a key's concurrency while its bound
+/// Claude pools are short of usable accounts.
 fn effective_key_concurrency(
-    dp: &GatewayDataPlane,
+    routing: &serde_json::Value,
+    engine: &scheduler_core::SchedulerEngine,
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Option<u32> {
     let base_max: u32 = api_key.max_concurrency.unwrap_or(0);
-    let effective_max: u32 = if proto == WireProtocol::Anthropic {
+    let enabled =
+        routing.pointer("/concurrency/small_pool_key_cap") == Some(&serde_json::Value::Bool(true));
+    let effective_max: u32 = if enabled && proto == WireProtocol::Anthropic {
         let mut pool_ids: Vec<String> = api_key
             .allowed_pool_ids
             .iter()
@@ -951,7 +961,7 @@ fn effective_key_concurrency(
                 pool_ids.push(def_s);
             }
         }
-        dp.engine
+        engine
             .dynamic_key_concurrency_cap(
                 &pool_ids,
                 i64::from(base_max),
@@ -981,7 +991,9 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Result<ConcurrencyPermit, Response> {
-    let effective_max = effective_key_concurrency(dp, api_key, proto).unwrap_or(0);
+    let effective_max =
+        effective_key_concurrency(&dp.fleet_store.routing().raw, &dp.engine, api_key, proto)
+            .unwrap_or(0);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
     loop {
         match dp
@@ -1037,6 +1049,49 @@ pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requeste
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_pool_key_cap_needs_the_switch_and_a_bound_pool() {
+        let engine = scheduler_core::SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "nodes": [{
+                "node_key": "claude_vm:vm1", "node_type": "claude_vm", "node_id": "vm1",
+                "provider": "anthropic", "enabled": true, "weight_tier": 5, "sub_weight": 10,
+                "capacity": { "max_concurrency": 4 }
+            }],
+            "pools": [{
+                "id": "small",
+                "members": [{
+                    "node_key": "claude_vm:vm1", "node_type": "claude_vm", "node_id": "vm1",
+                    "enabled": true, "member_order": 1
+                }]
+            }]
+        }))
+        .unwrap();
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-key-cap"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snapshot,
+            ..Default::default()
+        });
+        let key = |pools: &[&str]| ApiKeyAuthRecord {
+            max_concurrency: Some(128),
+            allowed_pool_ids: pools.iter().map(|p| CompactString::from(*p)).collect(),
+            ..Default::default()
+        };
+        let cap = |routing: serde_json::Value, key: &ApiKeyAuthRecord| {
+            effective_key_concurrency(&routing, &engine, key, WireProtocol::Anthropic).unwrap()
+        };
+        let on = serde_json::json!({ "concurrency": { "small_pool_key_cap": true } });
+        let off = serde_json::json!({ "concurrency": { "small_pool_key_cap": false } });
+
+        assert_eq!(cap(serde_json::json!({}), &key(&["small"])), 128);
+        assert_eq!(cap(off, &key(&["small"])), 128);
+        assert!(cap(on.clone(), &key(&["small"])) < 128);
+        assert_eq!(cap(on, &key(&[])), 128, "a key bound to no pool");
+    }
 
     #[test]
     fn only_a_full_scope_is_a_concurrency_refusal() {

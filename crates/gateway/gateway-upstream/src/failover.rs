@@ -483,6 +483,7 @@ pub struct FailoverRunner {
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    non_resumable_tool_continuations: Arc<crate::unified::NonResumableToolContinuationStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
@@ -704,6 +705,9 @@ impl FailoverRunner {
             )),
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            non_resumable_tool_continuations: Arc::new(
+                crate::unified::NonResumableToolContinuationStore::new(),
+            ),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
@@ -1178,6 +1182,12 @@ impl FailoverRunner {
 
     pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
         &self.gemini_tool_continuations
+    }
+
+    pub fn non_resumable_tool_continuations(
+        &self,
+    ) -> &Arc<crate::unified::NonResumableToolContinuationStore> {
+        &self.non_resumable_tool_continuations
     }
 
     pub fn gemini_conversation_lineage(

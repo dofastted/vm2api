@@ -265,11 +265,7 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
             AccountBanned
                 | CredentialRevoked
                 | BanSuspected
-                | VerifyAccount
                 | Reauth
-                | LocationUnsupported
-                | ClientUnsupported
-                | AccountIneligible
                 | AuthRejected
                 | InferenceSucceeded
         )
@@ -937,13 +933,7 @@ pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<Persiste
             if state.channel == Channel::GeminiHost {
                 return matches!(
                     entry.current.code,
-                    AccountBanned
-                        | CredentialRevoked
-                        | VerifyAccount
-                        | Reauth
-                        | LocationUnsupported
-                        | ClientUnsupported
-                        | AccountIneligible
+                    AccountBanned | CredentialRevoked | Reauth
                 ) || (entry.current.source == Source::ModelTest
                     && matches!(
                         entry.current.code,
@@ -995,16 +985,11 @@ pub fn hydrate_from_persisted(
             continue;
         }
         if channel == Channel::GeminiHost {
-            let is_ab_credential = matches!(
-                slot.code,
-                AccountBanned
-                    | CredentialRevoked
-                    | VerifyAccount
-                    | Reauth
-                    | LocationUnsupported
-                    | ClientUnsupported
-                    | AccountIneligible
-            );
+            // Rows of an earlier build. Without them the account is simply tested again.
+            if adapters::gemini::is_retested_rejection(slot.code) {
+                continue;
+            }
+            let is_ab_credential = matches!(slot.code, AccountBanned | CredentialRevoked | Reauth);
             if slot.source != Source::ModelTest
                 && !(slot.source == Source::Inference && is_ab_credential)
                 && !(slot.source == Source::Refresh
@@ -1253,25 +1238,6 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
                     ("ban_suspected", Some("ban_suspected".to_owned()))
                 }
                 CredentialState::Revoked => ("reauth_required", Some("oauth_revoked".to_owned())),
-                CredentialState::NeedsUserAction { action } => match action {
-                    UserAction::Reauth | UserAction::NewCredential => {
-                        ("reauth_required", Some("reauth_required".to_owned()))
-                    }
-                    UserAction::VerifyAccount => (
-                        "verification_required",
-                        Some("verification_required".to_owned()),
-                    ),
-                    UserAction::ChangeLocation => (
-                        "location_unsupported",
-                        Some("location_unsupported".to_owned()),
-                    ),
-                    UserAction::ChangeClient => {
-                        ("client_unsupported", Some("client_unsupported".to_owned()))
-                    }
-                    UserAction::CheckEligibility => {
-                        ("account_ineligible", Some("account_ineligible".to_owned()))
-                    }
-                },
                 _ => ("reauth_required", Some("reauth_required".to_owned())),
             }
         } else if let Some(fault) = account.or(initial_limit) {
@@ -1288,9 +1254,11 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             _ => None,
         };
         // A group cannot be retested until both the account and the path permit it.
-        // Quarantined A/B accounts (Banned/Revoked/NeedsUserAction) must not loop probes.
+        // Banned, revoked and re-login accounts must not loop probes.
+        let blocked_until = account.into_iter().chain(path).filter_map(probe_at).max();
         let next_probe_at_ms = if let CredentialState::SuspectedBan { until_ms, .. } = credential {
-            Some(until_ms)
+            // A recovery test that failed for another reason sets a later time.
+            Some(until_ms).max(blocked_until)
         } else if matches!(
             credential,
             CredentialState::Banned
@@ -1299,12 +1267,7 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
         ) {
             None
         } else {
-            account
-                .into_iter()
-                .chain(path)
-                .filter_map(probe_at)
-                .max()
-                .or_else(|| findings.iter().filter_map(probe_at).min())
+            blocked_until.or_else(|| findings.iter().filter_map(probe_at).min())
         };
         GeminiHealth {
             last_test: state.last_test.clone(),

@@ -11,6 +11,7 @@
 //! - Real key-pool access resolution over PG `scheduler_pools`, `key_pool_bindings`,
 //!   `scheduler_pool_members`, `VmStore` owners, and `gemini_owners` (replacing the old stub!).
 
+use crate::cp_wire::slots::ResyncCallback;
 use async_trait::async_trait;
 use gateway_store::{AuthStore as _, GatewayStore};
 use scheduler_core::SchedulerEngine;
@@ -226,6 +227,7 @@ pub struct EngineSchedulerControl {
     pub role: Arc<RoleCell>,
     pub vm_store: Arc<VmStore>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub on_resync: ResyncCallback,
 }
 
 fn s(v: Option<&Value>) -> Option<&str> {
@@ -1002,6 +1004,25 @@ impl SchedulerControl for EngineSchedulerControl {
                     Ok(n) => db_cleared = n,
                     Err(e) => {
                         tracing::warn!(node_key = %key, error = %e, "unrest_db_clear failed")
+                    }
+                }
+                // Lifting a Claude / Codex ban by hand also undoes the automatic stop. A Gemini
+                // environment stays off until its own switch is turned on.
+                if res.ok && matches!(node_type, "claude_vm" | "codex_vm") {
+                    match self
+                        .store
+                        .remediation()
+                        .finish_manual_enable(node_type, node_id, None)
+                        .await
+                    {
+                        Ok(c) => {
+                            if c.publish(self.store.cache().as_ref()) {
+                                (self.on_resync)("manual_enable");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(node_key = %key, error = %e, "manual enable was not recorded")
+                        }
                     }
                 }
             }

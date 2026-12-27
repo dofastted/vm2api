@@ -216,7 +216,10 @@ impl EnvCatalog for UnportedCatalog {
             .map(|_| list("call_models"));
         ModelProjection {
             raw_enabled: models.clone(),
-            testable: call_visible.clone().unwrap_or_else(|| models.clone()),
+            testable: call_visible
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| models.clone()),
             visible: models,
             call_visible,
             model_efforts: serde_json::Map::new(),

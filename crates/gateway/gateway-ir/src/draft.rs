@@ -334,7 +334,7 @@ impl AttemptIdMap {
         let mut cur: Cow<'a, str> = Cow::Borrowed(text);
         if !self.redaction_placeholder_to_secret.is_empty() {
             let table = self.get_or_compile_redaction_ac();
-            if let Some(replaced) = apply_compiled_ac(&cur, &table, false) {
+            if let Some(replaced) = apply_compiled_ac(&cur, &table, ReplacementContext::Text) {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -346,7 +346,7 @@ impl AttemptIdMap {
         }
         if !self.git_shas.upstream_to_client.is_empty() {
             let table = self.get_or_compile_git_shas_ac();
-            if let Some(replaced) = apply_compiled_ac(&cur, &table, true) {
+            if let Some(replaced) = apply_compiled_ac(&cur, &table, ReplacementContext::GitSha) {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -532,7 +532,8 @@ impl AttemptIdMap {
             return text.to_owned();
         }
         let table = self.get_or_compile_git_shas_ac();
-        apply_compiled_ac(text, &table, true).unwrap_or_else(|| text.to_owned())
+        apply_compiled_ac(text, &table, ReplacementContext::GitSha)
+            .unwrap_or_else(|| text.to_owned())
     }
 
     /// Finds the earliest byte offset in `text` that begins a trailing incomplete virtual-path
@@ -710,13 +711,23 @@ impl AttemptIdMap {
         escaped
     }
 
+    /// Restore tokens in a streamed JSON string without escaping surrounding syntax.
+    pub fn unmask_redacted_json_fragment(&self, text: &str) -> String {
+        if !self.has_redactions() || text.is_empty() {
+            return text.to_owned();
+        }
+        let table = self.get_or_compile_redaction_ac();
+        apply_compiled_ac(text, &table, ReplacementContext::JsonString)
+            .unwrap_or_else(|| text.to_owned())
+    }
+
     /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
         if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
             return text.to_owned();
         }
         let table = self.get_or_compile_redaction_ac();
-        apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
+        apply_compiled_ac(text, &table, ReplacementContext::Text).unwrap_or_else(|| text.to_owned())
     }
 }
 
@@ -740,10 +751,16 @@ fn compile_ac_table(map: &HashMap<String, String>) -> CompiledAcTable {
     CompiledAcTable { ac, replacements }
 }
 
+enum ReplacementContext {
+    Text,
+    GitSha,
+    JsonString,
+}
+
 fn apply_compiled_ac(
     text: &str,
     table: &CompiledAcTable,
-    require_hex_boundaries: bool,
+    context: ReplacementContext,
 ) -> Option<String> {
     if table.replacements.is_empty() || text.is_empty() {
         return None;
@@ -754,7 +771,7 @@ fn apply_compiled_ac(
     for m in table.ac.find_iter(text) {
         let start = m.start();
         let end = m.end();
-        if require_hex_boundaries {
+        if matches!(context, ReplacementContext::GitSha) {
             let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
             let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
             if prev_is_hex || next_is_hex {
@@ -763,7 +780,12 @@ fn apply_compiled_ac(
         }
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[last..start]);
-        buf.push_str(&table.replacements[m.pattern().as_usize()]);
+        let replacement = &table.replacements[m.pattern().as_usize()];
+        if matches!(context, ReplacementContext::JsonString) {
+            buf.push_str(&escape_json_string_fragment(replacement));
+        } else {
+            buf.push_str(replacement);
+        }
         last = end;
     }
     if let Some(mut buf) = out {

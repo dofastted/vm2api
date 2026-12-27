@@ -2618,3 +2618,26 @@ async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget(
     assert!(err.to_string().contains("timed out"), "{err}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn responses_negotiate_error_trailers_and_every_code_is_a_failure() {
+    let headers = responses_headers();
+    assert_eq!(headers[TE], "trailers");
+    assert_eq!(headers["x-kin-stream-error"], "v1");
+    assert_eq!(headers[CONTENT_TYPE], "application/json");
+
+    let kind = |code: &'static str| {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-tap-turn-timing", HeaderValue::from_static("{}"));
+        trailers.insert("x-kin-stream-error", HeaderValue::from_static(code));
+        kernel_stream_error(&trailers).map(|err| err.kind)
+    };
+    for code in ["ws_read_idle_timeout", "http_read_idle_timeout"] {
+        assert_eq!(kind(code), Some(UpstreamTransportKind::IdleTimeout));
+    }
+    for code in ["ws_close", "ws_reset", "http_body_error", "added_later"] {
+        assert_eq!(kind(code), Some(UpstreamTransportKind::StreamReset));
+    }
+    assert_eq!(kind(""), None);
+    assert!(kernel_stream_error(&HeaderMap::new()).is_none());
+}

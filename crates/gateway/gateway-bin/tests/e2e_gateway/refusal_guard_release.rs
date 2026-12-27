@@ -366,13 +366,14 @@ fn principal(caller: &str) -> RiskPrincipal {
 }
 
 /// The dataplane's identity ban: device row plus session row.
+/// An explicit `refusal` error code bans at once; a bare `stop_reason` needs several sessions.
 async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
     gate.record_upstream_400_refusal_or_session_ban(
         &principal("author"),
         request_id,
         400,
-        None,
-        "Output blocked by content filtering policy",
+        Some("refusal"),
+        "",
         None,
     )
     .await
@@ -686,11 +687,23 @@ pub(crate) async fn legitimate_verdicts_lift_interleaved_writes() {
     h.pg.cleanup().await;
 }
 
-/// One reasoning-extraction refusal already bans the device; a legitimate verdict lifts it.
+/// With the threshold set to one, a single reasoning-extraction refusal bans the device; a
+/// legitimate verdict lifts it.
 pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
     let Some(h) = Harness::open("banextract", "legitimate", 0.95).await else {
         return;
     };
+    h.pg.pool
+        .get()
+        .await
+        .expect("pg client")
+        .execute(
+            "INSERT INTO settings (key, value) VALUES ('risk_audit_policy', $1)",
+            &[&json!({ "reasoning_extraction_device_sessions_threshold": 1 }).to_string()],
+        )
+        .await
+        .expect("set threshold");
+    h.risk.refresh_all().await.expect("load risk snapshot");
     let gate = h.gate();
     let inbound = request(REFUSED);
     let marker = Some("refusal:reasoning_extraction");

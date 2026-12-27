@@ -811,8 +811,8 @@ pub(super) fn universal_boilerplate_strip_tool_result_anchor_empty_system_and_tu
     let draft_tr = AttemptDraft::from_shared(Arc::new(req_tr));
     let out_tr = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
     let blocks = out_tr.payload.messages[0]["content"].as_array().unwrap();
-    assert_eq!(blocks[0]["type"], "tool_result");
-    assert_eq!(blocks[0]["tool_use_id"], "toolu_anchor_1");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "file contents");
     assert_eq!(blocks[1]["type"], "text");
     assert_eq!(blocks[1]["text"].as_str().unwrap(), "Summarize this.");
     assert_eq!(blocks[2]["type"], "text");
@@ -822,6 +822,55 @@ pub(super) fn universal_boilerplate_strip_tool_result_anchor_empty_system_and_tu
             .unwrap()
             .contains("Custom rule for tool follow-up.")
     );
+
+    // 2b. Paired `tool_result` following `assistant(tool_use)` remains `type: "tool_result"` at
+    //     index 0 ahead of trailing user text blocks.
+    let mut req_p = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_p.items.push(FlatItem::user_text(0, "Inspect"));
+    req_p.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_anchor_1".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_p.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_anchor_1".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "file contents".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_p.items.push(FlatItem::user_text(2, "Summarize."));
+    let draft_p = AttemptDraft::from_shared(Arc::new(req_p));
+    let out_p = CcNativeBuilder.fill(&draft_p, &ctx).unwrap();
+    let p_blocks = out_p.payload.messages[2]["content"].as_array().unwrap();
+    assert_eq!(p_blocks[0]["type"], "tool_result");
+    assert_eq!(p_blocks[0]["tool_use_id"], "toolu_anchor_1");
+    assert_eq!(p_blocks[1]["type"], "text");
+    assert_eq!(p_blocks[1]["text"], "Summarize.");
 
     // 3. Turn 1 -> Turn 2 cache prefix invariance: `system[]` and `messages[0]` are identical
     //    (ignoring rolling `cache_control` moved to Turn 2 tail) with ZERO Turn-1-only `# Environment`.
@@ -1827,4 +1876,343 @@ pub(super) fn cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_sk
     assert!(msg0_str.contains("# Environment Variables"));
     assert!(msg0_str.contains("Custom rule: validate schemas first."));
     assert!(msg0_str.contains("print('keep user fence')"));
+}
+
+pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_official_without_affecting_clean_prompts()
+ {
+    // 1. Clean prompt under `zero` stays `zero` (billing-header identity, caller system preserved).
+    let mut clean_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    clean_req
+        .directives
+        .push(SystemDirective::custom_leading("Keep answers concise."));
+    clean_req.items.push(FlatItem::user_text(0, "hello"));
+    clean_req.after_parse();
+    let mut zero_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+    zero_ctx.persona_preset = Some(CompactString::const_new("zero"));
+
+    let clean_out = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(clean_req)), &zero_ctx)
+        .unwrap();
+    let clean_env = clean_out.transport_envelope.as_ref().unwrap();
+    assert_eq!(clean_env["crag_prompt_spec"]["mode"], "zero");
+    assert_eq!(
+        clean_env["crag_prompt_spec"]["identity"]["in_billing"],
+        true
+    );
+    assert!(clean_out.payload.system.is_some());
+
+    // 2. When `AnthropicPreSanitizer` sets `third_party_agent_system_scrubbed = true`, both
+    //    `zero` and `custom` upgrade to `official` (WAF-equivalent official Claude Code identity
+    //    in `system[]`, scrubbed prompt relocated into `messages[0]` `<system-reminder>`).
+    for preset in ["zero", "custom"] {
+        let mut scrubbed_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        scrubbed_req
+            .directives
+            .push(SystemDirective::custom_leading(
+                "You are Claude Code. Follow workspace conventions.",
+            ));
+        scrubbed_req
+            .passthrough
+            .extra_fields
+            .insert("third_party_agent_system_scrubbed".to_owned(), json!(true));
+        scrubbed_req.items.push(FlatItem::user_text(0, "fix tests"));
+        scrubbed_req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-scrub");
+        ctx.persona_preset = Some(CompactString::from(preset));
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(scrubbed_req)), &ctx)
+            .unwrap();
+        let env = out.transport_envelope.as_ref().unwrap();
+        assert_eq!(
+            env["crag_prompt_spec"]["mode"], "official",
+            "{preset} must upgrade to official when third-party agent header was scrubbed"
+        );
+        assert_eq!(env["crag_prompt_spec"]["identity"]["in_system"], true);
+        assert_eq!(
+            env["crag_prompt_spec"]["caller_system"]["policy"],
+            "replace"
+        );
+        assert!(out.payload.system.is_none());
+        let msg0 = serde_json::to_string(&out.payload.messages[0]).unwrap();
+        assert!(msg0.contains("<system-reminder>"));
+        assert!(msg0.contains("Follow workspace conventions."));
+
+        // With `fixed_official = true`, minimal official blocks are emitted directly in `system[]`.
+        let mut fixed_ctx = ctx.clone();
+        fixed_ctx.fixed_official = true;
+        let mut fixed_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        fixed_req
+            .directives
+            .push(SystemDirective::custom_leading("Scrubbed guidance."));
+        fixed_req
+            .passthrough
+            .extra_fields
+            .insert("third_party_agent_system_scrubbed".to_owned(), json!(true));
+        fixed_req.items.push(FlatItem::user_text(0, "hi"));
+        fixed_req.after_parse();
+        let fixed_out = CcNativeBuilder
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(fixed_req)),
+                &fixed_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sys = fixed_out
+            .payload
+            .system
+            .as_ref()
+            .expect("fixed official system");
+        assert!(sys.iter().any(|b| b["text"] == CC_CLI_IDENTITY));
+    }
+
+    // 3. Non-Anthropic models (`gpt-5`, `gemini-2.5-pro`) must NEVER upgrade `zero` -> `official`
+    //    even if `third_party_agent_system_scrubbed` is present on extra_fields.
+    for non_anth_model in ["gpt-5", "gemini-2.5-pro", "ag-claude-sonnet-4-6"] {
+        let mut non_anth_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            non_anth_model,
+            true,
+        ));
+        non_anth_req
+            .directives
+            .push(SystemDirective::custom_leading("Keep prompt untouched."));
+        non_anth_req
+            .passthrough
+            .extra_fields
+            .insert("third_party_agent_system_scrubbed".to_owned(), json!(true));
+        non_anth_req.items.push(FlatItem::user_text(0, "hi"));
+        non_anth_req.after_parse();
+        let non_anth_out = CcNativeBuilder
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(non_anth_req)),
+                &zero_ctx,
+            )
+            .unwrap();
+        let env = non_anth_out.transport_envelope.as_ref().unwrap();
+        assert_eq!(
+            env["crag_prompt_spec"]["mode"], "zero",
+            "non-Anthropic model `{non_anth_model}` must never upgrade zero -> official"
+        );
+    }
+}
+
+pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_turn_between_tool_pair()
+ {
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-orphan");
+
+    // 1. Pure-control `role: "system"` between `assistant(tool_use)` and `user(tool_result)`
+    //    must be deferred AFTER `user(tool_result)` so the tool pair stays adjacent!
+    let mut req_interposed = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_interposed
+        .items
+        .push(FlatItem::user_text(0, "run tool"));
+    req_interposed.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_pair_1".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_interposed.directives.push(SystemDirective {
+        origin: DirectiveOrigin::MidTurnContext,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::AfterItem(1),
+        wrapper: ReminderWrapper::Plain,
+        text: String::new(),
+        cache_control: None,
+        turn_controls: Some(TurnControls {
+            output_config: Some(json!({ "effort": "high" })),
+            clear_at: None,
+            cache_control: None,
+        }),
+    });
+    req_interposed.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_pair_1".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "real file contents".to_owned(),
+            attachments: Vec::new(),
+            loaded_tools: Vec::new(),
+            is_error: false,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_interposed.after_parse();
+    let out_interposed = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(req_interposed)), &ctx)
+        .unwrap();
+    let msgs = &out_interposed.payload.messages;
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[2]["role"], "user");
+    assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+    assert_eq!(msgs[2]["content"][0]["tool_use_id"], "toolu_pair_1");
+    assert_eq!(msgs[2]["content"][0]["content"], "real file contents");
+    assert_eq!(msgs[3]["role"], "system");
+    assert_eq!(msgs[3]["output_config"], json!({ "effort": "high" }));
+
+    // 2. Orphan `tool_use` followed by plain user message (missing tool_result) AND orphan
+    //    `tool_result` with unknown ID are both repaired cleanly.
+    let mut req_orphan = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        false,
+    ));
+    req_orphan.items.push(FlatItem::user_text(0, "start"));
+    req_orphan.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_missing_res".to_owned(),
+            name: "Bash".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_orphan.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_stale_orphan".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            output_text: "stale result text".to_owned(),
+            attachments: Vec::new(),
+            loaded_tools: Vec::new(),
+            is_error: false,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_orphan.items.push(FlatItem::user_text(2, "continue"));
+    req_orphan.after_parse();
+    let out_orphan = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(req_orphan)), &ctx)
+        .unwrap();
+    let u2_blocks = out_orphan.payload.messages[2]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(u2_blocks[0]["type"], "tool_result");
+    assert_eq!(u2_blocks[0]["tool_use_id"], "toolu_missing_res");
+    assert_eq!(u2_blocks[0]["is_error"], true);
+    assert!(
+        !u2_blocks
+            .iter()
+            .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_stale_orphan"),
+        "orphan tool_result must be downgraded to plain text: {u2_blocks:?}"
+    );
+    assert!(u2_blocks.iter().any(|b| {
+        let text = b["text"].as_str().unwrap_or("");
+        b["type"] == "text" && text.contains("stale result text")
+    }));
+
+    // 3. Trailing orphan `assistant(tool_use)` with thinking disabled gets a synthetic user turn.
+    let mut req_trailing = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-5",
+        false,
+    ));
+    req_trailing.params.thinking = gateway_ir::ThinkingMode::Disabled;
+    req_trailing.items.push(FlatItem::user_text(0, "go"));
+    req_trailing.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_trailing_1".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_trailing.after_parse();
+    let out_trailing = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(req_trailing)), &ctx)
+        .unwrap();
+    let last = out_trailing.payload.messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][0]["tool_use_id"], "toolu_trailing_1");
+
+    // 4. Assistant turn containing ONLY an empty-id `tool_use` block must not emit `content: []`.
+    let mut req_empty_id = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-5",
+        false,
+    ));
+    req_empty_id.params.thinking = gateway_ir::ThinkingMode::Disabled;
+    req_empty_id.items.push(FlatItem::user_text(0, "hello"));
+    req_empty_id.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "   ".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_empty_id.items.push(FlatItem::user_text(2, "next"));
+    // Skip `after_parse()` (which auto-backfills blank `call_id`) so this exercises
+    // `repair_outbound_anthropic_tool_pairs`'s defense-in-depth empty-id guard directly.
+    let out_empty_id = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(req_empty_id)), &ctx)
+        .unwrap();
+    let asst_blocks = out_empty_id.payload.messages[1]["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !asst_blocks.is_empty(),
+        "assistant turn must never emit empty content array after dropping empty-id tool_use"
+    );
+    assert_eq!(asst_blocks[0]["type"], "text");
 }

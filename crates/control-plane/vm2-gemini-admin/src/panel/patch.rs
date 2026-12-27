@@ -373,7 +373,7 @@ impl GeminiPanel {
                 merged.insert(k.clone(), v.clone());
             }
             if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-                self.retest(id, None, None).await?;
+                self.retest_for_enable(id).await?;
             }
             self.deps.prefs.patch(id, &merged).map_err(prefs_err)?;
             if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {

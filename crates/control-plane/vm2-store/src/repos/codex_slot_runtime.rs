@@ -709,6 +709,24 @@ impl CodexSlotRuntimeRepo {
         Ok(row.get(0))
     }
 
+    /// All Codex slot IDs that still have revision, runtime, penalty, or credential-health history.
+    pub async fn list_historic_slot_ids(&self) -> Result<Vec<String>> {
+        let db = self.store.db().write().await?;
+        let rows = db
+            .query(
+                "SELECT vm_id FROM codex_slot_revision
+                 UNION
+                 SELECT vm_id FROM codex_slot_runtime
+                 UNION
+                 SELECT node_id FROM scheduler_node_penalties WHERE node_type='codex_vm'
+                 UNION
+                 SELECT node_id FROM scheduler_credential_health_states WHERE node_type='codex_vm'",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
     /// Preview only. Writers must keep `CodexReplacement` until commit.
     pub async fn replacement_version(&self, id: &str, candidate: f64) -> Result<f64> {
         let mut db = self.store.db().write().await?;

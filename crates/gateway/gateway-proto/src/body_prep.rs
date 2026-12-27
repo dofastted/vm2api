@@ -263,6 +263,50 @@ pub fn is_claude_56_model_id(model: &str) -> bool {
     })
 }
 
+/// Returns `true` iff `model` unambiguously identifies an Anthropic / Claude model.
+/// Explicitly rejects `gpt-*`, `chatgpt-*`, `codex*`, `o1`/`o3`/`o4`, `gemini-*`, `ag-*`,
+/// `anti-*`, `antigravity-*`, non-`anthropic/` vendor prefixes, and arbitrary third-party models
+/// even when sent over `/v1/messages`.
+pub fn is_anthropic_claude_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = match trimmed.rsplit_once('/') {
+        Some((prefix, rest)) => {
+            if !prefix.trim().eq_ignore_ascii_case("anthropic") {
+                return false;
+            }
+            rest.trim()
+        }
+        None => trimmed,
+    };
+    let lower = bare.to_ascii_lowercase();
+    let lower = lower.strip_suffix("[1m]").unwrap_or(&lower);
+    if lower.is_empty()
+        || lower.starts_with("ag-")
+        || lower.starts_with("anti-")
+        || lower.starts_with("antigravity-")
+        || lower.starts_with("gemini-")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt-")
+        || lower.starts_with("codex")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        return false;
+    }
+    lower.starts_with("claude-")
+        || lower.starts_with("anthropic.claude-")
+        || matches!(lower, "auto" | "sonnet" | "opus" | "haiku" | "fable")
+        || lower.starts_with("sonnet-")
+        || lower.starts_with("opus-")
+        || lower.starts_with("haiku-")
+        || lower.starts_with("fable-")
+        || lower.starts_with("mythos-")
+}
+
 // --- Bidirectional tool name rewrite (`mcp__*`, `anthropic-policy.mjs`) ---
 
 /// Strict Anthropic custom tool name pattern (`^[A-Za-z0-9_-]{1,64}$`).
@@ -1165,7 +1209,9 @@ fn is_env_intro_line(line: &str) -> bool {
     t.eq_ignore_ascii_case("Here is useful information about the environment you are running in:")
 }
 
-fn strip_official_env_tags(text: &str) -> (String, bool) {
+/// Removes closed official `<env>...</env>` blocks (and their legacy intro line) and reports whether
+/// any were removed. Not fence-aware: callers must shield code fences first.
+pub fn strip_official_env_tags(text: &str) -> (String, bool) {
     if !crate::inbound::contains_ignore_ascii_case(text, "<env>") {
         return (text.to_owned(), false);
     }

@@ -535,14 +535,16 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     assert_eq!(v402.credential, CredentialState::Banned);
     assert_eq!(v402.findings[0].http_status, Some(402));
 
-    // 2. 401 token_invalidated -> CredentialRevoked; unauthorized_detail -> BanSuspected; generic 401 -> AuthRejected 10m
-    {
+    // 2. 401 token_invalidated -> CredentialRevoked; generic 401 -> AuthRejected 10m. AFO buffers
+    // `unauthorized_detail` as BanSuspected instead, see
+    // `codex_unauthorized_detail_enters_ban_suspected_escalates_on_confirm_and_self_heals_on_200`.
+    for code in ["token_invalidated"] {
         let obs = codex::observe(
             origin(1_000),
             &codex::Evidence {
                 http: adapters::HttpEvidence {
                     http_status: Some(401),
-                    error_code: Some("token_invalidated".into()),
+                    error_code: Some(code.into()),
                     ..Default::default()
                 },
                 health: None,
@@ -554,37 +556,7 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
             &apply(HealthState::new(Channel::CodexKernel), obs, 1_000).state,
             1_000,
         );
-        assert_eq!(v.credential, CredentialState::Revoked, "token_invalidated");
-    }
-    {
-        let obs = codex::observe(
-            origin(1_000),
-            &codex::Evidence {
-                http: adapters::HttpEvidence {
-                    http_status: Some(401),
-                    error_code: Some("unauthorized_detail".into()),
-                    ..Default::default()
-                },
-                health: None,
-                codex_limited_until_ms: None,
-                grant_dead: false,
-            },
-        );
-        let v = verdict(
-            &apply(HealthState::new(Channel::CodexKernel), obs, 1_000).state,
-            1_000,
-        );
-        assert_eq!(
-            v.credential,
-            CredentialState::SuspectedBan {
-                until_ms: 1_000 + BAN_SUSPECT_QUARANTINE_MS,
-                confirm_deadline_ms: 1_000
-                    + BAN_SUSPECT_QUARANTINE_MS
-                    + BAN_SUSPECT_CONFIRM_WINDOW_MS,
-            },
-            "unauthorized_detail must enter BanSuspected buffer instead of instant Revoked"
-        );
-        assert_eq!(v.findings[0].code, BanSuspected);
+        assert_eq!(v.credential, CredentialState::Revoked, "{code}");
     }
 
     let plain_401 = codex::observe(
@@ -992,24 +964,13 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
         4,
         json!({"http_status":403,"upstream_reason":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/check"}),
     );
-    let v_verify = verdict(&state, 4);
     assert_eq!(
-        v_verify.credential,
-        CredentialState::NeedsUserAction {
-            action: UserAction::VerifyAccount
-        }
-    );
-    assert!(v_verify.quarantined);
-    assert_eq!(
-        v_verify.findings[0].action_url.as_deref(),
+        verdict(&state, 4).findings[0].action_url.as_deref(),
         Some("https://accounts.google.com/check")
     );
-    let gh = verdict(&state, 457).gemini.unwrap();
-    assert_eq!(gh.status, "verification_required");
-    assert_eq!(gh.next_probe_at_ms, None);
     assert_eq!(
-        gh.action_url.as_deref(),
-        Some("https://accounts.google.com/check")
+        verdict(&state, 457).gemini.unwrap().next_probe_at_ms,
+        Some(3_600_004)
     );
     let state = test(state, 5, json!({"http_status":200}));
     assert!(matches!(
@@ -1160,51 +1121,61 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         );
     }
 
-    // 3. B-class: VALIDATION_REQUIRED, UNSUPPORTED_REGION, gemini_account_ineligible
-    let cases = [
+    // 3. Google can lift these without a new login: a failed model test is repeated an hour
+    //    later, a business request changes nothing, and nothing quarantines the account.
+    for (raw, reason, code) in [
         (
-            json!({"http_status": 403, "upstream_reason": "VALIDATION_REQUIRED", "validation_url": "https://accounts.google.com/v"}),
-            UserAction::VerifyAccount,
+            json!({"http_status": 403, "error_code": "permission_denied", "upstream_reason": "VALIDATION_REQUIRED"}),
+            "VALIDATION_REQUIRED",
             VerifyAccount,
-            "verification_required",
         ),
         (
             json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_REGION"}),
-            UserAction::ChangeLocation,
+            "UNSUPPORTED_REGION",
             LocationUnsupported,
-            "location_unsupported",
+        ),
+        (
+            json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_CLIENT"}),
+            "UNSUPPORTED_CLIENT",
+            ClientUnsupported,
         ),
         (
             json!({"http_status": 403, "error_code": "gemini_account_ineligible"}),
-            UserAction::CheckEligibility,
+            "gemini_account_ineligible",
             AccountIneligible,
-            "account_ineligible",
         ),
-    ];
-    for (raw, expected_action, expected_code, expected_status) in cases {
-        for source in [Source::ModelTest, Source::Inference] {
-            let st = run(valid.clone(), source, 2_000, raw.clone());
-            let v = verdict(&st, 2_000);
-            assert_eq!(
-                v.credential,
-                CredentialState::NeedsUserAction {
-                    action: expected_action
-                }
-            );
-            assert!(v.quarantined);
-            let gh = v.gemini.unwrap();
-            assert_eq!(gh.status, expected_status);
-            assert_eq!(gh.next_probe_at_ms, None);
-            let slots = export_long_lived_slots(&st, 2_000);
-            assert!(slots.iter().any(|s| s.code == expected_code));
-            let restored = hydrate_from_persisted(channel, &slots, 3_000);
-            assert_eq!(
-                verdict(&restored, 3_000).credential,
-                CredentialState::NeedsUserAction {
-                    action: expected_action
-                }
-            );
+    ] {
+        // More failures than the 403 strike limit.
+        let mut st = valid.clone();
+        for at in 2_000..2_004 {
+            st = run(st, Source::Inference, at, raw.clone());
         }
+        assert_eq!(st, valid, "{reason}");
+
+        for at in 2_000..2_004 {
+            st = run(st, Source::ModelTest, at, raw.clone());
+        }
+        let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&st, 2_003), 3_000);
+        for st in [st, restored] {
+            let v = verdict(&st, 3_000);
+            assert!(!v.quarantined, "{reason}");
+            assert_eq!(v.credential, CredentialState::Valid, "{reason}");
+            assert_eq!(v.schedulability, Schedulability::Blocked, "{reason}");
+            let gh = v.gemini.unwrap();
+            assert_eq!(gh.status, "restricted");
+            assert_eq!(gh.reason.as_deref(), Some(reason));
+            assert_eq!(gh.next_probe_at_ms, Some(2_003 + 3_600_000), "{reason}");
+            let ok = run(st, Source::ModelTest, 9_000, json!({"http_status": 200}));
+            assert_eq!(verdict(&ok, 9_000).gemini.unwrap().status, "available");
+        }
+
+        // A quarantine an earlier build saved is dropped: the account is tested again.
+        let mut old = export_long_lived_slots(&valid, 1_000);
+        old[0].code = code;
+        let g = verdict(&hydrate_from_persisted(channel, &old, 3_000), 3_000)
+            .gemini
+            .unwrap();
+        assert_eq!((g.status, g.next_probe_at_ms), ("initializing", None));
     }
 }
 
@@ -1469,7 +1440,7 @@ fn gemini_host_manual_unban_and_clear_recoverable_unquarantine() {
 }
 
 #[test]
-fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strikes() {
+fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
     let channel = Channel::GeminiHost;
     let valid = apply(
         HealthState::new(channel),
@@ -1513,29 +1484,27 @@ fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strik
     assert_eq!(g_susp.status, "ban_suspected");
     assert_eq!(g_susp.next_probe_at_ms, Some(until_ms));
 
-    // 2. ClientUnsupported accepted on GeminiHost Inference
-    let client_unsup = apply(
-        valid.clone(),
+    // 2. A recovery test Google rejects for a pending verification waits an hour, not one tick.
+    let verify = apply(
+        suspected,
         gemini::observe(
             Origin {
                 channel,
-                source: Source::Inference,
-                observed_at_ms: 1_000,
+                source: Source::ModelTest,
+                observed_at_ms: until_ms,
             },
             &serde_json::from_value(json!({
                 "http_status": 403,
-                "upstream_reason": "UNSUPPORTED_CLIENT"
+                "upstream_reason": "VALIDATION_REQUIRED"
             }))
             .unwrap(),
         ),
-        1_000,
+        until_ms,
     )
     .state;
     assert_eq!(
-        verdict(&client_unsup, 1_000).credential,
-        CredentialState::NeedsUserAction {
-            action: UserAction::ChangeClient
-        }
+        verdict(&verify, until_ms).gemini.unwrap().next_probe_at_ms,
+        Some(until_ms + 3_600_000)
     );
 
     // 3. ModelTest non-edge 403 accumulates 3 strikes -> Reauth (not Overloaded on strike 1)
@@ -1769,103 +1738,6 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
 }
 
 #[test]
-fn codex_unauthorized_detail_enters_ban_suspected_escalates_on_confirm_and_self_heals_on_200() {
-    let origin = |ms| Origin {
-        channel: Channel::CodexKernel,
-        source: Source::Inference,
-        observed_at_ms: ms,
-    };
-    let mk_unauth = |ms, wording_only: bool, code: &str| {
-        codex::observe(
-            origin(ms),
-            &codex::Evidence {
-                http: adapters::HttpEvidence {
-                    http_status: Some(401),
-                    error_code: Some(code.into()),
-                    wording_only_ban: wording_only,
-                    message: Some(r#"{"detail":"Unauthorized"}"#.into()),
-                    ..Default::default()
-                },
-                health: None,
-                codex_limited_until_ms: None,
-                grant_dead: false,
-            },
-        )
-    };
-    let mk_ok = |ms| {
-        codex::observe(
-            origin(ms),
-            &codex::Evidence {
-                http: adapters::HttpEvidence {
-                    http_status: Some(200),
-                    ..Default::default()
-                },
-                health: None,
-                codex_limited_until_ms: None,
-                grant_dead: false,
-            },
-        )
-    };
-
-    // Test both direct `error_code = "unauthorized_detail"` and scheduler-bridged `wording_only_ban = true`
-    for (wording_only, code) in [(false, "unauthorized_detail"), (true, "ban_suspected")] {
-        // 1. First hit -> BanSuspected (5m quarantine + 30m confirm window), NOT Revoked/Banned
-        let t1 = 10_000;
-        let s1 = apply(
-            HealthState::new(Channel::CodexKernel),
-            mk_unauth(t1, wording_only, code),
-            t1,
-        )
-        .state;
-        let v1 = verdict(&s1, t1);
-        let until_ms = t1 + BAN_SUSPECT_QUARANTINE_MS;
-        let confirm_deadline_ms = until_ms + BAN_SUSPECT_CONFIRM_WINDOW_MS;
-        assert_eq!(
-            v1.credential,
-            CredentialState::SuspectedBan {
-                until_ms,
-                confirm_deadline_ms,
-            },
-            "first hit ({code}, wording_only={wording_only})"
-        );
-        assert_eq!(v1.findings[0].code, BanSuspected);
-        assert_recovery_contract(&v1);
-
-        // 2a. Second hit within 30m confirmation window after 5m quarantine -> escalates to terminal Banned
-        let t_confirm = until_ms + 5_000;
-        let s_banned = apply(
-            s1.clone(),
-            mk_unauth(t_confirm, wording_only, code),
-            t_confirm,
-        )
-        .state;
-        let v_banned = verdict(&s_banned, t_confirm);
-        assert_eq!(v_banned.credential, CredentialState::Banned);
-        assert_eq!(v_banned.findings[0].code, AccountBanned);
-        assert_eq!(v_banned.findings[0].recovery, Recovery::Manual);
-        assert_recovery_contract(&v_banned);
-
-        // 2b. Single 200 success after 5m quarantine -> self-heals to Valid & Eligible
-        let t_heal = until_ms + 1_000;
-        let s_healed = apply(s1, mk_ok(t_heal), t_heal).state;
-        let v_healed = verdict(&s_healed, t_heal);
-        assert_eq!(v_healed.credential, CredentialState::Valid);
-        assert!(!v_healed.quarantined);
-        assert_eq!(v_healed.schedulability, Schedulability::Eligible);
-        assert_recovery_contract(&v_healed);
-
-        // After self-heal, a later hit starts a fresh BanSuspected buffer instead of instant Banned
-        let t_next = t_heal + 10_000;
-        let s_next = apply(s_healed, mk_unauth(t_next, wording_only, code), t_next).state;
-        let v_next = verdict(&s_next, t_next);
-        assert!(matches!(
-            v_next.credential,
-            CredentialState::SuspectedBan { .. }
-        ));
-    }
-}
-
-#[test]
 fn claude_portal_verification_maps_to_verify_account_and_filters_malicious_urls() {
     let origin = |ms| Origin {
         channel: Channel::ClaudeNode,
@@ -2005,4 +1877,101 @@ fn claude_portal_verification_maps_to_verify_account_and_filters_malicious_urls(
             action: UserAction::VerifyAccount
         }
     );
+}
+
+#[test]
+fn codex_unauthorized_detail_enters_ban_suspected_escalates_on_confirm_and_self_heals_on_200() {
+    let origin = |ms| Origin {
+        channel: Channel::CodexKernel,
+        source: Source::Inference,
+        observed_at_ms: ms,
+    };
+    let mk_unauth = |ms, wording_only: bool, code: &str| {
+        codex::observe(
+            origin(ms),
+            &codex::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(401),
+                    error_code: Some(code.into()),
+                    wording_only_ban: wording_only,
+                    message: Some(r#"{"detail":"Unauthorized"}"#.into()),
+                    ..Default::default()
+                },
+                health: None,
+                codex_limited_until_ms: None,
+                grant_dead: false,
+            },
+        )
+    };
+    let mk_ok = |ms| {
+        codex::observe(
+            origin(ms),
+            &codex::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(200),
+                    ..Default::default()
+                },
+                health: None,
+                codex_limited_until_ms: None,
+                grant_dead: false,
+            },
+        )
+    };
+
+    // Test both direct `error_code = "unauthorized_detail"` and scheduler-bridged `wording_only_ban = true`
+    for (wording_only, code) in [(false, "unauthorized_detail"), (true, "ban_suspected")] {
+        // 1. First hit -> BanSuspected (5m quarantine + 30m confirm window), NOT Revoked/Banned
+        let t1 = 10_000;
+        let s1 = apply(
+            HealthState::new(Channel::CodexKernel),
+            mk_unauth(t1, wording_only, code),
+            t1,
+        )
+        .state;
+        let v1 = verdict(&s1, t1);
+        let until_ms = t1 + BAN_SUSPECT_QUARANTINE_MS;
+        let confirm_deadline_ms = until_ms + BAN_SUSPECT_CONFIRM_WINDOW_MS;
+        assert_eq!(
+            v1.credential,
+            CredentialState::SuspectedBan {
+                until_ms,
+                confirm_deadline_ms,
+            },
+            "first hit ({code}, wording_only={wording_only})"
+        );
+        assert_eq!(v1.findings[0].code, BanSuspected);
+        assert_recovery_contract(&v1);
+
+        // 2a. Second hit within 30m confirmation window after 5m quarantine -> escalates to terminal Banned
+        let t_confirm = until_ms + 5_000;
+        let s_banned = apply(
+            s1.clone(),
+            mk_unauth(t_confirm, wording_only, code),
+            t_confirm,
+        )
+        .state;
+        let v_banned = verdict(&s_banned, t_confirm);
+        assert_eq!(v_banned.credential, CredentialState::Banned);
+        assert_eq!(v_banned.findings[0].code, AccountBanned);
+        assert_eq!(v_banned.findings[0].recovery, Recovery::Manual);
+        assert_recovery_contract(&v_banned);
+
+        // 2b. Single 200 success after 5m quarantine -> self-heals to Valid & Eligible
+        let t_heal = until_ms + 1_000;
+        let s_healed = apply(s1, mk_ok(t_heal), t_heal).state;
+        let v_healed = verdict(&s_healed, t_heal);
+        assert_eq!(v_healed.credential, CredentialState::Valid);
+        assert!(!v_healed.quarantined);
+        assert_eq!(v_healed.schedulability, Schedulability::Eligible);
+        assert_recovery_contract(&v_healed);
+
+        // After self-heal, a later hit starts a fresh BanSuspected buffer instead of instant Banned
+        let t_next = t_heal + 10_000;
+        let s_next = apply(s_healed, mk_unauth(t_next, wording_only, code), t_next).state;
+        let v_next = verdict(&s_next, t_next);
+        assert!(matches!(
+            v_next.credential,
+            CredentialState::SuspectedBan { .. }
+        ));
+    }
 }

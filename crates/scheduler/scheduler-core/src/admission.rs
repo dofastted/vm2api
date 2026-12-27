@@ -4821,7 +4821,7 @@ mod api_endpoint_protocol_tests {
                     ..Default::default()
                 },
                 PoolConfig {
-                    id: CompactString::const_new("pool_official_1"),
+                    id: CompactString::const_new("pool_shared_1"),
                     enabled: true,
                     exclusive_members: false,
                     members: vec![mk_member("claude_vm:cf-official", 0)],
@@ -4954,7 +4954,7 @@ mod api_endpoint_protocol_tests {
                     ..Default::default()
                 },
                 PoolConfig {
-                    id: CompactString::const_new("pool_official_1"),
+                    id: CompactString::const_new("pool_shared_1"),
                     enabled: true,
                     exclusive_members: false,
                     members: vec![

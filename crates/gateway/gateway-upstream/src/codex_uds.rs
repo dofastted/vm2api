@@ -19,7 +19,7 @@ use gateway_platform::codex_oauth::{
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, GatewayCache, VmRuntimeRecord};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SEC_WEBSOCKET_KEY,
-    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TE, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -39,6 +39,8 @@ mod slot_identity;
 pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
 };
+
+const HEADER_KIN_STREAM_ERROR: &str = "x-kin-stream-error";
 
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
@@ -91,13 +93,18 @@ impl CodexBodyStream {
                         }
                     };
                     match next {
-                        Some(Ok(frame)) => {
-                            if let Ok(data) = frame.into_data() {
-                                if !data.is_empty() {
-                                    return Some(Ok(data));
+                        Some(Ok(frame)) => match frame.into_data() {
+                            Ok(data) if data.is_empty() => {}
+                            Ok(data) => return Some(Ok(data)),
+                            Err(frame) => {
+                                if let Some(err) =
+                                    frame.trailers_ref().and_then(kernel_stream_error)
+                                {
+                                    *finished = true;
+                                    return Some(Err(err));
                                 }
                             }
-                        }
+                        },
                         Some(Err(err)) => {
                             *finished = true;
                             return Some(Err(UpstreamStreamError::new(
@@ -1235,6 +1242,35 @@ fn json_headers() -> HeaderMap {
     headers
 }
 
+/// `/responses` headers. They ask the kernel to end a broken stream with an error trailer that
+/// names the cause. A kernel without that support still breaks the body.
+fn responses_headers() -> HeaderMap {
+    let mut headers = json_headers();
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HEADER_KIN_STREAM_ERROR, HeaderValue::from_static("v1"));
+    headers
+}
+
+/// The failure named by the kernel's stream-error trailer. The body itself ends cleanly then, so
+/// a missed trailer would look like a normal end of stream.
+fn kernel_stream_error(trailers: &HeaderMap) -> Option<UpstreamStreamError> {
+    let code = trailers.get(HEADER_KIN_STREAM_ERROR)?.as_bytes();
+    if code.is_empty() {
+        return None;
+    }
+    let kind = match code {
+        b"ws_read_idle_timeout" | b"http_read_idle_timeout" => UpstreamTransportKind::IdleTimeout,
+        _ => UpstreamTransportKind::StreamReset,
+    };
+    Some(UpstreamStreamError::new(
+        kind,
+        format!(
+            "codex-kernel stream error: {}",
+            String::from_utf8_lossy(code)
+        ),
+    ))
+}
+
 struct PooledUdsSender {
     sender: http1::SendRequest<Full<Bytes>>,
     returned_at: Instant,
@@ -2056,7 +2092,7 @@ impl CodexUdsClient {
                     &target,
                     Method::POST,
                     path,
-                    json_headers(),
+                    responses_headers(),
                     Bytes::from(payload),
                     first_byte_timeout,
                     stream_idle_timeout,

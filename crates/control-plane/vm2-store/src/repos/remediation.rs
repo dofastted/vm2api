@@ -28,6 +28,18 @@ const ALL_TERMINAL_CODES: &[&str] = &[
     "account_ineligible",
 ];
 
+/// `settings` key prefix of the time (Unix ms) a person last enabled a node:
+/// `<prefix><node_type>:<node_id>`. The reconciler only acts on evidence newer than it.
+const MANUAL_ENABLE_KEY: &str = "remediation_manual_enable:";
+
+/// `accounts.id` of the Claude account that slot `v` runs now, NULL when unknown: SQL form of
+/// `vm2_sched_helpers::claude::account_session_key_for_vm`. A slot not observed since accounts
+/// were split by organization may still only have a row under the bare account uuid.
+const SLOT_ACCOUNT_KEY: &str =
+    "CASE WHEN COALESCE(v.account_uuid, '') <> '' AND COALESCE(v.org_uuid, '') <> ''
+     THEN 'claude:' || v.account_uuid || ':' || v.org_uuid
+     ELSE NULLIF(v.account_uuid, '') END";
+
 /// Classify a `scheduler_credential_health_states.code` into severity class `'A'` or `'B'`.
 pub fn classify_severity(code: &str) -> Option<&'static str> {
     if CLASS_A_CODES.contains(&code) {
@@ -406,11 +418,18 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let row = c
             .query_opt(
-                "SELECT id, vm_id
-                 FROM accounts
-                 WHERE (id = $1 OR vm_id = $1)
-                   AND deleted_at IS NULL
-                 LIMIT 1",
+                // A slot id can match earlier accounts too: the one the slot runs now comes first.
+                &format!(
+                    "SELECT a.id, a.vm_id
+                 FROM accounts a
+                 LEFT JOIN vms v ON v.id = a.vm_id
+                 WHERE (a.id = $1 OR a.vm_id = $1)
+                   AND a.deleted_at IS NULL
+                 ORDER BY (a.id = $1) DESC,
+                          COALESCE(a.id = {SLOT_ACCOUNT_KEY}, FALSE) DESC,
+                          (a.id = COALESCE(v.account_uuid, '')) DESC
+                 LIMIT 1"
+                ),
                 &[&id_or_vm_id],
             )
             .await?;
@@ -437,6 +456,82 @@ impl RemediationRepo {
             )
             .await?;
         Ok(n)
+    }
+
+    /// A person is enabling this node: evidence up to now no longer stops it.
+    pub async fn stamp_manual_enable(&self, node_type: &str, node_id: &str) -> Result<()> {
+        let key = format!("{MANUAL_ENABLE_KEY}{node_type}:{node_id}");
+        self.store
+            .settings()
+            .set(&key, &json!(self.store.now_ms()))
+            .await?;
+        Ok(())
+    }
+
+    /// A person enabled this node: stamp it, undo what the reconciler wrote and resolve its
+    /// actions. `account_id` is the `accounts.id` of the Claude account when the slot mirror may
+    /// still show the previous one. Returns whether the reconciler had stopped the node.
+    pub async fn finish_manual_enable(
+        &self,
+        node_type: &str,
+        node_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<Committed<bool>> {
+        self.stamp_manual_enable(node_type, node_id).await?;
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let now = self.store.now_iso();
+        // Only the account the slot runs now, with its row from before accounts were split by
+        // organization: an earlier account of the slot stays stopped.
+        let accounts: Vec<String> = if node_type == "claude_vm" {
+            tx.query(
+                &format!(
+                    "WITH cur AS (
+                     SELECT COALESCE($2::text, (SELECT {SLOT_ACCOUNT_KEY} FROM vms v WHERE v.id = $1)) AS id
+                 )
+                 SELECT a.id FROM accounts a, cur
+                 WHERE a.deleted_at IS NULL
+                   AND (a.id = cur.id
+                        OR (cur.id LIKE 'claude:%' AND a.vm_id = $1 AND a.id = split_part(cur.id, ':', 2))
+                        OR (cur.id IS NULL AND (a.vm_id = $1 OR a.id = $1)))"
+                ),
+                &[&node_id, &account_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get("id"))
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let enabled = tx
+            .execute(
+                "UPDATE accounts
+                 SET status = 'active', schedulable = 1, updated_at = $2
+                 WHERE id = ANY($1) AND (status = 'disabled' OR schedulable = 0)",
+                &[&accounts, &now],
+            )
+            .await?;
+        let resolved = tx
+            .execute(
+                "UPDATE account_remediation_actions
+                 SET remediation_state = 'resolved', resolved_at = NOW(), updated_at = NOW()
+                 WHERE remediation_state <> 'resolved'
+                   AND ((node_type = $1 AND node_id = $2)
+                        OR (node_type = 'account' AND node_id = ANY($3)))",
+                &[&node_type, &node_id, &accounts],
+            )
+            .await?;
+        tx.commit().await?;
+        drop(c);
+        if node_type == "codex_vm" && resolved > 0 {
+            return self
+                .recover_codex_vm(node_id)
+                .await
+                .map(|c| c.map(|_| true));
+        }
+        let stopped = enabled > 0 || resolved > 0;
+        Ok(committed_if(stopped, enabled > 0, &["accounts"]))
     }
 
     /// List Class-A open remediation actions whose `reclaim_after_at <= NOW()`.
@@ -564,7 +659,8 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let rows = c
             .query(
-                "SELECT DISTINCT ON (a.id)
+                &format!(
+                    "SELECT DISTINCT ON (a.id)
                         a.id AS account_id,
                         a.vm_id,
                         a.email,
@@ -591,9 +687,24 @@ impl RemediationRepo {
                    ON h.node_type IN ('account', 'claude_vm')
                   AND (h.node_id = a.id OR h.node_id = a.vm_id)
                  LEFT JOIN vms v ON v.id = a.vm_id
+                 LEFT JOIN settings m
+                   ON m.key = $4::text || 'claude_vm:' || COALESCE(NULLIF(a.vm_id, ''), a.id)
                  WHERE a.deleted_at IS NULL
                    AND COALESCE(a.platform, 'claude') IN ('claude', 'anthropic')
                    AND h.code = ANY($1)
+                   -- Evidence is kept per slot. It only speaks for the account the slot runs now,
+                   -- and only since that account and that slot exist.
+                   AND (COALESCE({SLOT_ACCOUNT_KEY}, a.id) = a.id
+                        OR (a.id = v.account_uuid AND NOT EXISTS (
+                            SELECT 1 FROM accounts s
+                            WHERE s.id = {SLOT_ACCOUNT_KEY} AND s.deleted_at IS NULL)))
+                   AND h.observed_at_ms > GREATEST(
+                       COALESCE(m.value::bigint, 0),
+                       CASE WHEN pg_input_is_valid(a.created_at, 'timestamptz')
+                            THEN EXTRACT(EPOCH FROM a.created_at::timestamptz) * 1000 ELSE 0 END,
+                       CASE WHEN pg_input_is_valid(v.created_at, 'timestamptz')
+                            THEN EXTRACT(EPOCH FROM v.created_at::timestamptz) * 1000 ELSE 0 END
+                   )
                    AND (
                        (h.code = ANY($2) AND (a.status != 'disabled' OR a.schedulable != 0 OR COALESCE(v.schedulable, 0) != 0))
                        OR
@@ -601,8 +712,14 @@ impl RemediationRepo {
                    )
                  ORDER BY a.id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
-                          h.observed_at_ms DESC",
-                &[&ALL_TERMINAL_CODES, &CLASS_A_CODES, &CLASS_B_CODES],
+                          h.observed_at_ms DESC"
+                ),
+                &[
+                    &ALL_TERMINAL_CODES,
+                    &CLASS_A_CODES,
+                    &CLASS_B_CODES,
+                    &MANUAL_ENABLE_KEY,
+                ],
             )
             .await?;
         Ok(rows
@@ -645,12 +762,19 @@ impl RemediationRepo {
                             LIMIT 1
                         ), '') AS pool_name
                  FROM scheduler_credential_health_states h
+                 LEFT JOIN settings m ON m.key = $2::text || 'gemini_env:' || h.node_id
                  WHERE h.node_type = 'gemini_env'
                    AND h.code = ANY($1)
+                   -- Host accounts in these states are tested again every hour. Such a row can
+                   -- only be left over from an earlier build.
+                   AND NOT (h.channel = 'gemini_host'
+                            AND h.code IN ('verify_account', 'location_unsupported',
+                                           'client_unsupported', 'account_ineligible'))
+                   AND h.observed_at_ms > COALESCE(m.value::bigint, 0)
                  ORDER BY h.node_id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
                           h.observed_at_ms DESC",
-                &[&ALL_TERMINAL_CODES],
+                &[&ALL_TERMINAL_CODES, &MANUAL_ENABLE_KEY],
             )
             .await?;
         Ok(rows
@@ -693,7 +817,13 @@ impl RemediationRepo {
                  JOIN vms v
                    ON h.node_type = 'codex_vm'
                   AND h.node_id = v.id
+                 LEFT JOIN settings m ON m.key = $4::text || 'codex_vm:' || v.id
                  WHERE h.code = ANY($1)
+                   AND h.observed_at_ms > GREATEST(
+                       COALESCE(m.value::bigint, 0),
+                       CASE WHEN pg_input_is_valid(v.created_at, 'timestamptz')
+                            THEN EXTRACT(EPOCH FROM v.created_at::timestamptz) * 1000 ELSE 0 END
+                   )
                    AND (
                        (h.code = ANY($2) AND (COALESCE(v.status, '') != 'disabled' OR COALESCE(v.schedulable, 1) != 0))
                        OR
@@ -702,7 +832,12 @@ impl RemediationRepo {
                  ORDER BY v.id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
                           h.observed_at_ms DESC",
-                &[&ALL_TERMINAL_CODES, &CLASS_A_CODES, &CLASS_B_CODES],
+                &[
+                    &ALL_TERMINAL_CODES,
+                    &CLASS_A_CODES,
+                    &CLASS_B_CODES,
+                    &MANUAL_ENABLE_KEY,
+                ],
             )
             .await?;
         Ok(rows

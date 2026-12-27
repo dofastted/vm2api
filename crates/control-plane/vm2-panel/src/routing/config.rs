@@ -872,30 +872,46 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     for (k, v) in pm.iter() {
         set(&mut next, k, v.clone());
     }
-    let bs = if pm.contains_key("brand_sanitizer") {
+    let patch_bs_scrub = pm
+        .get("brand_sanitizer")
+        .and_then(|v| plain_object(Some(v)))
+        .and_then(|pp| pp.get("scrub_third_party_agent_headers"))
+        .and_then(Value::as_bool);
+    let patch_top_scrub = pm
+        .get("third_party_system_prompt_scrub")
+        .and_then(Value::as_bool);
+    let bs = if pm.contains_key("brand_sanitizer") || patch_top_scrub.is_some() {
         let b = core::normalize_anthropic_brand_sanitizer_config(base.get("brand_sanitizer"));
-        match plain_object(pm.get("brand_sanitizer")) {
-            None => b,
-            Some(pp) => {
-                let mut m = b.as_object().cloned().unwrap_or_default();
-                for k in [
-                    "enabled",
-                    "replacement_mode",
-                    "clean_competitor_brands",
-                    "clean_open_source_models",
-                    "sanitize_tools_description",
-                    "custom_rules",
-                ] {
-                    if let Some(v) = pp.get(k) {
-                        set(&mut m, k, v.clone());
-                    }
+        let mut m = b.as_object().cloned().unwrap_or_default();
+        if let Some(pp) = plain_object(pm.get("brand_sanitizer")) {
+            for k in [
+                "enabled",
+                "scrub_third_party_agent_headers",
+                "replacement_mode",
+                "clean_competitor_brands",
+                "clean_open_source_models",
+                "sanitize_tools_description",
+                "custom_rules",
+            ] {
+                if let Some(v) = pp.get(k) {
+                    set(&mut m, k, v.clone());
                 }
-                core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
             }
         }
+        if let (Some(top), None) = (patch_top_scrub, patch_bs_scrub) {
+            set(&mut m, "scrub_third_party_agent_headers", Value::Bool(top));
+        }
+        core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
     } else {
         base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
     };
+    if let (None, Some(scrub)) = (patch_top_scrub, patch_bs_scrub) {
+        set(
+            &mut next,
+            "third_party_system_prompt_scrub",
+            Value::Bool(scrub),
+        );
+    }
     set(&mut next, "brand_sanitizer", bs);
     let tsp = if pm.contains_key("thinking_signature_pool") {
         let base_pool =
@@ -1068,20 +1084,21 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .unwrap_or_else(|| json!(defaults.new_session_ratio));
     data["gemini"]["default_google_search"] =
         json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
+    for (block, field) in [
+        ("failover", "account_auto_stop"),
+        ("failover", "refusal_account_cooldown"),
+        ("concurrency", "small_pool_key_cap"),
+    ] {
+        data[block][field] = json!(routing[block][field] == true);
+    }
     data["failover"]["max_request_mib"] =
         num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
     let kernel = from_serde(routing);
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
     let ant_sig_cfg =
         gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
-    if !data.get("anthropic").is_some_and(Value::is_object)
-        || !data["anthropic"]
-            .get("brand_sanitizer")
-            .is_some_and(Value::is_object)
-    {
-        data["anthropic"] =
-            vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
-    }
+    data["anthropic"] =
+        vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
     let mut tsp_proj = serde_json::Map::new();
     tsp_proj.insert(
         "enabled".to_owned(),
@@ -1519,7 +1536,7 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
             "ua_regex": slice16(trim(&to_js_string_or_empty(prop(matc, "ua_regex"))), 200),
         },
         "block": {
-            "enabled": as_bool(prop(blk, "enabled"), true),
+            "enabled": as_bool(prop(blk, "enabled"), false),
             "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
             "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
             "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),

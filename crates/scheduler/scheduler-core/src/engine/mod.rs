@@ -244,8 +244,8 @@ pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
     /// Percentage (`0..=90`) of healthy pool concurrency reserved against
-    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` reserves
-    /// 30% for `3384` against `3428` spikes). `0` disables the reservation.
+    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` keeps
+    /// 30% free for them). `0` disables the reservation.
     pub reserved_headroom_pct: u8,
     /// API key IDs that yield new requests once free healthy capacity falls to
     /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
@@ -312,8 +312,11 @@ struct SessionLink {
 pub type CodexCreditRecheck =
     dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
 
+pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
+
 pub struct SchedulerEngine {
     pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
+    pub codex_reimport_refresh: std::sync::OnceLock<Box<CodexReimportRefresh>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
@@ -391,6 +394,7 @@ impl SchedulerEngine {
         ));
         Self {
             codex_credit_recheck: Default::default(),
+            codex_reimport_refresh: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),

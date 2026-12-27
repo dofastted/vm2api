@@ -1698,7 +1698,7 @@ fn wire_has_enabled_thinking(body: &str) -> bool {
         .is_some_and(|t| matches!(t, "enabled" | "adaptive"))
 }
 
-fn build_single_anthropic_runner(
+pub(super) fn build_single_anthropic_runner(
     base_url: &str,
     api_key: Option<&str>,
     routing: Value,
@@ -1764,7 +1764,7 @@ fn build_single_anthropic_runner(
     )
 }
 
-async fn exec_anthropic_json_or_sse(
+pub(super) async fn exec_anthropic_json_or_sse(
     runner: &FailoverRunner,
     req_id: &str,
     body: Value,
@@ -2758,253 +2758,6 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
 }
 
 #[tokio::test]
-async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_to_strip() {
-    let pool_sig = "EpgCCosBCBAYAipA_COMPAT_POOL_VALID_1".to_owned();
-    let genuine_sig = "ErgECokBCA8YAipA_COMPAT_GENUINE_ISSUED".to_owned();
-    let foreign_unknown_sig = "EvUBGgyfeWS8IC1G_COMPAT_EXTERNAL_UNKNOWN_400".to_owned();
-
-    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-    let seen_srv = Arc::clone(&seen);
-    let pool_accept = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let pool_accept_srv = Arc::clone(&pool_accept);
-    let genuine_srv = genuine_sig.clone();
-    let pool_srv = pool_sig.clone();
-
-    let (base_url, server) = spawn_qa_mock_server(move |req| {
-        let seen = Arc::clone(&seen_srv);
-        let pool_accept = Arc::clone(&pool_accept_srv);
-        let genuine_srv = genuine_srv.clone();
-        let pool_srv = pool_srv.clone();
-        async move {
-            let body = http_body_util::BodyExt::collect(req.into_body())
-                .await
-                .unwrap()
-                .to_bytes();
-            let body_str = String::from_utf8_lossy(&body).into_owned();
-            let wire_sigs = extract_wire_thinking_signatures(&body_str);
-            seen.lock().unwrap().push(body_str);
-
-            let accept_pool = pool_accept.load(std::sync::atomic::Ordering::SeqCst);
-            let bad = wire_sigs.iter().any(|s| {
-                if s == &genuine_srv {
-                    false
-                } else if s == &pool_srv {
-                    !accept_pool
-                } else {
-                    true
-                }
-            });
-            if bad {
-                return http::Response::builder()
-                    .status(400)
-                    .header("content-type", "application/json")
-                    .body(http_body_util::Full::new(Bytes::from(error_body(OFFICIAL))))
-                    .unwrap();
-            }
-            let reply = json!({
-                "id": "msg_compat_ok",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-4-6",
-                "content": [
-                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_srv },
-                    { "type": "text", "text": "ok" }
-                ],
-                "stop_reason": "end_turn",
-                "usage": { "input_tokens": 12, "output_tokens": 8 }
-            });
-            http::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(http_body_util::Full::new(Bytes::from(reply.to_string())))
-                .unwrap()
-        }
-    })
-    .await;
-
-    let runner = build_single_anthropic_runner(
-        &base_url,
-        None,
-        json!({
-            "failover": { "signature_repair": true },
-            "compatibility": { "preserve_thinking_signatures": true },
-            "anthropic": {
-                "official_cc_passthrough_enabled": false,
-                "thinking_signature_pool": {
-                    "enabled": true,
-                    "mode": "compat",
-                    "signatures": [pool_sig]
-                }
-            }
-        }),
-    );
-
-    // 1. Prime Turn 1 so the runner's target account records `genuine_sig` as its own signature.
-    let (st1, _) = exec_anthropic_json_or_sse(
-        &runner,
-        "compat-prime",
-        json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 1024,
-            "thinking": { "type": "enabled", "budget_tokens": 512 },
-            "messages": [{ "role": "user", "content": "hi" }]
-        }),
-    )
-    .await;
-    assert_eq!(st1, 200);
-    seen.lock().unwrap().clear();
-
-    // 2. Same-account Turn 2 carrying `genuine_sig`: must pass through 100% untouched in 1 hop!
-    let (st2, _) = exec_anthropic_json_or_sse(
-        &runner,
-        "compat-same-acct",
-        json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 1024,
-            "thinking": { "type": "enabled", "budget_tokens": 512 },
-            "messages": [
-                { "role": "user", "content": "hi" },
-                { "role": "assistant", "content": [
-                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_sig },
-                    { "type": "text", "text": "ok" }
-                ]},
-                { "role": "user", "content": "follow up" }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(st2, 200);
-    {
-        let hops = seen.lock().unwrap();
-        assert_eq!(hops.len(), 1, "genuine same-account turn must take 1 hop");
-        assert_eq!(
-            extract_wire_thinking_signatures(&hops[0]),
-            vec![genuine_sig.clone()],
-            "genuine same-account signature must not be replaced"
-        );
-    }
-    seen.lock().unwrap().clear();
-
-    // 3. Unknown external signature (`foreign_unknown_sig`):
-    //    - Hop 1 sends it untouched -> upstream returns 400 Invalid signature;
-    //    - Hop 2 re-signs from pool (preserving `thinking` block!) -> upstream returns 200;
-    //    - Turn 3 carrying both `foreign_unknown_sig` and `genuine_sig` proactively replaces ONLY
-    //      `foreign_unknown_sig` in 1 hop while keeping `genuine_sig` untouched!
-    let (st3, _) = exec_anthropic_json_or_sse(
-        &runner,
-        "compat-external-first",
-        json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 1024,
-            "thinking": { "type": "enabled", "budget_tokens": 512 },
-            "messages": [
-                { "role": "user", "content": "ext 1" },
-                { "role": "assistant", "content": [
-                    { "type": "thinking", "thinking": "ext thought", "signature": foreign_unknown_sig },
-                    { "type": "text", "text": "ext ans" }
-                ]},
-                { "role": "user", "content": "ext 2" }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(st3, 200);
-    {
-        let hops = seen.lock().unwrap();
-        assert_eq!(
-            hops.len(),
-            2,
-            "first unknown foreign sig must retry once via pool"
-        );
-        assert_eq!(
-            extract_wire_thinking_signatures(&hops[0]),
-            vec![foreign_unknown_sig.clone()]
-        );
-        assert_eq!(
-            extract_wire_thinking_signatures(&hops[1]),
-            vec![pool_sig.clone()],
-            "retry pass 1 must preserve thinking via pool signature instead of stripping"
-        );
-    }
-    seen.lock().unwrap().clear();
-
-    let (st4, _) = exec_anthropic_json_or_sse(
-        &runner,
-        "compat-external-followup",
-        json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 1024,
-            "thinking": { "type": "enabled", "budget_tokens": 512 },
-            "messages": [
-                { "role": "user", "content": "ext 1" },
-                { "role": "assistant", "content": [
-                    { "type": "thinking", "thinking": "ext thought", "signature": foreign_unknown_sig },
-                    { "type": "text", "text": "ext ans" }
-                ]},
-                { "role": "user", "content": "ext 2" },
-                { "role": "assistant", "content": [
-                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_sig },
-                    { "type": "text", "text": "ok" }
-                ]},
-                { "role": "user", "content": "ext 3" }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(st4, 200);
-    {
-        let hops = seen.lock().unwrap();
-        assert_eq!(
-            hops.len(),
-            1,
-            "subsequent turn must proactively re-sign known-foreign sig in 1 hop"
-        );
-        assert_eq!(
-            extract_wire_thinking_signatures(&hops[0]),
-            vec![pool_sig.clone(), genuine_sig.clone()],
-            "must replace foreign block while keeping own genuine block untouched"
-        );
-    }
-    seen.lock().unwrap().clear();
-
-    // 4. Two-stage fallback: if upstream rejects even `pool_sig`, Pass 1 tries pool, Pass 2 strips
-    //    all historical thinking blocks and still succeeds with 200!
-    pool_accept.store(false, std::sync::atomic::Ordering::SeqCst);
-    let brand_new_unknown = "EvUBGgyfeWS8IC1G_COMPAT_STAGE2_STRIP_FALLBACK".to_owned();
-    let (st5, _) = exec_anthropic_json_or_sse(
-        &runner,
-        "compat-two-stage-fallback",
-        json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 1024,
-            "thinking": { "type": "enabled", "budget_tokens": 512 },
-            "messages": [
-                { "role": "user", "content": "s1" },
-                { "role": "assistant", "content": [
-                    { "type": "thinking", "thinking": "t1", "signature": brand_new_unknown },
-                    { "type": "text", "text": "a1" }
-                ]},
-                { "role": "user", "content": "s2" }
-            ]
-        }),
-    )
-    .await;
-    assert_eq!(st5, 200);
-    {
-        let hops = seen.lock().unwrap();
-        assert_eq!(hops.len(), 3, "must run raw -> pool -> strip fallback");
-        assert_eq!(
-            extract_wire_thinking_signatures(&hops[0]),
-            vec![brand_new_unknown]
-        );
-        assert_eq!(extract_wire_thinking_signatures(&hops[1]), vec![pool_sig]);
-        assert!(extract_wire_thinking_signatures(&hops[2]).is_empty());
-    }
-
-    server.abort();
-}
-
-#[tokio::test]
 async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggle_end_to_end() {
     let pool_sigs = vec![
         "EpMCCosBCBAYAipA_ZERO_POOL_1".to_owned(),
@@ -3294,4 +3047,251 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "case 6 retry under default signature_repair=true must strip thinking signatures: {}",
         captured[6]
     );
+}
+
+#[tokio::test]
+async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_to_strip() {
+    let pool_sig = "EpgCCosBCBAYAipA_COMPAT_POOL_VALID_1".to_owned();
+    let genuine_sig = "ErgECokBCA8YAipA_COMPAT_GENUINE_ISSUED".to_owned();
+    let foreign_unknown_sig = "EvUBGgyfeWS8IC1G_COMPAT_EXTERNAL_UNKNOWN_400".to_owned();
+
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen_srv = Arc::clone(&seen);
+    let pool_accept = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pool_accept_srv = Arc::clone(&pool_accept);
+    let genuine_srv = genuine_sig.clone();
+    let pool_srv = pool_sig.clone();
+
+    let (base_url, server) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_srv);
+        let pool_accept = Arc::clone(&pool_accept_srv);
+        let genuine_srv = genuine_srv.clone();
+        let pool_srv = pool_srv.clone();
+        async move {
+            let body = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            let wire_sigs = extract_wire_thinking_signatures(&body_str);
+            seen.lock().unwrap().push(body_str);
+
+            let accept_pool = pool_accept.load(std::sync::atomic::Ordering::SeqCst);
+            let bad = wire_sigs.iter().any(|s| {
+                if s == &genuine_srv {
+                    false
+                } else if s == &pool_srv {
+                    !accept_pool
+                } else {
+                    true
+                }
+            });
+            if bad {
+                return http::Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from(error_body(OFFICIAL))))
+                    .unwrap();
+            }
+            let reply = json!({
+                "id": "msg_compat_ok",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [
+                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_srv },
+                    { "type": "text", "text": "ok" }
+                ],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 12, "output_tokens": 8 }
+            });
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(reply.to_string())))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let runner = build_single_anthropic_runner(
+        &base_url,
+        None,
+        json!({
+            "failover": { "signature_repair": true },
+            "compatibility": { "preserve_thinking_signatures": true },
+            "anthropic": {
+                "official_cc_passthrough_enabled": false,
+                "thinking_signature_pool": {
+                    "enabled": true,
+                    "mode": "compat",
+                    "signatures": [pool_sig]
+                }
+            }
+        }),
+    );
+
+    // 1. Prime Turn 1 so the runner's target account records `genuine_sig` as its own signature.
+    let (st1, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "compat-prime",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 512 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    seen.lock().unwrap().clear();
+
+    // 2. Same-account Turn 2 carrying `genuine_sig`: must pass through 100% untouched in 1 hop!
+    let (st2, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "compat-same-acct",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 512 },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_sig },
+                    { "type": "text", "text": "ok" }
+                ]},
+                { "role": "user", "content": "follow up" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    {
+        let hops = seen.lock().unwrap();
+        assert_eq!(hops.len(), 1, "genuine same-account turn must take 1 hop");
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[0]),
+            vec![genuine_sig.clone()],
+            "genuine same-account signature must not be replaced"
+        );
+    }
+    seen.lock().unwrap().clear();
+
+    // 3. Unknown external signature (`foreign_unknown_sig`):
+    //    - Hop 1 sends it untouched -> upstream returns 400 Invalid signature;
+    //    - Hop 2 re-signs from pool (preserving `thinking` block!) -> upstream returns 200;
+    //    - Turn 3 carrying both `foreign_unknown_sig` and `genuine_sig` proactively replaces ONLY
+    //      `foreign_unknown_sig` in 1 hop while keeping `genuine_sig` untouched!
+    let (st3, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "compat-external-first",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 512 },
+            "messages": [
+                { "role": "user", "content": "ext 1" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "ext thought", "signature": foreign_unknown_sig },
+                    { "type": "text", "text": "ext ans" }
+                ]},
+                { "role": "user", "content": "ext 2" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st3, 200);
+    {
+        let hops = seen.lock().unwrap();
+        assert_eq!(
+            hops.len(),
+            2,
+            "first unknown foreign sig must retry once via pool"
+        );
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[0]),
+            vec![foreign_unknown_sig.clone()]
+        );
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[1]),
+            vec![pool_sig.clone()],
+            "retry pass 1 must preserve thinking via pool signature instead of stripping"
+        );
+    }
+    seen.lock().unwrap().clear();
+
+    let (st4, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "compat-external-followup",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 512 },
+            "messages": [
+                { "role": "user", "content": "ext 1" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "ext thought", "signature": foreign_unknown_sig },
+                    { "type": "text", "text": "ext ans" }
+                ]},
+                { "role": "user", "content": "ext 2" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "issued thought", "signature": genuine_sig },
+                    { "type": "text", "text": "ok" }
+                ]},
+                { "role": "user", "content": "ext 3" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st4, 200);
+    {
+        let hops = seen.lock().unwrap();
+        assert_eq!(
+            hops.len(),
+            1,
+            "subsequent turn must proactively re-sign known-foreign sig in 1 hop"
+        );
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[0]),
+            vec![pool_sig.clone(), genuine_sig.clone()],
+            "must replace foreign block while keeping own genuine block untouched"
+        );
+    }
+    seen.lock().unwrap().clear();
+
+    // 4. Two-stage fallback: if upstream rejects even `pool_sig`, Pass 1 tries pool, Pass 2 strips
+    //    all historical thinking blocks and still succeeds with 200!
+    pool_accept.store(false, std::sync::atomic::Ordering::SeqCst);
+    let brand_new_unknown = "EvUBGgyfeWS8IC1G_COMPAT_STAGE2_STRIP_FALLBACK".to_owned();
+    let (st5, _) = exec_anthropic_json_or_sse(
+        &runner,
+        "compat-two-stage-fallback",
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "thinking": { "type": "enabled", "budget_tokens": 512 },
+            "messages": [
+                { "role": "user", "content": "s1" },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "t1", "signature": brand_new_unknown },
+                    { "type": "text", "text": "a1" }
+                ]},
+                { "role": "user", "content": "s2" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st5, 200);
+    {
+        let hops = seen.lock().unwrap();
+        assert_eq!(hops.len(), 3, "must run raw -> pool -> strip fallback");
+        assert_eq!(
+            extract_wire_thinking_signatures(&hops[0]),
+            vec![brand_new_unknown]
+        );
+        assert_eq!(extract_wire_thinking_signatures(&hops[1]), vec![pool_sig]);
+        assert!(extract_wire_thinking_signatures(&hops[2]).is_empty());
+    }
+
+    server.abort();
 }

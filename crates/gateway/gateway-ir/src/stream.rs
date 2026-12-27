@@ -201,6 +201,19 @@ pub enum FlatStreamEvent {
         index: u32,
         citation: Value,
     },
+    // 18 — Optional upstream item metadata (e.g. OpenAI Responses `msg_...`, `fc_...`, `ctc_...`,
+    // `ig_...` item IDs, `output_text.logprobs` presence, `image_generation_call.revised_prompt`)
+    // so Responses encoders preserve upstream IDs & wire fields verbatim for WS incremental
+    // continuation without allocating per delta.
+    ItemMeta {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revised_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_output_logprobs: bool,
+    },
 }
 
 impl FlatStreamEvent {
@@ -257,7 +270,9 @@ impl FlatStreamEvent {
 }
 
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
-    id_map.restore_mapped_text_cow(text).into_owned()
+    let text = id_map.unmask_redacted_json_fragment(text);
+    let text = id_map.restore_virtual_paths_in_json(&text);
+    id_map.restore_git_shas_in_text(&text)
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
@@ -316,6 +331,15 @@ pub struct CollectedFlatResponse {
     /// Upstream OpenAI Responses tool namespaces keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_namespaces: BTreeMap<usize, CompactString>,
+    /// Upstream OpenAI Responses item IDs (`msg_...`, `fc_...`, `ctc_...`, `ig_...`) keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_ids: BTreeMap<usize, String>,
+    /// Upstream OpenAI Responses `image_generation_call.revised_prompt` keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_revised_prompts: BTreeMap<usize, String>,
+    /// Positions in `blocks` whose `FlatBlock::Text` carried an upstream `output_text.logprobs` array.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub text_logprobs_blocks: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
@@ -369,6 +393,9 @@ pub struct FlatResultCollector {
     model: String,
     role: FlatRole,
     slots: BTreeMap<u32, BlockAccumulator>,
+    item_meta_ids: BTreeMap<u32, String>,
+    item_revised_prompts: BTreeMap<u32, String>,
+    item_text_logprobs: BTreeSet<u32>,
     search_results: Vec<(Option<String>, Value)>,
     usage: FlatUsage,
     usage_iterations: Option<Vec<Value>>,
@@ -505,6 +532,22 @@ impl FlatResultCollector {
                     citations.push(citation);
                 }
             }
+            FlatStreamEvent::ItemMeta {
+                index,
+                item_id,
+                revised_prompt,
+                has_output_logprobs,
+            } => {
+                if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+                    self.item_meta_ids.entry(index).or_insert(id);
+                }
+                if let Some(rp) = revised_prompt.filter(|s| !s.is_empty()) {
+                    self.item_revised_prompts.entry(index).or_insert(rp);
+                }
+                if has_output_logprobs {
+                    self.item_text_logprobs.insert(index);
+                }
+            }
             FlatStreamEvent::TextSignature { index, signature } => {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
@@ -618,6 +661,9 @@ impl FlatResultCollector {
         let mut reasoning_item_ids = BTreeMap::new();
         let mut custom_tool_blocks = BTreeSet::new();
         let mut tool_namespaces = BTreeMap::new();
+        let mut item_ids = BTreeMap::new();
+        let mut image_revised_prompts = BTreeMap::new();
+        let mut text_logprobs_blocks = BTreeSet::new();
         let mut has_valid_tool_call = false;
 
         for (idx, slot) in self.slots {
@@ -629,7 +675,7 @@ impl FlatResultCollector {
                     signature,
                     sealed,
                 } => {
-                    if let Some(id) = item_id {
+                    if let Some(id) = item_id.or_else(|| self.item_meta_ids.get(&idx).cloned()) {
                         reasoning_item_ids.insert(blocks.len(), id);
                     }
                     blocks.push(FlatBlock::Thinking {
@@ -645,8 +691,15 @@ impl FlatResultCollector {
                     citations,
                 } => {
                     if !text.is_empty() || signature.is_some() {
+                        let pos = blocks.len();
                         if !citations.is_empty() {
-                            text_citations.insert(blocks.len(), citations);
+                            text_citations.insert(pos, citations);
+                        }
+                        if let Some(id) = self.item_meta_ids.get(&idx) {
+                            item_ids.insert(pos, id.clone());
+                        }
+                        if self.item_text_logprobs.contains(&idx) {
+                            text_logprobs_blocks.insert(pos);
                         }
                         blocks.push(FlatBlock::Text {
                             text,
@@ -680,11 +733,15 @@ impl FlatResultCollector {
                         strip_markdown_json_fence(trimmed).to_owned()
                     };
                     has_valid_tool_call = true;
+                    let pos = blocks.len();
                     if is_custom {
-                        custom_tool_blocks.insert(blocks.len());
+                        custom_tool_blocks.insert(pos);
                     }
                     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
-                        tool_namespaces.insert(blocks.len(), ns);
+                        tool_namespaces.insert(pos, ns);
+                    }
+                    if let Some(id) = self.item_meta_ids.get(&idx) {
+                        item_ids.insert(pos, id.clone());
                     }
                     blocks.push(FlatBlock::ToolCall {
                         call_id,
@@ -694,6 +751,13 @@ impl FlatResultCollector {
                     });
                 }
                 BlockAccumulator::Media(media) => {
+                    let pos = blocks.len();
+                    if let Some(id) = self.item_meta_ids.get(&idx) {
+                        item_ids.insert(pos, id.clone());
+                    }
+                    if let Some(rp) = self.item_revised_prompts.get(&idx) {
+                        image_revised_prompts.insert(pos, rp.clone());
+                    }
                     blocks.push(FlatBlock::Media(media));
                 }
             }
@@ -718,6 +782,9 @@ impl FlatResultCollector {
             reasoning_item_ids,
             custom_tool_blocks,
             tool_namespaces,
+            item_ids,
+            image_revised_prompts,
+            text_logprobs_blocks,
         })
     }
 }
