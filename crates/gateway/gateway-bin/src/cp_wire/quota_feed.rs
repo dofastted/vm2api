@@ -278,7 +278,9 @@ pub fn seed_scheduler_from_accounts(
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
     for acc_v in &accounts {
-        let Some(acc) = acc_v.as_object() else { continue };
+        let Some(acc) = acc_v.as_object() else {
+            continue;
+        };
         let Some(vm_id) = acc
             .get("vm_id")
             .and_then(Value::as_str)

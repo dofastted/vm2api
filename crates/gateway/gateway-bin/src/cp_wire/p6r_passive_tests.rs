@@ -405,9 +405,24 @@ fn claude_org_headers_panel_restart_and_session_limits_are_independent() {
     assert_eq!(free["utilization_7d"], 0.2);
     assert_ne!(full["quota_observations"], free["quota_observations"]);
     assert_ne!(full["reset_7d"], free["reset_7d"]);
+    let accounts = inputs.account_snapshot.as_ref().unwrap()["accounts"]
+        .as_array()
+        .unwrap();
+    let windows = vm2_panel::handlers::slots::billing::account_windows_for_billing(
+        accounts,
+        &[team, pro],
+        now as f64,
+    );
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["account_id"], "acct");
+    assert_eq!(windows[0]["reset_7d"], full["reset_7d"]);
+    assert_eq!(windows[1]["reset_7d"], free["reset_7d"]);
     let legacy = acct::new_row("acct", Some("vm-a"), None, 2.0, 0.0);
     let persisted = std::iter::once(legacy).chain(rows);
-    assert_eq!(seed_scheduler_from_accounts(&engine, persisted, now as f64), 2);
+    assert_eq!(
+        seed_scheduler_from_accounts(&engine, persisted, now as f64),
+        2
+    );
     for node in engine.live_snapshot().nodes {
         assert_eq!(node.restricted, node.node_key == "claude_vm:vm-a");
     }

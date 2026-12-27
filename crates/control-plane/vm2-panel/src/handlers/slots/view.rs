@@ -285,7 +285,9 @@ static LEFTOVER_ERR_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock:
 fn find_runtime(i: &ListInputs, vm: &Value, acc: Option<&Value>, now: f64) -> Option<Value> {
     let map = i.runtime_by_id.as_ref()?;
     let key = claude::account_session_key_for_vm(vm);
-    let scoped = claude::scoped_identity(&key).is_some().then_some(json!(key));
+    let scoped = claude::scoped_identity(&key)
+        .is_some()
+        .then_some(json!(key));
     let keys = [
         scoped.as_ref().or_else(|| vm.get("account_uuid")),
         at(acc, "account_id"),
@@ -2209,13 +2211,12 @@ pub fn enrich_vm_with(
         || (present(Some(&u7))
             && gate_zone(number(Some(&u7)), codex_weekly_safety, quota_gate) != GATE_OPEN);
     let key = claude::account_session_key_for_vm(&v);
-    let quota_observations = if acc.is_some_and(|a| {
-        a["account_id"] == key || claude::scoped_identity(&key).is_some()
-    }) {
-        q.get("quota_observations").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    let quota_observations =
+        if acc.is_some_and(|a| a["account_id"] == key || claude::scoped_identity(&key).is_some()) {
+            q.get("quota_observations").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
 
     let mut o = Obj::new();
     o.set("id", v.get("id").cloned().unwrap_or(Value::Null))

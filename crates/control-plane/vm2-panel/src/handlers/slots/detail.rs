@@ -4,7 +4,7 @@
 
 use super::billing::{
     apply_cost_fields, apply_lifetime_usage, index_billing_accounts, index_lifetime_accounts,
-    lookup_billing,
+    lookup_billing, scoped_billing_uuid,
 };
 use super::js::{Obj, at, num, number_or0, or_null, string, truthy};
 use super::quota::quota_from_account;
@@ -133,6 +133,7 @@ pub fn detail_billing_scope(
         .then(|| summary.get("org_uuid"))
         .flatten();
     let account_id = super::js::or(&[
+        scoped_billing_uuid(&summary),
         at(acc.as_ref(), "account_id"),
         summary.get("account_uuid"),
         codex_org,
@@ -654,6 +655,7 @@ pub fn build_vm_detail(
         .then(|| summary.get("org_uuid"))
         .flatten();
     let account_id = super::js::or(&[
+        scoped_billing_uuid(&summary),
         at(acc.as_ref(), "account_id"),
         summary.get("account_uuid"),
         codex_org,

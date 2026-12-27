@@ -789,7 +789,9 @@ pub fn resolve_gate_entry<'a>(
                     .is_some_and(|row| vm2_sched_helpers::claude::legacy_matches(row, org, vm_id))
             })
         });
-        return entry.map_or((None, None), |(_, e)| (e.account.as_ref(), e.state.as_ref()));
+        return entry.map_or((None, None), |(_, e)| {
+            (e.account.as_ref(), e.state.as_ref())
+        });
     }
     let account_id = slot_account_uuid
         .filter(|s| !s.is_empty())
