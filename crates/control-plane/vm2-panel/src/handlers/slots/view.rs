@@ -21,6 +21,7 @@ use super::quota::{
 use super::summary::{active_hours_zone_of, evaluate_active_hours};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use vm2_sched_helpers::claude;
 use vm2_slot::json_bridge::from_serde;
 
 /// Everything `buildVmList` / `buildVmDetail` read from live state, gathered once per request.
@@ -153,6 +154,12 @@ fn is_seed_account_row(a: &Value) -> bool {
 
 /// `findAccount(accountQuota, vm, snap)`.
 pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+    let key = claude::account_session_key_for_vm(vm);
+    if claude::scoped_identity(&key).is_some() {
+        return claude::lookup(&key, vm["id"].as_str().unwrap_or_default(), |k| {
+            accs.iter().find(|a| a["account_id"] == k)
+        });
+    }
     let uuid = or(&[
         vm.get("account_uuid"),
         path(Some(vm), &["claude", "account_uuid"]),
@@ -222,6 +229,10 @@ impl AccountIndex {
         if accs.len() != self.len {
             return find_account(accs, vm);
         }
+        let key = claude::account_session_key_for_vm(vm);
+        if claude::scoped_identity(&key).is_some() {
+            return claude::lookup(&key, id, |k| self.first_account(accs, k));
+        }
         let uuid_s = uuid.and_then(Value::as_str);
         if let Some(a) = uuid_s.and_then(|u| self.first_account(accs, u)) {
             if !is_seed_account_row(a) {
@@ -273,7 +284,13 @@ static LEFTOVER_ERR_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock:
 /// `findRuntime(...)` + `freshenRuntimeState(state, vm)` (panel-api.mjs:3395-3491).
 fn find_runtime(i: &ListInputs, vm: &Value, acc: Option<&Value>, now: f64) -> Option<Value> {
     let map = i.runtime_by_id.as_ref()?;
-    let keys = [vm.get("account_uuid"), at(acc, "account_id"), vm.get("id")];
+    let key = claude::account_session_key_for_vm(vm);
+    let scoped = claude::scoped_identity(&key).is_some().then_some(json!(key));
+    let keys = [
+        scoped.as_ref().or_else(|| vm.get("account_uuid")),
+        at(acc, "account_id"),
+        vm.get("id"),
+    ];
     for key in keys.into_iter().filter(|k| truthy(*k)) {
         let Some(state) = map.get(&string(key)) else {
             continue;
@@ -2191,15 +2208,13 @@ pub fn enrich_vm_with(
         && gate_zone(number(Some(&u5)), codex_safety, quota_gate) != GATE_OPEN)
         || (present(Some(&u7))
             && gate_zone(number(Some(&u7)), codex_weekly_safety, quota_gate) != GATE_OPEN);
-    let quota_observations = if at(acc, "account_id")
-        != or(&[
-            v.get("account_uuid"),
-            path(Some(&v), &["claude", "account_uuid"]),
-            v.get("id"),
-        ]) {
-        Value::Null
-    } else {
+    let key = claude::account_session_key_for_vm(&v);
+    let quota_observations = if acc.is_some_and(|a| {
+        a["account_id"] == key || claude::scoped_identity(&key).is_some()
+    }) {
         q.get("quota_observations").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
     };
 
     let mut o = Obj::new();

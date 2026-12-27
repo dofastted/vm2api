@@ -238,6 +238,12 @@ impl Shared {
 
     /// The account row of a slot in the shared `AccountQuotaBook` (`accountQuota` L1).
     fn account_of(&self, vm: &Value) -> Option<Value> {
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+            return vm2_sched_helpers::claude::lookup(&key, vm["id"].as_str()?, |k| {
+                self.quota.account(k).map(Value::Object)
+            });
+        }
         let keys = [
             vm.pointer("/claude/account_uuid"),
             vm.get("account_uuid"),
@@ -476,12 +482,10 @@ impl Shared {
             .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
             .unwrap_or("");
         if status == 401 && msg.to_ascii_lowercase().contains("revoked") {
-            let account = out
-                .get("account_uuid")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(vm_id)
-                .to_owned();
+            let account = self
+                .record(vm_id)
+                .map(|vm| vm2_schedcfg::claude::resolve_account_session_key(&vm))
+                .unwrap_or_else(|| vm_id.to_owned());
             let error = err
                 .get("message")
                 .and_then(Value::as_str)

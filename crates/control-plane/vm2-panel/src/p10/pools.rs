@@ -1481,6 +1481,10 @@ pub fn find_account_in<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
 
 fn find_account<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
     let accounts = snap.get("accounts").and_then(Value::as_array)?;
+    let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        return crate::handlers::slots::view::find_account(accounts, vm);
+    }
     let uuid = first_truthy(&[
         vm.get("account_uuid"),
         at(Some(vm), &["claude", "account_uuid"]),

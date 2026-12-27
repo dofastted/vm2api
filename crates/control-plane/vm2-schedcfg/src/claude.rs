@@ -65,6 +65,13 @@ pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a 
         .to_owned()
     };
     // byId keeps the last account with a given id (Map#set overwrites).
+    let key = resolve_account_session_key(vm);
+    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        let id = vm["id"].as_str().unwrap_or_default();
+        return vm2_sched_helpers::claude::lookup(&key, id, |k| {
+            accounts.iter().rev().find(|a| id_of(a) == k)
+        });
+    }
     for k in [
         path(v, &["claude", "account_uuid"]),
         prop(v, "account_uuid"),
@@ -326,25 +333,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// `resolveAccountSessionKey(vm)` (pool/daily-session-gate.mjs:206).
 pub fn resolve_account_session_key(vm: &Value) -> String {
-    let v = Some(vm);
-    let uuid = crate::js::or(
-        path(v, &["claude", "account_uuid"]),
-        prop(v, "account_uuid"),
-    );
-    let a = if truthy(uuid) {
-        js_trim(&to_js_string(uuid)).to_owned()
-    } else {
-        String::new()
-    };
-    if !a.is_empty() {
-        return a;
-    }
-    let id = prop(v, "id");
-    if truthy(id) {
-        js_trim(&to_js_string(id)).to_owned()
-    } else {
-        String::new()
-    }
+    vm2_sched_helpers::claude::account_session_key_for_vm(vm)
 }
 
 /// `isQuotaParkReason || isQuotaWindowReason` (`isSoftQuotaTempParkReason`, :717).
