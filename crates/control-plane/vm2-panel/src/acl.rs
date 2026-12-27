@@ -607,6 +607,20 @@ mod tests {
     }
 
     #[test]
+    fn proxy_pool_is_admin_only() {
+        for (m, p) in [
+            ("GET", "/api/panel/proxies"),
+            ("GET", "/api/panel/proxies/config"),
+            ("PUT", "/api/panel/proxies/config"),
+            ("POST", "/api/panel/proxies/import"),
+        ] {
+            assert!(allowed(m, p, "admin"), "admin {m} {p}");
+            assert!(!allowed(m, p, "user"), "user {m} {p}");
+            assert!(!allowed(m, p, "super"), "super {m} {p}");
+        }
+    }
+
+    #[test]
     fn global_routing_stays_admin_only_and_every_role_sees_specs() {
         for m in ["GET", "PUT"] {
             assert!(allowed(m, "/api/panel/routing", "admin"));

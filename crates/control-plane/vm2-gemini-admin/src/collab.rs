@@ -35,6 +35,11 @@ pub trait ProxyPoolView: Send + Sync {
     fn bind_limit_gemini(&self) -> Option<f64> {
         None
     }
+    /// `degraded_pool_ids`: rows kept for degraded accounts, never picked automatically.
+    /// `None` = the pool could not be read, so nothing may be picked.
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
     /// `pool.labelOf(id)` (`None` = method absent: the route uses `proxy.label`).
     fn label_of(&self, _id: &str) -> Option<Option<String>> {
         None

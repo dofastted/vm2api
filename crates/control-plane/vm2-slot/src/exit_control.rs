@@ -933,6 +933,63 @@ mod check_boot_tests {
         assert_eq!(bound_vm_ids_of(&result.added[0]), bound_vm_ids_of(&bound));
     }
 
+    fn listed(c: &ExitController<MemSlots>) -> Vec<String> {
+        crate::proxy_pool::degraded_pool_ids_of(&c.pool.config)
+    }
+
+    #[test]
+    fn proxy_import_lists_new_and_matched_rows_by_credentials() {
+        let mut known = row(true, &[]);
+        known["host"] = json!("192.0.2.1");
+        known["username"] = json!("user-a");
+        known["password"] = json!("pass-a");
+        let mut c = controller(Value::Null, vec![known]);
+        let text = "user-b:pass-b@192.0.2.1:1080\nuser-b:pass-b@192.0.2.1:1080\n[2001:db8::1]:1080";
+        c.import(text, &JsObject::new(), None, "admin").unwrap();
+        assert!(listed(&c).is_empty());
+
+        // Same host:port, other credentials: only the row that has them is listed.
+        let extra = object(json!({ "degradedPool": true }));
+        let text = "user-b:pass-b@192.0.2.1:1080\n[2001:db8::1]:1080\n192.0.2.9:1080";
+        let (result, _) = c.import(text, &extra, None, "admin").unwrap();
+        assert_eq!((result.added.len(), result.degraded_pool_added), (1, 3));
+        let hosts: Vec<String> = listed(&c)
+            .iter()
+            .map(|id| str_or_empty(c.pool.pool.row(id).unwrap().get("host")))
+            .collect();
+        assert_eq!(hosts, ["192.0.2.9", "192.0.2.1", "2001:db8::1"]);
+        assert!(!listed(&c).contains(&"px-1".to_owned()));
+
+        let (again, _) = c.import(text, &extra, None, "admin").unwrap();
+        assert_eq!(again.degraded_pool_added, 0);
+    }
+
+    #[test]
+    fn proxy_config_checks_the_degraded_pool_list() {
+        let local =
+            json!({ "id": "px-local", "scheme": "local", "host": "local", "kind": "local" });
+        let mut c = controller(Value::Null, vec![row(true, &[]), local]);
+        let patch = |ids: Value| object(json!({ "degraded_pool_ids": ids }));
+        c.pool
+            .update_config(&patch(json!([" px-1 ", "", "px-1"])))
+            .unwrap();
+        assert_eq!(listed(&c), ["px-1"]);
+        for (ids, code) in [
+            (json!("px-1"), "invalid_degraded_pool_ids"),
+            (json!(["px-gone"]), "degraded_pool_proxy_not_found"),
+            (json!(["px-local"]), "degraded_pool_local_unsupported"),
+        ] {
+            let err = c.pool.update_config(&patch(ids)).unwrap_err();
+            assert_eq!(err.code_str(), code);
+        }
+        // A deleted row stays listed and may be saved again; `[]` clears the list.
+        c.pool.remove("px-1").unwrap();
+        c.pool.update_config(&patch(json!(["px-1"]))).unwrap();
+        assert_eq!(listed(&c), ["px-1"]);
+        c.pool.update_config(&patch(json!([]))).unwrap();
+        assert!(listed(&c).is_empty());
+    }
+
     #[test]
     fn proxy_boot_keeps_the_egress_policy_of_the_edited_row() {
         let vm = "vm-a-01";

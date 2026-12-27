@@ -178,6 +178,8 @@ pub enum BindError {
 pub struct PoolConfig {
     pub bind_limit: JsValue,
     pub ipv6_enabled: bool,
+    /// Rows kept for degraded accounts (`degraded_pool_ids`): never auto-allocated.
+    pub degraded_pool_ids: Vec<String>,
 }
 
 /// In-memory proxy rows with Node's binding semantics. Rows are kept as JSON
@@ -406,6 +408,13 @@ impl ProxyPool {
             .eligibility
             .as_ref()
             .is_some_and(|e| e.reserved(p, owner))
+        {
+            return false;
+        }
+        if self
+            .config
+            .degraded_pool_ids
+            .contains(&str_or_empty(p.get("id")))
         {
             return false;
         }
@@ -878,6 +887,39 @@ mod proxy_geo_tests {
         pool.eligibility = Some(std::sync::Arc::new(Reserved));
         assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
         assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
+    }
+
+    #[test]
+    fn degraded_pool_rows_are_bound_by_hand_only() {
+        let row = |id: &str, bound: &str| {
+            obj(&format!(
+                r#"{{"id":"{id}","enabled":true,"status":"ok","host":"192.0.2.1","bound_vm_ids":[{bound}]}}"#
+            ))
+        };
+        let mut pool = ProxyPool::new(
+            vec![row("kept", r#""vm-a""#), row("shared", "")],
+            PoolConfig {
+                bind_limit: JsValue::from(2.0),
+                degraded_pool_ids: vec!["kept".into()],
+                ..PoolConfig::default()
+            },
+        );
+        let id = |r: Option<JsObject>| r.map(|r| str_or_empty(r.get("id")));
+        assert_eq!(pool.open_seats(None), 2);
+        assert_eq!(pool.open_seats(Some("kept")), 1);
+        // The slot already on the row stays there; new slots go elsewhere until none is left.
+        assert_eq!(
+            id(pool.allocate_for_vm("vm-a", None, true)).as_deref(),
+            Some("kept")
+        );
+        for vm in ["vm-b", "vm-c"] {
+            assert_eq!(
+                id(pool.allocate_for_vm(vm, None, true)).as_deref(),
+                Some("shared")
+            );
+        }
+        assert!(pool.allocate_for_vm("vm-d", None, true).is_none());
+        assert!(pool.bind("kept", "vm-d", false).is_ok());
     }
 
     #[test]

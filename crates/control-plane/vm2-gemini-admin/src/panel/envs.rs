@@ -155,6 +155,10 @@ impl ProxyPoolView for ProxySnapshot {
         self.inner.bind_limit_gemini()
     }
 
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        self.inner.degraded_pool_ids()
+    }
+
     fn label_of(&self, id: &str) -> Option<Option<String>> {
         self.inner.label_of(id)
     }

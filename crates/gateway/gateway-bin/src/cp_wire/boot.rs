@@ -767,6 +767,7 @@ impl LocalSlots {
         accel: Option<&str>,
         network_mode: Option<String>,
         vhost_vsock_usable: bool,
+        ipv6_enabled: bool,
     ) -> Result<Value, Value> {
         let root = self.root();
         let models = self
@@ -800,7 +801,7 @@ impl LocalSlots {
                 routing: Some(from_serde(routing)),
                 accel: accel.map(str::to_owned),
                 live_network_mode: network_mode,
-                ipv6_enabled: false,
+                ipv6_enabled,
             },
             owner,
             self.clock.as_ref(),
@@ -1091,7 +1092,8 @@ impl LocalSlots {
         if let Err(r) = ensure_outer_socks(&js) {
             return r;
         }
-        let eg = self.egress.ensure_for_vm(vm).await;
+        let pool_config = self.egress.pool_config().await;
+        let eg = self.egress.ensure_for_vm(vm, pool_config.as_ref()).await;
         if eg["ok"] != true {
             return eg;
         }
@@ -1375,6 +1377,7 @@ impl LocalSlots {
             kvm.then_some(accel.as_str()),
             None,
             host.vhost_vsock_usable,
+            crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref()),
         ) {
             Ok(w) => w,
             Err(r) => return r,
@@ -1768,7 +1771,8 @@ impl LocalSlots {
             Ok(_) => {}
             Err(e) => return fail("slot_recreate_refused", e.to_string()),
         }
-        let eg = self.egress.check_for_vm(vm).await;
+        let pool_config = self.egress.pool_config().await;
+        let eg = self.egress.check_for_vm(vm, pool_config.as_ref()).await;
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
@@ -1778,6 +1782,7 @@ impl LocalSlots {
             None,
             ex.inspected.info.network_mode.clone(),
             host.vhost_vsock_usable,
+            crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref()),
         ) {
             Ok(w) => w,
             Err(r) => return r,
@@ -3601,6 +3606,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn container_slot_on_an_ipv6_exit_starts_and_reloads_only_while_ipv6_is_on() {
+        let root = uniq_temp_dir("ipv6-exit");
+        let vm_id = "slot-v6";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (mut slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+        let ipv6 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switch = ipv6.clone();
+        slots.egress = Arc::new(crate::cp_wire::egress::EgressHost {
+            engine: slots.engine.clone(),
+            exec: None,
+            pool_config: Some(Arc::new(move || {
+                let on = switch.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Some(vm2_slot::jscompat_local::json::JsObject::new().with("ipv6_enabled", on))
+                })
+            })),
+        });
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        vm["proxy"]["host"] = json!("2001:db8::1");
+
+        let refused = slots.start(&mut vm, false).await;
+        assert_eq!(refused["error"], "ipv6_disabled", "{refused}");
+        assert!(mock.created_bodies.lock().unwrap().is_empty());
+
+        ipv6.store(true, Ordering::SeqCst);
+        let started = slots.start(&mut vm, false).await;
+        assert_eq!(started["action"], "created", "{started}");
+        let paths = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id,
+            &from_serde(&vm),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths.kernel_socket, b"").unwrap();
+        let reloaded = slots.reload(&mut vm).await;
+        assert_eq!(reloaded["action"], "reloaded", "{reloaded}");
+
+        ipv6.store(false, Ordering::SeqCst);
+        let refused = slots.reload(&mut vm).await;
+        assert_eq!(refused["error"], "ipv6_disabled", "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn mountinfo_extracts_64_hex_docker_container_id() {
         let sample = "512 480 259:2 /var/lib/docker/containers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hostname /etc/hostname rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
@@ -3625,7 +3677,7 @@ mod tests {
         let config = root.join("vms/slot-vsock/run/kernel.json");
         for accel in [Some("kvm"), None] {
             slots
-                .worker_files(&vm, &host.routing(), accel, None, true)
+                .worker_files(&vm, &host.routing(), accel, None, true, false)
                 .unwrap();
             let kernel: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
             assert_eq!(kernel["listen_vsock_port"], 7070);
