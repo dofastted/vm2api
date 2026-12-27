@@ -441,7 +441,7 @@ pub struct LoadedCodexSlot {
 }
 
 impl LoadedCodexSlot {
-    fn apply_refresh(&mut self, outcome: RefreshOutcome) {
+    pub(crate) fn apply_refresh(&mut self, outcome: RefreshOutcome) {
         // Follow only the identity returned by this refresh. Reloading the slot
         // here could attribute the retry to a concurrent replacement.
         let requested = refresh_grant(&self.vm);
@@ -507,6 +507,13 @@ fn map_upstream_status(status: u16) -> u16 {
 
 fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, QuotaFail> {
     load_codex_slot_from(&cp.project_root, &cp.vm_store, vm_id)
+}
+
+pub(crate) fn load_codex_slot_for_gateway(
+    cp: &CpRoutesState,
+    vm_id: &str,
+) -> Result<LoadedCodexSlot, (u16, String, String)> {
+    load_codex_slot(cp, vm_id).map_err(|e| (e.status, e.code, e.message))
 }
 
 fn load_codex_slot_from(

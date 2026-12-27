@@ -65,6 +65,10 @@ const READ_CACHE_BUILD_MS: u64 = 30_000;
 const READ_CACHE_MAX_ENTRIES: usize = 32;
 /// Active panel builds. One more wave of distinct cold keys can wait for admission.
 const READ_CACHE_MAX_INFLIGHT: usize = 16;
+/// Separate admission pool for lightweight non-list delegated GETs (single VM/Gemini/stats reads)
+/// so heavy list builds cannot starve point reads into immediate 503 `list_busy`.
+const ITEM_READ_MAX_INFLIGHT: usize = 32;
+const ITEM_READ_WAIT_MS: u64 = 3_000;
 /// `?fields=` variants kept per cached list (least recently used evicted first).
 const READ_CACHE_MAX_VARIANTS: usize = 8;
 /// Retained source and wire variants of one cached list.
@@ -79,8 +83,9 @@ const CACHED_LIST_PATHS: &[&str] = &[
     "/api/panel/vms",
     "/api/panel/gemini",
     "/api/panel/dashboard",
+    "/api/panel/proxies",
 ];
-const LIST_ARRAYS: &[&str] = &["items", "environments", "vms"];
+const LIST_ARRAYS: &[&str] = &["items", "environments", "vms", "proxies"];
 
 const PACKAGE_SECRET_KEYS: &[&str] = &[
     "password",
@@ -2507,6 +2512,19 @@ impl IntegrationReadCache {
         self.inflight.clear();
     }
 
+    /// Scoped write invalidation: clear only cached entries and inflight registrations belonging
+    /// to `paths`, leaving unrelated list domains warm. Removing a key from `inflight` prevents
+    /// any pre-write build for that key from committing (`commit()` requires matching `inflight`).
+    fn clear_paths(&mut self, paths: &[&str]) {
+        let matches = |key: &str| {
+            paths.iter().any(|p| {
+                key == *p || (key.starts_with(*p) && key.as_bytes().get(p.len()) == Some(&b'?'))
+            })
+        };
+        self.entries.retain(|k, _| !matches(k));
+        self.inflight.retain(|k, _| !matches(k));
+    }
+
     fn sweep(&mut self, now: i64) {
         self.entries
             .retain(|_, e| now.saturating_sub(e.at_ms) < READ_CACHE_STALE_MS);
@@ -2987,6 +3005,7 @@ pub struct IntegrationRuntime {
     env: PanelEnv,
     last_touch_ms: Mutex<HashMap<String, i64>>,
     read_cache: Arc<Mutex<IntegrationReadCache>>,
+    item_read_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl IntegrationRuntime {
@@ -3010,12 +3029,49 @@ impl IntegrationRuntime {
             env,
             last_touch_ms: Mutex::new(HashMap::new()),
             read_cache: Arc::new(Mutex::new(IntegrationReadCache::new(cache_enabled))),
+            item_read_permits: Arc::new(tokio::sync::Semaphore::new(ITEM_READ_MAX_INFLIGHT)),
         }
     }
 
     /// Invalidate the shared integration list read cache (called on panel and integration writes).
     pub fn invalidate_read_cache(&self) {
         self.read_cache.lock().clear();
+    }
+
+    /// Scoped cache invalidation for an integration write to `panel_path` so mutations in one
+    /// resource domain do not needlessly evict unrelated heavy list caches.
+    pub fn invalidate_read_cache_for(&self, panel_path: &str) {
+        if panel_path.starts_with("/api/panel/proxies") {
+            if panel_path.ends_with("/bind") || panel_path.ends_with("/unbind") {
+                self.read_cache.lock().clear_paths(&[
+                    "/api/panel/proxies",
+                    "/api/panel/vms",
+                    "/api/panel/gemini",
+                ]);
+            } else {
+                self.read_cache.lock().clear_paths(&["/api/panel/proxies"]);
+            }
+        } else if panel_path.starts_with("/api/panel/gemini") {
+            self.read_cache.lock().clear_paths(&[
+                "/api/panel/gemini",
+                "/api/panel/dashboard",
+                "/api/panel/proxies",
+            ]);
+        } else if panel_path.starts_with("/api/panel/vms") {
+            if panel_path.ends_with("/allocate-proxy") {
+                self.read_cache.lock().clear_paths(&[
+                    "/api/panel/vms",
+                    "/api/panel/dashboard",
+                    "/api/panel/proxies",
+                ]);
+            } else {
+                self.read_cache
+                    .lock()
+                    .clear_paths(&["/api/panel/vms", "/api/panel/dashboard"]);
+            }
+        } else {
+            self.read_cache.lock().clear();
+        }
     }
 
     /// Cheap handle allowing [`MutationObserver`] to clear the integration read cache on panel writes.
@@ -3320,13 +3376,35 @@ impl IntegrationRuntime {
         if *method != HttpMethod::GET {
             return delegated.await;
         }
-        // Owner-specific lists and replay reads bypass retention, never build admission.
-        let permits = self.read_cache.lock().permits.clone();
-        let Ok(permit) = permits.try_acquire_owned() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
-            );
+        // Owner-specific lists and replay reads on cached list paths share list-build admission.
+        // Lightweight single-item GETs use their own bounded-wait pool so heavy list builds
+        // cannot starve point reads into immediate 503 `list_busy`.
+        let permit = if CACHED_LIST_PATHS.contains(&panel_path) {
+            let permits = self.read_cache.lock().permits.clone();
+            match permits.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
+                    );
+                }
+            }
+        } else {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(ITEM_READ_WAIT_MS),
+                self.item_read_permits.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"ok":false,"error":{"code":"list_busy","message":"List builder is busy"}}),
+                    );
+                }
+            }
         };
         tokio::time::timeout(
             std::time::Duration::from_millis(READ_CACHE_BUILD_MS),
@@ -3854,7 +3932,7 @@ impl IntegrationRuntime {
                     .await;
 
                 if method != HttpMethod::GET {
-                    self.invalidate_read_cache();
+                    self.invalidate_read_cache_for(&panel_path);
                 }
 
                 // P2-3: Uncached owner-scoped GETs on covered list routes MUST still share the
@@ -5422,5 +5500,40 @@ pub(super) mod tests {
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
         assert!(etag_matches(Some(&etag), &etag));
         assert!(!etag_matches(Some("W/\"different\""), &etag));
+    }
+
+    #[test]
+    fn proxies_list_is_cached_and_scoped_clear_preserves_unrelated_domains() {
+        let mut cache = IntegrationReadCache::new(true);
+        assert!(cache.covers("/api/panel/proxies"));
+        assert!(cache.covers("/api/panel/vms"));
+        assert!(cache.covers("/api/panel/gemini"));
+
+        let now = now_ms();
+        for key in [
+            "/api/panel/proxies",
+            "/api/panel/proxies?limit=50",
+            "/api/panel/vms",
+            "/api/panel/gemini",
+        ] {
+            cache.entries.insert(
+                key.to_owned(),
+                CachedListEntry {
+                    seq: 1,
+                    at_ms: now,
+                    revalidate: false,
+                    used: 1,
+                    status: StatusCode::OK,
+                    body: Arc::new(json!({"ok": true, "data": {}})),
+                    variants: Arc::new(VariantTable::new(cache.retained_bytes.clone())),
+                },
+            );
+        }
+
+        cache.clear_paths(&["/api/panel/proxies"]);
+        assert!(!cache.entries.contains_key("/api/panel/proxies"));
+        assert!(!cache.entries.contains_key("/api/panel/proxies?limit=50"));
+        assert!(cache.entries.contains_key("/api/panel/vms"));
+        assert!(cache.entries.contains_key("/api/panel/gemini"));
     }
 }

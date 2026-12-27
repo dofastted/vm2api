@@ -76,6 +76,7 @@ pub struct PoolMortalityPoolRow {
     pub alive_accounts: i64,
     pub dead_accounts: i64,
     pub auth_dead_count: i64,
+    pub refresh_revoked_count: i64,
     pub realtime_ban_count: i64,
     pub delayed_discovery_count: i64,
     pub other_death_count: i64,
@@ -84,6 +85,8 @@ pub struct PoolMortalityPoolRow {
     pub refusal_guard_400_reqs: i64,
     pub upstream_refusal_count: i64,
     pub total_cost_usd: f64,
+    pub active_hours: f64,
+    pub deaths_per_100_active_hours: f64,
     pub peak_concurrency_median: f64,
     pub peak_concurrency_max: i64,
     pub peak_rpm_max: f64,
@@ -177,6 +180,7 @@ pub struct VmAttemptStats {
     pub session_spill_busy_count: i64,
     pub peak_rpm_max: f64,
     pub peak_concurrency_max: i64,
+    pub active_minutes: i64,
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -567,6 +571,7 @@ pub fn aggregate_pool_mortality(
                     alive_accounts: 0,
                     dead_accounts: 0,
                     auth_dead_count: 0,
+                    refresh_revoked_count: 0,
                     realtime_ban_count: 0,
                     delayed_discovery_count: 0,
                     other_death_count: 0,
@@ -575,6 +580,8 @@ pub fn aggregate_pool_mortality(
                     refusal_guard_400_reqs: 0,
                     upstream_refusal_count: 0,
                     total_cost_usd: 0.0,
+                    active_hours: 0.0,
+                    deaths_per_100_active_hours: 0.0,
                     peak_concurrency_median: 0.0,
                     peak_concurrency_max: 0,
                     peak_rpm_max: 0.0,
@@ -617,6 +624,7 @@ pub fn aggregate_pool_mortality(
 
         if let Some(a) = att {
             pool.session_spill_busy_count += a.session_spill_busy_count;
+            pool.active_hours += (a.active_minutes as f64) / 60.0;
             if a.peak_rpm_max > pool.peak_rpm_max {
                 pool.peak_rpm_max = a.peak_rpm_max;
             }
@@ -734,6 +742,12 @@ pub fn aggregate_pool_mortality(
         .into_values()
         .map(|(mut row, mut samples)| {
             row.total_cost_usd = round4(row.total_cost_usd);
+            row.active_hours = round4(row.active_hours);
+            row.deaths_per_100_active_hours = if row.active_hours > 0.0 {
+                round4((row.dead_accounts as f64) * 100.0 / row.active_hours)
+            } else {
+                0.0
+            };
             row.peak_rpm_max = round4(row.peak_rpm_max);
             row.peak_concurrency_median = round4(median_f64(&mut samples));
             row
@@ -820,49 +834,91 @@ async fn query_pool_mortality(
     };
 
     const MEMBERS_SQL: &str = "
-        SELECT DISTINCT ON (sp.id, v.id)
-          sp.id AS pool_id,
-          sp.name AS pool_name,
-          COALESCE(sp.system_prompt_mode, 'passthrough') AS system_prompt_mode,
-          v.id AS vm_id,
-          COALESCE(spm.created_at, '') AS joined_pool_at,
-          COALESCE(v.email, '') AS email,
-          COALESCE(v.created_at, '') AS vm_created_at,
-          CASE WHEN NULLIF(BTRIM(v.vm_json), '') IS NOT NULL THEN
-            COALESCE(
-              NULLIF(BTRIM(v.vm_json::jsonb->>'plan'), ''),
-              NULLIF(BTRIM(v.vm_json::jsonb->>'subscription_tier'), ''),
-              NULLIF(BTRIM(v.vm_json::jsonb->>'subscription_type'), ''),
-              NULLIF(BTRIM(v.vm_json::jsonb->'claude'->>'subscription_type'), ''),
-              NULLIF(BTRIM(v.vm_json::jsonb->'verified_subscription'->>'subscription_type'), ''),
-              'unknown'
-            )
-          ELSE 'unknown' END AS plan,
-          CASE WHEN NULLIF(BTRIM(v.vm_json), '') IS NOT NULL THEN
-            COALESCE(
-              NULLIF(BTRIM(v.vm_json::jsonb->>'unschedulable_reason'), ''),
-              NULLIF(BTRIM(v.vm_json::jsonb->'claude'->>'unschedulable_reason'), ''),
-              ''
-            )
-          ELSE '' END AS unschedulable_reason,
-          COALESCE(NULLIF(BTRIM(px.geo_isp), ''), 'Unknown') AS geo_isp,
-          COALESCE(BTRIM(px.geo_ip), '') AS geo_ip
-        FROM scheduler_pools sp
-        JOIN scheduler_pool_members spm
-          ON spm.pool_id = sp.id
-         AND spm.node_type IN ('claude_vm', 'vm', 'account')
-        LEFT JOIN accounts a
-          ON ((spm.node_type = 'account' AND a.id = spm.node_id)
-           OR (spm.node_type IN ('claude_vm', 'vm') AND a.vm_id = spm.node_id))
-         AND a.deleted_at IS NULL
-        JOIN vms v
-          ON v.id = CASE WHEN spm.node_type = 'account' THEN a.vm_id ELSE spm.node_id END
-        LEFT JOIN proxies px
-          ON px.id = v.proxy_id
-        WHERE ($1::text[] IS NULL OR sp.id = ANY($1))
-        ORDER BY sp.id, v.id,
-          CASE spm.node_type WHEN 'claude_vm' THEN 0 WHEN 'vm' THEN 1 ELSE 2 END,
-          spm.created_at ASC";
+        WITH pooled AS (
+          SELECT DISTINCT ON (sp.id, vm_key.vm_id)
+            sp.id AS pool_id,
+            sp.name AS pool_name,
+            COALESCE(sp.system_prompt_mode, 'passthrough') AS system_prompt_mode,
+            vm_key.vm_id AS vm_id,
+            COALESCE(spm.created_at, '') AS joined_pool_at,
+            COALESCE(v.email, '') AS email,
+            COALESCE(v.created_at, '') AS vm_created_at,
+            CASE WHEN v.id IS NOT NULL AND NULLIF(BTRIM(v.vm_json), '') IS NOT NULL THEN
+              COALESCE(
+                NULLIF(BTRIM(v.vm_json::jsonb->>'plan'), ''),
+                NULLIF(BTRIM(v.vm_json::jsonb->>'subscription_tier'), ''),
+                NULLIF(BTRIM(v.vm_json::jsonb->>'subscription_type'), ''),
+                NULLIF(BTRIM(v.vm_json::jsonb->'claude'->>'subscription_type'), ''),
+                NULLIF(BTRIM(v.vm_json::jsonb->'verified_subscription'->>'subscription_type'), ''),
+                'unknown'
+              )
+            ELSE 'unknown' END AS plan,
+            CASE WHEN v.id IS NOT NULL AND NULLIF(BTRIM(v.vm_json), '') IS NOT NULL THEN
+              COALESCE(
+                NULLIF(BTRIM(v.vm_json::jsonb->>'unschedulable_reason'), ''),
+                NULLIF(BTRIM(v.vm_json::jsonb->'claude'->>'unschedulable_reason'), ''),
+                ''
+              )
+            ELSE '' END AS unschedulable_reason,
+            COALESCE(NULLIF(BTRIM(px.geo_isp), ''), 'Unknown') AS geo_isp,
+            COALESCE(BTRIM(px.geo_ip), '') AS geo_ip
+          FROM scheduler_pools sp
+          JOIN scheduler_pool_members spm
+            ON spm.pool_id = sp.id
+           AND spm.node_type IN ('claude_vm', 'vm', 'account')
+          LEFT JOIN accounts a
+            ON ((spm.node_type = 'account' AND a.id = spm.node_id)
+             OR (spm.node_type IN ('claude_vm', 'vm') AND a.vm_id = spm.node_id))
+           AND a.deleted_at IS NULL
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN spm.node_type = 'account' THEN a.vm_id ELSE spm.node_id END AS vm_id
+          ) vm_key
+          LEFT JOIN vms v
+            ON v.id = vm_key.vm_id
+          LEFT JOIN proxies px
+            ON px.id = v.proxy_id
+          WHERE vm_key.vm_id IS NOT NULL AND BTRIM(vm_key.vm_id) <> ''
+            AND ($1::text[] IS NULL OR sp.id = ANY($1))
+          ORDER BY sp.id, vm_key.vm_id,
+            CASE spm.node_type WHEN 'claude_vm' THEN 0 WHEN 'vm' THEN 1 ELSE 2 END,
+            spm.created_at ASC
+        ),
+        extra_unpooled AS (
+          SELECT DISTINCT
+            '__unpooled_or_deleted__'::text AS pool_id,
+            '未入池或已移除槽位'::text AS pool_name,
+            'unknown'::text AS system_prompt_mode,
+            cand.vm_id AS vm_id,
+            ''::text AS joined_pool_at,
+            COALESCE(v.email, '')::text AS email,
+            COALESCE(v.created_at, '')::text AS vm_created_at,
+            'unknown'::text AS plan,
+            ''::text AS unschedulable_reason,
+            COALESCE(NULLIF(BTRIM(px.geo_isp), ''), 'Unknown')::text AS geo_isp,
+            COALESCE(BTRIM(px.geo_ip), '')::text AS geo_ip
+          FROM (
+            SELECT cl.slot_id AS vm_id
+            FROM credential_lifecycles cl
+            WHERE cl.slot_id IS NOT NULL AND BTRIM(cl.slot_id) <> ''
+              AND (LOWER(COALESCE(cl.provider, '')) IN ('anthropic', 'claude') OR cl.slot_id LIKE 'cf-%')
+              AND COALESCE(NULLIF(BTRIM(cl.ended_at), ''), cl.updated_at) >= $2
+              AND COALESCE(NULLIF(BTRIM(cl.ended_at), ''), cl.updated_at) < $3
+            UNION
+            SELECT ul.vm_id AS vm_id
+            FROM usage_logs ul
+            WHERE ul.vm_id IS NOT NULL AND BTRIM(ul.vm_id) <> ''
+              AND LOWER(COALESCE(ul.model, '')) LIKE 'claude%'
+              AND ul.created_at >= $2
+              AND ul.created_at < $3
+          ) cand
+          LEFT JOIN vms v ON v.id = cand.vm_id
+          LEFT JOIN proxies px ON px.id = v.proxy_id
+          WHERE $1::text[] IS NULL
+            AND NOT EXISTS (SELECT 1 FROM pooled p WHERE p.vm_id = cand.vm_id)
+        )
+        SELECT * FROM pooled
+        UNION ALL
+        SELECT * FROM extra_unpooled";
 
     let map_pg_err = |e: tokio_postgres::Error| {
         let is_timeout = e.as_db_error().is_some_and(|d| d.code().code() == "57014");
@@ -881,8 +937,12 @@ async fn query_pool_mortality(
         }
     };
 
+    let from_iso = format_iso_ms(q.from_ms);
+    let to_iso = format_iso_ms(q.to_ms);
+    let lookback_iso = format_iso_ms(q.from_ms - DEATH_LOOKBACK_MS);
+
     let member_rows = tx
-        .query(MEMBERS_SQL, &[&pool_filter])
+        .query(MEMBERS_SQL, &[&pool_filter, &from_iso, &to_iso])
         .await
         .map_err(map_pg_err)?;
     let mut members = Vec::with_capacity(member_rows.len());
@@ -920,16 +980,13 @@ async fn query_pool_mortality(
         ));
     }
 
-    let from_iso = format_iso_ms(q.from_ms);
-    let to_iso = format_iso_ms(q.to_ms);
-    let lookback_iso = format_iso_ms(q.from_ms - DEATH_LOOKBACK_MS);
-
     const DEATHS_SQL: &str = "
-        WITH window_deaths AS (
+        WITH raw_deaths AS (
           SELECT
             ra.vm_id,
-            MAX(NULLIF(ra.account_id, '')) AS account_id,
-            MIN(ra.started_at) AS first_dead_at
+            NULLIF(ra.account_id, '') AS account_id,
+            ra.started_at AS dead_at,
+            'inference'::text AS source
           FROM request_attempts ra
           WHERE ra.started_at >= $1
             AND ra.started_at < $2
@@ -939,11 +996,37 @@ async fn query_pool_mortality(
               OR ra.terminal_state = 'auth_dead'
               OR ra.action = 'auth_dead'
             )
-          GROUP BY ra.vm_id
+          UNION ALL
+          SELECT
+            cl.slot_id AS vm_id,
+            NULLIF(cl.external_account_id, '') AS account_id,
+            COALESCE(NULLIF(BTRIM(cl.ended_at), ''), cl.updated_at) AS dead_at,
+            'lifecycle'::text AS source
+          FROM credential_lifecycles cl
+          WHERE cl.slot_id = ANY($4)
+            AND COALESCE(NULLIF(BTRIM(cl.ended_at), ''), cl.updated_at) >= $1
+            AND COALESCE(NULLIF(BTRIM(cl.ended_at), ''), cl.updated_at) < $2
+            AND (
+              LOWER(COALESCE(cl.status, '')) IN ('revoked', 'banned')
+              OR LOWER(COALESCE(cl.end_reason, '')) IN ('oauth_revoked', 'invalid_grant', 'organization_disabled', 'auth_dead')
+              OR COALESCE(cl.last_reason, '') ILIKE '%refresh grant was rejected%'
+              OR COALESCE(cl.last_detail, '') ILIKE '%refresh grant was rejected%'
+              OR COALESCE(cl.end_detail, '') ILIKE '%refresh grant was rejected%'
+            )
+        ),
+        window_deaths AS (
+          SELECT
+            vm_id,
+            MAX(account_id) AS account_id,
+            MIN(dead_at) AS first_dead_at,
+            BOOL_OR(source = 'lifecycle') AS has_refresh_revoked
+          FROM raw_deaths
+          GROUP BY vm_id
         )
         SELECT
           wd.vm_id,
           wd.first_dead_at,
+          wd.has_refresh_revoked,
           COALESCE(
             (
               SELECT COALESCE(NULLIF(ra2.completed_at, ''), ra2.started_at)
@@ -1054,7 +1137,7 @@ async fn query_pool_mortality(
           GROUP BY vm_id
         ),
         rpm AS (
-          SELECT vm_id, MAX(cnt)::double precision AS peak_rpm_max
+          SELECT vm_id, MAX(cnt)::double precision AS peak_rpm_max, COUNT(*)::bigint AS active_minutes
           FROM (
             SELECT vm_id, LEFT(started_at, 16) AS minute_bucket, COUNT(*)::bigint AS cnt
             FROM windowed
@@ -1091,6 +1174,7 @@ async fn query_pool_mortality(
           s.vm_id,
           s.session_spill_busy_count,
           COALESCE(r.peak_rpm_max, 0)::double precision AS peak_rpm_max,
+          COALESCE(r.active_minutes, 0)::bigint AS active_minutes,
           COALESCE(c.peak_concurrency_max, 0)::bigint AS peak_concurrency_max
         FROM spill s
         LEFT JOIN rpm r ON r.vm_id = s.vm_id
@@ -1112,10 +1196,15 @@ async fn query_pool_mortality(
     let _ = tx.rollback().await;
 
     let mut deaths = HashMap::with_capacity(death_rows.len());
+    let mut refresh_revoked_vms = HashSet::new();
     for r in &death_rows {
         let vm_id: String = r.get("vm_id");
         let first_dead_at: String = r.get("first_dead_at");
         let last_ok_at: String = r.get("last_ok_at");
+        let has_rr: bool = r.get("has_refresh_revoked");
+        if has_rr {
+            refresh_revoked_vms.insert(vm_id.clone());
+        }
         deaths.insert(vm_id, classify_death_gap(&first_dead_at, &last_ok_at));
     }
 
@@ -1146,18 +1235,27 @@ async fn query_pool_mortality(
                 session_spill_busy_count: r.get("session_spill_busy_count"),
                 peak_rpm_max: r.get("peak_rpm_max"),
                 peak_concurrency_max: r.get("peak_concurrency_max"),
+                active_minutes: r.get("active_minutes"),
             },
         );
     }
 
-    Ok(aggregate_pool_mortality(
+    let mut resp = aggregate_pool_mortality(
         q,
         now_ms,
         &members,
         &deaths,
         &usage_by_vm,
         &attempts_by_vm,
-    ))
+    );
+    for pool_row in &mut resp.pools {
+        let rr_count = members
+            .iter()
+            .filter(|m| m.pool_id == pool_row.pool_id && refresh_revoked_vms.contains(&m.vm_id))
+            .count() as i64;
+        pool_row.refresh_revoked_count = rr_count;
+    }
+    Ok(resp)
 }
 
 async fn pool_mortality(
@@ -1412,6 +1510,7 @@ mod tests {
                 session_spill_busy_count: 10,
                 peak_rpm_max: 12.0,
                 peak_concurrency_max: 4,
+                active_minutes: 120,
             },
         );
         attempts.insert(
@@ -1420,6 +1519,7 @@ mod tests {
                 session_spill_busy_count: 5,
                 peak_rpm_max: 18.5,
                 peak_concurrency_max: 2,
+                active_minutes: 60,
             },
         );
 

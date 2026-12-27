@@ -124,7 +124,7 @@ impl SchedulerEngine {
                     for member in &pool.members {
                         if !snap
                             .get_node(&member.node_key)
-                            .is_some_and(|node| ticket.accepts(pool, member, node))
+                            .is_some_and(|node| ticket.accepts(&snap, pool, member, node))
                         {
                             continue;
                         }

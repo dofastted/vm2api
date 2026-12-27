@@ -276,7 +276,7 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     );
     if let Some(Value::Object(ra)) = out.get_mut("risk_audit") {
         ra.entry("auto_backfill_enabled")
-            .or_insert_with(|| json!(true));
+            .or_insert_with(|| json!(false));
     }
     let dynamic_rules = load_dynamic_rules_json(d).await?;
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));

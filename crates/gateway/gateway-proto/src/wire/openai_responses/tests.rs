@@ -1671,3 +1671,114 @@ fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
     reconcile_mcp_snapshots(repeated.as_object_mut().unwrap());
     assert_eq!(repeated, original);
 }
+
+#[test]
+fn message_start_emits_preamble_immediately() {
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut out = BytesMut::new();
+    enc.encode(
+        FlatStreamEvent::MessageStart {
+            message_id: "resp_fast_start".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let text = String::from_utf8(out.to_vec()).unwrap();
+    assert!(text.contains("event: response.created\n"));
+    assert!(text.contains("event: response.in_progress\n"));
+    assert!(text.contains("\"id\":\"resp_fast_start\""));
+
+    // Subsequent text delta must NOT re-emit response.created.
+    let mut out2 = BytesMut::new();
+    enc.encode(
+        FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "hi".to_owned(),
+            phase: None,
+        },
+        &mut out2,
+    )
+    .unwrap();
+    let text2 = String::from_utf8(out2.to_vec()).unwrap();
+    assert!(!text2.contains("event: response.created\n"));
+    assert!(text2.contains("event: response.output_text.delta\n"));
+}
+
+#[test]
+fn native_thinking_start_emits_reasoning_item_immediately_without_duplicate_on_sealed() {
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut out = BytesMut::new();
+    enc.encode(
+        FlatStreamEvent::MessageStart {
+            message_id: "resp_rs_fast".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        &mut out,
+    )
+    .unwrap();
+    enc.encode(
+        FlatStreamEvent::ThinkingStart {
+            index: 0,
+            item_id: Some("rs_native_1".to_owned()),
+        },
+        &mut out,
+    )
+    .unwrap();
+    let after_start = String::from_utf8(out.to_vec()).unwrap();
+    assert_eq!(after_start.matches("event: response.output_item.added\n").count(), 1);
+    assert!(after_start.contains("\"id\":\"rs_native_1\""));
+    assert!(after_start.contains("\"type\":\"reasoning\""));
+
+    enc.encode(
+        FlatStreamEvent::ThinkingStart {
+            index: 0,
+            item_id: Some("rs_native_1".to_owned()),
+        },
+        &mut out,
+    )
+    .unwrap();
+    enc.encode(
+        FlatStreamEvent::SealedThinking {
+            index: 0,
+            sealed: SealedBlob::ResponsesEncryptedContent {
+                item_id: Some("rs_native_1".to_owned()),
+                encrypted_content: "enc_blob".to_owned(),
+                summary: vec!["thought".to_owned()],
+            },
+        },
+        &mut out,
+    )
+    .unwrap();
+    let full = String::from_utf8(out.to_vec()).unwrap();
+    assert_eq!(full.matches("event: response.output_item.added\n").count(), 1);
+    assert_eq!(full.matches("event: response.output_item.done\n").count(), 1);
+    assert!(full.contains("\"encrypted_content\":\"enc_blob\""));
+}
+
+#[test]
+fn cross_protocol_thinking_start_without_item_id_defers_output_item() {
+    let mut enc = OpenAiResponsesStreamEncoder::new_sse();
+    let mut out = BytesMut::new();
+    enc.encode(
+        FlatStreamEvent::MessageStart {
+            message_id: "msg_cross".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let before_thinking = out.len();
+    enc.encode(
+        FlatStreamEvent::ThinkingStart {
+            index: 0,
+            item_id: None,
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.len(), before_thinking);
+}

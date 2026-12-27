@@ -2011,6 +2011,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 if !model.is_empty() {
                     self.model = model;
                 }
+                self.ensure_preamble(out);
             }
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::SealedThinking { .. }
@@ -3228,5 +3229,36 @@ mod tests {
         let u_json = build_chat_usage_json(&usage);
         assert_eq!(u_json["prompt_tokens_details"]["image_tokens"], 64);
         assert_eq!(u_json["completion_tokens_details"]["image_tokens"], 20);
+    }
+
+    #[test]
+    fn message_start_emits_assistant_role_chunk_immediately_once() {
+        let mut enc = OpenAiChatStreamEncoder::new();
+        let mut out = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "chatcmpl-fast".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let first = String::from_utf8(out.to_vec()).unwrap();
+        assert_eq!(first.matches("\"role\":\"assistant\"").count(), 1);
+        assert!(first.contains("\"id\":\"chatcmpl-fast\""));
+
+        enc.encode(
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "hello".to_owned(),
+                phase: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let all = String::from_utf8(out.to_vec()).unwrap();
+        assert_eq!(all.matches("\"role\":\"assistant\"").count(), 1);
+        assert!(all.contains("\"content\":\"hello\""));
     }
 }

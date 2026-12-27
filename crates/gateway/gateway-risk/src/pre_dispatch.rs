@@ -3124,6 +3124,24 @@ impl UnifiedPreDispatchGate {
         let panel_diagnostics = body_ctx.is_some_and(|c| c.panel_diagnostics);
         let routing_raw = body_ctx.and_then(|c| c.routing_raw);
 
+        let is_anthropic = crate::rules::is_anthropic_model(&input.model, &input.protocol);
+        if !is_anthropic {
+            if let Some(denied) = self.admission_block(input, &snapshot.settings) {
+                return Ok(denied);
+            }
+            match self.applicability(input, panel_diagnostics) {
+                RiskApplicability::Trusted => {
+                    *intercept_out = Some(pass_intercept_json("trusted_pool"));
+                    return Ok(PreDispatchDecision::Allow);
+                }
+                RiskApplicability::OutOfScope => {
+                    *intercept_out = Some(pass_intercept_json("scope"));
+                    return Ok(PreDispatchDecision::Allow);
+                }
+                RiskApplicability::InScope => {}
+            }
+        }
+
         // Keep identity and duplicate protection tied to the complete request.
         // Every content check, including fallback text and the OpenAI bridge,
         // must see the same bounded view. `refusal_text` stays: it is the whole
@@ -3154,19 +3172,21 @@ impl UnifiedPreDispatchGate {
         let input = review_input.as_ref().unwrap_or(input);
         let body_ctx = review_ctx.as_ref().or(body_ctx);
         tracing::debug!(target: "gateway_dispatch::review_prefix", request_id = %input.request_id, clipped = prefix.is_some());
-        if let Some(denied) = self.admission_block(input, &snapshot.settings) {
-            return Ok(denied);
-        }
-        match self.applicability(input, panel_diagnostics) {
-            RiskApplicability::Trusted => {
-                *intercept_out = Some(pass_intercept_json("trusted_pool"));
-                return Ok(PreDispatchDecision::Allow);
+        if is_anthropic {
+            if let Some(denied) = self.admission_block(input, &snapshot.settings) {
+                return Ok(denied);
             }
-            RiskApplicability::OutOfScope => {
-                *intercept_out = Some(pass_intercept_json("scope"));
-                return Ok(PreDispatchDecision::Allow);
+            match self.applicability(input, panel_diagnostics) {
+                RiskApplicability::Trusted => {
+                    *intercept_out = Some(pass_intercept_json("trusted_pool"));
+                    return Ok(PreDispatchDecision::Allow);
+                }
+                RiskApplicability::OutOfScope => {
+                    *intercept_out = Some(pass_intercept_json("scope"));
+                    return Ok(PreDispatchDecision::Allow);
+                }
+                RiskApplicability::InScope => {}
             }
-            RiskApplicability::InScope => {}
         }
 
         // =========================================================================

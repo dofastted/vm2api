@@ -49,6 +49,21 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     )]
 }
 
+pub fn is_supported_remediation_platform(platform: &str) -> bool {
+    matches!(
+        platform,
+        "claude"
+            | "anthropic"
+            | "gemini"
+            | "google"
+            | "openai"
+            | "codex"
+            | "codex_vm"
+            | "gpt"
+            | "chatgpt"
+    )
+}
+
 async fn recover_handler(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -108,16 +123,13 @@ async fn recover_handler(
     };
     let platform = req.platform.trim().to_ascii_lowercase();
     let node_id = req.node_id.trim();
-    if !matches!(
-        platform.as_str(),
-        "claude" | "anthropic" | "gemini" | "google"
-    ) {
+    if !is_supported_remediation_platform(&platform) {
         return json(
             StatusCode::BAD_REQUEST,
             &make_error_body(
                 "invalid_request_error",
                 "invalid_platform",
-                "platform must be 'claude' or 'gemini'",
+                "platform must be 'claude', 'gemini', or 'openai'/'codex'",
             ),
         );
     }
@@ -142,5 +154,29 @@ async fn recover_handler(
     {
         Ok(data) => json(StatusCode::OK, &json_val!({ "ok": true, "data": data })),
         Err((status, code, msg)) => json(status, &make_error_body("remediation_error", code, &msg)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_supported_remediation_platform;
+
+    #[test]
+    fn accepts_claude_gemini_and_codex_platforms() {
+        for p in [
+            "claude",
+            "anthropic",
+            "gemini",
+            "google",
+            "openai",
+            "codex",
+            "codex_vm",
+            "gpt",
+            "chatgpt",
+        ] {
+            assert!(is_supported_remediation_platform(p), "expected {p} to be supported");
+        }
+        assert!(!is_supported_remediation_platform(""));
+        assert!(!is_supported_remediation_platform("unknown"));
     }
 }

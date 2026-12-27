@@ -505,6 +505,10 @@ pub struct NodeMutable {
     pub last_success_at_ms: u64,
     /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
     pub canary_until_ms: u64,
+    /// Non-zero when a newly hot-added Claude account is inside its multi-stage cold-start warmup.
+    pub new_account_warmup_started_ms: u64,
+    /// Completed HTTP 200 requests accrued since `new_account_warmup_started_ms`.
+    pub warmup_completed_requests: u32,
 
     // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
     /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
@@ -661,6 +665,8 @@ impl Default for NodeMutable {
             last_probe_at_ms: 0,
             last_success_at_ms: 0,
             canary_until_ms: 0,
+            new_account_warmup_started_ms: 0,
+            warmup_completed_requests: 0,
             transient_ban_until_ms: 0,
             transient_ban_cause: None,
             transient_ban_hold: None,
@@ -863,8 +869,9 @@ impl NodeMutable {
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
             || self.openai_degraded_restricted
-            // The canary limit depends on the clock, which the packed word cannot hold.
+            // The canary / warmup limits depend on the clock, which the packed word cannot hold.
             || self.canary_until_ms != 0
+            || self.new_account_warmup_started_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -1822,15 +1829,35 @@ impl NodeMutable {
         }
     }
 
-    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
-    /// canary wakeup window is active (`now_ms < canary_until_ms`).
+    /// Same as `effective_max_concurrency`, additionally capping:
+    /// - to `1` while a cold-node canary wakeup window is active (`now_ms < canary_until_ms`);
+    /// - via 3-stage ramp-up while a newly onboarded Claude account is in cold-start warmup:
+    ///   Stage 1 (0..30m and <25 ok reqs) => 1
+    ///   Stage 2 (30m..120m or 25..80 ok reqs) => min(base, 2)
+    ///   Stage 3 (>=120m or >=80 ok reqs) => full `base`.
     pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
         let base = self.effective_max_concurrency(cap);
-        if base > 1 && self.canary_until_ms > now_ms {
-            1
-        } else {
-            base
+        if base <= 1 {
+            return base;
         }
+        if self.canary_until_ms > now_ms {
+            return 1;
+        }
+        if self.new_account_warmup_started_ms > 0 {
+            let elapsed = now_ms.saturating_sub(self.new_account_warmup_started_ms);
+            let reqs = self.warmup_completed_requests;
+            if elapsed < crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE1_MS
+                && reqs < crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE1_OK_REQS
+            {
+                return 1;
+            }
+            if elapsed < crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_MS
+                && reqs < crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_OK_REQS
+            {
+                return base.min(2);
+            }
+        }
+        base
     }
 
     pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {

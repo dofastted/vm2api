@@ -49,7 +49,7 @@ pub fn default_risk_policy() -> Object {
         .bool("commercial_400_notice_enabled", false)
         .str("commercial_400_preset", DEFAULT_COMMERCIAL_400_PRESET)
         .bool("hard_rules_enabled", true)
-        .bool("auto_backfill_enabled", true)
+        .bool("auto_backfill_enabled", false)
         .done()
     else {
         unreachable!("object literal")
@@ -453,9 +453,9 @@ pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Valu
         );
         out.set(
             "auto_backfill_enabled",
-            Value::Bool(!matches!(
+            Value::Bool(matches!(
                 r.get("auto_backfill_enabled"),
-                Some(Value::Bool(false))
+                Some(Value::Bool(true))
             )),
         );
         writes.push((RISK_AUDIT_SETTING, Value::Object(out)));
@@ -492,7 +492,7 @@ mod tests {
         );
         assert_eq!(
             pol.risk_audit.get("auto_backfill_enabled"),
-            Some(&Value::Bool(true))
+            Some(&Value::Bool(false))
         );
     }
 

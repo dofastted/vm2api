@@ -904,7 +904,13 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             None => base_pool,
             Some(pp) => {
                 let mut m = base_pool.as_object().cloned().unwrap_or_default();
-                for k in ["enabled", "signatures", "account_ids"] {
+                for k in [
+                    "enabled",
+                    "mode",
+                    "zero_inject_only",
+                    "signatures",
+                    "account_ids",
+                ] {
                     if let Some(v) = pp.get(k) {
                         set(&mut m, k, v.clone());
                     }
@@ -1076,11 +1082,28 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         data["anthropic"] =
             vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
     }
-    data["anthropic"]["thinking_signature_pool"] = json!({
-        "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
-        "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),
-        "account_ids": ant_sig_cfg.thinking_signature_pool.account_ids.as_ref(),
-    });
+    let mut tsp_proj = serde_json::Map::new();
+    tsp_proj.insert(
+        "enabled".to_owned(),
+        Value::Bool(ant_sig_cfg.thinking_signature_pool.enabled),
+    );
+    if ant_sig_cfg.thinking_signature_pool.mode
+        == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+    {
+        tsp_proj.insert("mode".to_owned(), Value::String("compat".to_owned()));
+    }
+    if ant_sig_cfg.thinking_signature_pool.zero_inject_only {
+        tsp_proj.insert("zero_inject_only".to_owned(), Value::Bool(true));
+    }
+    tsp_proj.insert(
+        "signatures".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.signatures.as_ref()),
+    );
+    tsp_proj.insert(
+        "account_ids".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.account_ids.as_ref()),
+    );
+    data["anthropic"]["thinking_signature_pool"] = Value::Object(tsp_proj);
     let compat = &mut data["compatibility"];
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
     compat["preserve_thinking_signatures_on_switch"] =

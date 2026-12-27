@@ -2495,3 +2495,146 @@ pub(crate) async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement
         &req_denied_static,
     ));
 }
+
+pub(crate) async fn wait_then_spill_reuses_available_stand_in_immediately_without_waiting() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_standin"),
+                unbound_idle_first_window_seconds: 0,
+                session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
+                session_busy_wait_ms: 5_000,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    10,
+                    1,
+                    1,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    9,
+                    2,
+                    2,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // Establish home pin on vm1.
+    let home = eng
+        .acquire(base_req(
+            "si_home",
+            "pool_standin",
+            "m",
+            ModelFamily::Claude,
+            "sess_si",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(home.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: home.lease_id.clone(),
+    });
+    release_ok(&eng, &home.lease_id);
+
+    // Occupy vm1 and seed stand_in_node = vm2 via a no_queue spill.
+    let holder = eng
+        .acquire(base_req(
+            "si_holder",
+            "pool_standin",
+            "m",
+            ModelFamily::Claude,
+            "other_sess",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
+
+    let mut spill_req = base_req(
+        "si_spill",
+        "pool_standin",
+        "m",
+        ModelFamily::Claude,
+        "sess_si",
+        None,
+    );
+    spill_req.no_queue = true;
+    let first_spill = eng.acquire(spill_req).await.unwrap();
+    assert_eq!(first_spill.selected_node.node_key, "claude_vm:vm2");
+    eng.commit(CommitRequest {
+        lease_id: first_spill.lease_id.clone(),
+    });
+    release_ok(&eng, &first_spill.lease_id);
+
+    // Next busy turn with wait_ms = 5000ms must hit stand_in vm2 immediately without waiting.
+    let t0 = std::time::Instant::now();
+    let fast = eng
+        .acquire(base_req(
+            "si_fast",
+            "pool_standin",
+            "m",
+            ModelFamily::Claude,
+            "sess_si",
+            None,
+        ))
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(fast.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        fast.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected immediate stand-in reuse, waited {elapsed:?}"
+    );
+    release_ok(&eng, &fast.lease_id);
+
+    // Releasing vm1 restores the session home pin (SessionHit on vm1).
+    release_ok(&eng, &holder.lease_id);
+    let back_home = eng
+        .acquire(base_req(
+            "si_back",
+            "pool_standin",
+            "m",
+            ModelFamily::Claude,
+            "sess_si",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(back_home.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(
+        back_home.explain.affinity.why,
+        Some(AffinityWhy::SessionHit)
+    );
+    release_ok(&eng, &back_home.lease_id);
+}

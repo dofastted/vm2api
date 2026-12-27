@@ -378,6 +378,7 @@ pub struct ControlPlaneRuntime {
     /// store on `promote_to_leader`: a standby must not keep serving the settings it had at
     /// its own boot after a blue-green handover.
     plugins: Arc<GatewayPlugins>,
+    cp_routes: Arc<crate::cp_routes::CpRoutesState>,
 }
 
 impl ControlPlaneRuntime {
@@ -996,6 +997,11 @@ impl ControlPlaneRuntime {
             Arc::clone(&on_resync),
             public_base_url.clone(),
         );
+        remediation_rt.attach_vm_planes(
+            Arc::clone(&slot_plane),
+            Arc::clone(&usage_plane),
+            Arc::clone(&p6_runtime),
+        );
 
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
@@ -1114,8 +1120,8 @@ impl ControlPlaneRuntime {
             let proxies_weak = Arc::downgrade(&slot_plane.proxies);
             let engine_weak = Arc::downgrade(&engine);
             let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
-            let _ = wired.dataplane.failover.claude_auth_dead_hook.set(Arc::new(
-                move |node_key, reason| {
+            let hook: Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync> = Arc::new(
+                move |node_key: &scheduler_proto::NodeKey, reason: &str| {
                     let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
                         return;
                     };
@@ -1207,7 +1213,9 @@ impl ControlPlaneRuntime {
                         );
                     }
                 },
-            ));
+            );
+            let _ = p6_runtime.claude_auth_dead_hook.set(Arc::clone(&hook));
+            let _ = wired.dataplane.failover.claude_auth_dead_hook.set(hook);
         }
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),
@@ -1456,6 +1464,7 @@ impl ControlPlaneRuntime {
             _usage_log_bridge: usage_log_bridge,
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
             plugins: gateway_plugins,
+            cp_routes: Arc::clone(&cp_routes_state),
         });
 
         // 11. Leader cold-start activation hooks (`panelwb::boot`, `local-egress`, `cluster` +
@@ -1470,6 +1479,10 @@ impl ControlPlaneRuntime {
         }
 
         rt
+    }
+
+    pub fn cp_routes(&self) -> &Arc<crate::cp_routes::CpRoutesState> {
+        &self.cp_routes
     }
 
     /// Not an activation task: a demotion must not abort a rebuild halfway.

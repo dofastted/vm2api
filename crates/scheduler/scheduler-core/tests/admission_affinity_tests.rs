@@ -381,3 +381,8 @@ async fn sticky_escape_requires_min_samples_allows_healthy_peer_and_respects_ses
 async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis() {
     admission_affinity::sticky_escape_and_quality::sticky_escape_error_rate_checks_peer_quality_and_hysteresis().await;
 }
+
+#[tokio::test]
+async fn wait_then_spill_reuses_available_stand_in_immediately_without_waiting() {
+    admission_affinity::overflow_fallback_and_prompt::wait_then_spill_reuses_available_stand_in_immediately_without_waiting().await;
+}

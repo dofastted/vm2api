@@ -549,6 +549,22 @@ fn strip_injected_context_blocks(text: &str, replacement: &str) -> String {
     s
 }
 
+/// Strip volatile IDE / runtime tags that frequently change turn-to-turn in multi-turn chats.
+/// Kept separate from `strip_injected_context_blocks` so golden parity fixtures remain intact.
+fn strip_volatile_client_context(text: &str) -> String {
+    let mut s = strip_injected_context_blocks(text, " ");
+    for (open_tag, close_tag) in [
+        ("<environment_details>", "</environment_details>"),
+        ("<ide_opened_file>", "</ide_opened_file>"),
+        ("<ide_selection>", "</ide_selection>"),
+        ("<current_time>", "</current_time>"),
+        ("<context_window>", "</context_window>"),
+    ] {
+        s = strip_case_insensitive_tag_blocks(&s, open_tag, close_tag, " ");
+    }
+    MULTI_WS_RE.replace_all(s.trim(), " ").into_owned()
+}
+
 fn strip_case_insensitive_tag_blocks(
     text: &str,
     open_tag_lower: &str,
@@ -2313,6 +2329,273 @@ pub fn resolve_scheduler_session_identity_with_model(
         tools_fingerprint: tools_fp,
         canonical_model,
         first_user_anchor,
+    }
+}
+
+fn vendor_family_for_session(canonical_model: &str) -> &'static str {
+    let lower = canonical_model.trim().to_ascii_lowercase();
+    if lower.contains("claude")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("fable")
+    {
+        "claude"
+    } else if lower.contains("gemini") || lower.contains("gemma") {
+        "gemini"
+    } else if lower.contains("gpt")
+        || lower.contains("codex")
+        || lower.starts_with('o')
+        || lower.contains("astra")
+    {
+        "openai"
+    } else {
+        "other"
+    }
+}
+
+/// Live-gateway session convergence applied after `resolve_scheduler_session_identity_with_model`
+/// so golden parity fixtures remain intact while production traffic gets:
+/// 1. Deterministic 2-hour bucket sessions for periodic short probes (`is_ephemeral_probe == true`),
+///    stopping 1:1 brand-new outbound CLI session churn every few minutes.
+/// 2. Logical conversation convergence for headless/no-session Tier-2 traffic across mid-chat
+///    model switches (`opus` <-> `sonnet` <-> `haiku`), lazy MCP tool additions (`tools_fp` drift),
+///    volatile IDE context blocks, and sliding-window truncation of `messages[0]`.
+pub fn converge_live_session_identity(
+    input: &SessionIdentityInput<'_>,
+    resolved: &mut ResolvedSessionIdentity,
+    now_ms: u64,
+) {
+    if !resolved.generated {
+        return;
+    }
+
+    let has_explicit_probe_header = input.headers.contains_key("x-heyroute-probe")
+        || input.headers.contains_key("x-kin-health-real");
+    let is_true_uptime_probe = has_explicit_probe_header || {
+        if !resolved.is_ephemeral_probe || !resolved.static_system_fingerprint.is_empty() {
+            false
+        } else {
+            let trimmed = resolved
+                .first_user_anchor
+                .trim()
+                .trim_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '。' | '，' | '！' | '？')
+                })
+                .to_ascii_lowercase();
+            crate::health_probe::DEFAULT_PROBE_PROMPTS
+                .iter()
+                .any(|p| trimmed == *p)
+                || trimmed.starts_with("reply with")
+                || trimmed.starts_with("请回复")
+                || trimmed.chars().count() <= 12
+        }
+    };
+
+    if is_true_uptime_probe {
+        let bucket_2h = (now_ms / 1_000) / 7_200;
+        let probe_seed = format!(
+            "kin-ephemeral-probe-v1\0{}\0{}\0{}\0{bucket_2h}",
+            input.pool_id.trim(),
+            input.api_key_id.trim(),
+            resolved.canonical_model,
+        );
+        resolved.is_ephemeral_probe = true;
+        resolved.legacy_session_id = Some(resolved.session_id.clone());
+        resolved.session_id = uuid_from_seed(&probe_seed);
+        resolved.session_id_source = Some(CompactString::const_new("ephemeral_probe_bucket"));
+        return;
+    }
+
+    if resolved.is_ephemeral_probe && !resolved.first_user_anchor.is_empty() {
+        // Real short first-turn prompt (e.g. with system prompt or >12 non-probe chars):
+        // converge onto the conversation session so Turn 1 and Turn 2 share the same session.
+        resolved.is_ephemeral_probe = false;
+        resolved.session_id_source = Some(CompactString::const_new("derived_first_turn"));
+    }
+
+    if resolved.first_user_anchor.is_empty() {
+        return;
+    }
+
+    let (eff, _) = unwrap_ws_response_envelope(input.body_json);
+    let pool_trim = input.pool_id.trim();
+    let key_trim = input.api_key_id.trim();
+    let machine_trim = input.machine_id.unwrap_or("").trim();
+    let vendor_family = vendor_family_for_session(&resolved.canonical_model);
+    let clean_anchor = strip_volatile_client_context(&resolved.first_user_anchor);
+    let anchor_for_seed = if clean_anchor.is_empty() {
+        resolved.first_user_anchor.as_str()
+    } else {
+        clean_anchor.as_str()
+    };
+
+    let stable_seed = format!(
+        "{SCHEDULER_SESSION_SEED_V2}\0live-conv-v1\0{pool_trim}\0{key_trim}\0{machine_trim}\0{vendor_family}\0{}\0{anchor_for_seed}",
+        resolved.static_system_fingerprint,
+    );
+    let stable_root = uuid_from_seed(&stable_seed);
+    let scope_hash = conversation_scope_hash(pool_trim, key_trim, machine_trim);
+    let turn_pairs = extract_conversation_turn_pair_hashes(eff);
+
+    let (root_session, continuity_hit) = if let Some(prev) =
+        conversation_continuity_lookup(scope_hash, &turn_pairs, now_ms)
+    {
+        (prev, true)
+    } else {
+        (stable_root, false)
+    };
+    conversation_continuity_record(scope_hash, &turn_pairs, &root_session, now_ms);
+
+    let prev_sid = resolved.session_id.clone();
+    resolved.legacy_session_id = Some(prev_sid);
+    if resolved.session_id_source.as_deref() == Some("subagent") {
+        if let Some(aid) = resolve_claude_code_agent_id(input.headers, eff, &resolved.first_user_anchor) {
+            resolved.session_id = derive_agent_session_id(&root_session, &aid);
+            resolved.parent_session_id = Some(root_session);
+            return;
+        }
+    }
+    resolved.session_id = root_session;
+    if continuity_hit {
+        resolved.session_id_source = Some(CompactString::const_new("continuity_chain"));
+    }
+}
+
+const CONTINUITY_SHARDS: usize = 16;
+const CONTINUITY_MAX_ENTRIES: usize = 65_536;
+const CONTINUITY_SHARD_CAP: usize = CONTINUITY_MAX_ENTRIES / CONTINUITY_SHARDS;
+const CONTINUITY_TTL_MS: u64 = 2 * 60 * 60 * 1_000;
+const CONTINUITY_MAX_PAIRS: usize = 8;
+
+#[derive(Default)]
+struct ContinuityShard {
+    entries: std::collections::HashMap<(u128, u128), (CompactString, u64)>,
+}
+
+static CONTINUITY_TRACKER: LazyLock<Vec<parking_lot::Mutex<ContinuityShard>>> =
+    LazyLock::new(|| {
+        (0..CONTINUITY_SHARDS)
+            .map(|_| parking_lot::Mutex::new(ContinuityShard::default()))
+            .collect()
+    });
+
+fn hash128(data: &[u8]) -> u128 {
+    let digest = sha256(data);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(bytes)
+}
+
+fn conversation_scope_hash(pool_id: &str, api_key_id: &str, machine_id: &str) -> u128 {
+    hash128(format!("{pool_id}\0{api_key_id}\0{machine_id}").as_bytes())
+}
+
+fn normalize_turn_text(item: &Value) -> String {
+    let raw = if let Some(c) = item.get("content") {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(arr) => {
+                let mut parts = Vec::new();
+                for block in arr {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        parts.push(t);
+                    }
+                }
+                parts.join("\n")
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let stripped = strip_injected_context_blocks(&raw, " ");
+    let collapsed = MULTI_WS_RE.replace_all(stripped.trim(), " ");
+    collapsed.chars().take(512).collect()
+}
+
+fn extract_conversation_turn_pair_hashes(body: &Value) -> Vec<u128> {
+    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    let mut last_user: Option<String> = None;
+    for msg in msgs {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role.eq_ignore_ascii_case("user") {
+            let txt = normalize_turn_text(msg);
+            if !txt.is_empty() {
+                last_user = Some(txt);
+            }
+        } else if role.eq_ignore_ascii_case("assistant") {
+            if let Some(u_txt) = last_user.take() {
+                let a_txt = normalize_turn_text(msg);
+                if !a_txt.is_empty() {
+                    pairs.push(hash128(format!("u:{u_txt}\0a:{a_txt}").as_bytes()));
+                }
+            }
+        }
+    }
+    if pairs.len() > CONTINUITY_MAX_PAIRS {
+        pairs.drain(0..pairs.len() - CONTINUITY_MAX_PAIRS);
+    }
+    pairs
+}
+
+fn shard_idx_for(scope_hash: u128) -> usize {
+    (scope_hash as usize) % CONTINUITY_SHARDS
+}
+
+fn conversation_continuity_lookup(
+    scope_hash: u128,
+    turn_pairs: &[u128],
+    now_ms: u64,
+) -> Option<CompactString> {
+    if turn_pairs.is_empty() {
+        return None;
+    }
+    let shard = CONTINUITY_TRACKER[shard_idx_for(scope_hash)].lock();
+    let cutoff = now_ms.saturating_sub(CONTINUITY_TTL_MS);
+    for &pair_hash in turn_pairs.iter().rev() {
+        if let Some((sid, ts)) = shard.entries.get(&(scope_hash, pair_hash)) {
+            if *ts >= cutoff {
+                return Some(sid.clone());
+            }
+        }
+    }
+    None
+}
+
+fn conversation_continuity_record(
+    scope_hash: u128,
+    turn_pairs: &[u128],
+    session_id: &CompactString,
+    now_ms: u64,
+) {
+    if turn_pairs.is_empty() || session_id.is_empty() {
+        return;
+    }
+    let mut shard = CONTINUITY_TRACKER[shard_idx_for(scope_hash)].lock();
+    let cutoff = now_ms.saturating_sub(CONTINUITY_TTL_MS);
+    if shard.entries.len() + turn_pairs.len() > CONTINUITY_SHARD_CAP {
+        shard.entries.retain(|_, (_, ts)| *ts >= cutoff);
+        while shard.entries.len() + turn_pairs.len() > CONTINUITY_SHARD_CAP {
+            if let Some(oldest_key) = shard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+            {
+                shard.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+    for &pair_hash in turn_pairs {
+        shard
+            .entries
+            .insert((scope_hash, pair_hash), (session_id.clone(), now_ms));
     }
 }
 
@@ -4212,5 +4495,122 @@ mod tests {
             resolved_trace.session_id_source.as_deref(),
             Some("explicit")
         );
+    }
+
+    #[test]
+    fn converge_live_session_handles_model_switch_tools_drift_sliding_window_and_probe_bucket() {
+        let headers = HeaderMap::new();
+        let now_ms = 1_800_000_000_000_u64;
+
+        // 1. Mid-chat model switch (sonnet -> opus) and lazy MCP tool addition converge to same session.
+        let b1 = json!({
+            "model": "claude-sonnet-4-5",
+            "system": "You are a helpful coding assistant.",
+            "messages": [{"role": "user", "content": "Help me debug foo.rs"}]
+        });
+        let b2 = json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a helpful coding assistant.",
+            "tools": [{"name": "bash", "description": "run shell"}],
+            "messages": [
+                {"role": "user", "content": "Help me debug foo.rs\n<ide_opened_file>a.rs</ide_opened_file>"},
+                {"role": "assistant", "content": "Let me inspect foo.rs"},
+                {"role": "user", "content": "Also check line 42"}
+            ]
+        });
+        let inp1 = SessionIdentityInput {
+            request_id: "req-conv-1",
+            pool_id: "pool_official_1",
+            api_key_id: "key_conv_test",
+            machine_id: Some("mach-1"),
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &b1,
+        };
+        let inp2 = SessionIdentityInput {
+            request_id: "req-conv-2",
+            pool_id: "pool_official_1",
+            api_key_id: "key_conv_test",
+            machine_id: Some("mach-1"),
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &b2,
+        };
+        let mut r1 = resolve_scheduler_session_identity(&inp1);
+        let mut r2 = resolve_scheduler_session_identity(&inp2);
+        converge_live_session_identity(&inp1, &mut r1, now_ms);
+        converge_live_session_identity(&inp2, &mut r2, now_ms + 5_000);
+        assert_eq!(r1.session_id, r2.session_id, "model switch + tools drift must keep same session");
+
+        // 2. Sliding-window truncation dropping messages[0] continues the same session via turn-pair chain.
+        let b3 = json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a helpful coding assistant.",
+            "messages": [
+                {"role": "user", "content": "Also check line 42"},
+                {"role": "assistant", "content": "Line 42 has an off-by-one"},
+                {"role": "user", "content": "Please fix it"}
+            ]
+        });
+        let inp3 = SessionIdentityInput {
+            request_id: "req-conv-3",
+            pool_id: "pool_official_1",
+            api_key_id: "key_conv_test",
+            machine_id: Some("mach-1"),
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &b3,
+        };
+        // First register b2's turn pair (Also check line 42 -> Line 42 has an off-by-one)
+        let b2_full = json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a helpful coding assistant.",
+            "messages": [
+                {"role": "user", "content": "Help me debug foo.rs"},
+                {"role": "assistant", "content": "Let me inspect foo.rs"},
+                {"role": "user", "content": "Also check line 42"},
+                {"role": "assistant", "content": "Line 42 has an off-by-one"},
+                {"role": "user", "content": "What next?"}
+            ]
+        });
+        let inp2f = SessionIdentityInput { body_json: &b2_full, ..inp2.clone() };
+        let mut r2f = resolve_scheduler_session_identity(&inp2f);
+        converge_live_session_identity(&inp2f, &mut r2f, now_ms + 10_000);
+        assert_eq!(r2f.session_id, r1.session_id);
+
+        let mut r3 = resolve_scheduler_session_identity(&inp3);
+        converge_live_session_identity(&inp3, &mut r3, now_ms + 15_000);
+        assert_eq!(r3.session_id, r1.session_id, "sliding window truncation must continue same session");
+        assert_eq!(r3.session_id_source.as_deref(), Some("continuity_chain"));
+
+        // 3. Periodic short probes reuse a 2-hour bucket session while keeping is_ephemeral_probe=true.
+        let p_body = json!({
+            "model": "claude-opus-5",
+            "messages": [{"role": "user", "content": "hellow"}]
+        });
+        let pi1 = SessionIdentityInput {
+            request_id: "probe-req-1",
+            pool_id: "pool_zero_inject_1",
+            api_key_id: "key_1db5a2431987",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &p_body,
+        };
+        let pi2 = SessionIdentityInput { request_id: "probe-req-2", ..pi1.clone() };
+        let mut rp1 = resolve_scheduler_session_identity(&pi1);
+        let mut rp2 = resolve_scheduler_session_identity(&pi2);
+        let mut rp3 = resolve_scheduler_session_identity(&pi2);
+        converge_live_session_identity(&pi1, &mut rp1, now_ms);
+        converge_live_session_identity(&pi2, &mut rp2, now_ms + 300_000);
+        converge_live_session_identity(&pi2, &mut rp3, now_ms + 7_200_000);
+        assert!(rp1.is_ephemeral_probe && rp2.is_ephemeral_probe);
+        assert_eq!(rp1.session_id, rp2.session_id, "probes inside same 2h bucket must share session");
+        assert_ne!(rp1.session_id, rp3.session_id, "probes in next 2h bucket must rotate");
+        assert_eq!(rp1.session_id_source.as_deref(), Some("ephemeral_probe_bucket"));
     }
 }

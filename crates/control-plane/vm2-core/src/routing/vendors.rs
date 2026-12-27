@@ -388,8 +388,11 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let rp_locked_off = std::env::var("KIN_LOCK_RESET_PRIORITY_OFF")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false);
     let mut scheduler = json!({
-        "strategy": strategy, "reset_priority": pool["reset_priority"] != false,
+        "strategy": strategy, "reset_priority": !rp_locked_off && pool["reset_priority"] != false,
         "queue_timeout_ms":queue_wait.clamp(if google {100} else {0},600000),
         "queue_max":queue_max,
         "max_primary_sessions": number(&pool["max_primary_sessions"]).filter(|n| (1..=session_limit_max(vendor)).contains(n)),

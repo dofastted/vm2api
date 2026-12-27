@@ -75,7 +75,7 @@ pub async fn read_http_error(mut response: reqwest::Response, deadline: Instant)
 }
 
 /// One request to the judge.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JudgeRequest {
     pub url: String,
     /// `""` = no `authorization` header.
@@ -85,6 +85,19 @@ pub struct JudgeRequest {
     pub typesafe_long_context: bool,
     /// Absolute deadline (`AbortSignal.timeout(timeout_ms)` from the attempt start).
     pub deadline: Instant,
+}
+
+/// Neither the key nor the reviewed document may reach a log.
+impl std::fmt::Debug for JudgeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JudgeRequest")
+            .field("url", &self.url)
+            .field("api_key_set", &!self.api_key.is_empty())
+            .field("body_len", &self.body.len())
+            .field("typesafe_long_context", &self.typesafe_long_context)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 /// What came back.

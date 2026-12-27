@@ -2022,7 +2022,9 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
-/// The gateway routes image-model bridges through `openai.images` too. Image inputs and
+/// The gateway routes image-model bridges through `openai.images` and Skydive realtime WebRTC
+/// desktop sessions through `openai.skydive`; both remain fully functional on Codex Pro slots whose
+/// `/backend-api/codex/responses` coding model was degraded (`openai-degraded`). Image inputs and
 /// tool declarations on ordinary conversations keep their original protocol.
 pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
@@ -2031,7 +2033,11 @@ pub(crate) fn openai_degraded_blocks(
 ) -> bool {
     node.node_type == NodeType::CodexVm
         && st.openai_degraded_restricted
-        && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
+        && !req.is_some_and(|r| {
+            r.is_admin_diagnostic
+                || r.protocol == "openai.images"
+                || r.protocol == "openai.skydive"
+        })
 }
 
 /// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
@@ -2382,6 +2388,23 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::KeyScopeFiltered,
                     detail: "not in api_key allowed_node_keys".to_owned(),
+                    transient_ban: None,
+                });
+            }
+            continue;
+        }
+
+        // Prevent built-in virtual pools (__virtual_*) from poaching nodes reserved by an
+        // enabled custom pool with `exclusive_members = true`.
+        if let Some(owner_pool) =
+            snap.excluded_from_virtual_by_exclusive_pool(&pool.id, &node.node_key, req)
+        {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::KeyScopeFiltered,
+                    detail: format!("reserved by exclusive pool '{owner_pool}'"),
                     transient_ban: None,
                 });
             }
@@ -4301,7 +4324,14 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Images are eligible without a node pin. Resource scope still limits access.
+        // 2b. Images and Skydive realtime desktop sessions are eligible without a node pin. Resource scope still limits access.
+        let mut regular_sd_req = regular_req.clone();
+        regular_sd_req.protocol = CompactString::const_new("openai.skydive");
+        regular_sd_req.model = CompactString::const_new("gpt-realtime");
+        let (adm_reg_sd, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_sd_req, &nodes, now);
+        assert_eq!(adm_reg_sd.len(), 1);
+
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
         regular_img_req.model = CompactString::const_new("gpt-image-1.5");
@@ -4678,6 +4708,129 @@ mod api_endpoint_protocol_tests {
             !live_deg_after
                 .restrict_reasons
                 .contains(&RestrictReason::OpenaiDegraded)
+        );
+    }
+
+    #[test]
+    fn exclusive_custom_pool_members_are_isolated_from_virtual_pools() {
+        let mk_claude = |id: &str| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: scheduler_proto::NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let zero_inj_node = mk_claude("cf-zero");
+        let official_node = mk_claude("cf-official");
+        let mk_member = |nk: &str, order: i32| PoolMemberConfig {
+            node_key: CompactString::from(nk),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(nk.trim_start_matches("claude_vm:")),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![zero_inj_node.clone(), official_node.clone()],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("pool_zero_inject_1"),
+                    enabled: true,
+                    exclusive_members: true,
+                    members: vec![mk_member("claude_vm:cf-zero", 0)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("pool_official_1"),
+                    enabled: true,
+                    exclusive_members: false,
+                    members: vec![mk_member("claude_vm:cf-official", 0)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    enabled: true,
+                    members: vec![
+                        mk_member("claude_vm:cf-zero", 0),
+                        mk_member("claude_vm:cf-official", 1),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        nodes.insert(
+            zero_inj_node.node_key.clone(),
+            Arc::new(NodeRuntimeState::new()),
+        );
+        nodes.insert(
+            official_node.node_key.clone(),
+            Arc::new(NodeRuntimeState::new()),
+        );
+        let now = 1_700_000_000_000u64;
+
+        // 1. Unbound legacy/buyer request on `__virtual_claude__` must NOT poach `pool_zero_inject_1`.
+        let virtual_pool = snap.get_pool("__virtual_claude__").unwrap();
+        let mut legacy_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        legacy_req.origin_pool_id = virtual_pool.id.clone();
+        let (admitted, excluded) = filter_members(&snap, virtual_pool, &legacy_req, &nodes, now);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].node_key, official_node.node_key);
+        assert!(excluded.iter().any(|e| {
+            e.node == zero_inj_node.node_key
+                && e.reason == ExcludeReason::KeyScopeFiltered
+                && e.detail.contains("pool_zero_inject_1")
+        }));
+
+        // 2. Bound request directly on `pool_zero_inject_1` admits `cf-zero`.
+        let zero_pool = snap.get_pool("pool_zero_inject_1").unwrap();
+        let mut zero_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        zero_req.origin_pool_id = zero_pool.id.clone();
+        zero_req.api_key_scope = scheduler_proto::ApiKeyScope {
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(zero_pool.id.clone()),
+            allowed_pool_ids: vec![zero_pool.id.clone()],
+            ..Default::default()
+        };
+        let (admitted_zero, _) = filter_members(&snap, zero_pool, &zero_req, &nodes, now);
+        assert_eq!(admitted_zero.len(), 1);
+        assert_eq!(admitted_zero[0].node_key, zero_inj_node.node_key);
+
+        // 3. Admin diagnostic probe on `__virtual_claude__` still reaches `cf-zero`.
+        let mut diag_req = legacy_req.clone();
+        diag_req.is_admin_diagnostic = true;
+        diag_req.pin_node_key = Some(zero_inj_node.node_key.clone());
+        let (admitted_diag, _) = filter_members(&snap, virtual_pool, &diag_req, &nodes, now);
+        assert!(
+            admitted_diag
+                .iter()
+                .any(|a| a.node_key == zero_inj_node.node_key)
         );
     }
 }

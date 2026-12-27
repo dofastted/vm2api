@@ -28,7 +28,7 @@ impl IntegrationExt for Plugin {
     }
     fn sanitize_key_write(
         &self,
-        body: &Value,
+        _body: &Value,
         out: &mut Map<String, Value>,
         is_create: bool,
     ) -> Result<(), SanitizeError> {
@@ -47,23 +47,6 @@ impl IntegrationExt for Plugin {
             });
         }
         if afo_role.as_deref() == Some("buyer") {
-            let has_pool = body
-                .get("vm_pool_id")
-                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-                || body
-                    .get("default_pool_id")
-                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-                || body
-                    .get("allowed_pool_ids")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
-            if has_pool {
-                return Err(SanitizeError {
-                    status: StatusCode::FORBIDDEN,
-                    code: "scope_owner_mismatch",
-                    message: "AFO 买家密钥不能绑定平台调度池或 VM 池",
-                });
-            }
             let Some(buyer_uid) = normalize_owner_id(out.get("afo_user_id"))
                 .and_then(|u| crate::afo_key_meta::afo_buyer_owner_id(&u))
             else {

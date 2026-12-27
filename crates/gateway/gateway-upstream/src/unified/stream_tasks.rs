@@ -695,6 +695,11 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) queue_wait_ms_val: Option<i64>,
     pub(super) scheduling_ms_val: Option<i64>,
     pub(super) generic_first_byte_ms: i64,
+    pub(super) generic_hop_first_byte_ms: i64,
+    pub(super) ingress_pre_ms: Option<i64>,
+    pub(super) upstream_headers_ms: i64,
+    pub(super) pre_commit_ms: i64,
+    pub(super) tap_turn_timing: Option<String>,
     pub(super) client_session_clone: Option<String>,
     pub(super) scheduler_session_clone: Option<String>,
     pub(super) outbound_session_clone: Option<String>,
@@ -730,7 +735,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
-    pub(super) base_items: Vec<FlatItem>,
+    pub(super) shared_flat_for_history: Option<Arc<gateway_ir::NormalizedFlatRequest>>,
     pub(super) base_custom_call_ids: BTreeSet<String>,
     pub(super) stream_custom_tool_names: BTreeSet<String>,
     pub(super) stream_namespaced_tools: BTreeMap<String, (CompactString, String)>,
@@ -1083,6 +1088,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         queue_wait_ms_val,
         scheduling_ms_val,
         generic_first_byte_ms,
+        generic_hop_first_byte_ms,
+        ingress_pre_ms,
+        upstream_headers_ms,
+        pre_commit_ms,
+        tap_turn_timing,
         client_session_clone,
         scheduler_session_clone,
         outbound_session_clone,
@@ -1118,7 +1128,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut framer,
         mut utf8_rem,
         pending_read,
-        base_items,
+        shared_flat_for_history,
         base_custom_call_ids,
         stream_custom_tool_names,
         stream_namespaced_tools,
@@ -1232,6 +1242,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut saw_refusal = false;
     let mut first_token_ms: Option<i64> = None;
     let mut hop_first_token_ms: Option<i64> = None;
+    let mut t6_first_flush_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
 
     observe_stream_events_for_log(
@@ -1296,6 +1307,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         let frozen = first_bytes.freeze();
         if let Some(tap) = debug_resp_tap.as_mut() {
             tap.push_bytes(&frozen);
+        }
+        if t6_first_flush_ms.is_none() {
+            t6_first_flush_ms = Some(started_at.elapsed().as_millis() as i64);
         }
         if tx.send(frozen).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
@@ -1593,6 +1607,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         let frozen = out_bytes.freeze();
                         if let Some(tap) = debug_resp_tap.as_mut() {
                             tap.push_bytes(&frozen);
+                        }
+                        if t6_first_flush_ms.is_none() {
+                            t6_first_flush_ms = Some(started_at.elapsed().as_millis() as i64);
                         }
                         if tx.send(frozen).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
@@ -2009,11 +2026,16 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     .as_deref()
                     .filter(|s| is_valid_gemini_conversation_id(s)),
             ) {
+                let empty_items: &[FlatItem] = &[];
+                let lineage_items = shared_flat_for_history
+                    .as_deref()
+                    .map(|f| f.items.as_slice())
+                    .unwrap_or(empty_items);
                 gemini_lineage_store.record_settled_turn(
                     &acct_id_str,
                     base_cid,
                     active_cid,
-                    &base_items,
+                    lineage_items,
                     &collected.blocks,
                     decoder.gemini_observed_tool_calls(),
                     decoder
@@ -2027,7 +2049,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     };
     if record_prev {
         if let Some(collected) = collected_opt {
-            let mut full_items = base_items;
+            let mut full_items = shared_flat_for_history
+                .as_deref()
+                .map(|f| f.items.clone())
+                .unwrap_or_default();
             append_collected_blocks_to_items(&mut full_items, &collected.blocks);
             let full_custom_ids = collect_response_custom_call_ids(
                 &base_custom_call_ids,
@@ -2172,7 +2197,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             ticket.commit(raw_history_usage);
         }
         let _ = lease_guard.release_ok(
-            release_ttft_from_first_token(hop_first_token_ms),
+            release_ttft_for_decoded_stream(
+                upstream_is_sse,
+                generic_hop_first_byte_ms,
+                hop_first_token_ms,
+            ),
             None,
             quota_hdrs,
         );
@@ -2186,6 +2215,27 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .clone()
         .or(req_service_tier_conv);
     let total_ms = started_at.elapsed().as_millis() as i64;
+    if target_channel == TargetChannel::CodexOAuth {
+        tracing::info!(
+            target: "gateway_ttft",
+            request_id = %ctx_clone.request_id,
+            model = %req_model_str,
+            vm_id = %conv_logged_vm_id,
+            attempt_count = attempt_count_val,
+            upstream_is_sse,
+            ingress_pre_ms = ingress_pre_ms.unwrap_or(-1),
+            queue_wait_ms = queue_wait_ms_val.unwrap_or(-1),
+            sched_ms = scheduling_ms_val.unwrap_or(-1),
+            upstream_headers_ms,
+            pre_commit_ms,
+            t4_commit_ms = generic_first_byte_ms,
+            t6_first_flush_ms = t6_first_flush_ms.unwrap_or(-1),
+            t5_first_token_ms = first_token_ms.unwrap_or(-1),
+            total_ms,
+            tap_turn_timing = tap_turn_timing.as_deref().unwrap_or(""),
+            "codex ttft breakdown"
+        );
+    }
     let (final_state, error_code) = if ended_as_refusal {
         (
             "refusal",
@@ -2753,14 +2803,43 @@ fn release_ttft_from_first_token(first_token_ms: Option<i64>) -> Option<u64> {
     first_token_ms.map(|ms| ms.max(0) as u64)
 }
 
+/// For SSE streams, upstream HTTP/SSE framing (first event/preamble) reflects slot/proxy
+/// responsiveness without charging model silent reasoning time into the node's EWMA.
+/// For non-SSE streams, keep charging only a measured first token (`#4495` follow-up).
+fn release_ttft_for_decoded_stream(
+    upstream_is_sse: bool,
+    generic_hop_first_byte_ms: i64,
+    hop_first_token_ms: Option<i64>,
+) -> Option<u64> {
+    if upstream_is_sse {
+        Some(generic_hop_first_byte_ms.max(0) as u64)
+    } else {
+        release_ttft_from_first_token(hop_first_token_ms)
+    }
+}
+
 #[cfg(test)]
 mod release_ttft_tests {
-    use super::release_ttft_from_first_token;
+    use super::{release_ttft_for_decoded_stream, release_ttft_from_first_token};
 
     #[test]
     fn only_a_measured_first_token_is_a_ttft_sample() {
         assert_eq!(release_ttft_from_first_token(None), None);
         assert_eq!(release_ttft_from_first_token(Some(1234)), Some(1234));
         assert_eq!(release_ttft_from_first_token(Some(-5)), Some(0));
+    }
+
+    #[test]
+    fn sse_stream_uses_hop_first_byte_ms_instead_of_reasoning_delayed_token() {
+        assert_eq!(
+            release_ttft_for_decoded_stream(true, 850, Some(9200)),
+            Some(850)
+        );
+        assert_eq!(release_ttft_for_decoded_stream(true, -3, None), Some(0));
+        assert_eq!(
+            release_ttft_for_decoded_stream(false, 850, Some(9200)),
+            Some(9200)
+        );
+        assert_eq!(release_ttft_for_decoded_stream(false, 850, None), None);
     }
 }

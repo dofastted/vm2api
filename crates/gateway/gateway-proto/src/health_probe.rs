@@ -51,8 +51,8 @@ pub const DEFAULT_PROBE_BLOCK_STATUS: u16 = 403;
 const CC_BANNER: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 pub const DEFAULT_PROBE_PROMPTS: &[&str] = &[
-    "hi", "hello", "ping", "pong", "test", "ok", "check", "alive", "ready", "status", "health",
-    "健康", "你好", "测试", "在吗",
+    "hi", "hello", "hellow", "ping", "pong", "test", "ok", "check", "alive", "ready", "status",
+    "health", "健康", "你好", "测试", "在吗",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

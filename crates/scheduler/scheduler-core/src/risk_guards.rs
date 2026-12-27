@@ -30,6 +30,16 @@ pub const AUTH_DEAD_DELAYED_MIN_IDLE_SEC: u64 = 3_600;
 pub const COLD_NODE_IDLE_THRESHOLD_MS: u64 = 2 * 60 * 60 * 1_000;
 /// Canary wakeup window length (3 minutes, concurrency capped at 1).
 pub const COLD_NODE_CANARY_DURATION_MS: u64 = 3 * 60 * 1_000;
+/// New Claude account multi-stage cold-start warmup:
+/// - Stage 1 (0..30m and <25 completed requests): max concurrency = 1
+/// - Stage 2 (30m..120m or 25..80 completed requests): max concurrency = min(base, 2)
+/// - Stage 3 (>=120m and/or >=80 completed requests): full tier concurrency
+pub const NEW_CLAUDE_WARMUP_STAGE1_MS: u64 = 30 * 60 * 1_000;
+pub const NEW_CLAUDE_WARMUP_STAGE1_OK_REQS: u32 = 25;
+pub const NEW_CLAUDE_WARMUP_STAGE2_MS: u64 = 2 * 60 * 60 * 1_000;
+pub const NEW_CLAUDE_WARMUP_STAGE2_OK_REQS: u32 = 80;
+/// New Codex account cold-start canary duration (15 minutes, concurrency capped at 1).
+pub const NEW_CODEX_WARMUP_DURATION_MS: u64 = 15 * 60 * 1_000;
 
 /// Sliding window for counting distinct A-class banned accounts per `/24` subnet (24 hours).
 pub const SUBNET_CASCADE_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;

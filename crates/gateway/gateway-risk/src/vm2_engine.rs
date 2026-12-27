@@ -1632,6 +1632,11 @@ impl Vm2RiskEngine {
                 },
                 now_ms,
             ) {
+                if stored.kind == "device" && !stored.device_id.is_empty() {
+                    self.writer.device_hit(&stored.device_id);
+                } else if let Some(fp) = stored.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                    self.writer.guard_hit(fp);
+                }
                 return Some(vm2_gate::evaluate::decision_from_block(stored));
             }
         }
@@ -2149,7 +2154,7 @@ mod tests {
             Some(&anth_ctx),
         ));
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
-        assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
+        assert!(anth_doc.contains(r#""assistant_context":"ASSISTANT_NOISE_NEVER_JEV""#));
         assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
         assert!(anth_doc.contains("TOKEN_MID_KEEP"));
         assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
