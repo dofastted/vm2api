@@ -1363,9 +1363,14 @@ return seq
             };
             if let Some(pg_msg) = pg_msg {
                 if let Ok(client) = pool.get().await {
-                    let _ = client
-                        .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &pg_msg])
-                        .await;
+                    let sent = tokio::time::timeout(
+                        crate::db::LOCKED_QUERY_TIMEOUT,
+                        client.execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &pg_msg]),
+                    )
+                    .await;
+                    if sent.is_err() {
+                        drop(deadpool_postgres::Object::take(client));
+                    }
                 }
             }
         }

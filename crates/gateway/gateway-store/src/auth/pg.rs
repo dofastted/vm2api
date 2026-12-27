@@ -782,7 +782,10 @@ impl BillingCheckout {
         let Some(client) = usable else {
             return refresh_api_keys_pg(pool, key_ids).await;
         };
-        let applied = refresh_with_client(&client, key_ids).await;
+        let (applied, client) = refresh_with_client(client, key_ids).await;
+        let Some(client) = client else {
+            return applied;
+        };
         if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
             // The bill is durable. Only this read is repeated elsewhere.
             drop(client);
@@ -1158,7 +1161,7 @@ pub(super) async fn refresh_api_keys_pg(
     key_ids: &[String],
 ) -> AppliedBillingBatch {
     match pool.get().await {
-        Ok(client) => refresh_with_client(&client, key_ids).await,
+        Ok(client) => refresh_with_client(client, key_ids).await.0,
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -1172,7 +1175,31 @@ pub(super) async fn refresh_api_keys_pg(
     }
 }
 
+/// One limit for all keys. After it the client is closed and not returned.
 async fn refresh_with_client(
+    client: deadpool_postgres::Client,
+    key_ids: &[String],
+) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
+    let read = read_api_keys(&client, key_ids);
+    let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
+    match read {
+        Ok(applied) => (applied, Some(client)),
+        Err(_) => {
+            tracing::warn!(
+                keys = key_ids.len(),
+                "post-commit api_key refresh timed out; billing batch already committed"
+            );
+            drop(deadpool_postgres::Object::take(client));
+            let applied = AppliedBillingBatch {
+                refreshed: Vec::new(),
+                refresh_failed_ids: key_ids.to_vec(),
+            };
+            (applied, None)
+        }
+    }
+}
+
+async fn read_api_keys(
     client: &deadpool_postgres::Client,
     key_ids: &[String],
 ) -> AppliedBillingBatch {

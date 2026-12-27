@@ -580,9 +580,14 @@ impl GatewayAuthStore {
             let locked = Instant::now();
             let tx = leader.as_ref().map(PendingCheckout::seal);
             let epoch = self.cache.invalidate_epoch();
-            let snapshot = self
-                .load_key_by_hash_with_applied_ops(snapshot_tx, hash)
-                .await?;
+            // Retirement waits for this guard, and new readers wait behind it.
+            let read = self.load_key_by_hash_with_applied_ops(snapshot_tx, hash);
+            let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
+            let Ok(snapshot) = read else {
+                drop(deadpool_postgres::Object::take(client));
+                return Err(StoreError::Database("authentication read timed out".into()));
+            };
+            let snapshot = snapshot?;
             if !donated
                 && snapshot.is_some()
                 && let Some(lane) = lane
@@ -654,6 +659,9 @@ impl GatewayAuthStore {
             (effective, to_retire)
         };
         if !to_retire.is_empty() {
+            // Redis keeps the record from before the charge until the refresh
+            // after the commit. Without the overlay it would show too little usage.
+            self.mark_l2_stale(hash);
             self.cache.delete_l1(cache_key);
             self.retire_local_overlay_ops(&to_retire).await;
         }

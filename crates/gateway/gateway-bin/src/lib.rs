@@ -397,6 +397,8 @@ mod tests {
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
+        assert_eq!(body["billing_uncharged_requests"], 0);
+        assert_eq!(body["billing_staged_bills"], 0);
     }
 
     #[tokio::test]
