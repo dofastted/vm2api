@@ -137,8 +137,9 @@ pub fn resolve_panel_oauth_egress(view: &EgressView) -> Result<OauthEgress, Code
     }
 }
 
-static STALE_CLI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)2\.1\.(?:293|296|303|321|337)(?-u:\b)").expect("regex"));
+static STALE_CLI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)2\.1\.(?:293|296|303|321|337|348)(?-u:\b)").expect("regex")
+});
 
 /// `normalizePanelCliVersion`.
 pub fn normalize_panel_cli_version(raw: Option<&Value>) -> String {

@@ -545,6 +545,8 @@ pub async fn import(
             load_source: source,
             attempt,
             from_native_login: false,
+            force_overwrite: truthy(body.get("force_overwrite")),
+            allow_duplicate_refresh: truthy(body.get("allow_duplicate_refresh")),
         },
     )
     .await;
@@ -575,6 +577,9 @@ pub async fn import(
     );
     if let Some(t) = committed.telemetry_error {
         d.insert("telemetry_error".into(), t);
+    }
+    if let Some(w) = committed.dual_write_warning {
+        d.insert("dual_write_warning".into(), w);
     }
     ok(Value::Object(d))
 }

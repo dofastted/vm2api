@@ -288,6 +288,8 @@ pub async fn exchange_code(
             load_source: source.clone(),
             attempt: grant.attempt,
             from_native_login: false,
+            force_overwrite: true,
+            allow_duplicate_refresh: false,
         },
     )
     .await;

@@ -167,7 +167,7 @@ export default function SlotDetail({
               ? state
                 ? `账号${state}，不参加定时检测`
                 : '正常账号不参加定时检测'
-              : enabled && next
+              : enabled && (config.scheduled_probe_enabled ?? true) && next
                 ? `${clock(next)}，${fmtIn(next, now)}`
                 : '定时检测已停用'}
           </Row>

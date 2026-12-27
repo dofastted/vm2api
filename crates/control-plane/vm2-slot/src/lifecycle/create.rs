@@ -3669,4 +3669,51 @@ pub(crate) mod codex_lifecycle_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn create_skips_historic_deleted_slot_id_gap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-historic-gap-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, _, _) = make_lifecycle(&tmp);
+        let env = TestCreateEnv::new();
+        lc.deps
+            .store
+            .write(
+                "vm-02",
+                &JsObject::new()
+                    .with("id", "vm-02")
+                    .with("status", "stopped"),
+            )
+            .unwrap();
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("proxy_id", "px-ok");
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done = lc
+            .create(
+                CreateSpec {
+                    historic_ids: vec!["vm-01".into()],
+                    ..CreateSpec::default()
+                },
+                &f,
+            )
+            .await
+            .expect("create slot skipping historic gap");
+        let vm = done.vm.expect("vm record");
+        assert_eq!(vm.get("id").and_then(JsValue::as_str), Some("vm-03"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

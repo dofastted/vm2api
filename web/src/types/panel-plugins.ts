@@ -95,6 +95,7 @@ export type OpenAiDegradedConfig = {
   max_busy_retries: number
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
+  scheduled_probe_enabled?: boolean
   restrict_on_degraded: boolean
   test_question_on_normal?: boolean
   custom_question?: ProbeQuestion | null

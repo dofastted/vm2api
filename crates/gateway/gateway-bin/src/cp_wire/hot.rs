@@ -576,7 +576,7 @@ pub trait TierWorld {
     fn account(&self, id: &str) -> Option<Map<String, Value>>;
     fn accounts(&self) -> Vec<Map<String, Value>>;
     fn save_account(&self, acc: Map<String, Value>);
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool);
 }
 
 pub mod tiers {
@@ -691,7 +691,7 @@ pub mod tiers {
         })?;
         if !is_codex(&vm) && truthy(vm.get("claude")) {
             let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
-            w.set_max_rpm(&acc, value, override_);
+            w.set_max_rpm(&acc, id, value, override_);
         }
         Some(vm)
     }
@@ -843,8 +843,8 @@ impl TierWorld for ProcessTierWorld {
         self.0.accounts.save(acc);
     }
 
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
-        self.0.accounts.set_max_rpm(id, n, override_);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool) {
+        self.0.accounts.set_max_rpm(id, Some(vm_id), n, override_);
     }
 }
 
@@ -1390,7 +1390,7 @@ mod tier_skip_tests {
             self.saved.lock().unwrap().push(acc);
         }
 
-        fn set_max_rpm(&self, _id: &str, _n: f64, _override: bool) {}
+        fn set_max_rpm(&self, _id: &str, _vm_id: &str, _n: f64, _override: bool) {}
     }
 
     #[test]

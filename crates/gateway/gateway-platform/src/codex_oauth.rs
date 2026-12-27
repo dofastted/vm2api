@@ -851,20 +851,13 @@ impl CodexOAuthBuilder {
             raw_passthrough: Some(obj),
         })
     }
-}
 
-impl PlatformBuilder for CodexOAuthBuilder {
-    type NativePayload = CodexOAuthPayload;
-
-    fn builder_name(&self) -> &'static str {
-        "codex_oauth_responses"
-    }
-
-    fn fill(
+    /// Typed dispatch avoids materializing a second JSON copy of the complete request.
+    pub fn fill_payload(
         &self,
         draft: &AttemptDraft,
         ctx: &SlotContext,
-    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+    ) -> Result<CodexOAuthPayload, BuildError> {
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -978,8 +971,24 @@ impl PlatformBuilder for CodexOAuthBuilder {
             }
         };
 
+        Ok(payload)
+    }
+}
+
+impl PlatformBuilder for CodexOAuthBuilder {
+    type NativePayload = CodexOAuthPayload;
+
+    fn builder_name(&self) -> &'static str {
+        "codex_oauth_responses"
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let payload = self.fill_payload(draft, ctx)?;
         let envelope = self.build_kernel_envelope(draft, ctx, payload);
-        let payload = envelope.body.clone();
         let wire_headers = btree_headers_to_header_map(&envelope.headers);
         let endpoint_path = if self.envelope_config.use_packed {
             CompactString::const_new(CODEX_KERNEL_RESPONSES_PACKED_PATH)
@@ -989,7 +998,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
         let transport_envelope = Some(serde_json::to_value(&envelope)?);
 
         Ok(OutboundRequest {
-            payload,
+            payload: envelope.body,
             headers: wire_headers,
             endpoint_path,
             transport_envelope,
