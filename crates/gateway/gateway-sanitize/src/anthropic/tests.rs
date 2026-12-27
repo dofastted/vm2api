@@ -5739,11 +5739,10 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "You are a helpful SQL assistant."
     );
     assert!(
-        clean_draft
+        !clean_draft
             .passthrough()
             .extra_fields
-            .get("third_party_agent_system_scrubbed")
-            .is_none()
+            .contains_key("third_party_agent_system_scrubbed")
     );
 
     // 4. Multi-block `system[]` under opt-in `third_party_system_prompt_scrub` scrubs sibling
@@ -5938,11 +5937,10 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
         .unwrap();
     assert!(d_default.directives()[0].text.contains("You are Codex"));
     assert!(
-        d_default
+        !d_default
             .passthrough()
             .extra_fields
-            .get("third_party_agent_system_scrubbed")
-            .is_none()
+            .contains_key("third_party_agent_system_scrubbed")
     );
 
     let cfg_enabled_both = AnthropicSanitizerConfig::from_routing_json(&json!({
@@ -5982,10 +5980,9 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 d.directives()[0].text
             );
             assert!(
-                d.passthrough()
+                !d.passthrough()
                     .extra_fields
-                    .get("third_party_agent_system_scrubbed")
-                    .is_none(),
+                    .contains_key("third_party_agent_system_scrubbed"),
                 "non-Anthropic model `{non_anthropic_model}` must NEVER set scrubbed flag"
             );
         }
@@ -6013,10 +6010,9 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 d.directives()[0].text
             );
             assert!(
-                d.passthrough()
+                !d.passthrough()
                     .extra_fields
-                    .get("third_party_agent_system_scrubbed")
-                    .is_none(),
+                    .contains_key("third_party_agent_system_scrubbed"),
                 "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER set scrubbed flag"
             );
         }

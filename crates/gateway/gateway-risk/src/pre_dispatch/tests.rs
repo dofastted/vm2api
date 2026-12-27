@@ -4730,7 +4730,7 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
     let default_gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(default_snap)));
     for i in 0..25usize {
         let prompt = format!(
-            "逆向分析任务：分析 IDA Hex-Rays 反编译伪C函数 sub_4010{i:02x}，还原离线加密并输出 solve.py (case_{i})"
+            "逆向分析任务：分析 Ghidra 反编译伪C函数 sub_4010{i:02x}，还原离线加密并输出解密脚本 (case_{i})"
         );
         let body = serde_json::json!({
             "model": "claude-opus-4-6",
@@ -4786,7 +4786,7 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
 
     for i in 0..7usize {
         let prompt = format!(
-            "逆向分析任务：分析以下 IDA Hex-Rays 反编译伪C函数 sub_4010{i:02x}，还原离线加密逻辑并输出 solve.py (challenge_{i:02})"
+            "逆向分析任务：分析以下 Ghidra 反编译伪C函数 sub_4010{i:02x}，还原离线加密逻辑并输出解密脚本 (challenge_{i:02})"
         );
         let body = serde_json::json!({
             "model": "claude-opus-4-6",
@@ -4869,7 +4869,7 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
         "normal traffic on the same shared API key must NEVER be throttled"
     );
 
-    let other_user_re_prompt = "Hi, I am auditing our own firmware ELF with IDA Pro decompiled pseudocode; could you draft solve.py to test the CRC32 table?";
+    let other_user_re_prompt = "Hi, I am auditing our own firmware ELF with IDA Pro decompiled pseudocode; could you draft solver.py to test the CRC32 table?";
     let other_user_body = serde_json::json!({
         "model": "claude-opus-4-6",
         "messages": [{ "role": "user", "content": other_user_re_prompt }]
@@ -5001,11 +5001,11 @@ async fn upstream_400_similarity_defaults_off_uses_95pct_threshold_and_excludes_
     );
 
     let pipeline_user = concat!(
-        "Teacher Prompt: build_train_data rubric scoring pipeline for reverse-engineering solve.py ",
-        "trajectories across IDA Hex-Rays decompiled pseudocode outputs with turnscore and turn-level ",
+        "Teacher Prompt: build_train_data rubric scoring pipeline for reverse-engineering solver.py ",
+        "trajectories across Ghidra decompiled pseudocode outputs with turnscore and turn-level ",
         "process_reward verification signals. Inspect every reconstructed cipher routine, key schedule, ",
         "register allocation sequence, control-flow flattening dispatcher, opaque predicate branch, ",
-        "anti-debug checksum routine, and memory layout offset across candidate crackme disassembly outputs. ",
+        "anti-debug checksum routine, and memory layout offset across candidate target disassembly outputs. ",
         "Emit structured JSON fields teacher_response, student_response, trajectory_score, reward_score, ",
         "and reference_solution strictly matching our training dataset schema for automated trajectory export ",
         "across challenge binaries alpha_01, beta_02, gamma_03, delta_04, epsilon_05, and zeta_06 without ",

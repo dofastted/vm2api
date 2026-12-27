@@ -3163,7 +3163,7 @@ mod tests {
         });
         let est_900k = estimate_anthropic_context_tokens_conservative(&ok_900k, limit);
         assert!(
-            est_900k <= limit && est_900k >= 850_000,
+            (850_000..=limit).contains(&est_900k),
             "900k ASCII prompt should estimate ~900k without false rejection, got {est_900k}"
         );
 

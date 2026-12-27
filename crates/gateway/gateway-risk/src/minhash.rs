@@ -1624,12 +1624,11 @@ mod tests {
         let base_len = normalize_text(base_498).encode_utf16().count();
         let ext_len = normalize_text(&ext_513).encode_utf16().count();
         assert!(
-            base_len >= SHORT_SIMILARITY_MIN_CHARS && base_len < REFUSAL_SIMILARITY_MIN_CHARS,
+            (SHORT_SIMILARITY_MIN_CHARS..REFUSAL_SIMILARITY_MIN_CHARS).contains(&base_len),
             "expected base_498 in 128..512 UTF-16 units, got {base_len}"
         );
         assert!(
-            ext_len >= REFUSAL_SIMILARITY_MIN_CHARS
-                && ext_len <= SHORT_SIMILARITY_OVERLAP_MAX_CHARS,
+            (REFUSAL_SIMILARITY_MIN_CHARS..=SHORT_SIMILARITY_OVERLAP_MAX_CHARS).contains(&ext_len),
             "expected ext_513 in 512..=2048 UTF-16 units, got {ext_len}"
         );
 
