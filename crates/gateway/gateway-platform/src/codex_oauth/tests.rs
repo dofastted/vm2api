@@ -3252,6 +3252,23 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     );
 
     let env_json = out.transport_envelope.expect("codex envelope");
+    let payload = builder.fill_payload(&draft, &ctx).unwrap();
+    let typed = builder.build_kernel_envelope(&draft, &ctx, payload);
+    assert_eq!(serde_json::to_value(&typed).unwrap(), env_json);
+    assert_eq!(
+        serde_json::to_vec(&typed.body).unwrap(),
+        serde_json::to_vec(&out.payload).unwrap()
+    );
+    // Compare the former two-pass dispatch with the typed path after slot isolation.
+    let mut legacy = out.payload;
+    let mut direct = builder.fill_payload(&draft, &ctx).unwrap();
+    for payload in [&mut legacy, &mut direct] {
+        payload.set_prompt_cache_key(Some("isolated-session".to_owned()), true);
+    }
+    let wire = |payload| {
+        serde_json::to_vec(&builder.build_kernel_envelope(&draft, &ctx, payload)).unwrap()
+    };
+    assert_eq!(wire(direct), wire(legacy));
     let body = &env_json["body"];
     // Native passthrough preserves 4 separate developer messages, additional_tools,
     // configuration_update, 2 unmerged user messages, top-level tools: [], and tool_choice: "auto".
