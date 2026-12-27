@@ -11,6 +11,11 @@ const RedactionRules = lazy(() =>
 const SanitizerRules = lazy(() =>
   import('./rule-slots').then((m) => ({ default: m.SanitizerRules }))
 )
+const ForeignSessionPools = lazy(() =>
+  import('./foreign-session-pools').then((m) => ({
+    default: m.ForeignSessionPools,
+  }))
+)
 const ThinkingSignaturePool = lazy(() =>
   import('./thinking-signature-pool').then((m) => ({
     default: m.ThinkingSignaturePool,
@@ -69,6 +74,8 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return (
         <SanitizerRules kind={row.slot} path={row.path} disabled={disabled} />
       )
+    case 'foreign-session-pools':
+      return <ForeignSessionPools />
     case 'thinking-signatures':
       return <ThinkingSignaturePool path={row.path} disabled={disabled} />
     case 'thinking-signature-accounts':
