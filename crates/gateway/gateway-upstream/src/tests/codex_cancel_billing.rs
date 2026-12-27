@@ -189,6 +189,25 @@ fn codex_uds_runner(
     Arc<MockAuthStore>,
     Arc<MockLogSink>,
 ) {
+    let idle_ms = FailoverConfig::default().stream_idle_timeout_ms;
+    codex_uds_runner_for_slot(tmp_dir, sock_path, routing_raw, "cvm-cancel-1", idle_ms)
+}
+
+/// Same runner for a chosen slot. Stall counts are process-wide per node, so a test that checks
+/// them needs a slot of its own.
+pub(super) fn codex_uds_runner_for_slot(
+    tmp_dir: &Path,
+    sock_path: &Path,
+    routing_raw: serde_json::Value,
+    vm_id: &str,
+    stream_idle_timeout_ms: u64,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
+    let node_key = CompactString::from(format!("codex_vm:{vm_id}"));
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
     engine.bootstrap(BootstrapRequest {
@@ -198,9 +217,9 @@ fn codex_uds_runner(
         config_snapshot: ConfigSnapshot {
             config_version: 1,
             nodes: vec![BackendNodeConfig {
-                node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
+                node_key: node_key.clone(),
                 node_type: NodeType::CodexVm,
-                node_id: CompactString::const_new("cvm-cancel-1"),
+                node_id: CompactString::from(vm_id),
                 provider: Provider::Openai,
                 protocol: None,
                 owner_id: None,
@@ -228,9 +247,9 @@ fn codex_uds_runner(
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
                 members: vec![PoolMemberConfig {
-                    node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
+                    node_key: node_key.clone(),
                     node_type: NodeType::CodexVm,
-                    node_id: CompactString::const_new("cvm-cancel-1"),
+                    node_id: CompactString::from(vm_id),
                     enabled: true,
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
@@ -250,10 +269,10 @@ fn codex_uds_runner(
         ..Default::default()
     };
     fleet_inner.vms.insert(
-        "cvm-cancel-1".to_owned(),
+        vm_id.to_owned(),
         Arc::new(VmRuntimeRecord {
-            vm_id: CompactString::const_new("cvm-cancel-1"),
-            node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
+            vm_id: CompactString::from(vm_id),
+            node_key: node_key.clone(),
             status: CompactString::const_new("running"),
             dataplane: CompactString::const_new("codex_uds"),
             account_id: Some("workspace-one".into()),
@@ -288,6 +307,7 @@ fn codex_uds_runner(
             delivery_mode: SseMode::Realtime,
             max_accounts_per_request: 1,
             max_same_account_retries: 0,
+            stream_idle_timeout_ms,
             ..Default::default()
         },
     )
@@ -296,7 +316,7 @@ fn codex_uds_runner(
     (runner, engine, auth, logs)
 }
 
-fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
+pub(super) fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
     UnifiedRequestContext {
         request_id: CompactString::from(request_id),
         endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,

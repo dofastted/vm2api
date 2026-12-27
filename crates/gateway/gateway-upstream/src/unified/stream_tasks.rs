@@ -805,6 +805,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
     pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
+    /// Set when this turn ran over the upstream WebSocket: where to cool the slot if it breaks.
+    pub(super) codex_ws_recovery: Option<crate::codex_ws::CodexSessionTransportRecovery>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
@@ -1192,6 +1194,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         stream_outbound_capture,
         client_cancel,
         mut codex_graceful_interrupt,
+        codex_ws_recovery,
         codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
@@ -1934,6 +1937,25 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         None
     };
+    // Recorded before the client sees the error event: its own retry can arrive right after.
+    let mut codex_stall_cooldown_sec = None;
+    if target_channel == TargetChannel::CodexOAuth
+        && truncated
+        && !saw_error_event
+        && !saw_refusal
+        && first_token_ms.is_none()
+        && let Some(kind) = transport_error
+    {
+        if let Some(recovery) = codex_ws_recovery.as_ref() {
+            super::codex_ws_fallback::cool_slot_ws_at(recovery, &slot_id_str, Instant::now());
+        }
+        if kind == crate::error::UpstreamTransportKind::IdleTimeout
+            && let Some(nk) = lease_guard.node_key()
+        {
+            codex_stall_cooldown_sec =
+                Some(record_codex_zero_output_stall(nk, log_engine.now_ms()));
+        }
+    }
     let mut terminal_send = None;
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
@@ -2191,12 +2213,19 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 &ctx_clone.headers,
             );
             let mut report = decoded_stream_failure_with_node_window(
-                is_codex,
+                // One stall must not become a 502 ban for the clients without a Codex UA.
+                is_codex || codex_stall_cooldown_sec.is_some(),
                 lease_guard.node_key().map(|k| k.as_str()),
                 transport_error,
                 stream_error_code.as_deref(),
                 log_engine.now_ms(),
             );
+            // A committed `Timeout` is never penalised, so the isolation reports `Transport`.
+            if let Some(sec) = codex_stall_cooldown_sec.filter(|&sec| sec > 0) {
+                report.error_class = ErrorClass::Transport;
+                report.retry_after_sec = Some(sec);
+                report.error_signature = Some(CODEX_ZERO_OUTPUT_STALL_SIGNATURE.to_owned());
+            }
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
             report
@@ -2210,6 +2239,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         if let Some(nk) = lease_guard.node_key() {
             clear_codex_stream_drop_window(nk.as_str());
+            clear_codex_zero_output_stalls(nk.as_str());
         }
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -2426,12 +2456,12 @@ struct CodexStreamDropTracker {
 }
 
 impl CodexStreamDropTracker {
-    fn record_drop(&mut self, node_key: &str, now_ms: u64) -> usize {
+    fn record_drop(&mut self, node_key: &str, now_ms: u64, window_ms: u64) -> usize {
         let key = node_key.trim();
         if key.is_empty() {
             return 1;
         }
-        let cutoff = now_ms.saturating_sub(CODEX_STREAM_DROP_WINDOW_MS);
+        let cutoff = now_ms.saturating_sub(window_ms);
         if !self.hits.contains_key(key) && self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
             self.hits.retain(|_, q| {
                 while q.front().is_some_and(|&ts| ts <= cutoff) {
@@ -2470,6 +2500,36 @@ fn clear_codex_stream_drop_window(node_key: &str) {
     CODEX_STREAM_DROP_TRACKER.lock().clear(node_key);
 }
 
+/// `response.created` arrived, then nothing until the idle timeout. Unlike a dropped connection
+/// this follows the account, so switching the transport does not help.
+pub(super) const CODEX_ZERO_OUTPUT_STALL_SIGNATURE: &str = "codex_repeated_zero_output_stall";
+/// Each hit already took a whole idle timeout (180s by default), so three need a wide window.
+const CODEX_ZERO_OUTPUT_STALL_WINDOW_MS: u64 = 15 * 60_000;
+const CODEX_ZERO_OUTPUT_STALL_THRESHOLD: usize = 3;
+/// Not above the scheduler's 60s persistence limit: the isolation stays in memory.
+const CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC: u64 = 60;
+
+static CODEX_ZERO_OUTPUT_STALLS: std::sync::LazyLock<parking_lot::Mutex<CodexStreamDropTracker>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(CodexStreamDropTracker::default()));
+
+/// Count one stall. Returns the node cooldown in seconds, 0 below the threshold.
+pub(super) fn record_codex_zero_output_stall(node_key: &str, now_ms: u64) -> u64 {
+    let hits = CODEX_ZERO_OUTPUT_STALLS.lock().record_drop(
+        node_key,
+        now_ms,
+        CODEX_ZERO_OUTPUT_STALL_WINDOW_MS,
+    );
+    if hits >= CODEX_ZERO_OUTPUT_STALL_THRESHOLD {
+        CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC
+    } else {
+        0
+    }
+}
+
+pub(super) fn clear_codex_zero_output_stalls(node_key: &str) {
+    CODEX_ZERO_OUTPUT_STALLS.lock().clear(node_key);
+}
+
 fn decoded_stream_failure_with_node_window(
     codex: bool,
     node_key: Option<&str>,
@@ -2486,7 +2546,10 @@ fn decoded_stream_failure_with_node_window(
         )
         && let Some(nk) = node_key.map(str::trim).filter(|s| !s.is_empty())
     {
-        let drop_count = CODEX_STREAM_DROP_TRACKER.lock().record_drop(nk, now_ms);
+        let drop_count =
+            CODEX_STREAM_DROP_TRACKER
+                .lock()
+                .record_drop(nk, now_ms, CODEX_STREAM_DROP_WINDOW_MS);
         if drop_count >= CODEX_STREAM_DROP_THRESHOLD {
             report.error_class = ErrorClass::Transport;
             report.retry_after_sec = Some(CODEX_STREAM_DROP_COOLDOWN_SEC);
@@ -2685,6 +2748,31 @@ mod decoded_failure_tests {
         assert_eq!(r_after.error_class, ErrorClass::RequestProtocol);
         assert_eq!(r_after.retry_after_sec, Some(0));
         clear_codex_stream_drop_window(nk);
+    }
+
+    #[test]
+    fn zero_output_stalls_isolate_only_when_repeated_within_the_window() {
+        let nk = "codex_vm:zero_output_stall_test_1";
+        let isolated = CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC;
+        const {
+            assert!(
+                CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC * 1_000
+                    <= scheduler_core::health::LONG_COOLDOWN_PERSIST_THRESHOLD_MS
+            );
+        }
+        assert_eq!(record_codex_zero_output_stall(nk, 1_000_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_180_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_360_000), isolated);
+
+        // A successful turn starts over.
+        clear_codex_zero_output_stalls(nk);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_400_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 1_500_000), 0);
+
+        // Stalls outside the window do not add up.
+        let later = 1_500_000 + CODEX_ZERO_OUTPUT_STALL_WINDOW_MS;
+        assert_eq!(record_codex_zero_output_stall(nk, later), 0);
+        clear_codex_zero_output_stalls(nk);
     }
 
     #[test]

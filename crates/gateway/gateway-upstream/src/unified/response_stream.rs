@@ -981,6 +981,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                 }
             }
             Some(Err(e)) => {
+                diagnostics.stream_transport_error = Some(e.kind);
                 return Err(CanonicalStreamError {
                     code: CompactString::const_new("upstream_precommit_disconnect"),
                     message: e.to_string(),
@@ -1250,12 +1251,15 @@ pub(super) async fn collect_full_response_from_upstream(
                     Ok(None) => break,
                     Err(_) => return Err(collection.timeout()),
                 };
-            let chunk = chunk_res.map_err(|e| CanonicalStreamError {
-                code: CompactString::const_new("upstream_truncated"),
-                message: e.to_string(),
-                status: 502,
-                retryable: false,
-                is_context_length_exceeded: false,
+            let chunk = chunk_res.map_err(|e| {
+                diagnostics.stream_transport_error = Some(e.kind);
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                }
             })?;
             total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
             if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {

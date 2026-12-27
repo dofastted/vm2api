@@ -1,5 +1,6 @@
 mod cc_identity;
 mod codex_cancel_billing;
+mod codex_ws_fallback;
 mod crag_uds_and_direct;
 mod dataplane_telemetry;
 mod failover_lifecycle;
