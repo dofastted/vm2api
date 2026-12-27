@@ -17,7 +17,7 @@ use vm2_oauth::mode::{
     can_official_usage, credential_mode_from_oauth, is_official_setup_token_mode,
     is_setup_token_mode, normalize_credential_mode,
 };
-use vm2_oauth::refresh::{RefreshCoordinator, SlotRef};
+use vm2_oauth::refresh::{CREDENTIAL_NEWER_ON_DISK, RefreshCoordinator, SlotRef};
 use vm2_oauth::worker::EgressView;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::{from_serde, to_serde};
@@ -90,16 +90,29 @@ impl CommitCtx {
         cred: &Value,
         profile: MachineProfileSource,
     ) -> Result<bool, String> {
+        self.write_credential_guarded(id, cred, profile, false)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    /// Guarded credential write supporting `refuse_if_newer` (prevents stale external exports from
+    /// overwriting a fresher rotated refresh token on the same account).
+    pub async fn write_credential_guarded(
+        &self,
+        id: &str,
+        cred: &Value,
+        profile: MachineProfileSource,
+        refuse_if_newer: bool,
+    ) -> Result<bool, vm2_oauth::mode::CodedError> {
         let opts = WriteOptions {
             machine_profile: profile,
             inherit_subscription_type: true,
             now_ms: Some(self.now()),
         };
         self.oauth
-            .import_credential(&self.slot_ref(id), cred, &opts)
+            .import_credential_guarded(&self.slot_ref(id), cred, &opts, refuse_if_newer)
             .await
             .map(|p| p.is_some())
-            .map_err(|e| e.message)
     }
 }
 
@@ -119,6 +132,10 @@ pub struct CommitArgs {
     /// `fromNativeLogin` (slot-shell.mjs:650): the grant came from the native `claude auth login`
     /// terminal, which already authenticated inside the live guest.
     pub from_native_login: bool,
+    /// Explicitly bypass same-account `credential_newer_on_disk` guard (default `false`).
+    pub force_overwrite: bool,
+    /// Explicitly bypass cross-slot duplicate `refresh_token` conflict refusal (default `false`).
+    pub allow_duplicate_refresh: bool,
 }
 
 /// `commitImportedOauth` result.
@@ -129,6 +146,8 @@ pub struct Committed {
     pub error: Value,
     pub official_cc_bootstrap: Value,
     pub telemetry_error: Option<Value>,
+    /// Non-fatal dual-write advisory when another active schedulable slot holds the same OAuth account.
+    pub dual_write_warning: Option<Value>,
 }
 
 impl Committed {
@@ -139,6 +158,7 @@ impl Committed {
             error,
             official_cc_bootstrap: Value::Null,
             telemetry_error: None,
+            dual_write_warning: None,
         }
     }
 }
@@ -290,6 +310,89 @@ fn desynced_refusal() -> Committed {
     )
 }
 
+enum CrossSlotConflict {
+    None,
+    /// Hard conflict: another live slot holds the exact same single-use `refresh_token` digest.
+    DuplicateRefreshToken {
+        conflict_slot_id: String,
+    },
+    /// Soft warning: another live schedulable slot holds a refreshable OAuth grant for the same `account_uuid`.
+    DuplicateActiveAccount {
+        conflict_slot_id: String,
+    },
+}
+
+fn detect_cross_slot_oauth_conflict(
+    cx: &CommitCtx,
+    target_vm_id: &str,
+    incoming_rt: &str,
+    next_account_uuid: Option<&str>,
+) -> CrossSlotConflict {
+    let incoming_rt_trimmed = incoming_rt.trim();
+    let incoming_rt_digest = if incoming_rt_trimmed.is_empty() {
+        String::new()
+    } else {
+        vm2_oauth::journal::token_digest(incoming_rt_trimmed)
+    };
+    let next_uuid_lower = next_account_uuid
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_ascii_lowercase);
+    if incoming_rt_digest.is_empty() && next_uuid_lower.is_none() {
+        return CrossSlotConflict::None;
+    }
+    let (records, _) = vm2_slot::vm_file::scan_vm_records(&cx.lc.deps.store.vms_dir());
+    let mut account_conflict: Option<String> = None;
+    for (other_id, obj) in records {
+        if other_id == target_vm_id {
+            continue;
+        }
+        let other = to_serde(&JsValue::Object(obj));
+        let status = crate::handlers::slots::js::trim(&s(other.get("status"))).to_lowercase();
+        if matches!(status.as_str(), "deleted" | "deleting" | "stopped") {
+            continue;
+        }
+        if truthy(other.get("unschedulable")) {
+            continue;
+        }
+        if !incoming_rt_digest.is_empty()
+            && let Some(other_cred) =
+                vm2_oauth::credfile::read_worker_credential_file(&cx.home_dir(&other_id))
+        {
+            let other_rt_raw = s(other_cred
+                .get("refresh_token")
+                .or_else(|| other_cred.get("refreshToken")));
+            let other_rt = crate::handlers::slots::js::trim(&other_rt_raw);
+            if !other_rt.is_empty()
+                && vm2_oauth::journal::token_digest(other_rt) == incoming_rt_digest
+            {
+                return CrossSlotConflict::DuplicateRefreshToken {
+                    conflict_slot_id: other_id,
+                };
+            }
+        }
+        if account_conflict.is_none()
+            && !incoming_rt_digest.is_empty()
+            && let Some(target_uuid) = &next_uuid_lower
+            && truthy(path(Some(&other), &["claude", "has_refresh"]))
+        {
+            let other_uuid = opt_str(
+                path(Some(&other), &["claude", "account_uuid"])
+                    .filter(|v| truthy(Some(v)))
+                    .or(other.get("account_uuid")),
+            )
+            .map(|u| u.trim().to_ascii_lowercase());
+            if other_uuid.as_deref() == Some(target_uuid.as_str()) {
+                account_conflict = Some(other_id);
+            }
+        }
+    }
+    match account_conflict {
+        Some(conflict_slot_id) => CrossSlotConflict::DuplicateActiveAccount { conflict_slot_id },
+        None => CrossSlotConflict::None,
+    }
+}
+
 async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -> Committed {
     let rt = &cx.rt;
     let vm_id = args.vm_id.as_str();
@@ -310,6 +413,47 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
     );
     let mut imported = imported_credential_from_oauth(oauth, existing, cx.now());
     let next_uuid = opt_str(imported.get("account_uuid"));
+    let incoming_rt = crate::handlers::slots::js::trim(&s(imported
+        .get("refresh_token")
+        .or_else(|| oauth.get("refresh_token"))))
+    .to_owned();
+    let mut dual_write_warning: Option<Value> = None;
+    match detect_cross_slot_oauth_conflict(cx, vm_id, &incoming_rt, next_uuid.as_deref()) {
+        CrossSlotConflict::DuplicateRefreshToken { conflict_slot_id }
+            if !args.allow_duplicate_refresh =>
+        {
+            tracing::warn!(
+                vm_id = %vm_id,
+                conflict_slot_id = %conflict_slot_id,
+                source = %args.source,
+                "refusing OAuth import: refresh_token already active on another slot"
+            );
+            return Committed::fail(
+                Some(409),
+                json!({
+                    "code": "duplicate_refresh_token_conflict",
+                    "conflict_slot_id": conflict_slot_id,
+                    "message": format!(
+                        "该 refresh_token 已在活跃槽位 {conflict_slot_id} 中使用，已拒绝双写导入以避免单次轮换令牌并发刷新吊销"
+                    ),
+                }),
+            );
+        }
+        CrossSlotConflict::DuplicateActiveAccount { conflict_slot_id } => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                conflict_slot_id = %conflict_slot_id,
+                source = %args.source,
+                "OAuth import shares account_uuid with another active refreshable slot (dual-write risk)"
+            );
+            dual_write_warning = Some(json!({
+                "code": "duplicate_active_oauth_account",
+                "conflict_slot_id": conflict_slot_id,
+                "source": args.source,
+            }));
+        }
+        _ => {}
+    }
     let next_email = lower_trim(imported.get("email"));
     let mut swapped = match (&prev_uuid, &next_uuid) {
         (Some(p), Some(n)) => p != n,
@@ -448,18 +592,36 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         MachineProfileSource::Exclude
     };
     // importWorkerCredential: up to 30 attempts, 100 ms apart.
+    // Same-account external re-imports enforce `refuse_if_newer` so a stale sub2api / afo export
+    // cannot silently overwrite a fresher rotated refresh_token already sealed on disk.
+    let refuse_if_newer = !swapped && !args.from_native_login && !args.force_overwrite;
     let mut imported_ok = false;
     for attempt in 0..30 {
         let wrote = cx
-            .write_credential(vm_id, &imported, profile_src.clone())
+            .write_credential_guarded(vm_id, &imported, profile_src.clone(), refuse_if_newer)
             .await;
-        let pushed = match wrote {
-            Ok(true) => rt.host_sync_credentials(existing).await.is_ok(),
-            _ => false,
-        };
-        if pushed {
-            imported_ok = true;
-            break;
+        match wrote {
+            Ok(true) => {
+                if rt.host_sync_credentials(existing).await.is_ok() {
+                    imported_ok = true;
+                    break;
+                }
+            }
+            Err(e) if e.code == CREDENTIAL_NEWER_ON_DISK => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    source = %args.source,
+                    "refusing stale OAuth import: slot already holds a newer rotated credential on disk"
+                );
+                return Committed::fail(
+                    Some(409),
+                    json!({
+                        "code": CREDENTIAL_NEWER_ON_DISK,
+                        "message": e.message,
+                    }),
+                );
+            }
+            _ => {}
         }
         if attempt < 29 && cx.import_retry_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(cx.import_retry_ms)).await;
@@ -790,5 +952,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         error: Value::Null,
         official_cc_bootstrap: official_cc,
         telemetry_error: None,
+        dual_write_warning,
     }
 }

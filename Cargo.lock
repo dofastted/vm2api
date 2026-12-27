@@ -4428,6 +4428,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "brotli",
  "chrono",
  "flate2",
  "hex",
@@ -4446,6 +4447,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "url",
  "uuid",
  "vm2-sched-helpers",

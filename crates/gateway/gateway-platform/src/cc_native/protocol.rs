@@ -439,6 +439,69 @@ pub(super) fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
+/// Returns `true` when any assistant turn inside the active open tool loop contains an actual
+/// unsigned/unsealed (or non-Anthropic) `Thinking` block. Anthropic rejects unsigned thinking
+/// blocks in open tool loops for BOTH `enabled` and `adaptive` thinking modes.
+pub(crate) fn has_unsigned_thinking_block_in_open_loop(draft: &AttemptDraft) -> bool {
+    let items = draft.items();
+    if items.is_empty() {
+        return false;
+    }
+    let mut cursor = items.len();
+    let mut open_start = 0usize;
+    let mut found = false;
+    while cursor > 0 {
+        let role = items[cursor - 1].role;
+        let mut seg_start = cursor - 1;
+        while seg_start > 0 && items[seg_start - 1].role == role {
+            seg_start -= 1;
+        }
+        if role == FlatRole::User {
+            let has_tr = items[seg_start..cursor]
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::ToolResult { .. }));
+            if !has_tr {
+                open_start = cursor;
+                found = true;
+                break;
+            }
+        }
+        cursor = seg_start;
+    }
+    if !found {
+        open_start = items
+            .iter()
+            .position(|it| it.role == FlatRole::Assistant)
+            .unwrap_or(items.len());
+    }
+    if open_start >= items.len() {
+        return false;
+    }
+    items[open_start..].iter().any(|it| {
+        it.role == FlatRole::Assistant
+            && match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } => sig.proto != VendorProto::Anthropic || sig.raw_signature.trim().is_empty(),
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                    ..
+                } => false,
+                FlatBlock::Thinking {
+                    sealed:
+                        Some(SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            ..
+                        }),
+                    ..
+                } => false,
+                FlatBlock::Thinking { .. } => true,
+                _ => false,
+            }
+    })
+}
+
 pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
     draft: &AttemptDraft,
     ctx: &SlotContext,
@@ -494,7 +557,7 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
                 FlatBlock::Thinking {
                     signature: Some(sig),
                     ..
-                } if sig.proto == VendorProto::Anthropic
+                } if sig.proto == VendorProto::Anthropic && !sig.raw_signature.trim().is_empty()
             ) || matches!(
                 &items[start].block,
                 FlatBlock::Thinking {
@@ -575,23 +638,30 @@ pub(crate) fn supports_adaptive_thinking_model(model_lower: &str) -> bool {
     supports_adaptive_thinking(model_lower)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OpenLoopThinkingState {
+    pub(super) unsigned_assistant: bool,
+    pub(super) unsigned_thinking_block: bool,
+}
+
 pub(super) fn build_cc_thinking_value(
     model_lower: &str,
     mode: &ThinkingMode,
     effort_hint: Option<&str>,
     max_tokens: u32,
     is_official_cc_inbound: bool,
-    has_unsigned_open_loop_assistant: bool,
+    open_loop: OpenLoopThinkingState,
     is_count_tokens: bool,
 ) -> Option<Value> {
-    if is_count_tokens || has_unsigned_open_loop_assistant {
+    if is_count_tokens || open_loop.unsigned_thinking_block {
         return None;
     }
     let legacy_haiku = is_legacy_haiku_model(model_lower);
-    match mode {
+    let adaptive_supported = supports_adaptive_thinking(model_lower);
+    let candidate = match mode {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
-            if !supports_adaptive_thinking(model_lower) {
+            if !adaptive_supported {
                 let budget = effort_hint
                     .and_then(gateway_ir::effort_to_budget_tokens)
                     .unwrap_or(8_192)
@@ -605,13 +675,14 @@ pub(super) fn build_cc_thinking_value(
                 } else if !legacy_haiku {
                     obj.insert("display".to_owned(), Value::String("updates".to_owned()));
                 }
-                return Some(Value::Object(obj));
+                Some(Value::Object(obj))
+            } else {
+                let disp = display.as_deref().unwrap_or("updates");
+                Some(json!({
+                    "type": "adaptive",
+                    "display": disp,
+                }))
             }
-            let disp = display.as_deref().unwrap_or("updates");
-            Some(json!({
-                "type": "adaptive",
-                "display": disp,
-            }))
         }
         ThinkingMode::BetweenTools {
             budget_tokens,
@@ -621,58 +692,60 @@ pub(super) fn build_cc_thinking_value(
             // (and pairs active thinking with `clear_thinking_20251015`, which Anthropic rejects
             // alongside `between_tools`). Normalize `between_tools` to native `adaptive` on
             // adaptive-capable models or `enabled` on older non-adaptive models.
-            if supports_adaptive_thinking(model_lower) {
+            if adaptive_supported {
                 let disp = display.as_deref().unwrap_or("updates");
-                return Some(json!({
+                Some(json!({
                     "type": "adaptive",
                     "display": disp,
-                }));
+                }))
+            } else {
+                let budget = budget_tokens
+                    .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if let Some(d) = display {
+                    obj.insert("display".to_owned(), Value::String(d.to_string()));
+                } else if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                Some(Value::Object(obj))
             }
-            let budget = budget_tokens
-                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
-                .unwrap_or(8_192)
-                .max(1_024)
-                .min(max_tokens.saturating_sub(1).max(1_024));
-            let mut obj = Map::new();
-            obj.insert("budget_tokens".to_owned(), Value::from(budget));
-            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
-            if let Some(d) = display {
-                obj.insert("display".to_owned(), Value::String(d.to_string()));
-            } else if !legacy_haiku {
-                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
-            }
-            Some(Value::Object(obj))
         }
         ThinkingMode::Enabled {
             budget_tokens,
             display,
         } => {
-            if supports_adaptive_thinking(model_lower)
+            if adaptive_supported
                 && (budget_tokens.is_none() || gateway_proto::is_claude_56_model_id(model_lower))
             {
                 let disp = display.as_deref().unwrap_or("updates");
-                return Some(json!({
+                Some(json!({
                     "type": "adaptive",
                     "display": disp,
-                }));
+                }))
+            } else {
+                let budget = budget_tokens
+                    .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                    .unwrap_or(8_192)
+                    .max(1_024)
+                    .min(max_tokens.saturating_sub(1).max(1_024));
+                let mut obj = Map::new();
+                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+                obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+                if let Some(d) = display {
+                    obj.insert("display".to_owned(), Value::String(d.to_string()));
+                } else if !legacy_haiku {
+                    obj.insert("display".to_owned(), Value::String("updates".to_owned()));
+                }
+                Some(Value::Object(obj))
             }
-            let budget = budget_tokens
-                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
-                .unwrap_or(8_192)
-                .max(1_024)
-                .min(max_tokens.saturating_sub(1).max(1_024));
-            let mut obj = Map::new();
-            obj.insert("budget_tokens".to_owned(), Value::from(budget));
-            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
-            if let Some(d) = display {
-                obj.insert("display".to_owned(), Value::String(d.to_string()));
-            } else if !legacy_haiku {
-                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
-            }
-            Some(Value::Object(obj))
         }
         ThinkingMode::Level { level } => {
-            if supports_adaptive_thinking(model_lower) {
+            if adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
                     "display": "updates",
@@ -692,7 +765,7 @@ pub(super) fn build_cc_thinking_value(
             }
         }
         ThinkingMode::Unspecified => {
-            if !is_official_cc_inbound && supports_adaptive_thinking(model_lower) {
+            if !is_official_cc_inbound && adaptive_supported {
                 Some(json!({
                     "type": "adaptive",
                     "display": "updates",
@@ -711,7 +784,22 @@ pub(super) fn build_cc_thinking_value(
                 None
             }
         }
+    };
+    // Under legacy fixed-budget `type: "enabled"`, Anthropic requires every assistant turn in an
+    // active open tool loop to begin with a signed `thinking`/`redacted_thinking` block. Under
+    // `type: "adaptive"`, Claude legitimately skips thinking on routine tool calls (emitting bare
+    // `tool_use` without any thinking block), so stripping adaptive thinking causes 17<->13 beta
+    // oscillation across multi-turn tool sessions.
+    if open_loop.unsigned_assistant
+        && candidate
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            != Some("adaptive")
+    {
+        return None;
     }
+    candidate
 }
 
 pub(super) fn normalize_effort(raw: Option<&str>) -> Option<String> {

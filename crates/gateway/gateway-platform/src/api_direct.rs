@@ -429,10 +429,20 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         // preserving `tool_choice` and automatically disable conflicting extended thinking.
         let has_unsigned_open_loop =
             crate::cc_native::has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let has_unsigned_thinking_block =
+            crate::cc_native::has_unsigned_thinking_block_in_open_loop(draft);
         let forced_tool_choice = has_tools && crate::is_forced_tool_choice(draft.tool_choice());
         let (mut thinking, mut max_tokens) =
             resolve_anthropic_direct_thinking_and_max_tokens(draft, &model, &direct_beta_lower);
-        if has_unsigned_open_loop || forced_tool_choice {
+        let is_adaptive_thinking = thinking
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("adaptive");
+        if forced_tool_choice
+            || has_unsigned_thinking_block
+            || (has_unsigned_open_loop && !is_adaptive_thinking)
+        {
             thinking = None;
         }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());

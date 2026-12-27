@@ -180,6 +180,7 @@ pub(super) async fn refresh(
             let mut result = error(e.code, e.status);
             if e.rejected {
                 result["body"]["grant_rejected"] = json!(true);
+                result["body"]["upstream_error"] = json!(e.event);
             }
             return result;
         }
