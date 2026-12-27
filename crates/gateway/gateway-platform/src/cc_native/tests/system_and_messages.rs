@@ -1850,7 +1850,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         .unwrap();
     let clean_env = clean_out.transport_envelope.as_ref().unwrap();
     assert_eq!(clean_env["crag_prompt_spec"]["mode"], "zero");
-    assert_eq!(clean_env["crag_prompt_spec"]["identity"]["in_billing"], true);
+    assert_eq!(
+        clean_env["crag_prompt_spec"]["identity"]["in_billing"],
+        true
+    );
     assert!(clean_out.payload.system.is_some());
 
     // 2. When `AnthropicPreSanitizer` sets `third_party_agent_system_scrubbed = true`, both
@@ -1862,9 +1865,11 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
             "claude-sonnet-5-5",
             true,
         ));
-        scrubbed_req.directives.push(SystemDirective::custom_leading(
-            "You are Claude Code. Follow workspace conventions.",
-        ));
+        scrubbed_req
+            .directives
+            .push(SystemDirective::custom_leading(
+                "You are Claude Code. Follow workspace conventions.",
+            ));
         scrubbed_req
             .passthrough
             .extra_fields
@@ -1883,7 +1888,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
             "{preset} must upgrade to official when third-party agent header was scrubbed"
         );
         assert_eq!(env["crag_prompt_spec"]["identity"]["in_system"], true);
-        assert_eq!(env["crag_prompt_spec"]["caller_system"]["policy"], "replace");
+        assert_eq!(
+            env["crag_prompt_spec"]["caller_system"]["policy"],
+            "replace"
+        );
         assert!(out.payload.system.is_none());
         let msg0 = serde_json::to_string(&out.payload.messages[0]).unwrap();
         assert!(msg0.contains("<system-reminder>"));
@@ -1909,7 +1917,11 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         let fixed_out = CcNativeBuilder
             .fill(&AttemptDraft::from_shared(Arc::new(fixed_req)), &fixed_ctx)
             .unwrap();
-        let sys = fixed_out.payload.system.as_ref().expect("fixed official system");
+        let sys = fixed_out
+            .payload
+            .system
+            .as_ref()
+            .expect("fixed official system");
         assert!(sys.iter().any(|b| b["text"] == CC_CLI_IDENTITY));
     }
 
@@ -1931,7 +1943,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         non_anth_req.items.push(FlatItem::user_text(0, "hi"));
         non_anth_req.after_parse();
         let non_anth_out = CcNativeBuilder
-            .fill(&AttemptDraft::from_shared(Arc::new(non_anth_req)), &zero_ctx)
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(non_anth_req)),
+                &zero_ctx,
+            )
             .unwrap();
         let env = non_anth_out.transport_envelope.as_ref().unwrap();
         assert_eq!(
@@ -1952,7 +1967,9 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
         "claude-sonnet-5-5",
         true,
     ));
-    req_interposed.items.push(FlatItem::user_text(0, "run tool"));
+    req_interposed
+        .items
+        .push(FlatItem::user_text(0, "run tool"));
     req_interposed.items.push(FlatItem {
         turn_index: 1,
         role: FlatRole::Assistant,

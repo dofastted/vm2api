@@ -1044,7 +1044,11 @@ fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
     if input.is_empty() || max_chars == 0 {
         return String::new();
     }
-    let lowered: String = input.chars().take(max_chars.saturating_mul(8)).collect::<String>().to_lowercase();
+    let lowered: String = input
+        .chars()
+        .take(max_chars.saturating_mul(8))
+        .collect::<String>()
+        .to_lowercase();
     let chars: Vec<char> = lowered.chars().collect();
     let mut out = String::with_capacity(max_chars.min(256));
     let mut out_chars = 0usize;
@@ -1255,7 +1259,11 @@ fn high_risk_rpm_subject_key(
         })
         .unwrap_or("anon");
     let cluster = cluster_key.trim();
-    let cluster = if cluster.is_empty() { "default" } else { cluster };
+    let cluster = if cluster.is_empty() {
+        "default"
+    } else {
+        cluster
+    };
     format!("{scope}|{actor}|{bucket_name}|{cluster}")
 }
 

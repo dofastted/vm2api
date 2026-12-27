@@ -1522,13 +1522,7 @@ mod tests {
                 .is_none(),
             "~85% similar variant must be spared at default 0.95 threshold"
         );
-        let hit_80 = corpus.find_match(
-            "claude-sonnet-4-6",
-            &extracted_mid_85,
-            true,
-            0.80,
-            2_000,
-        );
+        let hit_80 = corpus.find_match("claude-sonnet-4-6", &extracted_mid_85, true, 0.80, 2_000);
         assert!(
             matches!(hit_80, Some(RefusalGuardMatch::Similar { score, .. }) if (0.80..REFUSAL_SIMILARITY).contains(&score)),
             "~85% similar variant must match when threshold explicitly lowered to 0.80, got {hit_80:?}"
@@ -1550,7 +1544,14 @@ mod tests {
         let mut corpus = Official400Corpus::new();
         assert!(
             corpus
-                .enroll("claude-sonnet-4-6", "continue", "policy_refusal", None, None, 1_000)
+                .enroll(
+                    "claude-sonnet-4-6",
+                    "continue",
+                    "policy_refusal",
+                    None,
+                    None,
+                    1_000
+                )
                 .is_none()
         );
         assert!(
@@ -1627,7 +1628,8 @@ mod tests {
             "expected base_498 in 128..512 UTF-16 units, got {base_len}"
         );
         assert!(
-            ext_len >= REFUSAL_SIMILARITY_MIN_CHARS && ext_len <= SHORT_SIMILARITY_OVERLAP_MAX_CHARS,
+            ext_len >= REFUSAL_SIMILARITY_MIN_CHARS
+                && ext_len <= SHORT_SIMILARITY_OVERLAP_MAX_CHARS,
             "expected ext_513 in 512..=2048 UTF-16 units, got {ext_len}"
         );
 
@@ -1693,12 +1695,24 @@ mod tests {
         );
         assert!(
             corpus_a
-                .find_match("claude-opus-4-6", unrelated, true, REFUSAL_SIMILARITY, 2_000)
+                .find_match(
+                    "claude-opus-4-6",
+                    unrelated,
+                    true,
+                    REFUSAL_SIMILARITY,
+                    2_000
+                )
                 .is_none()
         );
         assert!(
             corpus_b
-                .find_match("claude-opus-4-6", unrelated, true, REFUSAL_SIMILARITY, 2_000)
+                .find_match(
+                    "claude-opus-4-6",
+                    unrelated,
+                    true,
+                    REFUSAL_SIMILARITY,
+                    2_000
+                )
                 .is_none()
         );
     }

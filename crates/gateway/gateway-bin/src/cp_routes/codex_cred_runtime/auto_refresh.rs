@@ -384,8 +384,14 @@ mod tests {
         assert_eq!(saved["status"], "running");
         assert!(saved.get("refresh_error").is_none());
         let next_pass = now + 60_000;
-        assert_eq!(rt.codex_credential_keepalive(next_pass, || false).await, (1, 0));
-        assert_eq!(rt.codex_credential_keepalive(next_pass, || false).await, (0, 0));
+        assert_eq!(
+            rt.codex_credential_keepalive(next_pass, || false).await,
+            (1, 0)
+        );
+        assert_eq!(
+            rt.codex_credential_keepalive(next_pass, || false).await,
+            (0, 0)
+        );
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }

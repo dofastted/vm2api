@@ -5724,9 +5724,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "claude-sonnet-5-5",
         true,
     ));
-    clean_req
-        .directives
-        .push(SystemDirective::custom_leading("You are a helpful SQL assistant."));
+    clean_req.directives.push(SystemDirective::custom_leading(
+        "You are a helpful SQL assistant.",
+    ));
     clean_req.items.push(FlatItem::user_text(0, "SELECT 1"));
     clean_req.after_parse();
     let mut clean_draft = AttemptDraft::from_shared(Arc::new(clean_req));
@@ -5754,9 +5754,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "claude-sonnet-5-5",
         true,
     ));
-    multi_req
-        .directives
-        .push(SystemDirective::custom_leading("You are Codex, an engineering assistant."));
+    multi_req.directives.push(SystemDirective::custom_leading(
+        "You are Codex, an engineering assistant.",
+    ));
     multi_req.directives.push(SystemDirective::custom_leading(
         "Follow Codex CLI tool usage conventions carefully.",
     ));
@@ -5814,7 +5814,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
 #[test]
 fn server_tool_use_id_sanitization_rewrites_invalid_ids_and_rejects_empty_locally() {
     assert!(is_valid_anthropic_server_tool_use_id("srvtoolu_01ABC_xyz"));
-    assert!(!is_valid_anthropic_server_tool_use_id("srvtoolu_bad-hyphen"));
+    assert!(!is_valid_anthropic_server_tool_use_id(
+        "srvtoolu_bad-hyphen"
+    ));
     assert!(!is_valid_anthropic_server_tool_use_id("toolu_01ABC"));
     assert!(!is_valid_anthropic_server_tool_use_id("srvtoolu_"));
     assert!(!is_valid_anthropic_server_tool_use_id(""));
@@ -5918,11 +5920,8 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
     }
 
     let make_draft = |model: &str| {
-        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
-            WireProtocol::Anthropic,
-            model,
-            true,
-        ));
+        let mut req =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, model, true));
         req.directives.push(SystemDirective::custom_leading(
             "You are Codex, an engineering assistant running in Codex CLI.",
         ));

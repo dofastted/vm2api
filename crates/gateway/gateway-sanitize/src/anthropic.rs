@@ -1751,7 +1751,11 @@ fn scrub_third_party_agent_structural_headers<'a>(
     }
     let mut cur = Cow::Borrowed(text);
     if cur.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
-        cur = Cow::Owned(RE_THIRD_PARTY_WRAPPER_TAGS.replace_all(&cur, "").into_owned());
+        cur = Cow::Owned(
+            RE_THIRD_PARTY_WRAPPER_TAGS
+                .replace_all(&cur, "")
+                .into_owned(),
+        );
     }
     if cur.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(&cur) {
         cur = Cow::Owned(RE_CODEBUDDY_BG_TAGS.replace_all(&cur, "").into_owned());
@@ -4150,8 +4154,7 @@ impl AnthropicPreSanitizer {
                     else {
                         continue;
                     };
-                    let hit = if item.is_system_context
-                        || Some(idx) != final_leading_user_text_idx
+                    let hit = if item.is_system_context || Some(idx) != final_leading_user_text_idx
                     {
                         detect_third_party_agent_header_in_text(text)
                     } else if text.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text) {
@@ -5423,10 +5426,10 @@ pub fn advisor_history_needs_strip(draft: &AttemptDraft, ctx: &SlotContext) -> b
     plan_advisor_history_strip(draft.items(), ctx).is_some()
 }
 
+use gateway_proto::is_anthropic_server_tool_result_type;
 pub use gateway_proto::{
     is_valid_anthropic_server_tool_use_id, normalize_anthropic_server_tool_use_id,
 };
-use gateway_proto::is_anthropic_server_tool_result_type;
 
 /// Validates and deterministically sanitizes Anthropic `server_tool_use.id` (and paired
 /// `*_tool_result.tool_use_id`) so invalid proxy-rewritten IDs never trigger upstream HTTP 400s.

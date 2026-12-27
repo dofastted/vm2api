@@ -1701,7 +1701,9 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     // 4. Advisor tool carrying bogus third-party model is rejected locally with InvalidDraft.
     let mut bad_adv_req = NormalizedFlatRequest::default();
     bad_adv_req.facts.requested_model = "claude-opus-5-5".to_owned();
-    bad_adv_req.items.push(FlatItem::user_text(0, "review code"));
+    bad_adv_req
+        .items
+        .push(FlatItem::user_text(0, "review code"));
     let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
     adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
     adv_bad.raw_server_spec = Some(json!({
@@ -1817,7 +1819,10 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
         .unwrap();
     let tools = out.payload.tools.as_ref().unwrap();
     assert_eq!(tools.len(), 3);
-    assert!(tools[0].get("model").is_none(), "non-advisor model stripped");
+    assert!(
+        tools[0].get("model").is_none(),
+        "non-advisor model stripped"
+    );
     assert_eq!(tools[1]["type"], "advisor_20260301");
     assert_eq!(tools[1]["model"], "claude-opus-5-5");
     assert_eq!(tools[1]["max_uses"], 3);
@@ -1836,7 +1841,9 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
     // Defense-in-depth server_tool_use.id normalized consistently across use + result.
     let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     let norm_id = asst_blocks[0]["id"].as_str().unwrap();
-    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(norm_id));
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(
+        norm_id
+    ));
     assert_eq!(asst_blocks[1]["tool_use_id"], norm_id);
 
     // 2. Reject invalid advisor definitions locally with InvalidDraft (never reach upstream).

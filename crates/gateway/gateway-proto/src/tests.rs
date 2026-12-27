@@ -5815,10 +5815,16 @@ fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_pos
         ("You are running inside OpenClaw.", "openclaw"),
         ("## T3 Code orchestration\nKeep commits atomic.", "t3_code"),
         ("You are Gemini CLI agent for coding tasks.", "gemini_cli"),
-        ("You are Antigravity, an agentic AI assistant.", "antigravity"),
+        (
+            "You are Antigravity, an agentic AI assistant.",
+            "antigravity",
+        ),
         ("You are Cline, a skilled engineer.", "cline"),
         ("You are Roo, a highly skilled software engineer.", "cline"),
-        ("You are SillyTavern, an interactive frontend.", "sillytavern"),
+        (
+            "You are SillyTavern, an interactive frontend.",
+            "sillytavern",
+        ),
         ("[SillyTavern System Prompt]\nStay concise.", "sillytavern"),
     ];
     for (text, expected) in positives {

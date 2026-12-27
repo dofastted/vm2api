@@ -4708,7 +4708,7 @@ async fn only_real_upstream_400_bans_and_blocks_emit_structured_details_and_pres
 
 #[tokio::test]
 async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluster_without_device_id()
-{
+ {
     let mut shared_key = base_api_key();
     shared_key.id = CompactString::const_new("ak-heyroute-shared");
     shared_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
@@ -4750,7 +4750,10 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
             routing_raw: None,
             normalized_flat: None,
         };
-        let out = default_gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        let out = default_gate
+            .evaluate_for_selection(&inp, &ctx)
+            .await
+            .unwrap();
         assert_eq!(
             out.decision,
             PreDispatchDecision::Allow,
@@ -4807,7 +4810,11 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
         };
         let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
         if i < 6 {
-            assert_eq!(out.decision, PreDispatchDecision::Allow, "re cluster req {i}");
+            assert_eq!(
+                out.decision,
+                PreDispatchDecision::Allow,
+                "re cluster req {i}"
+            );
         } else {
             assert!(
                 matches!(
@@ -4923,7 +4930,11 @@ async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluste
         };
         let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
         if i < 6 {
-            assert_eq!(out.decision, PreDispatchDecision::Allow, "spoof 39-tool {i}");
+            assert_eq!(
+                out.decision,
+                PreDispatchDecision::Allow,
+                "spoof 39-tool {i}"
+            );
         } else {
             assert!(
                 matches!(

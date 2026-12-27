@@ -26,8 +26,8 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log,
-    stop_reason_denies_tool_continuation, target_channel_via, valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, session_id_for_log, stop_reason_denies_tool_continuation,
+    target_channel_via, valid_utf8_prefix_len,
 };
 
 fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
@@ -2299,10 +2299,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             | TargetChannel::CcNativeShm
             | TargetChannel::ApiDirect(WireProtocol::Anthropic)
     ) && !observed_claude_tool_use_ids.is_empty()
-        && stop_reason_denies_tool_continuation(
-            observed_stop_reason.as_deref(),
-            ended_as_refusal,
-        )
+        && stop_reason_denies_tool_continuation(observed_stop_reason.as_deref(), ended_as_refusal)
     {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),

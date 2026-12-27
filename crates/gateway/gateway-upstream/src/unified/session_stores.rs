@@ -3915,9 +3915,7 @@ impl NonResumableToolContinuationState {
                 Some(entry) => {
                     let window_expired =
                         now.duration_since(entry.first_strike_at) > self.breaker_window;
-                    let block_expired = entry
-                        .blocked_until
-                        .is_none_or(|until| now >= until);
+                    let block_expired = entry.blocked_until.is_none_or(|until| now >= until);
                     if window_expired && block_expired {
                         if let Some(oldest) = self.session_order.pop_front() {
                             self.session_strikes.remove(&oldest);
@@ -4016,14 +4014,18 @@ impl NonResumableToolContinuationStore {
         let now = Instant::now();
         let mut state = self.inner.lock();
         state.prune_expired(now);
-        for id in trailing_tool_ids.iter().take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN) {
+        for id in trailing_tool_ids
+            .iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+        {
             state.insert_tool_id(api_key_id, id, now);
         }
         let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
+        let breaker_window = state.breaker_window;
         if let Some(entry) = state.session_strikes.get_mut(scope) {
-            if now.duration_since(entry.first_strike_at) > state.breaker_window
+            if now.duration_since(entry.first_strike_at) > breaker_window
                 && entry.blocked_until.is_none_or(|u| now >= u)
             {
                 entry.strikes = 1;
@@ -4032,7 +4034,7 @@ impl NonResumableToolContinuationStore {
             } else {
                 entry.strikes = entry.strikes.saturating_add(1);
                 if entry.strikes >= TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD {
-                    entry.blocked_until = Some(now + state.breaker_window);
+                    entry.blocked_until = Some(now + breaker_window);
                 }
             }
             return entry.blocked_until.is_some_and(|u| u > now);
@@ -4157,10 +4159,16 @@ mod non_resumable_tool_continuation_tests {
         );
 
         // Valid `tool_use` stop authorizes continuation; refusal / end_turn / max_tokens deny it.
-        assert!(!stop_reason_denies_tool_continuation(Some("tool_use"), false));
+        assert!(!stop_reason_denies_tool_continuation(
+            Some("tool_use"),
+            false
+        ));
         assert!(!stop_reason_denies_tool_continuation(None, false));
         assert!(stop_reason_denies_tool_continuation(Some("refusal"), false));
-        assert!(stop_reason_denies_tool_continuation(Some("end_turn"), false));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("end_turn"),
+            false
+        ));
         assert!(stop_reason_denies_tool_continuation(
             Some("max_tokens"),
             false
@@ -4231,7 +4239,11 @@ mod non_resumable_tool_continuation_tests {
         ));
         // Other API key with same session ID is isolated.
         assert_eq!(
-            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            store.check_blocked(
+                "key2",
+                Some("key2:sess_spam"),
+                &["toolu_mutated_3".to_owned()]
+            ),
             None
         );
 
