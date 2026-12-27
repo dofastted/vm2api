@@ -95,10 +95,7 @@ fn self_contained_responses_history(body: &Value) -> bool {
                             .get("text")
                             .and_then(Value::as_str)
                             .is_some_and(|text| !text.is_empty())
-                    }) =>
-            {
-                ()
-            }
+                    }) => {}
             _ => return false,
         }
     }
