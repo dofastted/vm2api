@@ -1437,6 +1437,9 @@ impl UnifiedPreDispatchGate {
             return None;
         }
         let snapshot = self.store.refusal_policy_snapshot();
+        if !upstream_400_similarity_opt_in(&snapshot.settings) {
+            return None;
+        }
         if !setting_flag(&snapshot.settings, "refusal_guard_enabled", true) {
             return None;
         }
@@ -1968,15 +1971,105 @@ fn setting_flag(settings: &BTreeMap<String, serde_json::Value>, key: &str, defau
     }
 }
 
-fn similarity_threshold(settings: &BTreeMap<String, serde_json::Value>) -> f64 {
-    let raw = settings
-        .get("refusal_similarity")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(REFUSAL_SIMILARITY * 100.0);
-    if !raw.is_finite() || raw <= 0.0 {
-        return REFUSAL_SIMILARITY;
+pub const DEFAULT_UPSTREAM_400_SIMILARITY_ENABLED: bool = false;
+pub const DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD_PCT: f64 = 95.0;
+pub const MIN_UPSTREAM_400_SIMILARITY_THRESHOLD_PCT: f64 = 60.0;
+pub const MAX_UPSTREAM_400_SIMILARITY_THRESHOLD_PCT: f64 = 100.0;
+
+fn parse_bool_setting_value(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => Some(n.as_i64() != Some(0)),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t == "0" || t.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else if t == "1" || t.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if raw > 1.0 { raw / 100.0 } else { raw }
+}
+
+fn parse_similarity_ratio_value(v: &serde_json::Value) -> Option<f64> {
+    let raw = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let pct = if raw > 1.0 { raw } else { raw * 100.0 };
+    let clamped = pct.clamp(
+        MIN_UPSTREAM_400_SIMILARITY_THRESHOLD_PCT,
+        MAX_UPSTREAM_400_SIMILARITY_THRESHOLD_PCT,
+    );
+    Some(clamped / 100.0)
+}
+
+/// Opt-in toggle for upstream-400 auto-similarity corpus enrollment & pre-dispatch blocking
+/// configured in `risk_audit_policy.upstream_400_similarity_enabled` (default `false`).
+pub fn upstream_400_similarity_opt_in(settings: &BTreeMap<String, serde_json::Value>) -> bool {
+    let Some(audit) = settings
+        .get("risk_audit_policy")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return DEFAULT_UPSTREAM_400_SIMILARITY_ENABLED;
+    };
+    audit
+        .get("upstream_400_similarity_enabled")
+        .and_then(parse_bool_setting_value)
+        .or_else(|| {
+            audit
+                .get("hard_rules")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|hr| hr.get("upstream_400_similarity_enabled"))
+                .and_then(parse_bool_setting_value)
+        })
+        .unwrap_or(DEFAULT_UPSTREAM_400_SIMILARITY_ENABLED)
+}
+
+/// Similarity ratio (`0.60..=1.0`, default `0.95` / `95%`) for upstream-400 auto-similarity
+/// blocking. Prefers `risk_audit_policy.upstream_400_similarity_threshold`, falling back to
+/// legacy `refusal_similarity` setting and finally `REFUSAL_SIMILARITY` (`0.95`).
+pub fn upstream_400_similarity_threshold(settings: &BTreeMap<String, serde_json::Value>) -> f64 {
+    if let Some(audit) = settings
+        .get("risk_audit_policy")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(ratio) = audit
+            .get("upstream_400_similarity_threshold")
+            .and_then(parse_similarity_ratio_value)
+            .or_else(|| {
+                audit
+                    .get("hard_rules")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|hr| hr.get("upstream_400_similarity_threshold"))
+                    .and_then(parse_similarity_ratio_value)
+            })
+        {
+            return ratio;
+        }
+    }
+    if let Some(ratio) = settings
+        .get("refusal_similarity")
+        .and_then(parse_similarity_ratio_value)
+    {
+        return ratio;
+    }
+    REFUSAL_SIMILARITY
+}
+
+fn similarity_threshold(settings: &BTreeMap<String, serde_json::Value>) -> f64 {
+    if let Some(ratio) = settings
+        .get("refusal_similarity")
+        .and_then(parse_similarity_ratio_value)
+    {
+        return ratio;
+    }
+    upstream_400_similarity_threshold(settings)
 }
 
 fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -3582,11 +3675,13 @@ impl UnifiedPreDispatchGate {
         }
 
         tracing::debug!(target: "gateway_dispatch::risk_snapshot", request_id = %input.request_id);
-        // Tier 1.2b: Default/official 400 intercept corpus + snapshot refusal_guards
-        // (boilerplate-stripped user prompt content, exact + ~80% MinHash similarity).
+        // Tier 1.2b: Opt-in upstream-400 auto-similarity corpus (default OFF, default 95%)
+        // + snapshot refusal_guards (boilerplate-stripped user prompt content).
         if refusal_enabled && !input.is_auto_mode_classifier {
             let similarity_enabled =
                 setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
+            let official_400_opt_in = upstream_400_similarity_opt_in(&snapshot.settings);
+            let official_threshold = upstream_400_similarity_threshold(&snapshot.settings);
             let threshold = similarity_threshold(&snapshot.settings);
             let cleaned_user = match original_body {
                 Some(body) => extract_cleaned_refusal_user_text(body),
@@ -3597,7 +3692,9 @@ impl UnifiedPreDispatchGate {
                     .filter(|s| !s.is_empty() && !crate::vm2_engine::is_low_signal_text(s)),
             };
 
-            if let Some(ref cleaned) = cleaned_user {
+            if official_400_opt_in
+                && let Some(ref cleaned) = cleaned_user
+            {
                 let corpus_non_empty = self
                     .official_400_corpus
                     .read()
@@ -3610,7 +3707,7 @@ impl UnifiedPreDispatchGate {
                                 corpus.find_match_prepared(
                                     &prepared,
                                     similarity_enabled,
-                                    threshold,
+                                    official_threshold,
                                     now_ms,
                                 )
                             })
@@ -3796,7 +3893,8 @@ impl UnifiedPreDispatchGate {
             let tier2_text = extract_tier2_hard_rules_text(input, body_ctx);
             tracing::debug!(target: "gateway_dispatch::tier2_text", request_id = %input.request_id);
 
-            // ④a High-risk AI-lab / RE / distillation-eval pipeline RPM limit (keyed without Device ID)
+            // ④a Cluster-scoped high-risk AI-lab / RE / distillation-eval pipeline RPM limit
+            //    (opt-in default OFF, keyed by repeating session/template cluster without Device ID)
             if hard_policy.is_high_risk_rpm_active() {
                 if let Some(hr_match) = detect_high_risk_pipeline_with_custom(
                     &input.model,
@@ -3807,9 +3905,15 @@ impl UnifiedPreDispatchGate {
                     &hard_policy.high_risk_rpm_patterns,
                     Some(&self.regex_cache),
                 ) {
+                    let cluster_key = crate::traffic_guard::derive_high_risk_cluster_key(
+                        &principal,
+                        original_body,
+                        &tier2_text,
+                    );
                     if let Err(rej) = self.traffic_guard.check_high_risk_rpm_at(
                         &principal,
                         hr_match.bucket.as_str(),
+                        &cluster_key,
                         &hard_policy,
                         now_u64,
                     ) {
@@ -3819,6 +3923,7 @@ impl UnifiedPreDispatchGate {
                             "ban_reason": rej.code.as_str(),
                             "high_risk_bucket": hr_match.bucket.as_str(),
                             "high_risk_signal": hr_match.signal,
+                            "high_risk_cluster": cluster_key,
                             "max_rpm": hard_policy.high_risk_max_rpm,
                             "window_sec": hard_policy.high_risk_rpm_window_sec,
                         }));
@@ -4584,6 +4689,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         const MAX_ENROLL_PARSE_BYTES: usize = 2 * 1024 * 1024;
         if http_status == 400
             && !benign_org_flag
+            && upstream_400_similarity_opt_in(&snapshot.settings)
             && !raw_body.is_empty()
             && raw_body.len() <= MAX_ENROLL_PARSE_BYTES
         {
