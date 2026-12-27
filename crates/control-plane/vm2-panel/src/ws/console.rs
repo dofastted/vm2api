@@ -84,6 +84,54 @@ pub enum SyncOutcome {
     Threw,
 }
 
+/// Why the in-slot Claude Code is missing after a remote self-heal (`reason` of the `error` frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeCheckReason {
+    /// SSH / SFTP / the node refused or timed out.
+    RemotePushFailed,
+    /// The control plane has no CRAG package for the slot's architecture.
+    CragPackageMissingForArch,
+    /// The control plane's own package is damaged or fails verification; no node is at fault.
+    CragPackageInvalid,
+    /// Pushed, but the binary is still missing or not executable.
+    RemoteCliStillMissing,
+    /// The slot serves inference from that tree, so a login leaves it alone.
+    ActiveCragSlotProtected,
+    /// The slot was moved or rebuilt meanwhile.
+    SlotChanged,
+}
+
+impl ClaudeCheckReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemotePushFailed => "remote_push_failed",
+            Self::CragPackageMissingForArch => "crag_package_missing_for_arch",
+            Self::CragPackageInvalid => "crag_package_invalid",
+            Self::RemoteCliStillMissing => "remote_cli_still_missing",
+            Self::ActiveCragSlotProtected => "active_crag_slot_protected",
+            Self::SlotChanged => "slot_changed",
+        }
+    }
+}
+
+/// A failed [`SlotConsole::check_claude`]. `message` is shown to the operator as is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeCheckError {
+    pub code: String,
+    pub message: String,
+    pub reason: Option<ClaudeCheckReason>,
+}
+
+impl ClaudeCheckError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+            reason: None,
+        }
+    }
+}
+
 /// What the slot terminal needs from the slot layer (`slot-shell.mjs` imports: vm-registry,
 /// slot-host, slot-exec, docker-remote, claude-auth-login, go-worker-client).
 #[async_trait]
@@ -91,8 +139,8 @@ pub trait SlotConsole: Send + Sync {
     /// `getVm` + the checks in `issueTicket` / `handleUpgrade`.
     fn check_shell(&self, vm_id: &str) -> SlotShellCheck;
 
-    /// `checkClaude(projectRoot, vm)` (`assertAuthLoginReady`): `Err((code, message))`.
-    async fn check_claude(&self, vm_id: &str) -> Result<(), (String, String)>;
+    /// `checkClaude(projectRoot, vm)` (`assertAuthLoginReady`).
+    async fn check_claude(&self, vm_id: &str) -> Result<(), ClaudeCheckError>;
 
     /// `sync()` in `attach`: `prepareClaudeClientCredentials(slotExec(projectRoot, currentVm))`
     /// when the slot still has the same container and node.
@@ -134,7 +182,7 @@ impl SlotConsole for NoSlotConsole {
     fn check_shell(&self, _vm_id: &str) -> SlotShellCheck {
         SlotShellCheck::Missing
     }
-    async fn check_claude(&self, _vm_id: &str) -> Result<(), (String, String)> {
+    async fn check_claude(&self, _vm_id: &str) -> Result<(), ClaudeCheckError> {
         Ok(())
     }
     async fn sync_credentials(&self, _vm_id: &str) -> SyncOutcome {

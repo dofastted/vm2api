@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use vm2_kernelops::wrap::{
     CC_NODE_BIN, WRAP_CLI_BIN, WRAP_GLIBC_DIR, WRAP_KERNEL_BIN, WRAP_KERNEL_WRAPPER, WrapFiles,
 };
+use vm2_slot::jscompat_local::json::JsValue;
 
 pub const CRAG_V2_DIR: &str = "crag-v2";
 const SECRET_NAMES: [&str; 5] = [
@@ -177,42 +178,20 @@ pub struct LayoutCtx<'a> {
     /// `checkCragLicense(projectRoot, {...vm, dataplane:'crag', crag_kernel_version:'v2'}, {},
     /// { preferInstalled: false })` (a payload-key downgrade refuses a select).
     pub check_license: &'a dyn Fn(&Value) -> Value,
+    /// `resolveSlotRouting(projectRoot)`: what a slot without its own dataplane inherits.
+    pub routing: &'a JsValue,
 }
 
 /// Whether a local slot is configured or installed to run CRAG v2 as its active inference
 /// dataplane (as opposed to a `wrap` / `cc` slot that only stages `.kin/crag-v2` for the
 /// bundled Claude Code auth CLI).
-pub fn is_crag_inference_slot(env: &vm2_crag::package::PackageEnv, vm: &Value) -> bool {
-    let dataplane = vm
-        .get("dataplane")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if dataplane == "crag" {
-        return true;
-    }
-    let kernel_installed = vm
-        .get("kernel_installation")
-        .and_then(|k| k.get("kernel"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if kernel_installed == "crag" {
-        return true;
-    }
-    let runtime_variant = vm
-        .get("runtime")
-        .and_then(|r| r.get("runtime_variant"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if runtime_variant == "crag-v2" {
-        return true;
-    }
-    crate::rollback::inspect_installed_crag_entry(env, vm)
+pub fn is_crag_inference_slot(
+    env: &vm2_crag::package::PackageEnv,
+    vm: &Value,
+    routing: &JsValue,
+) -> bool {
+    vm2_slot::engine::is_active_crag_slot(&vm2_slot::json_bridge::from_serde(vm), routing)
+        || crate::rollback::inspect_installed_crag_entry(env, vm)
 }
 
 /// `materializeWrapCli(projectRoot, vm, { uid, gid })`.
@@ -235,6 +214,8 @@ pub fn materialize_wrap_cli(
         return status;
     }
     let dest = wrap_cli_home_dir(ctx.project_root, id);
+    // Read before `write_wrapper` below replaces the entry it looks at.
+    let active_crag = is_crag_inference_slot(ctx.package.env(), vm, ctx.routing);
     if let Err(e) = fs::create_dir_all(&dest) {
         return fail("wrap_cli_write_failed", e.to_string());
     }
@@ -281,7 +262,8 @@ pub fn materialize_wrap_cli(
     };
     chown_tree(&dest, uid, gid);
     let mut auth_cli_changed = false;
-    if crate::host::node_id(vm).is_none()
+    if !active_crag
+        && crate::host::node_id(vm).is_none()
         && !vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
         && is_dir(&dest.join(CRAG_V2_DIR))
     {
@@ -291,6 +273,13 @@ pub fn materialize_wrap_cli(
             let refreshed = materialize_crag_v2(ctx, vm, uid, gid, false);
             if refreshed.get("ok") == Some(&Value::Bool(true)) {
                 auth_cli_changed = refreshed.get("changed") == Some(&Value::Bool(true));
+            } else {
+                tracing::warn!(
+                    vm = %id,
+                    code = refreshed["code"].as_str().unwrap_or(""),
+                    error = refreshed["error"].as_str().unwrap_or(""),
+                    "[wrap-cli] CRAG auth CLI refresh failed; the wrap install goes on"
+                );
             }
         }
     }
@@ -893,6 +882,7 @@ pub(crate) mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let vm = json!({
             "id": "slot-d13",
@@ -963,6 +953,7 @@ pub(crate) mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let vm = json!({
             "id": "slot-blocked",
@@ -997,6 +988,7 @@ pub(crate) mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let vm = json!({
             "id": "slot-wrap-refresh",
@@ -1058,6 +1050,26 @@ pub(crate) mod tests {
         opts.allow_previous_claude = true;
         vm2_crag::package::verify_crag_v2_tree(&crag_tree, &opts, package.digests())
             .expect("refreshed auth CRAG tree must verify");
+
+        // The same drift on a slot that runs CRAG through the global routing is left alone: that
+        // tree is its inference kernel.
+        let stale = b"{\"family\":\"crag\"}";
+        fs::write(crag_tree.join("manifest.json"), stale).unwrap();
+        let crag_routing =
+            vm2_slot::json_bridge::from_serde(&json!({ "inference": { "dataplane": "crag" } }));
+        let ctx = LayoutCtx {
+            routing: &crag_routing,
+            ..ctx
+        };
+        let inherited = json!({
+            "id": "slot-wrap-refresh",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+        });
+        let r3 = materialize_wrap_cli(&ctx, &inherited, None, None);
+        assert_eq!(r3["ok"], true, "{r3}");
+        assert_eq!(r3["auth_cli_changed"], false);
+        assert_eq!(fs::read(crag_tree.join("manifest.json")).unwrap(), stale);
 
         let _ = fs::remove_dir_all(&root);
     }

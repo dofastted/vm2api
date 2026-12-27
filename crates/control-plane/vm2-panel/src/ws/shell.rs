@@ -11,7 +11,9 @@
 //! Limits: 8 concurrent sessions (ticket and upgrade 429), one login session per slot (409),
 //! 256 frames queued before the exec opens, 1 MiB max message.
 
-use super::console::{LoginCommit, SlotConsole, SlotShellCheck, SyncOutcome};
+use super::console::{
+    ClaudeCheckError, ClaudeCheckReason, LoginCommit, SlotConsole, SlotShellCheck, SyncOutcome,
+};
 use super::{WsKind, ticket_from_query};
 use crate::state::PanelState;
 use crate::ws::console::Refusal;
@@ -288,6 +290,14 @@ fn error_frame(message: &str) -> Message {
     text(json!({ "t": "error", "message": message }))
 }
 
+/// [`error_frame`] plus the machine-readable `reason` when there is one.
+fn check_error_frame(message: &str, reason: Option<ClaudeCheckReason>) -> Message {
+    match reason {
+        None => error_frame(message),
+        Some(r) => text(json!({ "t": "error", "message": message, "reason": r.as_str() })),
+    }
+}
+
 /// A parsed client frame (`JSON.parse` of a text message; anything else is dropped).
 #[derive(Debug, PartialEq)]
 pub enum ClientFrame {
@@ -359,28 +369,34 @@ pub async fn attach(
         let login = size.login;
         let (cols, rows) = (size.cols, size.rows);
         async move {
-            let mut notes: Vec<String> = Vec::new();
+            let mut notes: Vec<ClaudeCheckError> = Vec::new();
             if login {
-                if let Err((_, msg)) = console.check_claude(&vm).await {
-                    return (notes, Err(msg), None);
+                if let Err(e) = console.check_claude(&vm).await {
+                    return (notes, Err((e.message, e.reason)), None);
                 }
             } else {
-                if let Err((code, msg)) = console.check_claude(&vm).await {
-                    if code != "claude_cli_missing" {
-                        return (notes, Err(msg), None);
+                if let Err(e) = console.check_claude(&vm).await {
+                    if e.code != "claude_cli_missing" {
+                        return (notes, Err((e.message, e.reason)), None);
                     }
-                    notes.push(msg);
+                    notes.push(e);
                 }
                 let s = console.sync_credentials(&vm).await;
                 return (
                     notes,
-                    console.open_tty(&vm, &tok, login, cols, rows).await,
+                    console
+                        .open_tty(&vm, &tok, login, cols, rows)
+                        .await
+                        .map_err(|m| (m, None)),
                     Some(s),
                 );
             }
             (
                 notes,
-                console.open_tty(&vm, &tok, login, cols, rows).await,
+                console
+                    .open_tty(&vm, &tok, login, cols, rows)
+                    .await
+                    .map_err(|m| (m, None)),
                 None,
             )
         }
@@ -437,15 +453,17 @@ pub async fn attach(
         }
     };
     for n in &notes {
-        let _ = tx.send(error_frame(n)).await;
+        let _ = tx.send(check_error_frame(&n.message, n.reason)).await;
     }
     if let Some(s) = sync {
         apply_sync(s, &mut last_sync_error, &mut tx).await;
     }
     let mut session = match session {
         Ok(s) => s,
-        Err(msg) => {
-            let _ = tx.send(error_frame(&format!("打开终端失败：{msg}"))).await;
+        Err((msg, reason)) => {
+            let _ = tx
+                .send(check_error_frame(&format!("打开终端失败：{msg}"), reason))
+                .await;
             if size.login {
                 console.reap(&vm_id, &token, true).await;
             }
