@@ -95,6 +95,23 @@ mod tests {
         draft
     }
 
+    /// Google WAF v2 keeps its one-way neutral identity with redaction on;
+    /// reversible identity placeholders belong to the CC CRAG lane only.
+    #[test]
+    fn gemini_waf_identity_rewrite_stays_one_way_with_redaction_on() {
+        let draft = identity_draft(
+            TargetChannel::GeminiCrag,
+            "You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust.",
+            true,
+            serde_json::json!({}),
+        );
+        let text = &draft.directives()[0].text;
+        assert!(text.contains("You are a coding assistant."), "{text}");
+        assert!(text.contains("Always write clean Rust."), "{text}");
+        assert!(!text.contains("Claude Code"), "{text}");
+        assert!(!draft.id_map.has_redactions(), "{text}");
+    }
+
     #[test]
     fn identity_masks_bilingual_declarations_but_not_ordinary_questions() {
         let draft = identity_draft(

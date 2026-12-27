@@ -17,7 +17,6 @@ use super::placement::{
     escape_inner_attached_system_tags, is_attached_system_prompt_envelope,
 };
 use crate::SanitizeError;
-use crate::redactor::IdentityMasks;
 use aho_corasick::AhoCorasick;
 use gateway_ir::{
     AttemptDraft, DirectivePos, FenceProtectionMode, FlatBlock, FlatRole, SlotContext,
@@ -44,10 +43,6 @@ pub(super) fn apply_waf_v2_internal(
         return Ok(());
     }
 
-    let identities = (ctx.redaction_enabled
-        && ctx.channel == gateway_ir::TargetChannel::GeminiCrag)
-        .then(IdentityMasks::default);
-    let masks = identities.as_ref();
     let header_opts = HeaderCleanOptions::from_config(cfg);
     let compiled_waf_custom = compile_waf_custom_rules(&cfg.waf_custom_rules)?;
     let has_prompt_custom = compiled_waf_custom.iter().any(|r| {
@@ -141,8 +136,7 @@ pub(super) fn apply_waf_v2_internal(
                 && (deconflict_system_host_tags
                     || (!is_operator_dir
                         && cfg.system_placement == SystemPlacementMode::UserAttachment));
-            current = scrub_mapped_system(
-                masks.filter(|_| !is_operator_dir),
+            current = scrub_system_track_with_options(
                 &current,
                 deconflict_dir,
                 rewrite_harness,
@@ -244,7 +238,6 @@ pub(super) fn apply_waf_v2_internal(
                         // Turn 1 preceding user item (`<system_prompt>` wrapper or leading system part):
                         // Never deconflicts `<USER_REQUEST>`/`<identity>` in `contents[]` (#73).
                         current = scrub_system_item_preserving_attachment_envelope(
-                            masks,
                             &current,
                             false,
                             rewrite_harness,
@@ -255,14 +248,12 @@ pub(super) fn apply_waf_v2_internal(
                         // Turn 1 final user item: Anchored tags (`<environment*>` excluded) +
                         // relocated-system fallback when no caller system + user envelope guards.
                         current = scrub_anchored_track_with_options(
-                            masks,
                             &current,
                             allow_leading_persona_fallback,
                             rewrite_harness,
                             norm_mode,
                         );
                         current = scrub_user_turn_envelopes_and_guards(
-                            masks,
                             &current,
                             false,
                             rewrite_harness,
@@ -278,7 +269,6 @@ pub(super) fn apply_waf_v2_internal(
                         // Ordinary user prose, `<environment*>`, `<identity>`, and `<USER_REQUEST>`
                         // remain 100% untouched!
                         current = scrub_user_turn_envelopes_and_guards(
-                            masks,
                             &current,
                             true,
                             rewrite_harness,
@@ -328,7 +318,7 @@ pub(super) fn apply_waf_v2_internal(
         let mut tool_err: Option<SanitizeError> = None;
         let mut tool_updates: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
 
-        let tool_cache_flags = (masks.is_none() && !has_tool_custom)
+        let tool_cache_flags = (!has_tool_custom)
             .then(|| ToolCacheFlags::new(norm_mode, rewrite_harness, header_opts));
 
         for (t_idx, tool) in draft.tools().iter().enumerate() {
@@ -391,7 +381,6 @@ pub(super) fn apply_waf_v2_internal(
                     }
                     if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
                         if let Cow::Owned(updated) = scrub_system_track_with_options_cow(
-                            masks,
                             &d,
                             false,
                             rewrite_harness,
@@ -435,13 +424,9 @@ pub(super) fn apply_waf_v2_internal(
                     }
                 }
                 if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
-                    if let Cow::Owned(updated) = scrub_system_track_with_options_cow(
-                        masks,
-                        &d,
-                        false,
-                        rewrite_harness,
-                        norm_mode,
-                    ) {
+                    if let Cow::Owned(updated) =
+                        scrub_system_track_with_options_cow(&d, false, rewrite_harness, norm_mode)
+                    {
                         d = Cow::Owned(updated);
                     }
                 }
@@ -508,9 +493,6 @@ pub(super) fn apply_waf_v2_internal(
         }
     }
 
-    if let Some(identities) = identities {
-        identities.commit(&mut draft.id_map);
-    }
     Ok(())
 }
 
@@ -781,7 +763,7 @@ static RE_STRUCTURED_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|\brunning[ \t]+(?:inside|in|within|on)\b",
         r"|\bintegrated[ \t]+(?:into|in)\b",
         r"|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])",
-        r"|\b(?:chatgpt|gpt-[0-9]|jeikcode|zcode|workbuddy|codebuddy|trae|t3[ \t_-]?code|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
+        r"|\b(?:jeikcode|zcode|workbuddy|codebuddy|trae|t3[ \t_-]?code|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
         r"|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)",
         r"|\b[\w'\-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b",
         r")[^\r\n]*)"
@@ -814,7 +796,6 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"\b(?:you[ \t]+are|you're|act[ \t]+as)[ \t]+(?:",
         r"claude[ \t]+code(?:[ \t,，]+(?:anthropic(?:'s|’s)[ \t]+)?official[ \t]+cli(?:[ \t]+for[ \t]+claude)?(?:[ \t,，]+running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?)?",
         r"|anthropic[ \t]+claude[ \t]+agent[ \t]+sdk",
-        r"|chatgpt|gpt-[0-9]+(?:\.[0-9]+)*[a-z]?(?:-[a-z0-9]+)*",
         r"|(?:an?[ \t]+)?interactive[ \t]+(?:agent|cli[ \t]+tool)(?:[ \t]+that[ \t]+helps[ \t]+users[ \t]+with[ \t]+software[ \t]+engineering[ \t]+tasks)?",
         r"|(?:running[ \t]+as[ \t]+)?(?:an?[ \t]+)?coding[ \t]+agent[ \t]+running[ \t]+in[ \t]+(?:the[ \t]+)?codex[ \t]+cli(?:[ \t]*,[ \t]*a[ \t]+terminal-based[ \t]+coding[ \t]+assistant(?:\.[ \t]*codex[ \t]+cli[ \t]+is[ \t]+an[ \t]+open[- ]source[ \t]+project[ \t]+led[ \t]+by[ \t]+openai)?)?",
         r"|(?:an?[ \t]+)?(?:expert[ \t]+)?coding[ \t]+assistant[ \t]+(?:operating|running)[ \t]+inside[ \t]+(?:pi|pi-coding-agent)(?:[ \t]*,[ \t]*a[ \t]+coding[ \t]+agent[ \t]+harness)?",
@@ -843,7 +824,7 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|([A-Za-z][A-Za-z0-9_'\-]+(?:code|studio|claw|buddy|pilot|devin|droid))(?:[ \t]*,[ \t]*(?:an?[ \t]+|the[ \t]+)?(?:(?:powerful|capable|versatile|helpful|intelligent|interactive|autonomous|agentic|expert|trusted|personal|ai|coding|software|programming|cli|ide|general[- ]purpose)[ \t,-]+){1,4}(?:assistant|agent|cli|tool|engineer|programmer|companion|harness)\b|[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
         r"|pi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
         r")\b",
-        r"|(?:你是|我是)[ \t]*(?:chatgpt|gpt-[0-9]+(?:\.[0-9]+)*[a-z]?(?:-[a-z0-9]+)*|claude[ \t]*code|opencode|openai[ \t]*codex|codex|cursor|cline|roo[ \t]*code|kilo[ \t]*code|windsurf|cascade|github[ \t]*copilot|aider|gemini[ \t]*cli|gemini[ \t]*code[ \t]+assist|factory[ \t]*droid|kiro|trae|codebuddy|t3[ \t_-]?code|openclaw|deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|海螺[ \t]*ai|chatglm|glm-[0-9]+|智谱清言|智谱华章|智谱|qwen|通义千问|通义灵码|mistral|mixtral|codestral|devstral|grok|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
+        r"|(?:你是|我是)[ \t]*(?:claude[ \t]*code|opencode|openai[ \t]*codex|codex|cursor|cline|roo[ \t]*code|kilo[ \t]*code|windsurf|cascade|github[ \t]*copilot|aider|gemini[ \t]*cli|gemini[ \t]*code[ \t]+assist|factory[ \t]*droid|kiro|trae|codebuddy|t3[ \t_-]?code|openclaw|deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|海螺[ \t]*ai|chatglm|glm-[0-9]+|智谱清言|智谱华章|智谱|qwen|通义千问|通义灵码|mistral|mixtral|codestral|devstral|grok|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
         r")([.,，。!?！？;；]?)"
     ))
     .unwrap()
@@ -1023,7 +1004,6 @@ static RE_COMPETITOR_BRANDS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bqwen[0-9.]*(?:-[a-z0-9.]+){0,2}\b|\bqwq(?:-[a-z0-9.]+)+\b",
         r"|\b(?:mistral|mixtral|codestral|devstral)(?:[ \t]+ai|-[a-z0-9.]+)?\b",
         r"|\bxai(?:[ \t]+grok(?:-[0-9a-z.]+)?)?\b|\bgrok(?:-[0-9a-z.]+)?\b",
-        r"|\b(?:chatgpt|gpt-[0-9]+(?:\.[0-9]+)*[a-z]?(?:-[a-z0-9]+)*)\b",
         r"|\b(?:openai(?:[ \t]+codex(?:[ \t]+cli)?)?|anthropic|bytedance|tencent|xiaomi|huawei|baidu|cohere|baichuan|stepfun|internlm[0-9.]*|hunyuan|doubao|nemotron)\b",
         r"|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇科技|稀宇|海螺|零一万物|百川智能|百川大模型|百川|阶跃星辰|书生浦语|科大讯飞|讯飞星火|字节跳动|腾讯混元|腾讯|小米|华为盘古|华为|通义千问|通义灵码|通义|百度文心|百度|文心一言|文心快码|文心|豆包|混元)",
         r")"
@@ -1335,42 +1315,7 @@ fn is_valid_openclaw_hermes_en_match(haystack: &str, caps: &Captures) -> bool {
     !has_technical_identifier_suffix(after, raw)
 }
 
-// Declaration regexes also consume arbitrary appositives, instructions and tails.
-// Never store the whole capture: retain only recognized names inside a declaration
-// that the WAF has already decided to neutralize.
-fn declaration_atoms(masks: Option<&IdentityMasks>, declaration: &str) -> Option<String> {
-    let masks = masks?;
-    static CLIENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:claude(?:[ \t]*(?:code|agent))?|codex(?:[ \t]+cli)?|",
-            r"openclaw|clawdbot|moltbot|hermes(?:[ \t_-]+(?:agent|cli|runtime|gateway))?|nous[ \t]+research|",
-            r"jeikcode|zcode|workbuddy|codebuddy|trae|t3[ \t_-]?code|opencode|cascade|codeium|cline|roo[ \t]*code|",
-            r"github[ \t]*copilot|gemini[ \t]*(?:cli|code[ \t]+assist)|(?:factory[ \t]*)?droid|kiro|zed[ \t]+ai|",
-            r"openhands|goose|windsurf|aider|kilo[ \t]*code|devin|dsh|pi-coding-agent|oh-my-pi|omp|pi)\b"
-        )).unwrap()
-    });
-    // Keep the Unicode word boundary for prose but allow a name directly after 你是 / 我是.
-    let declaration = declaration
-        .strip_prefix("你是")
-        .or_else(|| declaration.strip_prefix("我是"))
-        .unwrap_or(declaration);
-    let mut names: Vec<_> = CLIENT
-        .find_iter(declaration)
-        .chain(RE_COMPETITOR_BRANDS.find_iter(declaration))
-        .collect();
-    names.sort_by_key(|m| m.start());
-    let mut end = 0;
-    let mut tokens = Vec::new();
-    for name in names {
-        if name.start() >= end {
-            end = name.end();
-            tokens.push(masks.mask(name.as_str()));
-        }
-    }
-    (!tokens.is_empty()).then(|| tokens.join(" "))
-}
-
-fn scrub_openclaw_hermes_identity(masks: Option<&IdentityMasks>, text: &str) -> String {
+fn scrub_openclaw_hermes_identity(text: &str) -> String {
     if !contains_ascii_ci(text, b"openclaw")
         && !contains_ascii_ci(text, b"clawdbot")
         && !contains_ascii_ci(text, b"moltbot")
@@ -1381,9 +1326,6 @@ fn scrub_openclaw_hermes_identity(masks: Option<&IdentityMasks>, text: &str) -> 
     }
     let p0 = RE_OPENCLAW_HERMES_STRUCTURED_IDENTITY.replace_all(text, |caps: &Captures| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        if let Some(names) = declaration_atoms(masks, &caps[2]) {
-            return format!("{prefix}{names}");
-        }
         format!("{prefix}Antigravity CLI")
     });
     let p1 = RE_OPENCLAW_HERMES_IDENTITY_EN.replace_all(&p0, |caps: &Captures| {
@@ -1392,9 +1334,6 @@ fn scrub_openclaw_hermes_identity(masks: Option<&IdentityMasks>, text: &str) -> 
         }
         let verb = caps.get(1).map(|v| v.as_str()).unwrap_or("You are");
         let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
-        if let Some(names) = declaration_atoms(masks, &caps[0]) {
-            return format!("{verb} {names}{tail}");
-        }
         identity_with_verb_and_tail(verb, GEMINI_ANTIGRAVITY_CLI_IDENTITY, tail)
     });
     RE_OPENCLAW_HERMES_IDENTITY_CJK
@@ -1404,15 +1343,12 @@ fn scrub_openclaw_hermes_identity(masks: Option<&IdentityMasks>, text: &str) -> 
             if matches!(tail, "?" | "？") || has_question_sentence_after(&p1, m.end()) {
                 return m.as_str().to_owned();
             }
-            if let Some(names) = declaration_atoms(masks, &caps[0]) {
-                return format!("你是 {names}{tail}");
-            }
             format!("你是 Antigravity CLI 的编程助手{tail}")
         })
         .into_owned()
 }
 
-fn scrub_competitor_harness_identity(masks: Option<&IdentityMasks>, text: &str) -> String {
+fn scrub_competitor_harness_identity(text: &str) -> String {
     if !contains_ascii_ci(text, b"harness") {
         return text.to_owned();
     }
@@ -1423,9 +1359,6 @@ fn scrub_competitor_harness_identity(masks: Option<&IdentityMasks>, text: &str) 
             return m.as_str().to_owned();
         }
         let verb = caps.get(1).map(|v| v.as_str()).unwrap_or("You are");
-        if let Some(names) = declaration_atoms(masks, &caps[0]) {
-            return format!("{verb} {names}{tail}");
-        }
         identity_with_verb_and_tail(verb, GEMINI_ANTIGRAVITY_HARNESS_IDENTITY, tail)
     });
     RE_COMPETITOR_HARNESS_DECLARATION_CJK
@@ -1434,9 +1367,6 @@ fn scrub_competitor_harness_identity(masks: Option<&IdentityMasks>, text: &str) 
             let tail = caps.get(1).map(|t| t.as_str()).unwrap_or("");
             if matches!(tail, "?" | "？") || has_question_sentence_after(&p0, m.end()) {
                 return m.as_str().to_owned();
-            }
-            if let Some(names) = declaration_atoms(masks, &caps[0]) {
-                return format!("你是 {names}{tail}");
             }
             format!("你是 Antigravity 的编程助手{tail}")
         })
@@ -2808,7 +2738,7 @@ fn sentence_is_identity_declaration(sentence: &str) -> bool {
     false
 }
 
-fn replace_brands_in_identity_sentences(masks: Option<&IdentityMasks>, text: &str) -> String {
+fn replace_brands_in_identity_sentences(text: &str) -> String {
     if !RE_COMPETITOR_BRANDS.is_match(text) {
         return text.to_owned();
     }
@@ -2825,7 +2755,7 @@ fn replace_brands_in_identity_sentences(masks: Option<&IdentityMasks>, text: &st
                 {
                     return m.as_str().to_owned();
                 }
-                masks.map_or_else(|| "Google".to_owned(), |ids| ids.mask(m.as_str()))
+                "Google".to_owned()
             })
             .into_owned()
     };
@@ -3166,7 +3096,6 @@ fn scrub_dual_use_security_policy(text: &str) -> String {
 }
 
 fn scrub_cli_harness_and_phrases(
-    masks: Option<&IdentityMasks>,
     protected_inline: &str,
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
@@ -3267,21 +3196,6 @@ fn scrub_cli_harness_and_phrases(
                 if has_question_sentence_after(&snapshot, m.end()) {
                     return raw.to_owned();
                 }
-                if let Some(ids) = masks
-                    && !is_claude_md
-                    && !raw.contains(['/', '(', ')', '\n', '\r'])
-                    && raw.len() <= 96
-                {
-                    // The prose matcher also accepts command verbs and provenance
-                    // phrases. Keep those rewrites one-way, even on a token echo.
-                    if lower.starts_with("codex ") || lower.starts_with("based on gpt-5") {
-                        if let Some(names) = declaration_atoms(masks, raw) {
-                            return names;
-                        }
-                    } else {
-                        return ids.mask(raw);
-                    }
-                }
                 if is_claude_md {
                     "AGENTS.md".to_owned()
                 } else if lower.starts_with("codex ") {
@@ -3351,7 +3265,7 @@ fn scrub_cli_harness_and_phrases(
     cur
 }
 
-fn scrub_structural_proper_persona(masks: Option<&IdentityMasks>, text: &str) -> String {
+fn scrub_structural_proper_persona(text: &str) -> String {
     RE_STRUCTURAL_PROPER_PERSONA_EN
         .replace_all(text, |caps: &Captures| {
             let m = caps.get(0).unwrap();
@@ -3375,9 +3289,6 @@ fn scrub_structural_proper_persona(masks: Option<&IdentityMasks>, text: &str) ->
             {
                 return m.as_str().to_owned();
             }
-            if let Some(ids) = masks {
-                return format!("You are {}{tail}", ids.mask(agent_id));
-            }
             neutral_identity_with_tail(tail)
         })
         .into_owned()
@@ -3392,28 +3303,11 @@ pub(super) fn scrub_system_track_with_options(
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
 ) -> String {
-    scrub_mapped_system(None, text, deconflict_host_tags, rewrite_harness, norm_mode)
-}
-
-fn scrub_mapped_system(
-    masks: Option<&IdentityMasks>,
-    text: &str,
-    deconflict_host_tags: bool,
-    rewrite_harness: bool,
-    norm_mode: PromptNormalizationMode,
-) -> String {
-    scrub_system_track_with_options_cow(
-        masks,
-        text,
-        deconflict_host_tags,
-        rewrite_harness,
-        norm_mode,
-    )
-    .into_owned()
+    scrub_system_track_with_options_cow(text, deconflict_host_tags, rewrite_harness, norm_mode)
+        .into_owned()
 }
 
 fn scrub_system_track_with_options_cow<'a>(
-    masks: Option<&IdentityMasks>,
     text: &'a str,
     deconflict_host_tags: bool,
     rewrite_harness: bool,
@@ -3427,7 +3321,7 @@ fn scrub_system_track_with_options_cow<'a>(
         return Cow::Borrowed(text);
     }
 
-    let cache_key = if masks.is_none() && text.len() >= 128 {
+    let cache_key = if text.len() >= 128 {
         let mode_bits = match norm_mode {
             PromptNormalizationMode::Off => 0u8,
             PromptNormalizationMode::Auto => 1u8,
@@ -3505,16 +3399,13 @@ fn scrub_system_track_with_options_cow<'a>(
         //     identity -> `Antigravity` (must run BEFORE generic neutral identity rules so OpenClaw,
         //     Clawdbot, Moltbot, Hermes Agent, Nous Research, and `deepseek-harness` land on their
         //     canonical Antigravity targets rather than generic `"You are a coding assistant."`).
-        let p_oh = scrub_openclaw_hermes_identity(masks, &p_override);
-        let p_harness = scrub_competitor_harness_identity(masks, &p_oh);
+        let p_oh = scrub_openclaw_hermes_identity(&p_override);
+        let p_harness = scrub_competitor_harness_identity(&p_oh);
 
         // 2. Structured identity declarations (`- Identity: ...` / `身份：...`)
         let pass0: Cow<'_, str> = if AC_STRUCTURED_IDENTITY_PREFILTER.is_match(&p_harness) {
             RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_harness, |caps: &Captures| {
                 let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                if let Some(names) = declaration_atoms(masks, &caps[2]) {
-                    return format!("{prefix}{names}");
-                }
                 format!("{prefix}{GEMINI_NEUTRAL_IDENTITY}")
             })
         } else {
@@ -3530,9 +3421,6 @@ fn scrub_system_track_with_options_cow<'a>(
                     return caps[0].to_owned();
                 }
                 let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                if let Some(names) = declaration_atoms(masks, &caps[0]) {
-                    return format!("You are {names}{tail}");
-                }
                 neutral_identity_with_tail(tail)
             })
         });
@@ -3545,18 +3433,12 @@ fn scrub_system_track_with_options_cow<'a>(
                         return caps[0].to_owned();
                     }
                     let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                    if let (Some(ids), Some(client)) = (masks, caps.get(1)) {
-                        return format!("You are {}{tail}", ids.mask(client.as_str()));
-                    }
-                    if let Some(names) = declaration_atoms(masks, &caps[0]) {
-                        return format!("You are {names}{tail}");
-                    }
                     neutral_identity_with_tail(tail)
                 })
             });
         let pass2 =
             replace_paragraphs_matching(&pass2_known, &AC_IDENTITY_VERB_PREFILTER, |para| {
-                let s = scrub_structural_proper_persona(masks, para);
+                let s = scrub_structural_proper_persona(para);
                 if s == para {
                     Cow::Borrowed(para)
                 } else {
@@ -3565,10 +3447,10 @@ fn scrub_system_track_with_options_cow<'a>(
             });
 
         // 5. Provenance-only competitor brand replacement -> `Google`
-        let pass3 = replace_brands_in_identity_sentences(masks, &pass2);
+        let pass3 = replace_brands_in_identity_sentences(&pass2);
 
         // 6. CLI harness & known 429 trigger phrases (`Claude Code CLI`, `Codex CLI`, `omp`, `OpenClaw`, `CLAUDE.md`)
-        let pass3_5 = scrub_cli_harness_and_phrases(masks, &pass3, rewrite_harness, norm_mode);
+        let pass3_5 = scrub_cli_harness_and_phrases(&pass3, rewrite_harness, norm_mode);
 
         // 7. Repair appositive comma after neutral identity & fold malformed compound punctuation
         let pass4: Cow<'_, str> =
@@ -3630,7 +3512,6 @@ fn scrub_system_track_with_options_cow<'a>(
 }
 
 fn scrub_system_item_preserving_attachment_envelope(
-    masks: Option<&IdentityMasks>,
     text: &str,
     deconflict_host_tags: bool,
     rewrite_harness: bool,
@@ -3649,8 +3530,7 @@ fn scrub_system_item_preserving_attachment_envelope(
                     .and_then(|rest| rest.strip_suffix(&format!("</{candidate}>")))
             })
             .unwrap_or_default();
-        let scrubbed_inner = scrub_mapped_system(
-            masks,
+        let scrubbed_inner = scrub_system_track_with_options(
             inner.trim(),
             deconflict_host_tags,
             rewrite_harness,
@@ -3662,13 +3542,7 @@ fn scrub_system_item_preserving_attachment_envelope(
         let escaped = escape_inner_attached_system_tags(scrubbed_inner.trim(), tag);
         return format!("<{tag}>\n{escaped}\n</{tag}>");
     }
-    scrub_mapped_system(
-        masks,
-        text,
-        deconflict_host_tags,
-        rewrite_harness,
-        norm_mode,
-    )
+    scrub_system_track_with_options(text, deconflict_host_tags, rewrite_harness, norm_mode)
 }
 
 /// Extracts paired top-level `<system*>` (covers `<system_prompt>`), `<identity*>`,
@@ -3812,13 +3686,12 @@ fn has_leading_client_persona(text: &str) -> bool {
         .find(trimmed)
         .is_some_and(|m| m.start() == 0)
     {
-        return scrub_structural_proper_persona(None, trimmed) != trimmed;
+        return scrub_structural_proper_persona(trimmed) != trimmed;
     }
     false
 }
 
 fn scrub_anchored_track_with_options(
-    masks: Option<&IdentityMasks>,
     text: &str,
     allow_leading_persona_fallback: bool,
     rewrite_harness: bool,
@@ -3830,7 +3703,8 @@ fn scrub_anchored_track_with_options(
     if had_regions {
         for range in regions.into_iter().rev() {
             let inner = &out[range.clone()];
-            let scrubbed = scrub_mapped_system(masks, inner, false, rewrite_harness, norm_mode);
+            let scrubbed =
+                scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
             if scrubbed != inner {
                 let replacement = if inner.starts_with('\n') && inner.ends_with('\n') {
                     format!("\n{scrubbed}\n")
@@ -3850,13 +3724,13 @@ fn scrub_anchored_track_with_options(
             if let Some(split_idx) = body.find("\n\n") {
                 let head = &body[..split_idx];
                 let scrubbed_head =
-                    scrub_mapped_system(masks, head, false, rewrite_harness, norm_mode);
+                    scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
                 if scrubbed_head != head {
                     out = format!("{marker_prefix}{scrubbed_head}{}", &body[split_idx..]);
                 }
             } else {
                 let scrubbed_body =
-                    scrub_mapped_system(masks, body, false, rewrite_harness, norm_mode);
+                    scrub_system_track_with_options(body, false, rewrite_harness, norm_mode);
                 if scrubbed_body != body {
                     out = format!("{marker_prefix}{scrubbed_body}");
                 }
@@ -3872,7 +3746,7 @@ fn scrub_anchored_track_with_options(
                     if let Some(split2) = rest_body.find("\n\n") {
                         let p2 = &rest_body[..split2];
                         let scrubbed_p2 =
-                            scrub_mapped_system(masks, p2, false, rewrite_harness, norm_mode);
+                            scrub_system_track_with_options(p2, false, rewrite_harness, norm_mode);
                         if scrubbed_p2 != p2 {
                             out = format!(
                                 "{marker_prefix}{}\n\n{m2}{scrubbed_p2}{}",
@@ -3881,8 +3755,7 @@ fn scrub_anchored_track_with_options(
                             );
                         }
                     } else {
-                        let scrubbed_p2 = scrub_mapped_system(
-                            masks,
+                        let scrubbed_p2 = scrub_system_track_with_options(
                             rest_body,
                             false,
                             rewrite_harness,
@@ -3947,7 +3820,6 @@ pub(super) fn find_user_system_envelope_spans(
 /// - Scrubs `RE_USER_TURN_REJECTED_IDENTITY` (`You are Codex, an agent based on GPT-...`).
 /// - ONLY when `norm_mode == PromptNormalizationMode::Strict` scans ordinary user prose outside fenced code.
 fn scrub_user_turn_envelopes_and_guards(
-    masks: Option<&IdentityMasks>,
     text: &str,
     scrub_envelopes: bool,
     rewrite_harness: bool,
@@ -3963,7 +3835,7 @@ fn scrub_user_turn_envelopes_and_guards(
         let replaced = block_re.replace_all(&protected, |caps: &Captures| {
             let (_matched_tag, inner) = system_prompt_block_captures(caps);
             let scrubbed =
-                scrub_mapped_system(masks, inner.trim(), true, rewrite_harness, norm_mode);
+                scrub_system_track_with_options(inner.trim(), true, rewrite_harness, norm_mode);
             if scrubbed.trim().is_empty() {
                 emptied_attached = true;
                 String::new()
@@ -3988,7 +3860,7 @@ fn scrub_user_turn_envelopes_and_guards(
             for (_outer, inner_range) in spans.into_iter().rev() {
                 let inner = &protected[inner_range.clone()];
                 let cleaned_inner =
-                    scrub_mapped_system(masks, inner, false, rewrite_harness, norm_mode);
+                    scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
                 if cleaned_inner != inner {
                     let replacement = if inner.starts_with('\n') && inner.ends_with('\n') {
                         format!("\n{cleaned_inner}\n")
@@ -4010,7 +3882,7 @@ fn scrub_user_turn_envelopes_and_guards(
         let (protected, placeholders) = protect_code_spans(&current, false);
         let replaced = RE_SYSTEM_CONTEXT_BLOCK.replace_all(&protected, |caps: &Captures| {
             let inner = &caps[1];
-            let cleaned = scrub_mapped_system(masks, inner, false, rewrite_harness, norm_mode);
+            let cleaned = scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
             if cleaned == inner {
                 caps[0].to_owned()
             } else {
@@ -4032,7 +3904,7 @@ fn scrub_user_turn_envelopes_and_guards(
         let replaced = RE_SYSTEM_INSTRUCTIONS_HEADER.replace(&protected, |caps: &Captures| {
             let header = &caps[1];
             let body = &caps[2];
-            let cleaned = scrub_mapped_system(masks, body, false, rewrite_harness, norm_mode);
+            let cleaned = scrub_system_track_with_options(body, false, rewrite_harness, norm_mode);
             if cleaned == body {
                 caps[0].to_owned()
             } else {
@@ -4046,20 +3918,14 @@ fn scrub_user_turn_envelopes_and_guards(
 
     if RE_USER_TURN_REJECTED_IDENTITY.is_match(&current) {
         current = transform_with_protection(&current, FenceProtectionMode::FencedOnly, |seg| {
-            RE_USER_TURN_REJECTED_IDENTITY.replace_all(seg, |caps: &Captures| {
-                declaration_atoms(masks, &caps[0]).map_or_else(
-                    || "You are a coding assistant".to_owned(),
-                    |names| format!("You are {names}"),
-                )
-            })
+            RE_USER_TURN_REJECTED_IDENTITY.replace_all(seg, "You are a coding assistant")
         })
         .into_owned();
     }
 
     if norm_mode == PromptNormalizationMode::Strict {
         current = transform_with_protection(&current, FenceProtectionMode::FencedOnly, |seg| {
-            Cow::Owned(scrub_mapped_system(
-                masks,
+            Cow::Owned(scrub_system_track_with_options(
                 seg,
                 false,
                 rewrite_harness,
