@@ -167,12 +167,48 @@ fn normalize_thinking_signature_account_ids(
     Arc::from(out)
 }
 
+/// Replacement strategy for [`AnthropicThinkingSignaturePool`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingSignaturePoolMode {
+    /// Replace every non-empty inbound Anthropic `thinking.signature` unconditionally.
+    #[default]
+    Always,
+    /// Preserve genuine signatures issued by the target account (and unverified signatures on
+    /// normal unswitched turns); proactively replace only foreign-account or switched-session
+    /// signatures, relying on same-slot 400 pool re-sign fallback for unrecorded external resumes.
+    Compat,
+}
+
+impl ThinkingSignaturePoolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Compat => "compat",
+        }
+    }
+
+    pub fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("compat") => Self::Compat,
+            _ => Self::Always,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Always
+    }
+}
+
 /// Optional Anthropic thinking-signature replacement pool (`routing.anthropic.thinking_signature_pool`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnthropicThinkingSignaturePool {
     pub enabled: bool,
+    pub mode: ThinkingSignaturePoolMode,
+    /// When true, restrict pool replacement to zero-injection slots (`ctx.persona_preset == Some("zero")`).
+    pub zero_inject_only: bool,
     pub signatures: Arc<[String]>,
-    /// Optional allowlist of VM/slot IDs or Anthropic account IDs. Empty applies to all Anthropic accounts.
+    /// Optional allowlist of VM/slot IDs or Anthropic account IDs. Empty applies to all matching accounts.
     pub account_ids: Arc<[String]>,
 }
 
@@ -180,9 +216,21 @@ impl AnthropicThinkingSignaturePool {
     pub fn new(enabled: bool, signatures: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         Self {
             enabled,
+            mode: ThinkingSignaturePoolMode::Always,
+            zero_inject_only: false,
             signatures: normalize_thinking_signature_entries(signatures),
             account_ids: Arc::from([]),
         }
+    }
+
+    pub fn with_mode(mut self, mode: ThinkingSignaturePoolMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_zero_inject_only(mut self, zero_inject_only: bool) -> Self {
+        self.zero_inject_only = zero_inject_only;
+        self
     }
 
     pub fn with_account_ids(
@@ -195,6 +243,8 @@ impl AnthropicThinkingSignaturePool {
 
     pub fn from_map(src: &Map<String, Value>) -> Self {
         let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
+        let mode = ThinkingSignaturePoolMode::from_str_opt(src.get("mode").and_then(Value::as_str));
+        let zero_inject_only = src.get("zero_inject_only").and_then(Value::as_bool) == Some(true);
         let signatures = src
             .get("signatures")
             .and_then(Value::as_array)
@@ -211,6 +261,8 @@ impl AnthropicThinkingSignaturePool {
             .unwrap_or_default();
         Self {
             enabled,
+            mode,
+            zero_inject_only,
             signatures,
             account_ids,
         }
@@ -231,6 +283,9 @@ impl AnthropicThinkingSignaturePool {
                 if !self.enabled {
                     return false;
                 }
+                if self.zero_inject_only && ctx.persona_preset.as_deref() != Some("zero") {
+                    return false;
+                }
                 if self.account_ids.is_empty() {
                     return true;
                 }
@@ -242,6 +297,39 @@ impl AnthropicThinkingSignaturePool {
             }
         }
     }
+
+    /// Determines whether an individual Anthropic `thinking.signature` block should be replaced
+    /// from the pool on `ctx`.
+    pub fn should_replace_signature(
+        &self,
+        sig: &gateway_ir::VendorSignature,
+        ctx: &SlotContext,
+    ) -> bool {
+        if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
+            return false;
+        }
+        match self.mode {
+            ThinkingSignaturePoolMode::Always => true,
+            ThinkingSignaturePoolMode::Compat => {
+                let target = ctx.account_id.as_str();
+                let resolved_owner = sig
+                    .origin_account_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(compact_str::CompactString::from)
+                    .or_else(|| {
+                        gateway_proto::wire::anthropic::lookup_anthropic_signature_owner(
+                            &sig.raw_signature,
+                        )
+                    });
+                match resolved_owner.as_deref() {
+                    Some(gateway_proto::wire::anthropic::FOREIGN_ANTHROPIC_SIG_OWNER) => true,
+                    Some(owner) if !target.is_empty() => owner != target,
+                    _ => ctx.slot_switched || ctx.session_purified,
+                }
+            }
+        }
+    }
 }
 
 impl Serialize for AnthropicThinkingSignaturePool {
@@ -249,11 +337,17 @@ impl Serialize for AnthropicThinkingSignaturePool {
         #[derive(Serialize)]
         struct Helper<'a> {
             enabled: bool,
+            #[serde(skip_serializing_if = "ThinkingSignaturePoolMode::is_default")]
+            mode: ThinkingSignaturePoolMode,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            zero_inject_only: bool,
             signatures: &'a [String],
             account_ids: &'a [String],
         }
         Helper {
             enabled: self.enabled,
+            mode: self.mode,
+            zero_inject_only: self.zero_inject_only,
             signatures: &self.signatures,
             account_ids: &self.account_ids,
         }
@@ -268,12 +362,19 @@ impl<'de> Deserialize<'de> for AnthropicThinkingSignaturePool {
             #[serde(default)]
             enabled: bool,
             #[serde(default)]
+            mode: ThinkingSignaturePoolMode,
+            #[serde(default)]
+            zero_inject_only: bool,
+            #[serde(default)]
             signatures: Vec<String>,
             #[serde(default)]
             account_ids: Vec<String>,
         }
         let helper = Helper::deserialize(deserializer)?;
-        Ok(Self::new(helper.enabled, helper.signatures).with_account_ids(helper.account_ids))
+        Ok(Self::new(helper.enabled, helper.signatures)
+            .with_mode(helper.mode)
+            .with_zero_inject_only(helper.zero_inject_only)
+            .with_account_ids(helper.account_ids))
     }
 }
 
@@ -464,6 +565,8 @@ impl AnthropicSanitizerConfig {
             "preserve_thinking_signatures": self.preserve_thinking_signatures,
             "preserve_thinking_signatures_on_switch": self.preserve_thinking_signatures_on_switch,
             "thinking_signature_replace_active": self.is_thinking_signature_replace_active(),
+            "thinking_signature_pool_mode": self.thinking_signature_pool.mode.as_str(),
+            "thinking_signature_zero_inject_only": self.thinking_signature_pool.zero_inject_only,
         })
     }
 
@@ -3408,9 +3511,11 @@ impl AnthropicPreSanitizer {
         Self
     }
 
-    /// Replaces every non-empty Anthropic `thinking.signature` in `draft` with a randomly drawn
-    /// signature from `pool`. Never creates thinking blocks, never adds signatures to unsigned
-    /// thinking blocks, never modifies `redacted_thinking`, and ignores foreign-vendor signatures.
+    /// Replaces eligible non-empty Anthropic `thinking.signature` entries in `draft` with a
+    /// randomly drawn signature from `pool` (all entries in `Always` mode; only foreign-account
+    /// or switched-session entries in `Compat` mode). Never creates thinking blocks, never adds
+    /// signatures to unsigned thinking blocks, never modifies `redacted_thinking`, and ignores
+    /// foreign-vendor signatures.
     pub fn replace_thinking_signatures_in_draft(
         draft: &mut AttemptDraft,
         ctx: &SlotContext,
@@ -3428,7 +3533,7 @@ impl AnthropicPreSanitizer {
                     FlatBlock::Thinking {
                         signature: Some(sig),
                         ..
-                    } if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty()
+                    } if pool.should_replace_signature(sig, ctx)
                 )
             })
             .count();
@@ -3448,7 +3553,7 @@ impl AnthropicPreSanitizer {
                     ..
                 } = &mut item.block
                 {
-                    if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                    if pool.should_replace_signature(sig, ctx) {
                         let pick_idx = if pool_len == 1 {
                             0
                         } else {
@@ -3473,7 +3578,7 @@ impl AnthropicPreSanitizer {
                     ..
                 } = &mut item.block
                 {
-                    if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                    if pool.should_replace_signature(sig, ctx) {
                         let mut idx = rng.gen_range(pool_len);
                         while picked.contains(&idx) {
                             idx = rng.gen_range(pool_len);
@@ -3495,7 +3600,7 @@ impl AnthropicPreSanitizer {
                 ..
             } = &mut item.block
             {
-                if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                if pool.should_replace_signature(sig, ctx) {
                     sig.raw_signature = picker.next().to_owned();
                     sig.origin_account_id = target_owner.clone();
                     replaced += 1;
