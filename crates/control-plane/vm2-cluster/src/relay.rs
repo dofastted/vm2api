@@ -183,24 +183,32 @@ impl SocketRelay {
     async fn relay(self: Arc<Self>, local: UnixStream) {
         self.active.fetch_add(1, Ordering::Relaxed);
         let _count = Count(self.active.clone());
-        if let Some(dial) = &self.dial_direct {
-            if let Some(sock) = dial().await {
-                splice(local, sock).await;
-                return;
+        let remote = {
+            let dial = async {
+                if let Some(dial) = &self.dial_direct {
+                    if let Some(sock) = dial().await {
+                        return Some(sock);
+                    }
+                }
+                let conn = (self.conn)()?;
+                let target = (self.remote)().await.ok()?;
+                let opts = UnixOpts {
+                    docker: self.docker,
+                    long: true,
+                    ..Default::default()
+                };
+                connect_unix_socket(&*conn.session, &conn.bridges, &target, opts)
+                    .await
+                    .ok()
+            };
+            tokio::select! {
+                biased;
+                _ = wait_local_disconnect(&local) => None,
+                res = dial => res,
             }
-        }
-        let Some(conn) = (self.conn)() else { return };
-        let Ok(target) = (self.remote)().await else {
-            return;
         };
-        let opts = UnixOpts {
-            docker: self.docker,
-            long: true,
-            ..Default::default()
-        };
-        let Ok(remote) = connect_unix_socket(&*conn.session, &conn.bridges, &target, opts).await
-        else {
-            // A missing remote socket (kernel restarting) reads as a reset, like a local ECONNREFUSED.
+        let Some(remote) = remote else {
+            // Either the local caller already closed its socket or the remote socket is unavailable.
             return;
         };
         splice(local, remote).await;
@@ -229,6 +237,30 @@ struct Count(Arc<AtomicUsize>);
 impl Drop for Count {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Non-destructively check whether the local Unix-socket peer has fully closed its descriptor
+/// (`POLLHUP` / `POLLERR` / `POLLNVAL`) without consuming buffered request bytes from `Recv-Q`
+/// and without tripping on a legitimate `SHUT_WR` half-close (`docker exec` stdin EOF).
+fn local_peer_disconnected(local: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: local.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `local` owns a valid open fd for the duration of this call.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+async fn wait_local_disconnect(local: &UnixStream) {
+    loop {
+        if local_peer_disconnected(local) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -330,5 +362,100 @@ mod tests {
         }
         drop(remote);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_cancels_hung_remote_dial_when_local_client_closes() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-relay-cancel-{}-{}",
+            std::process::id(),
+            vm2_slot::util::random_hex(4).unwrap_or_default()
+        ));
+        let sock_path = dir.join("test.sock");
+        let relay = SocketRelay::new(
+            sock_path.clone(),
+            SocketRelay::fixed_remote("/nonexistent"),
+            Arc::new(|| None),
+            false,
+            Some(Arc::new(|| {
+                Box::pin(async { std::future::pending::<Option<BoxIo>>().await })
+            })),
+        );
+        relay.start().unwrap();
+
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client
+            .write_all(b"GET /info HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        // Wait briefly so accept() enters relay() and increments `active`.
+        for _ in 0..20 {
+            if relay.snapshot().active == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(relay.snapshot().active, 1);
+
+        // Client gives up and closes its socket while remote dial is stuck forever.
+        drop(client);
+        for _ in 0..30 {
+            if relay.snapshot().active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            relay.snapshot().active,
+            0,
+            "hung remote dial must abort once local peer disconnects"
+        );
+
+        relay.stop(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_half_closed_local_request_during_slow_remote_dial() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-relay-halfclose-{}-{}",
+            std::process::id(),
+            vm2_slot::util::random_hex(4).unwrap_or_default()
+        ));
+        let sock_path = dir.join("half.sock");
+        let relay = SocketRelay::new(
+            sock_path.clone(),
+            SocketRelay::fixed_remote("/unused"),
+            Arc::new(|| None),
+            false,
+            Some(Arc::new(|| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let (near, mut far) = tokio::io::duplex(256);
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        far.read_to_end(&mut req).await.unwrap();
+                        assert_eq!(req, b"hello");
+                        far.write_all(b"world").await.unwrap();
+                    });
+                    Some(Box::new(near) as BoxIo)
+                })
+            })),
+        );
+        relay.start().unwrap();
+
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("half-closed request must complete")
+            .unwrap();
+        assert_eq!(resp, b"world");
+
+        relay.stop(true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
