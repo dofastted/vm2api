@@ -97,7 +97,7 @@ def main(root):
     label = lambda s, load: f"{list(NAMES.values())[s]} {load[0]:,}/秒 {load[1]:,} 个密钥"
     side_name = list(SIDES.values())
 
-    out = ["## 每组三轮的中位数", ""]
+    out = ["## 每组各轮的中位数", ""]
     groups = {}
     for s, rate, side, _, r, _ in flat:
         groups.setdefault((s, rate, side), []).append(r)
@@ -115,7 +115,7 @@ def main(root):
         ])
     table(out, ["场景", "版本", "结算提交/秒", "预占提交/秒", "WAL 刷盘/秒", "每笔提交次数",
                 "每批含等连接 中位/p99 ms", "每批笔数", "单笔 中位/p99 ms",
-                "最大积压 总/单密钥（三轮最大）", "整机 CPU", "跟上", "对账"], lines)
+                "最大积压 总/单密钥（各轮最大）", "整机 CPU", "跟上", "对账"], lines)
 
     out += ["## 内存积压和拒绝，每一轮", ""]
     lines = []

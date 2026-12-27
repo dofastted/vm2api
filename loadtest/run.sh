@@ -48,11 +48,14 @@ if grep -q '文件系统：tmpfs' "$OUT/machine.txt"; then echo '数据库在内
 bad=0
 for rate in $rates; do
   for round in $(seq "$ROUNDS"); do
-    # 三轮里每个版本各排一次第一、第二、第三
-    case $((round % 3)) in
+    # 六轮把三个版本的所有先后次序各排一次
+    case $((round % 6)) in
       1) order='before prior after' ;;
-      2) order='prior after before' ;;
-      0) order='after before prior' ;;
+      2) order='after prior before' ;;
+      3) order='prior after before' ;;
+      4) order='before after prior' ;;
+      5) order='after before prior' ;;
+      0) order='prior before after' ;;
     esac
     for version in $order; do
       name="$scenario-$rate-r$round-$version"

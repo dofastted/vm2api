@@ -21,7 +21,7 @@ env:
   PRIOR: '6d97f5ec854b5f4085fb156cd1a30be463afa9f4'
   CHANGE: 'd28a22026d64801f5c32f9537f1c04b13438b865'
   # 每档时长写在 matrix 里。
-  ROUNDS: '3'
+  ROUNDS: '6'
   VERIFY: '0'
   DRAIN_SECS: '120'
 
@@ -84,18 +84,17 @@ jobs:
   load:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          # 验证积压时每个密钥都能轮到扣费，以及其他几档有没有变慢
-          - { scenario: flow, rates: '500', secs: '120', keys: '100' }
-          - { scenario: flow, rates: '1000', secs: '120', keys: '100' }
-          - { scenario: flow, rates: '1000', secs: '120', keys: '1000' }
-          - { scenario: flow, rates: '2000', secs: '120', keys: '3000' }
-          - { scenario: uniform, rates: '10000', secs: '30', keys: '100' }
-          - { scenario: hot, rates: '10000', secs: '30', keys: '100' }
+          # 六档三轮的数据在提交 032096022 的运行里。那次 1,000 笔/秒的 p99 分不清
+          # 是代码还是机器抖动，这里两档各用两台机器、每台六轮再测
+          - { scenario: flow, rates: '1000', secs: '120', keys: '100', machine: 'a' }
+          - { scenario: flow, rates: '1000', secs: '120', keys: '100', machine: 'b' }
+          - { scenario: flow, rates: '1000', secs: '120', keys: '1000', machine: 'a' }
+          - { scenario: flow, rates: '1000', secs: '120', keys: '1000', machine: 'b' }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -119,7 +118,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: result-${{ matrix.scenario }}-${{ matrix.rates }}-k${{ matrix.keys }}
+          name: result-${{ matrix.scenario }}-${{ matrix.rates }}-k${{ matrix.keys }}-${{ matrix.machine }}
           path: out
           retention-days: 90
 
