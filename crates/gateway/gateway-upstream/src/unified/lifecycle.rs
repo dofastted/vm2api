@@ -4,11 +4,11 @@ use super::{
     Arc, AttemptDiagnostics, BillingDelta, Bytes, BytesMut, CanonicalStreamError,
     ClientStreamEncoder, ClientWireOptions, CompactString, DebugResponseCapture, Duration,
     ExtraBillingUsage, FailoverConfig, FlatStreamEvent, FlatUsage, HeaderMap, HeartbeatRequest,
-    InboundEndpointKind, InflightMeta, Instant, LogSink, ParsedInbound, PersonaHideConfig,
-    PriceCatalog, PricingChannelContext, ProtoCacheTtl, RawAttemptTelemetry, RequestAttemptRow,
-    ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink, SseStreamProcessor,
-    TargetChannel, UnifiedPricingInput, UnifiedRequestContext, UsageLogRow, Value,
-    api_key_kind_for_log, apply_persona_hide_to_flat_usage, build_client_stream_encoder,
+    InboundEndpointKind, InflightMeta, Instant, LogSink, ModelFamily, ParsedInbound,
+    PersonaHideConfig, PriceCatalog, PricingChannelContext, ProtoCacheTtl, RawAttemptTelemetry,
+    RequestAttemptRow, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink,
+    SseStreamProcessor, TargetChannel, UnifiedPricingInput, UnifiedRequestContext, UsageLogRow,
+    Value, api_key_kind_for_log, apply_persona_hide_to_flat_usage, build_client_stream_encoder,
     compute_model_mismatch, emit_sideband_observability, extract_image_tool_model_from_inbound,
     extract_inbound_facts, group_id_for_log, mpsc, scheduler_wait_ms, session_id_for_log,
     should_force_sync_flush_for_request, sse_frame_is_substantive_progress,
@@ -268,33 +268,59 @@ fn gemini_budget(eff_cfg: &FailoverConfig, routing_raw: &Value, tokens: u64) -> 
 }
 
 /// Pre-commit deadline for a streaming request whose ingress already keeps the client alive
-/// before the first byte. The 55s silent cap does not apply (the client is not silent), and for
-/// Gemini the first-byte budget is never cut short by `total_retry_deadline_ms`.
+/// before the first byte. The 55s silent cap does not apply (the client is not silent), and
+/// Gemini/OpenAI first-byte budgets are never cut short by `total_retry_deadline_ms`.
 pub fn keepalive_pre_commit_deadline_ms(
     eff_cfg: &FailoverConfig,
     routing_raw: &Value,
     is_gemini: bool,
     raw_body: &[u8],
 ) -> u64 {
-    keepalive_deadline(eff_cfg, routing_raw, is_gemini, || {
+    keepalive_pre_commit_deadline_ms_for_family(
+        eff_cfg,
+        routing_raw,
+        if is_gemini {
+            ModelFamily::Gemini
+        } else {
+            ModelFamily::Claude
+        },
+        raw_body,
+    )
+}
+
+pub fn keepalive_pre_commit_deadline_ms_for_family(
+    eff_cfg: &FailoverConfig,
+    routing_raw: &Value,
+    family: ModelFamily,
+    raw_body: &[u8],
+) -> u64 {
+    keepalive_deadline_for_family(eff_cfg, routing_raw, family, || {
         crate::gemini_timeout_scope::estimate_input_tokens_from_raw(raw_body)
     })
 }
 
-pub(super) fn keepalive_deadline(
+pub(super) fn keepalive_deadline_for_family(
     eff_cfg: &FailoverConfig,
     routing_raw: &Value,
-    is_gemini: bool,
+    family: ModelFamily,
     estimate: impl FnOnce() -> u64,
 ) -> u64 {
     let base = eff_cfg.total_retry_deadline_ms.max(1);
-    if !is_gemini {
-        return base;
+    match family {
+        ModelFamily::Gemini => {
+            let budget = gemini_budget(eff_cfg, routing_raw, estimate())
+                .saturating_add(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
+                .saturating_add(KEEPALIVE_PRE_COMMIT_MARGIN_MS);
+            base.max(budget)
+        }
+        ModelFamily::Openai => {
+            let budget = eff_cfg
+                .first_byte_timeout_ms
+                .saturating_add(KEEPALIVE_PRE_COMMIT_MARGIN_MS);
+            base.max(budget)
+        }
+        ModelFamily::Claude | ModelFamily::Other => base,
     }
-    let budget = gemini_budget(eff_cfg, routing_raw, estimate())
-        .saturating_add(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
-        .saturating_add(KEEPALIVE_PRE_COMMIT_MARGIN_MS);
-    base.max(budget)
 }
 
 /// Pre-first-byte keepalive for a streaming request (Node `createDownstreamKeepalive().armAfter`):
@@ -377,11 +403,16 @@ fn plan_keepalive(
 pub struct UnifiedIngress {
     ctx: UnifiedRequestContext,
     parsed: Option<Result<Arc<ParsedInbound>, super::WireError>>,
+    resolved_vendor: Option<&'static str>,
 }
 
 impl From<UnifiedRequestContext> for UnifiedIngress {
     fn from(ctx: UnifiedRequestContext) -> Self {
-        Self { ctx, parsed: None }
+        Self {
+            ctx,
+            parsed: None,
+            resolved_vendor: None,
+        }
     }
 }
 
@@ -396,12 +427,14 @@ impl UnifiedIngress {
             .get_or_insert_with(|| Self::parse(ctx))
             .as_ref()
             .ok()?;
-        Some(super::request_vendor(
+        let vendor = super::request_vendor(
             &ctx.endpoint_kind,
             &parsed.facts.requested_model,
             &ctx.api_key,
             fleet,
-        ))
+        );
+        self.resolved_vendor = Some(vendor);
+        Some(vendor)
     }
 
     fn parse(ctx: &UnifiedRequestContext) -> Result<Arc<ParsedInbound>, super::WireError> {
@@ -449,14 +482,51 @@ impl UnifiedIngress {
 
     pub fn keepalive_deadline_ms(&mut self, config: &FailoverConfig, routing: &Value) -> u64 {
         // HTTP applies the wider outer deadline until routing determines the model family.
-        keepalive_deadline(config, routing, true, || {
+        // OpenAI/Codex streaming turns with pre-commit keepalive must cover `first_byte_timeout_ms`
+        // rather than clamping to Gemini's adaptive default or `total_retry_deadline_ms`.
+        let allow_openai = match self.resolved_vendor {
+            Some("openai") => true,
+            Some(_) => false,
+            None => {
+                matches!(
+                    self.ctx.endpoint_kind,
+                    InboundEndpointKind::OpenAiResponsesHttp
+                        | InboundEndpointKind::OpenAiResponsesWs
+                        | InboundEndpointKind::OpenAiChatCompletions
+                ) || self
+                    .parsed
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|p| {
+                        super::classify_model_family_for_request(
+                            &self.ctx.endpoint_kind,
+                            &p.facts.requested_model,
+                            &self.ctx.api_key,
+                            None,
+                            routing,
+                        )
+                    })
+                    .is_some_and(|(family, _)| family == ModelFamily::Openai)
+            }
+        };
+        let gemini_dl = keepalive_deadline_for_family(config, routing, ModelFamily::Gemini, || {
             if !crate::gemini_timeout_scope::needs_token_estimate(self.ctx.raw_body.len()) {
                 return 0;
             }
             self.raw_json()
                 .as_deref()
                 .map_or(0, crate::gemini_timeout_scope::estimate_input_tokens)
-        })
+        });
+        if allow_openai {
+            gemini_dl.max(keepalive_deadline_for_family(
+                config,
+                routing,
+                ModelFamily::Openai,
+                || 0,
+            ))
+        } else {
+            gemini_dl
+        }
     }
 
     pub fn into_context(self) -> UnifiedRequestContext {

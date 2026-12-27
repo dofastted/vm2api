@@ -236,7 +236,7 @@ fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_onc
         assert_eq!(policy["session"]["session_queue_timeout_ms"], deadline);
         assert_eq!(
             policy["session"]["session_overflow_policy"],
-            "spill_immediately"
+            "wait_then_spill"
         );
         assert_eq!(doc["health_probe"][name]["realtime_probe"], false);
         assert_eq!(
@@ -835,5 +835,33 @@ async fn codex_media_prices_save_one_at_a_time_and_reach_only_the_openai_gateway
         assert_eq!(err.unwrap_err().status, 400);
     }
     assert_eq!(seen("openai"), want);
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn protective_switches_are_off_until_turned_on_and_reach_the_live_gateway() {
+    let (rt, gateway) = routing_fixture("protective-switches", json!({}));
+    let switches = [
+        ("failover", "account_auto_stop"),
+        ("failover", "refusal_account_cooldown"),
+        ("concurrency", "small_pool_key_cap"),
+    ];
+    let shown = rt.view().await["data"].clone();
+    for (block, field) in switches {
+        assert_eq!(shown[block][field], false, "{block}.{field}");
+        assert_ne!(gateway.0.routing().raw[block][field], true);
+    }
+    for on in [true, false] {
+        for (block, field) in switches {
+            let saved = rt.put(json!({ (block): { (field): on } })).await.unwrap();
+            assert_eq!(saved[block][field], on, "{block}.{field}");
+            assert_eq!(gateway.0.routing().raw[block][field], on);
+            for vendor in vendors::NAMES {
+                let store = &gateway.0;
+                let routing = store.routing_for_vendor(store.routing(), vendor);
+                assert_eq!(routing.raw[block][field], on, "{vendor} {block}.{field}");
+            }
+        }
+    }
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

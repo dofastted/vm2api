@@ -6,14 +6,14 @@
 
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptIdMap, BTreeMap, BTreeSet, Bytes,
-    CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
-    CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
+    CancelledUsageBilling, CanonicalStreamError, ClientOutputLimiter, ClientStreamEncoder,
+    CodexReceipt, CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
     DebugResponseCapture, ErrorClass, ExtraBillingUsage, FailureReport, FlatItem,
     FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiConversationLineageStore,
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
-    GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    NonResumableToolContinuationStore, PersonaHideConfig, PersonaResponseMaskConfig,
+    GenericStreamMaskState, HeaderMap, InboundEndpointKind, Instant, KeepaliveTarget, LeaseGuard,
+    LogSink, NonResumableToolContinuationStore, PersonaHideConfig, PersonaResponseMaskConfig,
     PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry,
     ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink,
     SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome,
@@ -26,8 +26,8 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log,
-    stop_reason_denies_tool_continuation, target_channel_via, valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, session_id_for_log, stop_reason_denies_tool_continuation,
+    target_channel_via, valid_utf8_prefix_len,
 };
 
 fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
@@ -92,6 +92,44 @@ fn mark_gemini_stream_conv_conflicted(
     ) {
         gemini_lineage_store.mark_conv_conflicted(account_id, base_cid, active_cid);
     }
+}
+
+/// The retryable error an OpenAI client gets when the upstream is cut off after the HTTP 200.
+///
+/// Codex CLI reconnects on `response.failed` with either code. Anthropic and Gemini clients get
+/// `None`, a plain EOF: Claude Code retries a dropped stream by itself, but an `error` event makes
+/// it fall back to a non-streaming request, or fail the turn when that fallback is off.
+fn truncated_stream_error(
+    endpoint: &InboundEndpointKind,
+    transport: Option<crate::error::UpstreamTransportKind>,
+) -> Option<CanonicalStreamError> {
+    if !matches!(
+        endpoint.wire_protocol(),
+        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+    ) {
+        return None;
+    }
+    let timed_out = transport.is_some_and(|kind| kind.as_error_class() == ErrorClass::Timeout);
+    let (code, status, message) = if timed_out {
+        (
+            "stream_timeout",
+            504,
+            "Upstream stream timed out mid-response; please retry",
+        )
+    } else {
+        (
+            "server_error",
+            502,
+            "Upstream stream was interrupted mid-response; please retry",
+        )
+    };
+    Some(CanonicalStreamError {
+        code: CompactString::const_new(code),
+        message: message.to_owned(),
+        status,
+        retryable: true,
+        is_context_length_exceeded: false,
+    })
 }
 
 pub(super) struct RawSseStreamTaskArgs {
@@ -1767,8 +1805,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 }
                 Some(Err(err)) => {
                     transport_error = Some(err.kind);
-                    // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
-                    // NEVER fabricate terminal frame!
+                    // Upstream TCP/UDS truncated mid-stream (#22 Rule 6): never fake a completed
+                    // turn. `truncated_stream_error` decides who gets an explicit error instead.
                     truncated = true;
                     break;
                 }
@@ -2018,6 +2056,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 let _ = tx.send(frozen).await;
             }
         }
+        // `saw_error_event` / `stream_error` stay untouched: they describe what the upstream sent.
+        // The encoder drops this if a terminal event already went out.
+        if truncated
+            && !saw_error_event
+            && !limiter_triggered
+            && let Some(err) = truncated_stream_error(&ctx_clone.endpoint_kind, transport_error)
+        {
+            let mut error_bytes = bytes::BytesMut::new();
+            let _ = encoder.encode(FlatStreamEvent::Error(err), &mut error_bytes);
+            if !error_bytes.is_empty() {
+                let frozen = error_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_mut() {
+                    tap.push_bytes(&frozen);
+                }
+                let _ = tx.send(frozen).await;
+            }
+        }
         GeminiTurnLogAction::Normal
     } else {
         let plan = evaluate_gemini_tool_continuation(
@@ -2220,14 +2275,17 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .with_codex_account_model_unsupported(target_channel)
                 .to_failure_report(exit_id)
         } else {
-            let mut report = decoded_stream_failure(
-                is_codex_responses_stream(
-                    target_channel,
-                    &ctx_clone.endpoint_kind,
-                    &ctx_clone.headers,
-                ),
+            let is_codex = is_codex_responses_stream(
+                target_channel,
+                &ctx_clone.endpoint_kind,
+                &ctx_clone.headers,
+            );
+            let mut report = decoded_stream_failure_with_node_window(
+                is_codex,
+                lease_guard.node_key().map(|k| k.as_str()),
                 transport_error,
                 stream_error_code.as_deref(),
+                log_engine.now_ms(),
             );
             report.quota_headers = quota_hdrs;
             report.exit_id = exit_id;
@@ -2240,6 +2298,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         };
         let _ = lease_guard.release_failure(outcome, failure, None);
     } else {
+        if let Some(nk) = lease_guard.node_key() {
+            clear_codex_stream_drop_window(nk.as_str());
+        }
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
             decoder.last_message_id(),
@@ -2460,6 +2521,87 @@ fn classify_committed_gemini_stream_failure(
     }
 }
 
+const CODEX_STREAM_DROP_WINDOW_MS: u64 = 5 * 60_000;
+const CODEX_STREAM_DROP_THRESHOLD: usize = 3;
+const CODEX_STREAM_DROP_COOLDOWN_SEC: u64 = 15;
+const CODEX_STREAM_DROP_MAX_NODES: usize = 4_096;
+
+#[derive(Default)]
+struct CodexStreamDropTracker {
+    hits: std::collections::HashMap<CompactString, std::collections::VecDeque<u64>>,
+}
+
+impl CodexStreamDropTracker {
+    fn record_drop(&mut self, node_key: &str, now_ms: u64) -> usize {
+        let key = node_key.trim();
+        if key.is_empty() {
+            return 1;
+        }
+        let cutoff = now_ms.saturating_sub(CODEX_STREAM_DROP_WINDOW_MS);
+        if !self.hits.contains_key(key) && self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
+            self.hits.retain(|_, q| {
+                while q.front().is_some_and(|&ts| ts <= cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if self.hits.len() >= CODEX_STREAM_DROP_MAX_NODES {
+                if let Some(oldest) = self
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.hits.remove(&oldest);
+                }
+            }
+        }
+        let q = self.hits.entry(CompactString::from(key)).or_default();
+        while q.front().is_some_and(|&ts| ts <= cutoff) {
+            q.pop_front();
+        }
+        q.push_back(now_ms);
+        q.len()
+    }
+
+    fn clear(&mut self, node_key: &str) {
+        self.hits.remove(node_key.trim());
+    }
+}
+
+static CODEX_STREAM_DROP_TRACKER: std::sync::LazyLock<parking_lot::Mutex<CodexStreamDropTracker>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(CodexStreamDropTracker::default()));
+
+fn clear_codex_stream_drop_window(node_key: &str) {
+    CODEX_STREAM_DROP_TRACKER.lock().clear(node_key);
+}
+
+fn decoded_stream_failure_with_node_window(
+    codex: bool,
+    node_key: Option<&str>,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+    now_ms: u64,
+) -> FailureReport {
+    let mut report = decoded_stream_failure(codex, transport, event_code);
+    if codex
+        && report.http_status == 200
+        && matches!(
+            report.error_class,
+            ErrorClass::RequestProtocol | ErrorClass::Transport
+        )
+        && let Some(nk) = node_key.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let drop_count = CODEX_STREAM_DROP_TRACKER.lock().record_drop(nk, now_ms);
+        if drop_count >= CODEX_STREAM_DROP_THRESHOLD {
+            report.error_class = ErrorClass::Transport;
+            report.retry_after_sec = Some(CODEX_STREAM_DROP_COOLDOWN_SEC);
+            report.error_signature = Some("codex_repeated_midstream_drop".to_owned());
+        }
+    }
+    report
+}
+
 // A committed Codex stream can end without a terminal frame. A lost stream
 // alone is not evidence that the entire account returned HTTP 502.
 fn decoded_stream_failure(
@@ -2504,6 +2646,34 @@ fn decoded_stream_failure(
 mod decoded_failure_tests {
     use super::*;
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset};
+
+    #[test]
+    fn truncation_error_is_openai_only_and_names_the_timeout() {
+        use super::super::InboundEndpointKind::*;
+        for endpoint in [
+            OpenAiResponsesHttp,
+            OpenAiResponsesWs,
+            OpenAiChatCompletions,
+        ] {
+            for (transport, code, status) in [
+                (Some(IdleTimeout), "stream_timeout", 504),
+                (Some(StreamReset), "server_error", 502),
+                (None, "server_error", 502),
+            ] {
+                let err = truncated_stream_error(&endpoint, transport).unwrap();
+                assert_eq!((err.code.as_str(), err.status), (code, status));
+                assert!(err.retryable);
+            }
+        }
+        let gemini = Gemini {
+            path_and_query: String::new(),
+        };
+        for endpoint in [AnthropicMessages, gemini] {
+            assert_eq!(truncated_stream_error(&endpoint, Some(IdleTimeout)), None);
+            assert_eq!(truncated_stream_error(&endpoint, None), None);
+        }
+    }
+
     #[test]
     fn only_codex_clients_on_managed_responses_streams_opt_in() {
         use super::super::{InboundEndpointKind::*, WireProtocol};
@@ -2589,6 +2759,38 @@ mod decoded_failure_tests {
             assert_eq!(report.retry_after_sec, None);
         }
         assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
+
+    #[test]
+    fn codex_repeated_midstream_eof_escalates_to_short_cooldown_and_clears_on_ok() {
+        let nk = "codex_vm:midstream_drop_test_1";
+        clear_codex_stream_drop_window(nk);
+
+        for i in 0..2u64 {
+            let r = decoded_stream_failure_with_node_window(
+                true,
+                Some(nk),
+                None,
+                None,
+                100_000 + i * 1_000,
+            );
+            assert_eq!(r.error_class, ErrorClass::RequestProtocol);
+            assert_eq!(r.retry_after_sec, Some(0));
+        }
+
+        let r3 = decoded_stream_failure_with_node_window(true, Some(nk), None, None, 102_000);
+        assert_eq!(r3.error_class, ErrorClass::Transport);
+        assert_eq!(r3.retry_after_sec, Some(CODEX_STREAM_DROP_COOLDOWN_SEC));
+        assert_eq!(
+            r3.error_signature.as_deref(),
+            Some("codex_repeated_midstream_drop")
+        );
+
+        clear_codex_stream_drop_window(nk);
+        let r_after = decoded_stream_failure_with_node_window(true, Some(nk), None, None, 103_000);
+        assert_eq!(r_after.error_class, ErrorClass::RequestProtocol);
+        assert_eq!(r_after.retry_after_sec, Some(0));
+        clear_codex_stream_drop_window(nk);
     }
 
     #[test]

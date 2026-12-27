@@ -854,7 +854,7 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             Ok((rows, cfg)) => {
                 let now = vm2_jscompat::time::now_millis() as i64;
                 let mut ctl = self.plane.proxies.ctl.lock().await;
-                ctl.pool = vm2_slot::proxy_pool::Pool::load(&rows, cfg.as_ref(), now);
+                ctl.reload_rows(&rows, cfg.as_ref(), now);
             }
             Err(e) => tracing::warn!(error = %e, "[backup-restore] proxy pool reload failed"),
         }

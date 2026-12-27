@@ -196,17 +196,10 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .then(timeout_sink_ord)
                     .then(seat_avail_ord)
                     .then_with(|| {
-                        if sa.has_free_seat() {
-                            sa.weighted_seat_load_score(a.sub_weight)
-                                .cmp(&sb.weighted_seat_load_score(b.sub_weight))
-                        } else {
-                            // All seats occupied: keep active in-flight balanced first, then evict
-                            // the globally oldest idle held seat (LRU).
-                            sa.weighted_load_score(a.sub_weight)
-                                .cmp(&sb.weighted_load_score(b.sub_weight))
-                                .then(lru_idle_ord)
-                        }
+                        sa.weighted_load_score(a.sub_weight)
+                            .cmp(&sb.weighted_load_score(b.sub_weight))
                     })
+                    .then(lru_idle_ord)
                     .then_with(|| soonest_reset_tiebreak(sa, sb))
                     .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
                     .then_with(|| a.member_order.cmp(&b.member_order))
@@ -328,12 +321,7 @@ pub fn eligible_swrr_prefix_len(
     {
         return 1;
     }
-    let load_score = |c: &AdmittedCandidate<'_>| match strategy {
-        IntraTierStrategy::Balanced | IntraTierStrategy::LeastInflightSwrr => {
-            c.metrics.weighted_seat_load_score(c.sub_weight)
-        }
-        _ => c.metrics.weighted_load_score(c.sub_weight),
-    };
+    let load_score = |c: &AdmittedCandidate<'_>| c.metrics.weighted_load_score(c.sub_weight);
     let first_wload = load_score(first);
     let first_sunk = first.metrics.sink_seq > 0;
     let first_occ =
@@ -361,6 +349,29 @@ pub fn eligible_swrr_prefix_len(
     len
 }
 
+/// Compute the median SWRR credit among peers already tracked in `round.currents`.
+/// Returns `0` on cold start (when no peer has an entry yet). Seeding newly added nodes to the
+/// existing peer median prevents a newly joined account from starting at `0` while active peers
+/// hold negative credits from sticky compensation, which would otherwise funnel all new sessions
+/// onto the newcomer until its credit catches up.
+fn peer_swrr_baseline<'a>(round: &SwrrRound, peer_keys: impl Iterator<Item = &'a NodeKey>) -> i64 {
+    let mut existing: Vec<i64> = peer_keys
+        .filter_map(|k| round.currents.get(k).copied())
+        .collect();
+    if existing.is_empty() {
+        return 0;
+    }
+    existing.sort_unstable();
+    let mid = existing.len() / 2;
+    if existing.len() % 2 == 1 {
+        existing[mid]
+    } else {
+        let a = existing[mid - 1];
+        let b = existing[mid];
+        a + (b - a) / 2
+    }
+}
+
 /// Read-only SWRR sort of the eligible prefix (zero state mutation; highest SWRR score first,
 /// breaking ties by original deterministic order).
 fn sort_swrr_prefix(
@@ -381,6 +392,10 @@ fn sort_swrr_prefix(
 
     let guard = swrr_states.get(&key);
     let round_opt = guard.as_ref().map(|entry| entry.lock());
+    let baseline = round_opt
+        .as_ref()
+        .map(|r| peer_swrr_baseline(r, prefix.iter().map(|c| &c.node_key)))
+        .unwrap_or(0);
 
     let mut scored: Vec<(usize, i64)> = prefix
         .iter()
@@ -389,7 +404,7 @@ fn sort_swrr_prefix(
             let cur = round_opt
                 .as_ref()
                 .and_then(|r| r.currents.get(&cand.node_key).copied())
-                .unwrap_or(0);
+                .unwrap_or(baseline);
             let eff_w = cand.sub_weight.max(1) as i64;
             (idx, cur.saturating_add(eff_w))
         })
@@ -453,19 +468,38 @@ pub fn commit_swrr_pick(
     };
 
     let apply = |round: &mut SwrrRound| {
+        let baseline = peer_swrr_baseline(
+            round,
+            all_admitted
+                .iter()
+                .filter(|cand| {
+                    let is_picked = cand.node_key == picked.node_key;
+                    role_ordinal(cand.member_role) == role_ord
+                        && cand.effective_weight_tier == tier
+                        && (is_picked
+                            || (cand.restricted_band == 0 && cand.metrics.has_free_slot()))
+                })
+                .map(|cand| &cand.node_key),
+        );
         for cand in all_admitted {
             let is_picked = cand.node_key == picked.node_key;
             if role_ordinal(cand.member_role) == role_ord
                 && cand.effective_weight_tier == tier
                 && (is_picked || (cand.restricted_band == 0 && cand.metrics.has_free_slot()))
             {
-                let cur = round.currents.entry(cand.node_key.clone()).or_insert(0);
+                let cur = round
+                    .currents
+                    .entry(cand.node_key.clone())
+                    .or_insert(baseline);
                 *cur = cur
                     .saturating_add(cand.sub_weight.max(1) as i64)
                     .clamp(-max_credit, max_credit);
             }
         }
-        let picked_cur = round.currents.entry(picked.node_key.clone()).or_insert(0);
+        let picked_cur = round
+            .currents
+            .entry(picked.node_key.clone())
+            .or_insert(baseline);
         *picked_cur = picked_cur
             .saturating_sub(total_weight)
             .clamp(-max_credit, max_credit);
@@ -543,7 +577,22 @@ pub fn compensate_swrr_for_sticky(
         // upper clamp compresses picked and unpicked peers into the same ceiling value. Debiting
         // `kept` alone preserves exact relative SWRR ordering across all peers while still biasing
         // fresh sessions away from `kept` in proportion to peer weights.
-        let kept_cur = round.currents.entry(kept.node_key.clone()).or_insert(0);
+        let baseline = peer_swrr_baseline(
+            round,
+            all_admitted
+                .iter()
+                .filter(|c| {
+                    let is_kept = c.node_key == kept.node_key;
+                    role_ordinal(c.member_role) == role_ord
+                        && c.effective_weight_tier == tier
+                        && (is_kept || (c.restricted_band == 0 && c.metrics.has_free_slot()))
+                })
+                .map(|c| &c.node_key),
+        );
+        let kept_cur = round
+            .currents
+            .entry(kept.node_key.clone())
+            .or_insert(baseline);
         *kept_cur = kept_cur.saturating_sub(net_debit).max(min_credit);
     };
 

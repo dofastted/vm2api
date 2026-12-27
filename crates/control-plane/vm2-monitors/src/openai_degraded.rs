@@ -1754,6 +1754,12 @@ impl OpenAiDegradedMonitor {
                             &proxies,
                             &st_rec.tried_proxies,
                         ) {
+                            // Tried even when the switch fails, so the next round picks another.
+                            st_rec.tried_proxies.push(nxt_snap.id.clone());
+                            if st_rec.tried_proxies.len() > MAX_TRIED_PROXIES {
+                                let drop_n = st_rec.tried_proxies.len() - MAX_TRIED_PROXIES;
+                                st_rec.tried_proxies.drain(..drop_n);
+                            }
                             match self
                                 .world
                                 .switch_proxy(
@@ -1765,11 +1771,6 @@ impl OpenAiDegradedMonitor {
                             {
                                 Ok(()) => {
                                     st_rec.consecutive_degraded = 0;
-                                    st_rec.tried_proxies.push(nxt_snap.id.clone());
-                                    if st_rec.tried_proxies.len() > MAX_TRIED_PROXIES {
-                                        let drop_n = st_rec.tried_proxies.len() - MAX_TRIED_PROXIES;
-                                        st_rec.tried_proxies.drain(..drop_n);
-                                    }
                                     let to_host = vm2_slot::socks::socks_endpoint(
                                         &nxt_snap.host,
                                         &f64::from(nxt_snap.port).into(),
@@ -2254,6 +2255,8 @@ mod tests {
         )>,
         level_calls: Vec<(String, Option<u8>)>,
         switch_calls: Vec<(String, Option<String>, String)>,
+        /// Proxies that refuse every switch.
+        refusing_proxies: Vec<String>,
         quota_refresh_calls: Vec<String>,
         restrict_calls: Vec<(String, bool, Option<String>)>,
         changes: usize,
@@ -2353,6 +2356,9 @@ mod tests {
                 old_proxy_id.map(str::to_owned),
                 new_proxy_id.to_owned(),
             ));
+            if st.refusing_proxies.iter().any(|id| id == new_proxy_id) {
+                return Box::pin(async { Err("bind_limit".to_owned()) });
+            }
             if let Some(s) = st.slots.iter_mut().find(|s| s.id == vm_id) {
                 s.proxy_id = Some(new_proxy_id.to_owned());
             }
@@ -3508,6 +3514,41 @@ mod tests {
                 assert!(st.switch_calls.is_empty());
                 assert_eq!(st.slots[0].proxy_id.as_deref(), Some("px-old"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_moves_on_to_the_next_proxy() {
+        let node = |id: &str, host: &str| ProxyCandidate {
+            id: id.into(),
+            host: host.into(),
+            port: 1080,
+            bind_limit: 5,
+            ..Default::default()
+        };
+        let mut on_old_exit = slot("vm-x", "running");
+        on_old_exit.proxy_id = Some("px-old".into());
+        let refused = json!({ "ok": false, "status": 400, "duration_ms": 9, "error": { "message": "Audio input is not supported by this model." } });
+        let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(enabled_plugin()),
+            slots: vec![on_old_exit],
+            proxies: vec![node("px-full", "192.0.2.1"), node("px-free", "192.0.2.2")],
+            refusing_proxies: vec!["px-full".into()],
+            slot_states: HashMap::from([("vm-x".to_owned(), state("vm-x", "normal", false, 2))]),
+            probe_replies: HashMap::from([(
+                "vm-x".to_owned(),
+                VecDeque::from([refused.clone(), refused]),
+            )]),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        for (exit, action) in [("px-old", "SWAP_ERR"), ("px-free", "SWAPPED")] {
+            let _ = mon.run_now(Some("vm-x")).await.unwrap();
+            let st = world.st.lock();
+            assert_eq!(st.slots[0].proxy_id.as_deref(), Some(exit));
+            let last = st.slot_states["vm-x"].last_action.as_deref().unwrap();
+            assert!(last.starts_with(action), "{last}");
         }
     }
 

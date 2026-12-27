@@ -1636,6 +1636,92 @@ pub(super) fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_opena
     assert!(tools[1].get("strict").is_none());
 }
 
+#[test]
+fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "claude-opus-5-5".to_owned();
+    req.items.push(FlatItem::user_text(0, "review code"));
+
+    // 1. Versioned server tool carrying non-Anthropic `model: "group/ds-km"` & extra fields
+    let mut fetch = gateway_ir::FlatToolDef::function("web_fetch", None, Value::Null);
+    fetch.server_tool_type = Some(CompactString::const_new("web_fetch_20250910"));
+    fetch.raw_server_spec = Some(json!({
+        "type": "web_fetch_20250910",
+        "name": "web_fetch",
+        "model": "group/ds-km",
+        "vendor_ext": "drop_me",
+        "max_uses": 3
+    }));
+    req.tools.push(fetch);
+
+    // 2. Valid advisor tool carrying unknown extension flag `extra_flag` (stripped by allowlist)
+    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
+    adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_ok.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "claude-opus-4-6",
+        "max_uses": 1,
+        "extra_flag": true
+    }));
+    req.tools.push(adv_ok);
+
+    // 3. Regular function tool carrying `model` in raw_server_spec
+    let mut fn_tool = gateway_ir::FlatToolDef::function(
+        "Read",
+        Some("read file".to_owned()),
+        json!({"type": "object"}),
+    );
+    fn_tool.raw_server_spec = Some(json!({
+        "name": "Read",
+        "model": "group/ds-km",
+        "allowed_callers": ["direct"]
+    }));
+    req.tools.push(fn_tool);
+
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-wl");
+    let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+    let tools = outbound.payload.tools.expect("tools present");
+    assert_eq!(tools.len(), 3);
+
+    assert_eq!(tools[0]["type"], "web_fetch_20250910");
+    assert_eq!(tools[0]["max_uses"], 3);
+    assert!(tools[0].get("model").is_none());
+    assert!(tools[0].get("vendor_ext").is_none());
+
+    assert_eq!(tools[1]["type"], "advisor_20260301");
+    assert_eq!(tools[1]["model"], "claude-opus-4-6");
+    assert!(tools[1].get("extra_flag").is_none());
+
+    assert_eq!(tools[2]["name"], "Read");
+    assert_eq!(tools[2]["allowed_callers"], json!(["direct"]));
+    assert!(tools[2].get("model").is_none());
+
+    // 4. Advisor tool carrying bogus third-party model is rejected locally with InvalidDraft.
+    let mut bad_adv_req = NormalizedFlatRequest::default();
+    bad_adv_req.facts.requested_model = "claude-opus-5-5".to_owned();
+    bad_adv_req
+        .items
+        .push(FlatItem::user_text(0, "review code"));
+    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
+    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_bad.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km",
+        "max_uses": 2,
+        "extra_flag": true
+    }));
+    bad_adv_req.tools.push(adv_bad);
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_adv_req)), &ctx)
+            .is_err(),
+        "advisor with non-Claude router model must be rejected locally"
+    );
+}
+
 pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_root_schema_unions()
 {
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-dirty");
@@ -1733,7 +1819,10 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
         .unwrap();
     let tools = out.payload.tools.as_ref().unwrap();
     assert_eq!(tools.len(), 3);
-    assert!(tools[0].get("model").is_none(), "non-advisor model stripped");
+    assert!(
+        tools[0].get("model").is_none(),
+        "non-advisor model stripped"
+    );
     assert_eq!(tools[1]["type"], "advisor_20260301");
     assert_eq!(tools[1]["model"], "claude-opus-5-5");
     assert_eq!(tools[1]["max_uses"], 3);
@@ -1752,7 +1841,9 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
     // Defense-in-depth server_tool_use.id normalized consistently across use + result.
     let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     let norm_id = asst_blocks[0]["id"].as_str().unwrap();
-    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(norm_id));
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(
+        norm_id
+    ));
     assert_eq!(asst_blocks[1]["tool_use_id"], norm_id);
 
     // 2. Reject invalid advisor definitions locally with InvalidDraft (never reach upstream).
@@ -1847,7 +1938,7 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
         "duplicate advisor tools must be rejected locally"
     );
 
-    // 4. Reject top-level `oneOf` with non-object branches even when root `"type": "object"` is set.
+    // 5. Reject top-level `oneOf` with non-object branches even when root `"type": "object"` is set.
     let mut bad_union = NormalizedFlatRequest::default();
     bad_union.facts.requested_model = "claude-sonnet-5-5".to_owned();
     bad_union.items.push(FlatItem::user_text(0, "hi"));

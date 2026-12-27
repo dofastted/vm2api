@@ -81,8 +81,10 @@ pub(super) fn serialize_inline_tool_op(
             );
             obj.insert("tool_name".to_owned(), Value::String(tool_name.clone()));
             if let Some(Value::Object(extra)) = payload {
-                for (k, v) in extra {
-                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                for &key in ANTHROPIC_TOOL_REFERENCE_KEEP {
+                    if let Some(v) = extra.get(key) {
+                        obj.entry(key.to_owned()).or_insert_with(|| v.clone());
+                    }
                 }
             }
             Some(Value::Object(obj))
@@ -762,15 +764,6 @@ pub(super) fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
-    "input_schema",
-    "description",
-    "parameters",
-    "function",
-    "strict",
-    "model",
-];
-
 const ANTHROPIC_ADVISOR_TOOL_KEEP: &[&str] = &[
     "type",
     "name",
@@ -780,6 +773,7 @@ const ANTHROPIC_ADVISOR_TOOL_KEEP: &[&str] = &[
     "max_tokens",
     "caching",
     "cache_control",
+    "allowed_callers",
 ];
 
 const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
@@ -792,6 +786,87 @@ const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "cache_control",
     "defer_loading",
 ];
+
+const ANTHROPIC_TOOL_REFERENCE_KEEP: &[&str] = &[
+    "type",
+    "tool_name",
+    "name",
+    "cache_control",
+    "defer_loading",
+];
+
+const ANTHROPIC_FUNCTION_TOOL_KEEP: &[&str] = &[
+    "type",
+    "name",
+    "description",
+    "input_schema",
+    "strict",
+    "defer_loading",
+    "eager_input_streaming",
+    "cache_control",
+    "allowed_callers",
+    "input_examples",
+];
+
+fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
+    if srv_ty.starts_with("web_fetch_") {
+        &[
+            "type",
+            "name",
+            "allowed_domains",
+            "blocked_domains",
+            "citations",
+            "max_content_tokens",
+            "max_uses",
+            "cache_control",
+            "defer_loading",
+        ]
+    } else if srv_ty.starts_with("computer_") {
+        &[
+            "type",
+            "name",
+            "display_width_px",
+            "display_height_px",
+            "display_number",
+            "enable_zoom",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    } else if srv_ty.starts_with("text_editor_") {
+        &[
+            "type",
+            "name",
+            "max_characters",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    } else {
+        &[
+            "type",
+            "name",
+            "max_uses",
+            "allowed_domains",
+            "blocked_domains",
+            "user_location",
+            "citations",
+            "max_content_tokens",
+            "max_characters",
+            "display_width_px",
+            "display_height_px",
+            "display_number",
+            "enable_zoom",
+            "caching",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    }
+}
 
 fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
     let bytes = ty.as_bytes();
@@ -910,11 +985,15 @@ fn validate_and_sanitize_advisor_object(
 }
 
 /// Sanitizes an inline `tool_addition` definition payload before wire serialization:
-/// strips proxy router `model` fields on non-advisor tools, normalizes `input_schema` (scrubbing
-/// top-level `oneOf`/`allOf`/`anyOf`), and allowlists/validates inline `advisor_*` definitions.
+/// allowlists Anthropic keys per tool kind (stripping proxy router `model` and unknown extension
+/// fields), normalizes `input_schema` (scrubbing top-level `oneOf`/`allOf`/`anyOf`), and
+/// allowlists/validates inline `advisor_*` definitions.
 /// Returns `false` when the inline definition is irreparably invalid and must be dropped.
 pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool {
     if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+        if let Some(obj) = def.as_object_mut() {
+            obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        }
         return true;
     }
     let target = if def.get("definition").is_some_and(Value::is_object) {
@@ -932,6 +1011,10 @@ pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
+    if raw_ty == "tool_reference" {
+        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        return true;
+    }
     if raw_ty == "advisor" || raw_ty.starts_with("advisor_") {
         if !is_versioned_anthropic_server_tool_type(&raw_ty) {
             return false;
@@ -954,15 +1037,17 @@ pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool
     // Non-advisor inline tools (custom or server) must never carry proxy `model` fields.
     obj.remove("model");
 
-    if is_versioned_anthropic_server_tool_type(&raw_ty)
-        || is_anthropic_compatible_web_search_type(&raw_ty)
-    {
-        for &drop_key in ANTHROPIC_SERVER_TOOL_DROP {
-            obj.remove(drop_key);
-        }
+    if is_versioned_anthropic_server_tool_type(&raw_ty) {
+        let allow = anthropic_server_tool_allowlist(&raw_ty);
+        obj.retain(|k, _| allow.contains(&k.as_str()));
+        return true;
+    }
+    if is_anthropic_compatible_web_search_type(&raw_ty) {
+        obj.retain(|k, _| ANTHROPIC_WEB_SEARCH_KEEP.contains(&k.as_str()));
         return true;
     }
 
+    obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
     if let Some(schema) = obj.get("input_schema").cloned() {
         let name = obj
             .get("name")
@@ -1066,8 +1151,20 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
         return Ok(());
     }
 
+    let allow = anthropic_server_tool_allowlist(srv_ty);
     let mut obj = match &tool.raw_server_spec {
-        Some(Value::Object(raw)) => raw.clone(),
+        Some(Value::Object(raw)) => {
+            let mut filtered = Map::new();
+            for &key in allow {
+                if rejected_tool_fields.contains(key) {
+                    continue;
+                }
+                if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+                    filtered.insert(key.to_owned(), v.clone());
+                }
+            }
+            filtered
+        }
         _ => {
             let mut m = Map::new();
             m.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
@@ -1080,11 +1177,8 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
             m
         }
     };
-    for &drop_key in ANTHROPIC_SERVER_TOOL_DROP {
-        obj.remove(drop_key);
-    }
-    for &rf in rejected_tool_fields {
-        obj.remove(rf);
+    if !obj.contains_key("type") {
+        obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
     }
     out.push(Value::Object(obj));
     Ok(())

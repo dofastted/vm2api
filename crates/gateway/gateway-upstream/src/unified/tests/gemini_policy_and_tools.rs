@@ -3575,6 +3575,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
+    // 2b') genv-a used up the budget: genv-b is not asked, gets no failure and keeps no lease,
+    //      and the client gets genv-a's own error.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let now = Instant::now();
+        let out = runner
+            .execute_unified_with_options(
+                make_gem_req("req-fb-budget", "sess-fb-budget", true),
+                Some(now - Duration::from_secs(41)),
+                Some(now + Duration::from_secs(14)),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("no time is left for genv-b: {:?}", hits.lock().unwrap());
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
+        let asked = hits.lock().unwrap().clone();
+        assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
+        // A late `/cancel` for the stream section 2b dropped may still arrive here.
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.contains("/genv-b") && p.ends_with("/messages")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            engine.node_health_snapshot("gemini_env:genv-b"),
+            (0, 0, false, 0)
+        );
+        let ban = engine.transient_ban_snapshot("gemini_env:genv-b");
+        assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
+        let rows = attempts.lock().unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|a| a.error_code.as_deref() == Some("first_byte_timeout"))
+        );
+    }
+
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
     //     503 pool / quota error, and the account stays healthy.
     {

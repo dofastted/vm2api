@@ -778,6 +778,21 @@ pub fn resolve_gate_entry<'a>(
     slot_account_uuid: Option<&str>,
     by_account: &'a [(String, SnapEntry)],
 ) -> (Option<&'a Value>, Option<&'a Value>) {
+    let key = crate::claude::resolve_account_session_key(raw);
+    if let Some((uuid, org)) = vm2_sched_helpers::claude::scoped_identity(&key) {
+        let find = |id: &str| by_account.iter().rev().find(|(k, _)| k == id);
+        let entry = find(&key).or_else(|| {
+            find(uuid).filter(|(_, e)| {
+                e.account
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|row| vm2_sched_helpers::claude::legacy_matches(row, org, vm_id))
+            })
+        });
+        return entry.map_or((None, None), |(_, e)| {
+            (e.account.as_ref(), e.state.as_ref())
+        });
+    }
     let account_id = slot_account_uuid
         .filter(|s| !s.is_empty())
         .map(str::to_owned)

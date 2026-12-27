@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use gateway_store::GatewayStore;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
-    HealthCredentialReplacedRequest, HealthObserveRequest, LiveNodeSnapshot, NodeKey,
+    HealthCredentialReplacedRequest, HealthObserveRequest, LiveNodeSnapshot, NodeKey, UnrestRequest,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -739,6 +739,7 @@ impl SchedulerView for DispatchSchedulerView {
 /// and the process's `LifecycleTracker`.
 pub struct GeminiSlotSync {
     pub store: vm2_store::Store,
+    pub engine: Arc<SchedulerEngine>,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
     pub owners: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
 }
@@ -913,6 +914,30 @@ impl GeminiSlotSync {
 }
 
 impl SlotSync for GeminiSlotSync {
+    fn manual_enabled<'a>(&'a self, env_id: &'a str) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match self
+                .store
+                .remediation()
+                .finish_manual_enable("gemini_env", env_id, None)
+                .await
+            {
+                Ok(c) => {
+                    if c.publish(self.store.cache().as_ref()) {
+                        self.engine.unrest(UnrestRequest {
+                            node_key: NodeKey::from(format!("gemini_env:{env_id}")),
+                            clear_ban: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(env_id, error = %e, "manual enable was not recorded")
+                }
+            }
+        })
+    }
+
     fn sync_for_read(&self, envs: &[Value], _full_list: bool) -> bool {
         let store = self.store.clone();
         let mut to_ensure: Vec<EnsureRow> = Vec::new();
@@ -1156,7 +1181,13 @@ impl SlotSync for GeminiSlotSync {
             "markSlotInactive" => {
                 let store = self.store.clone();
                 tokio::spawn(async move {
-                    let _ = store.slot_identities().mark_inactive(&slot_id, None).await;
+                    if let Err(e) = store.slot_identities().mark_inactive(&slot_id, None).await {
+                        tracing::warn!(
+                            slot_id = %slot_id,
+                            error = %e,
+                            "[gemini] mark_inactive failed"
+                        );
+                    }
                 });
             }
             _ => {
@@ -1260,10 +1291,11 @@ impl EnvCatalog for GeminiEnvCatalog {
                 .map(|c| c.public_id)
                 .collect()
         });
-        // Blocked upstream ids are dropped by the collapse itself.
+        // Blocked upstream ids are dropped by the collapse itself. An empty list is no probe result.
         let probed = env
             .get("call_models")
             .and_then(Value::as_array)
+            .filter(|list| !list.is_empty())
             .map_or(raw_models, |_| extract("call_models"));
         let testable =
             vm2_catalog::gemini_policy::catalog::collapse_antigravity_models(&probed, &idx)
@@ -1305,8 +1337,21 @@ impl PoolMembership for GeminiPoolMembership {
         let store = self.0.clone();
         let id = env_id.to_owned();
         tokio::spawn(async move {
-            let _ = store.vm_pools().remove_vm(&id).await;
-            let _ = store.vm_pools().remove_vm(&format!("gemini:{id}")).await;
+            if let Err(e) = store.vm_pools().remove_vm(&id).await {
+                tracing::warn!(
+                    env_id = %id,
+                    error = %e,
+                    "[gemini] vm_pools.remove_vm failed"
+                );
+            }
+            let prefixed = format!("gemini:{id}");
+            if let Err(e) = store.vm_pools().remove_vm(&prefixed).await {
+                tracing::warn!(
+                    env_id = %prefixed,
+                    error = %e,
+                    "[gemini] vm_pools.remove_vm failed"
+                );
+            }
         });
     }
 }
@@ -1850,6 +1895,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     });
     deps.slot_sync = Arc::new(GeminiSlotSync {
         store: i.store.clone(),
+        engine: Arc::clone(&i.engine),
         tracker: Arc::clone(&i.slots.tracker),
         owners: Arc::clone(&owners_cache),
     });
@@ -2236,6 +2282,283 @@ mod tests {
         let mut deps = GeminiPanelDeps::new(host, Arc::new(StubMaintenance));
         deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         Arc::new(GeminiPanel::new(deps))
+    }
+
+    /// One environment whose `auth_state` follows `disable` / `enable`.
+    struct StoppableHost(parking_lot::Mutex<&'static str>);
+
+    #[async_trait]
+    impl HostApi for StoppableHost {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            match op {
+                "disable" => *self.0.lock() = "disabled",
+                "enable" => *self.0.lock() = "authorized",
+                _ => {}
+            }
+            Ok(json!({ "environments": [{ "id": "g1", "auth_state": *self.0.lock() }] }))
+        }
+    }
+
+    /// Needs `VM2API_TEST_PG_URL`.
+    #[tokio::test]
+    async fn pg_auto_stop_yields_to_a_manual_enable_until_new_evidence() {
+        let Some(base_url) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "auto_stop_{}_{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis() as i64 % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 1).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let host: Arc<dyn HostApi> = Arc::new(StoppableHost(parking_lot::Mutex::new("authorized")));
+        let prefs = Arc::new(SlotPrefs::in_memory());
+        let proxy_view = Arc::new(ServiceProxyView::new(make_proxy_service(Vec::new()).0));
+        let mut deps = GeminiPanelDeps::new(Arc::clone(&host), Arc::new(StubMaintenance));
+        deps.prefs = Arc::clone(&prefs);
+        let clock: vm2_gemini_admin::panel::Clock =
+            Arc::new(|| vm2_jscompat::time::now_millis() as i64);
+        let plane = Arc::new(GeminiPlane {
+            panel: Arc::new(GeminiPanel::new(deps)),
+            host_client: Arc::new(HostClient::new("/nonexistent/gemini.sock")),
+            host: Arc::clone(&host),
+            prefs: Arc::clone(&prefs),
+            kv: None,
+            owners_cache: Default::default(),
+            terminal: TerminalBridge::new(
+                Arc::clone(&host),
+                Arc::new(DeferredTargets(Arc::new(OnceLock::new()))),
+                clock,
+            ),
+            subscription: None,
+            shop: None,
+            proxy_view,
+            loopback: Arc::new(InProcessGeminiLoopback::default()),
+        });
+        let engine = Arc::new(SchedulerEngine::new(Default::default()));
+        let on_resync: ResyncCallback = Arc::new(|_| {});
+        let reconciler = crate::cp_wire::remediation::RemediationRuntime::new(
+            store.clone(),
+            Arc::clone(&engine),
+            plane,
+            Arc::new(vm2_panel::notify::NotifyService::new(store.clone(), None)),
+            crate::cp_wire::notify::ProcessNotify::new(&vm2_core::EnvMap::from_pairs([(
+                "TZ", "UTC",
+            )])),
+            on_resync,
+            None,
+            Arc::new(|| json!({ "failover": { "account_auto_stop": true } })),
+        );
+        let gemini_sync = GeminiSlotSync {
+            store: store.clone(),
+            engine,
+            tracker: Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new()),
+            owners: Default::default(),
+        };
+
+        // `reused` ran `gone` until `fresh` was imported a moment ago. `c2` and `c3` know their
+        // organization, but `c3` still has only the row from before accounts were split by it.
+        let now = store.now_ms();
+        let conn = pool.get().await.expect("conn");
+        conn.batch_execute(&format!(
+            "INSERT INTO vms (id, vm_json, status, account_uuid, org_uuid, created_at) VALUES
+                ('c1', '{{}}', 'running', 'acc1', NULL, '2026-01-01T00:00:00.000Z'),
+                ('c2', '{{}}', 'running', 'acc2', 'org2', '2026-01-01T00:00:00.000Z'),
+                ('c3', '{{}}', 'running', 'acc3', 'org3', '2026-01-01T00:00:00.000Z'),
+                ('reused', '{{}}', 'running', 'fresh', NULL, '2026-01-01T00:00:00.000Z'),
+                ('x1', '{{}}', 'running', NULL, NULL, '2026-01-01T00:00:00.000Z');
+             INSERT INTO accounts (id, vm_id, created_at) VALUES
+                ('acc1', 'c1', '2026-01-01T00:00:00.000Z'),
+                ('claude:acc2:org1', 'c2', '2026-01-01T00:00:00.000Z'),
+                ('claude:acc2:org2', 'c2', '2026-01-01T00:00:00.000Z'),
+                ('acc3', 'c3', '2026-01-01T00:00:00.000Z'),
+                ('gone', 'reused', '2026-01-01T00:00:00.000Z'),
+                ('fresh', 'reused', '{}');",
+            store.now_iso()
+        ))
+        .await
+        .expect("fixtures");
+        let ban = |at: i64| {
+            let conn = &conn;
+            async move {
+                conn.batch_execute(&format!(
+                    "INSERT INTO scheduler_credential_health_states
+                        (node_type, node_id, axis, channel, code, source, observed_at_ms, updated_at)
+                     SELECT t, n, 'credential', 'test', 'account_banned', 'inference', {at}, ''
+                     FROM (VALUES ('claude_vm', 'c1'), ('codex_vm', 'x1'), ('gemini_env', 'g1')) x(t, n)
+                     ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id)
+                     DO UPDATE SET observed_at_ms = EXCLUDED.observed_at_ms"
+                ))
+                .await
+                .expect("evidence");
+            }
+        };
+        ban(now - 60_000).await;
+        conn.batch_execute(&format!(
+            "INSERT INTO scheduler_credential_health_states
+                (node_type, node_id, axis, channel, code, source, observed_at_ms, updated_at)
+             SELECT t, n, 'credential', c, k, 'inference', {}, ''
+             FROM (VALUES ('claude_vm', 'reused', 'test', 'account_banned'),
+                          ('claude_vm', 'c2', 'test', 'account_banned'),
+                          ('claude_vm', 'c3', 'test', 'account_banned'),
+                          ('gemini_env', 'g-old', 'gemini_host', 'client_unsupported')) x(t, n, c, k)",
+            now - 60_000
+        ))
+        .await
+        .expect("old slot evidence");
+        // An earlier build could save `g-old`; that state is retested hourly, never stopped.
+        let google = store
+            .remediation()
+            .list_gemini_terminal_candidates()
+            .await
+            .expect("google candidates");
+        assert_eq!(google.len(), 1);
+        assert_eq!(google[0].node_id, "g1");
+
+        // (Claude, Codex, Gemini) still enabled.
+        let enabled = || {
+            let (conn, prefs) = (&conn, &prefs);
+            async move {
+                let row = conn
+                    .query_one(
+                        "SELECT (SELECT status = 'active' AND schedulable = 1 FROM accounts WHERE id = 'acc1'),
+                                (SELECT status = 'running' AND schedulable = 1 FROM vms WHERE id = 'x1')",
+                        &[],
+                    )
+                    .await
+                    .expect("state");
+                (
+                    row.get::<_, bool>(0),
+                    row.get::<_, bool>(1),
+                    prefs.resolved("g1")["schedulable"] != false,
+                )
+            }
+        };
+
+        // (`c2` in its current organization, in an earlier one, `c3`) still enabled.
+        let by_org = || {
+            let conn = &conn;
+            async move {
+                let row = conn
+                    .query_one(
+                        "SELECT bool_and(status = 'active') FILTER (WHERE id = 'claude:acc2:org2'),
+                                bool_and(status = 'active') FILTER (WHERE id = 'claude:acc2:org1'),
+                                bool_and(status = 'active') FILTER (WHERE id = 'acc3')
+                         FROM accounts",
+                        &[],
+                    )
+                    .await
+                    .expect("organization rows");
+                (
+                    row.get::<_, bool>(0),
+                    row.get::<_, bool>(1),
+                    row.get::<_, bool>(2),
+                )
+            }
+        };
+
+        reconciler.run_reconciler_once().await.expect("first pass");
+        assert_eq!(by_org().await, (false, true, false));
+        let resolved = store
+            .remediation()
+            .resolve_claude_account_ids("c2")
+            .await
+            .expect("slot account")
+            .expect("slot account row");
+        assert_eq!(resolved.0, "claude:acc2:org2");
+        assert_eq!(
+            enabled().await,
+            (false, false, false),
+            "banned accounts stop"
+        );
+        let fresh: String = conn
+            .query_one("SELECT status FROM accounts WHERE id = 'fresh'", &[])
+            .await
+            .expect("fresh")
+            .get(0);
+        assert_eq!(fresh, "active", "evidence of the slot's previous account");
+
+        for (node_type, id, account) in [
+            ("claude_vm", "c1", None),
+            ("claude_vm", "c2", Some("claude:acc2:org2")),
+            ("claude_vm", "c3", None),
+            ("codex_vm", "x1", None),
+        ] {
+            let undone = store
+                .remediation()
+                .finish_manual_enable(node_type, id, account)
+                .await
+                .expect("manual enable")
+                .publish(store.cache().as_ref());
+            assert!(undone, "{id}");
+        }
+        host.call("enable", json!({ "id": "g1" })).await.unwrap();
+        gemini_sync.manual_enabled("g1").await;
+        prefs
+            .patch(
+                "g1",
+                &Map::from_iter([("schedulable".to_owned(), json!(true))]),
+            )
+            .unwrap();
+        assert_eq!(enabled().await, (true, true, true));
+
+        reconciler.run_reconciler_once().await.expect("second pass");
+        assert_eq!(
+            enabled().await,
+            (true, true, true),
+            "old evidence must not undo a manual enable"
+        );
+        assert_eq!(by_org().await, (true, true, true));
+
+        ban(store.now_ms() + 1_000).await;
+        reconciler.run_reconciler_once().await.expect("third pass");
+        assert_eq!(
+            enabled().await,
+            (false, false, false),
+            "new evidence stops again"
+        );
+
+        drop(conn);
+        let _ = admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 
     fn admin_auth() -> AuthContext {

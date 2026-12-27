@@ -67,6 +67,16 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
+    last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
+}
+
+/// `reset_priority` of each vendor; only an explicit `false` turns it off.
+fn reset_priority_flags(routing: &Value) -> [bool; 3] {
+    use vm2_core::routing::vendors;
+    vendors::NAMES.map(|name| {
+        vendors::scheduler(routing, name).and_then(|s| s.get("reset_priority"))
+            != Some(&Value::Bool(false))
+    })
 }
 
 impl ProcessRoutingHooks {
@@ -86,6 +96,7 @@ impl ProcessRoutingHooks {
             deps: OnceLock::new(),
             monitors: OnceLock::new(),
             usage_plane: OnceLock::new(),
+            last_reset_priority: parking_lot::Mutex::new(None),
         }
     }
 
@@ -154,15 +165,13 @@ impl RoutingHooks for ProcessRoutingHooks {
                 }
                 let codex = vm2_slot::kind::is_codex_vm(&vm);
                 let raw = to_serde(&vm);
-                let account = raw
-                    .pointer("/claude/account_uuid")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(&id);
+                let account = vm2_schedcfg::claude::resolve_account_session_key(&raw);
                 let acc = if codex {
                     None
                 } else {
-                    d.p6r.accounts.get(account).map(Value::Object)
+                    vm2_sched_helpers::claude::lookup(&account, &id, |k| {
+                        d.p6r.accounts.get(k).map(Value::Object)
+                    })
                 };
                 let limits = Capacity::resolve(routing, &raw, acc.as_ref(), codex);
                 custom = limits.concurrency.is_some()
@@ -269,11 +278,28 @@ impl RoutingHooks for ProcessRoutingHooks {
     }
 
     fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
+        let next_rp = reset_priority_flags(routing);
+        let rp_changed = {
+            let mut prev = self.last_reset_priority.lock();
+            let changed = prev.is_some_and(|old| old != next_rp);
+            *prev = Some(next_rp);
+            changed
+        };
         self.publish(routing);
         if &self.gateway_store.runtime_view.routing().raw != routing {
             self.gateway_store.runtime_view.reload_routing_now();
         }
         (self.on_resync)("panel_routing_save");
+        if rp_changed {
+            let armed = self
+                .engine
+                .arm_cold_node_canaries(self.engine.now_ms(), 0, 0);
+            tracing::info!(
+                reset_priority = ?next_rp,
+                canary_armed = armed,
+                "reset_priority changed; armed cold-node canary wakeups"
+            );
+        }
     }
 
     fn kernel_persona(&self, routing: &Value) -> Value {
@@ -630,15 +656,9 @@ pub mod tiers {
     }
 
     pub fn vm_tier_key(w: &dyn TierWorld, vm: &Value) -> &'static str {
-        let id = [
-            path(vm, &["claude", "account_uuid"]),
-            vm.get("account_uuid"),
-            vm.get("id"),
-        ]
-        .into_iter()
-        .find(|v| truthy(*v))
-        .flatten();
-        let acc = w.account(&str_of(id)).map(Value::Object);
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        let id = str_of(vm.get("id"));
+        let acc = vm2_sched_helpers::claude::lookup(&key, &id, |k| w.account(k).map(Value::Object));
         let stored = [
             vm.get("account_tier"),
             path(vm, &["claude", "account_tier"]),
@@ -670,10 +690,7 @@ pub mod tiers {
             p.insert("rpmOverride".into(), Value::Bool(override_));
         })?;
         if !is_codex(&vm) && truthy(vm.get("claude")) {
-            let acc = path(&vm, &["claude", "account_uuid"])
-                .filter(|v| truthy(Some(v)))
-                .map(|v| str_of(Some(v)))
-                .unwrap_or_else(|| str_of(vm.get("id")));
+            let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
             w.set_max_rpm(&acc, value, override_);
         }
         Some(vm)
@@ -685,7 +702,7 @@ pub mod tiers {
             skip.push(str_of(vm.get("account_uuid")));
         }
         if with_claude && truthy(path(vm, &["claude", "account_uuid"])) {
-            skip.push(str_of(path(vm, &["claude", "account_uuid"])));
+            skip.push(vm2_schedcfg::claude::resolve_account_session_key(vm));
         }
     }
 
@@ -1389,6 +1406,32 @@ mod tier_skip_tests {
         assert!(
             world.saved.lock().unwrap().is_empty(),
             "accounts linked to an unpatched VM must stay skipped without tier overwrite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_priority_tests {
+    use super::*;
+
+    #[test]
+    fn any_vendor_switch_changes_the_flags() {
+        let with = |vendor: &str| {
+            let mut doc = json!({ "vendors": {
+                "anthropic": { "scheduler": {} },
+                "openai": { "scheduler": {} },
+                "google": { "scheduler": {} },
+            }});
+            doc["vendors"][vendor]["scheduler"]["reset_priority"] = json!(false);
+            reset_priority_flags(&doc)
+        };
+        assert_eq!(reset_priority_flags(&json!({ "vendors": {} })), [true; 3]);
+        assert_eq!(with("anthropic"), [false, true, true]);
+        assert_eq!(with("openai"), [true, false, true]);
+        assert_eq!(with("google"), [true, true, false]);
+        assert_eq!(
+            reset_priority_flags(&json!({ "pool": { "reset_priority": false } })),
+            [false; 3]
         );
     }
 }

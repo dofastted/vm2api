@@ -4805,6 +4805,12 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
             if truncate_first && attempt == 0 {
                 assert!(text.contains("partial"));
                 assert!(!text.contains("response.completed"));
+                assert_eq!(
+                    text.matches("event: response.failed\n").count(),
+                    1,
+                    "{text}"
+                );
+                assert!(text.contains(r#""code":"server_error""#), "{text}");
             } else {
                 assert!(text.contains("response.completed"));
             }
@@ -5137,6 +5143,7 @@ fn openai_api_runner(base_url: &str, protocol: &str, routing: Value) -> Failover
         }],
         "pools": [{
             "id": "__virtual_api__", "queue_wait_ms": 5000,
+            "session_overflow_policy": "spill_immediately",
             "members": [{
                 "node_key": "api_endpoint:oai", "node_type": "api_endpoint", "node_id": "oai",
                 "enabled": true, "member_role": "active", "member_order": 1

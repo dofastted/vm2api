@@ -504,7 +504,8 @@ pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     map.insert("proxy_retries_per_second".into(), json!(8u64));
     map.insert("proxy_connections".into(), json!(0u64));
     map.insert("fallback_after_ms".into(), json!(800u64));
-    map.insert("read_idle_ms".into(), json!(300_000u64));
+    // A single high-effort Codex step can stay silent for well over five minutes.
+    map.insert("read_idle_ms".into(), json!(1_200_000u64));
     map.insert("max_age_ms".into(), json!(3_300_000u64));
     map.insert("idle_ttl_ms".into(), json!(240_000u64));
     map.insert("idle_limit".into(), json!(0u64));
@@ -553,14 +554,6 @@ pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
 
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
-pub(super) fn build_shared_kernel_config_doc(
-    sock_path: &Path,
-    token: &str,
-    oauth_token_url: Option<&str>,
-) -> Value {
-    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
-}
-
 pub fn build_shared_kernel_config_doc_with_routing(
     sock_path: &Path,
     token: &str,

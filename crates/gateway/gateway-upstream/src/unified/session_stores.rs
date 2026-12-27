@@ -3695,6 +3695,144 @@ pub(super) fn lookup_session_last_message_id(
     })
 }
 
+const GEMINI_SYSTEM_PREFIX_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
+const GEMINI_SYSTEM_PREFIX_AFFINITY_MAX: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct GeminiSystemPrefixEntry {
+    session_id: CompactString,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiSystemPrefixAffinityInner {
+    entries: HashMap<(CompactString, CompactString, CompactString), GeminiSystemPrefixEntry>,
+    order: VecDeque<((CompactString, CompactString, CompactString), u64)>,
+    next_seq: u64,
+}
+
+impl GeminiSystemPrefixAffinityInner {
+    fn prune(&mut self, now: Instant, ttl: Duration, max_entries: usize) {
+        while let Some((key, seq)) = self.order.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > ttl
+                        || self.entries.len() > max_entries =>
+                {
+                    let (k, _) = self.order.pop_front().unwrap();
+                    self.entries.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+}
+
+/// Bounded in-memory affinity ledger mapping `(api_key_id, canonical_model, system_prefix_fp)`
+/// to the most recently committed Gemini scheduler `session_id`.
+///
+/// Used as a secondary `legacy_session_id` sticky hint for rolling-window or varied-first-user
+/// Gemini traffic that shares a long static `systemInstruction` (>= 2048 chars) without an
+/// explicit caller session ID. Keeping distinct primary `session_id`s preserves concurrent
+/// `SessionGate` parallelism while steering requests onto the warm Gemini account.
+pub struct GeminiSystemPrefixAffinityStore {
+    inner: Mutex<GeminiSystemPrefixAffinityInner>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for GeminiSystemPrefixAffinityStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeminiSystemPrefixAffinityStore {
+    pub fn new() -> Self {
+        Self::with_limits(
+            GEMINI_SYSTEM_PREFIX_AFFINITY_TTL,
+            GEMINI_SYSTEM_PREFIX_AFFINITY_MAX,
+        )
+    }
+
+    pub(crate) fn with_limits(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(GeminiSystemPrefixAffinityInner::default()),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        api_key_id: &str,
+        canonical_model: &str,
+        system_prefix_fp: &str,
+    ) -> Option<CompactString> {
+        let key_id = api_key_id.trim();
+        let model = canonical_model.trim();
+        let fp = system_prefix_fp.trim();
+        if key_id.is_empty() || model.is_empty() || fp.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        guard.prune(now, self.ttl, self.max_entries);
+        let lookup_key = (
+            CompactString::new(key_id),
+            CompactString::new(model),
+            CompactString::new(fp),
+        );
+        guard.entries.get(&lookup_key).and_then(|entry| {
+            (now.duration_since(entry.updated_at) <= self.ttl).then(|| entry.session_id.clone())
+        })
+    }
+
+    pub(crate) fn record(
+        &self,
+        api_key_id: &str,
+        canonical_model: &str,
+        system_prefix_fp: &str,
+        session_id: &str,
+    ) {
+        let key_id = api_key_id.trim();
+        let model = canonical_model.trim();
+        let fp = system_prefix_fp.trim();
+        let sid = session_id.trim();
+        if key_id.is_empty() || model.is_empty() || fp.is_empty() || sid.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        let key = (
+            CompactString::new(key_id),
+            CompactString::new(model),
+            CompactString::new(fp),
+        );
+        guard.entries.insert(
+            key.clone(),
+            GeminiSystemPrefixEntry {
+                session_id: CompactString::new(sid),
+                updated_at: now,
+                seq,
+            },
+        );
+        guard.order.push_back((key, seq));
+        guard.prune(now, self.ttl, self.max_entries);
+    }
+}
+
 const NON_RESUMABLE_TOOL_ID_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_NON_RESUMABLE_TOOL_IDS: usize = 16_384;
 const MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN: usize = 64;
@@ -3777,9 +3915,7 @@ impl NonResumableToolContinuationState {
                 Some(entry) => {
                     let window_expired =
                         now.duration_since(entry.first_strike_at) > self.breaker_window;
-                    let block_expired = entry
-                        .blocked_until
-                        .is_none_or(|until| now >= until);
+                    let block_expired = entry.blocked_until.is_none_or(|until| now >= until);
                     if window_expired && block_expired {
                         if let Some(oldest) = self.session_order.pop_front() {
                             self.session_strikes.remove(&oldest);
@@ -3878,14 +4014,18 @@ impl NonResumableToolContinuationStore {
         let now = Instant::now();
         let mut state = self.inner.lock();
         state.prune_expired(now);
-        for id in trailing_tool_ids.iter().take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN) {
+        for id in trailing_tool_ids
+            .iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+        {
             state.insert_tool_id(api_key_id, id, now);
         }
         let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
+        let breaker_window = state.breaker_window;
         if let Some(entry) = state.session_strikes.get_mut(scope) {
-            if now.duration_since(entry.first_strike_at) > state.breaker_window
+            if now.duration_since(entry.first_strike_at) > breaker_window
                 && entry.blocked_until.is_none_or(|u| now >= u)
             {
                 entry.strikes = 1;
@@ -3894,7 +4034,7 @@ impl NonResumableToolContinuationStore {
             } else {
                 entry.strikes = entry.strikes.saturating_add(1);
                 if entry.strikes >= TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD {
-                    entry.blocked_until = Some(now + state.breaker_window);
+                    entry.blocked_until = Some(now + breaker_window);
                 }
             }
             return entry.blocked_until.is_some_and(|u| u > now);
@@ -4019,10 +4159,16 @@ mod non_resumable_tool_continuation_tests {
         );
 
         // Valid `tool_use` stop authorizes continuation; refusal / end_turn / max_tokens deny it.
-        assert!(!stop_reason_denies_tool_continuation(Some("tool_use"), false));
+        assert!(!stop_reason_denies_tool_continuation(
+            Some("tool_use"),
+            false
+        ));
         assert!(!stop_reason_denies_tool_continuation(None, false));
         assert!(stop_reason_denies_tool_continuation(Some("refusal"), false));
-        assert!(stop_reason_denies_tool_continuation(Some("end_turn"), false));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("end_turn"),
+            false
+        ));
         assert!(stop_reason_denies_tool_continuation(
             Some("max_tokens"),
             false
@@ -4093,7 +4239,11 @@ mod non_resumable_tool_continuation_tests {
         ));
         // Other API key with same session ID is isolated.
         assert_eq!(
-            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            store.check_blocked(
+                "key2",
+                Some("key2:sess_spam"),
+                &["toolu_mutated_3".to_owned()]
+            ),
             None
         );
 
@@ -4105,9 +4255,58 @@ mod non_resumable_tool_continuation_tests {
             store.check_blocked("key1", None, &["toolu_cap_0".to_owned()]),
             None
         );
-        assert!(store
-            .check_blocked("key1", None, &["toolu_cap_11".to_owned()])
-            .is_some());
+        assert!(
+            store
+                .check_blocked("key1", None, &["toolu_cap_11".to_owned()])
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod gemini_system_prefix_affinity_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_and_record_isolate_by_key_model_prefix_and_bound_capacity() {
+        let store = GeminiSystemPrefixAffinityStore::with_limits(Duration::from_secs(60), 2);
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
+
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_1");
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
+            Some("sess_1")
+        );
+        assert_eq!(store.lookup("key_2", "gemini-4-carbon", "fp_a"), None);
+        assert_eq!(store.lookup("key_1", "gemini-4-neon", "fp_a"), None);
+
+        // Overwriting advances to the latest warm session ID without inflating capacity.
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_2");
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
+            Some("sess_2")
+        );
+
+        // Exceeding max_entries (2) evicts the oldest entry.
+        store.record("key_1", "gemini-4-carbon", "fp_b", "sess_b");
+        store.record("key_1", "gemini-4-carbon", "fp_c", "sess_c");
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_b").as_deref(),
+            Some("sess_b")
+        );
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_c").as_deref(),
+            Some("sess_c")
+        );
+    }
+
+    #[test]
+    fn expired_entries_are_not_returned() {
+        let store = GeminiSystemPrefixAffinityStore::with_limits(Duration::from_millis(5), 8);
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_old");
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
     }
 }
 

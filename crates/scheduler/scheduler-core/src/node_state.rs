@@ -125,6 +125,7 @@ pub struct AtomicNodeFast {
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub last_success_at_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
     /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
     pub kernel_full_until_ms: AtomicU64,
@@ -153,6 +154,7 @@ impl Default for AtomicNodeFast {
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            last_success_at_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
             kernel_full_until_ms: AtomicU64::new(0),
         }
@@ -240,6 +242,16 @@ impl AtomicNodeFast {
         (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
             && eff_max > 0
             && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
+    }
+
+    /// Lock-free O(1) check: `true` when authoritative fast-path state (`FLAG_COLD_INSPECT` clear)
+    /// indicates this node is hard-unavailable or currently in a node-level cooldown.
+    #[inline]
+    pub fn is_fast_blocked_at(&self, now_ms: u64) -> bool {
+        let (_, _, _, flags) = self.load_packed();
+        (flags & FLAG_COLD_INSPECT) == 0
+            && ((flags & HARD_UNAVAIL_FLAGS) != 0
+                || self.node_cooldown_until_ms.load(Ordering::Acquire) > now_ms)
     }
 
     #[inline]
@@ -472,7 +484,13 @@ pub struct NodeMutable {
     pub node_cooldown_until_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
+    pub c_class_backoff_step: u32,
+    pub first_byte_timeout_streak: u32,
     pub consecutive_failures: u32,
+    /// Consecutive `ErrorClass::AuthError` failures with no intervening confirmed HTTP 200.
+    /// At `>= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD` (3), the node is locked out of scheduling
+    /// (`dataplane_locked_unschedulable = true`, `schedulable = false`) instead of cycling cooldowns.
+    pub consecutive_auth_failures: u32,
     /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
@@ -482,6 +500,11 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+    /// Last confirmed HTTP 200 success timestamp (epoch ms), used to separate realtime `auth_dead`
+    /// bans (<600s) from delayed discovery waves (>=3600s) and to arm cold-node canaries (>2h).
+    pub last_success_at_ms: u64,
+    /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
+    pub canary_until_ms: u64,
 
     // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
     /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
@@ -626,13 +649,18 @@ impl Default for NodeMutable {
             node_cooldown_until_ms: 0,
             node_cooldown_reason: None,
             node_cooldown_step: 0,
+            c_class_backoff_step: 0,
+            first_byte_timeout_streak: 0,
             consecutive_failures: 0,
+            consecutive_auth_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             codex_audio_unsupported_until: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            last_success_at_ms: 0,
+            canary_until_ms: 0,
             transient_ban_until_ms: 0,
             transient_ban_cause: None,
             transient_ban_hold: None,
@@ -652,6 +680,7 @@ impl NodeMutable {
 
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
+        self.consecutive_auth_failures = 0;
         if self.gemini_health.is_none() {
             self.schedulable = self.gemini_operator_stop.is_none();
             self.unschedulable_reason = self.gemini_operator_stop.clone();
@@ -834,6 +863,8 @@ impl NodeMutable {
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
             || self.openai_degraded_restricted
+            // The canary limit depends on the clock, which the packed word cannot hold.
+            || self.canary_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -902,6 +933,8 @@ impl NodeMutable {
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
             .store(self.kernel_full_until_ms(), Ordering::Release);
+        fast.last_success_at_ms
+            .store(self.last_success_at_ms, Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -1126,6 +1159,7 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = true;
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
+                    self.consecutive_auth_failures = 0;
                 }
             }
             if self.dataplane_locked_unschedulable
@@ -1728,6 +1762,19 @@ impl NodeMutable {
             })
     }
 
+    /// A waking node runs one request at a time, returning sessions included.
+    pub fn usable_overflow_at(
+        &self,
+        node: &scheduler_proto::BackendNodeConfig,
+        now_ms: u64,
+    ) -> u32 {
+        if self.canary_until_ms > now_ms {
+            0
+        } else {
+            self.usable_overflow(node)
+        }
+    }
+
     /// Why `usable_overflow` is below the configured number.
     pub fn overflow_limit(
         &self,
@@ -1772,6 +1819,17 @@ impl NodeMutable {
                 node = %node.node_key, configured,
                 "returning sessions can use every configured extra request"
             ),
+        }
+    }
+
+    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
+    /// canary wakeup window is active (`now_ms < canary_until_ms`).
+    pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
+        let base = self.effective_max_concurrency(cap);
+        if base > 1 && self.canary_until_ms > now_ms {
+            1
+        } else {
+            base
         }
     }
 
@@ -1908,7 +1966,7 @@ impl NodeMutable {
     ) -> NodeMetricsSnapshot {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
-            max_concurrency: self.effective_max_concurrency(cap),
+            max_concurrency: self.effective_max_concurrency_at(cap, now_ms),
             account_in_flight: 0,
             account_max_concurrency: 0,
             active_sessions: self.online_root_count(),

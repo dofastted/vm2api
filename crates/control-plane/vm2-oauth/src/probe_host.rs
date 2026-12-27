@@ -199,10 +199,10 @@ fn recover_organization(vm: &mut Value, observed: i64) {
     if !park.is_null() && (park["reason"] != "organization_disabled" || !older(&park["at"])) {
         return;
     }
-    if park["detail"]["account_id"]
-        .as_str()
-        .is_some_and(|id| vm["claude"]["account_uuid"] != id)
-    {
+    if park["detail"]["account_id"].as_str().is_some_and(|id| {
+        vm["claude"]["account_uuid"] != id
+            && vm2_sched_helpers::claude::account_session_key_for_vm(vm) != id
+    }) {
         return;
     }
     let stop = &vm["auto_stop"];

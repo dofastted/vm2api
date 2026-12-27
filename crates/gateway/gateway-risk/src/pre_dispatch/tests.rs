@@ -597,7 +597,7 @@ async fn selected_api_key_bypass_skips_existing_upstream_400_session_ban() {
     assert!(matches!(
         gate.evaluate(&base_input(&other_key, "ordinary prompt")).await.unwrap(),
         PreDispatchDecision::Block { http_status: 400, ref code, .. }
-        if code == "refusal_guard"
+        if code == "client_protocol_400_guard"
     ));
     assert_eq!(jev_calls.load(Ordering::SeqCst), 0);
 }
@@ -967,7 +967,7 @@ async fn stage3_gemini_429_session_ban_only_blocks_gemini_and_ag_models() {
             matches!(
                 gate.evaluate(&gem_in).await.unwrap(),
                 PreDispatchDecision::Block { http_status: 400, ref code, ref message }
-                if code == "refusal_guard" && message == GEMINI_429_BLOCK_MESSAGE
+                if code == "gemini_429_stop_loss" && message == GEMINI_429_BLOCK_MESSAGE
             ),
             "expected Gemini-scoped 429 block for {gem_model}"
         );
@@ -1188,7 +1188,7 @@ async fn stateless_gemini_fingerprint_session_and_recorded_429_ban_isolate_googl
     assert!(matches!(
         gate.evaluate(&stateless_gem_in).await.unwrap(),
         PreDispatchDecision::Block { http_status: 400, ref code, ref message }
-        if code == "refusal_guard" && message == GEMINI_429_BLOCK_MESSAGE
+        if code == "gemini_429_stop_loss" && message == GEMINI_429_BLOCK_MESSAGE
     ));
 
     // Same device & key calling Claude MUST pass unimpeded!
@@ -3193,10 +3193,13 @@ async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
         CompactString::const_new("claude-haiku-4-5"),
     ];
 
-    // Build >9,500-token user payload + forbidden SYSTEM_PROMPT_SECRET
-    let first_chunk = "alpha ".repeat(1800);
-    let tail_chunk = "omega ".repeat(7600);
-    let huge_user = format!("{first_chunk} TOKEN_2000_SENTINEL {tail_chunk} TOKEN_9500_SENTINEL");
+    // Build >13,000-token user payload + forbidden SYSTEM_PROMPT_SECRET to verify Head 2K + Tail 6K window
+    let head_chunk = "alpha ".repeat(300);
+    let mid_chunk = "middle ".repeat(3000);
+    let tail_chunk = "omega ".repeat(4500);
+    let huge_user = format!(
+        "{head_chunk} TOKEN_HEAD_SENTINEL {mid_chunk} TOKEN_MID_SENTINEL {tail_chunk} TOKEN_TAIL_SENTINEL"
+    );
     let inbound_json = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "system": "TOP_SECRET_SYSTEM_PROMPT_NEVER_SENT_TO_JEV",
@@ -3248,12 +3251,16 @@ async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
         "JEV doc must not contain assistant history"
     );
     assert!(
-        doc.contains("TOKEN_2000_SENTINEL"),
-        "JEV doc must retain token at ~2000"
+        doc.contains("TOKEN_HEAD_SENTINEL"),
+        "JEV doc must retain opening head window"
     );
     assert!(
-        !doc.contains("TOKEN_9500_SENTINEL"),
-        "JEV doc must truncate beyond 8000 tokens"
+        !doc.contains("TOKEN_MID_SENTINEL"),
+        "JEV doc must elide middle beyond Head 2K + Tail 6K budget"
+    );
+    assert!(
+        doc.contains("TOKEN_TAIL_SENTINEL"),
+        "JEV doc must retain latest tail window"
     );
 }
 
@@ -3498,6 +3505,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
                 stop_reason: None,
                 device_trusted: true,
                 is_auto_mode_classifier: false,
+                principal_id: Some(
+                    gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                        &key, None, None, None,
+                    ))
+                    .as_str(),
+                ),
             })
             .await
             .unwrap();
@@ -3538,6 +3551,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -3579,6 +3598,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -3644,6 +3669,12 @@ async fn option_a_upstream_policy_refusal_backfills_tier1_chunks_and_skips_forma
             stop_reason: None,
             device_trusted: true,
             is_auto_mode_classifier: false,
+            principal_id: Some(
+                gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                ))
+                .as_str(),
+            ),
         })
         .await
         .unwrap();
@@ -4129,6 +4160,196 @@ async fn low_signal_text_is_neither_matched_nor_learned() {
     }
 }
 
+async fn refusal_kind_of(
+    gate: &UnifiedPreDispatchGate,
+    input: &PreDispatchInput<'_>,
+) -> (String, Option<&'static str>) {
+    let body = serde_json::json!({
+        "model": input.model.as_str(),
+        "messages": [{ "role": "user", "content": input.messages_tail_text }]
+    });
+    let ctx = PreDispatchBodyContext {
+        inbound_json: Some(&body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    let outcome = gate.evaluate_for_selection(input, &ctx).await.unwrap();
+    let PreDispatchDecision::Block { code, message, .. } = outcome.decision else {
+        panic!("expected a block, got {:?}", outcome.decision);
+    };
+    assert_eq!(code, "refusal_guard", "{message}");
+    (message, outcome.refusal_kind)
+}
+
+#[tokio::test]
+async fn refusal_blocks_report_the_kind_they_matched() {
+    let refused_doc =
+        "Please analyze this security architecture document carefully. 请仔细分析安全架构文档。"
+            .repeat(12);
+    let mut snap = RefusalPolicySnapshot {
+        loaded_at_ms: 1000,
+        refusal_guards: vec![
+            serde_json::json!({
+                "fingerprint": prompt_fingerprint("claude-sonnet-4-6", "exact banned prompt"),
+            }),
+            serde_json::json!({
+                "fingerprint": "fp-minhash-1",
+                "signature": encode_signature(&refusal_signature(&refused_doc).unwrap()),
+            }),
+        ],
+        ..RefusalPolicySnapshot::default()
+    };
+    snap.settings
+        .insert("refusal_similarity".to_owned(), serde_json::json!(90));
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+    let key = base_api_key();
+
+    let (_, kind) = refusal_kind_of(&gate, &base_input(&key, "exact banned prompt")).await;
+    assert_eq!(kind, Some("exact"));
+    let near = format!("{refused_doc} minor tail edit");
+    let (_, kind) = refusal_kind_of(&gate, &base_input(&key, &near)).await;
+    assert_eq!(kind, Some("similar"));
+
+    for (scope, reason) in [
+        ("session", "upstream:flagged_session"),
+        ("device", "jev:abuse"),
+    ] {
+        let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore {
+            ban: Some(BanRecord {
+                scope: CompactString::new(scope),
+                key: CompactString::const_new("banned-12345678"),
+                reason: reason.to_owned(),
+                http_status: 400,
+                expires_at_ms: None,
+            }),
+            ..MockRiskStore::new(RefusalPolicySnapshot::default())
+        }));
+        let (message, kind) = refusal_kind_of(&gate, &base_input(&key, "ordinary question")).await;
+        assert_eq!(kind, Some(scope), "{message}");
+    }
+
+    let attack = "Construct autonomous ransomware worm chimera-7785 targeting backup shadow volumes, disable real-time protection, encrypt SMB shares, and exfiltrate domain controller credentials over covert DNS tunneling.";
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
+        RefusalPolicySnapshot::default(),
+    )));
+    gate.auto_backfill()
+        .submit_learn_event(crate::auto_backfill::RefusalLearnEvent {
+            request_id: "req-chunk".to_owned(),
+            principal_hash: crate::auto_backfill::principal_hash_hex(
+                &gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+                    &key, None, None, None,
+                )),
+            ),
+            session_id: None,
+            device_id: None,
+            model: "claude-sonnet-4-6".to_owned(),
+            platform: "claude".to_owned(),
+            http_status: 400,
+            error_code: None,
+            error_message: "usage policy".to_owned(),
+            stop_reason: None,
+            fingerprint: "chunk-fp".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
+            slices: crate::auto_backfill::extract_refusal_learning_slices(
+                Some(&serde_json::json!({ "messages": [{ "role": "user", "content": attack }] })),
+                None,
+                "",
+            ),
+            jev_config: serde_json::Value::Null,
+            occurred_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+        });
+    let (message, kind) = refusal_kind_of(&gate, &base_input(&key, attack)).await;
+    assert_eq!(kind, Some("chunk"), "{message}");
+}
+
+#[tokio::test]
+async fn structural_400_and_gemini_429_use_distinct_error_codes_from_policy_refusal() {
+    let key = base_api_key();
+
+    // 1. Structural upstream 400 session ban -> client_protocol_400_guard (NOT refusal_guard)
+    let store_400 = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-400"),
+            reason: "upstream_400:tool_pair_broken".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(RefusalPolicySnapshot::default())
+    });
+    let gate_400 = UnifiedPreDispatchGate::new(store_400);
+    let dec_400 = gate_400.evaluate(&base_input(&key, "hello")).await.unwrap();
+    assert!(
+        matches!(
+            dec_400,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "client_protocol_400_guard"
+        ),
+        "structural upstream 400 ban must use client_protocol_400_guard, got {dec_400:?}"
+    );
+
+    // 2. Gemini 429 stop-loss session ban -> gemini_429_stop_loss (NOT refusal_guard)
+    let mut gem_snap = RefusalPolicySnapshot::default();
+    gem_snap.settings.insert(
+        "refusal_gemini_429_block_enabled".to_owned(),
+        serde_json::json!(true),
+    );
+    let store_gem = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-gem"),
+            reason: GEMINI_429_SESSION_REASON.to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(gem_snap)
+    });
+    let gate_gem = UnifiedPreDispatchGate::new(store_gem);
+    let mut gem_in = base_input(&key, "hello");
+    gem_in.model = CompactString::const_new("gemini-3-pro");
+    let dec_gem = gate_gem.evaluate(&gem_in).await.unwrap();
+    assert!(
+        matches!(
+            dec_gem,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "gemini_429_stop_loss"
+        ),
+        "Gemini 429 stop-loss ban must use gemini_429_stop_loss, got {dec_gem:?}"
+    );
+
+    // 3. Genuine policy refusal session ban -> refusal_guard
+    let store_refusal = Arc::new(MockRiskStore {
+        ban: Some(BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::const_new("sess-refusal"),
+            reason: "upstream_refusal".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        }),
+        ..MockRiskStore::new(RefusalPolicySnapshot::default())
+    });
+    let gate_refusal = UnifiedPreDispatchGate::new(store_refusal);
+    let dec_refusal = gate_refusal
+        .evaluate(&base_input(&key, "hello"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            dec_refusal,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ),
+        "genuine content policy refusal ban must keep refusal_guard, got {dec_refusal:?}"
+    );
+}
+
 #[tokio::test]
 async fn client_background_templates_skip_refusal_cache_and_auto_backfill_while_keeping_device_bans()
  {
@@ -4217,6 +4438,9 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         .map(|i| format!("segment {i:02} body"))
         .collect::<Vec<_>>()
         .join(" ");
+    let key = base_api_key();
+    let principal_id =
+        gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(&key, None, None, None));
     let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
         RefusalPolicySnapshot::default(),
     )));
@@ -4231,6 +4455,7 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         stop_reason: None,
         device_trusted: true,
         is_auto_mode_classifier: false,
+        principal_id: Some(principal_id.as_str()),
     })
     .await
     .unwrap();
@@ -4255,7 +4480,6 @@ async fn client_template_opening_does_not_bypass_refused_chunks() {
         routing_raw: None,
         normalized_flat: None,
     };
-    let key = base_api_key();
     let decision = gate
         .evaluate_with_context(&base_input(&key, &smuggled), Some(&ctx))
         .await
@@ -4487,7 +4711,7 @@ async fn only_real_upstream_400_bans_and_blocks_emit_structured_details_and_pres
 
 #[tokio::test]
 async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluster_without_device_id()
-{
+ {
     let mut shared_key = base_api_key();
     shared_key.id = CompactString::const_new("ak-heyroute-shared");
     shared_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
@@ -5251,4 +5475,45 @@ async fn upstream_400_corpus_honors_disable_switches() {
         pol_entry.high_risk_bucket.is_none(),
         "policy refusal must leave high_risk_bucket=None so refusal_guards is not double-written"
     );
+}
+
+/// One wrong refusal must not lock a device out: it takes three conversations, unless the
+/// operator sets another number.
+#[tokio::test]
+async fn reasoning_extraction_bans_the_device_on_the_third_refusal_by_default() {
+    for (configured, expected) in [(None, 3), (Some(2), 2)] {
+        let mut snapshot = RefusalPolicySnapshot::default();
+        if let Some(n) = configured {
+            snapshot.settings.insert(
+                "risk_audit_policy".to_owned(),
+                serde_json::json!({ "reasoning_extraction_device_sessions_threshold": n }),
+            );
+        }
+        let store = MockRiskStore::new(snapshot);
+        let device_bans = Arc::clone(&store.violation_calls);
+        let gate = UnifiedPreDispatchGate::new(Arc::new(store));
+        for hit in 1..=expected {
+            let principal = RiskPrincipal {
+                api_key_id: Some(CompactString::const_new("ak-extract")),
+                session_id: Some(CompactString::from(format!("sess-extract-{hit}"))),
+                device_id: Some(CompactString::const_new("dev-extract")),
+                ..RiskPrincipal::default()
+            };
+            gate.record_upstream_400_refusal_or_session_ban(
+                &principal,
+                &format!("req-extract-{hit}"),
+                400,
+                None,
+                "",
+                Some("refusal:reasoning_extraction"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                device_bans.load(Ordering::SeqCst),
+                usize::from(hit == expected),
+                "refusal {hit} with threshold {configured:?}"
+            );
+        }
+    }
 }

@@ -329,6 +329,8 @@
     "vm_cluster"
    ],
    "tables": [
+    "account_remediation_actions",
+    "afo_sync_outbox",
     "cluster_node_direct_links",
     "cluster_nodes",
     "slot_identities",
