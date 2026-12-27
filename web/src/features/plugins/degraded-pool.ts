@@ -155,20 +155,17 @@ function rejectedText(error: ApiError, proxies: VmProxySnap[]): string {
   }
 }
 
-/** 接口整体替换名单，所以先读最新名单再套用增减，不覆盖别处刚加的节点。 */
+/** 只提交增减，由接口套用到当前名单，不覆盖别处同时做的修改。 */
 export async function changeDegradedPool({
   add = [],
   remove = [],
 }: DegradedPoolChange) {
-  const config = await api<ProxyPoolPayload['config']>(
-    '/api/panel/proxies/config'
-  )
-  const ids = new Set(config?.degraded_pool_ids ?? [])
-  for (const id of remove) ids.delete(id)
-  for (const id of add) ids.add(id)
   return api('/api/panel/proxies/config', {
     method: 'PUT',
-    body: JSON.stringify({ degraded_pool_ids: [...ids] }),
+    body: JSON.stringify({
+      degraded_pool_add: add,
+      degraded_pool_remove: remove,
+    }),
   })
 }
 

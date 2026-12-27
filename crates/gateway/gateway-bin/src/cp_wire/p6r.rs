@@ -2443,6 +2443,8 @@ impl P6Runtime {
         let refresh_oauth = self.slots.refresh.clone();
         let refresh_force = self.slots.refresh.clone();
         let project_root_force = project_root.clone();
+        let proxies = self.slots.proxies.clone();
+        let proxies_force = proxies.clone();
         let rt_stats = Arc::clone(self);
         let _ = self.host.exec_deps.official_cc_hooks.set(
             vm2_hostports::official_cc::OfficialCcHooks {
@@ -2450,10 +2452,11 @@ impl P6Runtime {
                     move |vm: Value, op: vm2_oauth::worker::WorkerOp, timeout_ms: u64| {
                         let root = project_root.clone();
                         let coord = refresh_oauth.clone();
+                        let proxies = proxies.clone();
                         Box::pin(async move {
-                            let Some(slot) =
-                                crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
-                            else {
+                            let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+                                &root, &vm, &proxies,
+                            ) else {
                                 return vm2_oauth::worker::failure(
                                     "proxy_required",
                                     Some("slot has no exit"),
@@ -2476,8 +2479,10 @@ impl P6Runtime {
                 force_refresh: Some(Arc::new(move |vm: Value, timeout_ms: u64| {
                     let root = project_root_force.clone();
                     let coord = refresh_force.clone();
+                    let proxies = proxies_force.clone();
                     Box::pin(async move {
-                        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
+                        let Some(slot) =
+                            crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm, &proxies)
                         else {
                             return Err("proxy_required: slot has no exit".to_owned());
                         };
@@ -2827,6 +2832,7 @@ impl P6Runtime {
     async fn client_sync(&self, vm: &Value) -> Value {
         crate::cp_wire::console::reconcile_slot_client_credentials(
             &self.host,
+            &self.slots.proxies,
             self.slots.refresh.clone(),
             Some(&self.slots.runtime),
             vm,

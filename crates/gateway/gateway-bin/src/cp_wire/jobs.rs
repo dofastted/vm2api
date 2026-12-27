@@ -589,11 +589,11 @@ impl vm2_oauth::monitor::MonitorHost for RefreshHost {
 
     fn slot_ref(&self, vm: &Value) -> Option<vm2_oauth::refresh::SlotRef> {
         let id = vm.get("id")?.as_str()?;
-        Some(crate::cp_wire::refresh_record::refresh_slot_ref_with(
+        Some(crate::cp_wire::refresh_record::refresh_slot_ref(
             &self.plane.project_root,
             id,
             vm,
-            self.ipv6_enabled(),
+            || self.ipv6_enabled(),
         ))
     }
 
