@@ -396,6 +396,8 @@ pub struct NodeMutable {
     pub codex_grant: Option<scheduler_proto::CodexGrant>,
     pub quota_passive_gen: u64,
     pub codex_seed_pending: bool,
+    /// Sample time of a spent week held across reauthorization, never a new grant's sample.
+    pub codex_held_week_sample_ms: Option<u64>,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
@@ -584,6 +586,7 @@ impl Default for NodeMutable {
             codex_grant: None,
             quota_passive_gen: 0,
             codex_seed_pending: false,
+            codex_held_week_sample_ms: None,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
@@ -2069,13 +2072,33 @@ impl NodeRuntimeState {
             .unwrap_or(false)
     }
 
-    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
+    /// Return true only when the newly bound credential needs a weekly quota probe.
+    pub(crate) fn bind_codex_grant(
+        &self,
+        grant: &scheduler_proto::CodexGrant,
+        now: u64,
+        member_changed: bool,
+    ) -> bool {
         let mut st = self.inner.lock();
+        let mut refresh = false;
         if let Some(previous) = &st.codex_grant
             && (previous.version != grant.version
                 || (previous.account_key != grant.account_key
                     && quota_account(&previous.account_key).is_some()))
         {
+            // The slot fallback cannot prove identity. Carry only a bounded admission
+            // decision, not the old credential's samples, credits or cooldowns.
+            refresh = grant.version > previous.version
+                && !member_changed
+                && grant.account_key == previous.account_key
+                && grant.account_key.starts_with("openai:")
+                && st.quota_util_7d_pct >= 100.0
+                && st.effective_quota_7d_reset_at_ms().is_some_and(|r| r > now);
+            st.codex_held_week_sample_ms = refresh.then(|| {
+                st.codex_held_week_sample_ms
+                    .or(st.quota_reading_sampled_ms[1])
+                    .unwrap_or(0)
+            });
             // An empty seed is still a generation change. Keep the frame counter monotonic
             // so an acknowledgement in flight can never match the new occupant's first frame.
             st.quota_samples = [None; 2];
@@ -2096,18 +2119,21 @@ impl NodeRuntimeState {
                 st.clear_credential_lock();
             }
             st.quota_util_5h_pct = 0.0;
-            st.quota_util_7d_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
-            st.quota_reset_7d_at_ms = None;
             st.quota_5h_fallback_expires_at_ms = None;
-            st.quota_7d_fallback_expires_at_ms = None;
+            if !refresh {
+                st.quota_util_7d_pct = 0.0;
+                st.quota_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+            }
             st.has_spendable_credits_live = None;
             st.codex_credits_balance = None;
             st.codex_credits_expires_at_ms = None;
             st.dataplane_reported_codex_credits = false;
             st.sync_fast(&self.fast);
         }
-        st.codex_grant = Some(grant);
+        st.codex_grant = Some(grant.clone());
+        refresh
     }
 
     pub(crate) fn apply_telemetry_checked(
@@ -2149,6 +2175,7 @@ impl NodeRuntimeState {
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
+                st.codex_held_week_sample_ms = None;
                 st.quota_util_5h_pct = 0.0;
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
@@ -2200,9 +2227,33 @@ impl NodeRuntimeState {
             }
         }
         let mut skip = [false; 5];
+        if let Some(held) = st.codex_held_week_sample_ms {
+            // A reset-only response must neither retire nor extend the old week.
+            // A fresh reading for this grant can replace it before the deadline.
+            let fresh = stamps[1]
+                .map(|at| at.min(now_ms))
+                .filter(|&at| !control_plane_only && at > held)
+                .zip(upd.quota_util_7d_pct.filter(|p| (0.0..=100.0).contains(p)));
+            let expired = st.effective_quota_7d_pct(now_ms) < 100.0;
+            if expired || fresh.is_some_and(|(_, p)| p < 100.0) {
+                if expired {
+                    st.quota_util_7d_pct = 0.0;
+                }
+                st.quota_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+                st.codex_held_week_sample_ms = None;
+            } else {
+                // A late response must not outrank a newer confirmation of exhaustion.
+                if let Some((at, _)) = fresh {
+                    st.codex_held_week_sample_ms = Some(at);
+                }
+                skip[1] = present[1] || upd.quota_7d_fallback_expires_at_ms.is_some();
+                skip[4] = present[4];
+            }
+        }
         let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
-            if !present[i] {
+            if !present[i] || skip[i] {
                 continue;
             }
             // Legacy probes describe a single window sample. A rejected utilization

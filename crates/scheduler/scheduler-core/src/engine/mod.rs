@@ -312,8 +312,11 @@ struct SessionLink {
 pub type CodexCreditRecheck =
     dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
 
+pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
+
 pub struct SchedulerEngine {
     pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
+    pub codex_reimport_refresh: std::sync::OnceLock<Box<CodexReimportRefresh>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
@@ -391,6 +394,7 @@ impl SchedulerEngine {
         ));
         Self {
             codex_credit_recheck: Default::default(),
+            codex_reimport_refresh: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),
