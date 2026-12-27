@@ -1498,6 +1498,19 @@ fn owner_of(vm: &Value) -> String {
     }
 }
 
+/// Map a probed proxy RTT (`proxies.latency_ms`) to the default Codex `sub_weight`
+/// when a slot has no explicit manual `policy.weight` / `weight`.
+pub fn codex_proxy_latency_default_weight(latency_ms: u32) -> f64 {
+    match latency_ms {
+        0 => 10.0,
+        1..=60 => 40.0,
+        61..=150 => 22.0,
+        151..=300 => 10.0,
+        301..=500 => 4.0,
+        _ => 2.0,
+    }
+}
+
 /// The loop body of `buildConfigSnapshot` for one Codex slot (scheduler-runtime.mjs:3243-3394,
 /// `codex === true` branches): `vm = runtime ? mergeCodexRuntimeIntoVm(rawVm, runtime) : rawVm`,
 /// then a `codex_vm` node (provider / protocol `openai`, `codexScheduleLevel`, plan tier from the
@@ -1546,19 +1559,6 @@ fn owner_of(vm: &Value) -> String {
 ///   `__proto__` / `constructor` / `prototype` dropped at every depth, anything deeper than 12
 ///   levels → `null`. A non-string column value that is already an object is sanitised the same
 ///   way. The merge reads every key except `vm_id`, `used_*_pct`, `reset_*_at` and `updated_at`.
-/// Map a probed proxy RTT (`proxies.latency_ms`) to the default Codex `sub_weight`
-/// when a slot has no explicit manual `policy.weight` / `weight`.
-pub fn codex_proxy_latency_default_weight(latency_ms: u32) -> f64 {
-    match latency_ms {
-        0 => 10.0,
-        1..=60 => 40.0,
-        61..=150 => 22.0,
-        151..=300 => 10.0,
-        301..=500 => 4.0,
-        _ => 2.0,
-    }
-}
-
 pub fn build_codex_node(
     raw_vm: &Value,
     runtime: Option<&Value>,
