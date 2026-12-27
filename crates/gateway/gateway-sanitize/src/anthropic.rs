@@ -1735,11 +1735,33 @@ fn detect_third_party_agent_header_in_text(text: &str) -> Option<&'static str> {
     let mut detected: Option<&'static str> = None;
     let _ = transform_with_protection(text, FenceProtectionMode::FencedAndInline, |segment| {
         if detected.is_none() {
-            detected = gateway_proto::inbound::text_matches_clone_signature(segment);
+            detected =
+                gateway_proto::inbound::text_matches_third_party_agent_system_header(segment);
         }
         Cow::Borrowed(segment)
     });
     detected
+}
+
+fn is_workspace_doc_reminder_inner(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let mut head_end = trimmed.len().min(320);
+    while head_end > 0 && !trimmed.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = &trimmed[..head_end];
+    head.contains("Contents of ")
+        && (head.contains("CLAUDE.md")
+            || head.contains("AGENTS.md")
+            || head.contains("MEMORY.md"))
+}
+
+/// Returns `true` for Claude Code workspace instruction reminders (`<system-reminder>Contents of
+/// .../CLAUDE.md` / `AGENTS.md` / `MEMORY.md`), which contain user repository docs and must NEVER
+/// be treated as third-party coding agent system headers or rewritten during 3P prompt scrubbing.
+fn is_workspace_doc_reminder(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<system-reminder") && is_workspace_doc_reminder_inner(trimmed)
 }
 
 fn scrub_third_party_agent_structural_headers<'a>(
@@ -2097,6 +2119,9 @@ fn sanitize_anchored_user_text<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig
     let mut changed = false;
     for (start, end) in ranges.into_iter().rev() {
         let inner = &out[start..end];
+        if is_workspace_doc_reminder_inner(inner) {
+            continue;
+        }
         let transformed =
             transform_with_protection(inner, FenceProtectionMode::FencedAndInline, |seg| {
                 sanitize_brand_text_slice(seg, cfg)
@@ -3589,6 +3614,7 @@ impl AnthropicPreSanitizer {
             && is_anthropic_managed_slot(ctx)
             && draft_targets_anthropic_model(draft)
             && !ctx.is_exempt_official_cc_passthrough()
+            && !draft.facts().client_origin.is_verified_official_cc()
         {
             self.scrub_third_party_brands(draft, cfg);
         }
@@ -4085,7 +4111,9 @@ impl AnthropicPreSanitizer {
         draft: &mut AttemptDraft,
         cfg: &AnthropicSanitizerConfig,
     ) {
-        if !draft_targets_anthropic_model(draft) {
+        if !draft_targets_anthropic_model(draft)
+            || draft.facts().client_origin.is_verified_official_cc()
+        {
             return;
         }
         let has_prompt_work = cfg.has_active_prompt_work();
@@ -4142,7 +4170,7 @@ impl AnthropicPreSanitizer {
                 }
             }
             if detected_third_party_agent.is_none() {
-                for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
+                for item in &draft.items()[..leading_end] {
                     if item.readonly_protected || item.role != FlatRole::User {
                         continue;
                     }
@@ -4154,8 +4182,14 @@ impl AnthropicPreSanitizer {
                     else {
                         continue;
                     };
-                    let hit = if item.is_system_context || Some(idx) != final_leading_user_text_idx
-                    {
+                    if is_workspace_doc_reminder(text) {
+                        continue;
+                    }
+                    // Never scan ordinary non-system-context user blocks (e.g. multi-block PR diffs
+                    // or pasted docs) with general 3P signatures; only inspect `is_system_context`
+                    // items or explicit structural harness wrapper tags (`<runtime_info>` T3 Code /
+                    // `<codebuddy_background_info>`).
+                    let hit = if item.is_system_context {
                         detect_third_party_agent_header_in_text(text)
                     } else if text.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text) {
                         Some("t3_code")
@@ -4265,7 +4299,13 @@ impl AnthropicPreSanitizer {
                 else {
                     continue;
                 };
-                if Some(idx) == final_leading_user_text_idx {
+                if is_workspace_doc_reminder(text) {
+                    continue;
+                }
+                if !item.is_system_context {
+                    // Ordinary user content blocks (both multi-block `messages[0]` attachments/diffs
+                    // and the final user turn): never apply general brand rewriting here; only strip
+                    // explicit T3 Code / CodeBuddy structural harness wrapper tags when present.
                     if has_agent_header_work
                         && text.contains('<')
                         && (RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text)

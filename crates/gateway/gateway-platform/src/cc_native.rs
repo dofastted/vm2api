@@ -200,6 +200,7 @@ fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMo
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     ) && matches!(base_mode, CcPromptMode::Zero | CcPromptMode::Custom)
+        && !draft.facts().client_origin.is_verified_official_cc()
         && is_anthropic_model
         && draft
             .passthrough()

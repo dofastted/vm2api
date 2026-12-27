@@ -2419,7 +2419,8 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             if let Some(obj) = pol_val.as_object_mut() {
                 let brand_scrub_eligible =
                     gateway_sanitize::anthropic::is_anthropic_managed_slot(slot_ctx)
-                        && gateway_sanitize::anthropic::draft_targets_anthropic_model(draft);
+                        && gateway_sanitize::anthropic::draft_targets_anthropic_model(draft)
+                        && !draft.facts().client_origin.is_verified_official_cc();
                 obj.insert(
                     "anthropic_brand_scrub_eligible".to_owned(),
                     Value::Bool(brand_scrub_eligible),

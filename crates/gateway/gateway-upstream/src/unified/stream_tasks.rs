@@ -27,7 +27,7 @@ use super::{
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
     record_usage_and_billing_standalone, session_id_for_log, stop_reason_denies_tool_continuation,
-    target_channel_via, valid_utf8_prefix_len,
+    target_channel_via, tool_continuation_session_scope, valid_utf8_prefix_len,
 };
 
 fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
@@ -664,8 +664,16 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             }
             blocked_ids.push(client_id);
         }
-        non_resumable_tool_continuations
-            .record_non_resumable_tool_ids(ctx_clone.api_key.id.as_str(), blocked_ids);
+        let cont_scope = tool_continuation_session_scope(
+            ctx_clone.api_key.id.as_str(),
+            scheduler_session_clone.as_deref(),
+            resume_session_key_clone.as_deref(),
+        );
+        non_resumable_tool_continuations.record_non_resumable_tool_ids(
+            ctx_clone.api_key.id.as_str(),
+            cont_scope.as_deref(),
+            blocked_ids,
+        );
     }
     let final_state = if ended_as_refusal {
         "refusal"
@@ -2356,8 +2364,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     ) && !observed_claude_tool_use_ids.is_empty()
         && stop_reason_denies_tool_continuation(observed_stop_reason.as_deref(), ended_as_refusal)
     {
+        let cont_scope = tool_continuation_session_scope(
+            ctx_clone.api_key.id.as_str(),
+            scheduler_session_clone.as_deref(),
+            resume_session_key_clone.as_deref(),
+        );
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),
+            cont_scope.as_deref(),
             observed_claude_tool_use_ids,
         );
     }

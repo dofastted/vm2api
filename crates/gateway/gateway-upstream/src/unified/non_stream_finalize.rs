@@ -22,7 +22,7 @@ use super::{
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
     observe_sse_billing_frame, record_session_last_message_id, response_history_directives,
-    session_id_for_log, stop_reason_denies_tool_continuation,
+    session_id_for_log, stop_reason_denies_tool_continuation, tool_continuation_session_scope,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -356,8 +356,17 @@ impl FailoverRunner {
                 .filter(|s| !s.is_empty())
                 .collect();
             if !ids.is_empty() {
+                let cont_scope = tool_continuation_session_scope(
+                    ctx.api_key.id.as_str(),
+                    effective_pre_session_id.as_deref(),
+                    facts.session_key.as_deref(),
+                );
                 self.non_resumable_tool_continuations()
-                    .record_non_resumable_tool_ids(ctx.api_key.id.as_str(), ids);
+                    .record_non_resumable_tool_ids(
+                        ctx.api_key.id.as_str(),
+                        cont_scope.as_deref(),
+                        ids,
+                    );
             }
         }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
@@ -615,8 +624,17 @@ impl FailoverRunner {
                     })
                     .collect();
                 if !ids.is_empty() {
+                    let cont_scope = tool_continuation_session_scope(
+                        ctx.api_key.id.as_str(),
+                        effective_pre_session_id.as_deref(),
+                        facts.session_key.as_deref(),
+                    );
                     self.non_resumable_tool_continuations()
-                        .record_non_resumable_tool_ids(ctx.api_key.id.as_str(), ids);
+                        .record_non_resumable_tool_ids(
+                            ctx.api_key.id.as_str(),
+                            cont_scope.as_deref(),
+                            ids,
+                        );
                 }
             }
         }

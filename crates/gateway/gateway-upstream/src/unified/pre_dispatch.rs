@@ -98,11 +98,24 @@ fn is_data_uri_base64(s: &str) -> bool {
 
 #[inline]
 fn looks_like_base64_blob(s: &str) -> bool {
-    is_data_uri_base64(s)
-        || (s.len() >= 512
-            && s.as_bytes().iter().take(128).all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-            }))
+    if is_data_uri_base64(s) {
+        return true;
+    }
+    if s.len() < 512 {
+        return false;
+    }
+    let mut non_ws = 0usize;
+    for &b in s.as_bytes().iter().take(256) {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
+            non_ws += 1;
+        } else {
+            return false;
+        }
+    }
+    non_ws >= 64
 }
 
 #[inline]
@@ -3194,6 +3207,7 @@ mod tests {
             estimate_anthropic_context_tokens_conservative(&minified_over_1m, limit) > limit,
             "whitespace-free instructions over 1M must not bypass guard as base64"
         );
+        let mime_wrapped_b64 = format!("{}\r\n", "QUFB".repeat(19)).repeat(80_000);
         let data_uri_media = json!({
             "model": "claude-sonnet-5-5",
             "messages": [{
@@ -3204,14 +3218,15 @@ mod tests {
                     "content": [{
                         "type": "custom_blob",
                         "url": format!("data:image/png;base64,{}", "QUFB".repeat(1_500_000)),
-                        "b64_json": "QUFB".repeat(1_500_000)
+                        "b64_json": "QUFB".repeat(1_500_000),
+                        "data": mime_wrapped_b64
                     }]
                 }]
             }]
         });
         assert!(
             estimate_anthropic_context_tokens_conservative(&data_uri_media, limit) < 10_000,
-            "data URI and b64_json payloads must be capped as fixed binary media tokens"
+            "data URI, b64_json, and MIME-wrapped base64 must be capped as fixed media tokens"
         );
     }
 
