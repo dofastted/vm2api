@@ -577,8 +577,10 @@ pub(crate) fn stage_auth_claude_with(
                 if installed_ok.is_err() || now.is_err() {
                     return Err((code.to_owned(), error.to_owned()));
                 }
+                // Outside the macro: `tracing` brings its own `Value` into scope there.
+                let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
                 tracing::warn!(
-                    vm = vm.get("id").and_then(Value::as_str).unwrap_or(""),
+                    vm = vm_id,
                     code,
                     error,
                     "[slot-shell] CRAG auth CLI refresh failed; login goes on with the installed, still valid tree"
