@@ -151,6 +151,8 @@ pub(super) struct Settlements {
     /// Start of the last batch. Its owner alone may take operations of other
     /// keys. Never wait for it while holding a PG client.
     pub(super) turn: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Keys which shared batches have yet to visit before starting over.
+    pass: parking_lot::Mutex<Vec<String>>,
     /// Keys kept out of shared batches: failures so far and the next retry.
     pub(super) isolated: parking_lot::Mutex<HashMap<String, (u32, std::time::Instant)>>,
     refresh: parking_lot::Mutex<Refresh>,
@@ -1456,7 +1458,7 @@ impl GatewayAuthStore {
 
     /// Take queued operations, those of `key` first. Another key joins only a
     /// `shared` batch, and never while it is isolated.
-    fn take_local_ops(
+    pub(super) fn take_local_ops(
         &self,
         key: Option<&str>,
         own_op: Option<&str>,
@@ -1487,15 +1489,23 @@ impl GatewayAuthStore {
             room = take(key, own_op);
         }
         if shared && room {
-            let keys: Vec<String> = self
-                .local_dirty_queue
-                .iter()
-                .map(|entry| entry.key().clone())
-                .filter(|other| Some(other.as_str()) != key && !self.settlements.is_isolated(other))
-                .take(limit)
-                .collect();
-            for key in keys {
-                if !take(&key, None) {
+            // The map has a fixed order. Full batches which each start at its
+            // front would never reach the keys at its end.
+            let mut pass = self.settlements.pass.lock();
+            let mut refilled = false;
+            loop {
+                let Some(other) = pass.pop() else {
+                    if refilled {
+                        break;
+                    }
+                    refilled = true;
+                    pass.extend(self.local_dirty_queue.iter().map(|e| e.key().clone()));
+                    continue;
+                };
+                if Some(other.as_str()) != key
+                    && !self.settlements.is_isolated(&other)
+                    && !take(&other, None)
+                {
                     break;
                 }
             }

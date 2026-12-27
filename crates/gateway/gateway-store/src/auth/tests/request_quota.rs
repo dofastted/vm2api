@@ -3193,6 +3193,34 @@ async fn charged_requests_leave_the_backlog_before_their_cache_refresh() {
     pg.cleanup().await;
 }
 
+#[tokio::test]
+async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let queue = |key: &str, round: usize| {
+        let (_, mut delta) = operation("op");
+        delta.key_id = key.to_owned();
+        auth.accumulate_local_dirty_with_op(&format!("{key}:{round}"), &delta);
+    };
+    for i in 0..20 {
+        queue(&format!("b{i:03}"), 0);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 1..=5 {
+        let ops = auth.take_local_ops(None, None, true, 4);
+        assert_eq!(ops.len(), 4);
+        for (_, delta) in ops {
+            queue(&delta.key_id, round);
+            seen.insert(delta.key_id);
+        }
+    }
+    assert_eq!(seen.len(), 20);
+    // A batch with room takes everything, also what came in meanwhile.
+    assert_eq!(auth.take_local_ops(None, None, true, 100).len(), 20);
+    assert!(auth.local_dirty_queue.is_empty());
+    pg.cleanup().await;
+}
+
 #[test]
 fn refresh_passes_over_no_key_while_others_stay_busy() {
     let mut refresh = billing::Refresh::default();
