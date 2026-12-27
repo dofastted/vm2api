@@ -53,6 +53,9 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::vm_file::{Patch, VmStore};
 use vm2_store::Store as Vm2Store;
 
+mod auto_refresh;
+use auto_refresh::AutomaticRefresh;
+
 const CODEX_OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const CODEX_OAUTH_DESKTOP_AUTH_URL: &str = "https://chatgpt.com/codex/desktop-auth";
 const CODEX_OAUTH_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
@@ -1570,8 +1573,22 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         vm: &Value,
     ) -> Result<Value, CodexCredError> {
+        self.refresh_via_shared_kernel_when(vm_id, vm, None).await
+    }
+
+    async fn refresh_via_shared_kernel_when(
+        &self,
+        vm_id: &str,
+        vm: &Value,
+        automatic: Option<AutomaticRefresh<'_>>,
+    ) -> Result<Value, CodexCredError> {
         let _guard = self.lock_grant(vm_id).await;
         self.check_grant(vm_id, &refresh_grant(vm))?;
+        if let Some(check) = automatic
+            && let Some(out) = self.skip_automatic_refresh(vm_id, check)?
+        {
+            return Ok(out);
+        }
         let first = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
             .next()
@@ -1780,6 +1797,18 @@ impl GatewaySlotCredRuntime {
         source: &str,
         commit: TokenCommit<'_>,
     ) -> Result<Value, CodexCredError> {
+        self.commit_codex_tokens_with_vm(vm_id, tokens, source, commit)
+            .await
+            .map(|(out, _vm)| out)
+    }
+
+    async fn commit_codex_tokens_with_vm(
+        &self,
+        vm_id: &str,
+        tokens: &ParsedCodexTokens,
+        source: &str,
+        commit: TokenCommit<'_>,
+    ) -> Result<(Value, Value), CodexCredError> {
         let replace_credentials = matches!(commit, TokenCommit::Replace);
         if let TokenCommit::Refresh(request) = commit {
             self.check_grant(vm_id, request)?;
@@ -2238,12 +2267,15 @@ impl GatewaySlotCredRuntime {
             CpRoutesState::now_ms() as f64,
             Some(&routing_cur),
         );
-        Ok(json!({
-            "ok": true,
-            "vm": vm_summary,
-            "platform": "openai",
-            "source": source,
-        }))
+        Ok((
+            json!({
+                "ok": true,
+                "vm": vm_summary,
+                "platform": "openai",
+                "source": source,
+            }),
+            updated_val,
+        ))
     }
 }
 
@@ -2873,7 +2905,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
         let _new_account = self.claim_new_account(vm_id, &tokens, body).await?;
-        self.commit_codex_tokens(vm_id, &tokens, load_source, TokenCommit::Replace)
+        self.commit_codex_import(vm_id, &tokens, load_source)
             .await
     }
 
@@ -2893,7 +2925,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         }
         self.siwc().refuse_codex(vm_id)?;
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", TokenCommit::Replace)
+        self.commit_codex_import(vm_id, &tokens, "codex-edit")
             .await
     }
 
@@ -2954,8 +2986,22 @@ impl GatewaySlotCredRuntime {
     }
 
     async fn refresh_per_slot(&self, vm_id: &str, vm: &Value) -> Result<Value, CodexCredError> {
+        self.refresh_per_slot_when(vm_id, vm, None).await
+    }
+
+    async fn refresh_per_slot_when(
+        &self,
+        vm_id: &str,
+        vm: &Value,
+        automatic: Option<AutomaticRefresh<'_>>,
+    ) -> Result<Value, CodexCredError> {
         let _guard = self.lock_grant(vm_id).await;
         self.check_grant(vm_id, &refresh_grant(vm))?;
+        if let Some(check) = automatic
+            && let Some(out) = self.skip_automatic_refresh(vm_id, check)?
+        {
+            return Ok(out);
+        }
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let refresh_tok = accounts
             .first()
@@ -3229,13 +3275,13 @@ pub(crate) mod tests {
 
     impl vm2_panel::routing::RoutingHooks for NoopRoutingHooks {}
 
-    fn make_jwt(claims: &Value) -> String {
+    pub(super) fn make_jwt(claims: &Value) -> String {
         let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
         format!("{hdr}.{body}.sig")
     }
 
-    async fn build_test_runtime(
+    pub(super) async fn build_test_runtime(
         routing_doc: Value,
     ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
         let (dir, mut rt, wake) = build_runtime_with_database(
@@ -3307,7 +3353,7 @@ pub(crate) mod tests {
         rt.vm_store.write(vm_id, &obj).expect("write vm.json");
     }
 
-    async fn spawn_mock_oauth_server(
+    pub(super) async fn spawn_mock_oauth_server(
         responses: Vec<(u16, Value)>,
     ) -> (String, tokio::task::JoinHandle<()>) {
         use axum::Router;
@@ -3577,6 +3623,57 @@ pub(crate) mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_import_expired_access_refreshes_without_reauthorization() {
+        let (dir, mut rt, _) = build_test_runtime(json!({})).await;
+        Arc::get_mut(&mut Arc::get_mut(&mut rt).unwrap().codex_supervisor)
+            .unwrap()
+            .use_per_slot_fixture();
+        let id = "vm-auto-refresh-import";
+        let vm = json!({
+            "id": id, "platform": "openai", "status": "running",
+            "proxy": { "id": "px-local" }
+        });
+        seed_codex_vm(&rt, id, vm.clone());
+        let fresh = make_jwt(&json!({"exp": 4_102_444_800i64}));
+        let (url, server) = spawn_mock_oauth_server(vec![(
+            200,
+            json!({
+                "access_token": fresh, "refresh_token": "rt-rotated", "expires_in": 3600
+            }),
+        )])
+        .await;
+        rt.set_token_url_override(url);
+        let result = rt
+            .codex_import_credential(
+                &vm,
+                &json!({
+                    "mode": "json", "auth_json": {"tokens": {
+                        "access_token": make_jwt(&json!({"exp": 1_000})),
+                        "refresh_token": "rt-still-valid"
+                    }}
+                }),
+                "",
+                "admin",
+            )
+            .await
+            .unwrap();
+        let accounts = read_codex_accounts(&dir, id);
+        assert_eq!(
+            accounts[0]["access_token"], fresh,
+            "an expired imported access token must be refreshed using its valid RT"
+        );
+        assert_eq!(accounts[0]["refresh_token"], "rt-rotated");
+        assert_eq!(result["refreshed"], true);
+        let saved = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
+        assert_eq!(saved["status"], "running");
+        assert_eq!(saved["schedulable"], true);
+        assert_eq!(saved["codex"]["_token_version"], 1);
+        assert!(saved.get("refresh_error").is_none());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn batch_slot(rt: &GatewaySlotCredRuntime, id: &str) -> Value {
@@ -4493,7 +4590,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct EmptyFleet;
+    pub(super) struct EmptyFleet;
     impl gateway_store::FleetSnapshotStore for EmptyFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot::default())

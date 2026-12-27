@@ -5,7 +5,7 @@ use super::*;
 ///   Any `--config` flag, unknown flag, or wrong arity prints `usage:` to stderr and exits `2`.
 /// - Enforces `SharedConfig`, `SingleAccountConfig`, `AccountEnv`, and `AccountDelete` schemas.
 /// - Records every invocation's argv JSON line to `argv_log`.
-fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
+pub(super) fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
     if let Some(parent) = bin_path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
