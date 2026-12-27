@@ -662,9 +662,8 @@ mod stage3_admission_tests {
             });
             let query = official_side_query(&headers, &body);
             assert_eq!(query, if valid { "web_fetch" } else { "" }, "{text:?}");
-            let result = admit_claude_client(&headers, &body, &routing, false, || {
-                RelayVerdict::Absent
-            });
+            let result =
+                admit_claude_client(&headers, &body, &routing, false, || RelayVerdict::Absent);
             assert_eq!(result.allowed, valid, "{text:?}");
         }
     }

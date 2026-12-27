@@ -2283,7 +2283,11 @@ fn web_fetch_chunks_require_an_exact_prefix_under_claude_code_only() {
             "tools": [],
             "messages": [{"role": "user", "content": text}]
         });
-        assert_eq!(is_official_auxiliary_request(&body, None), valid, "{text:?}");
+        assert_eq!(
+            is_official_auxiliary_request(&body, None),
+            valid,
+            "{text:?}"
+        );
         let req = parse_anthropic_inbound(body.to_string().into()).unwrap();
         match evaluate_inbound_gates(&headers, &req, &routing, false) {
             InboundGateOutcome::Allowed { verdict, .. } if valid => {

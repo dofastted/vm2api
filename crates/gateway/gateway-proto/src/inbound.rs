@@ -2297,7 +2297,8 @@ fn is_side_query_body(
         _ => return false,
     };
     if tools.is_empty() {
-        return text.starts_with("\nWeb page content:\n---\n") || WEB_FETCH_CHUNK_PREFIX.is_match(text);
+        return text.starts_with("\nWeb page content:\n---\n")
+            || WEB_FETCH_CHUNK_PREFIX.is_match(text);
     }
     tools.len() == 1
         && WEB_SEARCH_VERSIONED_RE
