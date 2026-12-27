@@ -2354,10 +2354,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             | TargetChannel::CcNativeShm
             | TargetChannel::ApiDirect(WireProtocol::Anthropic)
     ) && !observed_claude_tool_use_ids.is_empty()
-        && stop_reason_denies_tool_continuation(
-            observed_stop_reason.as_deref(),
-            ended_as_refusal,
-        )
+        && stop_reason_denies_tool_continuation(observed_stop_reason.as_deref(), ended_as_refusal)
     {
         non_resumable_tool_continuations.record_non_resumable_tool_ids(
             ctx_clone.api_key.id.as_str(),

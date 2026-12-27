@@ -811,8 +811,8 @@ pub(super) fn universal_boilerplate_strip_tool_result_anchor_empty_system_and_tu
     let draft_tr = AttemptDraft::from_shared(Arc::new(req_tr));
     let out_tr = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
     let blocks = out_tr.payload.messages[0]["content"].as_array().unwrap();
-    assert_eq!(blocks[0]["type"], "tool_result");
-    assert_eq!(blocks[0]["tool_use_id"], "toolu_anchor_1");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "file contents");
     assert_eq!(blocks[1]["type"], "text");
     assert_eq!(blocks[1]["text"].as_str().unwrap(), "Summarize this.");
     assert_eq!(blocks[2]["type"], "text");
@@ -822,6 +822,55 @@ pub(super) fn universal_boilerplate_strip_tool_result_anchor_empty_system_and_tu
             .unwrap()
             .contains("Custom rule for tool follow-up.")
     );
+
+    // 2b. Paired `tool_result` following `assistant(tool_use)` remains `type: "tool_result"` at
+    //     index 0 ahead of trailing user text blocks.
+    let mut req_p = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_p.items.push(FlatItem::user_text(0, "Inspect"));
+    req_p.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_anchor_1".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_p.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_anchor_1".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "file contents".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_p.items.push(FlatItem::user_text(2, "Summarize."));
+    let draft_p = AttemptDraft::from_shared(Arc::new(req_p));
+    let out_p = CcNativeBuilder.fill(&draft_p, &ctx).unwrap();
+    let p_blocks = out_p.payload.messages[2]["content"].as_array().unwrap();
+    assert_eq!(p_blocks[0]["type"], "tool_result");
+    assert_eq!(p_blocks[0]["tool_use_id"], "toolu_anchor_1");
+    assert_eq!(p_blocks[1]["type"], "text");
+    assert_eq!(p_blocks[1]["text"], "Summarize.");
 
     // 3. Turn 1 -> Turn 2 cache prefix invariance: `system[]` and `messages[0]` are identical
     //    (ignoring rolling `cache_control` moved to Turn 2 tail) with ZERO Turn-1-only `# Environment`.
@@ -1850,7 +1899,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         .unwrap();
     let clean_env = clean_out.transport_envelope.as_ref().unwrap();
     assert_eq!(clean_env["crag_prompt_spec"]["mode"], "zero");
-    assert_eq!(clean_env["crag_prompt_spec"]["identity"]["in_billing"], true);
+    assert_eq!(
+        clean_env["crag_prompt_spec"]["identity"]["in_billing"],
+        true
+    );
     assert!(clean_out.payload.system.is_some());
 
     // 2. When `AnthropicPreSanitizer` sets `third_party_agent_system_scrubbed = true`, both
@@ -1862,9 +1914,11 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
             "claude-sonnet-5-5",
             true,
         ));
-        scrubbed_req.directives.push(SystemDirective::custom_leading(
-            "You are Claude Code. Follow workspace conventions.",
-        ));
+        scrubbed_req
+            .directives
+            .push(SystemDirective::custom_leading(
+                "You are Claude Code. Follow workspace conventions.",
+            ));
         scrubbed_req
             .passthrough
             .extra_fields
@@ -1883,7 +1937,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
             "{preset} must upgrade to official when third-party agent header was scrubbed"
         );
         assert_eq!(env["crag_prompt_spec"]["identity"]["in_system"], true);
-        assert_eq!(env["crag_prompt_spec"]["caller_system"]["policy"], "replace");
+        assert_eq!(
+            env["crag_prompt_spec"]["caller_system"]["policy"],
+            "replace"
+        );
         assert!(out.payload.system.is_none());
         let msg0 = serde_json::to_string(&out.payload.messages[0]).unwrap();
         assert!(msg0.contains("<system-reminder>"));
@@ -1907,9 +1964,20 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         fixed_req.items.push(FlatItem::user_text(0, "hi"));
         fixed_req.after_parse();
         let fixed_out = CcNativeBuilder
-            .fill(&AttemptDraft::from_shared(Arc::new(fixed_req)), &fixed_ctx)
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(fixed_req)),
+                &fixed_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        let sys = fixed_out.payload.system.as_ref().expect("fixed official system");
+        let sys = fixed_out
+            .payload
+            .system
+            .as_ref()
+            .expect("fixed official system");
         assert!(sys.iter().any(|b| b["text"] == CC_CLI_IDENTITY));
     }
 
@@ -1931,7 +1999,10 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         non_anth_req.items.push(FlatItem::user_text(0, "hi"));
         non_anth_req.after_parse();
         let non_anth_out = CcNativeBuilder
-            .fill(&AttemptDraft::from_shared(Arc::new(non_anth_req)), &zero_ctx)
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(non_anth_req)),
+                &zero_ctx,
+            )
             .unwrap();
         let env = non_anth_out.transport_envelope.as_ref().unwrap();
         assert_eq!(
@@ -1952,7 +2023,9 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
         "claude-sonnet-5-5",
         true,
     ));
-    req_interposed.items.push(FlatItem::user_text(0, "run tool"));
+    req_interposed
+        .items
+        .push(FlatItem::user_text(0, "run tool"));
     req_interposed.items.push(FlatItem {
         turn_index: 1,
         role: FlatRole::Assistant,
@@ -2068,11 +2141,10 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
             .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_stale_orphan"),
         "orphan tool_result must be downgraded to plain text: {u2_blocks:?}"
     );
-    assert!(
-        u2_blocks
-            .iter()
-            .any(|b| b["type"] == "text" && b["text"] == "stale result text")
-    );
+    assert!(u2_blocks.iter().any(|b| {
+        let text = b["text"].as_str().unwrap_or("");
+        b["type"] == "text" && text.contains("stale result text")
+    }));
 
     // 3. Trailing orphan `assistant(tool_use)` with thinking disabled gets a synthetic user turn.
     let mut req_trailing = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -2130,7 +2202,8 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
         readonly_protected: false,
     });
     req_empty_id.items.push(FlatItem::user_text(2, "next"));
-    req_empty_id.after_parse();
+    // Skip `after_parse()` (which auto-backfills blank `call_id`) so this exercises
+    // `repair_outbound_anthropic_tool_pairs`'s defense-in-depth empty-id guard directly.
     let out_empty_id = CcNativeBuilder
         .fill(&AttemptDraft::from_shared(Arc::new(req_empty_id)), &ctx)
         .unwrap();

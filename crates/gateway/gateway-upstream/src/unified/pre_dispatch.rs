@@ -213,7 +213,8 @@ pub(crate) fn estimate_anthropic_context_tokens_conservative(
                                     tokens = tokens
                                         .saturating_add(estimate_conservative_text_tokens(name));
                                 }
-                                if let Some(args) = obj.get("arguments").or_else(|| obj.get("input"))
+                                if let Some(args) =
+                                    obj.get("arguments").or_else(|| obj.get("input"))
                                 {
                                     stack.push(WorkItem::Generic(args));
                                 }
@@ -1789,8 +1790,10 @@ impl FailoverRunner {
             let max_ctx_tokens = resolve_anthropic_max_context_tokens(&routing_snap.raw);
             let fast_skip_bytes = max_ctx_tokens.saturating_mul(3) / 2;
             if max_ctx_tokens > 0 && (ctx.raw_body.len() as u64) >= fast_skip_bytes {
-                let estimated =
-                    estimate_anthropic_context_tokens_conservative(inbound_body_json, max_ctx_tokens);
+                let estimated = estimate_anthropic_context_tokens_conservative(
+                    inbound_body_json,
+                    max_ctx_tokens,
+                );
                 if estimated > max_ctx_tokens {
                     let message = format!(
                         "prompt is too long: estimated {estimated} tokens > {max_ctx_tokens} maximum"
@@ -3078,7 +3081,9 @@ mod tests {
             DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS
         );
         assert_eq!(
-            resolve_anthropic_max_context_tokens(&json!({ "anthropic": { "max_context_tokens": 0 } })),
+            resolve_anthropic_max_context_tokens(
+                &json!({ "anthropic": { "max_context_tokens": 0 } })
+            ),
             0
         );
         assert_eq!(
@@ -3103,7 +3108,7 @@ mod tests {
         });
         let est_900k = estimate_anthropic_context_tokens_conservative(&ok_900k, limit);
         assert!(
-            est_900k <= limit && est_900k >= 850_000,
+            (850_000..=limit).contains(&est_900k),
             "900k ASCII prompt should estimate ~900k without false rejection, got {est_900k}"
         );
 

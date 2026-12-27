@@ -2826,8 +2826,9 @@ mod tests {
         });
 
         let sanitized_bad = sanitize_js_inbound_for_refusal(&to_js(&bad_raw));
-        let sanitized_bad_sig = vm2_risk::fingerprint::refusal_request_signature(&sanitized_bad, None)
-            .expect("sanitized bad prompt must yield a MinHash signature");
+        let sanitized_bad_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&sanitized_bad, None)
+                .expect("sanitized bad prompt must yield a MinHash signature");
 
         struct SpyRiskStore {
             stored_sig: Vec<u32>,
@@ -2987,8 +2988,9 @@ mod tests {
         // 2. `build_gate_request` (`run_gate` path): sets `repo_present = false`, so even if
         //    the risk store held a legacy raw-wrapper signature that would match raw `review.inbound`,
         //    `Gate::run` skips S8 completely (0 guard lookups) and allows the benign user.
-        let raw_wrapper_sig = vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
-            .expect("raw bad body produces signature");
+        let raw_wrapper_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
+                .expect("raw bad body produces signature");
         let raw_spy = Arc::new(SpyRiskStore {
             stored_sig: raw_wrapper_sig,
             guard_lookups: AtomicUsize::new(0),

@@ -2416,7 +2416,10 @@ mod tests {
             unrelated["anthropic"]["third_party_system_prompt_scrub"],
             json!(false)
         );
-        assert_eq!(unrelated["anthropic"]["max_context_tokens"], json!(1_000_000));
+        assert_eq!(
+            unrelated["anthropic"]["max_context_tokens"],
+            json!(1_000_000)
+        );
 
         // Standalone third_party_system_prompt_scrub & max_context_tokens validation + round-trip.
         let scrub_rec = rt_partial

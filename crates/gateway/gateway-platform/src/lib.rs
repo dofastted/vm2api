@@ -379,7 +379,9 @@ pub(crate) fn repair_outbound_anthropic_tool_pairs(messages: &mut Vec<serde_json
                     {
                         let present: HashSet<String> = next_blocks
                             .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            })
                             .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
                             .map(str::to_owned)
                             .collect();

@@ -733,13 +733,9 @@ pub fn classify_upstream_400_corpus_enrollment(
     let mut distill_probe = snapshot_distill.cloned().unwrap_or_default();
     distill_probe.enabled = true;
     distill_probe.needles.clear();
-    if let Some(hit) = match_distill_rules(
-        model,
-        &scan_text,
-        &distill_probe,
-        jev_config,
-        regex_cache,
-    ) {
+    if let Some(hit) =
+        match_distill_rules(model, &scan_text, &distill_probe, jev_config, regex_cache)
+    {
         let bucket = match hit.rule {
             "distill_hard_policy" => "distill_hard_policy",
             "distill:thinking_leak" => "distill_thinking_leak",
@@ -1479,8 +1475,7 @@ impl UnifiedPreDispatchGate {
         if !setting_flag(&snapshot.settings, "refusal_guard_enabled", true) {
             return None;
         }
-        let upstream_400_on =
-            setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
+        let upstream_400_on = setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
         let hard_policy = HardRulesPolicy::from_settings(&snapshot.settings);
         let model = inbound_json
             .get("model")
@@ -3834,9 +3829,7 @@ impl UnifiedPreDispatchGate {
                     .filter(|s| !s.is_empty() && !crate::vm2_engine::is_low_signal_text(s)),
             };
 
-            if official_400_opt_in
-                && let Some(ref cleaned) = cleaned_user
-            {
+            if official_400_opt_in && let Some(ref cleaned) = cleaned_user {
                 let corpus_non_empty = self
                     .official_400_corpus
                     .read()

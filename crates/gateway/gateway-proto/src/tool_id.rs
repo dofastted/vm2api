@@ -43,10 +43,7 @@ pub const USE_BLOCK_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_
 #[inline]
 pub fn is_valid_anthropic_server_tool_use_id(id: &str) -> bool {
     id.strip_prefix("srvtoolu_").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 

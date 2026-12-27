@@ -5724,9 +5724,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "claude-sonnet-5-5",
         true,
     ));
-    clean_req
-        .directives
-        .push(SystemDirective::custom_leading("You are a helpful SQL assistant."));
+    clean_req.directives.push(SystemDirective::custom_leading(
+        "You are a helpful SQL assistant.",
+    ));
     clean_req.items.push(FlatItem::user_text(0, "SELECT 1"));
     clean_req.after_parse();
     let mut clean_draft = AttemptDraft::from_shared(Arc::new(clean_req));
@@ -5739,11 +5739,10 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "You are a helpful SQL assistant."
     );
     assert!(
-        clean_draft
+        !clean_draft
             .passthrough()
             .extra_fields
-            .get("third_party_agent_system_scrubbed")
-            .is_none()
+            .contains_key("third_party_agent_system_scrubbed")
     );
 
     // 4. Multi-block `system[]` under opt-in `third_party_system_prompt_scrub` scrubs sibling
@@ -5754,9 +5753,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
         "claude-sonnet-5-5",
         true,
     ));
-    multi_req
-        .directives
-        .push(SystemDirective::custom_leading("You are Codex, an engineering assistant."));
+    multi_req.directives.push(SystemDirective::custom_leading(
+        "You are Codex, an engineering assistant.",
+    ));
     multi_req.directives.push(SystemDirective::custom_leading(
         "Follow Codex CLI tool usage conventions carefully.",
     ));
@@ -5814,7 +5813,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
 #[test]
 fn server_tool_use_id_sanitization_rewrites_invalid_ids_and_rejects_empty_locally() {
     assert!(is_valid_anthropic_server_tool_use_id("srvtoolu_01ABC_xyz"));
-    assert!(!is_valid_anthropic_server_tool_use_id("srvtoolu_bad-hyphen"));
+    assert!(!is_valid_anthropic_server_tool_use_id(
+        "srvtoolu_bad-hyphen"
+    ));
     assert!(!is_valid_anthropic_server_tool_use_id("toolu_01ABC"));
     assert!(!is_valid_anthropic_server_tool_use_id("srvtoolu_"));
     assert!(!is_valid_anthropic_server_tool_use_id(""));
@@ -5918,11 +5919,8 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
     }
 
     let make_draft = |model: &str| {
-        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
-            WireProtocol::Anthropic,
-            model,
-            true,
-        ));
+        let mut req =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, model, true));
         req.directives.push(SystemDirective::custom_leading(
             "You are Codex, an engineering assistant running in Codex CLI.",
         ));
@@ -5939,11 +5937,10 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
         .unwrap();
     assert!(d_default.directives()[0].text.contains("You are Codex"));
     assert!(
-        d_default
+        !d_default
             .passthrough()
             .extra_fields
-            .get("third_party_agent_system_scrubbed")
-            .is_none()
+            .contains_key("third_party_agent_system_scrubbed")
     );
 
     let cfg_enabled_both = AnthropicSanitizerConfig::from_routing_json(&json!({
@@ -5983,10 +5980,9 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 d.directives()[0].text
             );
             assert!(
-                d.passthrough()
+                !d.passthrough()
                     .extra_fields
-                    .get("third_party_agent_system_scrubbed")
-                    .is_none(),
+                    .contains_key("third_party_agent_system_scrubbed"),
                 "non-Anthropic model `{non_anthropic_model}` must NEVER set scrubbed flag"
             );
         }
@@ -6014,10 +6010,9 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 d.directives()[0].text
             );
             assert!(
-                d.passthrough()
+                !d.passthrough()
                     .extra_fields
-                    .get("third_party_agent_system_scrubbed")
-                    .is_none(),
+                    .contains_key("third_party_agent_system_scrubbed"),
                 "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER set scrubbed flag"
             );
         }

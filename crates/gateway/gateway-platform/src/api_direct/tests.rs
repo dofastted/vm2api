@@ -2808,7 +2808,10 @@ fn anthropic_api_direct_emits_omitted_empty_and_none_thinking_across_signature_f
 
 #[test]
 fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pairs() {
-    let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-dirty");
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "ep-dirty",
+    );
 
     // 1. Non-advisor server tool `model` stripped + root `type: object` + `anyOf` flattened +
     //    orphan `tool_use` gets synthesized `tool_result` + invalid `server_tool_use.id` normalized.
@@ -2884,7 +2887,9 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
     assert!(tools[1]["input_schema"].get("anyOf").is_none());
     assert!(tools[1]["input_schema"]["properties"].get("id").is_some());
     assert!(tools[1]["input_schema"]["properties"].get("slug").is_some());
-    let srv_id = out.payload.messages[1]["content"][0]["id"].as_str().unwrap();
+    let srv_id = out.payload.messages[1]["content"][0]["id"]
+        .as_str()
+        .unwrap();
     assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(srv_id));
     let last = out.payload.messages.last().unwrap();
     assert_eq!(last["role"], "user");

@@ -108,9 +108,8 @@ static CLONE_GEMINI_CLI: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CLONE_ANTIGRAVITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*You are Antigravity\b").unwrap());
-static CLONE_SILLYTAVERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^\s*(?:You are\s+SillyTavern\b|\[SillyTavern\b)").unwrap()
-});
+static CLONE_SILLYTAVERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*(?:You are\s+SillyTavern\b|\[SillyTavern\b)").unwrap());
 static CLONE_CLINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*You are (?:Cline|Roo|Kilo Code)\b").unwrap());
 static CLONE_DEEPSEEK: LazyLock<Regex> =

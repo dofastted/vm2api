@@ -194,7 +194,8 @@ fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMo
     // thinking-signature replacement semantics upstream of this builder.
     let requested_model = draft.facts().requested_model.trim();
     let is_anthropic_model = gateway_proto::is_anthropic_claude_model(draft.effective_model())
-        && (requested_model.is_empty() || gateway_proto::is_anthropic_claude_model(requested_model));
+        && (requested_model.is_empty()
+            || gateway_proto::is_anthropic_claude_model(requested_model));
     if matches!(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm

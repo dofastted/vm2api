@@ -842,7 +842,7 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
         Arc::clone(&engine),
         Arc::new(MockAuthStore::default()),
         Arc::clone(&fleet_arc),
-        Arc::clone(&logs),
+        logs.clone(),
         Arc::new(NoopPreDispatchGate),
         Arc::new(CragUdsClient::new(
             PathBuf::from("/virtual"),
@@ -902,9 +902,7 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
     {
         let usage_logs = logs.usage.lock().unwrap();
         assert_eq!(
-            usage_logs
-                .last()
-                .and_then(|r| r.final_state.as_deref()),
+            usage_logs.last().and_then(|r| r.final_state.as_deref()),
             Some("context_length_exceeded")
         );
     }
@@ -1007,7 +1005,7 @@ pub(super) async fn claude_tool_continuation_breaker_stops_retry_storm_after_una
         Arc::clone(&engine),
         Arc::new(MockAuthStore::default()),
         Arc::clone(&fleet_arc),
-        Arc::clone(&logs),
+        logs.clone(),
         Arc::new(NoopPreDispatchGate),
         Arc::new(CragUdsClient::new(
             PathBuf::from("/virtual"),
@@ -1101,9 +1099,7 @@ pub(super) async fn claude_tool_continuation_breaker_stops_retry_storm_after_una
     {
         let usage_logs = logs.usage.lock().unwrap();
         assert_eq!(
-            usage_logs
-                .last()
-                .and_then(|r| r.final_state.as_deref()),
+            usage_logs.last().and_then(|r| r.final_state.as_deref()),
             Some("tool_continuation_blocked")
         );
     }
