@@ -413,6 +413,35 @@ fn restarted_claude() -> Value {
 }
 
 #[tokio::test]
+async fn same_account_probes_cache_and_settle_each_organization() {
+    let first = restarted_claude();
+    let mut second = first.clone();
+    second["id"] = json!("vm-other");
+    second["claude"]["org_uuid"] = json!("org-other");
+    let host = FakeHost::with(&[first, second]);
+    let cache = cache();
+    for (id, org) in [("vm-cl", "org-cl"), ("vm-other", "org-other")] {
+        let mut profile = max_profile();
+        profile["organization"]["uuid"] = json!(org);
+        let ports = ScriptedPorts {
+            profile: Some(profile),
+            ..Default::default()
+        };
+        let result = build_probe_one(&host, &ports, &cache, id, false, true).await;
+        assert_eq!(result["data"]["ok"], true, "{result}");
+        let key = account_session_key_for_vm(&host.vm(id).unwrap());
+        assert!(cache.peek(&key).is_some());
+        assert_eq!(host.ingested.lock().last().unwrap().0, key);
+    }
+    assert_eq!(cache.stats()["upstream_fetches"], 2);
+    assert!(!failure_applies(
+        &host.vm("vm-other").unwrap(),
+        &host.vm("vm-cl").unwrap(),
+        &Value::Null,
+    ));
+}
+
+#[tokio::test]
 async fn active_usage_reconciles_the_verified_plan_and_completed_stop() {
     let vm = restarted_claude();
     let host = Arc::new(FakeHost::with(std::slice::from_ref(&vm)));
@@ -436,10 +465,8 @@ async fn active_usage_reconciles_the_verified_plan_and_completed_stop() {
     assert_eq!(saved["claude"]["rate_limit_tier"], "default_claude_max_5x");
     assert_eq!(saved["claude"]["account_tier"], "max");
     assert!(saved.get("auto_stop").is_none());
-    assert_eq!(
-        host.account("acct-cl").unwrap()["unified"]["last_probe_check"]["ok"],
-        true
-    );
+    let account = host.account(&account_session_key_for_vm(&vm)).unwrap();
+    assert_eq!(account["unified"]["last_probe_check"]["ok"], true);
 }
 
 #[tokio::test]
@@ -675,7 +702,7 @@ async fn a_cached_failure_of_the_replaced_credential_is_read_again() {
         let cache = cache();
         cache
             .load(
-                "acct-cl",
+                &account_session_key_for_vm(&vm),
                 || async {
                     Fetched {
                         result: json!({
@@ -731,7 +758,8 @@ async fn identity_completed_during_the_read_is_the_same_account() {
                 assert_eq!(saved["auto_stop"]["state"], "completed", "{case}");
                 if status == 200 {
                     assert_eq!(saved["claude"]["account_tier"], "max", "{case}");
-                    assert_eq!(host.ingested.lock()[0].0, "acct-cl", "{case}");
+                    let key = account_session_key_for_vm(&saved);
+                    assert_eq!(host.ingested.lock()[0].0, key, "{case}");
                 }
             }
         }

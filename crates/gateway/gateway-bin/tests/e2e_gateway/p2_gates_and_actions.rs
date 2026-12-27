@@ -677,11 +677,19 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     pg.cleanup().await;
 }
 
-pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
-    let Some(pg) = TestPg::open("p2_readonly").await else {
-        return;
-    };
-    let tmp = TempDir::new("p2-readonly");
+const READ_KEYS: [&str; 6] = [
+    "sk-p2-ro-all",
+    "sk-p2-ro-scoped",
+    "sk-p2-ro-oai",
+    "sk-p2-ro-exp",
+    "sk-p2-ro-dis",
+    "master-p2-token-secret",
+];
+
+async fn public_usage_gateway(
+    pg: &TestPg,
+    tmp: &TempDir,
+) -> (Arc<SchedulerEngine>, WiredGatewayRuntime, Router) {
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
     fs::create_dir_all(&data_dir).unwrap();
@@ -707,11 +715,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
         .unwrap();
     wired.stop_background_jobs();
 
-    let raw_all = "sk-p2-ro-all";
-    let raw_scoped = "sk-p2-ro-scoped";
-    let raw_oai = "sk-p2-ro-oai";
-    let raw_exp = "sk-p2-ro-exp";
-    let raw_dis = "sk-p2-ro-dis";
+    let [raw_all, raw_scoped, raw_oai, raw_exp, raw_dis, master_tok] = READ_KEYS;
     seed_e2e_pg(&pg.pool, raw_all, "http://127.0.0.1:1").await;
 
     let secret = resolve_api_key_hash_secret(None);
@@ -833,7 +837,6 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let master_tok = "master-p2-token-secret";
     let mut dp = wired.dataplane.clone();
     dp.auth_store = gateway_store::GatewayAuthStore::new(
         wired.store.db.clone(),
@@ -844,7 +847,87 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
         },
     );
     let state = GatewayHttpState::new(Arc::clone(&handover), Some(dp));
-    let app = build_gateway_router(state);
+    (engine, wired, build_gateway_router(state))
+}
+
+#[tokio::test]
+async fn public_usage_prefers_current_claude_organization_over_legacy_rows() {
+    let Some(pg) = TestPg::open("p2_org_usage").await else {
+        return;
+    };
+    let tmp = TempDir::new("p2-org-usage");
+    let (engine, _wired, app) = public_usage_gateway(&pg, &tmp).await;
+    let client = pg.pool.get().await.unwrap();
+    for (id, org, used) in [("vm1", "team", 0.17), ("vm2", "pro", 0.54)] {
+        let key = format!("claude:acct_cl_1:{org}");
+        let extra = json!({"unified":{"headers":{
+            "5h":{"utilization":used,"reset":1999999999},
+            "7d":{"utilization":used,"reset":1999999999}
+        }}});
+        client
+            .execute(
+                "INSERT INTO accounts (id, vm_id, extra) VALUES ($1, $2, $3)",
+                &[&key, &id, &extra.to_string()],
+            )
+            .await
+            .unwrap();
+    }
+    // The fixture also has an untagged 25% legacy row bound to vm1. A different
+    // organization on vm2 may read neither that row nor the previous vm2 binding.
+    for (id, org, expected) in [
+        ("vm1", "team", json!(17.0)),
+        ("vm2", "pro", json!(54.0)),
+        ("vm2", "other", Value::Null),
+        ("vm1", "other", json!(25.0)),
+        ("vm1", "mismatch", Value::Null),
+    ] {
+        if org == "mismatch" {
+            client
+                .execute(
+                    "UPDATE accounts SET extra = jsonb_set(extra::jsonb, '{org_uuid}', '\"team\"')::text \
+                     WHERE id = 'acct_cl_1'",
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        let mut config = engine.config_snapshot().raw.clone();
+        config.config_version += 1;
+        let node = &mut config.nodes[0];
+        node.node_key = format!("claude_vm:{id}").into();
+        node.node_id = id.into();
+        node.account_session_key = Some(format!("claude:acct_cl_1:{org}").into());
+        let member = &mut config.pools[0].members[0];
+        member.node_key = node.node_key.clone();
+        member.node_id = node.node_id.clone();
+        let sync = engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: config.config_version,
+            config_snapshot: config,
+        });
+        assert!(sync.applied);
+        let request = Request::get("/v1/usage?platform=claude")
+            .header("x-api-key", READ_KEYS[0])
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (status, _, body) = resp_json_and_status(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["five_hour"]["utilization"], expected, "{id} {org}");
+        if matches!(org, "team" | "pro") {
+            assert_eq!(body["seven_day"]["utilization"], expected);
+        }
+    }
+    drop(client);
+    pg.cleanup().await;
+}
+
+pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
+    let Some(pg) = TestPg::open("p2_readonly").await else {
+        return;
+    };
+    let tmp = TempDir::new("p2-readonly");
+    let (_engine, _wired, app) = public_usage_gateway(&pg, &tmp).await;
+    let [raw_all, raw_scoped, raw_oai, raw_exp, raw_dis, master_tok] = READ_KEYS;
 
     // 1) Models endpoints (`/v1/models`, `/v1beta/models`, single-model, filtering, 404)
     let (st_m1, _, v_m1) = resp_json_and_status(

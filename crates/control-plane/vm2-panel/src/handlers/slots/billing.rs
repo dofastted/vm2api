@@ -83,6 +83,14 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
         .flatten()
 }
 
+/// Usage logs still join on (real account UUID, VM id). Only the window source is scoped.
+pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
+    let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+    vm2_sched_helpers::claude::scoped_identity(&key)?;
+    vm.pointer("/claude/account_uuid")
+        .or_else(|| vm.get("account_uuid"))
+}
+
 /// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
@@ -183,6 +191,10 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
             json!({})
         };
         let vm = by_vm.get(&string(vm_id)).copied().unwrap_or(&fallback);
+        if scoped_billing_uuid(vm).is_some() {
+            // Select one row per slot below, even when both pre- and post-upgrade rows exist.
+            continue;
+        }
         let q = quota_from_account(Some(acc), None, now);
         seen.insert(format!("{}\0{}", s(acc.get("account_id")), s(vm_id)));
         out.push(billing_window_of(acc.get("account_id"), vm_id, vm, &q));
@@ -197,8 +209,9 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         }
         let acc = index.find(accounts, vm);
         let q = quota_from_account(acc, None, now);
-        let id = or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]).cloned();
-        out.push(billing_window_of(id.as_ref(), vm.get("id"), vm, &q));
+        let id = scoped_billing_uuid(vm)
+            .or_else(|| or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]));
+        out.push(billing_window_of(id, vm.get("id"), vm, &q));
     }
     out
 }

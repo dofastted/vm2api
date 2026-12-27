@@ -19,6 +19,7 @@
 //! | [`oauth`] | vm2-oauth `monitor::has_credential_presence` |
 //! | [`dataplane`] | vm2-dataplane `parse_reset_ms`, `to_percent_used`, `json_parse_error_message`, `round8`, model policy, catalog, quota window, `kernel::uds`, `quota::oauth` (ingest subset), `persona_preview_vars`, `gateway_policy_ready`; vm2-gemini `gemini_quota_exhausted_from_explain` |
 
+pub mod claude;
 pub mod dataplane;
 pub mod oauth;
 pub mod panel;
