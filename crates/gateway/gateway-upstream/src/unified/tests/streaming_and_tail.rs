@@ -1584,7 +1584,10 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
     }
     impl FleetSnapshotStore for LimiterFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-            Arc::new(gateway_store::RoutingSnapshot::default())
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({ "health_probe": { "block": { "enabled": false } } }),
+                ..gateway_store::RoutingSnapshot::default()
+            })
         }
         fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
             self.vms

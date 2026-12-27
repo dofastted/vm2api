@@ -664,34 +664,39 @@ impl FailoverRunner {
             let mut official_for_probe =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
                     .then_some(true);
+            let mut is_claude_desktop_probe = false;
             let mut device_for_probe = effective_device_id.clone();
             if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
                 if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
-                    if let InboundGateOutcome::Allowed { verdict, .. } =
-                        evaluate_inbound_gates_from_parts(
-                            &ctx.headers,
-                            ctx.raw_body.as_ref(),
-                            raw_json,
-                            &routing_snap.raw,
-                            false,
-                            None,
-                        )
-                    {
-                        if device_for_probe.is_none() {
-                            if let Some(ref uid) = verdict.user_id {
-                                if !uid.device_id.is_empty() {
-                                    device_for_probe =
-                                        Some(CompactString::from(uid.device_id.as_str()));
+                    match evaluate_inbound_gates_from_parts(
+                        &ctx.headers,
+                        ctx.raw_body.as_ref(),
+                        raw_json,
+                        &routing_snap.raw,
+                        false,
+                        None,
+                    ) {
+                        InboundGateOutcome::Allowed { verdict, .. } => {
+                            if device_for_probe.is_none() {
+                                if let Some(ref uid) = verdict.user_id {
+                                    if !uid.device_id.is_empty() {
+                                        device_for_probe =
+                                            Some(CompactString::from(uid.device_id.as_str()));
+                                    }
                                 }
                             }
+                            if verdict.official {
+                                official_for_probe = Some(true);
+                            }
                         }
-                        if verdict.official {
-                            official_for_probe = Some(true);
+                        InboundGateOutcome::ClaudeDesktopProbe => {
+                            is_claude_desktop_probe = true;
                         }
+                        _ => {}
                     }
                 }
             }
-            if hp_cfg.block.enabled {
+            if hp_cfg.block.enabled && !is_claude_desktop_probe {
                 if let Some(outcome) = self.try_block_probe(
                     ctx,
                     &parsed_inbound,

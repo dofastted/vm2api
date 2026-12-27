@@ -458,6 +458,8 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
                     load_source: "native_login".into(),
                     attempt: None,
                     from_native_login: true,
+                    force_overwrite: true,
+                    allow_duplicate_refresh: false,
                 },
             )
             .await;

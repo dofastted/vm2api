@@ -285,6 +285,8 @@ pub async fn put_package(
         .map(str::to_owned);
     let auto_allocate =
         proxy_override.is_none() && options.get("auto_allocate_proxy") == Some(&Value::Bool(true));
+    let allow_duplicate_refresh =
+        options.get("allow_duplicate_refresh") == Some(&Value::Bool(true));
     let ident = auth.identity();
     let now = lc.deps.clock.now_ms();
     let actor = ident
@@ -322,6 +324,7 @@ pub async fn put_package(
                 auto_allocate_proxy: auto_allocate,
                 actor,
                 load_source: "vm_package_update".into(),
+                allow_duplicate_refresh,
                 ..CommitOpts::default()
             };
             commit
@@ -489,6 +492,8 @@ pub async fn post_package(
         .map(str::to_owned);
     let auto_allocate =
         proxy_override.is_none() && options.get("auto_allocate_proxy") == Some(&Value::Bool(true));
+    let allow_duplicate_refresh =
+        options.get("allow_duplicate_refresh") == Some(&Value::Bool(true));
     let now = lc.deps.clock.now_ms();
     let spec = parse_vm_package(
         &from_serde(&doc),
@@ -578,6 +583,7 @@ pub async fn post_package(
         occupied: rt.occupied_ids(),
         actor,
         load_source: "vm_package_create".into(),
+        allow_duplicate_refresh,
         ..CommitOpts::default()
     };
     let committed = match commit.commit(&spec, None, &opts, &|_| true) {

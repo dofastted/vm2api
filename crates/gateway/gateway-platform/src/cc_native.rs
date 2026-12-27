@@ -45,7 +45,7 @@ pub use persona_audit::{
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
     ensure_additional_properties_false, has_assistant_without_signed_thinking_in_open_loop,
-    supports_adaptive_thinking_model,
+    has_unsigned_thinking_block_in_open_loop, supports_adaptive_thinking_model,
 };
 #[cfg(test)]
 pub(crate) use system_prompt::official_cc_model_line;
@@ -72,9 +72,9 @@ use messages::{
     extract_caller_pwd_from_env_directives, strip_caller_region,
 };
 use protocol::{
-    build_cc_thinking_value, build_cc_tools_array, build_top_level_output_config,
-    first_real_user_text_from_draft, model_rejects_per_turn_control, normalize_effort,
-    resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
+    OpenLoopThinkingState, build_cc_thinking_value, build_cc_tools_array,
+    build_top_level_output_config, first_real_user_text_from_draft, model_rejects_per_turn_control,
+    normalize_effort, resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
 };
 use session_envelope::{build_cc_metadata, build_cc_transport_envelope, resolve_cc_session_uuid};
 use system_prompt::{
@@ -639,8 +639,10 @@ impl CcNativeBuilder {
             draft.params().max_tokens,
             &draft.params().thinking,
         );
-        let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let open_loop_thinking = OpenLoopThinkingState {
+            unsigned_assistant: has_assistant_without_signed_thinking_in_open_loop(draft, ctx),
+            unsigned_thinking_block: has_unsigned_thinking_block_in_open_loop(draft),
+        };
         let forced_tool_choice =
             !draft.tools().is_empty() && crate::is_forced_tool_choice(draft.tool_choice());
         let mut thinking_val = if is_non_main_class || forced_tool_choice {
@@ -652,7 +654,7 @@ impl CcNativeBuilder {
                 draft.params().effort.as_deref(),
                 max_tokens,
                 is_official_cc_inbound,
-                has_unsigned_open_loop_assistant,
+                open_loop_thinking,
                 is_count_tokens,
             )
         };
@@ -766,7 +768,7 @@ impl CcNativeBuilder {
         {
             active_betas.push(BETA_TASK_BUDGETS.to_owned());
         }
-        if (has_unsigned_open_loop_assistant || is_non_main_class || forced_tool_choice)
+        if (open_loop_thinking.unsigned_assistant || is_non_main_class || forced_tool_choice)
             && thinking_val.is_none()
         {
             active_betas.retain(|b| {

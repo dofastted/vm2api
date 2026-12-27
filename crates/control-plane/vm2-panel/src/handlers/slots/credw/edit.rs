@@ -235,6 +235,8 @@ pub async fn put_credential(
             load_source: source,
             attempt: None,
             from_native_login: false,
+            force_overwrite: truthy(body.get("force_overwrite")),
+            allow_duplicate_refresh: truthy(body.get("allow_duplicate_refresh")),
         },
     )
     .await;
@@ -246,14 +248,18 @@ pub async fn put_credential(
     }
     cx.rt.invalidate_live_credentials();
     let vm = summary(&cx, &existing);
-    ok(Value::Object(committed_answer(
+    let mut answer = committed_answer(
         &cx,
         &existing,
         vm,
         committed.official_cc_bootstrap,
         committed.telemetry_error,
         true,
-    )))
+    );
+    if let Some(w) = committed.dual_write_warning {
+        answer.insert("dual_write_warning".into(), w);
+    }
+    ok(Value::Object(answer))
 }
 
 /// `POST /api/panel/vms/:id/oauth/to-setup-token`.
@@ -340,6 +346,8 @@ pub async fn to_setup_token(
             load_source: "oauth-to-setup-token".into(),
             attempt: None,
             from_native_login: false,
+            force_overwrite: true,
+            allow_duplicate_refresh: false,
         },
     )
     .await;
