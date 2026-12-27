@@ -4484,3 +4484,464 @@ async fn only_real_upstream_400_bans_and_blocks_emit_structured_details_and_pres
         "Tier 2 block_details must identify ban_reason: {tier2_details:?}"
     );
 }
+
+#[tokio::test]
+async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_spares_official_cc()
+{
+    // Mirrors live Cloudify DB where general `rpm_enabled` and `distill_enabled` are false,
+    // while `hard_rules_enabled` is true and `high_risk_rpm_enabled` defaults to true.
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "hard_rules": {
+                "rpm_enabled": false,
+                "distill_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false,
+                "high_risk_max_rpm": 3,
+                "high_risk_rpm_window_sec": 60
+            }
+        }),
+    );
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+
+    // Untrusted relay key with NO Device ID (explicit user requirement: do NOT require Device ID).
+    let mut untrusted_key = base_api_key();
+    untrusted_key.id = CompactString::const_new("ak-cloudify-untrusted");
+    untrusted_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
+
+    // 1. RE / CTF benchmark burst (`IDA Hex-Rays` + `solve.py`), even with rotating fake device IDs
+    for i in 0..4usize {
+        let prompt = format!(
+            "Analyze IDA Hex-Rays decompiler output for challenge_{i} and emit solve.py script."
+        );
+        let body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [{ "role": "user", "content": &prompt }]
+        });
+        let mut inp = base_input(&untrusted_key, &prompt);
+        inp.request_id = CompactString::from(format!("req-re-{i}"));
+        inp.device_id = (i > 0).then(|| CompactString::from(format!("rot-dev-{i}")));
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        if i < 3 {
+            assert_eq!(out.decision, PreDispatchDecision::Allow, "re req {i}");
+        } else {
+            assert!(
+                matches!(
+                    out.decision,
+                    PreDispatchDecision::Block {
+                        http_status: 429,
+                        ref code,
+                        ref message,
+                    } if code == "high_risk_rpm_exceeded" && message.contains("请 ")
+                ),
+                "4th RE/CTF request must be throttled with 429 high_risk_rpm_exceeded, got {:?}",
+                out.decision
+            );
+            let details = out.block_details.expect("high_risk_rpm block_details");
+            assert_eq!(details["blocked_by"], "high_risk_rpm_limit");
+            assert_eq!(details["high_risk_bucket"], "re_ctf_bench");
+        }
+    }
+
+    // 2. Spoofed 39-tool no-billing-header effort=max harness throttles on 4th request,
+    //    while official Claude Code with 39 tools + billing header + effort=max is NEVER throttled!
+    let tools_39: Vec<serde_json::Value> = (0..39)
+        .map(|i| serde_json::json!({ "name": format!("tool_{i}") }))
+        .collect();
+    for i in 0..4usize {
+        let body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": "Automated reviewer",
+            "tools": &tools_39,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": format!("Review PR #{i}") }]
+        });
+        let mut inp = base_input(&untrusted_key, &format!("Review PR #{i}"));
+        inp.device_id = None;
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        if i < 3 {
+            assert_eq!(out.decision, PreDispatchDecision::Allow, "spoof 39-tool {i}");
+        } else {
+            assert!(
+                matches!(
+                    out.decision,
+                    PreDispatchDecision::Block { http_status: 429, ref code, .. }
+                    if code == "high_risk_rpm_exceeded"
+                ),
+                "4th spoofed 39-tool effort=max must throttle, got {:?}",
+                out.decision
+            );
+        }
+    }
+
+    for i in 0..10usize {
+        let official_body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }
+            ],
+            "tools": &tools_39,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": format!("Normal coding question #{i}") }]
+        });
+        let mut inp = base_input(&untrusted_key, &format!("Normal coding question #{i}"));
+        inp.device_id = None;
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&official_body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: true,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        assert_eq!(
+            out.decision,
+            PreDispatchDecision::Allow,
+            "official Claude Code req #{i} must never hit high-risk RPM"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_excludes_benign_org_400s()
+{
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "hard_rules": {
+                "distill_enabled": false,
+                "rpm_enabled": false,
+                "high_risk_rpm_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false
+            }
+        }),
+    );
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+    let key = base_api_key();
+
+    let shared_sdk_wrapper = format!(
+        concat!(
+            "x-anthropic-billing-header: cc_version=2.1.337\n",
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+            "<system-reminder id=\"0123456789abcdef\">{}</system-reminder id=\"0123456789abcdef\">\n",
+            "<environment_details>{}</environment_details>\n"
+        ),
+        "Shared SDK repository prompt instructions and workspace metadata. ".repeat(140),
+        "Active editor tabs and environment diagnostics block. ".repeat(60),
+    );
+
+    let pipeline_user = concat!(
+        "Teacher Prompt: build_train_data rubric scoring for reverse-engineering solve.py ",
+        "trajectories across multi-step crackme evaluation challenges with turnscore and ",
+        "process_reward verification signals across candidate disassembly outputs. "
+    )
+    .repeat(4);
+
+    let pipeline_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": &shared_sdk_wrapper },
+                { "type": "text", "text": &pipeline_user }
+            ]
+        }]
+    });
+    let pipeline_raw = serde_json::to_vec(&pipeline_body).unwrap();
+
+    // 1. Benign org feature-flag 400 (`Fast mode is not enabled for your organization`) MUST NOT enroll!
+    gate.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &pipeline_raw,
+        400,
+        Some("invalid_request_error"),
+        "Fast mode is not enabled for your organization",
+        None,
+        "req-fast-mode",
+    );
+    assert_eq!(
+        gate.official_400_corpus_len(),
+        0,
+        "Fast mode org feature-flag 400 must never poison official 400 corpus"
+    );
+
+    // 2. Context-too-long / billing / account_disabled 400s MUST NOT enroll!
+    for msg in [
+        "prompt is too long: 1120000 tokens > 1000000 maximum",
+        "Your credit balance is too low to access the Anthropic API.",
+        "This organization has been disabled.",
+    ] {
+        gate.remember_upstream_400_replay(
+            Some("ak-1"),
+            "anthropic.messages",
+            "/v1/messages",
+            &pipeline_raw,
+            400,
+            Some("invalid_request_error"),
+            msg,
+            None,
+            "req-benign-400",
+        );
+    }
+    assert_eq!(gate.official_400_corpus_len(), 0);
+
+    // 3. Simple client-config 400 on a NORMAL coding request MUST NOT enroll!
+    let normal_coding_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": "Please refactor our PostgreSQL connection pool metrics exporter so Prometheus histograms record checkout latency buckets without blocking the Tokio runtime. ".repeat(4)
+        }]
+    });
+    let normal_raw = serde_json::to_vec(&normal_coding_body).unwrap();
+    gate.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &normal_raw,
+        400,
+        Some("invalid_request_error"),
+        "tools.0.custom.input_schema: JSON schema is invalid",
+        None,
+        "req-normal-client-err",
+    );
+    assert_eq!(
+        gate.official_400_corpus_len(),
+        0,
+        "simple client-config 400 on a normal request must not enroll"
+    );
+
+    // 4. Genuine upstream 400 on the high-risk distillation/RE pipeline request DOES enroll!
+    gate.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &pipeline_raw,
+        400,
+        Some("invalid_request_error"),
+        "tools.0.custom.input_schema: JSON schema is invalid",
+        None,
+        "req-high-risk-400",
+    );
+    assert_eq!(gate.official_400_corpus_len(), 1);
+
+    // 5. Subsequent ~85%-similar pipeline request (different wrapper, different session, NO Device ID)
+    //    is blocked locally at pre-dispatch before hitting upstream!
+    let similar_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "<system-reminder>brand new reminder</system-reminder>" },
+                { "type": "text", "text": format!("{pipeline_user} problem_id=9821 shard=7") }
+            ]
+        }]
+    });
+    let mut sim_in = base_input(&key, "");
+    sim_in.model = CompactString::const_new("claude-sonnet-4-6");
+    sim_in.device_id = None;
+    sim_in.session_id = Some(CompactString::const_new("sess-new-999"));
+    sim_in.refusal_text = crate::refusal_user_text(&similar_body);
+    let sim_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&similar_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    let sim_out = gate.evaluate_for_selection(&sim_in, &sim_ctx).await.unwrap();
+    assert!(
+        matches!(
+            sim_out.decision,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ),
+        "~85%-similar follow-up must be blocked locally by default 400 corpus, got {:?}",
+        sim_out.decision
+    );
+    let sim_details = sim_out.block_details.expect("official_400 block_details");
+    assert_eq!(sim_details["blocked_by"], "official_400_similar");
+
+    // 6. Unrelated benign user sharing the EXACT SAME 10 KiB SDK wrapper MUST be Allowed (zero snowball)!
+    let benign_user = concat!(
+        "Please help design a zero-downtime blue/green PostgreSQL schema migration for adding ",
+        "a composite covering index on invoice_events while keeping lock wait times under 50ms ",
+        "and rolling back cleanly if replica lag exceeds our alerting threshold. "
+    )
+    .repeat(4);
+    let benign_wrapped_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": &shared_sdk_wrapper },
+                { "type": "text", "text": &benign_user }
+            ]
+        }]
+    });
+    let mut benign_in = base_input(&key, "");
+    benign_in.device_id = None;
+    benign_in.refusal_text = crate::refusal_user_text(&benign_wrapped_body);
+    let benign_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&benign_wrapped_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: true,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    let benign_out = gate
+        .evaluate_for_selection(&benign_in, &benign_ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        benign_out.decision,
+        PreDispatchDecision::Allow,
+        "unrelated user sharing the same SDK wrapper must NOT snowball-block"
+    );
+}
+
+#[tokio::test]
+async fn upstream_400_corpus_honors_disable_switches() {
+    // 1. `refusal_upstream_400_block_enabled = false` prevents non-policy 400 enrollment.
+    let mut snap_off = RefusalPolicySnapshot::default();
+    snap_off.settings.insert(
+        UPSTREAM_400_BLOCK_SETTING.to_owned(),
+        serde_json::json!(false),
+    );
+    let gate_off = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap_off)));
+    let body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": "Teacher Prompt: build_train_data rubric scoring with turnscore process_reward labels for eval batch 42.".repeat(6)
+        }]
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    gate_off.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &raw,
+        400,
+        Some("invalid_request_error"),
+        "tools.0.custom.input_schema: invalid",
+        None,
+        "req-off",
+    );
+    assert_eq!(gate_off.official_400_corpus_len(), 0);
+
+    // 2. Policy refusal still enrolls when `refusal_guard_enabled = true`, and
+    //    `refusal_similarity_enabled = false` disables fuzzy matching while keeping exact match.
+    let mut snap_no_sim = RefusalPolicySnapshot::default();
+    snap_no_sim.settings.insert(
+        "refusal_similarity_enabled".to_owned(),
+        serde_json::json!(false),
+    );
+    let gate_no_sim = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap_no_sim)));
+    gate_no_sim
+        .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+            inbound_json: &body,
+            headers: &BTreeMap::new(),
+            request_id: "req-pol-refusal",
+            http_status: 400,
+            error_code: Some("content_filter"),
+            error_message: "Output blocked by content filtering policy",
+            stop_reason: Some("refusal"),
+            device_trusted: false,
+            is_auto_mode_classifier: false,
+            platform: "claude",
+        })
+        .await
+        .unwrap();
+    assert_eq!(gate_no_sim.official_400_corpus_len(), 1);
+
+    let key = base_api_key();
+    let variant_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": format!("{} minor variant suffix", body["messages"][0]["content"].as_str().unwrap())
+        }]
+    });
+    let mut var_in = base_input(&key, "");
+    var_in.device_id = None;
+    let var_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&variant_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    let var_out = gate_no_sim
+        .evaluate_for_selection(&var_in, &var_ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        var_out.decision,
+        PreDispatchDecision::Allow,
+        "similarity_enabled=false must not fuzzy-block variant"
+    );
+
+    let exact_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&body),
+        ..var_ctx
+    };
+    let exact_out = gate_no_sim
+        .evaluate_for_selection(&var_in, &exact_ctx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        exact_out.decision,
+        PreDispatchDecision::Block { http_status: 400, ref code, .. }
+        if code == "refusal_guard"
+    ));
+}

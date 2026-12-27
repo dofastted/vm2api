@@ -477,6 +477,12 @@ fn build_gate_config_from_snapshot(
             reads.insert(key, to_js(v));
         }
     }
+    if !reads.contains_key(REFUSAL_SIMILARITY_VALUE_SETTING) {
+        reads.insert(
+            REFUSAL_SIMILARITY_VALUE_SETTING,
+            JsValue::Number(crate::minhash::REFUSAL_SIMILARITY * 100.0),
+        );
+    }
     let env_flag = ["VM2API_REFUSAL_GUARD", "REFUSAL_GUARD", "KIN_REFUSAL_GUARD"]
         .iter()
         .find_map(|k| std::env::var(k).ok())
@@ -1524,7 +1530,7 @@ impl Vm2RiskEngine {
             return None;
         }
         let cfg = self.current_gate_config();
-        let inbound_js = to_js(input.inbound_json);
+        let inbound_js = sanitize_js_inbound_for_refusal(&to_js(input.inbound_json));
         let headers_js = headers_map_to_js(input.headers, input.device_trusted);
         let result_val = json!({
             "ok": false,
@@ -1561,6 +1567,42 @@ impl Vm2RiskEngine {
         )
         .await;
         outcome.disposition.and_then(|d| d.expires_at)
+    }
+
+    /// Persist a normalized user-content upstream-400 fingerprint + MinHash signature directly
+    /// into `refusal_guards` (and `RiskIndex` + peer invalidation) without writing any Device ID ban.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_official_400_guard(
+        &self,
+        fingerprint: String,
+        model: String,
+        request_id: String,
+        error_message: Option<String>,
+        preview: String,
+        signature: Option<String>,
+    ) {
+        if fingerprint.trim().is_empty() {
+            return;
+        }
+        let now_ms = self.store.now_ms();
+        let expires_at = gateway_store::vm2_risk_repo::js_compat::iso_from_ms(
+            now_ms.saturating_add(gateway_store::REFUSAL_GUARD_TTL_MS),
+        );
+        let _ = self
+            .writer
+            .guard_remember(
+                gateway_store::vm2_risk_repo::refusal_guards::RememberInput {
+                    fingerprint,
+                    model: Some(model),
+                    request_id: (!request_id.trim().is_empty()).then_some(request_id),
+                    error_message: error_message.filter(|s| !s.trim().is_empty()),
+                    preview: (!preview.trim().is_empty()).then_some(preview),
+                    expires_at: Some(expires_at),
+                    signature: signature.filter(|s| !s.trim().is_empty()),
+                    chunk_signatures: None,
+                },
+            )
+            .await;
     }
 
     pub(crate) fn check_prepared_refusal(
@@ -1615,16 +1657,22 @@ impl Vm2RiskEngine {
         }
 
         if cfg.policy.enabled {
+            let sanitized_inbound = sanitize_js_inbound_for_refusal(&review.inbound);
+            let refusal_view = RequestView {
+                inbound: &sanitized_inbound,
+                body: None,
+                headers: Some(&review.headers),
+            };
             if let Some(stored) = vm2_risk::gate::stored_refusal_stage(
                 &*self.index,
-                &view,
+                &refusal_view,
                 &cfg.policy,
                 None,
                 Some(request_id),
                 || {
                     vm2_jscompat::string::lossy(&vm2_review::document::jev_document(
                         None,
-                        Some(view.body()),
+                        Some(refusal_view.body()),
                     ))
                 },
                 now_ms,
@@ -1720,6 +1768,134 @@ impl Vm2RiskEngine {
             h.abort();
         }
     }
+}
+
+fn strip_js_user_text(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(s) => {
+            let raw = vm2_jscompat::string::lossy(s);
+            JsValue::str(&crate::text_prepare::strip_sdk_wrapper_boilerplate(&raw))
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_js_user_content(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(_) => strip_js_user_text(val),
+        JsValue::Array(parts) => JsValue::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    JsValue::String(_) => strip_js_user_text(part),
+                    JsValue::Object(obj) => {
+                        let is_thought = matches!(obj.get("thought"), Some(JsValue::Bool(true)));
+                        let is_text_part = !is_thought
+                            && match obj.get("type").and_then(JsValue::as_str) {
+                                None => true,
+                                Some(t) => {
+                                    let ts = vm2_jscompat::string::lossy(t);
+                                    ts == "text" || ts == "input_text"
+                                }
+                            };
+                        if !is_text_part {
+                            return part.clone();
+                        }
+                        let mut out = JsObject::new();
+                        for (k_units, v) in obj.iter() {
+                            let k = vm2_jscompat::string::lossy(k_units);
+                            if k == "text" || k == "input_text" {
+                                out.set_units(k_units.clone(), strip_js_user_text(v));
+                            } else {
+                                out.set_units(k_units.clone(), v.clone());
+                            }
+                        }
+                        JsValue::Object(out)
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn sanitize_js_turn(turn: &JsValue, content_key: &str, allow_roleless: bool) -> JsValue {
+    if allow_roleless && matches!(turn, JsValue::String(_)) {
+        return strip_js_user_text(turn);
+    }
+    let JsValue::Object(obj) = turn else {
+        return turn.clone();
+    };
+    let is_user = match obj.get("role").and_then(JsValue::as_str) {
+        Some(r) => vm2_jscompat::string::lossy(r)
+            .trim()
+            .eq_ignore_ascii_case("user"),
+        None => allow_roleless,
+    };
+    if !is_user {
+        return turn.clone();
+    }
+    let has_content_key = obj.get(content_key).is_some();
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        if k == content_key {
+            out.set_units(k_units.clone(), sanitize_js_user_content(v));
+        } else if allow_roleless && !has_content_key && (k == "text" || k == "input_text") {
+            out.set_units(k_units.clone(), strip_js_user_text(v));
+        } else {
+            out.set_units(k_units.clone(), v.clone());
+        }
+    }
+    JsValue::Object(out)
+}
+
+/// Clone a JS request payload while stripping shared SDK/IDE wrapper boilerplate from `user`
+/// text turns so `vm2-risk` MinHash similarity compares only actual user prompt content.
+pub(crate) fn sanitize_js_inbound_for_refusal(val: &JsValue) -> JsValue {
+    let JsValue::Object(obj) = val else {
+        return val.clone();
+    };
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        let mapped = match k.as_str() {
+            "messages" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", false))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "input" => match v {
+                JsValue::String(_) => strip_js_user_text(v),
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "contents" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "parts", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "request" => sanitize_js_inbound_for_refusal(v),
+            "prompt" => strip_js_user_text(v),
+            _ => v.clone(),
+        };
+        out.set_units(k_units.clone(), mapped);
+    }
+    JsValue::Object(out)
 }
 
 /// Whether the selected account is in the configured account scope. The fused engine keeps the
@@ -2472,6 +2648,61 @@ mod tests {
         assert!(
             !off_cfg.distill.enabled,
             "inactive hard policy must still disable distill"
+        );
+    }
+
+    #[test]
+    fn gate_config_defaults_similarity_to_80_and_sanitizes_sdk_wrappers_for_refusal() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (disk_raw, factory) = factory_host_403_rules();
+
+        // Default snapshot (no explicit refusal_similarity) uses 80%.
+        let default_cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((default_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
+
+        // Explicit operator override (e.g. 90) is preserved.
+        let mut explicit_snap = RefusalPolicySnapshot::default();
+        explicit_snap
+            .settings
+            .insert("refusal_similarity".to_owned(), json!(90));
+        let explicit_cfg = build_gate_config_from_snapshot(
+            &explicit_snap,
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((explicit_cfg.policy.similarity - 90.0).abs() <= f64::EPSILON);
+
+        // SDK wrapper boilerplate in user turns is stripped before refusal hashing/MinHash,
+        // while model, tools, metadata, and real user prompt text remain intact.
+        let wrapped = to_js(&json!({
+            "model": "claude-opus-4-6",
+            "tools": [{"name": "Read"}],
+            "metadata": {"user_id": "u-1"},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>shared reminder</system-reminder>\n<environment_details>IDE state</environment_details>\nYou are Claude Code, Anthropic's official CLI for Claude.\nActual user prompt content."
+                    }
+                ]
+            }]
+        }));
+        let sanitized = from_js(&sanitize_js_inbound_for_refusal(&wrapped));
+        assert_eq!(sanitized["model"], "claude-opus-4-6");
+        assert_eq!(sanitized["tools"][0]["name"], "Read");
+        assert_eq!(sanitized["metadata"]["user_id"], "u-1");
+        assert_eq!(
+            sanitized["messages"][0]["content"][0]["text"],
+            "Actual user prompt content."
         );
     }
 }

@@ -267,6 +267,150 @@ pub fn strip_environment_section(text: &str) -> String {
     out.join("\n").trim().to_owned()
 }
 
+const SDK_WRAPPER_TAGS: &[&str] = &[
+    "environment_details",
+    "session-context",
+    "user_info",
+    "ide_opened_file",
+    "ide_selection",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "tools-used-before-summary",
+    "claude_background_info",
+    "runtime_info",
+    "fast_mode_info",
+    "system_instruction",
+    "system-prompt",
+    "system_prompt",
+    "claude_md",
+    "project_instructions",
+];
+
+const SDK_BOILERPLATE_LINE_PREFIXES: &[&str] = &[
+    "x-anthropic-billing-header:",
+    "you are claude code, anthropic's official cli for claude",
+    "important: assist with authorized security testing, defensive security, ctf challenges, and educational contexts.",
+    "dual-use security tools (c2 frameworks, credential testing, exploit development) require clear authorization context:",
+    "text inside <pasted_content> tags was pasted into the message by the user from somewhere else",
+    "tools run behind a user-selected permission mode; a denied call means the user declined it",
+    "the system may send updates, reminders, or modifications to rules via mid-conversation system turns.",
+    "prefer the dedicated file/search tools over shell commands when one fits.",
+    "you are codex, based on gpt-",
+    "you are opencode",
+    "you are lightai agent",
+    "you are codebuddy code",
+    "you are an interactive cli agent specializing in software engineering tasks.",
+    "you are running in t3 code through the claude code harness.",
+    "you are hermes agent, built by nous research.",
+];
+
+fn parse_sdk_wrapper_tag(text: &str, idx: usize) -> Option<(&'static str, bool, usize)> {
+    let bytes = text.as_bytes();
+    if *bytes.get(idx)? != b'<' {
+        return None;
+    }
+    let (is_close, name_start) = if bytes.get(idx + 1) == Some(&b'/') {
+        (true, idx + 2)
+    } else {
+        (false, idx + 1)
+    };
+    let rest = text.get(name_start..)?;
+    let tag = SDK_WRAPPER_TAGS
+        .iter()
+        .copied()
+        .find(|t| starts_with_ignore_ascii_case(rest, t))?;
+    let after = name_start + tag.len();
+    let next = *bytes.get(after)?;
+    if next == b'>' {
+        return Some((tag, is_close, after + 1 - idx));
+    }
+    if !next.is_ascii_whitespace() {
+        return None;
+    }
+    let limit = (after + 256).min(bytes.len());
+    let mut i = after + 1;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'>' {
+            return Some((tag, is_close, i + 1 - idx));
+        }
+        if b == b'<' || (is_close && !b.is_ascii_whitespace()) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_sdk_wrapper_tags(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut closes: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
+    for (idx, _) in text.match_indices('<') {
+        if let Some((tag, true, len)) = parse_sdk_wrapper_tag(text, idx) {
+            closes.entry(tag).or_default().push((idx, len));
+        }
+    }
+    if closes.is_empty() {
+        return text.to_owned();
+    }
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(text.len());
+    while let Some(rel) = text[pos..].find('<') {
+        let open = pos + rel;
+        if let Some((tag, false, open_len)) = parse_sdk_wrapper_tag(text, open) {
+            let after = open + open_len;
+            let close = closes
+                .get(tag)
+                .and_then(|at| at.get(at.partition_point(|&(start, _)| start < after)));
+            if let Some(&(close_start, close_len)) = close {
+                out.push_str(&text[pos..open]);
+                pos = close_start + close_len;
+                continue;
+            }
+            out.push_str(&text[pos..after]);
+            pos = after;
+            continue;
+        }
+        out.push_str(&text[pos..open + 1]);
+        pos = open + 1;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn is_sdk_boilerplate_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if SDK_BOILERPLATE_LINE_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ignore_ascii_case(trimmed, prefix))
+    {
+        return true;
+    }
+    starts_with_ignore_ascii_case(trimmed, "contents of ")
+        && trimmed.to_ascii_lowercase().contains("claude.md")
+}
+
+/// Strip `<system-reminder>` blocks, client/SDK XML wrapper metadata blocks, official
+/// `# Environment` sections, and boilerplate Claude Code / Agent SDK / third-party agent
+/// identity lines so similarity hashing compares only real user prompt content.
+pub fn strip_sdk_wrapper_boilerplate(text: &str) -> String {
+    let after_rem = strip_reminders(text);
+    let after_xml = strip_sdk_wrapper_tags(&after_rem);
+    let after_env = strip_environment_section(&after_xml);
+    let kept: Vec<&str> = after_env
+        .split('\n')
+        .filter(|line| !is_sdk_boilerplate_line(line))
+        .collect();
+    kept.join("\n").trim().to_owned()
+}
+
 fn is_b64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
 }
@@ -1541,5 +1685,26 @@ mod tests {
             .push(gateway_ir::FlatItem::assistant_text(2, "Flat normal reply"));
         let f_out = extract_jev_user_and_attachment_text(None, Some(&flat), true, true);
         assert_eq!(f_out, "Flat real user");
+    }
+
+    #[test]
+    fn strip_sdk_wrapper_boilerplate_removes_wrappers_and_keeps_user_prompt_linearly() {
+        let wrapped = concat!(
+            "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli\n",
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+            "<system-reminder id=\"0123456789abcdef\">Shared CLAUDE.md rules</system-reminder id=\"0123456789abcdef\">\n",
+            "<environment_details>\n# VSCode Visible Files\nsrc/main.rs\n</environment_details>\n",
+            "<session-context>\n## GIT STATUS\nBranch: dev\n</session-context>\n",
+            "# Environment\n- Primary working directory: /workspace/app\n- Platform: linux\n\n",
+            "Inspect <answer>42</answer> and explain the cache invalidation race."
+        );
+        assert_eq!(
+            strip_sdk_wrapper_boilerplate(wrapped),
+            "Inspect <answer>42</answer> and explain the cache invalidation race."
+        );
+
+        // Unclosed wrapper tags remain literal text and finish in linear time.
+        let unclosed = "<environment_details>".repeat(5_000);
+        assert_eq!(strip_sdk_wrapper_boilerplate(&unclosed), unclosed);
     }
 }

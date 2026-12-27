@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const DEFAULT_HARD_RULES_ENABLED: bool = true;
 pub const DEFAULT_MAX_RPM: usize = 120;
 pub const MAX_CONFIGURABLE_RPM: usize = 100_000;
+pub const DEFAULT_HIGH_RISK_RPM_ENABLED: bool = true;
+pub const DEFAULT_HIGH_RISK_MAX_RPM: usize = 6;
+pub const DEFAULT_HIGH_RISK_RPM_WINDOW_SEC: u64 = 60;
+pub const MAX_HIGH_RISK_RPM_WINDOW_SEC: u64 = 3_600;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 pub const MAX_CONFIGURABLE_CONCURRENCY: usize = 10_000;
 pub const DEFAULT_DUPLICATE_WINDOW_SEC: u64 = 60;
@@ -17,6 +21,7 @@ pub const DEFAULT_DUPLICATE_MAX_REPEATS: usize = 5;
 pub const MAX_DUPLICATE_REPEATS: usize = 1_000;
 
 const RPM_WINDOW_MS: u64 = 60_000;
+const MAX_HIGH_RISK_CUSTOM_PATTERNS: usize = 32;
 const MAX_RPM_BUCKETS: usize = 16_384;
 const MAX_CONCURRENCY_KEYS: usize = 16_384;
 const MAX_DUPLICATE_BUCKETS: usize = 32_768;
@@ -32,6 +37,10 @@ pub struct HardRulesPolicy {
     pub malicious_enabled: bool,
     pub rpm_enabled: bool,
     pub max_rpm: usize,
+    pub high_risk_rpm_enabled: bool,
+    pub high_risk_max_rpm: usize,
+    pub high_risk_rpm_window_sec: u64,
+    pub high_risk_rpm_patterns: Vec<String>,
     pub concurrency_enabled: bool,
     pub max_concurrency: usize,
     pub duplicate_enabled: bool,
@@ -48,6 +57,10 @@ impl Default for HardRulesPolicy {
             malicious_enabled: true,
             rpm_enabled: true,
             max_rpm: DEFAULT_MAX_RPM,
+            high_risk_rpm_enabled: DEFAULT_HIGH_RISK_RPM_ENABLED,
+            high_risk_max_rpm: DEFAULT_HIGH_RISK_MAX_RPM,
+            high_risk_rpm_window_sec: DEFAULT_HIGH_RISK_RPM_WINDOW_SEC,
+            high_risk_rpm_patterns: Vec::new(),
             concurrency_enabled: true,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             duplicate_enabled: true,
@@ -104,6 +117,28 @@ impl HardRulesPolicy {
         if let Some(v) = read_usize("max_rpm") {
             policy.max_rpm = v.clamp(1, MAX_CONFIGURABLE_RPM);
         }
+        if let Some(v) = read_bool("high_risk_rpm_enabled") {
+            policy.high_risk_rpm_enabled = v;
+        }
+        if let Some(v) = read_usize("high_risk_max_rpm") {
+            policy.high_risk_max_rpm = v.clamp(1, MAX_CONFIGURABLE_RPM);
+        }
+        if let Some(v) = read_u64("high_risk_rpm_window_sec") {
+            policy.high_risk_rpm_window_sec = v.clamp(1, MAX_HIGH_RISK_RPM_WINDOW_SEC);
+        }
+        if let Some(arr) = sub
+            .and_then(|m| m.get("high_risk_rpm_patterns"))
+            .or_else(|| audit.get("high_risk_rpm_patterns"))
+            .and_then(serde_json::Value::as_array)
+        {
+            policy.high_risk_rpm_patterns = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .take(MAX_HIGH_RISK_CUSTOM_PATTERNS)
+                .collect();
+        }
         if let Some(v) = read_bool("concurrency_enabled") {
             policy.concurrency_enabled = v;
         }
@@ -136,6 +171,10 @@ impl HardRulesPolicy {
 
     pub fn is_rpm_active(&self) -> bool {
         self.hard_rules_enabled && self.rpm_enabled
+    }
+
+    pub fn is_high_risk_rpm_active(&self) -> bool {
+        self.hard_rules_enabled && self.high_risk_rpm_enabled
     }
 
     pub fn is_concurrency_active(&self) -> bool {
@@ -220,6 +259,7 @@ struct ConcurrencyEntry {
 /// - Duplicate request flood detection over `(principal, device/key, model_family, canonical_request_sha256)` (`400 duplicate_request_blocked`)
 pub struct TrafficGuard {
     rpm_windows: DashMap<String, SlidingWindowBucket>,
+    high_risk_rpm_windows: DashMap<String, SlidingWindowBucket>,
     concurrency: DashMap<String, ConcurrencyEntry>,
     duplicate_windows: DashMap<String, SlidingWindowBucket>,
 }
@@ -234,6 +274,7 @@ impl std::fmt::Debug for TrafficGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrafficGuard")
             .field("rpm_buckets", &self.rpm_windows.len())
+            .field("high_risk_rpm_buckets", &self.high_risk_rpm_windows.len())
             .field("concurrency_keys", &self.concurrency.len())
             .field("duplicate_buckets", &self.duplicate_windows.len())
             .finish()
@@ -244,6 +285,7 @@ impl TrafficGuard {
     pub fn new() -> Self {
         Self {
             rpm_windows: DashMap::new(),
+            high_risk_rpm_windows: DashMap::new(),
             concurrency: DashMap::new(),
             duplicate_windows: DashMap::new(),
         }
@@ -251,6 +293,7 @@ impl TrafficGuard {
 
     pub fn clear(&self) {
         self.rpm_windows.clear();
+        self.high_risk_rpm_windows.clear();
         self.concurrency.clear();
         self.duplicate_windows.clear();
     }
@@ -296,6 +339,56 @@ impl TrafficGuard {
                 message: format!(
                     "请求频率过高，已触发每分钟 {} 次限流，请 {} 秒后重试。",
                     policy.max_rpm, retry_after_sec
+                ),
+                retry_after_sec: Some(retry_after_sec),
+                no_retry: false,
+            });
+        }
+
+        bucket.timestamps_ms.push_back(now_ms);
+        Ok(())
+    }
+
+    /// Sliding-window RPM limiter for high-risk AI-lab / RE / distillation-eval pipeline buckets.
+    /// Keyed per `(canonical_principal, api_key_id || owner_id || client_ip, bucket)` WITHOUT
+    /// Device ID so untrusted keys work cleanly and rotating Device IDs cannot bypass the limit.
+    pub fn check_high_risk_rpm_at(
+        &self,
+        principal: &RiskPrincipal,
+        bucket_name: &str,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        if !policy.is_high_risk_rpm_active() {
+            return Ok(());
+        }
+        let key = high_risk_rpm_subject_key(principal, bucket_name);
+        let window_sec = policy.high_risk_rpm_window_sec.max(1);
+        let window_ms = window_sec.saturating_mul(1_000);
+        let cutoff = now_ms.saturating_sub(window_ms);
+
+        if !self.high_risk_rpm_windows.contains_key(&key)
+            && self.high_risk_rpm_windows.len() >= MAX_RPM_BUCKETS
+        {
+            evict_sliding_window_map(&self.high_risk_rpm_windows, cutoff, MAX_RPM_BUCKETS);
+        }
+
+        let mut bucket = self.high_risk_rpm_windows.entry(key).or_default();
+        while bucket.timestamps_ms.front().is_some_and(|&ts| ts <= cutoff) {
+            bucket.timestamps_ms.pop_front();
+        }
+        bucket.last_seen_ms = now_ms;
+
+        if bucket.timestamps_ms.len() >= policy.high_risk_max_rpm {
+            let oldest = bucket.timestamps_ms.front().copied().unwrap_or(now_ms);
+            let remaining_ms = oldest.saturating_add(window_ms).saturating_sub(now_ms);
+            let retry_after_sec = remaining_ms.div_ceil(1_000).clamp(1, window_sec);
+            return Err(TrafficRejection {
+                http_status: 429,
+                code: CompactString::const_new("high_risk_rpm_exceeded"),
+                message: format!(
+                    "高风险逆向/蒸馏/评测类请求（{}）触发限流（{} 秒内上限 {} 次），请 {} 秒后重试。",
+                    bucket_name, window_sec, policy.high_risk_max_rpm, retry_after_sec
                 ),
                 retry_after_sec: Some(retry_after_sec),
                 no_retry: false,
@@ -931,6 +1024,31 @@ fn traffic_subject_key(principal: &RiskPrincipal) -> String {
         })
         .unwrap_or("anon");
     format!("{scope}|{actor}")
+}
+
+fn high_risk_rpm_subject_key(principal: &RiskPrincipal, bucket_name: &str) -> String {
+    let scope = canonical_principal_id(principal);
+    let actor = principal
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            principal
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            principal
+                .client_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("anon");
+    format!("{scope}|{actor}|{bucket_name}")
 }
 
 #[cfg(test)]
@@ -1584,5 +1702,75 @@ mod tests {
                 assert!(!blocked("sess-a", "claude-opus-5-5", probe), "{probe}");
             }
         }
+    }
+
+    #[test]
+    fn high_risk_rpm_keys_without_device_id_isolates_buckets_and_recovers() {
+        let guard = TrafficGuard::new();
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "risk_audit_policy".to_owned(),
+            serde_json::json!({
+                "hard_rules_enabled": true,
+                "hard_rules": {
+                    "rpm_enabled": false,
+                    "high_risk_rpm_enabled": true,
+                    "high_risk_max_rpm": 3,
+                    "high_risk_rpm_window_sec": 60
+                }
+            }),
+        );
+        let policy = HardRulesPolicy::from_settings(&settings);
+        assert!(!policy.is_rpm_active());
+        assert!(policy.is_high_risk_rpm_active());
+        assert_eq!(policy.high_risk_max_rpm, 3);
+
+        // Missing or rotating device_id on the SAME api_key_id must share ONE bucket.
+        let p_none = test_principal("", "ak-lab");
+        let p_dev1 = test_principal("dev-rot-1", "ak-lab");
+        let p_dev2 = test_principal("dev-rot-2", "ak-lab");
+        let p_dev3 = test_principal("dev-rot-3", "ak-lab");
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &policy, 10_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev1, "re_ctf_bench", &policy, 20_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev2, "re_ctf_bench", &policy, 30_000)
+                .is_ok()
+        );
+        let rej = guard
+            .check_high_risk_rpm_at(&p_dev3, "re_ctf_bench", &policy, 40_000)
+            .unwrap_err();
+        assert_eq!(rej.http_status, 429);
+        assert_eq!(rej.code.as_str(), "high_risk_rpm_exceeded");
+        assert_eq!(rej.retry_after_sec, Some(30));
+        assert!(rej.message.contains("请 30 秒后重试"));
+
+        // Different bucket or different API key is isolated.
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev3, "distill_eval_pipeline", &policy, 40_000)
+                .is_ok()
+        );
+        let other_key = test_principal("", "ak-other");
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&other_key, "re_ctf_bench", &policy, 40_000)
+                .is_ok()
+        );
+
+        // Window ages out at 70_001 -> slot frees up.
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &policy, 70_001)
+                .is_ok()
+        );
     }
 }
