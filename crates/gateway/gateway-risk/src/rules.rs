@@ -1480,15 +1480,16 @@ struct HighRiskPipelineMatchers {
     formal_code_review: Regex,
     teacher_prompt: Regex,
     build_train_data: Regex,
+    train_data_corroboration: Regex,
     turnscore: Regex,
+    turn_level_process_reward: Regex,
     process_reward: Regex,
+    eval_scoring_corroboration: Regex,
     colabel: Regex,
     deep_search_rubrics: Regex,
     distill_schema_keys: Regex,
-    rvpack: Regex,
-    ida_hexrays: Regex,
-    re_tool_signal: Regex,
-    re_ctf_harness_signal: Regex,
+    re_primary_anchor: Regex,
+    re_exec_signal: Regex,
 }
 
 fn high_risk_pipeline_matchers() -> &'static HighRiskPipelineMatchers {
@@ -1500,24 +1501,33 @@ fn high_risk_pipeline_matchers() -> &'static HighRiskPipelineMatchers {
             r"(?i)\b(?:build|generate|create|export)_(?:train|sft|dpo|rlhf)_data\b",
         )
         .unwrap(),
+        train_data_corroboration: Regex::new(
+            r"(?i)(?:\b(?:build|generate|create|export)_(?:train|sft|dpo|rlhf)_data\b|\b(?:sft|dpo|rlhf|distill(?:ation|ed)?|trajector(?:y|ies)|teacher_response|student_response|rubric_scores?|turn[_-]?score)\b|训练数据|蒸馏数据|合成数据|推理轨迹|过程奖励)",
+        )
+        .unwrap(),
         turnscore: Regex::new(r"(?i)\bturn[_-]?score\b").unwrap(),
-        process_reward: Regex::new(r"(?i)(?:过程奖励|\bprocess_reward(?:_model|_score)?\b)")
+        turn_level_process_reward: Regex::new(
+            r"(?i)(?:(?:turn|step)[- ]?level\s*(?:过程奖励|process[\s_-]?reward)|过程奖励\s*(?:打分|评分|标注|标签))",
+        )
+        .unwrap(),
+        process_reward: Regex::new(r"(?i)(?:过程奖励|\bprocess_reward(?:_score|_label)?\b)")
             .unwrap(),
+        eval_scoring_corroboration: Regex::new(
+            r"(?i)(?:\b(?:rubric_scores?|grading_rubric|trajectory_score|reward_score|trajector(?:y|ies)|json|batch|dataset|scoring|label(?:ing|s)?|eval(?:uation)?|turn[_-]?score)\b|每一步|轨迹|打分|评分|标注|评测)",
+        )
+        .unwrap(),
         colabel: Regex::new(r"(?i)\bco[_-]?label(?:ing|er|ed)?\b").unwrap(),
         deep_search_rubrics: Regex::new(r"(?i)\bdeep_search_rubrics?\b").unwrap(),
         distill_schema_keys: Regex::new(
             r#"(?i)["']?(teacher_response|student_response|rubric_scores?|grading_rubric|reward_score|trajectory_score|reference_solution|distill_target)["']?\s*:"#,
         )
         .unwrap(),
-        rvpack: Regex::new(r"(?i)\brvpack\b").unwrap(),
-        ida_hexrays: Regex::new(r"(?i)(?:\bida[_-]?hexrays\b|\bhex-?rays\s+decompiler\b)")
-            .unwrap(),
-        re_tool_signal: Regex::new(
-            r"(?i)\b(?:hex-?rays|ida\s*pro|idapython|ghidra|radare2|r2pipe|angr|pwntools|decompiled\s+(?:c|pseudocode)|__fastcall|sub_[0-9a-f]{4,})\b",
+        re_primary_anchor: Regex::new(
+            r"(?i)(?:\b(?:ida[\s_-]*hex-?rays|hex-?rays|ida\s*pro|idapython|rvpack|ghidra|radare2|r2pipe|angr|pwntools)\b|逆向分析任务|逆向工程任务|ctf\s*逆向)",
         )
         .unwrap(),
-        re_ctf_harness_signal: Regex::new(
-            r"(?i)(?:\b(?:solve\.py|exploit\.py|crackme|keygenme|reverse\s+engineering\s+(?:challenge|benchmark|ctf)|ctf\s+challenge)\b|\b(?:flag|ctf)\{[^}\s]{3,}\})",
+        re_exec_signal: Regex::new(
+            r"(?i)(?:伪\s*c|反编译|离线加密|还原加密算法|编写解密脚本|\b(?:solve\.py|exploit\.py|crackme|keygenme|decompiled\s+(?:c|pseudocode)|__fastcall|sub_[0-9a-f]{4,})\b|\b(?:flag|ctf)\{[^}\s]{3,}\})",
         )
         .unwrap(),
     })
@@ -1611,22 +1621,6 @@ pub fn detect_high_risk_pipeline_with_custom(
 ) -> Option<HighRiskPipelineMatch> {
     let m = high_risk_pipeline_matchers();
 
-    // 1. Structural signature: spoofed Anthropic harness with >= 30 tools (e.g. 39 tools),
-    //    no `x-anthropic-billing-header:`, non-official client, and `effort = "max"`.
-    if let Some(body) = inbound_json {
-        if is_anthropic_model(model, protocol)
-            && !official_client
-            && !inbound_has_billing_header(body)
-            && inbound_tool_count(body) >= HIGH_RISK_NO_BILLING_TOOL_THRESHOLD
-            && inbound_requests_max_effort(body)
-        {
-            return Some(HighRiskPipelineMatch {
-                bucket: HighRiskPipelineBucket::AutomatedReviewMaxEffort,
-                signal: "high_tool_count_no_billing_max_effort",
-            });
-        }
-    }
-
     if scan_text.is_empty() {
         return None;
     }
@@ -1640,47 +1634,53 @@ pub fn detect_high_risk_pipeline_with_custom(
         scan_text
     };
 
-    if m.formal_code_review.is_match(bounded) {
+    // 1. Structural + behavioral combo: spoofed Anthropic harness with >= 30 tools,
+    //    no `x-anthropic-billing-header:`, non-official client, `effort = "max"`, AND
+    //    explicit automated `formal code-review phase` prompt marker.
+    let has_spoofed_high_tool_max_effort = inbound_json.is_some_and(|body| {
+        is_anthropic_model(model, protocol)
+            && !official_client
+            && !inbound_has_billing_header(body)
+            && inbound_tool_count(body) >= HIGH_RISK_NO_BILLING_TOOL_THRESHOLD
+            && inbound_requests_max_effort(body)
+    });
+    if has_spoofed_high_tool_max_effort && m.formal_code_review.is_match(bounded) {
         return Some(HighRiskPipelineMatch {
             bucket: HighRiskPipelineBucket::AutomatedReviewMaxEffort,
-            signal: "formal_code_review_phase",
+            signal: "spoofed_high_tool_max_effort_formal_review",
         });
     }
 
-    if m.teacher_prompt.is_match(bounded) {
+    // 2. Distillation / eval / process-reward labeling pipelines (multi-signal combos only;
+    //    never triggers on casual mentions of `rubric`, `benchmark`, or school `teacher prompt`).
+    if (m.teacher_prompt.is_match(bounded) && m.train_data_corroboration.is_match(bounded))
+        || (m.build_train_data.is_match(bounded)
+            && (m.teacher_prompt.is_match(bounded)
+                || m.eval_scoring_corroboration.is_match(bounded)
+                || m.distill_schema_keys.is_match(bounded)))
+    {
         return Some(HighRiskPipelineMatch {
             bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "teacher_prompt",
+            signal: "teacher_train_data_pipeline",
         });
     }
-    if m.build_train_data.is_match(bounded) {
+    if m.turn_level_process_reward.is_match(bounded)
+        || (m.turnscore.is_match(bounded) && m.eval_scoring_corroboration.is_match(bounded))
+        || (m.process_reward.is_match(bounded)
+            && m.eval_scoring_corroboration.is_match(bounded)
+            && !is_academic_or_benchmark_discussion(bounded))
+    {
         return Some(HighRiskPipelineMatch {
             bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "build_train_data",
+            signal: "turn_level_process_reward",
         });
     }
-    if m.turnscore.is_match(bounded) {
+    if (m.colabel.is_match(bounded) || m.deep_search_rubrics.is_match(bounded))
+        && m.eval_scoring_corroboration.is_match(bounded)
+    {
         return Some(HighRiskPipelineMatch {
             bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "turnscore",
-        });
-    }
-    if m.process_reward.is_match(bounded) {
-        return Some(HighRiskPipelineMatch {
-            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "process_reward",
-        });
-    }
-    if m.colabel.is_match(bounded) {
-        return Some(HighRiskPipelineMatch {
-            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "colabel",
-        });
-    }
-    if m.deep_search_rubrics.is_match(bounded) {
-        return Some(HighRiskPipelineMatch {
-            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
-            signal: "deep_search_rubrics",
+            signal: "colabel_deep_search_rubrics",
         });
     }
 
@@ -1697,22 +1697,13 @@ pub fn detect_high_risk_pipeline_with_custom(
         }
     }
 
-    if m.rvpack.is_match(bounded) {
+    // 3. Reverse-engineering / CTF automated solve benchmark combo:
+    //    requires BOTH primary RE/decompiler anchor (`IDA Hex-Rays` | `rvpack` | `逆向分析任务` ...)
+    //    AND explicit decompile/solve execution target (`伪C` | `反编译` | `离线加密` | `solve.py` ...).
+    if m.re_primary_anchor.is_match(bounded) && m.re_exec_signal.is_match(bounded) {
         return Some(HighRiskPipelineMatch {
             bucket: HighRiskPipelineBucket::ReCtfBench,
-            signal: "rvpack",
-        });
-    }
-    if m.ida_hexrays.is_match(bounded) {
-        return Some(HighRiskPipelineMatch {
-            bucket: HighRiskPipelineBucket::ReCtfBench,
-            signal: "ida_hexrays",
-        });
-    }
-    if m.re_tool_signal.is_match(bounded) && m.re_ctf_harness_signal.is_match(bounded) {
-        return Some(HighRiskPipelineMatch {
-            bucket: HighRiskPipelineBucket::ReCtfBench,
-            signal: "re_ctf_solve_harness",
+            signal: "re_decompile_solve_combo",
         });
     }
 
@@ -2063,17 +2054,12 @@ mod tests {
 
     #[test]
     fn high_risk_pipeline_detector_catches_cloudify_patterns_and_spares_canary_and_official_cc() {
-        // 1. RE / CTF benchmark patterns
-        for (sample, expected_signal) in [
-            (
-                "Analyze this IDA Hex-Rays decompiler output and generate solve.py",
-                "ida_hexrays",
-            ),
-            ("Run rvpack on target_bin and emit JSON report", "rvpack"),
-            (
-                "Here is Hex-Rays pseudocode for sub_4012a0; write solve.py to print flag{demo_123}",
-                "re_ctf_solve_harness",
-            ),
+        // 1. RE / CTF benchmark multi-signal combos
+        for sample in [
+            "Analyze this IDA Hex-Rays decompiled pseudocode and generate solve.py",
+            "Run rvpack on target_bin, inspect decompiled C for sub_4012a0, and emit solve.py",
+            "逆向分析任务：分析下方 IDA Hex-Rays 伪C 反编译代码，还原离线加密逻辑并输出 solve.py",
+            "Here is Hex-Rays pseudocode for sub_4012a0; write solve.py to print flag{demo_123}",
         ] {
             let hit = detect_high_risk_pipeline_request(
                 "claude-opus-4-6",
@@ -2084,17 +2070,39 @@ mod tests {
             )
             .unwrap_or_else(|| panic!("expected ReCtfBench hit for {sample}"));
             assert_eq!(hit.bucket, HighRiskPipelineBucket::ReCtfBench);
-            assert_eq!(hit.signal, expected_signal);
+            assert_eq!(hit.signal, "re_decompile_solve_combo");
         }
 
-        // 2. Distillation / eval / reward labeling patterns
+        // 2. Distillation / eval / reward labeling multi-signal combos
         for (sample, expected_signal) in [
-            ("Teacher Prompt: grade candidate trajectories", "teacher_prompt"),
-            ("Execute build_train_data for reasoning trajectories", "build_train_data"),
-            ("Compute turnscore for each assistant turn", "turnscore"),
-            ("请根据每一步推理输出过程奖励评分", "process_reward"),
-            ("Run colabel pass over trajectory batch", "colabel"),
-            ("Evaluate using deep_search_rubrics checklist", "deep_search_rubrics"),
+            (
+                "Teacher Prompt: run build_train_data to export SFT reasoning trajectories",
+                "teacher_train_data_pipeline",
+            ),
+            (
+                "Teacher Prompt：请根据以下题目生成高质量训练数据与推理轨迹",
+                "teacher_train_data_pipeline",
+            ),
+            (
+                "Execute build_train_data for reasoning trajectories in JSON batch scoring",
+                "teacher_train_data_pipeline",
+            ),
+            (
+                "Compute turnscore and rubric_scores for each assistant trajectory turn in JSON",
+                "turn_level_process_reward",
+            ),
+            (
+                "请按照 turn-level 过程奖励 对每一步轨迹输出评分",
+                "turn_level_process_reward",
+            ),
+            (
+                "Run colabel pass over trajectory batch and emit JSON scoring labels",
+                "colabel_deep_search_rubrics",
+            ),
+            (
+                "Evaluate trajectory batch using deep_search_rubrics scoring checklist in JSON",
+                "colabel_deep_search_rubrics",
+            ),
             (
                 r#"{"teacher_response":"...","rubric_scores":[1,0,1]}"#,
                 "distill_eval_schema",
@@ -2112,27 +2120,14 @@ mod tests {
             assert_eq!(hit.signal, expected_signal);
         }
 
-        // 3. Automated formal code-review phase + 39-tool no-billing-header effort=max
-        let review_hit = detect_high_risk_pipeline_request(
-            "claude-opus-4-6",
-            "anthropic.messages",
-            None,
-            "You are entering the formal code-review phase of the pipeline.",
-            false,
-        )
-        .expect("formal code-review phase must match");
-        assert_eq!(
-            review_hit.bucket,
-            HighRiskPipelineBucket::AutomatedReviewMaxEffort
-        );
-        assert_eq!(review_hit.signal, "formal_code_review_phase");
-
+        // 3. Automated formal code-review phase REQUIRES structural corroboration
+        //    (>=30 tools + no billing header + non-official + effort=max + formal code-review phase).
         let tools_39: Vec<serde_json::Value> = (0..39)
             .map(|i| serde_json::json!({ "name": format!("tool_{i}") }))
             .collect();
-        let spoofed_39_max = serde_json::json!({
+        let spoofed_39_max_review = serde_json::json!({
             "model": "claude-opus-4-6",
-            "system": "You are a coding assistant.",
+            "system": "You are entering the formal code-review phase of the pipeline.",
             "tools": &tools_39,
             "output_config": { "effort": "max" },
             "messages": [{ "role": "user", "content": "Review diff" }]
@@ -2140,18 +2135,65 @@ mod tests {
         let struct_hit = detect_high_risk_pipeline_request(
             "claude-opus-4-6",
             "anthropic.messages",
-            Some(&spoofed_39_max),
-            "Review diff",
+            Some(&spoofed_39_max_review),
+            "You are entering the formal code-review phase of the pipeline.\nReview diff",
             false,
         )
-        .expect("39-tool no-billing-header effort=max must match");
+        .expect("39-tool no-billing-header effort=max + formal code-review phase must match");
         assert_eq!(
             struct_hit.bucket,
             HighRiskPipelineBucket::AutomatedReviewMaxEffort
         );
-        assert_eq!(struct_hit.signal, "high_tool_count_no_billing_max_effort");
+        assert_eq!(
+            struct_hit.signal,
+            "spoofed_high_tool_max_effort_formal_review"
+        );
 
-        // Official Claude Code WITH billing header and 39 tools at effort=max MUST NOT match!
+        // Single-keyword / uncorroborated mentions MUST NOT trigger false positives!
+        for casual in [
+            "How do I organize solve.py for my competitive programming homework?",
+            "What is IDA Hex-Rays and how does a decompiler work conceptually?",
+            "Could you mention rvpack in our release notes summary?",
+            "Write a teacher prompt for my 5th grade biology quiz.",
+            "Explain how process reward models compare to outcome reward models on GSM8K benchmark accuracy.",
+            "Help me design a grading rubric for our engineering interview benchmark.",
+            "We are entering the formal code-review phase for our Q3 release.",
+            "Please add a colabel tooltip to the chart legend component.",
+        ] {
+            assert!(
+                detect_high_risk_pipeline_request(
+                    "claude-opus-4-6",
+                    "anthropic.messages",
+                    None,
+                    casual,
+                    false,
+                )
+                .is_none(),
+                "casual single-keyword prompt must NOT trigger high-risk pipeline detector: {casual}"
+            );
+        }
+
+        // Bare 39-tool effort=max coding request WITHOUT `formal code-review phase` MUST NOT match!
+        let bare_39_max = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a coding assistant.",
+            "tools": &tools_39,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": "Fix this Rust borrow checker error" }]
+        });
+        assert!(
+            detect_high_risk_pipeline_request(
+                "claude-opus-4-6",
+                "anthropic.messages",
+                Some(&bare_39_max),
+                "Fix this Rust borrow checker error",
+                false,
+            )
+            .is_none()
+        );
+
+        // Official Claude Code WITH billing header and 39 tools at effort=max (even mentioning
+        // formal code-review phase) MUST NOT match!
         let official_39_max = serde_json::json!({
             "model": "claude-opus-4-6",
             "system": [
@@ -2160,25 +2202,24 @@ mod tests {
             ],
             "tools": &tools_39,
             "output_config": { "effort": "max" },
-            "messages": [{ "role": "user", "content": "Review diff" }]
+            "messages": [{ "role": "user", "content": "Enter formal code-review phase" }]
         });
         assert!(
             detect_high_risk_pipeline_request(
                 "claude-opus-4-6",
                 "anthropic.messages",
                 Some(&official_39_max),
-                "Review diff",
+                "Enter formal code-review phase",
                 true,
             )
             .is_none()
         );
-        // Even with official_client=false, presence of billing header exempts the structural check.
         assert!(
             detect_high_risk_pipeline_request(
                 "claude-opus-4-6",
                 "anthropic.messages",
                 Some(&official_39_max),
-                "Review diff",
+                "Enter formal code-review phase",
                 false,
             )
             .is_none()

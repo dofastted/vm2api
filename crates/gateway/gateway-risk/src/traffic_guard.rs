@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const DEFAULT_HARD_RULES_ENABLED: bool = true;
 pub const DEFAULT_MAX_RPM: usize = 120;
 pub const MAX_CONFIGURABLE_RPM: usize = 100_000;
-pub const DEFAULT_HIGH_RISK_RPM_ENABLED: bool = true;
-pub const DEFAULT_HIGH_RISK_MAX_RPM: usize = 6;
+pub const DEFAULT_HIGH_RISK_RPM_ENABLED: bool = false;
+pub const DEFAULT_HIGH_RISK_MAX_RPM: usize = 20;
 pub const DEFAULT_HIGH_RISK_RPM_WINDOW_SEC: u64 = 60;
 pub const MAX_HIGH_RISK_RPM_WINDOW_SEC: u64 = 3_600;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
@@ -349,20 +349,25 @@ impl TrafficGuard {
         Ok(())
     }
 
-    /// Sliding-window RPM limiter for high-risk AI-lab / RE / distillation-eval pipeline buckets.
-    /// Keyed per `(canonical_principal, api_key_id || owner_id || client_ip, bucket)` WITHOUT
-    /// Device ID so untrusted keys work cleanly and rotating Device IDs cannot bypass the limit.
+    /// Cluster-scoped sliding-window RPM limiter for repeating high-risk AI-lab / RE /
+    /// distillation-eval pipeline bursts.
+    ///
+    /// Keyed per `(canonical_principal, api_key_id || owner_id || client_ip, bucket, cluster_key)`
+    /// WITHOUT Device ID so shared multi-user API keys (e.g. relay pools) never suffer whole-key
+    /// false throttling from one isolated hit, while repeating automated pipeline clusters are
+    /// cleanly rate-limited.
     pub fn check_high_risk_rpm_at(
         &self,
         principal: &RiskPrincipal,
         bucket_name: &str,
+        cluster_key: &str,
         policy: &HardRulesPolicy,
         now_ms: u64,
     ) -> Result<(), TrafficRejection> {
         if !policy.is_high_risk_rpm_active() {
             return Ok(());
         }
-        let key = high_risk_rpm_subject_key(principal, bucket_name);
+        let key = high_risk_rpm_subject_key(principal, bucket_name, cluster_key);
         let window_sec = policy.high_risk_rpm_window_sec.max(1);
         let window_ms = window_sec.saturating_mul(1_000);
         let cutoff = now_ms.saturating_sub(window_ms);
@@ -387,7 +392,7 @@ impl TrafficGuard {
                 http_status: 429,
                 code: CompactString::const_new("high_risk_rpm_exceeded"),
                 message: format!(
-                    "高风险逆向/蒸馏/评测类请求（{}）触发限流（{} 秒内上限 {} 次），请 {} 秒后重试。",
+                    "高风险逆向/蒸馏/评测集群（{}）触发限流（{} 秒内上限 {} 次），请 {} 秒后重试。",
                     bucket_name, window_sec, policy.high_risk_max_rpm, retry_after_sec
                 ),
                 retry_after_sec: Some(retry_after_sec),
@@ -1026,7 +1031,208 @@ fn traffic_subject_key(principal: &RiskPrincipal) -> String {
     format!("{scope}|{actor}")
 }
 
-fn high_risk_rpm_subject_key(principal: &RiskPrincipal, bucket_name: &str) -> String {
+fn short_sha256_hex_16(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// Normalize a prompt prefix into a stable template signature by lowercasing, collapsing
+/// whitespace, and masking variable numeric / hex / `sub_<hex>` identifiers so repeating
+/// pipeline tasks (`challenge_01`, `challenge_02`, `sub_4012a0`, `0xdeadbeef`) map to the
+/// same cluster while unrelated prompts on the same shared API key stay isolated.
+fn normalize_cluster_template(input: &str, max_chars: usize) -> String {
+    if input.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let lowered: String = input.chars().take(max_chars.saturating_mul(8)).collect::<String>().to_lowercase();
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut out = String::with_capacity(max_chars.min(256));
+    let mut out_chars = 0usize;
+    let mut prev_space = true;
+    let mut i = 0usize;
+
+    while i < chars.len() && out_chars < max_chars {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                out_chars += 1;
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        prev_space = false;
+
+        // `0x<hex>` -> `#`
+        if ch == '0'
+            && i + 2 < chars.len()
+            && chars[i + 1] == 'x'
+            && chars[i + 2].is_ascii_hexdigit()
+        {
+            out.push('#');
+            out_chars += 1;
+            i += 2;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // `sub_<4+ hex>` -> `sub_#`
+        if ch == 's'
+            && i + 8 <= chars.len()
+            && chars[i + 1] == 'u'
+            && chars[i + 2] == 'b'
+            && chars[i + 3] == '_'
+            && chars[i + 4..i + 8].iter().all(char::is_ascii_hexdigit)
+        {
+            for c in ['s', 'u', 'b', '_', '#'] {
+                if out_chars >= max_chars {
+                    break;
+                }
+                out.push(c);
+                out_chars += 1;
+            }
+            i += 4;
+            while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Contiguous ASCII digits -> `#`
+        if ch.is_ascii_digit() {
+            out.push('#');
+            out_chars += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        out.push(ch);
+        out_chars += 1;
+        i += 1;
+    }
+
+    out.trim().to_owned()
+}
+
+fn extract_system_harness_seed(inbound_json: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let push_text = |raw: &str, out: &mut Vec<String>| {
+        let stripped = crate::text_prepare::strip_sdk_wrapper_boilerplate(raw);
+        let t = stripped.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+        }
+    };
+
+    if let Some(sys) = inbound_json.get("system") {
+        match sys {
+            serde_json::Value::String(s) => push_text(s, &mut parts),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(s) => push_text(s, &mut parts),
+                        serde_json::Value::Object(obj) => {
+                            if let Some(s) = obj.get("text").and_then(serde_json::Value::as_str) {
+                                push_text(s, &mut parts);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                if let Some(s) = obj.get("text").and_then(serde_json::Value::as_str) {
+                    push_text(s, &mut parts);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(instr) = inbound_json
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+    {
+        push_text(instr, &mut parts);
+    }
+
+    let mut seed = normalize_cluster_template(&parts.join("\n"), 256);
+
+    if let Some(tools) = inbound_json
+        .get("tools")
+        .or_else(|| inbound_json.pointer("/request/tools"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("name")
+                    .or_else(|| t.pointer("/function/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .take(64)
+            .collect();
+        if !names.is_empty() {
+            names.sort_unstable();
+            names.dedup();
+            if !seed.is_empty() {
+                seed.push('|');
+            }
+            seed.push_str("tools:");
+            seed.push_str(&names.join(","));
+        }
+    }
+    seed
+}
+
+/// Derive a fine-grained cluster key identifying a specific repeating high-risk session or
+/// prompt template on a shared API key (without using Device ID):
+/// - If `principal.session_id` is present: `sess:<sha256_16(session_id)>`.
+/// - Otherwise: `tpl:<system_harness_hash16>:<normalized_user_template_prefix_hash16>`.
+pub fn derive_high_risk_cluster_key(
+    principal: &RiskPrincipal,
+    inbound_json: Option<&serde_json::Value>,
+    fallback_scan_text: &str,
+) -> String {
+    if let Some(sid) = principal
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("sess:{}", short_sha256_hex_16(sid));
+    }
+
+    let sys_hash = inbound_json
+        .map(extract_system_harness_seed)
+        .filter(|s| !s.is_empty())
+        .map(|s| short_sha256_hex_16(&s))
+        .unwrap_or_else(|| "nosys".to_owned());
+
+    let user_raw = inbound_json
+        .and_then(crate::minhash::extract_cleaned_refusal_user_text)
+        .unwrap_or_else(|| crate::minhash::clean_refusal_ask(fallback_scan_text));
+    let user_tpl = normalize_cluster_template(&user_raw, 160);
+    let usr_hash = if user_tpl.is_empty() {
+        "nouser".to_owned()
+    } else {
+        short_sha256_hex_16(&user_tpl)
+    };
+
+    format!("tpl:{sys_hash}:{usr_hash}")
+}
+
+fn high_risk_rpm_subject_key(
+    principal: &RiskPrincipal,
+    bucket_name: &str,
+    cluster_key: &str,
+) -> String {
     let scope = canonical_principal_id(principal);
     let actor = principal
         .api_key_id
@@ -1048,7 +1254,9 @@ fn high_risk_rpm_subject_key(principal: &RiskPrincipal, bucket_name: &str) -> St
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("anon");
-    format!("{scope}|{actor}|{bucket_name}")
+    let cluster = cluster_key.trim();
+    let cluster = if cluster.is_empty() { "default" } else { cluster };
+    format!("{scope}|{actor}|{bucket_name}|{cluster}")
 }
 
 #[cfg(test)]
@@ -1705,7 +1913,14 @@ mod tests {
     }
 
     #[test]
-    fn high_risk_rpm_keys_without_device_id_isolates_buckets_and_recovers() {
+    fn high_risk_rpm_defaults_off_and_keys_by_cluster_without_device_id() {
+        // 1. Default policy has high_risk_rpm OFF and default per-cluster limit = 20.
+        let default_policy = HardRulesPolicy::from_settings(&BTreeMap::new());
+        assert!(!default_policy.high_risk_rpm_enabled);
+        assert!(!default_policy.is_high_risk_rpm_active());
+        assert_eq!(default_policy.high_risk_max_rpm, 20);
+        assert_eq!(default_policy.high_risk_rpm_window_sec, 60);
+
         let guard = TrafficGuard::new();
         let mut settings = BTreeMap::new();
         settings.insert(
@@ -1725,51 +1940,93 @@ mod tests {
         assert!(policy.is_high_risk_rpm_active());
         assert_eq!(policy.high_risk_max_rpm, 3);
 
-        // Missing or rotating device_id on the SAME api_key_id must share ONE bucket.
-        let p_none = test_principal("", "ak-lab");
-        let p_dev1 = test_principal("dev-rot-1", "ak-lab");
-        let p_dev2 = test_principal("dev-rot-2", "ak-lab");
-        let p_dev3 = test_principal("dev-rot-3", "ak-lab");
+        // 2. Stateless repeating pipeline template across rotating/missing Device IDs shares ONE cluster key.
+        let mut p_none = test_principal("", "ak-shared-relay");
+        p_none.session_id = None;
+        let mut p_dev1 = test_principal("dev-rot-1", "ak-shared-relay");
+        p_dev1.session_id = None;
+        let mut p_dev2 = test_principal("dev-rot-2", "ak-shared-relay");
+        p_dev2.session_id = None;
+        let mut p_dev3 = test_principal("dev-rot-3", "ak-shared-relay");
+        p_dev3.session_id = None;
+
+        let bot_body_1 = serde_json::json!({
+            "system": "Automated RE harness",
+            "messages": [{ "role": "user", "content": "Analyze IDA Hex-Rays pseudocode for sub_4012a0 in challenge_01 and output solve.py" }]
+        });
+        let bot_body_2 = serde_json::json!({
+            "system": "Automated RE harness",
+            "messages": [{ "role": "user", "content": "Analyze IDA Hex-Rays pseudocode for sub_4099f0 in challenge_18 and output solve.py" }]
+        });
+        let c1 = derive_high_risk_cluster_key(&p_none, Some(&bot_body_1), "");
+        let c2 = derive_high_risk_cluster_key(&p_dev1, Some(&bot_body_2), "");
+        assert_eq!(
+            c1, c2,
+            "same pipeline template with varying numeric/hex IDs must hash to the same cluster"
+        );
+        assert!(c1.starts_with("tpl:"));
+
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &policy, 10_000)
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &c1, &policy, 10_000)
                 .is_ok()
         );
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_dev1, "re_ctf_bench", &policy, 20_000)
+                .check_high_risk_rpm_at(&p_dev1, "re_ctf_bench", &c2, &policy, 20_000)
                 .is_ok()
         );
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_dev2, "re_ctf_bench", &policy, 30_000)
+                .check_high_risk_rpm_at(&p_dev2, "re_ctf_bench", &c1, &policy, 30_000)
                 .is_ok()
         );
         let rej = guard
-            .check_high_risk_rpm_at(&p_dev3, "re_ctf_bench", &policy, 40_000)
+            .check_high_risk_rpm_at(&p_dev3, "re_ctf_bench", &c2, &policy, 40_000)
             .unwrap_err();
         assert_eq!(rej.http_status, 429);
         assert_eq!(rej.code.as_str(), "high_risk_rpm_exceeded");
         assert_eq!(rej.retry_after_sec, Some(30));
         assert!(rej.message.contains("请 30 秒后重试"));
 
-        // Different bucket or different API key is isolated.
+        // 3. Another user on the SAME shared API key with a different template or session is NEVER throttled!
+        let other_user_body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "Help audit this legacy ELF binary from IDA Pro; write solve.py to verify checksum." }]
+        });
+        let other_cluster = derive_high_risk_cluster_key(&p_none, Some(&other_user_body), "");
+        assert_ne!(other_cluster, c1);
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_dev3, "distill_eval_pipeline", &policy, 40_000)
-                .is_ok()
-        );
-        let other_key = test_principal("", "ak-other");
-        assert!(
-            guard
-                .check_high_risk_rpm_at(&other_key, "re_ctf_bench", &policy, 40_000)
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &other_cluster, &policy, 40_000)
                 .is_ok()
         );
 
-        // Window ages out at 70_001 -> slot frees up.
+        let mut p_sess = test_principal("", "ak-shared-relay");
+        p_sess.session_id = Some(CompactString::const_new("sess-user-b"));
+        let sess_cluster = derive_high_risk_cluster_key(&p_sess, Some(&bot_body_1), "");
+        assert!(sess_cluster.starts_with("sess:"));
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &policy, 70_001)
+                .check_high_risk_rpm_at(&p_sess, "re_ctf_bench", &sess_cluster, &policy, 40_000)
+                .is_ok()
+        );
+
+        // 4. Different bucket or different API key is isolated; window recovers at 70_001.
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_dev3, "distill_eval_pipeline", &c1, &policy, 40_000)
+                .is_ok()
+        );
+        let mut other_key = test_principal("", "ak-other");
+        other_key.session_id = None;
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&other_key, "re_ctf_bench", &c1, &policy, 40_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &c1, &policy, 70_001)
                 .is_ok()
         );
     }

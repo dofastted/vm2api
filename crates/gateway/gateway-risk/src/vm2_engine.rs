@@ -2691,11 +2691,11 @@ mod tests {
     }
 
     #[test]
-    fn gate_config_defaults_similarity_to_80_and_sanitizes_sdk_wrappers_for_refusal() {
+    fn gate_config_defaults_similarity_to_95_and_sanitizes_sdk_wrappers_for_refusal() {
         let builtins = JevBuiltins::fallback_graceful();
         let (disk_raw, factory) = factory_host_403_rules();
 
-        // Default snapshot (no explicit refusal_similarity) uses 80%.
+        // Default snapshot (no explicit refusal_similarity) uses 95%.
         let default_cfg = build_gate_config_from_snapshot(
             &RefusalPolicySnapshot::default(),
             &builtins,
@@ -2703,13 +2703,13 @@ mod tests {
             &factory,
             None,
         );
-        assert!((default_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
+        assert!((default_cfg.policy.similarity - 95.0).abs() <= f64::EPSILON);
 
-        // Explicit operator override (e.g. 90) is preserved.
+        // Explicit operator override (e.g. 80 or 90) is preserved.
         let mut explicit_snap = RefusalPolicySnapshot::default();
         explicit_snap
             .settings
-            .insert("refusal_similarity".to_owned(), json!(90));
+            .insert("refusal_similarity".to_owned(), json!(80));
         let explicit_cfg = build_gate_config_from_snapshot(
             &explicit_snap,
             &builtins,
@@ -2717,7 +2717,7 @@ mod tests {
             &factory,
             None,
         );
-        assert!((explicit_cfg.policy.similarity - 90.0).abs() <= f64::EPSILON);
+        assert!((explicit_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
 
         // SDK wrapper boilerplate in user turns is stripped before refusal hashing/MinHash,
         // while model, tools, metadata, and real user prompt text remain intact.
@@ -2931,7 +2931,7 @@ mod tests {
             }
         }
 
-        // 1. Sanitized S8 (`check_prepared_refusal` path): similar variant blocks at 80%,
+        // 1. Sanitized S8 (`check_prepared_refusal` path): >=95% similar variant blocks at default 95%,
         //    unrelated benign user sharing the exact same 10 KiB wrapper does NOT block.
         let sanitized_store = SpyRiskStore {
             stored_sig: sanitized_bad_sig,
@@ -2954,7 +2954,7 @@ mod tests {
         );
         assert!(
             similar_hit.is_some(),
-            "sanitized S8 must block ~85%-similar variant at 80% threshold"
+            "sanitized S8 must block >=95%-similar variant at default 95% threshold"
         );
 
         let sanitized_benign = sanitize_js_inbound_for_refusal(&to_js(&benign_raw));

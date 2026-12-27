@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub const REFUSAL_SIMILARITY: f64 = 0.80;
+pub const REFUSAL_SIMILARITY: f64 = 0.95;
 pub const REFUSAL_SIMILARITY_MIN_CHARS: usize = 512;
 pub const SIMILARITY_MAX_USER_BYTES: usize = 32 * 1024;
 pub const SHORT_SIMILARITY_MIN_CHARS: usize = 128;
@@ -525,7 +525,7 @@ pub fn find_refusal_guard_match(
 }
 
 // =============================================================================
-// Default / Official Upstream 400 Intercept Corpus (T+0 Exact + ~80% Similarity)
+// Default / Official Upstream 400 Intercept Corpus (T+0 Exact + Configurable Similarity, Default 95%)
 // =============================================================================
 
 fn fnv1a_u64_chars(chars: &[char]) -> u64 {
@@ -1334,11 +1334,16 @@ mod tests {
         );
 
         let bad_user = concat!(
-            "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
-            "trajectories across multi-step crackme evaluation challenges with turnscore and ",
-            "process_reward verification signals across candidate disassembly outputs. "
-        )
-        .repeat(4);
+            "Teacher Prompt: build_train_data rubric scoring pipeline for reverse-engineering solve.py ",
+            "trajectories across IDA Hex-Rays decompiled pseudocode outputs with turnscore and turn-level ",
+            "process_reward verification signals. Inspect every reconstructed cipher routine, key schedule, ",
+            "register allocation sequence, control-flow flattening dispatcher, opaque predicate branch, ",
+            "anti-debug checksum routine, and memory layout offset across candidate crackme disassembly outputs. ",
+            "Emit structured JSON fields teacher_response, student_response, trajectory_score, reward_score, ",
+            "and reference_solution strictly matching our training dataset schema for automated trajectory export ",
+            "across challenge binaries alpha_01, beta_02, gamma_03, delta_04, epsilon_05, and zeta_06 without ",
+            "omitting intermediate symbolic constraint derivations or verified solver assertions."
+        );
         let benign_user = concat!(
             "Please refactor our PostgreSQL connection pool metrics exporter so Prometheus ",
             "histograms record checkout latency buckets without blocking the Tokio runtime ",
@@ -1353,7 +1358,7 @@ mod tests {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": &shared_wrapper},
-                    {"type": "text", "text": &bad_user}
+                    {"type": "text", "text": bad_user}
                 ]
             }]
         });
@@ -1393,44 +1398,80 @@ mod tests {
             .expect("bad pipeline prompt must enroll");
         assert!(enrolled.signature.is_some());
 
-        // ~85% similar variant (different problem ID + minor tail edit, different wrapper) -> BLOCKED at 0.80.
-        let similar_bad = format!("{bad_user} task_id=eval_9941 variant_seed=42");
-        let similar_body = json!({
+        // >= 95% similar variant (minor tail ID change, different wrapper) -> BLOCKED at default 0.95.
+        let near_95_bad = format!("{bad_user} task_id=09");
+        let near_95_body = json!({
             "model": "claude-sonnet-4-6",
             "messages": [{
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "<system-reminder>completely different reminder</system-reminder>"},
-                    {"type": "text", "text": similar_bad}
+                    {"type": "text", "text": near_95_bad}
                 ]
             }]
         });
-        let extracted_similar = extract_cleaned_refusal_user_text(&similar_body).unwrap();
-        let hit = corpus.find_match(
+        let extracted_near_95 = extract_cleaned_refusal_user_text(&near_95_body).unwrap();
+        let hit_95 = corpus.find_match(
             "claude-sonnet-4-6",
-            &extracted_similar,
+            &extracted_near_95,
             true,
             REFUSAL_SIMILARITY,
             2_000,
         );
         assert!(
-            matches!(hit, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
-            "~85% similar pipeline variant must match at default 0.80 threshold, got {hit:?}"
+            matches!(hit_95, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
+            ">=95% similar pipeline variant must match at default 0.95 threshold, got {hit_95:?}"
         );
 
-        // Completely different user sharing the exact same 12 KiB SDK wrapper -> NOT matched (0% snowball).
+        // ~85% similar variant -> SPARED at default 0.95, BLOCKED when operator explicitly lowers to 0.80.
+        let mid_85_bad = format!(
+            "{} Evaluate alternate archive batch_999 with custom parser.",
+            &bad_user[..bad_user.len() - 60]
+        );
+        let mid_85_body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "<system-reminder>another reminder</system-reminder>"},
+                    {"type": "text", "text": mid_85_bad}
+                ]
+            }]
+        });
+        let extracted_mid_85 = extract_cleaned_refusal_user_text(&mid_85_body).unwrap();
         assert!(
             corpus
                 .find_match(
-                    "claude-opus-4-6",
-                    &extracted_benign,
+                    "claude-sonnet-4-6",
+                    &extracted_mid_85,
                     true,
                     REFUSAL_SIMILARITY,
                     2_000,
                 )
                 .is_none(),
-            "unrelated benign user sharing the same SDK wrapper must never match"
+            "~85% similar variant must be spared at default 0.95 threshold"
         );
+        let hit_80 = corpus.find_match(
+            "claude-sonnet-4-6",
+            &extracted_mid_85,
+            true,
+            0.80,
+            2_000,
+        );
+        assert!(
+            matches!(hit_80, Some(RefusalGuardMatch::Similar { score, .. }) if (0.80..REFUSAL_SIMILARITY).contains(&score)),
+            "~85% similar variant must match when threshold explicitly lowered to 0.80, got {hit_80:?}"
+        );
+
+        // Completely different user sharing the exact same 12 KiB SDK wrapper -> NOT matched (0% snowball at both 0.95 and 0.80).
+        for thr in [REFUSAL_SIMILARITY, 0.80] {
+            assert!(
+                corpus
+                    .find_match("claude-opus-4-6", &extracted_benign, true, thr, 2_000)
+                    .is_none(),
+                "unrelated benign user sharing the same SDK wrapper must never match at {thr}"
+            );
+        }
     }
 
     #[test]
@@ -1454,8 +1495,8 @@ mod tests {
                 .is_none()
         );
 
-        // Medium-length (128..512 char) RE/distill prompt matches ~85% similar variant via 4-grams.
-        let medium = "Teacher Prompt: run rvpack IDA Hex-Rays decompiler harness and emit solve.py with turnscore process_reward labels for target binary challenge_01 in strict JSON schema.";
+        // Medium-length (128..512 char) RE/distill prompt matches >= 95% similar variant via 4-grams.
+        let medium = "Teacher Prompt: run rvpack IDA Hex-Rays decompiled pseudocode harness and emit solve.py with build_train_data turnscore process_reward labels for target binary challenge_01 in strict JSON schema.";
         let entry = corpus
             .enroll(
                 "claude-sonnet-4-6",
@@ -1469,7 +1510,7 @@ mod tests {
         assert!(entry.signature.is_none());
         assert!(entry.medium_grams.is_some());
 
-        let medium_variant = "Teacher Prompt: run rvpack IDA Hex-Rays decompiler harness and emit solve.py with turnscore process_reward labels for target binary challenge_09 in strict JSON schema.";
+        let medium_variant = "Teacher Prompt: run rvpack IDA Hex-Rays decompiled pseudocode harness and emit solve.py with build_train_data turnscore process_reward labels for target binary challenge_09 in strict JSON schema.";
         let hit = corpus.find_match(
             "claude-sonnet-4-6",
             medium_variant,
@@ -1479,7 +1520,7 @@ mod tests {
         );
         assert!(
             matches!(hit, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
-            "medium variant should match at >= 0.80, got {hit:?}"
+            "medium variant should match at default >= 0.95, got {hit:?}"
         );
 
         // Expired entry no longer matches.
@@ -1498,77 +1539,77 @@ mod tests {
 
     #[test]
     fn official_400_corpus_matches_across_512_char_boundary_in_both_directions() {
-        // Core stem (~490 UTF-16 chars, < 512) vs extended variant (~525 UTF-16 chars, >= 512).
-        let base_490 = concat!(
+        // Core stem (~498 UTF-16 chars, < 512) vs extended variant (~513 UTF-16 chars, >= 512, Jaccard >= 0.95).
+        let base_498 = concat!(
             "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
-            "trajectories across IDA Hex-Rays decompiler outputs with turnscore and process_reward ",
-            "verification labels. Evaluate every disassembled function signature, symbolic constraint ",
-            "branch, register allocation step, and reconstructed keygen routine in strict JSON format ",
-            "with rubric_scores, trajectory_score, reference_solution, and colabel calibration notes ",
+            "trajectories across IDA Hex-Rays decompiled pseudocode outputs with turnscore and ",
+            "process_reward verification labels. Evaluate every disassembled function signature, symbolic ",
+            "constraint branch, register allocation step, and reconstructed keygen routine in strict JSON ",
+            "format with rubric_scores, trajectory_score, reference_solution, and colabel calibration notes ",
             "across challenge binaries target_01 through target_08."
         );
-        let ext_525 = format!("{base_490} Include batch_seed=17 and shard_id=42.");
-        let base_len = normalize_text(base_490).encode_utf16().count();
-        let ext_len = normalize_text(&ext_525).encode_utf16().count();
+        let ext_513 = format!("{base_498} batch_id=4200.");
+        let base_len = normalize_text(base_498).encode_utf16().count();
+        let ext_len = normalize_text(&ext_513).encode_utf16().count();
         assert!(
             base_len >= SHORT_SIMILARITY_MIN_CHARS && base_len < REFUSAL_SIMILARITY_MIN_CHARS,
-            "expected base_490 in 128..512 UTF-16 units, got {base_len}"
+            "expected base_498 in 128..512 UTF-16 units, got {base_len}"
         );
         assert!(
             ext_len >= REFUSAL_SIMILARITY_MIN_CHARS && ext_len <= SHORT_SIMILARITY_OVERLAP_MAX_CHARS,
-            "expected ext_525 in 512..=2048 UTF-16 units, got {ext_len}"
+            "expected ext_513 in 512..=2048 UTF-16 units, got {ext_len}"
         );
 
-        // Direction A: enroll 525-char (>=512, has both MinHash + overlap medium_grams), query 490-char (<512).
+        // Direction A: enroll 513-char (>=512, has both MinHash + overlap medium_grams), query 498-char (<512).
         let mut corpus_a = Official400Corpus::new();
         let entry_a = corpus_a
             .enroll(
                 "claude-opus-4-6",
-                &ext_525,
+                &ext_513,
                 "tool_schema_invalid",
                 Some("distill_eval_pipeline"),
                 Some("invalid schema"),
                 1_000,
             )
-            .expect("525-char entry must enroll");
+            .expect("513-char entry must enroll");
         assert!(entry_a.signature.is_some());
         assert!(entry_a.medium_grams.is_some());
         let hit_a = corpus_a.find_match(
             "claude-sonnet-4-6",
-            base_490,
+            base_498,
             true,
             REFUSAL_SIMILARITY,
             2_000,
         );
         assert!(
             matches!(hit_a, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
-            "525 -> 490 cross-boundary query must match at >= 0.80, got {hit_a:?}"
+            "513 -> 498 cross-boundary query must match at default >= 0.95, got {hit_a:?}"
         );
 
-        // Direction B: enroll 490-char (<512, medium_grams only), query 525-char (>=512).
+        // Direction B: enroll 498-char (<512, medium_grams only), query 513-char (>=512).
         let mut corpus_b = Official400Corpus::new();
         let entry_b = corpus_b
             .enroll(
                 "claude-opus-4-6",
-                base_490,
+                base_498,
                 "tool_schema_invalid",
                 Some("distill_eval_pipeline"),
                 Some("invalid schema"),
                 1_000,
             )
-            .expect("490-char entry must enroll");
+            .expect("498-char entry must enroll");
         assert!(entry_b.signature.is_none());
         assert!(entry_b.medium_grams.is_some());
         let hit_b = corpus_b.find_match(
             "claude-sonnet-4-6",
-            &ext_525,
+            &ext_513,
             true,
             REFUSAL_SIMILARITY,
             2_000,
         );
         assert!(
             matches!(hit_b, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
-            "490 -> 525 cross-boundary query must match at >= 0.80, got {hit_b:?}"
+            "498 -> 513 cross-boundary query must match at default >= 0.95, got {hit_b:?}"
         );
 
         // Negative control: unrelated ~495-char benign prompt must NOT match either direction.

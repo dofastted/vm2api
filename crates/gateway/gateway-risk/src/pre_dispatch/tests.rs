@@ -4486,12 +4486,64 @@ async fn only_real_upstream_400_bans_and_blocks_emit_structured_details_and_pres
 }
 
 #[tokio::test]
-async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_spares_official_cc()
+async fn high_risk_pipeline_rpm_defaults_off_and_throttles_only_repeating_cluster_without_device_id()
 {
-    // Mirrors live Cloudify DB where general `rpm_enabled` and `distill_enabled` are false,
-    // while `hard_rules_enabled` is true and `high_risk_rpm_enabled` defaults to true.
-    let mut snap = RefusalPolicySnapshot::default();
-    snap.settings.insert(
+    let mut shared_key = base_api_key();
+    shared_key.id = CompactString::const_new("ak-heyroute-shared");
+    shared_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
+
+    // 1. Default config (`high_risk_rpm_enabled` omitted -> false) NEVER blocks even 25 RE bursts!
+    let mut default_snap = RefusalPolicySnapshot::default();
+    default_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "hard_rules": {
+                "rpm_enabled": false,
+                "distill_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false
+            }
+        }),
+    );
+    let default_gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(default_snap)));
+    for i in 0..25usize {
+        let prompt = format!(
+            "逆向分析任务：分析 IDA Hex-Rays 反编译伪C函数 sub_4010{i:02x}，还原离线加密并输出 solve.py (case_{i})"
+        );
+        let body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [{ "role": "user", "content": &prompt }]
+        });
+        let mut inp = base_input(&shared_key, &prompt);
+        inp.device_id = None;
+        inp.session_id = None;
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let out = default_gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        assert_eq!(
+            out.decision,
+            PreDispatchDecision::Allow,
+            "default config (high_risk_rpm_enabled=false) must never block req {i}"
+        );
+    }
+
+    // 2. Opt-in `high_risk_rpm_enabled: true` with cluster RPM limit (default 20; here set to 6 for fast test):
+    //    - 1..5 isolated hits NEVER trigger 429;
+    //    - Repeating automated RE cluster (same template across challenge_00..06, rotating fake Device IDs)
+    //      throttles cleanly on the 7th hit with 429 `high_risk_rpm_exceeded`;
+    //    - Unrelated user AND normal coding traffic on the SAME shared API key are NEVER throttled!
+    let mut opt_in_snap = RefusalPolicySnapshot::default();
+    opt_in_snap.settings.insert(
         "risk_audit_policy".to_owned(),
         serde_json::json!({
             "hard_rules_enabled": true,
@@ -4500,29 +4552,26 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
                 "distill_enabled": false,
                 "concurrency_enabled": false,
                 "duplicate_enabled": false,
-                "high_risk_max_rpm": 3,
+                "high_risk_rpm_enabled": true,
+                "high_risk_max_rpm": 6,
                 "high_risk_rpm_window_sec": 60
             }
         }),
     );
-    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(opt_in_snap)));
 
-    // Untrusted relay key with NO Device ID (explicit user requirement: do NOT require Device ID).
-    let mut untrusted_key = base_api_key();
-    untrusted_key.id = CompactString::const_new("ak-cloudify-untrusted");
-    untrusted_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
-
-    // 1. RE / CTF benchmark burst (`IDA Hex-Rays` + `solve.py`), even with rotating fake device IDs
-    for i in 0..4usize {
+    for i in 0..7usize {
         let prompt = format!(
-            "Analyze IDA Hex-Rays decompiler output for challenge_{i} and emit solve.py script."
+            "逆向分析任务：分析以下 IDA Hex-Rays 反编译伪C函数 sub_4010{i:02x}，还原离线加密逻辑并输出 solve.py (challenge_{i:02})"
         );
         let body = serde_json::json!({
             "model": "claude-opus-4-6",
+            "system": "Automated RE benchmark runner",
             "messages": [{ "role": "user", "content": &prompt }]
         });
-        let mut inp = base_input(&untrusted_key, &prompt);
-        inp.request_id = CompactString::from(format!("req-re-{i}"));
+        let mut inp = base_input(&shared_key, &prompt);
+        inp.request_id = CompactString::from(format!("req-re-cluster-{i}"));
+        inp.session_id = None;
         inp.device_id = (i > 0).then(|| CompactString::from(format!("rot-dev-{i}")));
         let ctx = PreDispatchBodyContext {
             inbound_json: Some(&body),
@@ -4536,8 +4585,8 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
             normalized_flat: None,
         };
         let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
-        if i < 3 {
-            assert_eq!(out.decision, PreDispatchDecision::Allow, "re req {i}");
+        if i < 6 {
+            assert_eq!(out.decision, PreDispatchDecision::Allow, "re cluster req {i}");
         } else {
             assert!(
                 matches!(
@@ -4548,30 +4597,98 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
                         ref message,
                     } if code == "high_risk_rpm_exceeded" && message.contains("请 ")
                 ),
-                "4th RE/CTF request must be throttled with 429 high_risk_rpm_exceeded, got {:?}",
+                "7th repeating RE cluster request must throttle with 429 high_risk_rpm_exceeded, got {:?}",
                 out.decision
             );
             let details = out.block_details.expect("high_risk_rpm block_details");
             assert_eq!(details["blocked_by"], "high_risk_rpm_limit");
             assert_eq!(details["high_risk_bucket"], "re_ctf_bench");
+            assert!(
+                details["high_risk_cluster"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("tpl:"))
+            );
         }
     }
 
-    // 2. Spoofed 39-tool no-billing-header effort=max harness throttles on 4th request,
-    //    while official Claude Code with 39 tools + billing header + effort=max is NEVER throttled!
+    // 2b. While the repeating RE cluster above is actively throttled on `ak-heyroute-shared`:
+    //     - Normal coding user on the SAME shared API key is ALLOWED;
+    //     - Another unrelated user with a different RE prompt template on the SAME shared API key is ALLOWED!
+    let normal_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{ "role": "user", "content": "Help me optimize a PostgreSQL B-tree index for order history queries." }]
+    });
+    let mut normal_in = base_input(&shared_key, "Help me optimize a PostgreSQL B-tree index");
+    normal_in.device_id = None;
+    normal_in.session_id = None;
+    let normal_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&normal_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    assert_eq!(
+        gate.evaluate_for_selection(&normal_in, &normal_ctx)
+            .await
+            .unwrap()
+            .decision,
+        PreDispatchDecision::Allow,
+        "normal traffic on the same shared API key must NEVER be throttled"
+    );
+
+    let other_user_re_prompt = "Hi, I am auditing our own firmware ELF with IDA Pro decompiled pseudocode; could you draft solve.py to test the CRC32 table?";
+    let other_user_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{ "role": "user", "content": other_user_re_prompt }]
+    });
+    let mut other_in = base_input(&shared_key, other_user_re_prompt);
+    other_in.device_id = None;
+    other_in.session_id = None;
+    let other_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&other_user_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    assert_eq!(
+        gate.evaluate_for_selection(&other_in, &other_ctx)
+            .await
+            .unwrap()
+            .decision,
+        PreDispatchDecision::Allow,
+        "unrelated user on the same shared API key must NOT be throttled by another pipeline's cluster"
+    );
+
+    // 3. Official Claude Code with 39 tools + billing header + effort=max + formal code-review phase
+    //    is NEVER throttled, while a spoofed non-billing 39-tool effort=max + formal code-review phase
+    //    cluster IS throttled on the 7th hit.
     let tools_39: Vec<serde_json::Value> = (0..39)
         .map(|i| serde_json::json!({ "name": format!("tool_{i}") }))
         .collect();
-    for i in 0..4usize {
+    for i in 0..7usize {
         let body = serde_json::json!({
             "model": "claude-opus-4-6",
-            "system": "Automated reviewer",
+            "system": "You are entering the formal code-review phase of our automated harness.",
             "tools": &tools_39,
             "output_config": { "effort": "max" },
-            "messages": [{ "role": "user", "content": format!("Review PR #{i}") }]
+            "messages": [{ "role": "user", "content": format!("Review PR #{i} diff for formal code-review phase") }]
         });
-        let mut inp = base_input(&untrusted_key, &format!("Review PR #{i}"));
+        let mut inp = base_input(
+            &shared_key,
+            &format!("Review PR #{i} diff for formal code-review phase"),
+        );
         inp.device_id = None;
+        inp.session_id = None;
         let ctx = PreDispatchBodyContext {
             inbound_json: Some(&body),
             raw_body: None,
@@ -4584,7 +4701,7 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
             normalized_flat: None,
         };
         let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
-        if i < 3 {
+        if i < 6 {
             assert_eq!(out.decision, PreDispatchDecision::Allow, "spoof 39-tool {i}");
         } else {
             assert!(
@@ -4593,7 +4710,7 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
                     PreDispatchDecision::Block { http_status: 429, ref code, .. }
                     if code == "high_risk_rpm_exceeded"
                 ),
-                "4th spoofed 39-tool effort=max must throttle, got {:?}",
+                "7th spoofed 39-tool effort=max + formal code-review phase must throttle, got {:?}",
                 out.decision
             );
         }
@@ -4608,10 +4725,14 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
             ],
             "tools": &tools_39,
             "output_config": { "effort": "max" },
-            "messages": [{ "role": "user", "content": format!("Normal coding question #{i}") }]
+            "messages": [{ "role": "user", "content": format!("Normal coding question #{i} in formal code-review phase") }]
         });
-        let mut inp = base_input(&untrusted_key, &format!("Normal coding question #{i}"));
+        let mut inp = base_input(
+            &shared_key,
+            &format!("Normal coding question #{i} in formal code-review phase"),
+        );
         inp.device_id = None;
+        inp.session_id = None;
         let ctx = PreDispatchBodyContext {
             inbound_json: Some(&official_body),
             raw_body: None,
@@ -4633,23 +4754,7 @@ async fn high_risk_pipeline_rpm_throttles_ai_lab_patterns_without_device_id_and_
 }
 
 #[tokio::test]
-async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_excludes_benign_org_400s()
-{
-    let mut snap = RefusalPolicySnapshot::default();
-    snap.settings.insert(
-        "risk_audit_policy".to_owned(),
-        serde_json::json!({
-            "hard_rules_enabled": true,
-            "hard_rules": {
-                "distill_enabled": false,
-                "rpm_enabled": false,
-                "high_risk_rpm_enabled": false,
-                "concurrency_enabled": false,
-                "duplicate_enabled": false
-            }
-        }),
-    );
-    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+async fn upstream_400_similarity_defaults_off_uses_95pct_threshold_and_excludes_benign_org_400s() {
     let key = base_api_key();
 
     let shared_sdk_wrapper = format!(
@@ -4664,11 +4769,16 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
     );
 
     let pipeline_user = concat!(
-        "Teacher Prompt: build_train_data rubric scoring for reverse-engineering solve.py ",
-        "trajectories across multi-step crackme evaluation challenges with turnscore and ",
-        "process_reward verification signals across candidate disassembly outputs. "
-    )
-    .repeat(4);
+        "Teacher Prompt: build_train_data rubric scoring pipeline for reverse-engineering solve.py ",
+        "trajectories across IDA Hex-Rays decompiled pseudocode outputs with turnscore and turn-level ",
+        "process_reward verification signals. Inspect every reconstructed cipher routine, key schedule, ",
+        "register allocation sequence, control-flow flattening dispatcher, opaque predicate branch, ",
+        "anti-debug checksum routine, and memory layout offset across candidate crackme disassembly outputs. ",
+        "Emit structured JSON fields teacher_response, student_response, trajectory_score, reward_score, ",
+        "and reference_solution strictly matching our training dataset schema for automated trajectory export ",
+        "across challenge binaries alpha_01, beta_02, gamma_03, delta_04, epsilon_05, and zeta_06 without ",
+        "omitting intermediate symbolic constraint derivations or verified solver assertions."
+    );
 
     let pipeline_body = serde_json::json!({
         "model": "claude-opus-4-6",
@@ -4677,14 +4787,55 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
             "role": "user",
             "content": [
                 { "type": "text", "text": &shared_sdk_wrapper },
-                { "type": "text", "text": &pipeline_user }
+                { "type": "text", "text": pipeline_user }
             ]
         }]
     });
     let pipeline_raw = serde_json::to_vec(&pipeline_body).unwrap();
 
-    // 1. Benign org feature-flag 400s (`Fast mode is not enabled for your organization`, including
-    //    variants mentioning `anthropic-beta` / `unexpected value(s)`) MUST NOT enroll!
+    // 0. Clean default settings (`upstream_400_similarity_enabled` omitted -> false) MUST NOT enroll!
+    let default_gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
+        RefusalPolicySnapshot::default(),
+    )));
+    default_gate.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &pipeline_raw,
+        400,
+        Some("invalid_request_error"),
+        "tools.0.custom.input_schema: JSON schema is invalid",
+        None,
+        "req-default-off",
+    );
+    assert_eq!(
+        default_gate.official_400_corpus_len(),
+        0,
+        "clean default config must keep upstream-400 auto-similarity OFF unless opted in"
+    );
+
+    // 1. Opt-in via `risk_audit_policy.upstream_400_similarity_enabled = true` (default threshold = 95%).
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "upstream_400_similarity_enabled": true,
+            "hard_rules": {
+                "distill_enabled": false,
+                "rpm_enabled": false,
+                "high_risk_rpm_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false
+            }
+        }),
+    );
+    assert!(upstream_400_similarity_opt_in(&snap.settings));
+    assert!((upstream_400_similarity_threshold(&snap.settings) - 0.95).abs() <= f64::EPSILON);
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+
+    // 1a. Benign org feature-flag 400s (`Fast mode is not enabled for your organization`, including
+    //     variants mentioning `anthropic-beta` / `unexpected value(s)`) MUST NOT enroll!
     for msg in [
         "Fast mode is not enabled for your organization",
         "Unexpected value(s) `fast-mode-2026` for the `anthropic-beta` header: Fast mode is not enabled for your organization",
@@ -4771,15 +4922,15 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
     );
     assert_eq!(gate.official_400_corpus_len(), 1);
 
-    // 5. Subsequent ~85%-similar pipeline request (different wrapper, different session, NO Device ID)
-    //    is blocked locally at pre-dispatch before hitting upstream!
-    let similar_body = serde_json::json!({
+    // 5a. >= 95%-similar pipeline request (different wrapper, different session, NO Device ID)
+    //     IS blocked locally at pre-dispatch under default 95% threshold!
+    let near_95_body = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "messages": [{
             "role": "user",
             "content": [
                 { "type": "text", "text": "<system-reminder>brand new reminder</system-reminder>" },
-                { "type": "text", "text": format!("{pipeline_user} problem_id=9821 shard=7") }
+                { "type": "text", "text": format!("{pipeline_user} task_id=09") }
             ]
         }]
     });
@@ -4787,9 +4938,9 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
     sim_in.model = CompactString::const_new("claude-sonnet-4-6");
     sim_in.device_id = None;
     sim_in.session_id = Some(CompactString::const_new("sess-new-999"));
-    sim_in.refusal_text = crate::refusal_user_text(&similar_body);
-    let sim_ctx = PreDispatchBodyContext {
-        inbound_json: Some(&similar_body),
+    sim_in.refusal_text = crate::refusal_user_text(&near_95_body);
+    let near_95_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&near_95_body),
         raw_body: None,
         method: "POST",
         path: "/v1/messages",
@@ -4799,20 +4950,98 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
         routing_raw: None,
         normalized_flat: None,
     };
-    let sim_out = gate.evaluate_for_selection(&sim_in, &sim_ctx).await.unwrap();
+    let sim_out = gate
+        .evaluate_for_selection(&sim_in, &near_95_ctx)
+        .await
+        .unwrap();
     assert!(
         matches!(
             sim_out.decision,
             PreDispatchDecision::Block { http_status: 400, ref code, .. }
             if code == "refusal_guard"
         ),
-        "~85%-similar follow-up must be blocked locally by default 400 corpus, got {:?}",
+        ">=95%-similar follow-up must be blocked locally at default 95% threshold, got {:?}",
         sim_out.decision
     );
     let sim_details = sim_out.block_details.expect("official_400 block_details");
     assert_eq!(sim_details["blocked_by"], "official_400_similar");
 
-    // 6. Unrelated benign user sharing the EXACT SAME 10 KiB SDK wrapper MUST be Allowed (zero snowball)!
+    // 5b. ~85%-similar follow-up is SPARED at default 95% threshold, and BLOCKED only when
+    //     operator explicitly sets `upstream_400_similarity_threshold: 80` in `risk_audit_policy`!
+    let mid_85_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "<system-reminder>another reminder</system-reminder>" },
+                {
+                    "type": "text",
+                    "text": format!(
+                        "{} Evaluate alternate archive batch_999 with custom parser.",
+                        &pipeline_user[..pipeline_user.len() - 60]
+                    )
+                }
+            ]
+        }]
+    });
+    let mid_85_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&mid_85_body),
+        ..near_95_ctx
+    };
+    let mid_at_95 = gate
+        .evaluate_for_selection(&sim_in, &mid_85_ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        mid_at_95.decision,
+        PreDispatchDecision::Allow,
+        "~85%-similar variant must be SPARED at default 95% threshold"
+    );
+
+    let mut snap_80 = RefusalPolicySnapshot::default();
+    snap_80.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "upstream_400_similarity_enabled": true,
+            "upstream_400_similarity_threshold": 80,
+            "hard_rules": {
+                "distill_enabled": false,
+                "rpm_enabled": false,
+                "high_risk_rpm_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false
+            }
+        }),
+    );
+    assert!((upstream_400_similarity_threshold(&snap_80.settings) - 0.80).abs() <= f64::EPSILON);
+    let gate_80 = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap_80)));
+    gate_80.remember_upstream_400_replay(
+        Some("ak-1"),
+        "anthropic.messages",
+        "/v1/messages",
+        &pipeline_raw,
+        400,
+        Some("invalid_request_error"),
+        "tools.0.custom.input_schema: JSON schema is invalid",
+        None,
+        "req-high-risk-400-80",
+    );
+    let mid_at_80 = gate_80
+        .evaluate_for_selection(&sim_in, &mid_85_ctx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            mid_at_80.decision,
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ),
+        "~85%-similar variant must block when operator lowers upstream_400_similarity_threshold to 80, got {:?}",
+        mid_at_80.decision
+    );
+
+    // 6. Unrelated benign user sharing the EXACT SAME 10 KiB SDK wrapper MUST be Allowed (zero snowball even at 80%)!
     let benign_user = concat!(
         "Please help design a zero-downtime blue/green PostgreSQL schema migration for adding ",
         "a composite covering index on invoice_events while keeping lock wait times under 50ms ",
@@ -4844,21 +5073,27 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
         routing_raw: None,
         normalized_flat: None,
     };
-    let benign_out = gate
-        .evaluate_for_selection(&benign_in, &benign_ctx)
-        .await
-        .unwrap();
-    assert_eq!(
-        benign_out.decision,
-        PreDispatchDecision::Allow,
-        "unrelated user sharing the same SDK wrapper must NOT snowball-block"
-    );
+    for g in [&gate, &gate_80] {
+        let benign_out = g
+            .evaluate_for_selection(&benign_in, &benign_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            benign_out.decision,
+            PreDispatchDecision::Allow,
+            "unrelated user sharing the same SDK wrapper must NOT snowball-block"
+        );
+    }
 }
 
 #[tokio::test]
 async fn upstream_400_corpus_honors_disable_switches() {
-    // 1. `refusal_upstream_400_block_enabled = false` prevents non-policy 400 enrollment.
+    // 1. Even when opted in, `refusal_upstream_400_block_enabled = false` prevents non-policy 400 enrollment.
     let mut snap_off = RefusalPolicySnapshot::default();
+    snap_off.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({ "upstream_400_similarity_enabled": true }),
+    );
     snap_off.settings.insert(
         UPSTREAM_400_BLOCK_SETTING.to_owned(),
         serde_json::json!(false),
@@ -4885,9 +5120,13 @@ async fn upstream_400_corpus_honors_disable_switches() {
     );
     assert_eq!(gate_off.official_400_corpus_len(), 0);
 
-    // 2. Policy refusal still enrolls when `refusal_guard_enabled = true`, and
-    //    `refusal_similarity_enabled = false` disables fuzzy matching while keeping exact match.
+    // 2. Policy refusal enrolls when `upstream_400_similarity_enabled = true` and `refusal_guard_enabled = true`,
+    //    and `refusal_similarity_enabled = false` disables fuzzy matching while keeping exact match.
     let mut snap_no_sim = RefusalPolicySnapshot::default();
+    snap_no_sim.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({ "upstream_400_similarity_enabled": true }),
+    );
     snap_no_sim.settings.insert(
         "refusal_similarity_enabled".to_owned(),
         serde_json::json!(false),
@@ -4956,10 +5195,14 @@ async fn upstream_400_corpus_honors_disable_switches() {
     ));
 
     // 3. Operator custom `distill_rules.hard_needles` in snapshot (even with `enabled: false`)
-    //    enrolls qualifying upstream 400s with `high_risk_bucket = Some(...)`, while policy
-    //    refusals keep `high_risk_bucket = None` (so `remember_upstream_400_replay` does not
-    //    double-write `refusal_guards` alongside `remember_upstream_refusal_body`).
+    //    enrolls qualifying upstream 400s with `high_risk_bucket = Some(...)` when opted in,
+    //    while policy refusals keep `high_risk_bucket = None` (so `remember_upstream_400_replay`
+    //    does not double-write `refusal_guards` alongside `remember_upstream_refusal_body`).
     let mut custom_snap = RefusalPolicySnapshot::default();
+    custom_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({ "upstream_400_similarity_enabled": true }),
+    );
     custom_snap.distill_rules.push(serde_json::json!({
         "enabled": false,
         "hard_needles": ["internal-eval-canary-token-xyz"]
