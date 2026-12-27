@@ -2,16 +2,19 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { inspectContainer } from '../vm/vm-runtime.mjs'
 import { execCapture, inspectContainerOrNull } from '../cluster/docker-remote.mjs'
+import { pushCragSlot } from '../cluster/remote-slot-files.mjs'
+import { guestCragArch } from '../vm/crag-target.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir, validateReadOnlyNoFollowPath } from '../vm/custom-os-runtime.mjs'
 import { resolveActiveCragClaude } from '../vm/slot-engine.mjs'
 import { slotExecCmd, slotExecContainer } from '../vm/slot-exec.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
+import { withVmLock } from '../vm/vm-file.mjs'
 import { flattenOauthIdentity } from './oauth-identity.mjs'
 import {
   cragSlotArch,
   cragV2PackageRoot,
+  ensureStagedAuthCragV2,
   installedCragV2Root,
-  materializeCragV2,
   resolveSharedStoreCragCurrentDir,
   verifyCragV2Tree,
 } from '../vm/wrap-cli-runtime.mjs'
@@ -21,8 +24,8 @@ export const AUTH_LOGIN_FLAVOR = 'claude_code'
 
 const SHARED_CURRENT_TARGET_RE = /^versions\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 
-function fail(code, message) {
-  return Object.assign(new Error(message), { code })
+function fail(code, message, reason = '') {
+  return Object.assign(new Error(message), { code, ...(reason ? { reason } : {}) })
 }
 
 function usesCustomOsSharedStore(vm, opts = null) {
@@ -163,23 +166,14 @@ export function stageBundledAuthClaude(projectRoot, vm, opts = null) {
     verifySharedStoreAuthClaude(projectRoot, vm, opts)
     return
   }
-  const slotArch = cragSlotArch(projectRoot, vm)
-  const installed = installedCragV2Root(projectRoot, vm)
-  if (installed && fs.existsSync(path.join(installed, 'manifest.json'))) {
-    const verified = verifyCragV2Tree(installed, { arch: slotArch, allowPreviousClaude: true })
-    if (!verified.ok) throw fail(verified.code, verified.error)
-    return
-  }
-  // Older login sessions copied only Claude into this directory. Complete that
-  // tree even when the executable exists, so license reads can verify it.
-  const staged = materializeCragV2(projectRoot, vm, { select: false })
-  if (!staged.ok) throw fail(staged.code, staged.error)
+  const staged = ensureStagedAuthCragV2(projectRoot, vm, opts && typeof opts === 'object' ? opts : {})
+  if (!staged.ok) throw fail(staged.code, staged.error, staged.reason)
 }
 
 export async function assertAuthLoginReady(
   projectRoot,
   vm,
-  { inspect = inspectContainer, cliExists = null, ...storeOpts } = {},
+  { inspect = inspectContainer, cliExists = null, pushRemoteCrag = pushCragSlot, ...storeOpts } = {},
 ) {
   const host = slotHost(vm)
   const container = slotExecContainer(vm)
@@ -192,16 +186,79 @@ export async function assertAuthLoginReady(
   }
   if (!running) throw fail('container_not_ready', '虚拟机尚未运行，请先启动再打开终端')
 
-  stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  const lockKey = projectRoot && vm?.id ? path.join(projectRoot, 'vms', `${vm.id}.json`) : null
+  if (lockKey) {
+    await withVmLock(lockKey, () => stageBundledAuthClaude(projectRoot, vm, storeOpts))
+  } else {
+    stageBundledAuthClaude(projectRoot, vm, storeOpts)
+  }
   const bin = resolveAuthLoginClaude(vm, { ...storeOpts, projectRoot })
-  const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
-    user: host.execUser(vm),
-  })
-  const present = cliExists
-    ? await cliExists(bin, vm)
-    : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
-  if (!present) throw fail('claude_cli_missing', 'CRAG 包内原生 Claude Code 不存在或不可执行，请先同步客户端')
+  const checkPresent = async () => {
+    const { Cmd, User } = slotExecCmd(vm, ['sh', '-c', 'test -f "$1" && test -x "$1"', 'auth-cli', bin], {
+      user: host.execUser(vm),
+    })
+    return cliExists
+      ? await cliExists(bin, vm)
+      : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
+  }
+  let present = await checkPresent()
+  let missing = null
+  if (!present && host.bakedKernel && !host.native && projectRoot && typeof pushRemoteCrag === 'function') {
+    const refreshRemote = async () => {
+      if (await checkPresent()) return { present: true }
+      // The node is the only place this binary can come from, so the push outcome is the diagnosis.
+      let outcome
+      try {
+        const pushed = await pushRemoteCrag(vm, projectRoot, null, { required: false })
+        outcome = pushed?.skipped === 'missing' ? missingPackageOutcome(vm) : null
+      } catch (error) {
+        outcome = pushFailedOutcome(error)
+      }
+      if (await checkPresent()) return { present: true }
+      return { present: false, missing: outcome || stillMissingOutcome(bin) }
+    }
+    ;({ present, missing = null } = lockKey ? await withVmLock(lockKey, refreshRemote) : await refreshRemote())
+  }
+  if (!present) {
+    const base = 'CRAG 包内原生 Claude Code 不存在或不可执行'
+    if (!missing) throw fail('claude_cli_missing', `${base}，请先同步客户端`)
+    throw fail('claude_cli_missing', `${base}：${missing.detail}`, missing.reason)
+  }
   return bin
+}
+
+const PUSH_ERROR_DETAIL_MAX = 200
+
+/** One line, bounded: node SSH/SFTP errors can be multi-line and are shown verbatim in the terminal. */
+function pushErrorDetail(error) {
+  const text = String(error?.message || error || 'unknown error')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const clipped = text.length > PUSH_ERROR_DETAIL_MAX ? `${text.slice(0, PUSH_ERROR_DETAIL_MAX)}…` : text
+  const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(error.code) ? error.code : ''
+  return code ? `${code}: ${clipped}` : clipped
+}
+
+function pushFailedOutcome(error) {
+  return {
+    reason: 'remote_push_failed',
+    detail: `自动同步到节点失败（${pushErrorDetail(error)}），请检查节点 SSH 连通与磁盘空间后重试`,
+  }
+}
+
+function missingPackageOutcome(vm) {
+  const arch = guestCragArch(vm, { remote: true })
+  return {
+    reason: 'crag_package_missing_for_arch',
+    detail: `控制面没有 ${arch} 架构的 CRAG v2 包，无法同步到该节点，请先安装对应架构的 CRAG 包`,
+  }
+}
+
+function stillMissingOutcome(bin) {
+  return {
+    reason: 'remote_cli_still_missing',
+    detail: `已同步 CRAG 包，但槽位内仍找不到 ${bin}，请检查节点 slot-bin 挂载后重试`,
+  }
 }
 
 export function nativeLoginLaunch(bin, configDir) {

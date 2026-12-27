@@ -230,6 +230,7 @@ export function cragCatalogOptions(projectRoot, vm) {
 function prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck) {
   const dest = installedCragV2Root(projectRoot, vm)
   if (!dest && vm.kernel_installation?.kernel !== 'crag') return null
+  if (vm.kernel_installation?.kernel !== 'crag' && !inspectInstalledCragEntry(projectRoot, vm).ok) return null
   const slotArch = cragSlotArch(projectRoot, vm)
   const verifyOpts = cragVerifyOptsForVm(projectRoot, vm, slotArch)
   const verified = dest && verifyCragV2Tree(dest, { ...verifyOpts, allowPreviousClaude: true })

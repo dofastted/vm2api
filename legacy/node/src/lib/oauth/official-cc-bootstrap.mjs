@@ -45,7 +45,13 @@ import { slotHome, slotUser } from '../vm/slot-identity.mjs'
 import { getVm } from '../vm/vm-registry.mjs'
 import { guardUsageTier } from '../pool/claude-tier.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
-import { cragSlotArch, elfMachineArch, materializeCragV2, normalizeCragArch } from '../vm/wrap-cli-runtime.mjs'
+import {
+  cragSlotArch,
+  elfMachineArch,
+  ensureStagedAuthCragV2,
+  materializeCragV2,
+  normalizeCragArch,
+} from '../vm/wrap-cli-runtime.mjs'
 
 export { officialCcUidGid } from '../vm/vm-runtime.mjs'
 export const DEFAULT_HELLO_PROMPT = 'hello'
@@ -665,9 +671,13 @@ export function officialCcNativeCli(homeDir, { projectRoot = '', vm = null, ...o
 
 export function ensureOfficialCcNativeCli(projectRoot, vm, homeDir, { uid, gid, ...runtimeOptions } = {}) {
   const opts = { projectRoot, vm, ...runtimeOptions }
-  let staged = officialCcNativeCli(homeDir, opts)
-  if (!slotHost(vm).bakedKernel && (!staged || !fs.existsSync(staged))) {
-    materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+  const resolved = resolveActiveCragClaude(projectRoot, vm, { ...opts, homeDir, bakedKernel: false })
+  let staged =
+    resolved.customOs && resolved.hostBin
+      ? resolved.hostBin
+      : resolved.hostBin || path.join(homeDir, '.kin', 'crag-v2', ...resolved.relativePath.split('/'))
+  if (!slotHost(vm).bakedKernel && !resolved.customOs) {
+    ensureStagedAuthCragV2(projectRoot, vm, { uid, gid, ...runtimeOptions })
     staged = officialCcNativeCli(homeDir, opts)
   }
   return staged
