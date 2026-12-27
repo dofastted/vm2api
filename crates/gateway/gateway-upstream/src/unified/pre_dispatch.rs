@@ -1724,11 +1724,15 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
-            super::lifecycle::keepalive_deadline(
+        // WebSocket responses run on an already-upgraded socket kept alive with WS Ping frames
+        // rather than silent HTTP headers, so they must not hit the 55s silent HTTP proxy cap.
+        let has_live_keepalive =
+            pre_commit_keepalive || ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs;
+        let eff_deadline_ms = if has_live_keepalive && facts.stream && !panel_diagnostics {
+            super::lifecycle::keepalive_deadline_for_family(
                 &eff_cfg,
                 &routing_snap.raw,
-                model_family == ModelFamily::Gemini,
+                model_family,
                 || {
                     if !crate::gemini_timeout_scope::needs_token_estimate(ctx.raw_body.len()) {
                         return 0;
