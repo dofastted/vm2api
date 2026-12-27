@@ -13,22 +13,68 @@ use super::{
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
     GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
-    ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
-    RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
-    SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
-    ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
-    UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
-    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    NonResumableToolContinuationStore, PersonaHideConfig, PersonaResponseMaskConfig,
+    PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry,
+    ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink,
+    SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome,
+    SystemDirective, TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
+    UnifiedRequestContext, UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
     commit_gemini_tool_continuation, committed_stream_log_outcome, encode_stream_events,
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, target_channel_via,
-    valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, session_id_for_log,
+    stop_reason_denies_tool_continuation, target_channel_via, valid_utf8_prefix_len,
 };
+
+fn restore_claude_client_tool_use_id(id_map: &AttemptIdMap, raw: &str) -> String {
+    let from_table = id_map.to_client_tool_id(raw);
+    if from_table != raw {
+        return from_table.to_owned();
+    }
+    if id_map.to_upstream_tool_id(raw) != raw {
+        return raw.to_owned();
+    }
+    if let Some(seed) = id_map.tool_id_seed() {
+        let unmapped = gateway_proto::tool_id::unmap_tool_use_id_from_account(seed, raw);
+        if unmapped != raw {
+            return unmapped;
+        }
+    }
+    raw.to_owned()
+}
+
+fn collect_claude_stream_tool_use_ids(
+    target_channel: TargetChannel,
+    events: &[FlatStreamEvent],
+    id_map: &AttemptIdMap,
+    out: &mut Vec<String>,
+) {
+    if !matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) || out.len() >= 64
+    {
+        return;
+    }
+    for ev in events {
+        if out.len() >= 64 {
+            break;
+        }
+        if let FlatStreamEvent::ToolCallStart { call_id, .. } = ev {
+            let restored = restore_claude_client_tool_use_id(id_map, call_id);
+            let client_id = restored.trim();
+            if !client_id.is_empty() && !out.iter().any(|seen| seen == client_id) {
+                out.push(client_id.to_owned());
+            }
+        }
+    }
+}
 
 fn mark_gemini_stream_conv_conflicted(
     record_gemini_lineage: bool,
@@ -112,6 +158,8 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) jev_state_clone: Option<String>,
     pub(super) intercept_clone: Option<String>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
+    pub(super) raw_id_map: AttemptIdMap,
 }
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
@@ -178,6 +226,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         jev_state_clone,
         intercept_clone,
         codex_degraded_cell,
+        non_resumable_tool_continuations,
+        raw_id_map,
     } = args;
     let _stream_inflight = stream_inflight;
     let mut inflight_guard = inflight_guard;
@@ -560,6 +610,24 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         .map(str::to_owned)
         .or(telemetry.observed_stop_reason)
         .or_else(|| mid_stream_refusal.then(|| "refusal".to_owned()));
+    if matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) && !telemetry.observed_tool_use_ids.is_empty()
+        && stop_reason_denies_tool_continuation(stop_reason.as_deref(), ended_as_refusal)
+    {
+        let mut blocked_ids = Vec::with_capacity(telemetry.observed_tool_use_ids.len());
+        for raw_id in &telemetry.observed_tool_use_ids {
+            let client_id = restore_claude_client_tool_use_id(&raw_id_map, raw_id);
+            if client_id != *raw_id {
+                blocked_ids.push(raw_id.clone());
+            }
+            blocked_ids.push(client_id);
+        }
+        non_resumable_tool_continuations.record_non_resumable_tool_ids(blocked_ids);
+    }
     let final_state = if ended_as_refusal {
         "refusal"
     } else if truncated || stream_err_class.is_some() {
@@ -768,6 +836,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
     pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
 }
 
 pub(super) enum CodexInterruptTransport {
@@ -1155,6 +1224,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         client_cancel,
         mut codex_graceful_interrupt,
         codex_degraded_cell,
+        non_resumable_tool_continuations,
     } = args;
     let _stream_inflight = stream_inflight;
     // The bilingual transcript's response side: created once per stream, so the per-request
@@ -1233,7 +1303,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut first_token_ms: Option<i64> = None;
     let mut hop_first_token_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
+    let mut observed_claude_tool_use_ids: Vec<String> = Vec::new();
 
+    collect_claude_stream_tool_use_ids(
+        target_channel,
+        &initial_events,
+        &id_map,
+        &mut observed_claude_tool_use_ids,
+    );
     observe_stream_events_for_log(
         &initial_events,
         started_at,
@@ -1546,6 +1623,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                     }
                     let had_first_token = first_token_ms.is_some();
+                    collect_claude_stream_tool_use_ids(
+                        target_channel,
+                        &raw_evs,
+                        &id_map,
+                        &mut observed_claude_tool_use_ids,
+                    );
                     observe_stream_events_for_log(
                         &raw_evs,
                         started_at,
@@ -1801,6 +1884,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
         }
         // 末帧可能是唯一的正文或错误；在等待翻译前按上游原始事件记时、归因。
+        collect_claude_stream_tool_use_ids(
+            target_channel,
+            &tail_evs,
+            &id_map,
+            &mut observed_claude_tool_use_ids,
+        );
         observe_stream_events_for_log(
             &tail_evs,
             started_at,
@@ -2197,6 +2286,20 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     };
     let observed_stop_reason =
         observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));
+    if matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag
+            | TargetChannel::CcNativeShm
+            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+    ) && !observed_claude_tool_use_ids.is_empty()
+        && stop_reason_denies_tool_continuation(
+            observed_stop_reason.as_deref(),
+            ended_as_refusal,
+        )
+    {
+        non_resumable_tool_continuations
+            .record_non_resumable_tool_ids(observed_claude_tool_use_ids);
+    }
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe
         && !is_gemini_compact

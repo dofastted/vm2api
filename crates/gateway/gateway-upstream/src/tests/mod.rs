@@ -873,3 +873,14 @@ async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_sta
 async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
     unified_observability_and_codex::codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips().await;
 }
+
+#[tokio::test]
+async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes() {
+    inbound_gates_and_count_tokens::anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes().await;
+}
+
+#[tokio::test]
+async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
+ {
+    inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;
+}

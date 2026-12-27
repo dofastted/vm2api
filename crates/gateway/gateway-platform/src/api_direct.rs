@@ -868,7 +868,7 @@ fn build_anthropic_direct_tools(
                 &mut out,
                 tool,
                 &empty_rejected,
-            );
+            )?;
             continue;
         }
         let name = tool.name.trim();
@@ -1249,15 +1249,9 @@ fn build_anthropic_direct_messages(
                         }),
                     ..
                 } => {
-                    let mut cloned = payload.clone();
-                    if let Some(obj) = cloned.as_object_mut() {
-                        if let Some(cc_obj) =
-                            obj.get_mut("cache_control").and_then(Value::as_object_mut)
-                        {
-                            cc_obj.remove("scope");
-                        }
+                    if let Some(sanitized) = sanitize_anthropic_direct_opaque_block(payload) {
+                        push_block(&mut out_messages, FlatRole::User, sanitized);
                     }
-                    push_block(&mut out_messages, FlatRole::User, cloned);
                 }
                 FlatBlock::InlineToolOp(op) => {
                     if let Some(op_val) = serialize_direct_inline_tool_op(op, draft) {
@@ -1312,15 +1306,11 @@ fn build_anthropic_direct_messages(
                                 proto: VendorProto::Anthropic,
                                 payload,
                             } => {
-                                let mut cloned = payload.clone();
-                                if let Some(obj) = cloned.as_object_mut() {
-                                    if let Some(cc_obj) =
-                                        obj.get_mut("cache_control").and_then(Value::as_object_mut)
-                                    {
-                                        cc_obj.remove("scope");
-                                    }
+                                if let Some(sanitized) =
+                                    sanitize_anthropic_direct_opaque_block(payload)
+                                {
+                                    push_block(&mut out_messages, FlatRole::Assistant, sanitized);
                                 }
-                                push_block(&mut out_messages, FlatRole::Assistant, cloned);
                             }
                             _ => {}
                         }
@@ -1466,7 +1456,7 @@ fn build_anthropic_direct_messages(
         ));
     }
 
-    out_messages
+    let mut wire_messages: Vec<Value> = out_messages
         .into_iter()
         .map(|(role, content)| {
             let role_str = match role {
@@ -1478,7 +1468,40 @@ fn build_anthropic_direct_messages(
                 "content": content,
             })
         })
-        .collect()
+        .collect();
+    crate::repair_outbound_anthropic_tool_pairs(&mut wire_messages);
+    wire_messages
+}
+
+fn sanitize_anthropic_direct_opaque_block(payload: &Value) -> Option<Value> {
+    let mut cloned = payload.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(cc_obj) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+            cc_obj.remove("scope");
+        }
+        let blk_ty = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if blk_ty == "server_tool_use" {
+            let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            let norm = gateway_proto::normalize_anthropic_server_tool_use_id(raw_id)?;
+            if norm != raw_id {
+                obj.insert("id".to_owned(), Value::String(norm));
+            }
+        } else if gateway_proto::is_anthropic_server_tool_result_type(&blk_ty) {
+            let norm_tuid = obj
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !gateway_proto::is_valid_anthropic_server_tool_use_id(s))
+                .and_then(gateway_proto::normalize_anthropic_server_tool_use_id);
+            if let Some(norm) = norm_tuid {
+                obj.insert("tool_use_id".to_owned(), Value::String(norm));
+            }
+        }
+    }
+    Some(cloned)
 }
 
 fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> Option<Value> {
@@ -1503,6 +1526,9 @@ fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> O
         }
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
+            if !crate::cc_native::sanitize_inline_anthropic_tool_definition(&mut def) {
+                return None;
+            }
             let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
                 if let Some(obj) = def.as_object_mut() {
                     let raw_name = obj
