@@ -91,8 +91,8 @@ JEV scope waits for an account (:3899, `claudeScopePending()` → `jev_scope_wai
 "claude")`). The decision is final: committed, stamped and stripped; re-running it for the next
 candidate is just another `review` call with `account` set.
 
-The JEV usage writer is `usage_sink::StoreUsageSink` (vm2-store `JevUsageRepo`, one statement per
-event; `tests/usage_sink_pg.rs` shows its tables equal Node's). The admission health-probe shape
+The JEV usage writer is `usage_sink::StoreUsageSink` (gateway-store `JevUsageRepo`, one statement
+per batch of up to 200 ms or 4,096 events). The admission health-probe shape
 is gateway-proto `health_probe::is_health_shape` with `officialTraffic` from
 `vm2_admission::system::official_traffic` (`tests/admission_health_shape.rs`: 2,098 cases, the
 264 Node-true ones included, 0 differ).

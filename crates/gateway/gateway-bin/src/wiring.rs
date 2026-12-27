@@ -4766,13 +4766,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
