@@ -4843,6 +4843,8 @@ fn system_model_name_self_identity_is_neutralized_but_model_selection_is_kept() 
         "You are an expert in claude-sonnet-4-5 prompt design.",
         "See https://example.com/claude-sonnet-4-5 and src/claude-sonnet-4-5/run.rs",
         "Are you claude-sonnet-4-5?",
+        "你是 claude-sonnet-4-5 吗？",
+        "如果你是 claude-opus-4-5，请先读文件。",
         "```\nYou are claude-sonnet-4-5.\n```",
         "`You are claude-sonnet-4-5.`",
     ] {
@@ -4867,6 +4869,10 @@ fn system_claude_code_identity_variants_are_neutralized_but_mentions_are_kept() 
         (
             "You are **Claude Code**, Anthropic's official CLI.",
             neutral,
+        ),
+        (
+            "You are an agent for Claude Code, Anthropic's official CLI for Claude. Do what has been asked.",
+            "You are a coding assistant. Do what has been asked.",
         ),
     ] {
         assert_eq!(identity_system_out(input), expected, "{input:?}");

@@ -881,7 +881,7 @@ static RE_EXPLICIT_IDENTITY_EN: LazyLock<Regex> = LazyLock::new(|| {
             r"|an?[ \t]+{noun}[ \t]*\([ \t]*{name}[ \t]*\)",
             r"|an?[ \t]+{noun}[ \t]*,?[ \t]*{made_by}",
             r"|(?:(?:now|currently)[ \t]+)?(?:(?:running|operating|acting)[ \t]+(?:as|on)[ \t]+)?",
-            r"(?:the[ \t]+|an[ \t]+instance[ \t]+of[ \t]+|an?[ \t]+{noun}[ \t]*,?[ \t]+(?:named|called)[ \t]+)?",
+            r"(?:the[ \t]+|an[ \t]+(?:instance[ \t]+of|agent[ \t]+for)[ \t]+|an?[ \t]+{noun}[ \t]*,?[ \t]+(?:named|called)[ \t]+)?",
             r"{name}(?:[ \t]+model\b)?",
             r"(?:[ \t]*,?[ \t]*(?:anthropic['’]s[ \t]+(?:official[ \t]+)?(?:cli|assistant|model)(?:[ \t]+for[ \t]+claude)?",
             r"(?:[ \t]*,[ \t]*running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?",
