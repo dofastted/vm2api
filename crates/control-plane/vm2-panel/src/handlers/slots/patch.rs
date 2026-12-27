@@ -67,7 +67,14 @@ pub trait SlotPatchRuntime: Send + Sync {
     /// `proxyPool.snapshot().proxies` row (for the AFO `proxy_id` checks).
     fn proxy_row(&self, proxy_id: &str) -> Option<Value>;
     /// Explicit exit rebind (`proxyPool.bind` + `bindVmProxy`, audited) or unbind (`None`).
-    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String>;
+    /// `degraded_switch`: bind only while the `degraded_pool_ids` list allows this proxy, checked
+    /// under the lock that binds; otherwise `Err("degraded_pool_changed")` and nothing changes.
+    async fn rebind_exit(
+        &self,
+        vm_id: &str,
+        proxy_id: Option<&str>,
+        degraded_switch: bool,
+    ) -> Result<(), String>;
     /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
     /// `afoBackendModeStore.getConfig()`.
@@ -1585,7 +1592,7 @@ async fn apply_afo(
             p.is_some() && path_v(cur, &["proxy", "id"]).and_then(Value::as_str) == p.as_deref();
         if !same {
             if let Some(r) = rt {
-                if let Err(e) = r.rebind_exit(id, p.as_deref()).await {
+                if let Err(e) = r.rebind_exit(id, p.as_deref(), false).await {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
                         json!({ "ok": false, "error": { "code": e, "message": e } }),

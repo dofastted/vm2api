@@ -1048,6 +1048,12 @@ impl Pool {
         added
     }
 
+    /// Whether a degraded slot may be switched to `id` under the list as it is now.
+    pub fn allows_degraded_switch(&self, id: &str) -> bool {
+        let list = degraded_pool_ids_of(&self.config);
+        list.is_empty() || list.iter().any(|x| x == id)
+    }
+
     fn set_degraded_pool_ids(&mut self, ids: Vec<String>) {
         self.config.set(
             "degraded_pool_ids",

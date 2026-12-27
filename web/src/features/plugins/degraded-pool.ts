@@ -1,12 +1,14 @@
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
-import { api } from '@/lib/api'
+import { type ApiError, api, isApiError } from '@/lib/api'
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import {
   proxyBindLimit,
   proxyBoundIds,
   proxyHostText,
+  proxyIsInvalid,
   proxyIsLocal,
+  proxyLabel,
   readPositive,
   sortedProxies,
 } from '@/features/proxies/proxy-sort'
@@ -102,6 +104,57 @@ export function degradedPoolChange(
   }
 }
 
+/**
+ * 这次保存会不会让名单外不再有可自动分配的代理节点。
+ * 本地代理不算：它是机器自己的出口，不能替代代理节点。
+ */
+export function leavesNoneToAssign(
+  proxies: VmProxySnap[],
+  initial: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
+  limit: number
+): boolean {
+  const free = proxies.filter(
+    (p) =>
+      !proxyIsLocal(p) &&
+      !proxyIsInvalid(p) &&
+      proxyBoundIds(p).length < proxyBindLimit(p, limit)
+  )
+  const outside = (listed: ReadonlySet<string>) =>
+    free.some((p) => !listed.has(p.id || ''))
+  return outside(initial) && !outside(selected)
+}
+
+/**
+ * 保存名单或导入出错时的提示。服务器出错或连接断开时可能已经存了一部分，
+ * 只有接口明确拒绝（4xx）才能说没有保存。
+ */
+export function poolErrorText(
+  action: '保存名单' | '导入',
+  error: Error,
+  proxies: VmProxySnap[]
+): string {
+  if (!isApiError(error) || error.status >= 500)
+    return `${action}时出错，可能已经存了一部分。请以刷新后的列表为准，核对后再试`
+  return `${action}失败：${rejectedText(error, proxies)}`
+}
+
+function rejectedText(error: ApiError, proxies: VmProxySnap[]): string {
+  const id = (error.details as { proxy_id?: string } | undefined)?.proxy_id
+  const node = proxies.find((p) => p.id === id)
+  const name = node ? proxyLabel(node) : id
+  switch (error.code) {
+    case 'degraded_pool_proxy_not_found':
+      return `节点 ${name} 已从代理池删除，请重新选择`
+    case 'degraded_pool_local_unsupported':
+      return `${name} 是本地代理，不能放进名单`
+    case 'invalid_degraded_pool_ids':
+      return '名单格式不对，请刷新页面后重试'
+    default:
+      return error.message
+  }
+}
+
 /** 接口整体替换名单，所以先读最新名单再套用增减，不覆盖别处刚加的节点。 */
 export async function changeDegradedPool({
   add = [],
@@ -127,6 +180,28 @@ export type DegradedPoolImport = {
   items?: VmProxySnap[]
   /** 重复行命中的节点编号，可能有重复，也可能是本次刚新增的节点。 */
   matched_ids?: string[]
+}
+
+/**
+ * 导入结果。skipped 只含重复行和无法识别的行，每个重复行都在 matched_ids 里占一个，
+ * 所以相减就是无法识别的行数。有这种行时不关弹窗，原文留着让人改。
+ */
+export function importOutcome({
+  added = 0,
+  skipped = 0,
+  degraded_pool_added = 0,
+  matched_ids = [],
+}: DegradedPoolImport) {
+  const repeated = matched_ids.length
+  const failed = Math.max(0, skipped - repeated)
+  const parts = [`新增 ${added} 个节点，加入名单 ${degraded_pool_added} 个`]
+  if (repeated) parts.push(`${repeated} 行重复`)
+  if (failed) parts.push(`${failed} 行无法识别`)
+  return {
+    failed,
+    done: !failed && added + degraded_pool_added > 0,
+    summary: parts.join('；'),
+  }
 }
 
 /**

@@ -399,7 +399,10 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     if !world.binding_matches(&target) {
                         return Err("probe_account_changed".into());
                     }
-                    patch_rt.rebind_exit(&target.id, Some(pid.as_str())).await
+                    // The list may have changed since the candidates were read.
+                    patch_rt
+                        .rebind_exit(&target.id, Some(pid.as_str()), true)
+                        .await
                 })
                 .await
                 .map_err(|e| e.to_string())?;
