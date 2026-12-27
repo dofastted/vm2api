@@ -2885,7 +2885,7 @@ mod tests {
             ) -> vm2_risk::store::BoxFut<
                 '_,
                 vm2_risk::writer::Result<
-                    Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome>,
+                    gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome,
                 >,
             > {
                 Box::pin(async {
