@@ -727,6 +727,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             log_cfg.max_debug_body_chars,
         )
     });
+    tracing::debug!(target: "diag::stream", step = "upstream_done", request_id = %ctx_clone.request_id);
     record_usage_and_billing_standalone(
         Some(log_engine.as_ref()),
         &auth_store,
@@ -779,6 +780,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     )
     .await;
     inflight_guard.clear_now();
+    tracing::debug!(target: "diag::stream", step = "task_end");
 }
 
 pub(super) struct DecodedStreamTaskArgs {
@@ -2439,6 +2441,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             } else {
                 None
             };
+            tracing::debug!(target: "diag::stream", step = "upstream_done", request_id = %ctx_clone.request_id);
             record_usage_and_billing_standalone(
                 Some(log_engine.as_ref()),
                 &auth_store,
@@ -2521,6 +2524,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         GeminiTurnLogAction::SkipLog => {}
     }
     inflight_guard.clear_now();
+    tracing::debug!(target: "diag::stream", step = "task_end");
 }
 
 // The decoded runner is shared. A Codex slot alone does not identify the client.

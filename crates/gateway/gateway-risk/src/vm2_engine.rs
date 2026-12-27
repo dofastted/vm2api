@@ -1258,8 +1258,10 @@ impl Vm2RiskEngine {
     }
 
     fn force_rebuild_gate_config(&self) {
+        let began = std::time::Instant::now();
         let snap = self.snapshot_store.refusal_policy_snapshot();
         self.rebuild_gate_config_from(&snap);
+        tracing::debug!(target: "diag::rebuild", us = began.elapsed().as_micros() as u64);
     }
 
     fn rebuild_gate_config_from(&self, snap: &RefusalPolicySnapshot) {

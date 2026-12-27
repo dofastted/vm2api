@@ -1362,10 +1362,13 @@ return seq
                     })
             };
             if let Some(pg_msg) = pg_msg {
+                let began = Instant::now();
                 if let Ok(client) = pool.get().await {
+                    let pool_us = began.elapsed().as_micros() as u64;
                     let _ = client
                         .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &pg_msg])
                         .await;
+                    tracing::debug!(target: "diag::publish", pool_us, total_us = began.elapsed().as_micros() as u64);
                 }
             }
         }

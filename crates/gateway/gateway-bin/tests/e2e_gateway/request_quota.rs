@@ -39,12 +39,36 @@ mod dispatch;
 // Run the same wired gateway as the dataplane E2E, once per OS process. Only the
 // upstream is mocked. Each process owns its engine, pools, local cache and tasks.
 async fn serve(dir: std::path::PathBuf) {
+    let diag = env::var("E2E_DIAG_DIR")
+        .ok()
+        .filter(|_| env::var_os("E2E_EXECUTION_CAP").is_none());
+    if let Some(out) = &diag {
+        let log = fs::File::create(format!("{out}/child-{}.log", std::process::id())).unwrap();
+        tracing_subscriber::fmt()
+            .with_env_filter("warn,diag=debug,gateway_dispatch=debug")
+            .with_writer(std::sync::Mutex::new(log))
+            .init();
+    }
     let (app, _wired, _engine) = wired_app(
         &dir,
         env::var("E2E_QUOTA_PG").unwrap(),
         env::var("E2E_QUOTA_PREFIX").unwrap(),
     )
     .await;
+    if diag.is_some() {
+        let pool = _wired.store.db.pool().clone();
+        tokio::spawn(async move {
+            loop {
+                let at = std::time::Instant::now();
+                sleep(Duration::from_millis(50)).await;
+                let late_ms = (at.elapsed().as_millis() as u64).saturating_sub(50);
+                let s = pool.status();
+                if late_ms > 50 || s.waiting > 0 {
+                    tracing::debug!(target: "diag::lag", late_ms, size = s.size, available = s.available, waiting = s.waiting);
+                }
+            }
+        });
+    }
     let app = if env::var_os("E2E_EXECUTION_CAP").is_some() {
         dispatch::dual::instrument(app, _engine)
     } else {
@@ -144,7 +168,8 @@ fn request(client: &reqwest::Client, url: &str, id: &str) -> reqwest::RequestBui
         .post(url)
         .header("x-api-key", KEY)
         .header("x-request-id", id)
-        .timeout(Duration::from_secs(12))
+        // Diagnostic branch only: let a slow stream run to its end so the stall can be measured.
+        .timeout(Duration::from_secs(60))
         .json(&serde_json::json!({
             "model":"claude-sonnet-4-6", "max_tokens":16, "stream":true,
             "messages":[{"role":"user","content":id}]
@@ -391,7 +416,13 @@ async fn stream_quota_scenario(crash: bool) {
     let (mut a, url_a) = launch(&pg, &dirs[0]).await;
     let pid = a.id();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let sent = std::time::Instant::now();
+    let sent_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     let mut first = request(&client, &url_a, "stream-a").send().await.unwrap();
+    let headers_ms = sent.elapsed().as_millis();
     assert_eq!(first.status(), StatusCode::OK);
     if crash {
         let mut received = Vec::new();
@@ -408,6 +439,7 @@ async fn stream_quota_scenario(crash: bool) {
     }
     let (mut b, url_b) = launch(&pg, &dirs[1]).await;
     assert_ne!(pid, b.id());
+    let b_ready_ms = sent.elapsed().as_millis();
     // Hold the first SSE open until B has made its admission decision.
     let second = request(&client, &url_b, "stream-b").send().await.unwrap();
     let pending = db
@@ -419,6 +451,7 @@ async fn stream_quota_scenario(crash: bool) {
         .await
         .unwrap();
     release.send_replace(true);
+    let release_ms = sent.elapsed().as_millis();
     if crash {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(
@@ -447,7 +480,34 @@ async fn stream_quota_scenario(crash: bool) {
         return;
     }
     let statuses = (first.status(), second.status());
-    let (one, two) = tokio::join!(first.text(), second.text());
+    let mut stop_ms = 0;
+    let first_body = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = first.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if stop_ms == 0 && String::from_utf8_lossy(&body).contains("message_stop") {
+                stop_ms = sent.elapsed().as_millis();
+            }
+        }
+        Ok::<_, reqwest::Error>((
+            String::from_utf8_lossy(&body).into_owned(),
+            sent.elapsed().as_millis(),
+        ))
+    };
+    let (one, two) = tokio::join!(first_body, second.text());
+    let eof_ms = one.as_ref().map(|(_, at)| *at).unwrap_or(0);
+    let one = one.map(|(body, _)| body);
+    if let Ok(out) = env::var("E2E_DIAG_DIR") {
+        fs::write(
+            format!("{out}/sample-{}.txt", pid.unwrap()),
+            format!(
+                "sent_epoch_ms={sent_epoch} headers={headers_ms} b_ready={b_ready_ms} release={release_ms} stop={stop_ms} eof={eof_ms} a={} b={}\n",
+                pid.unwrap(),
+                b.id().unwrap()
+            ),
+        )
+        .unwrap();
+    }
     let count = hits.load(Ordering::SeqCst);
     let mut totals = (0, 0, 0);
     for _ in 0..100 {

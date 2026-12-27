@@ -1,0 +1,99 @@
+# Diagnostic branch only, never merged: where does two_process_stream_quota wait?
+#   A  the test alone
+#   B  with the refusal-guard tests on the same database (their NOTIFYs reach its gateways)
+#   C  with the refusal-guard tests on another database (same CPU load, no foreign NOTIFY)
+#   D  the whole e2e binary, as the real job runs it
+name: diag-stream-quota
+
+on:
+  push:
+    branches: [chore/diag-stream-quota-timeout]
+
+permissions:
+  contents: read
+
+jobs:
+  # Same job ID as in test.yml, so the dev build cache is found.
+  rust-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18-alpine
+        command: -c max_locks_per_transaction=512
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PG_MAIN: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+      PG_OTHER: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api_other
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        with:
+          workspaces: .
+          save-if: false
+      - name: build the e2e binary
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        run: |
+          cargo test --workspace --locked --no-run --test e2e_gateway_integration --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2e_gateway_integration") | .executable // empty' \
+            | tail -1 > /tmp/bin
+          test -x "$(cat /tmp/bin)"
+      - name: compare the groups
+        run: |
+          set -u
+          BIN=$(cat /tmp/bin); OUT=/tmp/diag; mkdir -p "$OUT"
+          TEST=e2e_gateway::request_quota::two_process_stream_quota
+          psql "$PG_MAIN" -X -c 'CREATE DATABASE vm2api_other'
+          cd crates/gateway/gateway-bin
+          side=$(( $(nproc) - 1 )); echo "nproc=$(nproc) side threads=$side"
+          background() { # database, log
+            while [ ! -e /tmp/stop ]; do
+              s=$(date +%s%3N)
+              VM2API_TEST_PG_URL=$1 "$BIN" legitimate_ a_repeated_refusal verdict_before refusal_stays \
+                --test-threads="$side" > /tmp/side.log 2>&1
+              echo "$(( $(date +%s%3N) - s )) ms $(grep 'test result' /tmp/side.log)" >> "$2"
+            done
+          }
+          group() { # name, samples, side database
+            local dir="$OUT/$1"; mkdir -p "$dir"
+            rm -f /tmp/stop
+            if [ -n "$3" ]; then background "$3" "$dir/side.txt" & sleep 3; fi
+            for i in $(seq "$2"); do
+              E2E_DIAG_DIR=$dir VM2API_TEST_PG_URL=$PG_MAIN "$BIN" --exact "$TEST" --nocapture > "$dir/run-$ROUND-$i.log" 2>&1 \
+                || echo "$1 round $ROUND sample $i failed"
+              echo "$ROUND $i $(cat /proc/loadavg)" >> "$dir/load.txt"
+            done
+            touch /tmp/stop; wait
+          }
+          for ROUND in 1 2 3 4 5 6; do
+            group A 5 ""
+            group B 8 "$PG_MAIN"
+            group C 8 "$PG_OTHER"
+          done
+          mkdir -p "$OUT/D"
+          for i in 1 2 3 4 5; do
+            E2E_DIAG_DIR=$OUT/D VM2API_TEST_PG_URL=$PG_MAIN "$BIN" > "$OUT/D/full-$i.log" 2>&1 || echo "D run $i failed"
+          done
+          for g in A B C D; do echo "== $g"; cat "$OUT/$g"/sample-*.txt; [ -e "$OUT/$g/side.txt" ] && cat "$OUT/$g/side.txt"; done
+          true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag
+          path: /tmp/diag
+          retention-days: 7

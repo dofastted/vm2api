@@ -1188,6 +1188,7 @@ impl GatewayAuthStore {
         now_ms: u64,
         mut checkout: Option<BillingCheckout>,
     ) -> AppliedBillingBatch {
+        let began = std::time::Instant::now();
         // The lock owner may itself need the pool. Never wait for it while
         // holding a client, or enough settlements could starve that owner.
         let _cache_guard = match self.post_commit_cache_lock.try_lock() {
@@ -1199,6 +1200,7 @@ impl GatewayAuthStore {
                 self.post_commit_cache_lock.lock().await
             }
         };
+        tracing::debug!(target: "diag::after", step = "locked", us = began.elapsed().as_micros() as u64);
         // Bump read sequence BEFORE touching L1/L2 so any concurrent `authenticate_api_key`
         // straddling commit->cache->retire discards stale baselines and never backfills L1/L2.
         self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
@@ -1209,6 +1211,7 @@ impl GatewayAuthStore {
             Some(checkout) => checkout.refresh(self.db.pool(), committed_key_ids).await,
             None => self.refresh_api_keys_by_ids(committed_key_ids).await,
         };
+        tracing::debug!(target: "diag::after", step = "refreshed", us = began.elapsed().as_micros() as u64);
         let mut invalidated_cache_keys = Vec::new();
         let mut bypass_l2_keys = Vec::new();
         let mut need_prefix_fallback = false;
@@ -1338,7 +1341,9 @@ impl GatewayAuthStore {
         }
 
         // Step 2 (AFTER L1/L2 invalidation): retire committed op_ids under seqlock.
+        tracing::debug!(target: "diag::after", step = "published", us = began.elapsed().as_micros() as u64);
         self.retire_local_overlay_ops(committed_ops).await;
+        tracing::debug!(target: "diag::after", step = "retired", us = began.elapsed().as_micros() as u64);
 
         // Step 3: refresh local snapshots with remaining un-retired overlay ops.
         for failed_id in &applied.refresh_failed_ids {
@@ -1920,6 +1925,7 @@ impl GatewayAuthStore {
             }
             None => ready.await?,
         };
+        tracing::debug!(target: "diag::settle", step = "ready", us = wait_started.elapsed().as_micros() as u64);
         // A prior writer may already have flushed our op. Do not claim a
         // newer batch on its behalf. An empty queue alone proves nothing.
         let known = own.as_ref().map(|(_, receipt)| *receipt.borrow());
@@ -1958,6 +1964,7 @@ impl GatewayAuthStore {
                 .await
         };
 
+        tracing::debug!(target: "diag::settle", step = "settled", us = wait_started.elapsed().as_micros() as u64);
         // Keys which only shared the batch must not delay this response. A
         // settlement keeps its client for its own key's refresh only.
         let (own_ops, others): (Vec<_>, Vec<_>) = settled
@@ -1970,6 +1977,7 @@ impl GatewayAuthStore {
                 .await;
         }
         drop((settlement, checkout));
+        tracing::debug!(target: "diag::settle", step = "applied", us = wait_started.elapsed().as_micros() as u64);
 
         let Some((op, receipt)) = own else {
             // A key which only shared the batch is not this caller's failure.

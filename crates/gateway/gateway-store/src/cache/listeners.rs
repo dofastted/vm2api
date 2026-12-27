@@ -149,7 +149,10 @@ pub fn spawn_pg_notify_listener(
                         match maybe_notif {
                             Some(notif) => {
                                 if notif.channel() == PG_NOTIFY_CHANNEL {
+                                    let began = std::time::Instant::now();
                                     cache.apply_remote_invalidation(notif.payload());
+                                    tracing::debug!(target: "diag::notify", us = began.elapsed().as_micros() as u64,
+                                        queued = notif_rx.len(), from = notif.process_id(), payload = %notif.payload());
                                 }
                             }
                             None => {
