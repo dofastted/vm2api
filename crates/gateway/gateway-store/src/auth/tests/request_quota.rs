@@ -2381,6 +2381,80 @@ async fn state_redis_only_rejects_and_pg_still_guards_after_expiry() {
     pg.cleanup().await;
 }
 
+#[tokio::test]
+async fn reconciled_bill_never_exposes_the_stale_redis_window() {
+    let Ok(redis_url) = std::env::var("VM2API_TEST_REDIS_URL") else {
+        return;
+    };
+    let Some(pg) = fixture().await else { return };
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url),
+            key_prefix: format!("window:{}:", uuid::Uuid::new_v4().simple()),
+            ..Default::default()
+        })
+        .await,
+    );
+    assert!(cache.has_redis());
+    let auth = GatewayAuthStore::new(pg.db(), cache.clone(), AuthStoreConfig::default());
+    let hash = auth.hash_api_key("sk-window");
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(LOADER_COLUMNS).await.unwrap();
+    db.execute("UPDATE api_keys SET key_hash=$1 WHERE id='k'", &[&hash])
+        .await
+        .unwrap();
+    let windows = || async {
+        let read = auth.authenticate_api_key("sk-window");
+        let key = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("authentication never ended")
+            .unwrap()
+            .unwrap();
+        [key.window_5h.used, key.window_1d.used, key.window_7d.used]
+    };
+    assert_eq!(windows().await, [0.0; 3]);
+    // The record from before the charge has to be in Redis, not only in L1.
+    let cache_key = format!("{APIKEY_AUTH_PREFIX}{hash}");
+    let prefixes = [APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX];
+    cache.delete_l1(&cache_key);
+    let stored: Option<serde_json::Value> = cache
+        .get(&cache_key, &prefixes, Duration::from_secs(15))
+        .await;
+    assert!(stored.is_some());
+
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let mut receipt = held.settlement_receipt().unwrap();
+    let refresh = auth.post_commit_cache_lock.lock().await;
+    let settling = tokio::spawn(async move {
+        let delta = BillingDelta {
+            api_key_id: "k".into(),
+            requests: 1,
+            cost_usd: 0.25,
+            ..Default::default()
+        };
+        held.record_billing_delta(delta).await
+    });
+    let charged = receipt.wait_for(|o| *o == SettlementOutcome::Applied);
+    tokio::time::timeout(Duration::from_secs(5), charged)
+        .await
+        .unwrap()
+        .unwrap();
+    // The first read retires the bill, which its refresh has yet to do.
+    assert_eq!(auth.pending_overlay.len(), 1);
+    assert_eq!(windows().await, [0.25; 3]);
+    assert!(auth.pending_overlay.is_empty());
+    assert_eq!(windows().await, [0.25; 3], "stale record read from Redis");
+    drop(refresh);
+    tokio::time::timeout(Duration::from_secs(10), settling)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(windows().await, [0.25; 3]);
+    drop(db);
+    pg.cleanup().await;
+}
+
 async fn blocked_on_row(pg: &IsolatedPgSchema, table: &str) {
     let db = pg.pool.get().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
