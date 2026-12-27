@@ -4470,10 +4470,13 @@ mod tests {
     fn codex_capacity_wording_outranks_usage_limit_reached_code() {
         let now_ms = 1_700_000_000_000;
         let empty = HeaderMap::new();
-        let body = r#"{"error":{"type":"usage_limit_reached","message":"Codex is at capacity, please try again later","resets_in_seconds":600}}"#;
-        for status in [
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::SERVICE_UNAVAILABLE,
+        // The two body shapes production recorded as quota_exhausted.
+        let flat = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"Codex is at capacity, please try again later"}}"#;
+        let nested = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"upstream status 429: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity, please try again later\"}}"}}"#;
+        for (status, body) in [
+            (StatusCode::TOO_MANY_REQUESTS, flat),
+            (StatusCode::TOO_MANY_REQUESTS, nested),
+            (StatusCode::SERVICE_UNAVAILABLE, flat),
         ] {
             let cls = classify_upstream_http_response(status, &empty, Some(body), now_ms);
             assert_eq!(cls.error_class, ErrorClass::RateLimit429, "{status}");
@@ -4496,7 +4499,7 @@ mod tests {
             );
         }
         // Stream errors reach model scoping through this predicate.
-        assert!(is_single_model_capacity_body(&body.to_ascii_lowercase()));
+        assert!(is_single_model_capacity_body(&flat.to_ascii_lowercase()));
         // Only the structured code is ignored; usage-limit wording still means the account.
         for genuine in [
             "usage_limit_reached: you've hit your weekly limit; codex is at capacity",
