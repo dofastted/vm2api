@@ -36,7 +36,8 @@ use vm2_slot::exit_control::{ControlError, EgressAction, ExitAudit, ExitControll
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, obj_from_serde, obj_to_serde, to_serde};
 use vm2_slot::naming::{LOCAL_EGRESS_ID, is_local_egress_proxy, network_name};
-use vm2_slot::proxy_pool::{Pool, PoolError, proxy_scheme};
+use vm2_slot::proxy_pool::{Pool, PoolError, parse_socks5_line, proxy_scheme};
+use vm2_slot::socks::socks_endpoint;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -656,52 +657,26 @@ fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
     if q.is_empty() {
         return Vec::new();
     }
-    let mut terms = vec![q.clone()];
-    let mut push_unique = |val: String| {
-        if !val.is_empty() && !terms.contains(&val) {
-            terms.push(val);
-        }
-    };
-
-    let mut candidate = q.as_str();
-    if let Some((_, rest)) = candidate.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        candidate = authority
-            .rsplit_once('@')
-            .map(|(_, host)| host)
-            .unwrap_or(authority);
-        push_unique(candidate.to_string());
+    let authority = q
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains(':'))
+        .map_or(q.as_str(), |(_, rest)| {
+            rest.split(['/', '?', '#']).next().unwrap_or("")
+        });
+    let candidate = authority.rsplit('@').next().unwrap_or("");
+    // Only the endpoint may become a search term, never the original import line.
+    if let Some(proxy) = parse_socks5_line(candidate, "socks5") {
+        return vec![socks_endpoint(&proxy.host, &JsValue::from(proxy.port))];
     }
-
-    if let Some(rest) = candidate.strip_prefix('[') {
-        if let Some((host, tail)) = rest.split_once(']') {
-            if tail.is_empty() {
-                push_unique(host.to_string());
-            } else if let Some(port) = tail.strip_prefix(':') {
-                if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                    push_unique(host.to_string());
-                    push_unique(format!("[{host}]:{port}"));
-                }
-            }
+    if let Some((host, tail)) = candidate.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        if tail.is_empty() {
+            return vec![host.to_string()];
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            return vec![format!("[{host}]:{}", port.split(':').next().unwrap_or(""))];
         }
     }
-
-    // `host:port:user:pass` import line (host must contain `.` so IPv6 is never split).
-    let mut parts = candidate.splitn(4, ':');
-    if let (Some(host), Some(port), Some(user), Some(pass)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    {
-        if host.contains('.')
-            && !host.contains('/')
-            && !user.is_empty()
-            && !pass.is_empty()
-            && matches!(port.parse::<u16>(), Ok(p) if p >= 1)
-        {
-            push_unique(format!("{host}:{port}"));
-        }
-    }
-
-    terms
+    vec![candidate.to_string()]
 }
 
 fn proxy_host_endpoint(row: &Value) -> Option<String> {
@@ -724,7 +699,12 @@ fn proxy_host_endpoint(row: &Value) -> Option<String> {
 fn value_matches_any_term(haystack: &[Option<String>], terms: &[String]) -> bool {
     haystack.iter().flatten().any(|s| {
         let lower = s.to_ascii_lowercase();
-        terms.iter().any(|term| lower.contains(term))
+        terms.iter().any(|term| {
+            if term.starts_with('[') && term.contains("]:") {
+                return lower == *term;
+            }
+            lower.contains(term)
+        })
     })
 }
 
@@ -969,6 +949,29 @@ fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
     assert_eq!(admin["pagination"]["total"], 3);
     assert_eq!(admin["pagination"]["limit"], 1000);
     assert_eq!(admin["proxies"], json!([]));
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_search_keeps_the_port_and_discards_import_credentials() {
+    let row = json!({"host": "2001:db8::1", "port": 10808});
+    for query in [
+        "[2001:db8::1]:9999",
+        "[2001:db8::1]:1080",
+        "socks5://user:pass@[2001:db8::1]:9999",
+    ] {
+        let terms = normalize_proxy_query_terms(query);
+        assert!(!proxy_matches_ip_filter(&row, &terms));
+        assert!(!proxy_matches_query_filter(&row, &terms));
+    }
+    for (query, endpoint) in [
+        ("[2001:db8::1]:10808:user:pass", "[2001:db8::1]:10808"),
+        ("user:pass@[2001:db8::1]:10808", "[2001:db8::1]:10808"),
+        ("user:pass@198.51.100.22:1080", "198.51.100.22:1080"),
+        ("user:pass:198.51.100.22:1080", "198.51.100.22:1080"),
+    ] {
+        assert_eq!(normalize_proxy_query_terms(query), [endpoint]);
+    }
 }
 
 #[cfg(test)]

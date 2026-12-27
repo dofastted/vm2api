@@ -342,35 +342,31 @@ export function proxyInFilter(
 export function normalizeProxySearchTerms(rawQuery: string): string[] {
   const q = rawQuery.trim().toLowerCase()
   if (!q) return []
-  const terms = new Set<string>([q])
-
-  let candidate = q
-  const schemeMatch = candidate.match(/^[a-z][a-z0-9+.-]*:\/\/(.+)$/)
-  if (schemeMatch) {
-    candidate = schemeMatch[1].split(/[/?#]/, 1)[0] || ''
-    const at = candidate.lastIndexOf('@')
-    if (at >= 0) candidate = candidate.slice(at + 1)
-    if (candidate) terms.add(candidate)
+  const scheme = q.match(/^[a-z][a-z0-9+.-]*:\/\/(.*)$/)
+  const authority = scheme ? scheme[1].split(/[/?#]/, 1)[0] : q
+  const candidate = authority.slice(authority.lastIndexOf('@') + 1)
+  const validPort = (s: string) => /^\d+$/.test(s) && +s >= 1 && +s <= 65535
+  const bracket = candidate.match(/^\[([^\]]+)\](?::(\d+)(?::.*)?)?$/)
+  if (bracket) {
+    const [, host, port] = bracket
+    if (!port) return [host]
+    if (validPort(port)) return [`[${host}]:${Number(port)}`]
+    return [`[${host}]:${port}`]
   }
 
-  const ipv6Bracket = candidate.match(/^\[([^\]]+)\](?::(\d+))?$/)
-  if (ipv6Bracket) {
-    terms.add(ipv6Bracket[1])
-    if (ipv6Bracket[2]) terms.add(`[${ipv6Bracket[1]}]:${ipv6Bracket[2]}`)
-  }
-
-  // `host:port:user:pass` 导入格式（仅当 host 含 `.` 且 port 为 1-65535，避免误伤 IPv6）。
-  const lineMatch = candidate.match(
-    /^([^:\s/]+\.[^:\s/]+):(\d{1,5}):[^:\s]+:.+$/
-  )
-  if (lineMatch) {
-    const port = Number(lineMatch[2])
-    if (port >= 1 && port <= 65535) {
-      terms.add(`${lineMatch[1]}:${lineMatch[2]}`)
+  // 与 parse_socks5_line 一致，先排除裸 IPv6，再优先识别地址在前的导入行。
+  const parts = candidate.split(':')
+  const n = parts.length
+  if (n >= 3 && !URL.canParse(`http://[${candidate}]/`)) {
+    const isHost = (s: string) => !!s && !/^\d+$/.test(s)
+    if (isHost(parts[0]) && validPort(parts[1])) {
+      return [`${parts[0]}:${Number(parts[1])}`]
+    }
+    if (n >= 4 && isHost(parts[n - 2]) && validPort(parts[n - 1])) {
+      return [`${parts[n - 2]}:${Number(parts[n - 1])}`]
     }
   }
-
-  return Array.from(terms)
+  return [candidate]
 }
 
 /**
@@ -411,7 +407,11 @@ export function proxyMatchesQuery(
   return hay.some((s) => {
     if (!s) return false
     const lower = s.toLowerCase()
-    return terms.some((term) => lower.includes(term))
+    return terms.some((term) =>
+      term.startsWith('[') && term.includes(']:')
+        ? lower === term
+        : lower.includes(term)
+    )
   })
 }
 
