@@ -807,6 +807,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
     /// Set when this turn ran over the upstream WebSocket: where to cool the slot if it breaks.
     pub(super) codex_ws_recovery: Option<crate::codex_ws::CodexSessionTransportRecovery>,
+    /// Knows the stalls this request already counted before the commit.
+    pub(super) codex_http_fallback: super::codex_ws_fallback::CodexHttpFallback,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
@@ -1195,6 +1197,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         client_cancel,
         mut codex_graceful_interrupt,
         codex_ws_recovery,
+        mut codex_http_fallback,
         codex_degraded_cell,
     } = args;
     let _stream_inflight = stream_inflight;
@@ -1953,7 +1956,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             && let Some(nk) = lease_guard.node_key()
         {
             codex_stall_cooldown_sec =
-                Some(record_codex_zero_output_stall(nk, log_engine.now_ms()));
+                Some(codex_http_fallback.count_stall(nk, log_engine.now_ms()));
         }
     }
     let mut terminal_send = None;
@@ -2503,8 +2506,9 @@ fn clear_codex_stream_drop_window(node_key: &str) {
 /// `response.created` arrived, then nothing until the idle timeout. Unlike a dropped connection
 /// this follows the account, so switching the transport does not help.
 pub(super) const CODEX_ZERO_OUTPUT_STALL_SIGNATURE: &str = "codex_repeated_zero_output_stall";
-/// Each hit already took a whole idle timeout (180s by default), so three need a wide window.
-const CODEX_ZERO_OUTPUT_STALL_WINDOW_MS: u64 = 15 * 60_000;
+/// Each hit already took a whole idle timeout, which can be set up to an hour. The window holds
+/// three of the longest ones in a row.
+const CODEX_ZERO_OUTPUT_STALL_WINDOW_MS: u64 = 3 * 60 * 60_000;
 const CODEX_ZERO_OUTPUT_STALL_THRESHOLD: usize = 3;
 /// Not above the scheduler's 60s persistence limit: the isolation stays in memory.
 const CODEX_ZERO_OUTPUT_STALL_COOLDOWN_SEC: u64 = 60;
@@ -2769,8 +2773,14 @@ mod decoded_failure_tests {
         assert_eq!(record_codex_zero_output_stall(nk, 1_400_000), 0);
         assert_eq!(record_codex_zero_output_stall(nk, 1_500_000), 0);
 
+        // Serial stalls of 1200s each still add up.
+        clear_codex_zero_output_stalls(nk);
+        assert_eq!(record_codex_zero_output_stall(nk, 2_000_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 3_230_000), 0);
+        assert_eq!(record_codex_zero_output_stall(nk, 4_460_000), isolated);
+
         // Stalls outside the window do not add up.
-        let later = 1_500_000 + CODEX_ZERO_OUTPUT_STALL_WINDOW_MS;
+        let later = 4_460_000 + CODEX_ZERO_OUTPUT_STALL_WINDOW_MS;
         assert_eq!(record_codex_zero_output_stall(nk, later), 0);
         clear_codex_zero_output_stalls(nk);
     }

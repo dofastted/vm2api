@@ -7,7 +7,7 @@ use super::{
 };
 use crate::codex_degraded::{CodexTransportKind, extract_codex_header_signals};
 use crate::codex_ws::CodexSessionTransportRecovery;
-use crate::error::UpstreamTransportKind;
+use crate::error::{GatewayError, UpstreamTransportKind};
 use gateway_ir::PlatformPassthrough;
 use gateway_platform::codex_oauth::CodexKernelOptions;
 
@@ -57,13 +57,19 @@ impl CodexHttpFallback {
 
     /// Count a stall once per request and node: the HTTP resend of a stalled turn stalls again on
     /// the same account, and one long silent request must not look like two.
-    fn count_stall(&mut self, node_key: &NodeKey, now_ms: u64) -> u64 {
+    pub(super) fn count_stall(&mut self, node_key: &NodeKey, now_ms: u64) -> u64 {
         *self
             .counted_stalls
             .entry(node_key.clone())
             .or_insert_with(|| {
                 stream_tasks::record_codex_zero_output_stall(node_key.as_str(), now_ms)
             })
+    }
+
+    /// Whether a dispatch timeout of this attempt points at the upstream WebSocket. The kernel
+    /// answers only after the first upstream event; failing to reach the kernel is not its fault.
+    pub(super) fn is_ws_dispatch_timeout(&self, err: &GatewayError) -> bool {
+        self.available && err.is_timeout() && !err.to_string().contains("connect codex UDS")
     }
 
     /// Claim the resend. `false` when it was used, does not apply, or there is no time left.

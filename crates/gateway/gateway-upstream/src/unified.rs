@@ -713,6 +713,7 @@ impl FailoverRunner {
             eff_cfg,
             account_cap,
             max_switches,
+            keepalive_stream,
             eff_deadline_ms,
             local_deadline,
             deadline,
@@ -2633,6 +2634,29 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
+                            if target_channel == TargetChannel::CodexOAuth
+                                && codex_http_fallback.is_ws_dispatch_timeout(&e)
+                            {
+                                codex_ws_fallback::cool_slot_ws_at(
+                                    self.codex_ws_recovery(),
+                                    slot_ctx.slot_id.as_str(),
+                                    Instant::now(),
+                                );
+                                if codex_http_fallback.claim(deadline) {
+                                    tracing::warn!(
+                                        request_id = %ctx.request_id,
+                                        vm_id = %node.node_id,
+                                        error = %e,
+                                        "codex upstream websocket gave no first event; resending once over http"
+                                    );
+                                    self.release_codex_kernel_turn(
+                                        vm_rec.as_deref(),
+                                        ctx.request_id.as_str(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                            }
                             let before_deadline = Instant::now() < deadline;
                             if before_deadline
                                 && target_channel == TargetChannel::GoogleAiPlan
@@ -5641,6 +5665,10 @@ impl FailoverRunner {
                         upstream_is_sse,
                         &upstream_model,
                         deadline,
+                        // The deadline covers the whole request. Half of it in silence rules out a
+                        // late attempt that only just started.
+                        (keepalive_stream && target_channel == TargetChannel::CodexOAuth)
+                            .then(|| deadline.saturating_duration_since(started_at) / 2),
                         Some(cancel_state),
                     )
                     .await;
@@ -6328,6 +6356,7 @@ impl FailoverRunner {
                             codex_graceful_interrupt,
                             codex_ws_recovery: codex_ws_hop
                                 .then(|| self.codex_ws_recovery().clone()),
+                            codex_http_fallback: std::mem::take(&mut codex_http_fallback),
                             codex_degraded_cell: codex_degraded_cell.clone(),
                         },
                     ));

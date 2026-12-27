@@ -1,15 +1,23 @@
 //! WebSocket -> HTTP resend before the first output and zero-output stall isolation, against a
 //! mock kernel on a real UDS (the `http_mock` dataplane hides `options.upstream_transport`).
 
-use super::codex_cancel_billing::{codex_uds_runner_for_slot, responses_sse_request};
+use super::codex_cancel_billing::{
+    codex_uds_runner_for_slot, codex_uds_runner_for_slots, responses_sse_request,
+};
 use super::*;
 use http_body_util::{Full, combinators::BoxBody};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::time::Instant;
 
 const CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\"}}\n\n";
 const TEXT: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n";
 const COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n";
+
+const RATE_LIMITS: &str = "event: response\ndata: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":37}}}\n\n";
+const METADATA: &str = "event: response\ndata: {\"type\":\"codex.response.metadata\",\"headers\":{\"x-codex-turn-state\":\"s\"}}\n\n";
+/// Commits the stream without any text.
+const SEARCHING: &str = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\"}}\n\n";
 
 #[derive(Clone, Copy)]
 enum Turn {
@@ -17,6 +25,11 @@ enum Turn {
     WsBroken,
     /// These frames, then the connection is lost.
     Reset(&'static [&'static str]),
+    /// These frames, then a clean end with this `x-kin-stream-error` trailer (none when empty).
+    /// Without the negotiation headers the connection is lost instead, like in the real kernel.
+    Trailer(&'static [&'static str], &'static str),
+    /// No response at all.
+    Hang,
     /// These frames, then silence.
     Stall(&'static [&'static str]),
     Complete,
@@ -47,6 +60,11 @@ impl Kernel {
                     let (turns, seen, cancelled) = (turns.clone(), seen.clone(), cancelled.clone());
                     async move {
                         let path = req.uri().path().to_owned();
+                        let negotiated = req.headers().get("te").is_some_and(|v| v == "trailers")
+                            && req
+                                .headers()
+                                .get("x-kin-stream-error")
+                                .is_some_and(|v| v == "v1");
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         if path == "/internal/v1/cancel" {
                             cancelled.fetch_add(1, Ordering::SeqCst);
@@ -62,13 +80,16 @@ impl Kernel {
                             .to_owned();
                         seen.lock().unwrap().push(transport.clone());
                         let turn = turns.lock().unwrap().pop_front().expect("unexpected turn");
+                        if matches!(turn, Turn::Hang) {
+                            std::future::pending::<()>().await;
+                        }
                         let wire = if transport == "http" {
                             "http"
                         } else {
                             "websocket"
                         };
                         let timing = json!({ "transport": wire }).to_string();
-                        let mut response = respond(turn);
+                        let mut response = respond(turn, negotiated);
                         response
                             .headers_mut()
                             .insert("x-tap-turn-timing", timing.parse().unwrap());
@@ -115,7 +136,8 @@ fn full(status: StatusCode, body: &'static str) -> Response<MockBody> {
         .unwrap()
 }
 
-fn respond(turn: Turn) -> Response<MockBody> {
+fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
+    let mut trailer = None;
     let (frames, reset, stall): (&'static [&'static str], bool, bool) = match turn {
         Turn::WsBroken => {
             return full(
@@ -123,7 +145,17 @@ fn respond(turn: Turn) -> Response<MockBody> {
                 r#"{"error":{"code":"upstream_transport","message":"websocket closed before the first event","type":"upstream_error"}}"#,
             );
         }
-        Turn::Reset(frames) => (frames, true, false),
+        Turn::Hang => unreachable!("never answered"),
+        Turn::Trailer(frames, code) if negotiated => {
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-tap-turn-timing", HeaderValue::from_static("{}"));
+            if !code.is_empty() {
+                trailers.insert("x-kin-stream-error", HeaderValue::from_static(code));
+            }
+            trailer = Some(trailers);
+            (frames, false, false)
+        }
+        Turn::Trailer(frames, _) | Turn::Reset(frames) => (frames, true, false),
         Turn::Stall(frames) => (frames, false, true),
         Turn::Complete => (&[CREATED, TEXT, COMPLETED], false, false),
     };
@@ -139,6 +171,8 @@ fn respond(turn: Turn) -> Response<MockBody> {
             let _ = tx.send(Err(std::io::Error::other("ws_reset"))).await;
         } else if stall {
             tx.closed().await;
+        } else if let Some(trailers) = trailer {
+            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
         }
     });
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -148,6 +182,7 @@ fn respond(turn: Turn) -> Response<MockBody> {
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "text/event-stream")
         .header("x-tap-interrupt", "unavailable")
+        .header("trailer", "x-tap-turn-timing, x-kin-stream-error")
         .body(BoxBody::new(StreamBody::new(body)))
         .unwrap()
 }
@@ -158,6 +193,40 @@ async fn run(runner: &FailoverRunner, engine: &SchedulerEngine, id: &str) -> Opt
         .execute_unified(responses_sse_request(id))
         .await
         .unwrap();
+    finish(outcome, engine).await
+}
+
+/// Same, with this much time before the first output and optional client heartbeats.
+async fn run_within(
+    runner: &FailoverRunner,
+    engine: &SchedulerEngine,
+    id: &str,
+    budget: Duration,
+    keepalive: bool,
+) -> Option<String> {
+    let now = Instant::now();
+    let outcome = runner
+        .execute_unified_with_options(
+            responses_sse_request(id),
+            Some(now),
+            Some(now + budget),
+            None,
+            keepalive,
+        )
+        .await
+        .unwrap();
+    finish(outcome, engine).await
+}
+
+fn ws_cooling(runner: &FailoverRunner, slot: &str) -> bool {
+    runner
+        .codex_client()
+        .direct_ws_http()
+        .recovery()
+        .uses_http_at(&format!("slot:{slot}"), true, Instant::now())
+}
+
+async fn finish(outcome: UnifiedExecutionOutcome, engine: &SchedulerEngine) -> Option<String> {
     let text = match outcome {
         UnifiedExecutionOutcome::Stream(mut stream) => {
             let mut out = Vec::new();
@@ -174,7 +243,12 @@ async fn run(runner: &FailoverRunner, engine: &SchedulerEngine, id: &str) -> Opt
 
 #[tokio::test]
 async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() {
-    for (first, cancels) in [(Turn::WsBroken, 0), (Turn::Reset(&[CREATED]), 1)] {
+    for (first, cancels) in [
+        (Turn::WsBroken, 0),
+        (Turn::Reset(&[CREATED]), 1),
+        (Turn::Reset(&[CREATED, RATE_LIMITS, METADATA]), 1),
+        (Turn::Trailer(&[CREATED], "ws_reset"), 1),
+    ] {
         let kernel = Kernel::spawn(vec![first, Turn::Complete, Turn::Complete]);
         let (runner, engine, _, _) =
             codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-ws-1", 180_000);
@@ -244,4 +318,160 @@ async fn repeated_zero_output_stalls_isolate_the_slot_and_a_success_resets_the_c
     let until = cooldown();
     assert!(until > before && until <= engine.now_ms() + 60_000);
     assert!(engine.live_snapshot().nodes[0].schedulable);
+}
+
+#[tokio::test]
+async fn idle_timeout_trailers_count_as_stalls() {
+    let kernel = Kernel::spawn(vec![
+        Turn::Trailer(&[CREATED], "ws_read_idle_timeout"),
+        Turn::Trailer(&[CREATED], "http_read_idle_timeout"),
+        Turn::Trailer(&[CREATED], "http_read_idle_timeout"),
+        Turn::Trailer(&[CREATED], "http_read_idle_timeout"),
+    ]);
+    let (runner, engine, _, _) = codex_uds_runner_for_slot(
+        &kernel.root,
+        &kernel.sock,
+        json!({}),
+        "cvm-trailer-1",
+        180_000,
+    );
+    let cooldown = || engine.live_snapshot().nodes[0].node_cooldown_until_ms;
+    for id in ["trailer-1", "trailer-2"] {
+        assert!(run(&runner, &engine, id).await.is_none());
+        assert_eq!(cooldown(), 0, "{id}");
+    }
+    assert_eq!(kernel.transports(), ["prefer_websocket", "http", "http"]);
+    assert!(run(&runner, &engine, "trailer-3").await.is_none());
+    assert!(cooldown() > engine.now_ms());
+}
+
+#[tokio::test]
+async fn an_error_trailer_after_output_fails_the_stream_and_a_plain_one_does_not() {
+    let kernel = Kernel::spawn(vec![
+        Turn::Trailer(&[CREATED, TEXT, COMPLETED], ""),
+        Turn::Trailer(&[CREATED, TEXT], "ws_close"),
+    ]);
+    let (runner, engine, _, _) = codex_uds_runner_for_slot(
+        &kernel.root,
+        &kernel.sock,
+        json!({}),
+        "cvm-trailer-2",
+        180_000,
+    );
+    let text = run(&runner, &engine, "plain").await.expect("stream");
+    assert!(text.contains("response.completed"), "{text}");
+    assert!(!text.contains("response.failed"), "{text}");
+    let text = run(&runner, &engine, "broken").await.expect("stream");
+    assert!(text.contains("response.failed"), "{text}");
+    assert!(!text.contains("response.completed"), "{text}");
+    assert_eq!(kernel.transports(), ["prefer_websocket"; 2]);
+}
+
+#[tokio::test]
+async fn keepalive_deadline_before_the_idle_timeout_counts_as_a_stall() {
+    let budget = Duration::from_millis(1_500);
+    let stall = Turn::Stall(&[CREATED]);
+    let kernel = Kernel::spawn(vec![stall; 4]);
+    let runner_for =
+        |slot| codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), slot, 180_000);
+
+    // Without heartbeats the short deadline says nothing about the slot.
+    let (runner, engine, _, _) = runner_for("cvm-deadline-1");
+    assert!(
+        run_within(&runner, &engine, "silent", budget, false)
+            .await
+            .is_none()
+    );
+    assert!(!ws_cooling(&runner, "cvm-deadline-1"));
+
+    let (runner, engine, _, _) = runner_for("cvm-deadline-2");
+    let cooldown = || engine.live_snapshot().nodes[0].node_cooldown_until_ms;
+    for id in ["deadline-1", "deadline-2", "deadline-3"] {
+        assert_eq!(cooldown(), 0, "{id}");
+        assert!(
+            run_within(&runner, &engine, id, budget, true)
+                .await
+                .is_none()
+        );
+        assert!(ws_cooling(&runner, "cvm-deadline-2"), "{id}");
+    }
+    assert!(cooldown() > engine.now_ms());
+    // No time was left for a resend.
+    assert_eq!(
+        kernel.transports(),
+        ["prefer_websocket", "prefer_websocket", "http", "http"]
+    );
+}
+
+#[tokio::test]
+async fn dispatch_timeout_cools_the_slot_and_resends_over_http() {
+    let kernel = Kernel::spawn(vec![Turn::Hang, Turn::Complete, Turn::Complete]);
+    let (runner, engine, _, _) = codex_uds_runner_for_slot(
+        &kernel.root,
+        &kernel.sock,
+        json!({"failover": {"first_byte_timeout_ms": 1_000}}),
+        "cvm-hang-1",
+        180_000,
+    );
+    let text = run(&runner, &engine, "hang-1").await.expect("stream");
+    assert!(text.contains("response.completed"), "{text}");
+    assert_eq!(kernel.cancels.load(Ordering::SeqCst), 1);
+    assert!(ws_cooling(&runner, "cvm-hang-1"));
+    assert!(run(&runner, &engine, "hang-2").await.is_some());
+    assert_eq!(kernel.transports(), ["prefer_websocket", "http", "http"]);
+}
+
+#[tokio::test]
+async fn dispatch_timeout_without_time_left_only_cools_the_slot() {
+    let kernel = Kernel::spawn(vec![Turn::Hang]);
+    let (runner, engine, _, _) =
+        codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-hang-2", 180_000);
+    let budget = Duration::from_millis(1_000);
+    assert!(
+        run_within(&runner, &engine, "hang-late", budget, true)
+            .await
+            .is_none()
+    );
+    assert!(ws_cooling(&runner, "cvm-hang-2"));
+    assert_eq!(kernel.transports(), ["prefer_websocket"]);
+}
+
+#[tokio::test]
+async fn a_stall_moves_to_the_next_slot_and_stays_on_http() {
+    let stalled = Kernel::spawn(vec![Turn::Stall(&[CREATED])]);
+    let healthy = Kernel::spawn(vec![Turn::Complete]);
+    let slots = [
+        ("cvm-leave-1", stalled.sock.as_path()),
+        ("cvm-leave-2", healthy.sock.as_path()),
+    ];
+    let (runner, engine, _, _) = codex_uds_runner_for_slots(&stalled.root, &slots, json!({}), 300);
+    let text = run(&runner, &engine, "leave").await.expect("stream");
+    assert_eq!(text.matches("\"delta\":\"hello\"").count(), 1, "{text}");
+    assert!(text.contains("response.completed"), "{text}");
+    assert_eq!(stalled.transports(), ["prefer_websocket"]);
+    assert_eq!(healthy.transports(), ["http"]);
+    assert!(ws_cooling(&runner, "cvm-leave-1"));
+    assert!(!ws_cooling(&runner, "cvm-leave-2"));
+}
+
+#[tokio::test]
+async fn a_request_counts_once_when_it_stalls_before_and_after_the_commit() {
+    let committed = Turn::Stall(&[CREATED, SEARCHING]);
+    let kernel = Kernel::spawn(vec![
+        Turn::Stall(&[CREATED]),
+        committed,
+        committed,
+        committed,
+    ]);
+    let (runner, engine, _, _) =
+        codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-stall-2", 300);
+    let cooldown = || engine.live_snapshot().nodes[0].node_cooldown_until_ms;
+    for id in ["commit-1", "commit-2"] {
+        let text = run(&runner, &engine, id).await.expect("stream");
+        assert!(text.contains("response.failed"), "{text}");
+        assert_eq!(cooldown(), 0, "{id}: two bad requests must not isolate");
+    }
+    assert_eq!(kernel.transports(), ["prefer_websocket", "http", "http"]);
+    assert!(run(&runner, &engine, "commit-3").await.is_some());
+    assert!(cooldown() > engine.now_ms());
 }
