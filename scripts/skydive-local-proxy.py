@@ -13,8 +13,12 @@ Plus a built-in local browser WebRTC controller & macOS CoreGraphics executor:
   POST /local/exec  -> Execute native `computer.commands` on macOS via CoreGraphics
 
 Usage:
-  SKYDIVE_PROXY_KEY=sk-local-test python3 scripts/skydive-local-proxy.py
-  # Then open http://127.0.0.1:8787/ in Chrome/Safari
+  python3 scripts/skydive-local-proxy.py
+  # A random API key is generated and printed once. Set SKYDIVE_PROXY_KEY to
+  # choose it yourself. Then open http://127.0.0.1:8787/ and paste the key.
+
+Security: listens on loopback only, rejects other Host / Origin values, sends no
+CORS headers, and requires the key for every POST.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -31,9 +36,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM_URL = os.environ.get("KIN_SKYDIVE_UPSTREAM_URL", "https://chatgpt.com/realtime/sd")
 AUTH_PATH = os.path.expanduser(os.environ.get("CODEX_AUTH_PATH", "~/.codex/auth.json"))
-API_KEY = os.environ.get("SKYDIVE_PROXY_KEY", "sk-local-test").strip()
+API_KEY = os.environ.get("SKYDIVE_PROXY_KEY", "").strip()
 HOST = os.environ.get("SKYDIVE_PROXY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SKYDIVE_PROXY_PORT", "8787"))
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 USER_AGENT = "Freefall/0.5.0 (macos) SkydiveEvents/1"
 MAX_BODY = 512 * 1024
 
@@ -603,10 +609,10 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="row">
       <label>代理地址 (Signaling Endpoint)
-        <input id="endpoint" value="http://127.0.0.1:8787/realtime/sd" />
+        <input id="endpoint" value="/realtime/sd" />
       </label>
       <label>API Key (Bearer)
-        <input id="apiKey" value="__DEFAULT_API_KEY__" />
+        <input id="apiKey" type="password" placeholder="终端启动时打印的 key" />
       </label>
       <label style="max-width:140px;">推理档位
         <select id="effort">
@@ -897,7 +903,10 @@ $("btnConnect").onclick = async () => {
 $("btnStop").onclick = disconnect;
 $("btnClear").onclick = () => { $("log").textContent = ""; };
 $("btnAx").onclick = async () => {
-  const r = await fetch("/local/request-ax", { method: "POST" }).then(r => r.json());
+  const r = await fetch("/local/request-ax", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + $("apiKey").value.trim() }
+  }).then(r => r.json());
   log("已触发 macOS 辅助功能设置，请勾选 Antigravity（或你启动脚本的终端），完成后点测试鼠标。当前授权=" + r.accessibility_trusted);
   setTimeout(checkHealth, 1500);
 };
@@ -934,9 +943,6 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -944,13 +950,29 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
         raw = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
         self._send_bytes(status, "application/json", raw)
 
+    def _check_source(self) -> bool:
+        """Reject DNS rebinding (foreign Host) and cross-site requests (foreign Origin)."""
+        port = self.server.server_address[1]
+        allowed = {f"{name}:{port}" for name in LOOPBACK_HOSTS}
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = self.headers.get("Origin")
+        if host in allowed and (origin is None or origin.lower() in {f"http://{h}" for h in allowed}):
+            return True
+        # The request body stays unread, so this connection cannot be reused.
+        self.close_connection = True
+        self._send_json(403, {"error": {"code": "forbidden_origin", "message": "Forbidden host or origin"}})
+        return False
+
     def do_OPTIONS(self) -> None:
-        self._send_bytes(204, "text/plain", b"")
+        self.close_connection = True
+        self._send_json(403, {"error": {"code": "forbidden_origin", "message": "Cross-origin requests are not allowed"}})
 
     def do_GET(self) -> None:
+        if not self._check_source():
+            return
         path = self.path.split("?", 1)[0]
         if path == "/" or path == "/index.html":
-            html = INDEX_HTML.replace("__DEFAULT_API_KEY__", API_KEY).encode("utf-8")
+            html = INDEX_HTML.encode("utf-8")
             self._send_bytes(200, "text/html; charset=utf-8", html)
             return
         if path == "/v1/skydive/ice-servers":
@@ -972,18 +994,18 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": {"code": "not_found", "message": "Not found"}})
 
     def _check_auth(self) -> bool:
-        if not API_KEY:
-            return True
         for hdr_name in ("Authorization", "X-OpenAI-Authorization", "x-api-key"):
             raw = (self.headers.get(hdr_name) or "").strip()
             if not raw:
                 continue
             token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
-            if token == API_KEY:
+            if API_KEY and secrets.compare_digest(token.encode(), API_KEY.encode()):
                 return True
         sys.stderr.write(
             f"[skydive-auth] REJECTED path={self.path} hdr_keys={list(self.headers.keys())}\n"
         )
+        # The request body stays unread, so this connection cannot be reused.
+        self.close_connection = True
         self._send_json(
             401,
             {"error": {"code": "invalid_api_key", "message": "Invalid API key"}},
@@ -991,6 +1013,8 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
         return False
 
     def do_POST(self) -> None:
+        if not self._check_source():
+            return
         path = self.path.split("?", 1)[0]
 
         if path.startswith("/v1/skydive/sessions/") and (path.endswith("/heartbeat") or path.endswith("/hangup")):
@@ -1000,6 +1024,8 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/local/request-ax":
+            if not self._check_auth():
+                return
             trusted = request_accessibility_prompt()
             self._send_json(200, {"ok": True, "accessibility_trusted": trusted})
             return
@@ -1124,6 +1150,12 @@ class SkydiveProxyHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global API_KEY
+    if HOST not in LOOPBACK_HOSTS:
+        sys.exit(f"SKYDIVE_PROXY_HOST must be one of {', '.join(LOOPBACK_HOSTS)}; refusing {HOST!r}")
+    if not API_KEY:
+        API_KEY = secrets.token_urlsafe(32)
+        print(f"Generated API key for this run: {API_KEY}", flush=True)
     server = ThreadingHTTPServer((HOST, PORT), SkydiveProxyHandler)
     print(f"Skydive local proxy + UI listening on http://{HOST}:{PORT}/ -> {UPSTREAM_URL}", flush=True)
     server.serve_forever()
