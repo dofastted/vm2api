@@ -273,6 +273,109 @@ impl RemediationRepo {
         Ok(rows.iter().map(RemediationActionRow::from_row).collect())
     }
 
+    /// List all open/reclaiming remediation actions across all platforms for out-of-band recovery reconciliation.
+    pub async fn list_all_open_actions(&self) -> Result<Vec<RemediationActionRow>> {
+        let c = self.store.db().hot().await?;
+        let rows = c
+            .query(
+                "SELECT id, idempotency_key, platform, pool, node_type, node_id, email_masked,
+                        ownership_type, supplier_id, supplier_name, severity_class, reason_code,
+                        evidence_summary, action_url, trigger_source, remediation_state,
+                        actions_taken_json
+                 FROM account_remediation_actions
+                 WHERE remediation_state IN ('open', 'reclaiming')
+                 ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().map(RemediationActionRow::from_row).collect())
+    }
+
+    /// Resolve a specific open/reclaiming remediation action by primary key `id`.
+    pub async fn resolve_action_by_id(&self, id: i64) -> Result<bool> {
+        let c = self.store.db().write().await?;
+        let n = c
+            .execute(
+                "UPDATE account_remediation_actions
+                 SET remediation_state = 'resolved',
+                     resolved_at = NOW(),
+                     updated_at = NOW()
+                 WHERE id = $1
+                   AND remediation_state IN ('open', 'reclaiming')",
+                &[&id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Return all `(node_type, node_id)` pairs that currently hold a terminal health state.
+    pub async fn list_terminal_health_keys(&self) -> Result<HashSet<(String, String)>> {
+        let c = self.store.db().hot().await?;
+        let rows = c
+            .query(
+                "SELECT DISTINCT node_type, node_id
+                 FROM scheduler_credential_health_states
+                 WHERE code = ANY($1)",
+                &[&ALL_TERMINAL_CODES],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<_, String>("node_type"),
+                    r.get::<_, String>("node_id"),
+                )
+            })
+            .collect())
+    }
+
+    /// Check whether a Claude account still exists (`deleted_at IS NULL`) and whether both the
+    /// account row and its optional linked VM row are currently active and schedulable.
+    pub async fn claude_account_live_schedulable(
+        &self,
+        id_or_vm_id: &str,
+    ) -> Result<Option<(String, Option<String>, bool)>> {
+        let c = self.store.db().hot().await?;
+        let row = c
+            .query_opt(
+                "SELECT a.id,
+                        a.vm_id,
+                        (a.status = 'active' AND a.schedulable != 0
+                         AND (a.vm_id IS NULL OR a.vm_id = '' OR COALESCE(v.schedulable, 1) != 0)) AS active_ok
+                 FROM accounts a
+                 LEFT JOIN vms v ON v.id = a.vm_id
+                 WHERE (a.id = $1 OR a.vm_id = $1)
+                   AND a.deleted_at IS NULL
+                 LIMIT 1",
+                &[&id_or_vm_id],
+            )
+            .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<_, String>("id"),
+                r.get::<_, Option<String>>("vm_id"),
+                r.get::<_, bool>("active_ok"),
+            )
+        }))
+    }
+
+    /// Check whether a Codex VM row exists and is currently active and schedulable.
+    pub async fn codex_vm_live_schedulable(&self, vm_id: &str) -> Result<Option<bool>> {
+        let c = self.store.db().hot().await?;
+        let row = c
+            .query_opt(
+                "SELECT (COALESCE(status, '') NOT IN ('disabled', 'deleted', 'stopped', 'error', 'dead')
+                         AND COALESCE(schedulable, 1) != 0) AS active_ok
+                 FROM vms
+                 WHERE id = $1
+                 LIMIT 1",
+                &[&vm_id],
+            )
+            .await?;
+        Ok(row.map(|r| r.get::<_, bool>("active_ok")))
+    }
+
     /// Check if an open/reclaiming remediation action already exists for `(node_type, node_id, severity_class)`.
     pub async fn has_open_action_for_node(
         &self,

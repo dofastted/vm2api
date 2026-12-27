@@ -270,6 +270,8 @@ pub struct ClientOptions {
 struct State {
     key_cursor: AtomicU64,
     shadow_cursor: AtomicU64,
+    /// Rotation over the backup keys; moves only when the fallback is called.
+    fallback_cursor: AtomicU64,
     health: JudgeHealth,
     usage: UsageRecorder,
     clock: Arc<dyn MsClock>,
@@ -286,7 +288,10 @@ pub struct JevClient {
 
 /// Everything the attempt loop needs, owned (it runs in the shared flight's task).
 struct Plan {
+    /// Targets in service; empty when every one is paused and only the backup is left to ask.
     targets: Vec<Target>,
+    /// Why no target is in service (`targets` is empty).
+    paused: JsString,
     observation_only: bool,
     attempt_limit: usize,
     body: bytes::Bytes,
@@ -330,6 +335,7 @@ impl JevClient {
             state: Arc::new(State {
                 key_cursor: AtomicU64::new(0),
                 shadow_cursor: AtomicU64::new(0),
+                fallback_cursor: AtomicU64::new(0),
                 health: JudgeHealth::new(),
                 usage: UsageRecorder::new(usage, alerts),
                 clock,
@@ -386,6 +392,11 @@ impl JevClient {
             self.state.key_cursor.load(Ordering::Relaxed),
             self.state.shadow_cursor.load(Ordering::Relaxed),
         )
+    }
+
+    /// How many times the backup judge was called (its key rotation cursor).
+    pub fn fallback_cursor(&self) -> u64 {
+        self.state.fallback_cursor.load(Ordering::Relaxed)
     }
 
     /// `classifyJev(text, cfg)`: normalize `cfg` (the gate's jev object with its `policy_*`
@@ -736,13 +747,19 @@ impl JevClient {
             .filter(|t| !self.state.health.is_retired_at(&t.health_target(), now_ms))
             .cloned()
             .collect();
-        if targets.is_empty() {
-            let detail = paused_detail(&self.state, &all);
+        let fallback = config.fallback.clone().filter(JevFallbackConfig::is_active);
+        let paused = if targets.is_empty() {
+            paused_detail(&self.state, &all)
+        } else {
+            JsString::new()
+        };
+        // With a backup configured the review goes on: `run` has nothing to try and asks the backup.
+        if targets.is_empty() && fallback.is_none() {
             // A replay still wins over "no keys" (Node checks the cache first).
             if let Some(Shared::Decided(v)) = cache.lookup(&key, Instant::now(), dedup) {
                 return replay(v);
             }
-            return unavailable_verdict(&detail, opts.aborted());
+            return unavailable_verdict(&paused, opts.aborted());
         }
         let mut payload = Object::new();
         payload.set("state", Value::String(document.clone()));
@@ -751,12 +768,13 @@ impl JevClient {
             payload.set("model", Value::String(model.clone()));
         }
         let attempt_limit = if opts.observation_only && opts.max_attempts_one {
-            1
+            targets.len().min(1)
         } else {
             targets.len()
         };
         let plan = Plan {
             targets,
+            paused,
             observation_only: opts.observation_only,
             attempt_limit,
             body: bytes::Bytes::from(utf8(&json::stringify(&Value::Object(payload)))),
@@ -771,7 +789,7 @@ impl JevClient {
             require_tool_evidence: opts.require_tool_evidence,
             signal: opts.signal.clone(),
             document: document.clone(),
-            fallback: config.fallback.clone().filter(JevFallbackConfig::is_active),
+            fallback,
         };
         let state = Arc::clone(&self.state);
         let outcome = if opts.signal.is_some() {
@@ -841,7 +859,12 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
     } else {
         &state.key_cursor
     };
-    let start = cursor.fetch_add(1, Ordering::Relaxed) as usize;
+    // The rotation moves only when a primary target is asked.
+    let start = if plan.targets.is_empty() {
+        0
+    } else {
+        cursor.fetch_add(1, Ordering::Relaxed) as usize
+    };
     let aborted = || plan.signal.as_ref().is_some_and(AbortSignal::is_aborted);
     let unavailable = |detail: JsString| Shared::Unavailable {
         detail,
@@ -1045,6 +1068,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                         &state.usage,
                         state.clock.as_ref(),
                         fb,
+                        &state.fallback_cursor,
                         &plan.document,
                         plan.request_id.as_ref(),
                         plan.observation_only,
@@ -1066,6 +1090,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                 &state.usage,
                 state.clock.as_ref(),
                 fb,
+                &state.fallback_cursor,
                 &plan.document,
                 plan.request_id.as_ref(),
                 plan.observation_only,
@@ -1081,6 +1106,8 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         w("网络异常")
     } else if !http.is_empty() {
         http
+    } else if plan.targets.is_empty() {
+        plan.paused.clone()
     } else {
         paused_detail(&state, &plan.targets)
     })

@@ -594,10 +594,13 @@ impl FailoverRunner {
         self
     }
 
-    /// Share Codex file ownership through state Redis instead of process memory.
+    /// Share Codex file and realtime call ownership through state Redis instead of process memory.
     pub fn with_codex_file_cache(mut self, cache: Arc<gateway_store::GatewayCache>) -> Self {
-        self.codex_files =
-            Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default().with_cache(cache));
+        self.codex_files = Arc::new(
+            crate::codex_uds::CodexFileOwnershipRegistry::default().with_cache(Arc::clone(&cache)),
+        );
+        self.codex_realtime =
+            Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default().with_cache(cache));
         self
     }
 

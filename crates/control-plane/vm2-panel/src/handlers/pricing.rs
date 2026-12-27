@@ -95,6 +95,7 @@ fn compute_batch(engine: &dyn PriceEngine, rows: &[Value]) -> (RepriceResult, Ve
         if r["image_locked"] == true
             || !r["image_billing_snapshot"].is_null()
             || r["price_source"] == vm2_core::routing::MEDIA_PRICE_SOURCE
+            || r["price_source"] == vm2_core::routing::SKYDIVE_PRICE_SOURCE
         {
             out.skipped_locked += 1;
             continue;
@@ -225,6 +226,7 @@ const UPDATE_SQL: &str = "
             )
            WHERE u.id = v.id AND u.image_billing_snapshot IS NULL
              AND u.price_source IS DISTINCT FROM 'media_per_call'
+             AND u.price_source IS DISTINCT FROM 'skydive_plan_a'
         ";
 
 /// `_applyPgRepriceUpdatesAsync(pool, updates)` (id-sorted, one statement).
@@ -487,13 +489,23 @@ mod tests {
                 "pricing_model": "video_understanding.video_view",
                 "price_source": "media_per_call",
             }),
+            // A Skydive / Realtime Plan A duration row keeps its duration-based price.
+            json!({
+                "id": "r4",
+                "created_at": "2026-12-27T00:00:02.000Z",
+                "model": "gpt-realtime",
+                "total_cost": 0.5,
+                "pricing_model": "gpt-realtime",
+                "price_source": "skydive_plan_a",
+            }),
         ];
 
         let (res, updates) = compute_batch(&MockFallbackEngine, &rows);
-        assert_eq!((res.rows, res.skipped_locked), (2, 1));
+        assert_eq!((res.rows, res.skipped_locked), (2, 2));
         assert_eq!(res.changed, 2);
         assert_eq!(res.still_unpriced, 0);
         assert_eq!(updates.len(), 2);
+        assert!(UPDATE_SQL.contains("skydive_plan_a"));
         assert_eq!(updates[0].id, "r1");
         assert_eq!(updates[0].pricing_model, "claude-sonnet-5");
         assert_eq!(updates[0].advisor_cost, Some(0.05));

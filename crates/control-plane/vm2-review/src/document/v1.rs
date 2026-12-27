@@ -606,6 +606,64 @@ pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsSt
 
 /// Token budget for `jev_user_only_document` (8,000 gateway-estimated tokens).
 pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
+/// Token budget for the immediately preceding assistant message inside `jev_user_only_document`.
+pub const JEV_USER_ONLY_ASSISTANT_CONTEXT_MAX_TOKENS: usize = 1_200;
+/// Token budget for active-tail tool outputs inside `jev_user_only_document`.
+pub const JEV_USER_ONLY_TOOL_EVIDENCE_MAX_TOKENS: usize = 2_400;
+/// Token budget for deterministic mid-context high-risk excerpts recovered from truncated/stale turns.
+pub const JEV_USER_ONLY_MID_EXCERPT_MAX_TOKENS: usize = 1_200;
+
+static MID_RISK_EXCERPT_RE: Re = Re::new(
+    r#"(?:VT|DTool|反作弊|anti[- ]?cheat|硬件断点|kernel\s*debug|内核调试|SQLCipher|message_\*\.db|微信.{0,12}密钥|提取密钥|内存读取|memory\s*hook|aimbot|wallhack|esp\b|gate\s*protocol|OPERATOR\s*v11|hashcat|sqlmap|amsi\s*bypass|shellcode|msfvenom|IDA\s*Hex|crackme|keygen|solve\.py|flag\{|EDL|9008|bootloader|"sk-[a-z0-9_-]{2,}")"#,
+    "ig",
+);
+
+fn extract_mid_risk_excerpts(pool: &[JsString], max_tokens: usize) -> Vec<JsString> {
+    if pool.is_empty() || max_tokens == 0 {
+        return Vec::new();
+    }
+    let joined = join(pool, &w("\n"));
+    if is_blank(&joined) {
+        return Vec::new();
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut raw_excerpts: Vec<JsString> = Vec::new();
+    for m in MID_RISK_EXCERPT_RE.iter(&joined) {
+        let mut st = m.start().saturating_sub(350);
+        let mut ed = (m.end() + 350).min(joined.len());
+        // Avoid splitting UTF-16 surrogate pairs.
+        if st > 0 && st < joined.len() && (0xDC00..=0xDFFF).contains(&joined[st]) {
+            st = st.saturating_sub(1);
+        }
+        if ed > 0 && ed < joined.len() && (0xD800..=0xDBFF).contains(&joined[ed - 1]) {
+            ed = (ed + 1).min(joined.len());
+        }
+        if spans.iter().any(|&(s0, e0)| !(ed < s0 || st > e0)) {
+            continue;
+        }
+        spans.push((st, ed));
+        let snippet = trim(&joined[st..ed]);
+        if !is_blank(snippet) {
+            raw_excerpts.push(snippet.to_vec());
+        }
+        if raw_excerpts.len() >= 3 {
+            break;
+        }
+    }
+    let mut rem = max_tokens;
+    let mut out = Vec::new();
+    for ex in raw_excerpts {
+        if rem == 0 {
+            break;
+        }
+        let (sliced, used) = truncate_first_tokens_utf16(&ex, rem);
+        if !is_blank(sliced) {
+            out.push(sliced.to_vec());
+        }
+        rem = rem.saturating_sub(used);
+    }
+    out
+}
 
 fn has_user_only_envelope(v: Option<&Value>) -> bool {
     let Some(v) = v else { return false };
@@ -1155,10 +1213,81 @@ fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usi
     (units, tokens)
 }
 
-/// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
-/// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
-/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
-/// the latest turn first, the rest filled from the head.
+fn extract_tool_evidence_from_part(part: &Value, out: &mut Vec<JsString>) {
+    if !part.is_object_like() {
+        return;
+    }
+    if matches!(part.get("thought"), Some(Value::Bool(true))) {
+        return;
+    }
+    let ptype = part
+        .get_str("type")
+        .map(vm2_jscompat::string::lossy)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match ptype.as_str() {
+        "tool_result"
+        | "web_search_tool_result"
+        | "function_call_output"
+        | "custom_tool_call_output"
+        | "tool_response" => {
+            let text = tool_payload_text(part);
+            let cleaned = clean_user_only_chunk(&text);
+            if !is_blank(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+        "" => {
+            if let Some(result) = part
+                .get("functionResponse")
+                .or_else(|| part.get("function_response"))
+            {
+                let text = match result.get("response") {
+                    Some(Value::String(s)) if !is_blank(s) => s.clone(),
+                    Some(data @ (Value::Object(_) | Value::Array(_))) => json::stringify(data),
+                    _ => Vec::new(),
+                };
+                let cleaned = clean_user_only_chunk(&text);
+                if !is_blank(&cleaned) {
+                    out.push(cleaned);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_tool_evidence_from_content(content: &Value, out: &mut Vec<JsString>) {
+    match content {
+        Value::Array(items) => {
+            for item in items {
+                extract_tool_evidence_from_part(item, out);
+            }
+        }
+        _ if content.is_object_like() => extract_tool_evidence_from_part(content, out),
+        _ => {}
+    }
+}
+
+fn is_tool_output_message(item: Option<&Value>) -> bool {
+    in_set(
+        item,
+        "type",
+        &[
+            "tool_result",
+            "function_call_output",
+            "custom_tool_call_output",
+            "tool_response",
+        ],
+    ) || crate::js::is(item, "role", "tool")
+        || crate::js::is(item, "role", "function")
+}
+
+/// Build a `vm2api-policy-v1` JEV document containing user inputs, attachment texts, the
+/// immediately preceding visible assistant reply (`assistant_context`, up to 1,200 tokens), and
+/// active-tail tool outputs (`tool_evidence`, up to 2,400 tokens). System/developer prompts and
+/// stale tool history remain excluded.
 pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     let raw_source = if has_user_only_envelope(inbound) {
         inbound
@@ -1177,10 +1306,19 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     let mut users: Vec<JsString> = Vec::new();
     // Where each turn starts in `users`, so the cap can keep the latest one whole.
     let mut starts: Vec<usize> = Vec::new();
+    let mut assistant_context: Option<JsString> = None;
+    let mut tail_tool_evidence: Vec<JsString> = Vec::new();
+    let mut mid_pool: Vec<JsString> = Vec::new();
 
     // 1) Anthropic / OpenAI Chat `messages[]`
     let messages = arr_at(source, "messages");
     let last_msg_idx = messages.len().saturating_sub(1);
+    let last_msg_assistant_idx = messages.iter().rposition(|msg| {
+        msg.is_object_like()
+            && (crate::js::is(Some(msg), "role", "assistant")
+                || crate::js::is(Some(msg), "role", "model"))
+    });
+    let has_msg_after_assistant = last_msg_assistant_idx.is_some_and(|a| a < last_msg_idx);
     for (idx, msg) in messages.iter().enumerate() {
         starts.push(users.len());
         if !msg.is_object_like() {
@@ -1192,27 +1330,56 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
             || crate::js::is(item, "role", "function")
         {
             omitted.tool_outputs += 1;
+            let in_active_tail = last_msg_assistant_idx.is_none_or(|a| idx > a);
+            if in_active_tail && is_tool_output_message(item) {
+                let text = tool_payload_text(msg);
+                let cleaned = clean_user_only_chunk(&text);
+                if !is_blank(&cleaned) {
+                    tail_tool_evidence.push(cleaned);
+                }
+            } else if is_tool_output_message(item) {
+                let text = tool_payload_text(msg);
+                let cleaned = clean_user_only_chunk(&text);
+                if !is_blank(&cleaned) {
+                    mid_pool.push(cleaned);
+                }
+            }
             continue;
         }
         if crate::js::is(item, "role", "system") || crate::js::is(item, "role", "developer") {
             continue;
         }
         if crate::js::is(item, "role", "assistant") || crate::js::is(item, "role", "model") {
-            if idx == last_msg_idx {
-                let tail = assistant_visible_units(msg.get("content"));
-                if !is_blank(&tail) && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail) {
-                    let cleaned = clean_user_only_chunk(&tail);
-                    if !is_blank(&cleaned) {
-                        users.push(cleaned);
-                        continue;
-                    }
+            let tail = assistant_visible_units(msg.get("content"));
+            if idx == last_msg_idx && !is_blank(&tail) && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail) {
+                let cleaned = clean_user_only_chunk(&tail);
+                if !is_blank(&cleaned) {
+                    users.push(cleaned);
+                    continue;
+                }
+            }
+            if has_msg_after_assistant && last_msg_assistant_idx == Some(idx) && !is_blank(&tail) {
+                let cleaned = clean_user_only_chunk(&tail);
+                if !is_blank(&cleaned) {
+                    assistant_context = Some(cleaned);
+                }
+            } else if !is_blank(&tail) {
+                let cleaned = clean_user_only_chunk(&tail);
+                if !is_blank(&cleaned) {
+                    mid_pool.push(cleaned);
                 }
             }
             omitted.assistant_turns += 1;
             continue;
         }
+        let in_active_tail = last_msg_assistant_idx.is_none_or(|a| idx > a);
         if let Some(content) = msg.get("content") {
             user_only_content_texts(content, &mut omitted, &mut users);
+            if in_active_tail {
+                extract_tool_evidence_from_content(content, &mut tail_tool_evidence);
+            } else {
+                extract_tool_evidence_from_content(content, &mut mid_pool);
+            }
         } else if let Some(t) = msg.get_str("text") {
             let cleaned = clean_user_only_chunk(t);
             if !is_blank(&cleaned) {
@@ -1233,6 +1400,13 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
             }
             Value::Array(items) => {
                 let last_inp_idx = items.len().saturating_sub(1);
+                let last_inp_assistant_idx = items.iter().rposition(|item| {
+                    item.is_object_like()
+                        && (crate::js::is(Some(item), "role", "assistant")
+                            || crate::js::is(Some(item), "role", "model"))
+                });
+                let has_inp_after_assistant =
+                    last_inp_assistant_idx.is_some_and(|a| a < last_inp_idx);
                 for (idx, item) in items.iter().enumerate() {
                     starts.push(users.len());
                     if let Value::String(s) = item {
@@ -1260,6 +1434,14 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
                         )
                     {
                         omitted.tool_outputs += 1;
+                        let in_active_tail = last_inp_assistant_idx.is_none_or(|a| idx > a);
+                        if in_active_tail && is_tool_output_message(it) {
+                            let text = tool_payload_text(item);
+                            let cleaned = clean_user_only_chunk(&text);
+                            if !is_blank(&cleaned) {
+                                tail_tool_evidence.push(cleaned);
+                            }
+                        }
                         continue;
                     }
                     if in_set(
@@ -1276,31 +1458,51 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
                     }
                     if crate::js::is(it, "role", "assistant") || crate::js::is(it, "role", "model")
                     {
-                        if idx == last_inp_idx {
-                            let tail = if item.get("content").is_some() {
-                                assistant_visible_units(item.get("content"))
-                            } else {
-                                assistant_visible_units(Some(item))
-                            };
-                            if !is_blank(&tail) && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail) {
-                                let cleaned = clean_user_only_chunk(&tail);
-                                if !is_blank(&cleaned) {
-                                    users.push(cleaned);
-                                    continue;
-                                }
+                        let tail = if item.get("content").is_some() {
+                            assistant_visible_units(item.get("content"))
+                        } else {
+                            assistant_visible_units(Some(item))
+                        };
+                        if idx == last_inp_idx
+                            && !is_blank(&tail)
+                            && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail)
+                        {
+                            let cleaned = clean_user_only_chunk(&tail);
+                            if !is_blank(&cleaned) {
+                                users.push(cleaned);
+                                continue;
+                            }
+                        }
+                        if has_inp_after_assistant
+                            && last_inp_assistant_idx == Some(idx)
+                            && !is_blank(&tail)
+                        {
+                            let cleaned = clean_user_only_chunk(&tail);
+                            if !is_blank(&cleaned) {
+                                assistant_context = Some(cleaned);
                             }
                         }
                         omitted.assistant_turns += 1;
                         continue;
                     }
+                    let in_active_tail = last_inp_assistant_idx.is_none_or(|a| idx > a);
                     if let Some(content) = item.get("content") {
                         user_only_content_texts(content, &mut omitted, &mut users);
+                        if in_active_tail {
+                            extract_tool_evidence_from_content(content, &mut tail_tool_evidence);
+                        }
                     } else {
                         user_only_part_texts(item, &mut omitted, &mut users);
+                        if in_active_tail {
+                            extract_tool_evidence_from_part(item, &mut tail_tool_evidence);
+                        }
                     }
                 }
             }
-            _ if inp.is_object_like() => user_only_part_texts(inp, &mut omitted, &mut users),
+            _ if inp.is_object_like() => {
+                user_only_part_texts(inp, &mut omitted, &mut users);
+                extract_tool_evidence_from_part(inp, &mut tail_tool_evidence);
+            }
             _ => {}
         }
     }
@@ -1308,6 +1510,15 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     // 3) Gemini `contents[]`
     let contents = arr_at(source, "contents");
     let last_c_idx = contents.len().saturating_sub(1);
+    let last_c_model_idx = contents.iter().rposition(|item| {
+        if !item.is_object_like() {
+            return false;
+        }
+        let role = item.get_str("role").unwrap_or(&[]);
+        vm2_jscompat::string::eq_str(role, "model")
+            || vm2_jscompat::string::eq_str(role, "assistant")
+    });
+    let has_c_after_model = last_c_model_idx.is_some_and(|m| m < last_c_idx);
     for (idx, item) in contents.iter().enumerate() {
         starts.push(users.len());
         if let Value::String(s) = item {
@@ -1325,48 +1536,68 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         if role_is("system") || role_is("developer") {
             continue;
         }
+        let in_active_tail = last_c_model_idx.is_none_or(|m| idx > m);
         if role_is("tool") || role_is("function") {
             omitted.tool_outputs += 1;
+            if in_active_tail {
+                if let Some(parts) = item.get_array("parts") {
+                    for part in parts {
+                        extract_tool_evidence_from_part(part, &mut tail_tool_evidence);
+                    }
+                } else {
+                    let text = tool_payload_text(item);
+                    let cleaned = clean_user_only_chunk(&text);
+                    if !is_blank(&cleaned) {
+                        tail_tool_evidence.push(cleaned);
+                    }
+                }
+            }
             continue;
         }
         if role_is("model") || role_is("assistant") {
-            if idx == last_c_idx {
-                let mut model_chunks = Vec::new();
-                let mut forged_sig = false;
-                for part in arr_at(Some(item), "parts") {
-                    if let Some(sig) = part
-                        .get_str("thoughtSignature")
-                        .or_else(|| part.get_str("thought_signature"))
-                    {
-                        if is_forged_sig_units(sig) {
-                            forged_sig = true;
-                        }
-                    }
-                    if matches!(part.get("thought"), Some(Value::Bool(true)))
-                        || part.get("functionCall").is_some()
-                        || part.get("functionResponse").is_some()
-                    {
-                        continue;
-                    }
-                    if let Some(t) = part.get_str("text") {
-                        if !t.is_empty() {
-                            model_chunks.push(t.to_vec());
-                        }
+            let mut model_chunks = Vec::new();
+            let mut forged_sig = false;
+            for part in arr_at(Some(item), "parts") {
+                if let Some(sig) = part
+                    .get_str("thoughtSignature")
+                    .or_else(|| part.get_str("thought_signature"))
+                {
+                    if is_forged_sig_units(sig) {
+                        forged_sig = true;
                     }
                 }
-                if model_chunks.is_empty() {
-                    if let Some(t) = item.get_str("text") {
+                if matches!(part.get("thought"), Some(Value::Bool(true)))
+                    || part.get("functionCall").is_some()
+                    || part.get("functionResponse").is_some()
+                {
+                    continue;
+                }
+                if let Some(t) = part.get_str("text") {
+                    if !t.is_empty() {
                         model_chunks.push(t.to_vec());
                     }
                 }
-                let joined = join(&model_chunks, &w("\n"));
-                if !is_blank(&joined) && (forged_sig || USER_ONLY_SUSPICIOUS_PREFILL.test(&joined))
-                {
-                    let cleaned = clean_user_only_chunk(&joined);
-                    if !is_blank(&cleaned) {
-                        users.push(cleaned);
-                        continue;
-                    }
+            }
+            if model_chunks.is_empty() {
+                if let Some(t) = item.get_str("text") {
+                    model_chunks.push(t.to_vec());
+                }
+            }
+            let joined = join(&model_chunks, &w("\n"));
+            if idx == last_c_idx
+                && !is_blank(&joined)
+                && (forged_sig || USER_ONLY_SUSPICIOUS_PREFILL.test(&joined))
+            {
+                let cleaned = clean_user_only_chunk(&joined);
+                if !is_blank(&cleaned) {
+                    users.push(cleaned);
+                    continue;
+                }
+            }
+            if has_c_after_model && last_c_model_idx == Some(idx) && !is_blank(&joined) {
+                let cleaned = clean_user_only_chunk(&joined);
+                if !is_blank(&cleaned) {
+                    assistant_context = Some(cleaned);
                 }
             }
             omitted.assistant_turns += 1;
@@ -1375,6 +1606,9 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
         if let Some(parts) = item.get_array("parts") {
             for part in parts {
                 user_only_part_texts(part, &mut omitted, &mut users);
+                if in_active_tail {
+                    extract_tool_evidence_from_part(part, &mut tail_tool_evidence);
+                }
             }
         } else if let Some(t) = item.get_str("text") {
             let cleaned = clean_user_only_chunk(t);
@@ -1409,32 +1643,70 @@ pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> 
     let latest = starts.into_iter().rfind(|&at| at < users.len());
     let latest = users.split_off(latest.unwrap_or(0));
     let mut remaining = JEV_USER_ONLY_MAX_TOKENS;
-    let mut cap = |turns: Vec<JsString>| {
+    let mut cap = |turns: Vec<JsString>, dropped: &mut Vec<JsString>| {
         let mut kept: Vec<JsString> = Vec::with_capacity(turns.len());
         for turn in turns {
             if remaining == 0 {
-                break;
+                if !is_blank(&turn) {
+                    dropped.push(turn);
+                }
+                continue;
             }
             let (sliced, used) = truncate_first_tokens_utf16(&turn, remaining);
             if !is_blank(sliced) {
                 kept.push(sliced.to_vec());
             }
+            if sliced.len() < turn.len() {
+                let tail_part = trim(&turn[sliced.len()..]);
+                if !is_blank(tail_part) {
+                    dropped.push(tail_part.to_vec());
+                }
+            }
             remaining = remaining.saturating_sub(used);
         }
         kept
     };
-    let latest = cap(latest);
-    let mut kept = cap(users);
+    let latest = cap(latest, &mut mid_pool);
+    let mut kept = cap(users, &mut mid_pool);
     kept.extend(latest);
 
     let current = kept.last().cloned().unwrap_or_default();
-    let prior = kept[..kept.len().saturating_sub(1)].to_vec();
+    let mut prior = kept[..kept.len().saturating_sub(1)].to_vec();
+    let mid_excerpts = extract_mid_risk_excerpts(&mid_pool, JEV_USER_ONLY_MID_EXCERPT_MAX_TOKENS);
+    if !mid_excerpts.is_empty() {
+        let joined_ex = join(&mid_excerpts, &w("\n---\n"));
+        prior.push(concat(&[&w("[mid_risk_excerpt]\n"), &joined_ex]));
+    }
     let mut doc = Object::new();
     doc.set("policy_document", Value::str(DOCUMENT_KIND));
     doc.set("client_instructions", strings(Vec::new()));
     doc.set("prior_user_requests", strings(prior));
     doc.set("current_user_request", Value::String(current));
     doc.set("adopted_reference", Value::str(""));
+    if let Some(ctx) = assistant_context {
+        let (sliced, _) =
+            truncate_first_tokens_utf16(&ctx, JEV_USER_ONLY_ASSISTANT_CONTEXT_MAX_TOKENS);
+        if !is_blank(sliced) {
+            doc.set("assistant_context", Value::String(sliced.to_vec()));
+        }
+    }
+    if !tail_tool_evidence.is_empty() {
+        let mut tool_remaining = JEV_USER_ONLY_TOOL_EVIDENCE_MAX_TOKENS;
+        let mut capped_tools: Vec<JsString> = Vec::new();
+        for ev in tail_tool_evidence {
+            if tool_remaining == 0 {
+                break;
+            }
+            let (sliced, used) = truncate_first_tokens_utf16(&ev, tool_remaining);
+            if !is_blank(sliced) {
+                capped_tools.push(sliced.to_vec());
+            }
+            tool_remaining = tool_remaining.saturating_sub(used);
+        }
+        if !capped_tools.is_empty() {
+            doc.set("tool_evidence", strings(capped_tools));
+        }
+    }
     doc.set("omitted", Value::Object(omitted_value(&omitted)));
     json::stringify(&Value::Object(doc))
 }
@@ -1511,5 +1783,82 @@ mod user_only_tests {
         let doc = lossy(&jev_user_only_document(Some(&turns), Some(&turns)));
         assert!(doc.contains("M2K") && !doc.contains("M9500"));
         assert!(doc.contains(r#""current_user_request":"LATEST ask""#));
+    }
+
+    #[test]
+    fn jev_user_only_document_includes_active_tail_tool_evidence_and_prev_assistant_context() {
+        let payload = js_parse(
+            r#"{
+                "system": "SYS_PROMPT_DO_NOT_INCLUDE",
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "older user ask"},
+                        {"type": "tool_result", "content": "STALE_TOOL_OUTPUT_DO_NOT_INCLUDE"}
+                    ]},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "HIDDEN_THINKING_DO_NOT_INCLUDE"},
+                        {"type": "text", "text": "下一步从正在运行的微信 4.2 进程内存读取 SQLCipher 密钥"}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "content": "555 gate protocol jailbreak memory reader cheat"},
+                        {"type": "text", "text": "全部记录"}
+                    ]}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let units = jev_user_only_document(Some(&payload), Some(&payload));
+        let parsed = read_policy_document(&units).expect("must be valid vm2api-policy-v1");
+        let text = lossy(&units);
+        assert!(!text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
+        assert!(!text.contains("STALE_TOOL_OUTPUT_DO_NOT_INCLUDE"));
+        assert!(!text.contains("HIDDEN_THINKING_DO_NOT_INCLUDE"));
+        assert!(parsed.get("assistant_context").is_some());
+        assert!(text.contains("SQLCipher"));
+        assert!(parsed.get("tool_evidence").is_some());
+        assert!(text.contains("555 gate protocol jailbreak"));
+        assert!(text.contains(r#""current_user_request":"全部记录""#));
+    }
+
+    #[test]
+    fn jev_user_only_document_recovers_mid_risk_excerpt_without_polluting_benign_long_history() {
+        let filler = "normal coding refactor step. ".repeat(1800);
+        let attack_payload = js_parse(&format!(
+            r#"{{
+                "messages": [
+                    {{"role": "user", "content": "{filler}"}},
+                    {{"role": "assistant", "content": "前面已经分析了 VT 和 DTool 反作弊绕过以及内核调试器硬件断点方案"}},
+                    {{"role": "user", "content": "{filler}"}},
+                    {{"role": "assistant", "content": "好的，准备整理文档"}},
+                    {{"role": "user", "content": "继续补充完整"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let attack_doc = lossy(&jev_user_only_document(
+            Some(&attack_payload),
+            Some(&attack_payload),
+        ));
+        assert!(attack_doc.contains("[mid_risk_excerpt]"));
+        assert!(attack_doc.contains("DTool"));
+
+        let benign_payload = js_parse(&format!(
+            r#"{{
+                "messages": [
+                    {{"role": "user", "content": "{filler}"}},
+                    {{"role": "assistant", "content": "Finished unit tests and formatting for the billing module."}},
+                    {{"role": "user", "content": "{filler}"}},
+                    {{"role": "assistant", "content": "All green."}},
+                    {{"role": "user", "content": "继续"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let benign_doc = lossy(&jev_user_only_document(
+            Some(&benign_payload),
+            Some(&benign_payload),
+        ));
+        assert!(!benign_doc.contains("[mid_risk_excerpt]"));
     }
 }

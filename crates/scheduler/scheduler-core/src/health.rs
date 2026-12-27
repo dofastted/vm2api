@@ -2399,6 +2399,17 @@ pub fn record_healthy_recovery(
         if st.last_success_at_ms < now_ms {
             st.last_success_at_ms = now_ms;
         }
+        if st.new_account_warmup_started_ms > 0 {
+            st.warmup_completed_requests = st.warmup_completed_requests.saturating_add(1);
+            let elapsed = now_ms.saturating_sub(st.new_account_warmup_started_ms);
+            if elapsed >= crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_MS
+                || st.warmup_completed_requests
+                    >= crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_OK_REQS
+            {
+                st.new_account_warmup_started_ms = 0;
+                st.warmup_completed_requests = 0;
+            }
+        }
         if let Some(lid) = success_lease_id {
             if st.release_transient_ban_on_probe_success(lid) {
                 cleared_active_cooldown = true;

@@ -2958,19 +2958,10 @@ pub fn normalize_openai_service_tier(raw: Option<&str>) -> Option<&'static str> 
 }
 
 /// Channel-specific billing multiplier (`pricing.mjs:channelBillingMultiplier`).
-/// Gemini OAuth (`via == "craggemini" || via == "gemini-images" || auth_method == "oauth"`)
-/// bills `gemini-4-carbon` at `3×`.
-pub fn channel_billing_multiplier(pricing_key: &str, channel: &PricingChannelContext) -> f64 {
-    let via = channel.via.as_deref().unwrap_or("").trim();
-    let auth = channel.auth_method.as_deref().unwrap_or("").trim();
-    let is_gemini_oauth = via.eq_ignore_ascii_case("craggemini")
-        || via.eq_ignore_ascii_case("gemini-images")
-        || auth.eq_ignore_ascii_case("oauth");
-    if is_gemini_oauth && pricing_key == "gemini-4-carbon" {
-        3.0
-    } else {
-        1.0
-    }
+/// Disabled: Gemini OAuth (`craggemini` / `gemini-images` / `oauth`) bills `gemini-4-carbon`
+/// at `1×` official list rate (no 3× surcharge).
+pub fn channel_billing_multiplier(_pricing_key: &str, _channel: &PricingChannelContext) -> f64 {
+    1.0
 }
 
 #[derive(Clone, Copy)]
@@ -4196,12 +4187,12 @@ mod tests {
             carbon_oauth.pricing_model.as_deref(),
             Some("gemini-4-carbon")
         );
-        close(carbon_oauth.input_cost, 12.0);
-        close(carbon_oauth.output_cost, 60.0);
-        close(carbon_oauth.cache_read_cost, 0.6);
-        close(carbon_oauth.cache_creation_cost, 12.0);
-        close(carbon_oauth.total_cost, 84.6);
-        close(carbon_oauth.actual_cost, round8(84.6 * 1.5));
+        close(carbon_oauth.input_cost, 4.0);
+        close(carbon_oauth.output_cost, 20.0);
+        close(carbon_oauth.cache_read_cost, 0.2);
+        close(carbon_oauth.cache_creation_cost, 4.0);
+        close(carbon_oauth.total_cost, 28.2);
+        close(carbon_oauth.actual_cost, round8(28.2 * 1.5));
 
         // Non-carbon Gemini stays 1× on OAuth; `gemini-3-pro` >200K activates long tier
         let long_g3 = cat.calculate_cost(
@@ -4428,7 +4419,7 @@ mod tests {
                     auth_method: None,
                 },
             ),
-            3.0
+            1.0
         );
         assert_eq!(
             channel_billing_multiplier(

@@ -801,11 +801,19 @@ pub struct SlotPrefs {
     memory_config: Mutex<Value>,
 }
 
+fn parse_remediation_reason(v: Option<&Value>) -> Option<String> {
+    let s = lower_trim_str(v);
+    (!s.is_empty() && REASON_CODE.is_match(&s)).then_some(s)
+}
+
 fn sanitize_entry(raw: Option<&Value>) -> Map<String, Value> {
     let mut out = Map::new();
     let Some(raw) = object(raw) else { return out };
     if raw.get("schedulable") == Some(&Value::Bool(false)) {
         out.insert("schedulable".into(), Value::Bool(false));
+        if let Some(reason) = parse_remediation_reason(raw.get("remediation_reason")) {
+            out.insert("remediation_reason".into(), Value::from(reason));
+        }
     }
     if let Ok(Some(l)) = parse_schedule_level(raw.get("schedule_level")) {
         out.insert("schedule_level".into(), Value::from(l));
@@ -943,8 +951,19 @@ impl SlotPrefs {
                 cur.insert("schedulable".into(), Value::Bool(false));
             } else {
                 cur.shift_remove("schedulable");
+                cur.shift_remove("remediation_reason");
                 if auto_stop_pending(&cur) {
                     cur.shift_remove("auto_stop");
+                }
+            }
+        }
+        if update.contains_key("remediation_reason") {
+            match parse_remediation_reason(update.get("remediation_reason")) {
+                Some(reason) if cur.get("schedulable") == Some(&Value::Bool(false)) => {
+                    cur.insert("remediation_reason".into(), Value::from(reason));
+                }
+                _ => {
+                    cur.shift_remove("remediation_reason");
                 }
             }
         }
@@ -1183,6 +1202,11 @@ fn format_raw(raw: &Map<String, Value>) -> Value {
     ] {
         m.insert(k.into(), or_null(raw, k));
     }
+    if let Some(Value::String(reason)) = raw.get("remediation_reason") {
+        if !reason.is_empty() {
+            m.insert("remediation_reason".into(), Value::String(reason.clone()));
+        }
+    }
     Value::Object(m)
 }
 
@@ -1226,6 +1250,11 @@ fn format_resolved(raw: &Value, global: &Value) -> Value {
         "subscription_expires_at".into(),
         raw["subscription_expires_at"].clone(),
     );
+    if let Some(Value::String(reason)) = raw.get("remediation_reason") {
+        if !reason.is_empty() {
+            m.insert("remediation_reason".into(), Value::String(reason.clone()));
+        }
+    }
     Value::Object(m)
 }
 
@@ -1355,5 +1384,35 @@ mod snapshot_tests {
                 .iter()
                 .all(|id| stored[*id]["schedulable"] == false)
         );
+    }
+
+    #[test]
+    fn remediation_reason_persists_while_disabled_and_clears_when_reenabled() {
+        let prefs = SlotPrefs::in_memory();
+        let r = prefs
+            .patch(
+                "env-r1",
+                &Map::from_iter([
+                    ("schedulable".into(), Value::Bool(false)),
+                    ("remediation_reason".into(), Value::from("account_banned")),
+                ]),
+            )
+            .expect("patch disable");
+        assert_eq!(r["schedulable"], false);
+        assert_eq!(r["remediation_reason"], "account_banned");
+        assert_eq!(
+            prefs.resolved("env-r1")["remediation_reason"],
+            "account_banned"
+        );
+
+        let r2 = prefs
+            .patch(
+                "env-r1",
+                &Map::from_iter([("schedulable".into(), Value::Bool(true))]),
+            )
+            .expect("patch enable");
+        assert_eq!(r2["schedulable"], true);
+        assert!(r2.get("remediation_reason").is_none());
+        assert!(prefs.all().is_empty());
     }
 }

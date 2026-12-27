@@ -538,7 +538,7 @@ pub(super) fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_
     assert!(!probe_res.has_stable_session);
     assert_eq!(
         probe_res.session_id_source.as_deref(),
-        Some("generated_random")
+        Some("ephemeral_probe_bucket")
     );
 }
 
@@ -1164,7 +1164,7 @@ pub(super) fn previous_response_store_chains_root_session_and_unified_identity_h
         res_h.effective_pre_session_id,
         res_ht.effective_pre_session_id
     );
-    assert_ne!(
+    assert_eq!(
         res_h.effective_pre_session_id,
         res_p.effective_pre_session_id
     );

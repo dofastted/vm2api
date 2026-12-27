@@ -42,6 +42,26 @@ fn is_account_on_hold(http: &HttpEvidence) -> bool {
     })
 }
 
+fn is_identity_verification_required(http: &HttpEvidence) -> bool {
+    if http.error_code.as_deref().is_some_and(|c| {
+        matches!(
+            c.trim().to_ascii_lowercase().as_str(),
+            "account_verification" | "verification_required" | "identity_verification_required"
+        )
+    }) {
+        return true;
+    }
+    http.message.as_deref().is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("identity verification is required")
+            || lower.contains("requires verification")
+            || lower.contains("verify your account")
+            || lower.contains("verification_required")
+            || (super::contains_anthropic_portal_host(&lower)
+                && (lower.contains("portal.anthropic.com/verify") || lower.contains("verif")))
+    })
+}
+
 pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     if origin.channel.platform() != Platform::Claude {
         return origin.observation(vec![]);
@@ -75,18 +95,20 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
             Some(400 | 402),
             Some("credit_balance" | "credit_balance_too_low" | "account_ineligible"),
         ) => Some(AccountIneligible),
-        (
-            _,
-            Some(400 | 403),
-            Some(
-                "account_verification" | "verification_required" | "identity_verification_required",
-            ),
-        ) => Some(VerifyAccount),
+        (_, Some(400 | 403), _) if is_identity_verification_required(http) => Some(VerifyAccount),
         (_, Some(401), _) => Some(AuthRejected),
         _ => None,
     };
     let mut signals: Vec<_> = code
-        .map(|reason| http.decorate(Signal::account(reason)))
+        .map(|reason| {
+            let mut sig = Signal::account(reason);
+            if reason == VerifyAccount {
+                sig = sig.with_action_url(super::extract_anthropic_validation_url(
+                    http.message.as_deref(),
+                ));
+            }
+            http.decorate(sig)
+        })
         .or_else(|| {
             let is_non_edge_403 = http.http_status == Some(403)
                 && !http.html_or_edge_403

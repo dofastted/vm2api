@@ -1107,6 +1107,43 @@ pub(crate) fn is_credit_balance_error(text_lower: &str) -> bool {
     text_lower.contains("credit balance is too low") || text_lower.contains("credit balance")
 }
 
+fn contains_anthropic_portal_host(text_lower: &str) -> bool {
+    const HOST: &str = "portal.anthropic.com";
+    let bytes = text_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = text_lower[offset..].find(HOST) {
+        let start = offset + rel;
+        let end = start + HOST.len();
+        let valid_before = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'
+            );
+        let valid_after = match bytes.get(end).copied() {
+            None => true,
+            Some(b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';') => {
+                true
+            }
+            Some(b) if b.is_ascii_whitespace() => true,
+            Some(b'.') => bytes.get(end + 1).is_none_or(|&next| {
+                next.is_ascii_whitespace()
+                    || matches!(next, b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>')
+            }),
+            _ => false,
+        };
+        if valid_before && valid_after {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+pub(crate) fn is_anthropic_verification_portal_text(text_lower: &str) -> bool {
+    contains_anthropic_portal_host(text_lower)
+        && (text_lower.contains("portal.anthropic.com/verify") || text_lower.contains("verif"))
+}
+
 pub(crate) fn is_identity_verification_required(text_lower: &str) -> bool {
     text_lower.contains("identity verification is required")
         || text_lower.contains("requires verification")
@@ -1114,6 +1151,7 @@ pub(crate) fn is_identity_verification_required(text_lower: &str) -> bool {
         || text_lower.contains("verification_required")
         || text_lower.contains("gemini_account_verification_required")
         || text_lower.contains("validation_required")
+        || is_anthropic_verification_portal_text(text_lower)
 }
 
 pub(crate) fn is_openai_unauthorized_detail(raw: &str) -> bool {
@@ -1229,6 +1267,112 @@ pub(crate) fn extract_google_action_url(raw: &str) -> Option<String> {
         return Some(valid);
     }
     extract_google_action_url_from_text(raw)
+}
+
+fn validate_anthropic_action_candidate(raw_candidate: &str) -> Option<String> {
+    let candidate = raw_candidate.trim();
+    if candidate.is_empty()
+        || candidate.len() > 2048
+        || candidate.contains('#')
+        || candidate.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"' | '\'')
+        })
+    {
+        return None;
+    }
+    let after_scheme = candidate.strip_prefix("https://")?;
+    let (authority, _path_and_query) = match after_scheme.find(['/', '?']) {
+        Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if authority.eq_ignore_ascii_case("portal.anthropic.com") {
+        return Some(candidate.to_owned());
+    }
+    None
+}
+
+fn extract_anthropic_action_url_from_text(raw: &str) -> Option<String> {
+    let normalized = raw
+        .replace(r"\/", "/")
+        .replace(r"\u0026", "&")
+        .replace(r"\U0026", "&")
+        .replace(r"\u003d", "=")
+        .replace(r"\u003D", "=")
+        .replace(r"\U003d", "=")
+        .replace(r"\U003D", "=");
+    let mut rest = normalized.as_str();
+    while let Some(idx) = rest.find("https://") {
+        let candidate_slice = &rest[idx..];
+        let end = candidate_slice
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';'
+                    )
+            })
+            .unwrap_or(candidate_slice.len());
+        let candidate = candidate_slice[..end].trim_end_matches('.');
+        if let Some(valid) = validate_anthropic_action_candidate(candidate) {
+            return Some(valid);
+        }
+        rest = &candidate_slice[end.max("https://".len())..];
+    }
+    None
+}
+
+fn extract_anthropic_action_url_from_json(val: &serde_json::Value) -> Option<String> {
+    const URL_KEYS: &[&str] = &[
+        "validation_url",
+        "validationUrl",
+        "verification_url",
+        "verificationUrl",
+        "action_url",
+        "actionUrl",
+        "url",
+    ];
+    match val {
+        serde_json::Value::Object(map) => {
+            for key in URL_KEYS {
+                if let Some(s) = map.get(*key).and_then(serde_json::Value::as_str)
+                    && let Some(valid) = validate_anthropic_action_candidate(s)
+                {
+                    return Some(valid);
+                }
+            }
+            for (k, child) in map {
+                if URL_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if let Some(valid) = extract_anthropic_action_url_from_json(child) {
+                    return Some(valid);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            arr.iter().find_map(extract_anthropic_action_url_from_json)
+        }
+        serde_json::Value::String(s) => extract_anthropic_action_url_from_text(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_anthropic_action_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return extract_anthropic_action_url_from_json(&val);
+    }
+    extract_anthropic_action_url_from_text(raw)
+}
+
+pub(crate) fn extract_action_url(raw: &str) -> Option<String> {
+    extract_anthropic_action_url(raw).or_else(|| extract_google_action_url(raw))
 }
 
 pub(crate) fn parse_codex_quota_exhausted_confirmed(headers: &HeaderMap) -> Option<bool> {
@@ -1652,6 +1796,7 @@ pub fn parse_passive_upstream_signals(
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
             && (is_grant_revoked(&text_lower)
+                || is_identity_verification_required(&text_lower)
                 || is_google_auth_dead_403(&text_lower)
                 || text_lower.contains("authentication_error")
                 || text_lower.contains("permission_error")
@@ -1745,10 +1890,10 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason,
             retry_after_sec: signals.retry_after_sec,
-            wording_only_ban: is_perm
-                && !unauthorized_detail
-                && is_wording_only_ban_text(&text_lower),
+            wording_only_ban: unauthorized_detail
+                || (is_perm && is_wording_only_ban_text(&text_lower)),
             upstream_reason: extract_structured_upstream_reason(&text_lower),
+            action_url: extract_action_url(raw),
             ..Default::default()
         };
     }
@@ -2909,7 +3054,9 @@ pub(crate) fn apply_response_at(
 
     let mode = engine.credential_health_mode_for(&node_key);
     let suppress_wording_ban_lock = mode == scheduler_proto::CredentialHealthMode::Enforce
-        && body_snippet.is_some_and(|b| is_wording_only_ban_text(&b.to_ascii_lowercase()));
+        && body_snippet.is_some_and(|b| {
+            is_wording_only_ban_text(&b.to_ascii_lowercase()) || is_openai_unauthorized_detail(b)
+        });
     let mut auth_dead_reason = signals.auth_dead.then(|| {
         signals
             .auth_dead_reason
@@ -3809,7 +3956,7 @@ mod tests {
             0,
         );
         assert_eq!(ud.error_class, ErrorClass::PermanentBan);
-        assert!(!ud.wording_only_ban);
+        assert!(ud.wording_only_ban);
         assert_eq!(ud.reason.as_str(), "unauthorized_detail");
 
         // Codex x-codex-primary-used-percent < 100 + body resets_at
@@ -4577,5 +4724,119 @@ mod tests {
             .and_then(|ev| ev.limited_until_ms)
             .is_some()
         );
+    }
+
+    #[test]
+    fn claude_portal_verification_detects_verify_account_and_whitelists_action_url() {
+        let headers = HeaderMap::new();
+
+        // 1. Claude 403 permission_error with portal.anthropic.com/verify URL -> verification_required + action_url
+        let body_403 = r#"{"type":"error","error":{"type":"permission_error","message":"Please verify your account at https://portal.anthropic.com/verify?org=org_abc123&step=id."}}"#;
+        let c403 =
+            classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(body_403), 0);
+        assert_eq!(c403.error_class, ErrorClass::AuthError);
+        assert!(c403.auth_dead);
+        assert_eq!(c403.reason.as_str(), "verification_required");
+        assert_eq!(
+            c403.action_url.as_deref(),
+            Some("https://portal.anthropic.com/verify?org=org_abc123&step=id")
+        );
+
+        // 2. Claude 403 without permission_error/forbidden keyword (only portal.anthropic.com/verify)
+        let body_403_bare = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Visit https://portal.anthropic.com/verify?org=xxx"}}"#;
+        let c403_bare = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(body_403_bare),
+            0,
+        );
+        assert_eq!(c403_bare.error_class, ErrorClass::AuthError);
+        assert!(c403_bare.auth_dead);
+        assert_eq!(c403_bare.reason.as_str(), "verification_required");
+        assert_eq!(
+            c403_bare.action_url.as_deref(),
+            Some("https://portal.anthropic.com/verify?org=xxx")
+        );
+
+        // 3. Claude 400 with portal.anthropic.com + verif wording & JSON-escaped query
+        let body_400 = r#"{"type":"error","error":{"message":"Additional verification required at https:\/\/portal.anthropic.com\/account\/verify?org=1\u0026lang=en"}}"#;
+        let c400 =
+            classify_upstream_http_response(StatusCode::BAD_REQUEST, &headers, Some(body_400), 0);
+        assert_eq!(c400.error_class, ErrorClass::AuthError);
+        assert!(c400.auth_dead);
+        assert_eq!(c400.reason.as_str(), "verification_required");
+        assert_eq!(
+            c400.action_url.as_deref(),
+            Some("https://portal.anthropic.com/account/verify?org=1&lang=en")
+        );
+
+        // 4. Structured validation_url field prioritized over non-whitelisted URL in message
+        let body_field = r#"{"error":{"message":"Verify your account (see https://evil.example/phish)","validation_url":"https://portal.anthropic.com/verify?org=safe"}}"#;
+        assert_eq!(
+            extract_anthropic_action_url(body_field).as_deref(),
+            Some("https://portal.anthropic.com/verify?org=safe")
+        );
+
+        // 5. Malicious / non-whitelisted domains, non-https, fragments, and control chars are rejected
+        for bad in [
+            "https://evil.example/verify?org=xxx",
+            "http://portal.anthropic.com/verify?org=xxx",
+            "https://portal.anthropic.com.evil.example/verify?org=xxx",
+            "https://portal.anthropic.com@evil.example/verify?org=xxx",
+            "https://portal.anthropic.com:8443/verify?org=xxx",
+            "https://portal.anthropic.com/verify#fragment",
+            "https://portal.anthropic.com/verify\x00bad",
+            "https://evil.example/redirect?next=https://portal.anthropic.com/verify",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(
+                validate_anthropic_action_candidate(bad),
+                None,
+                "must reject invalid candidate: {bad:?}"
+            );
+            assert_eq!(
+                extract_anthropic_action_url(bad),
+                None,
+                "must reject extracted invalid URL: {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_anthropic_action_candidate(
+                "https://portal.anthropic.com/verify\r\nX-Injected: 1"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_anthropic_action_url(
+                r#"{"validation_url":"https://portal.anthropic.com/verify\r\nX-Injected: 1"}"#
+            ),
+            None
+        );
+        // Multi-line prose truncates safely before CRLF, never leaking injected lines
+        assert_eq!(
+            extract_anthropic_action_url(
+                "Please verify at https://portal.anthropic.com/verify\r\nNext line"
+            )
+            .as_deref(),
+            Some("https://portal.anthropic.com/verify")
+        );
+
+        // 6. Spoofed host in 403 body must not falsely classify as verification_required or extract URL
+        let spoofed = r#"{"type":"error","error":{"type":"permission_error","message":"Visit https://portal.anthropic.com.evil.example/verify?org=xxx"}}"#;
+        let c_spoof =
+            classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(spoofed), 0);
+        assert_ne!(c_spoof.reason.as_str(), "verification_required");
+        assert_eq!(c_spoof.action_url, None);
+
+        // 7. Verification wording with malicious URL keeps verification_required but strips action_url
+        let bad_url_verify = r#"{"type":"error","error":{"type":"permission_error","message":"Identity verification is required at https://evil.example/verify"}}"#;
+        let c_bad_url = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(bad_url_verify),
+            0,
+        );
+        assert_eq!(c_bad_url.reason.as_str(), "verification_required");
+        assert_eq!(c_bad_url.action_url, None);
     }
 }

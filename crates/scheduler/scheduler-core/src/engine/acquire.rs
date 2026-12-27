@@ -1858,7 +1858,12 @@ impl SchedulerEngine {
                 let skip_gate_is_batch_like = req.skip_session_gate
                     && !matches!(
                         req.session_id_source.as_deref(),
-                        Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+                        Some(
+                            "derived_first_turn"
+                                | "derived_multi_turn"
+                                | "derived_digest"
+                                | "continuity_chain"
+                        )
                     );
                 // O(1) occupancy check ONLY for `CacheFirst` intra-tier idle preference!
                 // Never hijacks `Balanced` weight ratios or `Fill` packing, and never inverts priority tiers.
@@ -2266,6 +2271,65 @@ impl SchedulerEngine {
                                         explain.note(AffinityWhy::SessionSpillBusy, &cand.node_key);
                                     }
                                     SessionOverflowPolicy::WaitThenSpill => {
+                                        // Reuse an already-assigned healthy stand-in node immediately
+                                        // instead of blocking on the busy pinned home slot for `wait_ms`.
+                                        if let Some(stand_cand) = stick
+                                            .stand_in_node
+                                            .as_ref()
+                                            .filter(|sn| **sn != cand.node_key)
+                                            .and_then(|sn| {
+                                                admitted.iter().find(|c| c.node_key == *sn)
+                                            })
+                                        {
+                                            if let Some(slot) = self
+                                                .try_reserve_candidate(
+                                                    probe_budget,
+                                                    &mut explain,
+                                                    snap,
+                                                    cur_pool,
+                                                    stand_cand,
+                                                    req,
+                                                    &s_key,
+                                                    true,
+                                                    true,
+                                                    true,
+                                                    dry_run,
+                                                    now,
+                                                )
+                                                .await?
+                                            {
+                                                explain.note(
+                                                    AffinityWhy::SessionSpillBusy,
+                                                    &cand.node_key,
+                                                );
+                                                explain.set_affinity(
+                                                    AffinityWhy::SessionStandInHit,
+                                                    &stand_cand.node_key,
+                                                );
+                                                if !dry_run {
+                                                    tier_rank::compensate_swrr_for_sticky(
+                                                        cur_pool,
+                                                        stand_cand,
+                                                        &admitted,
+                                                        &self.swrr_states,
+                                                    );
+                                                }
+                                                return Ok(self.finalize_reserved_slot(
+                                                    slot,
+                                                    stand_cand.node_cfg,
+                                                    snap,
+                                                    cur_pool,
+                                                    req,
+                                                    true,
+                                                    gate_guard,
+                                                    gate_wait_ms,
+                                                    explain,
+                                                    dry_run,
+                                                    t_total,
+                                                    event_kind,
+                                                ));
+                                            }
+                                        }
                                         if wait_ms > 0 && !dry_run && !probe_budget.spill_waited {
                                             if let Some(slot) = self
                                                 .wait_single_node_queue(

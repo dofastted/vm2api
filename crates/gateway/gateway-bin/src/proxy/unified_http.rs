@@ -1154,6 +1154,7 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header(HeaderName::from_static("x-accel-buffering"), "no")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

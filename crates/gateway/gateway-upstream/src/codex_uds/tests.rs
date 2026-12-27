@@ -1786,13 +1786,14 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
             Some(11),
             Default::default(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        rt_reg.lookup_checked("rtc_same", "key-b"),
+        rt_reg.lookup_checked("rtc_same", "key-b").await,
         CodexRealtimeLookupResult::ForbiddenOwner
     );
     assert!(matches!(
-        rt_reg.lookup_checked("rtc_same", "key-a"),
+        rt_reg.lookup_checked("rtc_same", "key-a").await,
         CodexRealtimeLookupResult::Owned(ref b) if b.binding_generation == Some(11)
     ));
     // Re-registering same call_id bumps seq; stale seq1 removal must NOT wipe the new entry!
@@ -1807,15 +1808,16 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
             Some(12),
             Default::default(),
         )
+        .await
         .unwrap();
-    assert!(!rt_reg.remove_if_seq("rtc_same", seq1));
+    assert!(!rt_reg.remove_if_seq("rtc_same", seq1).await);
     assert!(matches!(
-        rt_reg.lookup_checked("rtc_same", "key-a"),
+        rt_reg.lookup_checked("rtc_same", "key-a").await,
         CodexRealtimeLookupResult::Owned(ref b) if b.node_id == "vm-b"
     ));
-    assert!(rt_reg.remove_if_seq("rtc_same", seq2));
+    assert!(rt_reg.remove_if_seq("rtc_same", seq2).await);
     assert_eq!(
-        rt_reg.lookup_checked("rtc_same", "key-a"),
+        rt_reg.lookup_checked("rtc_same", "key-a").await,
         CodexRealtimeLookupResult::NotFound
     );
 }

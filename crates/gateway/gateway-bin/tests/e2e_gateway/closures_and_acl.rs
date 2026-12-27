@@ -714,7 +714,7 @@ pub(crate) async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_
 }
 
 /// Closure 1.3 E2E: Full 3-layer `PriceCatalog` (`override > models.dev > builtin`) wired into
-/// real HTTP `/v1/messages` + `/v1/responses` + `gemini-4-carbon` 3x OAuth billing and DB persistence.
+/// real HTTP `/v1/messages` + `/v1/responses` + `gemini-4-carbon` 1x OAuth billing and DB persistence.
 #[cfg(unix)]
 pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
     use gateway_bin::refresh_price_catalog_from_db;
@@ -805,7 +805,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
         .await
         .unwrap();
 
-    // Verify 3-layer catalog also prices OpenAI `gpt-5.4` & Gemini `gemini-4-carbon` 3x OAuth
+    // Verify 3-layer catalog also prices OpenAI `gpt-5.4` & Gemini `gemini-4-carbon` 1x OAuth
     let oai_cost = wired.price_catalog.calculate_cost(
         "gpt-5.4",
         &UnifiedPricingInput {
@@ -848,8 +848,8 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
     );
     assert!(gem_oauth.known && gem_apikey.known);
     assert!(
-        (gem_oauth.total_cost - gem_apikey.total_cost * 3.0).abs() < 1e-4,
-        "gemini-4-carbon OAuth must be 3x apikey ({} vs {})",
+        (gem_oauth.total_cost - gem_apikey.total_cost).abs() < 1e-4,
+        "gemini-4-carbon OAuth must be 1x apikey ({} vs {})",
         gem_oauth.total_cost,
         gem_apikey.total_cost
     );

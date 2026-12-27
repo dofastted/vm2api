@@ -180,9 +180,14 @@ impl SchedulerEngine {
         armed
     }
 
-    /// Arm canary wakeup (`concurrency = 1` for `canary_duration_ms`, default 3 min) on newly
-    /// hot-added Anthropic (`claude_vm`) nodes that have never completed a request
-    /// (`last_success_at_ms == 0`), protecting fresh accounts from an initial concurrency burst.
+    /// Arm multi-stage cold-start warmup on newly hot-added Anthropic (`claude_vm`) nodes that
+    /// have never completed a request (`last_success_at_ms == 0`), protecting fresh accounts from
+    /// initial concurrency bursts:
+    /// - Stage 1 (0..30m and <25 ok reqs): concurrency = 1
+    /// - Stage 2 (30m..120m and <80 ok reqs): concurrency = min(base, 2)
+    /// - Stage 3 (>=120m or >=80 ok reqs): full tier concurrency
+    ///
+    /// When `canary_duration_ms > 0`, it also enforces a hard initial concurrency=1 canary window.
     pub fn arm_new_claude_node_canaries(
         &self,
         new_node_keys: &[NodeKey],
@@ -203,11 +208,44 @@ impl SchedulerEngine {
             if let Some(rt) = self.nodes.get(nk) {
                 let mut st = rt.inner.lock();
                 if st.last_success_at_ms == 0 && st.schedulable && !st.permanent_unschedulable {
+                    let mut changed = false;
                     if st.canary_until_ms < until {
                         st.canary_until_ms = until;
+                        changed = true;
+                    }
+                    if st.new_account_warmup_started_ms == 0 {
+                        st.new_account_warmup_started_ms = now_ms;
+                        st.warmup_completed_requests = 0;
+                        changed = true;
+                    }
+                    if changed {
                         st.sync_fast(&rt.fast);
                         armed += 1;
                     }
+                }
+            }
+        }
+        armed
+    }
+
+    /// Arm canary wakeup (`concurrency = 1` for 15 min) on newly hot-added Codex nodes.
+    pub fn arm_new_codex_node_canaries(&self, new_node_keys: &[NodeKey], now_ms: u64) -> usize {
+        if new_node_keys.is_empty() {
+            return 0;
+        }
+        let until = now_ms.saturating_add(crate::risk_guards::NEW_CODEX_WARMUP_DURATION_MS);
+        let mut armed = 0usize;
+        for nk in new_node_keys {
+            if let Some(rt) = self.nodes.get(nk) {
+                let mut st = rt.inner.lock();
+                if st.last_success_at_ms == 0
+                    && st.schedulable
+                    && !st.permanent_unschedulable
+                    && st.canary_until_ms < until
+                {
+                    st.canary_until_ms = until;
+                    st.sync_fast(&rt.fast);
+                    armed += 1;
                 }
             }
         }
@@ -636,12 +674,38 @@ mod tests {
         });
         assert!(resp.applied);
 
-        // Freshly hot-added `vm3` is capped to concurrency=1 during the canary window, then
-        // recovers to 4; existing nodes remain unaffected.
+        // Freshly hot-added `vm3` ramps across 3 cold-start stages:
+        // Stage 1 (0..30m and <25 ok reqs) => 1
+        // Stage 2 (30..120m and <80 ok reqs) => min(4, 2) = 2
+        // Stage 3 (>=120m or >=80 ok reqs) => full 4
+        // Existing nodes remain unaffected.
         {
             let rt = engine.nodes.get("claude_vm:vm3").unwrap();
             let st = rt.inner.lock();
             assert_eq!(st.effective_max_concurrency_at(&cap, now + 1_000), 1);
+            assert_eq!(
+                st.effective_max_concurrency_at(&cap, now + COLD_NODE_CANARY_DURATION_MS + 1),
+                1
+            );
+            assert_eq!(
+                st.effective_max_concurrency_at(
+                    &cap,
+                    now + crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE1_MS + 60_000
+                ),
+                2
+            );
+            assert_eq!(
+                st.effective_max_concurrency_at(
+                    &cap,
+                    now + crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_MS + 60_000
+                ),
+                4
+            );
+        }
+        {
+            let rt = engine.nodes.get("claude_vm:vm3").unwrap();
+            let mut st = rt.inner.lock();
+            st.warmup_completed_requests = crate::risk_guards::NEW_CLAUDE_WARMUP_STAGE2_OK_REQS;
             assert_eq!(
                 st.effective_max_concurrency_at(&cap, now + COLD_NODE_CANARY_DURATION_MS + 1),
                 4

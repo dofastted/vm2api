@@ -49,6 +49,10 @@ impl CodexMedia {
 /// rows do not have, so it skips them by this value.
 pub const MEDIA_PRICE_SOURCE: &str = "media_per_call";
 
+/// `usage_logs.price_source` of every Codex Skydive / Realtime Plan A duration row. Like
+/// `MEDIA_PRICE_SOURCE`, these rows carry no token counts and must be skipped by reprice.
+pub const SKYDIVE_PRICE_SOURCE: &str = "skydive_plan_a";
+
 /// USD per call of the billable media operations (`codex.media_prices`). A missing or malformed
 /// price is 0: the call is logged and counted, but costs nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]

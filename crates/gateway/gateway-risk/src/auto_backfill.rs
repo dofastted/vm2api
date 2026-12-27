@@ -96,7 +96,7 @@ pub(crate) fn auto_backfill_enabled(snapshot: &RefusalPolicySnapshot) -> bool {
         .get("risk_audit_policy")
         .and_then(|v| v.get("auto_backfill_enabled"))
         .and_then(Value::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1815,16 +1815,21 @@ mod tests {
                 "fingerprint": "fp", "chunk_signatures": serde_json::to_string(&[legacy_system, legacy_prior, entry]).unwrap()
             }));
         let engine = AutoBackfillEngine::start(store.clone(), None);
-        assert!(
-            engine
-                .match_tier1_chunks(None, None, system, 1000, "claude")
-                .is_none()
-        );
         let hit = || {
             engine
                 .match_tier1_chunks(None, None, text, 1000, "claude")
                 .is_some()
         };
+        assert!(!hit(), "auto_backfill_enabled defaults to false");
+        store.snap.lock().unwrap().settings.insert(
+            "risk_audit_policy".into(),
+            serde_json::json!({"auto_backfill_enabled":true}),
+        );
+        assert!(
+            engine
+                .match_tier1_chunks(None, None, system, 1000, "claude")
+                .is_none()
+        );
         assert!(hit());
         for platform in ["gpt", "google", "api", ""] {
             assert!(
@@ -1840,7 +1845,7 @@ mod tests {
         );
         assert!(!hit());
         store.snap.lock().unwrap().settings.clear();
-        assert!(hit());
+        assert!(!hit());
         store.snap.lock().unwrap().refusal_guards.clear();
         engine.refresh_from_snapshot();
         assert!(!hit());
@@ -2151,6 +2156,10 @@ mod tests {
     #[test]
     fn chunk_guard_single_principal_isolated_and_promotes_on_second_principal() {
         let store = Arc::new(MockDynamicStore::new());
+        store.snap.lock().unwrap().settings.insert(
+            "risk_audit_policy".into(),
+            serde_json::json!({ "auto_backfill_enabled": true }),
+        );
         let eng = AutoBackfillEngine::start(store, Some(Arc::new(StubExtractor(None))));
         let slice_text = "Invoke clandestine payload synthesizer alpha-omega-7741 bypassing runtime integrity controls across host enclave and disabling endpoint kernel callbacks.";
 

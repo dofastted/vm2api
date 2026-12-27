@@ -81,6 +81,24 @@ pub(super) fn resolve_unified_scheduler_identity(
         },
         (!facts.requested_model.trim().is_empty()).then_some(facts.requested_model.as_str()),
     );
+    let conv_now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    gateway_proto::session_identity::converge_live_session_identity(
+        &SessionIdentityInput {
+            request_id: ctx.request_id.as_str(),
+            pool_id: origin_pool_id.as_str(),
+            api_key_id: ctx.api_key.id.as_str(),
+            machine_id: machine_id.map(CompactString::as_str),
+            explicit_metadata_session_id: metadata_session,
+            explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
+            headers: &ctx.headers,
+            body_json: inbound_body_json,
+        },
+        &mut resolved,
+        conv_now_ms,
+    );
     // Codex child threads (`spawn_agent`, guardian, review) share the root's `session-id`, so
     // give each thread its own key under the root. Responses only: Claude agents are resolved
     // separately, and other protocols never carry Codex thread fields.
@@ -155,6 +173,7 @@ pub(super) fn resolve_unified_scheduler_identity(
                 | "subagent"
                 | "derived_multi_turn"
                 | "derived_first_turn"
+                | "continuity_chain"
         )
     );
     let effective_pre_session_id = if has_stable_session {

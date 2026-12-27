@@ -744,7 +744,14 @@ impl ProbeHost for ProbeHostImpl {
         for c in drained {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
-        applies.load(std::sync::atomic::Ordering::SeqCst)
+        let applied = applies.load(std::sync::atomic::Ordering::SeqCst);
+        if applied {
+            if let Some(hook) = self.rt.claude_auth_dead_hook.get() {
+                let nk = scheduler_proto::NodeKey::from(format!("claude_vm:{id}"));
+                hook(&nk, "organization_disabled");
+            }
+        }
+        applied
     }
 
     async fn force_refresh(&self, vm: &Value) -> Value {
@@ -783,6 +790,17 @@ impl ProbeHost for ProbeHostImpl {
         let (original, result) = (original.clone(), result.clone());
         let applies = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let a2 = applies.clone();
+        let fatal_refresh_revoked = error
+            .get("grant_rejected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || matches!(
+                error
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str),
+                Some("oauth_revoked" | "invalid_grant" | "invalid_refresh_token")
+            );
         self.patch_record(id, move |vm| {
             if !vm2_oauth::probe_one::failure_applies(vm, &original, &result) {
                 a2.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -797,7 +815,14 @@ impl ProbeHost for ProbeHostImpl {
         for c in calls.lock().drain(..) {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
-        applies.load(std::sync::atomic::Ordering::SeqCst)
+        let applied = applies.load(std::sync::atomic::Ordering::SeqCst);
+        if applied && fatal_refresh_revoked {
+            if let Some(hook) = self.rt.claude_auth_dead_hook.get() {
+                let nk = scheduler_proto::NodeKey::from(format!("claude_vm:{id}"));
+                hook(&nk, "oauth_refresh_revoked");
+            }
+        }
+        applied
     }
 
     async fn persist_subscription_profile(

@@ -840,7 +840,7 @@ pub fn is_audio_transcriptions_path(path: &str) -> bool {
     path == "/v1/audio/transcriptions" || path == "/audio/transcriptions"
 }
 
-fn transcription_error(status: u16, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn transcription_error(status: u16, code: &str, message: impl Into<String>) -> Response {
     let canonical = CanonicalStreamError {
         code: CompactString::from(code),
         message: message.into(),
@@ -1305,12 +1305,13 @@ pub async fn handle_audio_transcriptions(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp = handle_audio_transcriptions_inner(state, req, inflight).await;
+    let resp = handle_audio_transcriptions_inner(state, req_id.clone(), req, inflight).await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiChat), req_id.as_str()).await
 }
 
 async fn handle_audio_transcriptions_inner(
     state: &GatewayHttpState,
+    req_id: CompactString,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
@@ -1382,6 +1383,29 @@ async fn handle_audio_transcriptions_inner(
             ),
         );
     };
+    let duration = audio_duration_secs(&form.file);
+
+    if super::codex_transcribe::should_route_to_codex_transcribe(
+        state,
+        dp,
+        &api_key,
+        &form.model,
+        &routing.raw,
+    ) {
+        return super::codex_transcribe::handle_codex_transcription(
+            state,
+            dp,
+            req_id,
+            &parts.headers,
+            &parts.uri,
+            &form,
+            mime,
+            duration,
+            &routing.raw,
+        )
+        .await;
+    }
+
     let gemini_model = match resolve_transcription_model(&form.model) {
         Ok(m) => m,
         Err(msg) => return transcription_error(400, "model_not_supported", msg),
@@ -1397,7 +1421,6 @@ async fn handle_audio_transcriptions_inner(
             ),
         );
     }
-    let duration = audio_duration_secs(&form.file);
 
     let gemini_body = build_transcription_gemini_body(&form, mime);
     let body_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
@@ -2484,20 +2507,13 @@ async fn handle_codex_realtime_create_inner(
         );
     }
 
-    let explicit_model = if ct_lower.starts_with("application/json") {
-        serde_json::from_slice::<Value>(&plain_bytes)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/session/model")
-                    .or_else(|| v.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-    } else {
-        None
-    };
+    let query = parts
+        .uri
+        .query()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
+    let explicit_model = extract_realtime_create_model(&ct, query.as_deref(), &plain_bytes);
     let sched_model = if let Some(ref m) = explicit_model {
         match check_codex_key_scope(&api_key, Some(m.as_str()), "gpt-realtime") {
             Ok(v) => v,
@@ -2506,13 +2522,6 @@ async fn handle_codex_realtime_create_inner(
     } else {
         base_sched_model
     };
-
-    let query = parts
-        .uri
-        .query()
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(str::to_owned);
 
     let operation = MediaOperation {
         protocol: "openai.realtime",
@@ -2533,6 +2542,10 @@ async fn handle_codex_realtime_create_inner(
         (Some(conc_permit), inflight),
     );
     let handover = Arc::clone(&state.handover);
+    let cp_opt = state
+        .control_plane
+        .as_ref()
+        .map(|rt| Arc::clone(rt.cp_routes()));
     let offer = RealtimeOffer {
         model: sched_model,
         query,
@@ -2542,7 +2555,7 @@ async fn handle_codex_realtime_create_inner(
     call.run(move |call| {
         Box::pin(async move {
             call.reserve(&handover, rpm_reservation).await?;
-            Ok(create_codex_realtime_call(call, offer).await)
+            Ok(create_codex_realtime_call(call, offer, cp_opt).await)
         })
     })
     .await
@@ -2555,11 +2568,185 @@ struct RealtimeOffer {
     body: Bytes,
 }
 
-async fn create_codex_realtime_call(call: &mut MediaCall, offer: RealtimeOffer) -> Response {
+const REALTIME_SIDEBAND_MAX_DURATION: Duration = Duration::from_secs(2 * 3600);
+const REALTIME_SIDEBAND_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const REALTIME_SIDEBAND_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
+fn current_unix_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+struct IdleWatchIo<T> {
+    inner: T,
+    last_active_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<T> IdleWatchIo<T> {
+    fn new(inner: T, last_active_ms: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            inner,
+            last_active_ms,
+        }
+    }
+
+    fn touch(&self) {
+        self.last_active_ms
+            .store(current_unix_ms_u64(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IdleWatchIo<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll
+            && buf.filled().len() > before
+        {
+            self.touch();
+        }
+        poll
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleWatchIo<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.touch();
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn extract_realtime_create_model(
+    content_type: &str,
+    query: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.starts_with("application/json") {
+        if let Some(m) = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+            v.pointer("/session/model")
+                .or_else(|| v.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }) {
+            return Some(m);
+        }
+    } else if ct_lower.starts_with("multipart/form-data")
+        && let Some(m) = extract_model_from_multipart(content_type, body)
+    {
+        return Some(m);
+    }
+    parse_realtime_query_param(query, "model")
+}
+
+fn extract_model_from_multipart(content_type: &str, body: &[u8]) -> Option<String> {
+    let boundary = content_type.split(';').skip(1).find_map(|param| {
+        let (k, v) = param.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            Some(v.trim().trim_matches('"').to_owned())
+        } else {
+            None
+        }
+    })?;
+    if boundary.is_empty() {
+        return None;
+    }
+    let delim = format!("--{boundary}");
+    let text = std::str::from_utf8(body).ok()?;
+    for part in text.split(&delim) {
+        if part.is_empty() || part == "--" || part.starts_with("--\r\n") || part.starts_with("--\n")
+        {
+            continue;
+        }
+        let (head, rest) = if let Some(pair) = part.split_once("\r\n\r\n") {
+            pair
+        } else if let Some(pair) = part.split_once("\n\n") {
+            pair
+        } else {
+            continue;
+        };
+        let payload = rest.trim_end_matches("\r\n").trim_end_matches('\n').trim();
+        let head_lower = head.to_ascii_lowercase();
+        if head_lower.contains("name=\"session\"") {
+            if let Some(m) = serde_json::from_str::<Value>(payload).ok().and_then(|v| {
+                v.get("model")
+                    .or_else(|| v.pointer("/session/model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }) {
+                return Some(m);
+            }
+        } else if head_lower.contains("name=\"model\"") && !payload.is_empty() {
+            return Some(payload.to_owned());
+        }
+    }
+    None
+}
+
+async fn create_codex_realtime_call(
+    call: &mut MediaCall,
+    offer: RealtimeOffer,
+    cp_opt: Option<Arc<super::CpRoutesState>>,
+) -> Response {
     let dp = &call.dp.clone();
     let (req_id, action_deadline) = (call.req_id.clone(), call.deadline);
     let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
     let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
+    // Skip slots explicitly known to be on the free tier (no Realtime voice access).
+    if let Some(cp) = cp_opt.as_ref() {
+        for vm in dp.engine.live_snapshot().nodes {
+            if vm.node_type != scheduler_proto::NodeType::CodexVm {
+                continue;
+            }
+            if let Ok(slot) = super::vm_codex::load_codex_slot_for_gateway(cp, vm.node_id.as_str())
+            {
+                let plan = slot
+                    .vm
+                    .pointer("/codex/plan_type")
+                    .or_else(|| slot.vm.pointer("/codex/plan"))
+                    .or_else(|| slot.vm.get("plan_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if plan.eq_ignore_ascii_case("free") && !exclude_nodes.contains(&vm.node_key) {
+                    exclude_nodes.push(vm.node_key);
+                }
+            }
+        }
+    }
     let mut transient_tried: Vec<NodeKey> = Vec::new();
     let mut active_lease: Option<LeaseGuard> = None;
     let routing = dp
@@ -2711,24 +2898,8 @@ async fn create_codex_realtime_call(call: &mut MediaCall, offer: RealtimeOffer) 
                         );
                     }
                 };
-                let upstream_sent_zero = outcome
-                    .response
-                    .headers
-                    .get("x-kin-upstream-sent")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|s| s.trim() == "0");
-                let retryable_pre_send = upstream_sent_zero
-                    && matches!(
-                        outcome.response.status,
-                        StatusCode::CONFLICT
-                            | StatusCode::TOO_MANY_REQUESTS
-                            | StatusCode::BAD_GATEWAY
-                            | StatusCode::SERVICE_UNAVAILABLE
-                    );
-                if retryable_pre_send && attempt_idx < max_attempts {
-                    transient_tried.push(node.node_key.clone());
-                    continue;
-                }
+                let st = outcome.response.status.as_u16();
+                let is_failover_status = matches!(st, 401 | 403 | 409 | 429) || st >= 500;
                 let qh = record_codex_extra_route_telemetry(
                     dp,
                     &node.node_key,
@@ -2738,22 +2909,51 @@ async fn create_codex_realtime_call(call: &mut MediaCall, offer: RealtimeOffer) 
                     &outcome.response.headers,
                     &raw_resp,
                 );
+                if is_failover_status && attempt_idx < max_attempts {
+                    if let Some(guard) = active_lease.take() {
+                        let cls = match st {
+                            401 | 403 => ErrorClass::AuthError,
+                            429 => ErrorClass::RateLimit429,
+                            500..=599 => ErrorClass::Server5xx,
+                            _ => ErrorClass::Transport,
+                        };
+                        guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: st,
+                                error_class: cls,
+                                quota_headers: qh,
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    }
+                    if matches!(st, 409 | 429 | 502 | 503) {
+                        transient_tried.push(node.node_key.clone());
+                    } else {
+                        exclude_nodes.push(node.node_key.clone());
+                    }
+                    continue;
+                }
                 if outcome.response.status.is_success() {
                     if let Some(guard) = active_lease.take() {
                         guard.commit();
                         guard.release_ok(None, None, qh);
                     }
                     if let Some(ref cid) = outcome.call_id {
-                        dp.failover.codex_realtime_registry().register(
-                            cid,
-                            call.api_key.id.clone(),
-                            node.node_key.clone(),
-                            vm.vm_id.clone(),
-                            CompactString::from(acct_ref.as_str()),
-                            outcome.env_generation,
-                            outcome.binding_generation,
-                            node.codex_grant.clone(),
-                        );
+                        dp.failover
+                            .codex_realtime_registry()
+                            .register(
+                                cid,
+                                call.api_key.id.clone(),
+                                node.node_key.clone(),
+                                vm.vm_id.clone(),
+                                CompactString::from(acct_ref.as_str()),
+                                outcome.env_generation,
+                                outcome.binding_generation,
+                                node.codex_grant.clone(),
+                            )
+                            .await;
                     }
                     let mut resp = forward_codex_json_or_raw_response(
                         outcome.response.status,
@@ -2769,6 +2969,29 @@ async fn create_codex_realtime_call(call: &mut MediaCall, offer: RealtimeOffer) 
                                 );
                             }
                         }
+                    }
+                    if let Ok(slot_hv) = HeaderValue::from_str(vm.vm_id.as_str()) {
+                        resp.headers_mut()
+                            .insert(HeaderName::from_static("x-kin-realtime-slot-id"), slot_hv);
+                    }
+                    let expected_proxy_secret =
+                        std::env::var("KIN_SKYDIVE_INTERNAL_PROXY_SECRET").ok();
+                    if super::codex_skydive::allow_skydive_egress_proxy_export(
+                        &call.headers,
+                        expected_proxy_secret.as_deref(),
+                    ) && let Some(cp) = cp_opt.as_ref()
+                        && let Ok(slot) =
+                            super::vm_codex::load_codex_slot_for_gateway(cp, vm.vm_id.as_str())
+                        && let Some(encoded_proxy) =
+                            super::codex_skydive::encode_skydive_egress_proxy_header(
+                                slot.proxy_url.as_deref(),
+                            )
+                        && let Ok(proxy_hv) = HeaderValue::from_str(&encoded_proxy)
+                    {
+                        resp.headers_mut().insert(
+                            HeaderName::from_static("x-kin-skydive-egress-proxy"),
+                            proxy_hv,
+                        );
                     }
                     return resp;
                 }
@@ -3006,6 +3229,7 @@ async fn open_codex_realtime_sideband(
         .failover
         .codex_realtime_registry()
         .lookup_checked(&call_id, call.api_key.id.as_str())
+        .await
     {
         CodexRealtimeLookupResult::Owned(b) => b,
         CodexRealtimeLookupResult::NotFound => {
@@ -3045,8 +3269,10 @@ async fn open_codex_realtime_sideband(
         });
     call.tried(&vm);
     let mut call_headers = req.headers().clone();
-    if let Some(scope) =
-        CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, call.api_key.id.as_str())
+    let openai_routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
+    if let Some(scope) = CodexKeyScope::from_routing(&openai_routing.raw, call.api_key.id.as_str())
     {
         scope.headers(&mut call_headers);
         // Joining an existing call names it by the ID the upstream issued.
@@ -3087,7 +3313,8 @@ async fn open_codex_realtime_sideband(
             if matches!(err_resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
                 dp.failover
                     .codex_realtime_registry()
-                    .remove_if_seq(&call_id, binding.registration_seq);
+                    .remove_if_seq(&call_id, binding.registration_seq)
+                    .await;
             }
             let raw = err_resp
                 .body
@@ -3109,11 +3336,39 @@ async fn open_codex_realtime_sideband(
                 if let Ok((client_upgraded, upstream_upgraded)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
                 {
-                    let mut client_io = TokioIo::new(client_upgraded);
-                    let mut upstream_io = TokioIo::new(upstream_upgraded);
-                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                    let last_active_ms =
+                        Arc::new(std::sync::atomic::AtomicU64::new(current_unix_ms_u64()));
+                    let mut client_io = IdleWatchIo::new(
+                        TokioIo::new(client_upgraded),
+                        Arc::clone(&last_active_ms),
+                    );
+                    let mut upstream_io = IdleWatchIo::new(
+                        TokioIo::new(upstream_upgraded),
+                        Arc::clone(&last_active_ms),
+                    );
+                    let idle_fut = async {
+                        let mut tick = tokio::time::interval(REALTIME_SIDEBAND_IDLE_CHECK_INTERVAL);
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            let last = last_active_ms.load(std::sync::atomic::Ordering::Relaxed);
+                            let now = current_unix_ms_u64();
+                            if now.saturating_sub(last)
+                                >= REALTIME_SIDEBAND_IDLE_TIMEOUT.as_millis() as u64
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    let _ = tokio::time::timeout(REALTIME_SIDEBAND_MAX_DURATION, async {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io) => {}
+                            _ = idle_fut => {}
+                        }
+                    })
+                    .await;
                 }
-                registry.touch_if_seq(&call_id_owned, reg_seq);
+                registry.touch_if_seq(&call_id_owned, reg_seq).await;
             });
 
             let mut resp = Response::new(Body::empty());
@@ -3220,6 +3475,7 @@ async fn hang_up_codex_realtime_call(
         .failover
         .codex_realtime_registry()
         .lookup_checked(&call_id, call.api_key.id.as_str())
+        .await
     {
         CodexRealtimeLookupResult::Owned(b) => b,
         CodexRealtimeLookupResult::NotFound => {
@@ -3286,7 +3542,8 @@ async fn hang_up_codex_realtime_call(
     if resp.status.is_success() || matches!(resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         dp.failover
             .codex_realtime_registry()
-            .remove_if_seq(&call_id, binding.registration_seq);
+            .remove_if_seq(&call_id, binding.registration_seq)
+            .await;
     }
     let raw = resp
         .body
@@ -3308,6 +3565,46 @@ async fn hang_up_codex_realtime_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_realtime_create_model_supports_json_multipart_and_query() {
+        assert_eq!(
+            extract_realtime_create_model(
+                "application/json",
+                Some("model=gpt-realtime-mini"),
+                br#"{"session":{"model":"gpt-realtime-2.1"}}"#,
+            )
+            .as_deref(),
+            Some("gpt-realtime-2.1")
+        );
+        assert_eq!(
+            extract_realtime_create_model(
+                "application/sdp",
+                Some("intent=quicksilver&model=gpt-realtime-mini"),
+                b"v=0\r\n",
+            )
+            .as_deref(),
+            Some("gpt-realtime-mini")
+        );
+        let mp = concat!(
+            "--b123\r\n",
+            "Content-Disposition: form-data; name=\"sdp\"\r\n\r\n",
+            "v=0\r\n",
+            "--b123\r\n",
+            "Content-Disposition: form-data; name=\"session\"\r\n\r\n",
+            "{\"model\":\"gpt-realtime-2.1-mini\"}\r\n",
+            "--b123--\r\n"
+        );
+        assert_eq!(
+            extract_realtime_create_model(
+                "multipart/form-data; boundary=b123",
+                None,
+                mp.as_bytes(),
+            )
+            .as_deref(),
+            Some("gpt-realtime-2.1-mini")
+        );
+    }
 
     fn wav(data_len: usize) -> Vec<u8> {
         // 16 kHz mono 16-bit PCM: byte rate 32000.

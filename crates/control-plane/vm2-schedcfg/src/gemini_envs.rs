@@ -265,6 +265,12 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             json!("oauth_imported")
         } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
             json!(format!("auth_{}", to_js_string(auth_state)))
+        } else if let Some(rem) = prop(pref_ref, "remediation_reason")
+            .and_then(Value::as_str)
+            .map(js_trim)
+            .filter(|s| !s.is_empty())
+        {
+            json!(rem)
         } else if prop(pref_ref, "schedulable") == Some(&Value::Bool(false)) {
             json!("manual_off")
         } else if auth_method == "oauth" && ctx.oauth_runtime_issue {

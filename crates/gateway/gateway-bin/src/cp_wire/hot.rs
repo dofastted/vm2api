@@ -1217,7 +1217,7 @@ mod phase3_risk_pg_tests {
         );
         assert_eq!(
             guards_body["data"]["risk_audit"]["auto_backfill_enabled"],
-            true
+            false
         );
 
         // 2. POST /api/panel/risk/dynamic-rules (create -> set_status -> delete -> clear)

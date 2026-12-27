@@ -152,6 +152,19 @@
   },
   {
    "method": "POST",
+   "path": "/v1/realtime/sd",
+   "aliases": [
+    "/realtime/sd",
+    "/v1/skydive/sessions",
+    "/skydive/sessions",
+    "/v1/skydive/usage",
+    "/skydive/usage"
+   ],
+   "group": "inference",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
    "path": "/v1/realtime/calls",
    "aliases": [
     "/realtime/calls"

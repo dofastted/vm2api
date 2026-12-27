@@ -679,7 +679,8 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         && matches!(
             dp.failover
                 .codex_realtime_registry()
-                .lookup_checked(call_id, &api_key.id),
+                .lookup_checked(call_id, &api_key.id)
+                .await,
             CodexRealtimeLookupResult::Owned(_)
         )
     {

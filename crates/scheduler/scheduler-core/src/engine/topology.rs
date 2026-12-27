@@ -977,6 +977,7 @@ impl SchedulerEngine {
             bypass_crag_license_nodes,
             cred_health_policy,
             hot_added_claude_nodes,
+            hot_added_codex_nodes,
         ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
@@ -1000,6 +1001,21 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|n| {
                         n.node_type == NodeType::ClaudeVm
+                            && n.enabled
+                            && cur.get_node(&n.node_key).is_none()
+                    })
+                    .map(|n| n.node_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hot_added_codex_nodes: Vec<NodeKey> = if had_existing_nodes {
+                merged
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_type == NodeType::CodexVm
                             && n.enabled
                             && cur.get_node(&n.node_key).is_none()
                     })
@@ -1040,6 +1056,7 @@ impl SchedulerEngine {
                 bypass_set,
                 cred_health_policy,
                 hot_added_claude_nodes,
+                hot_added_codex_nodes,
             )
         };
 
@@ -1061,6 +1078,7 @@ impl SchedulerEngine {
                 .or_insert_with(|| AtomicU64::new(now));
         }
         let _ = self.arm_new_claude_node_canaries(&hot_added_claude_nodes, now, 0);
+        let _ = self.arm_new_codex_node_canaries(&hot_added_codex_nodes, now);
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {

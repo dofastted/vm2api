@@ -2022,7 +2022,9 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
-/// The gateway routes image-model bridges through `openai.images` too. Image inputs and
+/// The gateway routes image-model bridges through `openai.images` and Skydive realtime WebRTC
+/// desktop sessions through `openai.skydive`; both remain fully functional on Codex Pro slots whose
+/// `/backend-api/codex/responses` coding model was degraded (`openai-degraded`). Image inputs and
 /// tool declarations on ordinary conversations keep their original protocol.
 pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
@@ -2031,7 +2033,9 @@ pub(crate) fn openai_degraded_blocks(
 ) -> bool {
     node.node_type == NodeType::CodexVm
         && st.openai_degraded_restricted
-        && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
+        && !req.is_some_and(|r| {
+            r.is_admin_diagnostic || r.protocol == "openai.images" || r.protocol == "openai.skydive"
+        })
 }
 
 /// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
@@ -4318,7 +4322,14 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Images are eligible without a node pin. Resource scope still limits access.
+        // 2b. Images and Skydive realtime desktop sessions are eligible without a node pin. Resource scope still limits access.
+        let mut regular_sd_req = regular_req.clone();
+        regular_sd_req.protocol = CompactString::const_new("openai.skydive");
+        regular_sd_req.model = CompactString::const_new("gpt-realtime");
+        let (adm_reg_sd, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_sd_req, &nodes, now);
+        assert_eq!(adm_reg_sd.len(), 1);
+
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
         regular_img_req.model = CompactString::const_new("gpt-image-1.5");

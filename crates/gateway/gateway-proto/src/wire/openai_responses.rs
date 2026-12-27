@@ -3097,10 +3097,44 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 if !model.is_empty() {
                     self.model = model;
                 }
+                self.ensure_preamble(out);
             }
             FlatStreamEvent::ThinkingStart { index, item_id } => {
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
-                    self.pending_reasoning_item_ids.insert(index, id);
+                    let already_active = matches!(
+                        &self.active_item,
+                        Some(ActiveResponsesItem::Reasoning { upstream_index, .. })
+                            if *upstream_index == index
+                    );
+                    if !already_active {
+                        self.ensure_preamble(out);
+                        self.close_active_item(out);
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let mut added = Map::new();
+                        added.insert(
+                            "output_index".to_owned(),
+                            Value::Number(output_index.into()),
+                        );
+                        added.insert(
+                            "item".to_owned(),
+                            json!({
+                                "type": "reasoning",
+                                "id": id,
+                                "summary": [],
+                            }),
+                        );
+                        self.emit_event(out, "response.output_item.added", added);
+                        self.active_item = Some(ActiveResponsesItem::Reasoning {
+                            upstream_index: index,
+                            output_index,
+                            item_id: id,
+                            summary_opened: false,
+                            text_buf: String::new(),
+                            encrypted_content: None,
+                            preset_summary: Vec::new(),
+                        });
+                    }
                 }
             }
             FlatStreamEvent::TextCitation { index, citation } => {

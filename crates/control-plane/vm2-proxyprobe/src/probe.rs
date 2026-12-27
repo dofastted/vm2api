@@ -45,7 +45,22 @@ use crate::tls::Trust;
 
 pub const LATENCY_SAMPLES: usize = 3;
 pub const PROBE_REMOTE_STAGGER_MS: u64 = 400;
-pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 30 * 60_000;
+/// Maximum age of cached informational Anthropic TLS probe results (6 hours; auto-tick gated by env).
+pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 6 * 3_600_000;
+
+const ANTHROPIC_AUTO_PROBE_ENV: &str = "VM2_PROXY_ANTHROPIC_AUTO_PROBE";
+
+/// Off unless the flag is `1`, `true` or `yes` (surrounding whitespace and case ignored).
+fn parse_anthropic_auto_probe_flag(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn anthropic_auto_probe_enabled() -> bool {
+    parse_anthropic_auto_probe_flag(std::env::var(ANTHROPIC_AUTO_PROBE_ENV).ok().as_deref())
+}
+
 /// Maximum age of cached exit geo metadata before automatic background refresh (6 hours).
 pub const GEO_AUTO_REFRESH_MAX_AGE_MS: i64 = 6 * 3_600_000;
 /// Cap how many stale proxies are geo-refreshed per `ProbeLoop::tick()` to avoid hammering geo APIs.
@@ -1388,12 +1403,16 @@ impl ProbeLoop {
         json!({ "ok": true, "probed": probed })
     }
 
-    /// `startScheduler` tick: health first, then informational Anthropic refresh, then spawn a
-    /// non-blocking background stale geo refresh (guarded against re-entrancy and bounded by a
-    /// per-sweep time budget) so slow geo APIs never stall `ProbeLoop::tick()`.
+    /// `startScheduler` tick: health first, optional informational Anthropic refresh (opt-in via
+    /// `VM2_PROXY_ANTHROPIC_AUTO_PROBE=1` to avoid periodic bare-TLS sweeps against Anthropic across
+    /// idle/Codex/Gemini proxies), then spawn a non-blocking background stale geo refresh (guarded
+    /// against re-entrancy and bounded by a per-sweep time budget) so slow geo APIs never stall
+    /// `ProbeLoop::tick()`.
     pub async fn tick(self: &Arc<Self>) {
         let _ = self.probe_all(true).await;
-        let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
+        if anthropic_auto_probe_enabled() {
+            let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
+        }
         self.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, GEO_AUTO_REFRESH_MAX_PER_TICK);
     }
 
@@ -2379,5 +2398,29 @@ mod geo_drift_tests {
         assert!(!lp.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 5));
         lp.state.lock().geo_sweeping = false;
         assert!(lp.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 5));
+    }
+
+    #[test]
+    fn anthropic_auto_probe_is_off_unless_explicitly_enabled() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("on"),
+            Some("11"),
+        ] {
+            assert!(!parse_anthropic_auto_probe_flag(off), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "True", "yes", "YES", " 1 ", "\ttrue\n"] {
+            assert!(parse_anthropic_auto_probe_flag(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn anthropic_auto_probe_max_age_is_six_hours() {
+        assert_eq!(ANTHROPIC_AUTO_MAX_AGE_MS, 6 * 3_600_000);
     }
 }

@@ -1884,6 +1884,7 @@ impl FailoverRunner {
             let mut hop1_state_mismatch_error: Option<&'static str> = None;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
+            let mut thinking_sig_pool_retried = false;
             let mut thinking_sig_retried = false;
             let mut advisor_result_retried = false;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
@@ -1971,6 +1972,12 @@ impl FailoverRunner {
                         stripped.thinking_signature_pool =
                             gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
                         std::borrow::Cow::Owned(stripped)
+                    }
+                    Some(cfg) if thinking_sig_pool_retried => {
+                        let mut forced = cfg.clone();
+                        forced.thinking_signature_pool.mode =
+                            gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Always;
+                        std::borrow::Cow::Owned(forced)
                     }
                     Some(cfg) => std::borrow::Cow::Borrowed(cfg),
                     None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
@@ -2791,6 +2798,18 @@ impl FailoverRunner {
                         }
                     }),
                 };
+                let upstream_headers_ms = hop_started_at.elapsed().as_millis() as i64;
+                let tap_turn_timing = (target_channel == TargetChannel::CodexOAuth)
+                    .then(|| {
+                        up_headers
+                            .get("x-tap-turn-timing")
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|s| s.len() <= 512)
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+                let ingress_pre_ms = ingress_started_at
+                    .map(|t| started_at.saturating_duration_since(t).as_millis() as i64);
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);
@@ -3211,8 +3230,43 @@ impl FailoverRunner {
                         up_status,
                         &err_text,
                     ) {
-                        thinking_sig_retried = true;
-                        continue;
+                        if !thinking_sig_pool_retried
+                            && !thinking_sig_retried
+                            && attempt_anthropic_sanitizer_cfg.thinking_signature_pool.mode
+                                == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                            && attempt_anthropic_sanitizer_cfg
+                                .should_replace_thinking_signatures(&slot_ctx)
+                            && draft.items().iter().any(|it| {
+                                matches!(
+                                    &it.block,
+                                    FlatBlock::Thinking {
+                                        signature: Some(sig),
+                                        ..
+                                    } if sig.proto == gateway_ir::VendorProto::Anthropic
+                                        && !sig.raw_signature.is_empty()
+                                )
+                            })
+                        {
+                            for it in draft.items() {
+                                if let FlatBlock::Thinking {
+                                    signature: Some(sig),
+                                    ..
+                                } = &it.block
+                                    && sig.proto == gateway_ir::VendorProto::Anthropic
+                                    && !sig.raw_signature.is_empty()
+                                {
+                                    gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                        &sig.raw_signature,
+                                    );
+                                }
+                            }
+                            thinking_sig_pool_retried = true;
+                            continue;
+                        }
+                        if !thinking_sig_retried {
+                            thinking_sig_retried = true;
+                            continue;
+                        }
                     }
 
                     // Anthropic `Advisor tool result content could not be processed` 400 (foreign /
@@ -4323,6 +4377,56 @@ impl FailoverRunner {
                             }
                             Err(err) => {
                                 cancel_state.reset_attempt_observed_billing();
+                                if let Ok(st) = StatusCode::from_u16(err.status)
+                                    && should_repair_thinking_signature(
+                                        eff_cfg.signature_repair,
+                                        draft.preserve_thinking_signatures,
+                                        target_channel,
+                                        st,
+                                        &err.message,
+                                    )
+                                {
+                                    if !thinking_sig_pool_retried
+                                        && !thinking_sig_retried
+                                        && attempt_anthropic_sanitizer_cfg
+                                            .thinking_signature_pool
+                                            .mode
+                                            == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                                        && attempt_anthropic_sanitizer_cfg
+                                            .should_replace_thinking_signatures(&slot_ctx)
+                                        && draft.items().iter().any(|it| {
+                                            matches!(
+                                                &it.block,
+                                                FlatBlock::Thinking {
+                                                    signature: Some(sig),
+                                                    ..
+                                                } if sig.proto
+                                                    == gateway_ir::VendorProto::Anthropic
+                                                    && !sig.raw_signature.is_empty()
+                                            )
+                                        })
+                                    {
+                                        for it in draft.items() {
+                                            if let FlatBlock::Thinking {
+                                                signature: Some(sig),
+                                                ..
+                                            } = &it.block
+                                                && sig.proto == gateway_ir::VendorProto::Anthropic
+                                                && !sig.raw_signature.is_empty()
+                                            {
+                                                gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                                    &sig.raw_signature,
+                                                );
+                                            }
+                                        }
+                                        thinking_sig_pool_retried = true;
+                                        continue;
+                                    }
+                                    if !thinking_sig_retried {
+                                        thinking_sig_retried = true;
+                                        continue;
+                                    }
+                                }
                                 let pending = PendingAttemptFailure::from_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -5152,6 +5256,55 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
+                            if let Ok(st) = StatusCode::from_u16(pending.canonical.status)
+                                && should_repair_thinking_signature(
+                                    eff_cfg.signature_repair,
+                                    draft.preserve_thinking_signatures,
+                                    target_channel,
+                                    st,
+                                    &pending.canonical.message,
+                                )
+                            {
+                                if !thinking_sig_pool_retried
+                                    && !thinking_sig_retried
+                                    && attempt_anthropic_sanitizer_cfg
+                                        .thinking_signature_pool
+                                        .mode
+                                        == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+                                    && attempt_anthropic_sanitizer_cfg
+                                        .should_replace_thinking_signatures(&slot_ctx)
+                                    && draft.items().iter().any(|it| {
+                                        matches!(
+                                            &it.block,
+                                            FlatBlock::Thinking {
+                                                signature: Some(sig),
+                                                ..
+                                            } if sig.proto == gateway_ir::VendorProto::Anthropic
+                                                && !sig.raw_signature.is_empty()
+                                        )
+                                    })
+                                {
+                                    for it in draft.items() {
+                                        if let FlatBlock::Thinking {
+                                            signature: Some(sig),
+                                            ..
+                                        } = &it.block
+                                            && sig.proto == gateway_ir::VendorProto::Anthropic
+                                            && !sig.raw_signature.is_empty()
+                                        {
+                                            gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+                                                &sig.raw_signature,
+                                            );
+                                        }
+                                    }
+                                    thinking_sig_pool_retried = true;
+                                    continue;
+                                }
+                                if !thinking_sig_retried {
+                                    thinking_sig_retried = true;
+                                    continue;
+                                }
+                            }
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
@@ -5365,6 +5518,10 @@ impl FailoverRunner {
                         resp_headers.insert(
                             HeaderName::from_static("cache-control"),
                             HeaderValue::from_static("no-cache"),
+                        );
+                        resp_headers.insert(
+                            HeaderName::from_static("x-accel-buffering"),
+                            HeaderValue::from_static("no"),
                         );
 
                         let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
@@ -5884,6 +6041,9 @@ impl FailoverRunner {
                         );
                     }
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                    let generic_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
+                    let pre_commit_ms =
+                        generic_hop_first_byte_ms.saturating_sub(upstream_headers_ms);
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");
                         m.ttft_ms = Some(generic_first_byte_ms);
@@ -5927,6 +6087,12 @@ impl FailoverRunner {
                         HeaderName::from_static("cache-control"),
                         HeaderValue::from_static("no-cache"),
                     );
+                    if resp_content_type.starts_with("text/event-stream") {
+                        resp_headers.insert(
+                            HeaderName::from_static("x-accel-buffering"),
+                            HeaderValue::from_static("no"),
+                        );
+                    }
                     if target_channel == TargetChannel::GeminiCrag
                         && !is_gemini_compact
                         && decoder
@@ -5962,22 +6128,17 @@ impl FailoverRunner {
                         && !is_gemini_compact
                         && !is_ephemeral_probe
                         && stream_base_gemini_conv_id.is_some();
-                    let (base_dirs, base_items, base_tools, base_custom_call_ids) = if record_prev {
+                    let need_history_flat = record_prev || record_gemini_lineage;
+                    let shared_flat_for_history =
+                        need_history_flat.then(|| Arc::clone(&shared_flat));
+                    let (base_dirs, base_tools, base_custom_call_ids) = if record_prev {
                         (
                             response_history_directives(&shared_flat),
-                            shared_flat.items.clone(),
                             shared_flat.tools.clone(),
                             shared_flat.passthrough.custom_tool_call_ids.clone(),
                         )
-                    } else if record_gemini_lineage {
-                        (
-                            Vec::new(),
-                            shared_flat.items.clone(),
-                            Vec::new(),
-                            BTreeSet::new(),
-                        )
                     } else {
-                        (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
+                        (Vec::new(), Vec::new(), BTreeSet::new())
                     };
                     let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                     let log_sink = Arc::clone(self.log_sink());
@@ -6091,6 +6252,11 @@ impl FailoverRunner {
                             queue_wait_ms_val,
                             scheduling_ms_val,
                             generic_first_byte_ms,
+                            generic_hop_first_byte_ms,
+                            ingress_pre_ms,
+                            upstream_headers_ms,
+                            pre_commit_ms,
+                            tap_turn_timing,
                             client_session_clone,
                             scheduler_session_clone,
                             outbound_session_clone,
@@ -6126,7 +6292,7 @@ impl FailoverRunner {
                             framer,
                             utf8_rem,
                             pending_read,
-                            base_items,
+                            shared_flat_for_history,
                             base_custom_call_ids,
                             stream_custom_tool_names,
                             stream_namespaced_tools,
