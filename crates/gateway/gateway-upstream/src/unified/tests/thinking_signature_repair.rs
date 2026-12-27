@@ -1698,7 +1698,7 @@ fn wire_has_enabled_thinking(body: &str) -> bool {
         .is_some_and(|t| matches!(t, "enabled" | "adaptive"))
 }
 
-fn build_single_anthropic_runner(
+pub(super) fn build_single_anthropic_runner(
     base_url: &str,
     api_key: Option<&str>,
     routing: Value,
@@ -1764,7 +1764,7 @@ fn build_single_anthropic_runner(
     )
 }
 
-async fn exec_anthropic_json_or_sse(
+pub(super) async fn exec_anthropic_json_or_sse(
     runner: &FailoverRunner,
     req_id: &str,
     body: Value,

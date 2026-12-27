@@ -49,6 +49,11 @@ pub trait SlotSchedRuntime: Send + Sync {
         let _ = clear_ban;
         self.unrest_node(vm_id).await;
     }
+    /// A person enabled this slot or lifted its ban: automatic stops made before now are undone
+    /// and only newer evidence may stop it again.
+    async fn manual_enabled(&self, vm_id: &str) {
+        let _ = vm_id;
+    }
     /// `poolScheduler.notifyCapacity(key)`.
     fn notify_capacity(&self, key: &str);
     /// `waitForSlotDrain(poolScheduler, ids)` → `(drained, inflight)`.
@@ -244,6 +249,9 @@ pub async fn schedulable(
                 r.lifecycle_event("record_event", auto_close_event(&saved, &id2, p, "schedule_reopened", &actor));
             }
             if let Some(r) = rt.as_ref() {
+                if on {
+                    r.manual_enabled(&id2).await;
+                }
                 if on && healthy {
                     if !is_codex {
                         r.unrest_node_with_options(&id2, clear_ban).await;
@@ -766,6 +774,9 @@ pub async fn clear_cooldown_for_vm(
     };
     if !codex && let Some(r) = rt {
         r.unrest_node_with_options(id, clear_ban).await;
+    }
+    if clear_ban && let Some(r) = rt {
+        r.manual_enabled(id).await;
     }
     Ok((refreshed, counts))
 }

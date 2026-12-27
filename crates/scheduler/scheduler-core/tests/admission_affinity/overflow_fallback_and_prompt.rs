@@ -143,7 +143,9 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
                 id: CompactString::const_new("pool_1"),
                 // Build squeeze intentionally onto bound session's node; test overflow spill mechanics only.
                 unbound_idle_first_window_seconds: 0,
-                // D2 default: SpillImmediately + session_busy_wait_ms = 0
+                // D2: SpillImmediately + session_busy_wait_ms = 0
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                session_busy_wait_ms: 0,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),

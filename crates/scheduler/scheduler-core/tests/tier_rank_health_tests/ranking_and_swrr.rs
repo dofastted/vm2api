@@ -2089,3 +2089,141 @@ pub(super) async fn explain_reports_probe_budget_used() {
     assert_eq!(ok.explain.probe_budget_used, 1);
     release_ok(&eng, &ok.lease_id);
 }
+
+/// Regression: hot-adding a fresh Claude account into a Balanced pool where existing accounts
+/// already hold idle sticky seats and negative sticky-compensated SWRR credits must not funnel
+/// consecutive fresh sessions onto the newcomer.
+pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats()
+ {
+    let clock = Arc::new(scheduler_core::clock::ManualClock::new(10_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+    let make_pool = |ids: &[&str]| PoolConfig {
+        id: CompactString::const_new("p_hot_add"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        queue_wait_ms: 0,
+        members: ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                member(
+                    &format!("claude_vm:{id}"),
+                    id,
+                    MemberRole::Active,
+                    (i + 1) as i32,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![make_pool(&["a1", "a2"])],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 5, 10, 4, 8),
+                node_cfg("claude_vm:a2", "a2", 5, 10, 4, 8),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Establish sticky sessions on both existing accounts and run several sticky turns so both
+    // accumulate idle occupied_seats (> 0) and negative SWRR credits via sticky compensation.
+    let s1 = eng
+        .acquire(req("init-1", "p_hot_add", "claude-sonnet-4", "sess-old-1"))
+        .await
+        .unwrap();
+    release_ok(&eng, &s1.lease_id);
+    let s2 = eng
+        .acquire(req("init-2", "p_hot_add", "claude-sonnet-4", "sess-old-2"))
+        .await
+        .unwrap();
+    release_ok(&eng, &s2.lease_id);
+    assert_ne!(s1.selected_node.node_key, s2.selected_node.node_key);
+
+    for turn in 0..6 {
+        let r1 = eng
+            .acquire(req(
+                &format!("stick-1-{turn}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                "sess-old-1",
+            ))
+            .await
+            .unwrap();
+        release_ok(&eng, &r1.lease_id);
+        let r2 = eng
+            .acquire(req(
+                &format!("stick-2-{turn}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                "sess-old-2",
+            ))
+            .await
+            .unwrap();
+        release_ok(&eng, &r2.lease_id);
+    }
+
+    // Hot-add fresh account `a3` (0 occupied_seats, no SWRR history).
+    let sync = eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![make_pool(&["a1", "a2", "a3"])],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 5, 10, 4, 8),
+                node_cfg("claude_vm:a2", "a2", 5, 10, 4, 8),
+                node_cfg("claude_vm:a3", "a3", 5, 10, 4, 8),
+            ],
+            ..Default::default()
+        },
+    });
+    assert!(sync.applied);
+
+    // Dispatch 9 brand-new sessions sequentially (in_flight == 0 between requests).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut picks = Vec::new();
+    for i in 0..9 {
+        let r = eng
+            .acquire(req(
+                &format!("fresh-{i}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                &format!("sess-fresh-{i}"),
+            ))
+            .await
+            .unwrap();
+        let nk = r.selected_node.node_key.to_string();
+        picks.push(nk.clone());
+        *counts.entry(nk).or_insert(0) += 1;
+        release_ok(&eng, &r.lease_id);
+    }
+
+    // Newcomer `a3` must NOT monopolize the opening burst, and all 3 equal-weight peers must
+    // receive an even 3/3/3 share of fresh sessions.
+    assert!(
+        !(picks[0] == "claude_vm:a3" && picks[1] == "claude_vm:a3"),
+        "fresh account should not receive back-to-back opening picks: {picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a1").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a2").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a3").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
+}

@@ -52,4 +52,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 vm2-catalog.workspace = true
+vm2-jscompat.workspace = true
+vm2-risk.workspace = true
 vm2-sched-helpers.workspace = true

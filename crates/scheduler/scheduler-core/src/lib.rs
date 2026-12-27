@@ -15,13 +15,16 @@ pub mod lease;
 pub mod node_state;
 pub mod pool_queue;
 pub mod quality_stats;
+pub mod risk_guards;
 pub mod session_gate;
 pub mod snapshot;
 pub mod tier_rank;
 pub mod transient_ban;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use engine::{EngineOptions, ExistingNodeAugment, SchedulerEngine};
+pub use engine::{
+    EngineOptions, ExistingNodeAugment, SchedulerEngine, SubnetCascadeConfig, SubnetCascadeOutcome,
+};
 pub use session_gate::{GateHoldGuard, GateToken, SessionGateTable};
 
 use std::time::{SystemTime, UNIX_EPOCH};

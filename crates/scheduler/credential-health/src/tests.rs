@@ -793,10 +793,12 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         2,
         json!({"http_status":401,"error_code":"oauth_refresh_failed"}),
     );
-    assert!(matches!(
+    assert_eq!(
         verdict(&local_failure, 2).findings[0].recovery,
-        Recovery::Probe { .. }
-    ));
+        Recovery::Probe {
+            next_probe_at_ms: 2 + 300_000
+        }
+    );
     let revoked = step(
         valid.clone(),
         Source::Refresh,
@@ -832,7 +834,7 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         verdict(&restored, 5).gemini.unwrap().status,
         "reauth_required"
     );
-    // These codes label any 401, so on their own they keep the 60s retry.
+    // These codes label any 401, so on their own they keep the 300s retry.
     for code in ["gemini_oauth_required", "gemini_auth_failed"] {
         let held = step(
             valid.clone(),
@@ -842,7 +844,7 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         );
         let g = verdict(&held, 4).gemini.expect("gemini projection");
         assert_eq!(g.status, "restricted", "{code}");
-        assert_eq!(g.next_probe_at_ms, Some(60_004), "{code}");
+        assert_eq!(g.next_probe_at_ms, Some(300_004), "{code}");
     }
     let refresh_reauth = step(
         valid,
@@ -1018,4 +1020,717 @@ fn clear_recoverable_clears_transient_and_keeps_ban_unless_requested() {
         verdict(&c_clear.state, 2_000).credential,
         CredentialState::Valid
     );
+}
+
+#[test]
+fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
+    let channel = Channel::GeminiHost;
+    let run = |state, source, at, raw| {
+        let obs = gemini::observe(
+            Origin {
+                channel,
+                source,
+                observed_at_ms: at,
+            },
+            &serde_json::from_value(raw).unwrap(),
+        );
+        apply(state, obs, at).state
+    };
+    let valid = run(
+        HealthState::new(channel),
+        Source::ModelTest,
+        1_000,
+        json!({"http_status": 200, "model": "gemini-2.5-pro"}),
+    );
+
+    // 1. A-class: TOS_VIOLATION / gemini_account_suspended -> AccountBanned (persisted, no 1h Overloaded loop)
+    for (source, raw) in [
+        (
+            Source::ModelTest,
+            json!({"http_status": 403, "upstream_reason": "TOS_VIOLATION", "model": "gemini-2.5-pro"}),
+        ),
+        (
+            Source::Inference,
+            json!({"http_status": 403, "error_code": "gemini_account_suspended"}),
+        ),
+        (
+            Source::ModelTest,
+            json!({"http_status": 403, "upstream_reason": "ACCOUNT_SUSPENDED", "model": "gemini-2.5-pro"}),
+        ),
+    ] {
+        let st = run(valid.clone(), source, 2_000, raw);
+        let v = verdict(&st, 2_000);
+        assert_eq!(v.credential, CredentialState::Banned);
+        assert!(v.quarantined);
+        assert_eq!(v.schedulability, Schedulability::Blocked);
+        assert_eq!(v.capacity, vec![CapacityState::Ok]);
+        let gh = v.gemini.unwrap();
+        assert_eq!(gh.status, "account_banned");
+        assert_eq!(gh.next_probe_at_ms, None);
+        let slots = export_long_lived_slots(&st, 2_000);
+        assert!(slots.iter().any(|s| s.code == AccountBanned));
+        let restored = hydrate_from_persisted(channel, &slots, 3_000);
+        assert_eq!(
+            verdict(&restored, 3_000).credential,
+            CredentialState::Banned
+        );
+    }
+
+    // 2. B-class: definitive reauth markers (401) -> Reauth / NeedsUserAction (persisted)
+    for (source, raw) in [
+        (
+            Source::ModelTest,
+            json!({"http_status": 401, "error_code": "gemini_auth_failed", "upstream_reason": "oauth_reauth_required", "model": "gemini-2.5-pro"}),
+        ),
+        (
+            Source::Inference,
+            json!({"http_status": 401, "error_code": "gemini_auth_failed"}),
+        ),
+        (
+            Source::Inference,
+            json!({"http_status": 403, "error_code": "crag_license_denied"}),
+        ),
+        (
+            Source::Inference,
+            json!({"http_status": 401, "error_code": "invalid_grant"}),
+        ),
+    ] {
+        let st = run(valid.clone(), source, 2_000, raw);
+        let v = verdict(&st, 2_000);
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+        assert!(v.quarantined);
+        assert_eq!(v.capacity, vec![CapacityState::Ok]);
+        let gh = v.gemini.unwrap();
+        assert_eq!(gh.status, "reauth_required");
+        assert_eq!(gh.next_probe_at_ms, None);
+        let slots = export_long_lived_slots(&st, 2_000);
+        assert!(slots.iter().any(|s| s.code == Reauth));
+        let restored = hydrate_from_persisted(channel, &slots, 3_000);
+        assert_eq!(
+            verdict(&restored, 3_000).credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+    }
+
+    // 3. Google can lift these without a new login: a failed model test is repeated an hour
+    //    later, a business request changes nothing, and nothing quarantines the account.
+    for (raw, reason, code) in [
+        (
+            json!({"http_status": 403, "error_code": "permission_denied", "upstream_reason": "VALIDATION_REQUIRED"}),
+            "VALIDATION_REQUIRED",
+            VerifyAccount,
+        ),
+        (
+            json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_REGION"}),
+            "UNSUPPORTED_REGION",
+            LocationUnsupported,
+        ),
+        (
+            json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_CLIENT"}),
+            "UNSUPPORTED_CLIENT",
+            ClientUnsupported,
+        ),
+        (
+            json!({"http_status": 403, "error_code": "gemini_account_ineligible"}),
+            "gemini_account_ineligible",
+            AccountIneligible,
+        ),
+    ] {
+        // More failures than the 403 strike limit.
+        let mut st = valid.clone();
+        for at in 2_000..2_004 {
+            st = run(st, Source::Inference, at, raw.clone());
+        }
+        assert_eq!(st, valid, "{reason}");
+
+        for at in 2_000..2_004 {
+            st = run(st, Source::ModelTest, at, raw.clone());
+        }
+        let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&st, 2_003), 3_000);
+        for st in [st, restored] {
+            let v = verdict(&st, 3_000);
+            assert!(!v.quarantined, "{reason}");
+            assert_eq!(v.credential, CredentialState::Valid, "{reason}");
+            assert_eq!(v.schedulability, Schedulability::Blocked, "{reason}");
+            let gh = v.gemini.unwrap();
+            assert_eq!(gh.status, "restricted");
+            assert_eq!(gh.reason.as_deref(), Some(reason));
+            assert_eq!(gh.next_probe_at_ms, Some(2_003 + 3_600_000), "{reason}");
+            let ok = run(st, Source::ModelTest, 9_000, json!({"http_status": 200}));
+            assert_eq!(verdict(&ok, 9_000).gemini.unwrap().status, "available");
+        }
+
+        // A quarantine an earlier build saved is dropped: the account is tested again.
+        let mut old = export_long_lived_slots(&valid, 1_000);
+        old[0].code = code;
+        let g = verdict(&hydrate_from_persisted(channel, &old, 3_000), 3_000)
+            .gemini
+            .unwrap();
+        assert_eq!((g.status, g.next_probe_at_ms), ("initializing", None));
+    }
+}
+
+#[test]
+fn consecutive_non_edge_upstream_403_escalates_on_third_hit_and_resets_on_success() {
+    // Test Claude, GeminiNative, and GeminiHost
+    for channel in [
+        Channel::ClaudeNode,
+        Channel::GeminiNative,
+        Channel::GeminiHost,
+    ] {
+        let mut st = if channel == Channel::GeminiHost {
+            apply(
+                HealthState::new(channel),
+                gemini::observe(
+                    Origin {
+                        channel,
+                        source: Source::ModelTest,
+                        observed_at_ms: 100,
+                    },
+                    &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                        .unwrap(),
+                ),
+                100,
+            )
+            .state
+        } else {
+            HealthState::new(channel)
+        };
+
+        let obs_403 = |at: u64, edge: bool, code: &str| {
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some(code.into()),
+                html_or_edge_403: edge,
+                ..Default::default()
+            };
+            match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            }
+        };
+
+        let obs_ok = |at: u64| Observation {
+            channel,
+            source: Source::Inference,
+            observed_at_ms: at,
+            signals: vec![Signal::account(InferenceSucceeded)],
+        };
+
+        // Edge 403 must never count toward 403 strikes
+        for i in 0..4u64 {
+            let at = 1_000 + i * 1_000;
+            st = apply(st, obs_403(at, true, "upstream_403"), at).state;
+            assert!(
+                !verdict(&st, at).quarantined,
+                "channel={channel:?} edge={i}"
+            );
+        }
+
+        // 2 consecutive non-edge 403 hits -> NOT quarantined
+        st = apply(st, obs_403(10_000, false, "upstream_403"), 10_000).state;
+        assert!(
+            !verdict(&st, 10_000).quarantined,
+            "channel={channel:?} hit 1"
+        );
+        st = apply(st, obs_403(20_000, false, "permission_denied"), 20_000).state;
+        assert!(
+            !verdict(&st, 20_000).quarantined,
+            "channel={channel:?} hit 2"
+        );
+
+        // InferenceSucceeded resets the counter
+        st = apply(st, obs_ok(25_000), 25_000).state;
+        assert!(!verdict(&st, 25_000).quarantined);
+
+        // Next 2 hits after reset -> still NOT quarantined
+        st = apply(st, obs_403(30_000, false, "upstream_403"), 30_000).state;
+        st = apply(st, obs_403(40_000, false, "upstream_403"), 40_000).state;
+        assert!(
+            !verdict(&st, 40_000).quarantined,
+            "channel={channel:?} post-reset hit 2"
+        );
+
+        // 3rd hit OUTSIDE 10-minute window (from hit 1 at 30_000) prunes hit 1 -> still 2 hits, no quarantine
+        let outside = 30_000 + CONSECUTIVE_403_STRIKE_WINDOW_MS + 1;
+        st = apply(st, obs_403(outside, false, "upstream_403"), outside).state;
+        assert!(
+            !verdict(&st, outside).quarantined,
+            "channel={channel:?} pruned hit outside 10m"
+        );
+
+        // 3rd hit WITHIN 10-minute window -> escalates to NeedsUserAction (Reauth), quarantined & persisted!
+        let escalate_at = outside + 1_000;
+        st = apply(st, obs_403(escalate_at, false, "upstream_403"), escalate_at).state;
+        let v = verdict(&st, escalate_at);
+        assert!(
+            v.quarantined,
+            "channel={channel:?} must quarantine on 3rd hit"
+        );
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+        let slots = export_long_lived_slots(&st, escalate_at);
+        assert!(
+            slots.iter().any(|s| s.code == Reauth),
+            "channel={channel:?} escalated Reauth must be persisted"
+        );
+    }
+}
+
+#[test]
+fn upstream_403_empty_never_triggers_three_strike_reauth() {
+    for channel in [
+        Channel::ClaudeNode,
+        Channel::GeminiNative,
+        Channel::GeminiHost,
+    ] {
+        let mut st = if channel == Channel::GeminiHost {
+            apply(
+                HealthState::new(channel),
+                gemini::observe(
+                    Origin {
+                        channel,
+                        source: Source::ModelTest,
+                        observed_at_ms: 100,
+                    },
+                    &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                        .unwrap(),
+                ),
+                100,
+            )
+            .state
+        } else {
+            HealthState::new(channel)
+        };
+
+        for i in 0..5u64 {
+            let at = 1_000 + i * 1_000;
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("upstream_403_empty".into()),
+                ..Default::default()
+            };
+            let obs = match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            };
+            st = apply(st, obs, at).state;
+            assert!(
+                !verdict(&st, at).quarantined,
+                "channel={channel:?} upstream_403_empty hit {i} must never quarantine"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_host_manual_unban_and_clear_recoverable_unquarantine() {
+    let channel = Channel::GeminiHost;
+    let valid = apply(
+        HealthState::new(channel),
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::ModelTest,
+                observed_at_ms: 100,
+            },
+            &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                .unwrap(),
+        ),
+        100,
+    )
+    .state;
+
+    // 1. AccountBanned cleared by manual_unban
+    let banned = apply(
+        valid.clone(),
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: 1_000,
+            },
+            &serde_json::from_value(json!({
+                "http_status": 403,
+                "upstream_reason": "TOS_VIOLATION"
+            }))
+            .unwrap(),
+        ),
+        1_000,
+    )
+    .state;
+    assert_eq!(verdict(&banned, 1_000).credential, CredentialState::Banned);
+
+    let unbanned = manual_unban(banned.clone(), 2_000, 2_000);
+    assert!(!unbanned.events.is_empty());
+    let v = verdict(&unbanned.state, 2_000);
+    assert_eq!(v.credential, CredentialState::Valid);
+    assert!(!v.quarantined);
+    assert_eq!(v.gemini.unwrap().status, "available");
+
+    // 2. clear_recoverable(clear_ban=false) keeps AccountBanned, clear_ban=true clears it
+    let kept = clear_recoverable(banned.clone(), false, 2_000, 2_000);
+    assert_eq!(
+        verdict(&kept.state, 2_000).credential,
+        CredentialState::Banned
+    );
+    let cleared = clear_recoverable(banned, true, 2_000, 2_000);
+    assert!(!cleared.events.is_empty());
+    let v2 = verdict(&cleared.state, 2_000);
+    assert_eq!(v2.credential, CredentialState::Valid);
+    assert!(!v2.quarantined);
+    assert_eq!(v2.gemini.unwrap().status, "available");
+}
+
+#[test]
+fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
+    let channel = Channel::GeminiHost;
+    let valid = apply(
+        HealthState::new(channel),
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::ModelTest,
+                observed_at_ms: 100,
+            },
+            &serde_json::from_value(json!({"http_status": 200, "model": "gemini-2.5-pro"}))
+                .unwrap(),
+        ),
+        100,
+    )
+    .state;
+
+    // 1. BanSuspected accepted on GeminiHost Inference
+    let suspected = apply(
+        valid.clone(),
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: 1_000,
+            },
+            &serde_json::from_value(json!({
+                "http_status": 403,
+                "error_code": "ban_suspected"
+            }))
+            .unwrap(),
+        ),
+        1_000,
+    )
+    .state;
+    let v_susp = verdict(&suspected, 1_000);
+    let until_ms = match v_susp.credential {
+        CredentialState::SuspectedBan { until_ms, .. } => until_ms,
+        other => panic!("expected SuspectedBan, got {other:?}"),
+    };
+    let g_susp = v_susp.gemini.as_ref().expect("gemini view");
+    assert_eq!(g_susp.status, "ban_suspected");
+    assert_eq!(g_susp.next_probe_at_ms, Some(until_ms));
+
+    // 2. A recovery test Google rejects for a pending verification waits an hour, not one tick.
+    let verify = apply(
+        suspected,
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::ModelTest,
+                observed_at_ms: until_ms,
+            },
+            &serde_json::from_value(json!({
+                "http_status": 403,
+                "upstream_reason": "VALIDATION_REQUIRED"
+            }))
+            .unwrap(),
+        ),
+        until_ms,
+    )
+    .state;
+    assert_eq!(
+        verdict(&verify, until_ms).gemini.unwrap().next_probe_at_ms,
+        Some(until_ms + 3_600_000)
+    );
+
+    // 3. ModelTest non-edge 403 accumulates 3 strikes -> Reauth (not Overloaded on strike 1)
+    let mut st = valid;
+    for i in 0..2u64 {
+        let at = 2_000 + i * 1_000;
+        st = apply(
+            st,
+            gemini::observe(
+                Origin {
+                    channel,
+                    source: Source::ModelTest,
+                    observed_at_ms: at,
+                },
+                &serde_json::from_value(json!({
+                    "http_status": 403,
+                    "upstream_reason": "PERMISSION_DENIED",
+                    "model": "gemini-2.5-pro"
+                }))
+                .unwrap(),
+            ),
+            at,
+        )
+        .state;
+        let v = verdict(&st, at);
+        assert!(
+            !v.quarantined,
+            "ModelTest strike {i} must not quarantine yet"
+        );
+        assert_eq!(v.credential, CredentialState::Valid);
+    }
+    st = apply(
+        st,
+        gemini::observe(
+            Origin {
+                channel,
+                source: Source::ModelTest,
+                observed_at_ms: 4_000,
+            },
+            &serde_json::from_value(json!({
+                "http_status": 403,
+                "upstream_reason": "PERMISSION_DENIED",
+                "model": "gemini-2.5-pro"
+            }))
+            .unwrap(),
+        ),
+        4_000,
+    )
+    .state;
+    let v = verdict(&st, 4_000);
+    assert!(v.quarantined);
+    assert_eq!(
+        v.credential,
+        CredentialState::NeedsUserAction {
+            action: UserAction::Reauth
+        }
+    );
+}
+
+#[test]
+fn auth_403_strikes_preserved_across_capacity_and_path_signals() {
+    for channel in [Channel::ClaudeNode, Channel::GeminiNative] {
+        let mut st = HealthState::new(channel);
+        let obs_403 = |at: u64| {
+            let origin = Origin {
+                channel,
+                source: Source::Inference,
+                observed_at_ms: at,
+            };
+            let http = adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("upstream_403".into()),
+                ..Default::default()
+            };
+            match channel.platform() {
+                Platform::Claude => claude::observe(
+                    origin,
+                    &claude::Evidence {
+                        http,
+                        quota_headers: vec![],
+                    },
+                ),
+                Platform::Gemini => gemini::observe(
+                    origin,
+                    &gemini::Evidence {
+                        http,
+                        model: None,
+                        eligibility: None,
+                        upstream_reason: None,
+                        validation_url: None,
+                        appeal_url: None,
+                    },
+                ),
+                Platform::Codex => unreachable!(),
+            }
+        };
+
+        // 2 non-edge 403 strikes
+        st = apply(st, obs_403(1_000), 1_000).state;
+        st = apply(st, obs_403(2_000), 2_000).state;
+        assert!(!verdict(&st, 2_000).quarantined);
+
+        // Interleaved Axis::Capacity (429, 529) and Axis::Path (Timeout, Transport) must NOT clear strikes
+        for (idx, sig) in [
+            Signal::scoped(RateLimited, Scope::Account, Some(5_000)),
+            Signal::scoped(Overloaded, Scope::Account, Some(6_000)),
+            Signal::account(Timeout),
+            Signal::account(Transport),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 3_000 + idx as u64 * 100;
+            st = apply(
+                st,
+                Observation {
+                    channel,
+                    source: Source::Inference,
+                    observed_at_ms: at,
+                    signals: vec![sig],
+                },
+                at,
+            )
+            .state;
+        }
+
+        // 3rd non-edge 403 must still escalate to Reauth!
+        st = apply(st, obs_403(4_000), 4_000).state;
+        let v = verdict(&st, 4_000);
+        assert!(
+            v.quarantined,
+            "channel={channel:?} 3rd 403 after 429/529/timeout must still escalate"
+        );
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::Reauth
+            }
+        );
+    }
+}
+
+#[test]
+fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() {
+    // 1. Explicit `account_on_hold` error_code on 400/401/403 -> immediate AccountBanned.
+    for status in [400u16, 401, 403] {
+        let st = HealthState::new(Channel::ClaudeNode);
+        let obs = claude::observe(
+            Origin {
+                channel: Channel::ClaudeNode,
+                source: Source::Inference,
+                observed_at_ms: 1_000,
+            },
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(status),
+                    error_code: Some("account_on_hold".into()),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        let next = apply(st, obs, 1_000).state;
+        let v = verdict(&next, 1_000);
+        assert!(
+            v.quarantined,
+            "status={status} account_on_hold must quarantine"
+        );
+        assert_eq!(v.credential, CredentialState::Banned);
+    }
+
+    // 2. Prose-only "account is on hold" in message on 403 -> immediate AccountBanned.
+    let st_msg = HealthState::new(Channel::ClaudeNode);
+    let obs_msg = claude::observe(
+        Origin {
+            channel: Channel::ClaudeNode,
+            source: Source::Inference,
+            observed_at_ms: 2_000,
+        },
+        &claude::Evidence {
+            http: adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("permission_error".into()),
+                message: Some("Your account is on hold due to a policy review.".into()),
+                ..Default::default()
+            },
+            quota_headers: vec![],
+        },
+    );
+    let next_msg = apply(st_msg, obs_msg, 2_000).state;
+    assert_eq!(
+        verdict(&next_msg, 2_000).credential,
+        CredentialState::Banned
+    );
+
+    // 3. Non-edge 403 with `forbidden` / `access_denied` escalates on 3rd strike.
+    let mut st_403 = HealthState::new(Channel::ClaudeNode);
+    for (i, code) in ["forbidden", "access_denied", "forbidden"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 10_000 + (i as u64) * 1_000;
+        let obs = claude::observe(
+            Origin {
+                channel: Channel::ClaudeNode,
+                source: Source::Inference,
+                observed_at_ms: at,
+            },
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(403),
+                    error_code: Some(code.into()),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        st_403 = apply(st_403, obs, at).state;
+        if i < 2 {
+            assert!(!verdict(&st_403, at).quarantined);
+        } else {
+            assert!(verdict(&st_403, at).quarantined);
+            assert_eq!(
+                verdict(&st_403, at).credential,
+                CredentialState::NeedsUserAction {
+                    action: UserAction::Reauth
+                }
+            );
+        }
+    }
 }

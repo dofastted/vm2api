@@ -1797,6 +1797,14 @@ fn id_list(items: &[JsValue]) -> Vec<String> {
 pub fn pool_config_of(config: &JsObject) -> PoolConfig {
     PoolConfig {
         bind_limit: config.get("bind_limit").cloned().unwrap_or(JsValue::Null),
+        bind_limit_codex: config
+            .get("bind_limit_codex")
+            .cloned()
+            .unwrap_or(JsValue::Null),
+        bind_limit_gemini: config
+            .get("bind_limit_gemini")
+            .cloned()
+            .unwrap_or(JsValue::Null),
         ipv6_enabled: config.get("ipv6_enabled") == Some(&JsValue::Bool(true)),
         degraded_pool_ids: degraded_pool_ids_of(config),
     }

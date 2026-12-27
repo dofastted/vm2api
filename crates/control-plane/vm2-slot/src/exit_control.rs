@@ -35,11 +35,11 @@
 use std::collections::BTreeMap;
 
 use crate::exit::{
-    ExitChange, ExitDecision, ExitError, ExitPurpose, apply_bind_vm_proxy,
+    BindPlatform, ExitChange, ExitDecision, ExitError, ExitPurpose, apply_bind_vm_proxy,
     assert_exit_change_allowed, bound_proxy_id, bound_vm_ids_of,
 };
 use crate::jscompat_local::json::{JsObject, JsValue};
-use crate::kind::str_or_empty;
+use crate::kind::{VmKind, normalize_vm_kind, str_or_empty, trimmed};
 use crate::naming::has_bound_exit;
 use crate::proxy_pool::{ApplyOpts, Cascade, ImportResult, Pool, PoolError, ProbeResult};
 use crate::schedule_state::{
@@ -171,6 +171,24 @@ pub struct ExitController<S: SlotRecords> {
 fn endpoint_of(proxy: Option<&JsValue>) -> Option<String> {
     let p = proxy.filter(|p| has_bound_exit(Some(p)))?;
     Some(socks_proxy_url(Some(p), "socks5h").unwrap_or_default())
+}
+
+/// Infer the binding platform of a slot record for per-platform bind-limit enforcement.
+pub fn slot_bind_platform(vm: &JsObject) -> BindPlatform {
+    let v = JsValue::Object(vm.clone());
+    for key in ["platform", "family", "kind", "credential_kind", "node_type"] {
+        let label = trimmed(v.get(key)).to_ascii_lowercase();
+        if matches!(
+            label.as_str(),
+            "gemini" | "gemini_env" | "google" | "google_ai"
+        ) {
+            return BindPlatform::Gemini;
+        }
+    }
+    match normalize_vm_kind(&v) {
+        VmKind::Codex => BindPlatform::Codex,
+        VmKind::Claude => BindPlatform::Claude,
+    }
 }
 
 impl<S: SlotRecords> ExitController<S> {
@@ -330,11 +348,14 @@ impl<S: SlotRecords> ExitController<S> {
         if has_bound_exit(vm.get("proxy")) {
             return Err(ControlError::Pool("proxy_already_bound".into()));
         }
+        let plat = slot_bind_platform(&vm);
         let rows_before = self.pool.pool.rows.clone();
         let row = self
             .pool
             .pool
-            .bind(proxy_id, vm_id, false)
+            .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
+                self.slots.get(id).map(|v| slot_bind_platform(&v))
+            })
             .map_err(|e| ControlError::Pool(e.to_string()))?;
         let mut next = vm.clone();
         apply_bind_vm_proxy(&mut next, Some(&with_auth(&row)));
@@ -512,10 +533,16 @@ impl<S: SlotRecords> ExitController<S> {
         vm_id: &str,
         actor: &str,
     ) -> Result<ExplicitOutcome, ControlError> {
-        if self.slots.get(vm_id).is_none() {
+        let Some(vm) = self.slots.get(vm_id) else {
             return Err(ControlError::VmNotFound);
-        }
-        let row = self.pool.pool.bind(proxy_id, vm_id, false)?;
+        };
+        let plat = slot_bind_platform(&vm);
+        let row =
+            self.pool
+                .pool
+                .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
+                    self.slots.get(id).map(|v| slot_bind_platform(&v))
+                })?;
         let audit = self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_bind", actor)?;
         let id = str_or_empty(row.get("id"));
         Ok(ExplicitOutcome {
@@ -561,13 +588,35 @@ impl<S: SlotRecords> ExitController<S> {
         vm_id: &str,
         actor: &str,
     ) -> Result<ExplicitOutcome, ControlError> {
-        if self.slots.get(vm_id).is_none() {
+        let empty = std::collections::HashSet::new();
+        self.explicit_allocate_with_filter(vm_id, actor, &empty, false)
+    }
+
+    /// `POST /vms/:id/allocate-proxy` enforcing same-pool `/24` exclusivity and optional
+    /// zero-inject datacenter ISP exclusion.
+    pub fn explicit_allocate_with_filter(
+        &mut self,
+        vm_id: &str,
+        actor: &str,
+        forbidden_subnets: &std::collections::HashSet<String>,
+        forbid_datacenter: bool,
+    ) -> Result<ExplicitOutcome, ControlError> {
+        let Some(vm) = self.slots.get(vm_id) else {
             return Err(ControlError::VmNotFound);
-        }
+        };
+        let plat = slot_bind_platform(&vm);
         let row = self
             .pool
             .pool
-            .allocate_for_vm(vm_id, None, false)
+            .allocate_for_vm_with_filter_and_platform(
+                vm_id,
+                None,
+                false,
+                forbidden_subnets,
+                forbid_datacenter,
+                Some(plat),
+                |id| self.slots.get(id).map(|v| slot_bind_platform(&v)),
+            )
             .ok_or_else(|| ControlError::Pool("no_free_proxy".into()))?;
         let audit =
             self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_allocate", actor)?;
@@ -630,7 +679,13 @@ impl<S: SlotRecords> ExitController<S> {
         let bound = match (bind_vm_id, result.added.first_mut()) {
             (Some(vm), Some(first)) if self.slots.get(vm).is_some() => {
                 let id = str_or_empty(first.get("id"));
-                match self.pool.pool.bind(&id, vm, false) {
+                let plat = self.slots.get(vm).map(|v| slot_bind_platform(&v));
+                match self
+                    .pool
+                    .pool
+                    .bind_with_classifier(&id, vm, false, plat, |s| {
+                        self.slots.get(s).map(|v| slot_bind_platform(&v))
+                    }) {
                     Ok(row) => {
                         let mut a = self.explicit_rewrite(
                             vm,
@@ -760,11 +815,15 @@ impl<S: SlotRecords> ExitController<S> {
         let uses = std::mem::replace(&mut self.pool.uses_host_egress, Box::new(|_, _| true));
         let now_fn = std::mem::replace(&mut self.pool.pool.now_ms, Box::new(|| 0));
         let node_of = std::mem::replace(&mut self.pool.pool.vm_node_of, Box::new(|_| None));
+        let platform_of = std::mem::replace(&mut self.pool.pool.vm_platform_of, Box::new(|_| None));
+        let eligibility = self.pool.pool.eligibility.take();
         self.pool = Pool::load(rows, stored_config, boot_at_ms);
         self.pool.new_id = new_id;
         self.pool.uses_host_egress = uses;
         self.pool.pool.now_ms = now_fn;
         self.pool.pool.vm_node_of = node_of;
+        self.pool.pool.vm_platform_of = platform_of;
+        self.pool.pool.eligibility = eligibility;
     }
 }
 

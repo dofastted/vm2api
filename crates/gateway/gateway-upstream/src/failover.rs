@@ -350,6 +350,10 @@ pub type LiveProbe = dyn Fn(
     + Send
     + Sync;
 
+/// Synchronous hook notified whenever a Claude VM observes pre-commit `auth_dead` / ban telemetry,
+/// allowing the control plane to run same-`/24` subnet cascade alerting & protective pausing.
+pub type ClaudeAuthDeadHook = Arc<dyn Fn(&NodeKey, &str) + Send + Sync>;
+
 const MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES: usize = 8;
 
 #[derive(Clone)]
@@ -458,6 +462,7 @@ pub struct FailoverRunner {
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     /// The panel's model policy. Unset (no control plane) = nothing is switched off.
     pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
+    pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -480,6 +485,7 @@ pub struct FailoverRunner {
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
+    gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
@@ -672,6 +678,7 @@ impl FailoverRunner {
         Self {
             live_probe: std::sync::OnceLock::new(),
             gemini_model_disabled: std::sync::OnceLock::new(),
+            claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
             auth_store,
@@ -700,6 +707,9 @@ impl FailoverRunner {
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
+            ),
+            gemini_system_prefix_affinity: Arc::new(
+                crate::unified::GeminiSystemPrefixAffinityStore::new(),
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
@@ -859,12 +869,20 @@ impl FailoverRunner {
             body_snippet,
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
-        if result.is_some_and(|batch| batch.updated == 0)
-            || !engine
-                .config_snapshot()
-                .codex_grant(&node_key)
-                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
-        {
+        let batch_zero = result.is_some_and(|batch| batch.updated == 0);
+        let grant_mismatch = !engine
+            .config_snapshot()
+            .codex_grant(&node_key)
+            .is_some_and(|g| g.resolve(vm_id, grant).is_some());
+        if batch_zero || grant_mismatch {
+            tracing::warn!(
+                node_key = %node_key,
+                vm_id = %vm_id,
+                http_status = status.as_u16(),
+                batch_updated_zero = batch_zero,
+                codex_grant_mismatch = grant_mismatch,
+                "dropping codex response telemetry due to codex_grant mismatch or zero updated batch"
+            );
             return None;
         }
         if let Some(hook) = hook
@@ -1163,6 +1181,12 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
         &self.gemini_conversation_lineage
+    }
+
+    pub fn gemini_system_prefix_affinity(
+        &self,
+    ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
+        &self.gemini_system_prefix_affinity
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {

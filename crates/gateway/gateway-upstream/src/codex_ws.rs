@@ -1525,14 +1525,16 @@ impl CodexDirectWsHttpTransport {
                         return Err(GatewayError::Upstream("codex http sse cancelled".to_owned()));
                     }
                     res = timeout(first_byte_timeout, send_fut) => {
-                        res.map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                        res.map_err(|_| GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned()))?
                            .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?
                     }
                 }
             }
             None => timeout(first_byte_timeout, send_fut)
                 .await
-                .map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                .map_err(|_| {
+                    GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned())
+                })?
                 .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?,
         };
 

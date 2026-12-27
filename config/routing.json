@@ -9,7 +9,8 @@
   },
   "concurrency": {
     "default_key_concurrency": 2,
-    "default_max_rpm": 0
+    "default_max_rpm": 0,
+    "small_pool_key_cap": false
   },
   "quota": {
     "safety_ratio": 0.85,
@@ -79,7 +80,9 @@
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 50000,
     "eager_tool_streaming": true,
-    "signature_repair": true
+    "signature_repair": true,
+    "account_auto_stop": false,
+    "refusal_account_cooldown": false
   },
   "websocket": {
     "enabled": true
@@ -145,7 +148,7 @@
       "min_warm_slots": 1,
       "session_idle_ttl_secs": 3600,
       "max_queue": 32,
-      "queue_timeout_ms": 20000,
+      "queue_timeout_ms": 8000,
       "timeout_ms": 0,
       "first_byte_timeout_ms": 180000,
       "idle_timeout_ms": 180000,
