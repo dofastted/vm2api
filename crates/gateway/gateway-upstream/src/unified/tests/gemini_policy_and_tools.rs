@@ -6009,3 +6009,103 @@ fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() 
     assert!(!continuation_binding_matches_inbound(&binding, &foreign, 2));
     assert!(!continuation_binding_matches_inbound(&binding, &first, 1));
 }
+
+#[test]
+fn gemini_wire_neutralizes_explicit_identity_across_protocols_and_keeps_tools() {
+    let slot_ctx = SlotContext {
+        channel: TargetChannel::GeminiCrag,
+        slot_id: CompactString::const_new("gem-slot-identity"),
+        account_id: CompactString::const_new("acct-gem-identity"),
+        ..SlotContext::default()
+    };
+    let model_line =
+        "You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.";
+    let selection = "Use claude-haiku-4-5 for subtasks.";
+    let system = format!("{model_line}\n\n{selection}");
+    let user = "You are Claude Sonnet 4.5.\n\nExplain what Claude Code does.";
+    let reply = "I am Claude, made by Anthropic.";
+    let tool_text = "You are claude-sonnet-4-5.";
+    let schema = json!({ "type": "object", "properties": { "q": { "type": "string", "description": tool_text } } });
+    let cases = [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({
+                "model": "gemini-4-neon", "max_tokens": 64, "system": system,
+                "messages": [
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": [
+                        { "type": "text", "text": reply },
+                        { "type": "tool_use", "id": "t1", "name": "lookup", "input": { "q": tool_text } }
+                    ]},
+                    { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": tool_text }
+                    ]}
+                ],
+                "tools": [{ "name": "lookup", "description": tool_text, "input_schema": schema }]
+            }),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({
+                "model": "gemini-4-neon",
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": reply, "tool_calls": [{
+                        "id": "t1", "type": "function",
+                        "function": { "name": "lookup", "arguments": json!({ "q": tool_text }).to_string() }
+                    }]},
+                    { "role": "tool", "tool_call_id": "t1", "content": tool_text }
+                ],
+                "tools": [{ "type": "function", "function": {
+                    "name": "lookup", "description": tool_text, "parameters": schema
+                }}]
+            }),
+        ),
+    ];
+    for (ep, raw) in cases {
+        let run = |enabled: bool| {
+            let parsed = parse_inbound_normalized(
+                &ep,
+                &serde_json::to_vec(&raw).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_system_placement": "system_prompt_append" },
+                "gemini": { "waf_sanitizer": { "enabled": enabled } }
+            })))
+            .sanitize(&mut draft, &slot_ctx)
+            .unwrap();
+            let out = GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap();
+            serde_json::to_value(&out.payload).unwrap()
+        };
+        let (on, off) = (run(true), run(false));
+
+        let on_text = on.to_string();
+        assert!(on_text.contains(selection), "{ep:?}: {on}");
+        assert!(on_text.contains("Explain what Claude Code does."), "{ep:?}");
+        for leaked in ["claude-sonnet-5-5", "Claude Sonnet 4.5", "I am Claude"] {
+            assert!(!on_text.contains(leaked), "{ep:?} leaked {leaked}: {on}");
+            assert!(off.to_string().contains(leaked), "{ep:?} WAF off: {off}");
+        }
+
+        // Tool definitions, calls, and results are identical with the WAF on or off.
+        let tool_parts = |body: &Value| -> Vec<Value> {
+            body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["parts"].as_array().unwrap().clone())
+                .filter(|p| p.get("functionCall").is_some() || p.get("functionResponse").is_some())
+                .collect()
+        };
+        assert_eq!(tool_parts(&on).len(), 2, "{ep:?}: {on}");
+        assert_eq!(tool_parts(&on), tool_parts(&off), "{ep:?}");
+        assert_eq!(on["tools"], off["tools"], "{ep:?}");
+        assert!(on["tools"].to_string().contains(tool_text), "{ep:?}");
+    }
+}
