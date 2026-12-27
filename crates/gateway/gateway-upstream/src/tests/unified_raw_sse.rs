@@ -733,12 +733,21 @@ async fn raw_sse_many_non_ping_pre_commit_frames_no_channel_deadlock() {
 
 #[tokio::test]
 async fn verified_quota_read_survives_short_followup_in_critical_band() {
+    check_verified_quota_read("acct-vm1").await;
+}
+
+#[tokio::test]
+async fn verified_quota_read_keeps_org_scoped_followup_warm() {
+    check_verified_quota_read("claude:acct-vm1:team").await;
+}
+
+async fn check_verified_quota_read(account_key: &str) {
     use serde_json::json;
     let engine = sample_engine_with_claude_vm();
     let mut config = engine.config_snapshot().raw.clone();
     config.config_version = 2;
     config.anthropic_quota = Some(Default::default());
-    config.nodes[0].account_session_key = Some("acct-vm1".into());
+    config.nodes[0].account_session_key = Some(account_key.into());
     config.pools[0].queue_wait_ms = 0;
     assert!(
         engine
@@ -754,11 +763,12 @@ async fn verified_quota_read_survives_short_followup_in_critical_band() {
         vec![b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_quota\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":120000,\"output_tokens\":0}}}\n\n", MESSAGE_END],
         Arc::clone(&hits),
     ).await;
+    let logs = Arc::new(MockLogSink::default());
     let runner = count_tokens_runner(
         &engine,
         url.trim_start_matches("http://").parse().unwrap(),
         None,
-        Arc::new(MockLogSink::default()),
+        Arc::clone(&logs),
     );
     let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,
         "messages":[{"role":"user","content":"a".repeat(360_000)},
@@ -780,6 +790,9 @@ async fn verified_quota_read_survives_short_followup_in_critical_band() {
         panic!("{result:?}");
     };
     while stream.body_rx.recv().await.is_some() {}
+    let logged = logs.usage.lock().unwrap()[0].clone();
+    assert_eq!(logged.account_id.as_deref(), Some("acct-vm1"));
+    assert_eq!(logged.usage_account_id.as_deref(), Some("acct-vm1"));
     engine.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {

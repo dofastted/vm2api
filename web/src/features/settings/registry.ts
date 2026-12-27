@@ -1815,7 +1815,7 @@ const SYSTEM: readonly SettingPage[] = [
         [
           N('拒绝和认证事件保留', 'evidence.refusal_retain_days', '天', 1, 365),
           N('会话快照保留', 'evidence.snapshot_retain_days', '天', 1, 30, {
-            hint: '发生过拒绝的会话，快照按上一项的天数保留。',
+            hint: '默认不再新增快照，拒绝或认证事件之前的正常请求也不会留下会话快照。已有快照中，发生过拒绝的会话按上一项的天数保留。',
           }),
           N('总量上限', 'evidence.max_total_mb', 'MiB', 64, 1048576),
         ],

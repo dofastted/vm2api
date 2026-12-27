@@ -2790,12 +2790,15 @@ impl FailoverRunner {
                                 .is_some_and(|id| !id.is_empty() && id == slot_ctx.account_id)
                     })
                     .map(|turn| {
-                        turn.dispatch(
-                            &self.quota_reads,
-                            &node.node_key,
-                            &slot_ctx.account_id,
-                            hop_started_ms,
-                        )
+                        // Admission verifies cache reads against the subscription, while
+                        // slot_ctx keeps the real account UUID for upstream and billing.
+                        let snapshot = self.engine().config_snapshot();
+                        let account = snapshot
+                            .get_node(&node.node_key)
+                            .and_then(|n| n.account_session_key.as_ref())
+                            .filter(|key| !key.is_empty())
+                            .unwrap_or(&slot_ctx.account_id);
+                        turn.dispatch(&self.quota_reads, &node.node_key, account, hop_started_ms)
                     });
                 let cc_identity = caller_identity.as_ref().filter(|_| {
                     matches!(

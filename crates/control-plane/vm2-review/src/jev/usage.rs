@@ -270,6 +270,11 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
 /// like a throwing Node recorder (`jevUsageStorageErrors`).
 pub trait JevUsageSink: Send + Sync {
     fn record(&self, event: JevUsageEvent) -> Result<(), String>;
+
+    /// Rows `record` accepted that could not be stored later.
+    fn failed(&self) -> u64 {
+        0
+    }
 }
 
 /// A sink that drops everything (Node with no recorder installed).
@@ -410,9 +415,9 @@ impl UsageRecorder {
         }
     }
 
-    /// `jevUsageStorageErrors()`.
+    /// `jevUsageStorageErrors()`: rows the sink refused plus rows it failed to store later.
     pub fn storage_errors(&self) -> u64 {
-        self.storage_errors.load(Ordering::Relaxed)
+        self.storage_errors.load(Ordering::Relaxed) + self.sink.failed()
     }
 
     pub fn alerts(&self) -> &Arc<super::alert::FailureWatch> {

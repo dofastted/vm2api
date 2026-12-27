@@ -30,6 +30,11 @@ impl Drop for SharedDepth {
     }
 }
 
+fn should_wait_for_credit_check(req: &AcquireRequest, explain: &DecisionExplain) -> bool {
+    // Image-only grants cannot be replanned across a topology sync caused by the read.
+    !req.no_queue && req.api_key_scope.image_model_ids.is_none() && !explain.admitted_before_rank
+}
+
 impl SchedulerEngine {
     fn prioritize_session_account(
         &self,
@@ -1315,11 +1320,13 @@ impl SchedulerEngine {
         let mut refreshed = false;
         let mut spill_waited = false;
         let mut carried = None;
+        let mut allow_credit_check = !dry_run && !req.is_ephemeral_probe;
         loop {
             if let Some(w) = waiter.as_mut() {
                 turns.append(&mut w.take_turns());
             }
             let mut probes = SelectionProbeBudget {
+                allow_credit_check,
                 carried: carried.take(),
                 spill_waited,
                 queue_on_snapshot_change: spill_waited && refreshed,
@@ -1362,6 +1369,23 @@ impl SchedulerEngine {
                 }
                 _ => round.await,
             };
+            if let Some(mut check) = probes.credit_check.take() {
+                allow_credit_check = false;
+                if let Err(ScheduleError::PoolExhausted { explain, .. }) = &result
+                    && should_wait_for_credit_check(req, explain)
+                {
+                    let budget = queue_deadline.or(req_deadline);
+                    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+                    let deadline = budget.map_or(end, |d| d.min(end));
+                    // Even a negative, closed or timed-out read must restore the recovery
+                    // queue skipped on the first pass. Admission checks the live balance.
+                    let _ = tokio::time::timeout_at(deadline, check.changed()).await;
+                    if budget.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return result;
+                    }
+                    continue;
+                }
+            }
             if probes.deferred_seats > 0 {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
                     request_id = %req.request_id, count = probes.deferred_seats);
@@ -1733,7 +1757,7 @@ impl SchedulerEngine {
                 0
             };
             let (mut admitted, excluded, pool_earliest_until) =
-                admission::filter_members_detailed_with_recovery_window(
+                admission::filter_members_for_selection(
                     snap,
                     cur_pool,
                     req,
@@ -1747,6 +1771,15 @@ impl SchedulerEngine {
                     eff_recovery_wait_ms,
                     true,
                     Some(&self.account_caps),
+                    |node| {
+                        if probe_budget.allow_credit_check
+                            && probe_budget.credit_check.is_none()
+                            && let Some(check) = self.codex_credit_recheck.get()
+                            && let Some(grant) = snap.codex_grant(&node.node_key)
+                        {
+                            probe_budget.credit_check = check(&node.node_id, grant);
+                        }
+                    },
                 );
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
@@ -2970,7 +3003,11 @@ impl SchedulerEngine {
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             let mut image_limited = self.daily_image_limit_exhausted(snap, &scanned_pools, req);
-            if !waitable_pools.is_empty() && !image_limited {
+            // Return to the caller to join the credit check before the recovery queue
+            // spends the request budget waiting for a distant plan reset.
+            let checking_credits =
+                probe_budget.credit_check.is_some() && should_wait_for_credit_check(req, &explain);
+            if !waitable_pools.is_empty() && !image_limited && !checking_credits {
                 let queue_started = Instant::now();
                 let (queue_kind, won) = self
                     .wait_joint_pool_queues(

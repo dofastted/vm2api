@@ -24,10 +24,49 @@ fn queued_root(session_id: CompactString, count: u32) -> LiveSessionEntry {
 }
 
 impl SchedulerEngine {
+    /// A periodic candidate may have recovered, changed owner or entered cooldown while
+    /// earlier reads ran. Only query an expired positive balance on the same live slot.
+    pub fn codex_credit_check_pending(
+        &self,
+        key: &str,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> bool {
+        let snap = self.config.load();
+        let Some(node) = snap.get_node(key).filter(|n| n.enabled) else {
+            return false;
+        };
+        let Some(rt) = snap.get_node_rt(key) else {
+            return false;
+        };
+        let now = self.now_ms();
+        let st = rt.inner.lock();
+        snap.codex_grant(key).as_ref() == Some(grant)
+            && st.node_cooldown_until_ms <= now
+            && !admission::is_node_state_hard_unavailable(&st, Some(node), now)
+            && admission::temp_park_until_live(&st, Some(node), now).is_none()
+            && admission::codex_credit_expiry(node, Some(&st)).is_some_and(|exp| exp < now)
+            && admission::quota_soft_exhausted_with_state(
+                node,
+                Some(&st),
+                &st.snapshot_metrics_at(&node.capacity, now),
+                &snap.raw.codex_quota,
+                now,
+            )
+    }
+
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
     /// active sessions, queue depths, dry-run pool rankings (restricted sunk to bottom with valid
     /// 0-based `rank: Some(idx)`), and `main_pools` (`anthropic | openai | google`) summaries.
     pub fn live_snapshot(&self) -> LiveSnapshotResponse {
+        self.live_snapshot_with_credit_checks(None)
+    }
+
+    /// Collect stale positives under the same node locks as the cooldown scan. The caller
+    /// starts the checks after the snapshot has released all locks.
+    pub fn live_snapshot_with_credit_checks(
+        &self,
+        mut stale: Option<&mut Vec<(CompactString, scheduler_proto::CodexGrant)>>,
+    ) -> LiveSnapshotResponse {
         let now = self.now_ms();
         if self
             .startup_hydration_pending
@@ -195,6 +234,12 @@ impl SchedulerEngine {
                         Some(&self.account_caps),
                         now,
                     );
+                    if cls.stale_codex_credits
+                        && let Some(targets) = stale.as_deref_mut()
+                        && let Some(grant) = snap.codex_grant(&cfg.node_key)
+                    {
+                        targets.push((cfg.node_id.clone(), grant));
+                    }
                     let mut sessions: Vec<LiveSessionEntry> = st
                         .active_sessions
                         .iter()

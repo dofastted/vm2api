@@ -118,6 +118,16 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 
+## Codex OAuth 自动续期
+
+导入或编辑 Codex 凭证时，Access Token 已过期或将在 15 分钟内过期、且文件包含 Refresh Token 的，保存后自动续期，无需再走一次浏览器授权。未提供到期时间且无法从 Access Token 读取 `exp` 时，不猜测到期时间、不额外换票。
+
+Leader 的 `codex-credential-keepalive` 任务独立于额度探测运行，复用 `routing.credential_refresh` 的 `enabled`、`interval_sec`、`run_on_start`、`concurrency`；默认开启，每 300 秒检查一次。只处理有 Refresh Token 且临期的 Codex 槽，跳过 stopped / dead / error / disabled 和已确认授权失效的槽，不解除人工暂停、额度限制或封禁。SIWC 仍由单独的 keep-alive 任务管理。
+
+共享模式只调用内核的 `ops/refresh`，由内核换票并写入凭证文件；per-slot 模式沿用绑定出口和现有刷新链路。自动刷新与手动刷新、导入共用槽位锁，并在锁内重新读取到期时间和检查授权代次，避免等锁期间票已更新却再次换票。Leader 切换时允许已开始的换票完成写回，沿用现有网络超时，不增加会中断凭证落盘的任务级超时。
+
+凭证保存成功但自动续期暂时失败时，导入/编辑响应仍为 `ok: true`，同时返回 `refreshed: false`、`refresh_error` 和 `refresh_pending: true`，保留磁盘凭证供后续巡检重试，不必重新导入原 Refresh Token。成功返回 `refreshed: true`；无需续期返回 `refreshed: false`。明确的 `invalid_grant`、Refresh Token 撤销/过期/重复使用仍按授权终态处理，`refresh_pending: false`，需要重新授权；自动续期不能恢复这些凭证。
+
 ## SIWC：GPT 槽用 ChatGPT 登录
 
 GPT 槽除了 Codex OAuth 和账号文件，还可以用 ChatGPT 登录（Sign in with ChatGPT，SIWC）。这种 token 只对 `https://api.openai.com/v1` 有效，不能用于 Codex 后端，所以目前**只上号、不参与调度**，也不支持导入 SIWC 账号文件。

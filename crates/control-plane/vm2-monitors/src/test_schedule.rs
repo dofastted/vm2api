@@ -645,6 +645,12 @@ fn public_structure(s: &Result<Value, ()>) -> Value {
 /// The account row of a slot (`accountQuota.snapshot().accounts.find(...)`).
 pub fn find_account<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a Value> {
     let id = vm.get("id");
+    let key = vm2_sched_helpers::claude::account_session_key_for_vm(vm);
+    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        return vm2_sched_helpers::claude::lookup(&key, id?.as_str()?, |k| {
+            accounts.iter().find(|row| row["account_id"] == k)
+        });
+    }
     let uuid = crate::js::path(Some(vm), &["claude", "account_uuid"])
         .filter(|v| truthy(Some(v)))
         .or_else(|| vm.get("account_uuid"));
@@ -684,7 +690,12 @@ pub fn preheat_renew_episode_key(vm: &Value, accounts: &[Value]) -> Value {
         vm.get("account_id"),
         vm.get("id"),
     ];
-    let account_id = string(pick.iter().copied().find(|v| truthy(*v)).flatten());
+    let key = vm2_sched_helpers::claude::account_session_key_for_vm(vm);
+    let account_id = if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        key
+    } else {
+        string(pick.iter().copied().find(|v| truthy(*v)).flatten())
+    };
     let acc = find_account(vm, accounts);
     let r5 = truncate_reset_sec(
         unified_window(acc, "5h")

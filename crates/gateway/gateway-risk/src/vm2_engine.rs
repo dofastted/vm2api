@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use vm2_admission::classify::ClientClass;
 use vm2_admission::gate::{
     MessagesAdmission, MessagesGateInput, blocked_client_rejection, count_tokens_rejection,
@@ -43,7 +44,7 @@ use vm2_gate::config::GateConfig;
 use vm2_gate::decision::Decision;
 use vm2_gate::request::{ClassifierPurpose, GateRequest};
 use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu, Judge};
-use vm2_gate::usage_sink::StoreUsageSink;
+use vm2_gate::usage_sink::{StoreUsageSink, UsageWriter};
 use vm2_jscompat::json::{Object as JsObject, Value as JsValue, parse as js_parse};
 use vm2_review::distill::DistillRules;
 use vm2_review::jev::alert::FailureWatch;
@@ -1065,6 +1066,7 @@ pub struct Vm2RiskEngine {
     relay_verifier: Arc<RelayVerifier>,
     replay400: Arc<Upstream400Replay>,
     bg_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    usage_writer: Mutex<Option<UsageWriter>>,
 }
 
 impl Vm2RiskEngine {
@@ -1105,8 +1107,8 @@ impl Vm2RiskEngine {
             }));
         }
 
-        let (usage_sink, usage_handle) = StoreUsageSink::spawn(store.jev_usage(), 2048);
-        bg_handles.push(usage_handle);
+        // 1.6 s of 10,000 reviews/s: a few failed tries of one batch do not drop rows.
+        let (usage_sink, usage_writer) = StoreUsageSink::spawn(store.jev_usage(), 16_384);
 
         let transport: Arc<dyn JudgeTransport> = match ReqwestTransport::new() {
             Ok(t) => Arc::new(t),
@@ -1169,6 +1171,7 @@ impl Vm2RiskEngine {
             relay_verifier: Arc::new(RelayVerifier::default()),
             replay400: Arc::new(Upstream400Replay::new(UPSTREAM_400_REPLAY_MAX_ENTRIES)),
             bg_handles: Mutex::new(bg_handles),
+            usage_writer: Mutex::new(Some(usage_writer)),
         });
 
         // Re-sync compiled GateConfig whenever settings / risk cache invalidates.
@@ -1716,8 +1719,22 @@ impl Vm2RiskEngine {
         (status, CompactString::from(code), message)
     }
 
-    /// Abort background tasks cleanly during graceful shutdown.
+    /// [`Self::shutdown`], but the queued JEV usage rows are still written, for up to `limit`.
+    pub async fn shutdown_graceful(&self, limit: Duration) {
+        let writer = self.usage_writer.lock().take();
+        self.shutdown();
+        if let Some(writer) = writer
+            && !writer.drain(limit).await
+        {
+            tracing::warn!("jev usage rows were left unwritten at shutdown");
+        }
+    }
+
+    /// Abort background tasks at once.
     pub fn shutdown(&self) {
+        if let Some(writer) = self.usage_writer.lock().take() {
+            writer.abort();
+        }
         let mut handles = self.bg_handles.lock();
         for h in handles.drain(..) {
             h.abort();

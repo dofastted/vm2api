@@ -1,18 +1,25 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+} from '@tanstack/react-query'
 import type { PluginDetail, PluginSlotState } from '@/types/panel-plugins'
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import {
   changeDegradedPool,
   degradedPoolChange,
   importProbeTargets,
+  importOutcome,
   importToDegradedPool,
+  leavesNoneToAssign,
   searchPoolChoices,
   setAllChecked,
 } from './degraded-pool'
+import { DegradedProxyPool } from './degraded-proxy-pool'
 import { PluginsPage } from './index'
 import { probeText } from './probe-text'
 import SlotDetail from './slot-detail'
@@ -24,6 +31,26 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@/lib/api', async (load) => ({
   ...(await load<typeof import('@/lib/api')>()),
   api: vi.fn(),
+}))
+
+// Server rendering runs no mutation: keep the options and call them directly.
+const captured = vi.hoisted(() => ({
+  mutations: [] as unknown[],
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
+}))
+vi.mock('@tanstack/react-query', async (load) => {
+  const actual = await load<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useMutation: (options: Parameters<typeof actual.useMutation>[0]) => {
+      captured.mutations.push(options)
+      return actual.useMutation(options)
+    },
+  }
+})
+vi.mock('sonner', async (load) => ({
+  ...(await load<typeof import('sonner')>()),
+  toast: captured.toast,
 }))
 
 // Server rendering has no click events. Mount the tab under assertion.
@@ -625,6 +652,86 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
       ]
     )
     expect(targets.map((p) => p.id)).toEqual(['px-new', 'px-b', 'px-down'])
+  })
+
+  /** The pool section alone: its two mutations, saving the list and importing. */
+  const mutations = () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'proxies'], {
+      proxies,
+      config: { degraded_pool_ids: [] },
+    })
+    const refreshed = vi.spyOn(qc, 'invalidateQueries')
+    captured.mutations = []
+    renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <DegradedProxyPool />
+      </QueryClientProvider>
+    )
+    const [change, importNodes] = captured.mutations as UseMutationOptions[]
+    const settle = (hook: unknown, value: unknown) =>
+      (hook as (value: unknown) => Promise<void>)(value)
+    return { change, importNodes, refreshed, settle }
+  }
+
+  it('finishes an import while its nodes are still being probed', async () => {
+    const call = vi.mocked(api).mockReset()
+    call.mockReturnValue(new Promise(() => {}))
+    const { importNodes, settle } = mutations()
+    const done = settle(importNodes.onSuccess, {
+      added: 1,
+      degraded_pool_added: 1,
+      items: [node('px-new', '192.0.2.3', { status: 'unknown' })],
+    }).then(() => 'done')
+    const late = new Promise((resolve) => setTimeout(resolve, 200, 'probing'))
+    expect(await Promise.race([done, late])).toBe('done')
+    expect(call).toHaveBeenCalledWith('/api/panel/proxies/px-new/probe', {
+      method: 'POST',
+    })
+    call.mockReset()
+  })
+
+  it('refreshes after a failed import and names the node a save was refused for', async () => {
+    const { change, importNodes, refreshed, settle } = mutations()
+    await settle(importNodes.onError, new ApiError('internal_error', 500))
+    expect(captured.toast.error).toHaveBeenLastCalledWith(
+      '导入时出错，可能已经存了一部分。请以刷新后的列表为准，核对后再试'
+    )
+    expect(refreshed).toHaveBeenCalledWith({ queryKey: ['panel', 'proxies'] })
+
+    await settle(
+      change.onError,
+      new ApiError('degraded_pool_proxy_not_found', 400, {
+        code: 'degraded_pool_proxy_not_found',
+        details: { proxy_id: 'px-a' },
+      })
+    )
+    expect(captured.toast.error).toHaveBeenLastCalledWith(
+      '保存名单失败：节点 192.0.2.1:1080 已从代理池删除，请重新选择'
+    )
+  })
+
+  it('counts unreadable lines apart from repeated ones and keeps the dialog for them', () => {
+    const result = { added: 1, degraded_pool_added: 2, matched_ids: ['px-a'] }
+    expect(importOutcome({ ...result, skipped: 3 })).toEqual({
+      failed: 2,
+      done: false,
+      summary: '新增 1 个节点，加入名单 2 个；1 行重复；2 行无法识别',
+    })
+    expect(importOutcome({ ...result, skipped: 1 }).done).toBe(true)
+    expect(importOutcome({}).done).toBe(false)
+  })
+
+  it('warns when a save leaves no proxy to assign automatically', () => {
+    const none = new Set<string>()
+    const all = new Set(['px-a', 'px-b'])
+    // px-local and the blocked px-v6 stay outside the list but do not count.
+    expect(leavesNoneToAssign(proxies, none, all, 5)).toBe(true)
+    expect(leavesNoneToAssign(proxies, none, new Set(['px-a']), 5)).toBe(false)
+    // px-a is full, so listing px-b alone already leaves nothing.
+    expect(leavesNoneToAssign(proxies, none, new Set(['px-b']), 1)).toBe(true)
+    // It was already so before this save.
+    expect(leavesNoneToAssign(proxies, all, all, 5)).toBe(false)
   })
 })
 

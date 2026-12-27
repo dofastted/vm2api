@@ -1493,6 +1493,7 @@ pub fn emit_sideband_observability(
         && row.error_code.is_none()
         && session_key.is_some()
         && inbound_body_json.is_some()
+        && obs.captures_session_snapshots()
     {
         Some(EVIDENCE_KIND_SESSION_SNAPSHOT)
     } else {

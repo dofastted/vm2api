@@ -11,6 +11,7 @@
 use crate::cp_wire::host::HostPlane;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use vm2_cluster::node_boot::AuthCragPush;
 use vm2_hostports::BoxFut;
 use vm2_panel::handlers::slots::credw::port::SlotCredRuntime;
 use vm2_slot::docker_engine::{Engine, UnixConnector};
@@ -21,6 +22,7 @@ pub struct VmConsoleSlot {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub engine: Arc<Engine<UnixConnector>>,
     pub host: Arc<HostPlane>,
+    pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     /// The credential single writer (vm2-oauth).
     pub refresh: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
     /// The slot runtime (its cluster half projects credentials to a node).
@@ -329,6 +331,10 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
         vm2_hostports::slothost::exec_user(vm, &self.host.env)
     }
 
+    fn ipv6_enabled(&self) -> bool {
+        crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&self.proxies))
+    }
+
     fn cli_bin(&self, vm: &Value) -> String {
         let arch = if cfg!(target_arch = "aarch64") {
             "arm64"
@@ -362,25 +368,26 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)> {
         let lic = self.host.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
         let ctx = vm2_hostports::materialize::LayoutCtx {
             project_root: &self.host.project_root,
             wrap: &self.host.wrap,
             package: &self.host.package,
             check_license: &check,
+            routing: &routing,
         };
         stage_auth_claude_with(&ctx, &self.host.env, vm)
     }
 
-    fn push_remote_auth_cli<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<bool, String>> {
+    fn push_remote_auth_cli<'a>(
+        &'a self,
+        vm: &'a Value,
+    ) -> BoxFut<'a, vm2_cluster::error::ClusterResult<AuthCragPush>> {
         Box::pin(async move {
-            if vm2_hostports::host::node_id(vm).is_none() {
-                return Ok(false);
-            }
-            let Some(node) = self.runtime.as_ref().and_then(|r| r.node.get().cloned()) else {
-                return Ok(false);
-            };
-            let JsValue::Object(obj) = vm2_slot::json_bridge::from_serde(vm) else {
-                return Ok(false);
+            let node = self.runtime.as_ref().and_then(|r| r.node.get().cloned());
+            let (Some(node), JsValue::Object(obj)) = (node, vm2_slot::json_bridge::from_serde(vm))
+            else {
+                return Ok(AuthCragPush::Unsupported);
             };
             node.push_auth_crag_slot(&obj).await
         })
@@ -539,7 +546,7 @@ pub(crate) fn stage_auth_claude_with(
             let arch = env.slot_arch(vm);
             let mut opts = vm2_crag::package::VerifyOpts::new(&arch);
             opts.allow_previous_claude = true;
-            if vm2_hostports::materialize::is_crag_inference_slot(env, vm) {
+            if vm2_hostports::materialize::is_crag_inference_slot(env, vm, ctx.routing) {
                 return vm2_crag::package::verify_crag_v2_tree(
                     &installed,
                     &opts,
@@ -564,19 +571,27 @@ pub(crate) fn stage_auth_claude_with(
             }
             let (uid, gid) = owner_ids();
             let r = vm2_hostports::materialize::materialize_crag_v2(ctx, vm, uid, gid, false);
+            // Verified again either way: a failed refresh may have touched the tree.
+            let now =
+                vm2_crag::package::verify_crag_v2_tree(&installed, &opts, ctx.package.digests())
+                    .map(|_| ())
+                    .map_err(|e| (e.code.clone(), e.error.clone()));
             if r.get("ok") == Some(&Value::Bool(false)) {
-                return Err((
-                    r["code"].as_str().unwrap_or("crag_stage_failed").to_owned(),
-                    r["error"].as_str().unwrap_or("").to_owned(),
-                ));
+                let code = r["code"].as_str().unwrap_or("crag_stage_failed");
+                let error = r["error"].as_str().unwrap_or("");
+                if installed_ok.is_err() || now.is_err() {
+                    return Err((code.to_owned(), error.to_owned()));
+                }
+                // Outside the macro: `tracing` brings its own `Value` into scope there.
+                let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+                tracing::warn!(
+                    vm = vm_id,
+                    code,
+                    error = %vm2_cluster::migration::redact_secrets(error),
+                    "[slot-shell] CRAG auth CLI refresh failed; login goes on with the installed, still valid tree"
+                );
             }
-            return vm2_crag::package::verify_crag_v2_tree(
-                &installed,
-                &opts,
-                ctx.package.digests(),
-            )
-            .map(|_| ())
-            .map_err(|e| (e.code.clone(), e.error.clone()));
+            return now;
         }
     }
     let (uid, gid) = owner_ids();
@@ -607,6 +622,7 @@ pub fn consoles(
         vm_store: slots.vm_store.clone(),
         engine: slots.engine.clone(),
         host: host.clone(),
+        proxies: slots.proxies.clone(),
         refresh: Some(slots.refresh.clone()),
         runtime: Some(slots.runtime.clone()),
         cred: cred.map(|r| (r, slots.lifecycle.clone())),
@@ -839,6 +855,7 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
         let vm = json!({
@@ -933,6 +950,8 @@ mod tests {
             "kernel": "ubuntu-24.04",
             "runtime_type": "docker",
             "dataplane": "wrap",
+            // Left over from before the slot was switched back to `wrap`.
+            "kernel_installation": { "kernel": "crag" },
         });
         let kin_dir = root.join("vms/slot-wrap-1/cli-home/.kin");
         let installed = kin_dir.join("crag-v2");
@@ -955,6 +974,7 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
 
@@ -982,7 +1002,20 @@ mod tests {
 
     #[test]
     fn stage_auth_claude_refuses_overwrite_on_active_crag_inference_slot() {
-        for (tag, vm, install_crag_wrapper) in [
+        let crag =
+            vm2_slot::json_bridge::from_serde(&json!({ "inference": { "dataplane": "crag" } }));
+        let unset = JsValue::Null;
+        for (tag, vm, routing, install_crag_wrapper) in [
+            (
+                "crag-inherited",
+                json!({
+                    "id": "slot-crag-inherited",
+                    "kernel": "ubuntu-24.04",
+                    "runtime_type": "docker",
+                }),
+                &crag,
+                false,
+            ),
             (
                 "crag-dataplane",
                 json!({
@@ -991,17 +1024,19 @@ mod tests {
                     "runtime_type": "docker",
                     "dataplane": "crag",
                 }),
+                &unset,
                 false,
             ),
+            // No dataplane anywhere: the last kernel install decides.
             (
                 "crag-kernel-install",
                 json!({
                     "id": "slot-crag-ki",
                     "kernel": "ubuntu-24.04",
                     "runtime_type": "docker",
-                    "dataplane": "wrap",
                     "kernel_installation": { "kernel": "crag" },
                 }),
+                &unset,
                 false,
             ),
             (
@@ -1012,6 +1047,7 @@ mod tests {
                     "runtime_type": "docker",
                     "dataplane": "wrap",
                 }),
+                &unset,
                 true,
             ),
         ] {
@@ -1041,6 +1077,7 @@ mod tests {
                 wrap: &wrap,
                 package: &package,
                 check_license: &allow_license,
+                routing,
             };
             let slot_env = vm2_slot::env::SlotEnv::empty();
 
@@ -1085,6 +1122,7 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
 
@@ -1119,11 +1157,48 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
 
         stage_auth_claude_with(&ctx, &slot_env, &vm)
             .expect("valid pre-staged wrap tree must succeed when control-plane package is absent");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_auth_claude_keeps_valid_wrap_tree_when_the_refresh_fails() {
+        let root = temp_root("wrap-valid-tampered-src");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+        fs::write(pkg_dir.join("crag-v2"), fake_elf64(b"tampered")).unwrap();
+        let vm = json!({
+            "id": "slot-wrap-keep",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+        let installed = root.join("vms/slot-wrap-keep/cli-home/.kin/crag-v2");
+        seed_signed_crag_pkg(&installed);
+        let manifest_path = installed.join("manifest.json");
+        let mut old: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        old["software_version"] = json!("5.0.2");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let before = fs::read(&manifest_path).unwrap();
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        stage_auth_claude_with(&ctx, &vm2_slot::env::SlotEnv::empty(), &vm)
+            .expect("a valid installed tree must survive a damaged control-plane package");
+        assert_eq!(fs::read(&manifest_path).unwrap(), before);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1165,6 +1240,7 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
 
