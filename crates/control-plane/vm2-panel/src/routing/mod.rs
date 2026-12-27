@@ -2460,6 +2460,65 @@ mod tests {
             assert_eq!(err.status, 400);
         }
 
+        // `mode: "compat"` and `zero_inject_only: true` validation, partial PUT preservation,
+        // and reset back to default `"always"` / `false`.
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "mode": "bogus" } }
+                }))
+                .await
+                .is_err()
+        );
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "zero_inject_only": "yes" } }
+                }))
+                .await
+                .is_err()
+        );
+        let compat_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "compat",
+                        "zero_inject_only": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            compat_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "mode": "compat",
+                "zero_inject_only": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
+        );
+        let reset_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "always",
+                        "zero_inject_only": false
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reset_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

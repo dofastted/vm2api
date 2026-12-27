@@ -758,6 +758,10 @@ pub fn is_valid_anthropic_thinking_signature_account_id(id: &str) -> bool {
 pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let enabled = is_true(prop(src, "enabled"));
+    let is_compat_mode = prop(src, "mode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("compat"));
+    let zero_inject_only = is_true(prop(src, "zero_inject_only"));
     let mut signatures: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if let Some(Value::Array(items)) = prop(src, "signatures") {
@@ -796,11 +800,23 @@ pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
             }
         }
     }
-    json!({
-        "enabled": enabled,
-        "signatures": signatures,
-        "account_ids": account_ids,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("enabled".to_owned(), Value::Bool(enabled));
+    if is_compat_mode {
+        obj.insert("mode".to_owned(), Value::String("compat".to_owned()));
+    }
+    if zero_inject_only {
+        obj.insert("zero_inject_only".to_owned(), Value::Bool(true));
+    }
+    obj.insert(
+        "signatures".to_owned(),
+        Value::Array(signatures.into_iter().map(Value::String).collect()),
+    );
+    obj.insert(
+        "account_ids".to_owned(),
+        Value::Array(account_ids.into_iter().map(Value::String).collect()),
+    );
+    Value::Object(obj)
 }
 
 /// protocol/anthropic-brand-sanitizer.mjs:428 `normalizeAnthropicRouting`.
