@@ -2821,7 +2821,7 @@ async fn hundred_keys_share_commits_and_match_single_settlement_exactly() {
                 .commit_billing_ops_to_db(&[(op, delta)], &now_iso(), true)
                 .await
                 .unwrap();
-            assert_eq!(applied, [key.clone()]);
+            assert_eq!(applied, std::slice::from_ref(key));
         }
     }
     let differing: i64 = db
