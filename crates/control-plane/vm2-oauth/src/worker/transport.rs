@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use flate2::read::MultiGzDecoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -125,7 +125,7 @@ impl Client {
             .header("content-length", body.len())
             .header("accept", "application/json, text/plain, */*")
             .header("content-type", "application/json")
-            .header("accept-encoding", "gzip")
+            .header("accept-encoding", "gzip, compress, deflate, br")
             .body(Full::new(Bytes::from(body)));
         self.send(TOKEN, req, 1 << 20, deadline).await
     }
@@ -165,10 +165,23 @@ impl Client {
         if !body.is_empty() {
             req = req.header("content-length", body.len());
         }
+        let oauth_read_endpoint = matches!(
+            op,
+            WorkerOp::Usage | WorkerOp::Profile | WorkerOp::ResetStatus
+        );
         req = req
-            .header("accept", "application/json")
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("anthropic-version", "2023-06-01");
+            .header(
+                "accept",
+                if oauth_read_endpoint {
+                    "application/json, text/plain, */*"
+                } else {
+                    "application/json"
+                },
+            )
+            .header("anthropic-beta", "oauth-2025-04-20");
+        if !oauth_read_endpoint {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
         if cred.scheme == mode::AUTH_SCHEME_BEARER {
             req = req.header("authorization", format!("Bearer {}", cred.access));
         }
@@ -182,7 +195,7 @@ impl Client {
             req = req.header("x-app", "cli");
         }
         let req = req
-            .header("accept-encoding", "gzip")
+            .header("accept-encoding", "gzip, compress, deflate, br")
             .body(Full::new(Bytes::from(body)));
         match self.send(API, req, MAX_BODY, deadline).await {
             Ok(response) => response.envelope(),
@@ -265,23 +278,58 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map_err(|_| TRANSPORT)?
             .to_bytes();
-        let body = if headers
+        let encoding = headers
             .get("content-encoding")
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
-        {
-            headers.remove("content-encoding");
-            headers.remove("content-length");
-            let mut output = Vec::new();
-            MultiGzDecoder::new(&bytes[..])
-                .take(limit as u64 + 1)
-                .read_to_end(&mut output)
-                .map_err(|_| TRANSPORT)?;
-            if output.len() > limit {
-                return Err(TRANSPORT);
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let body = match encoding.as_deref() {
+            Some("gzip") | Some("x-gzip") => {
+                headers.remove("content-encoding");
+                headers.remove("content-length");
+                let mut output = Vec::new();
+                MultiGzDecoder::new(&bytes[..])
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut output)
+                    .map_err(|_| TRANSPORT)?;
+                if output.len() > limit {
+                    return Err(TRANSPORT);
+                }
+                output
             }
-            output
-        } else {
-            bytes.to_vec()
+            Some("br") => {
+                headers.remove("content-encoding");
+                headers.remove("content-length");
+                let mut output = Vec::new();
+                brotli::Decompressor::new(&bytes[..], 4096)
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut output)
+                    .map_err(|_| TRANSPORT)?;
+                if output.len() > limit {
+                    return Err(TRANSPORT);
+                }
+                output
+            }
+            Some("deflate") => {
+                headers.remove("content-encoding");
+                headers.remove("content-length");
+                let mut output = Vec::new();
+                let zlib_ok = ZlibDecoder::new(&bytes[..])
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut output)
+                    .is_ok();
+                if !zlib_ok {
+                    output.clear();
+                    DeflateDecoder::new(&bytes[..])
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut output)
+                        .map_err(|_| TRANSPORT)?;
+                }
+                if output.len() > limit {
+                    return Err(TRANSPORT);
+                }
+                output
+            }
+            _ => bytes.to_vec(),
         };
         Ok(Response {
             status: state.status,

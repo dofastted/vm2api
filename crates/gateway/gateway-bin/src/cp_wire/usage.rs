@@ -276,33 +276,8 @@ fn public_headers(h: &http::HeaderMap) -> Map<String, Value> {
     out
 }
 
-#[async_trait]
-impl UsagePorts for ProbePorts {
-    fn crs_mock(&self) -> bool {
-        self.crs_mock
-    }
-
-    fn crag_usage_kernel(&self, exec: &ProbeExec) -> bool {
-        let Some((sock, _)) = self.kernel_paths(exec) else {
-            return false;
-        };
-        if !sock.exists() {
-            return false;
-        }
-        let rt = exec.vm.get("runtime");
-        if rt
-            .and_then(|r| r.get("kernel_socket"))
-            .is_some_and(|v| truthy(Some(v)))
-        {
-            return true;
-        }
-        let plane = vm2_oauth::js::str_or_empty(exec.vm.get("dataplane")).to_lowercase();
-        let version =
-            vm2_oauth::js::str_or_empty(exec.vm.get("crag_kernel_version")).to_lowercase();
-        (plane.is_empty() || plane == "crag") && (version.is_empty() || version == "v2")
-    }
-
-    async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value {
+impl ProbePorts {
+    async fn kernel_oauth_get(&self, exec: &ProbeExec, path: &str, timeout_ms: u64) -> Value {
         let transport = |code: &str, message: String| {
             json!({
                 "ok": false,
@@ -328,7 +303,7 @@ impl UsagePorts for ProbePorts {
                 .request(
                     &sock,
                     http::Method::GET,
-                    "/internal/v1/oauth/usage",
+                    path,
                     &hv,
                     bytes::Bytes::new(),
                     Some(d),
@@ -365,6 +340,45 @@ impl UsagePorts for ProbePorts {
                 })
             }
         }
+    }
+}
+
+#[async_trait]
+impl UsagePorts for ProbePorts {
+    fn crs_mock(&self) -> bool {
+        self.crs_mock
+    }
+
+    fn crag_usage_kernel(&self, exec: &ProbeExec) -> bool {
+        let Some((sock, _)) = self.kernel_paths(exec) else {
+            return false;
+        };
+        if !sock.exists() {
+            return false;
+        }
+        let rt = exec.vm.get("runtime");
+        if rt
+            .and_then(|r| r.get("kernel_socket"))
+            .is_some_and(|v| truthy(Some(v)))
+        {
+            return true;
+        }
+        let plane = vm2_oauth::js::str_or_empty(exec.vm.get("dataplane")).to_lowercase();
+        let version =
+            vm2_oauth::js::str_or_empty(exec.vm.get("crag_kernel_version")).to_lowercase();
+        (plane.is_empty() || plane == "crag") && (version.is_empty() || version == "v2")
+    }
+
+    async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value {
+        self.kernel_oauth_get(exec, "/internal/v1/oauth/usage", timeout_ms)
+            .await
+    }
+
+    async fn kernel_profile_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Option<Value> {
+        Some(
+            self.kernel_oauth_get(exec, "/internal/v1/oauth/profile", timeout_ms)
+                .await,
+        )
     }
 
     async fn slot_oauth(&self, exec: &ProbeExec, op: &str, timeout_ms: u64) -> Value {

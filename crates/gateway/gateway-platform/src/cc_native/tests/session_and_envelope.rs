@@ -363,6 +363,9 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     assert_eq!(tr_keys, vec!["tool_use_id", "type", "content"]);
 
     // 2. Compare Turn 1 -> ToolResult continuation -> Prompt 2 prompt_id, prev-tool-durations latch, & sandy-plover!
+    // Also verify adaptive thinking preserves thinking/betas across normal bare tool_use turns
+    // (eliminating 17<->13 beta oscillation), while an explicit unsigned thinking block or
+    // fixed-budget `enabled` thinking without signed history strips thinking + thinking betas atomically.
     let make_turn = |with_prompt2: bool, unsigned_asst: bool| {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
@@ -440,12 +443,61 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     let draft_t1 = AttemptDraft::from_shared(Arc::new(req_t1));
     let draft_t2 = make_turn(false, false);
     let draft_p2 = make_turn(true, false);
-    let draft_unsigned = make_turn(false, true);
+    let draft_adaptive_bare_tool = make_turn(false, true);
+    let mut req_enabled_unsigned = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-5-20250929",
+        true,
+    ));
+    req_enabled_unsigned.params.thinking = gateway_ir::ThinkingMode::Enabled {
+        budget_tokens: Some(4096),
+        display: None,
+    };
+    req_enabled_unsigned
+        .items
+        .push(FlatItem::user_text(0, "Turn 1 text"));
+    req_enabled_unsigned.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_1".to_owned(),
+            name: "mcp__ext__bash".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_enabled_unsigned.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_1".to_owned(),
+            tool_name: Some("mcp__ext__bash".to_owned()),
+            output_text: "ok".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_enabled_unsigned.after_parse();
+    let draft_unsigned = AttemptDraft::from_shared(Arc::new(req_enabled_unsigned));
 
     let clean_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-h");
     let out_t1 = CcNativeBuilder.fill(&draft_t1, &clean_ctx).unwrap();
     let out_t2 = CcNativeBuilder.fill(&draft_t2, &clean_ctx).unwrap();
     let out_p2 = CcNativeBuilder.fill(&draft_p2, &clean_ctx).unwrap();
+    let out_adaptive_bare = CcNativeBuilder
+        .fill(&draft_adaptive_bare_tool, &clean_ctx)
+        .unwrap();
     let out_unsigned = CcNativeBuilder.fill(&draft_unsigned, &clean_ctx).unwrap();
 
     assert_eq!(out_t1.payload.max_tokens, 128_000);
@@ -475,8 +527,90 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
         out_p2.headers.get("x-claude-code-sandy-plover").unwrap(),
         r#"[{"name":"mcp__ext__bash","mcp":true}]"#
     );
-    // Unsigned assistant open loop strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
+    // Adaptive model with bare `tool_use` (normal Claude adaptive skip) MUST preserve adaptive thinking + thinking betas!
+    assert_eq!(
+        out_adaptive_bare
+            .payload
+            .thinking
+            .as_ref()
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str),
+        Some("adaptive"),
+    );
+    let adaptive_betas = out_adaptive_bare
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(adaptive_betas.contains("interleaved-thinking-"));
+    // Non-adaptive `enabled` unsigned open loop STILL strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
     assert!(out_unsigned.payload.thinking.is_none());
+    // Adaptive model with an empty-signature Anthropic Thinking block MUST STILL strip thinking (prevents upstream 400).
+    let mut req_empty_sig = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req_empty_sig.params.thinking = gateway_ir::ThinkingMode::Adaptive { display: None };
+    req_empty_sig.items.push(FlatItem::user_text(0, "Turn 1"));
+    req_empty_sig.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("empty sig".to_owned()),
+            signature: Some(VendorSignature::new(VendorProto::Anthropic, None, "   ")),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_empty_sig.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_empty".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_empty_sig.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_empty".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "ok".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_empty_sig.after_parse();
+    let out_empty_sig = CcNativeBuilder
+        .fill(
+            &AttemptDraft::from_shared(Arc::new(req_empty_sig)),
+            &clean_ctx,
+        )
+        .unwrap();
+    assert!(
+        out_empty_sig.payload.thinking.is_none(),
+        "empty raw_signature on Anthropic Thinking block must disable thinking even on adaptive models"
+    );
     let unsigned_betas = out_unsigned
         .headers
         .get("anthropic-beta")
