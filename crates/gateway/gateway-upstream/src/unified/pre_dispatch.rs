@@ -1421,7 +1421,7 @@ impl FailoverRunner {
             && direct_continuation_binding.is_none()
             && matches!(
                 effective_session_id_source.as_deref(),
-                Some("derived_first_turn" | "derived_multi_turn")
+                Some("derived_first_turn" | "derived_multi_turn" | "continuity_chain")
             ) {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
@@ -1995,7 +1995,9 @@ impl FailoverRunner {
             && !has_previous_response_id;
         let is_derived_session = matches!(
             effective_session_id_source.map(CompactString::as_str),
-            Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+            Some(
+                "derived_first_turn" | "derived_multi_turn" | "derived_digest" | "continuity_chain"
+            )
         );
         // Decouple derived stateless cache affinity from strict concurrency-1 FIFO serialization
         // across Gemini, OpenAI-Codex, and Claude (unless `routing.<platform>.gate_derived_sessions`

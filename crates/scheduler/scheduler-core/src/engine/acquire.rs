@@ -1858,7 +1858,12 @@ impl SchedulerEngine {
                 let skip_gate_is_batch_like = req.skip_session_gate
                     && !matches!(
                         req.session_id_source.as_deref(),
-                        Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+                        Some(
+                            "derived_first_turn"
+                                | "derived_multi_turn"
+                                | "derived_digest"
+                                | "continuity_chain"
+                        )
                     );
                 // O(1) occupancy check ONLY for `CacheFirst` intra-tier idle preference!
                 // Never hijacks `Balanced` weight ratios or `Fill` packing, and never inverts priority tiers.

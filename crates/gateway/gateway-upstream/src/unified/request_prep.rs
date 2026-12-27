@@ -173,6 +173,7 @@ pub(super) fn resolve_unified_scheduler_identity(
                 | "subagent"
                 | "derived_multi_turn"
                 | "derived_first_turn"
+                | "continuity_chain"
         )
     );
     let effective_pre_session_id = if has_stable_session {
