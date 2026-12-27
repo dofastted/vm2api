@@ -53,6 +53,10 @@ pub const MEDIA_PRICE_SOURCE: &str = "media_per_call";
 /// `MEDIA_PRICE_SOURCE`, these rows carry no token counts and must be skipped by reprice.
 pub const SKYDIVE_PRICE_SOURCE: &str = "skydive_plan_a";
 
+/// `usage_logs.price_source` of every Codex native audio transcription row. These rows are
+/// billed by audio duration rather than token counts and must be skipped by reprice.
+pub const CODEX_TRANSCRIBE_PRICE_SOURCE: &str = "codex_transcribe";
+
 /// USD per call of the billable media operations (`codex.media_prices`). A missing or malformed
 /// price is 0: the call is logged and counted, but costs nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]

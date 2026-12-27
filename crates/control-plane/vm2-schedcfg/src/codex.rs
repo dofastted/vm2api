@@ -1546,6 +1546,19 @@ fn owner_of(vm: &Value) -> String {
 ///   `__proto__` / `constructor` / `prototype` dropped at every depth, anything deeper than 12
 ///   levels → `null`. A non-string column value that is already an object is sanitised the same
 ///   way. The merge reads every key except `vm_id`, `used_*_pct`, `reset_*_at` and `updated_at`.
+/// Map a probed proxy RTT (`proxies.latency_ms`) to the default Codex `sub_weight`
+/// when a slot has no explicit manual `policy.weight` / `weight`.
+pub fn codex_proxy_latency_default_weight(latency_ms: u32) -> f64 {
+    match latency_ms {
+        0 => 10.0,
+        1..=60 => 40.0,
+        61..=150 => 22.0,
+        151..=300 => 10.0,
+        301..=500 => 4.0,
+        _ => 2.0,
+    }
+}
+
 pub fn build_codex_node(
     raw_vm: &Value,
     runtime: Option<&Value>,
@@ -1553,6 +1566,18 @@ pub fn build_codex_node(
     acct: Option<&Value>,
     live_reset_7d_ms: Option<f64>,
     ctx: &SlotCtx<'_>,
+) -> Option<CodexOut> {
+    build_codex_node_with_proxy_latency(raw_vm, runtime, i, acct, live_reset_7d_ms, ctx, None)
+}
+
+pub fn build_codex_node_with_proxy_latency(
+    raw_vm: &Value,
+    runtime: Option<&Value>,
+    i: usize,
+    acct: Option<&Value>,
+    live_reset_7d_ms: Option<f64>,
+    ctx: &SlotCtx<'_>,
+    proxy_latency_ms: Option<u32>,
 ) -> Option<CodexOut> {
     if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
         return None;
@@ -1640,12 +1665,20 @@ pub fn build_codex_node(
     } else {
         optional_positive_int(rpm_src)
     };
-    let sub_weight = clamp_int(
-        coalesce(&[prop(policy, "weight"), prop(v, "weight")]),
-        1.0,
-        1000.0,
-        10.0,
-    );
+    let explicit_weight = coalesce(&[prop(policy, "weight"), prop(v, "weight")]);
+    let latency_weight_enabled = crate::js::path(
+        Some(ctx.routing),
+        &["vendors", "openai", "scheduler", "proxy_latency_weighting"],
+    ) != Some(&Value::Bool(false));
+    let default_weight = if is_nullish(explicit_weight) && latency_weight_enabled {
+        proxy_latency_ms
+            .filter(|&ms| ms > 0)
+            .map(codex_proxy_latency_default_weight)
+            .unwrap_or(10.0)
+    } else {
+        10.0
+    };
+    let sub_weight = clamp_int(explicit_weight, 1.0, 1000.0, default_weight);
     let status_lower = if truthy(prop(v, "status")) {
         to_js_string(prop(v, "status")).trim().to_lowercase()
     } else {
@@ -2369,6 +2402,82 @@ mod codex_credits_tests {
         assert_eq!(off.node["weight_tier_mode"], json!("manual"));
         assert_eq!(off.node["weight_tier"], json!(1));
         assert_eq!(off.node["auto_weight_tier"], Value::Null);
+    }
+
+    #[test]
+    fn codex_proxy_latency_sets_default_sub_weight_unless_explicit_or_disabled() {
+        let now = 1_800_000_000_000.0;
+        let base_vm = json!({
+            "id": "cx-rtt-test",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true
+        });
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: false,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        for (rtt, expected) in [
+            (Some(25), 40.0),
+            (Some(60), 40.0),
+            (Some(120), 22.0),
+            (Some(250), 10.0),
+            (Some(420), 4.0),
+            (Some(900), 2.0),
+            (Some(0), 10.0),
+            (None, 10.0),
+        ] {
+            let out = build_codex_node_with_proxy_latency(&base_vm, None, 0, None, None, &ctx, rtt)
+                .expect("codex node");
+            assert_eq!(
+                out.node["sub_weight"].as_f64(),
+                Some(expected),
+                "rtt={rtt:?}"
+            );
+        }
+
+        // Explicit policy.weight always wins.
+        let mut pinned_vm = base_vm.clone();
+        pinned_vm["policy"] = json!({ "weight": 77 });
+        let out =
+            build_codex_node_with_proxy_latency(&pinned_vm, None, 0, None, None, &ctx, Some(900))
+                .expect("pinned codex node");
+        assert_eq!(out.node["sub_weight"].as_f64(), Some(77.0));
+
+        // Kill-switch disables latency weighting cleanly.
+        let disabled_routing = json!({
+            "vendors": { "openai": { "scheduler": { "proxy_latency_weighting": false } } }
+        });
+        let disabled_js = vm2_sched_helpers::slot::json_bridge::from_serde(&disabled_routing);
+        let disabled_ctx = SlotCtx {
+            routing: &disabled_routing,
+            routing_js: &disabled_js,
+            ..ctx
+        };
+        let out = build_codex_node_with_proxy_latency(
+            &base_vm,
+            None,
+            0,
+            None,
+            None,
+            &disabled_ctx,
+            Some(25),
+        )
+        .expect("disabled codex node");
+        assert_eq!(out.node["sub_weight"].as_f64(), Some(10.0));
     }
 
     #[test]

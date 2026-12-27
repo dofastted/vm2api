@@ -1398,6 +1398,77 @@ fn resolve_day_key_in_tz(now_ms: u64, reset_tz: &str) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+fn build_proxy_latency_ms_by_vm(raw_vms: &[Value], proxies: &[Value]) -> HashMap<String, u32> {
+    let parse_latency = |v: Option<&Value>| -> Option<u32> {
+        let raw = v?.as_u64().or_else(|| {
+            v?.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f.round() as u64)
+        })?;
+        (1..=60_000).contains(&raw).then_some(raw as u32)
+    };
+    let mut by_proxy_id: HashMap<String, u32> = HashMap::new();
+    let mut by_vm_bound: HashMap<String, u32> = HashMap::new();
+    for row in proxies {
+        if row.get("enabled") == Some(&Value::Bool(false))
+            || row.get("status").and_then(Value::as_str) == Some("dead")
+        {
+            continue;
+        }
+        let Some(lat) = parse_latency(row.get("latency_ms")) else {
+            continue;
+        };
+        if let Some(pid) = row
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_proxy_id.insert(pid.to_owned(), lat);
+        }
+        if let Some(vid) = row
+            .get("bound_vm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_vm_bound.insert(vid.to_owned(), lat);
+        }
+        if let Some(arr) = row.get("bound_vm_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(vid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    by_vm_bound.insert(vid.to_owned(), lat);
+                }
+            }
+        }
+    }
+    let mut out: HashMap<String, u32> = HashMap::new();
+    for vm in raw_vms {
+        let Some(vm_id) = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pid = vm
+            .pointer("/proxy/id")
+            .and_then(Value::as_str)
+            .or_else(|| vm.get("proxy_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lat = pid
+            .and_then(|id| by_proxy_id.get(id).copied())
+            .or_else(|| by_vm_bound.get(vm_id).copied())
+            .or_else(|| parse_latency(vm.pointer("/proxy/latency_ms")));
+        if let Some(ms) = lat {
+            out.insert(vm_id.to_owned(), ms);
+        }
+    }
+    out
+}
+
 fn json_proxy_rows_to_js_objects(rows: &[Value]) -> Vec<JsObject> {
     rows.iter()
         .filter_map(
@@ -1995,6 +2066,7 @@ impl RustTopologyController {
         let codex_runtime = pg.codex_runtime;
         let gemini_owners = Some(pg.gemini_owners);
         let proxy_rows = json_proxy_rows_to_js_objects(&pg.proxies);
+        let proxy_latency_ms_by_vm = build_proxy_latency_ms_by_vm(&disk.raw_vms, &pg.proxies);
         let risk_audit_policy = pg.risk_audit_policy;
         let ipv6_enabled = pg
             .proxy_cfg
@@ -2131,6 +2203,7 @@ impl RustTopologyController {
         let input = TopologyInput {
             vms,
             codex_runtime,
+            proxy_latency_ms_by_vm,
             live_reset_7d_ms,
             api_endpoints,
             accounts,

@@ -146,6 +146,36 @@ pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_ou
     }
 }
 
+#[tokio::test]
+async fn codex_sideband_frames_do_not_commit_before_overloaded_failure() {
+    let body = concat!(
+        "event: response\n",
+        "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":12}}}\n\n",
+        "event: response\n",
+        "data: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q\"}}\n\n",
+        "event: response\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q\",\"model\":\"gpt-5.4\"}}\n\n",
+        "event: response\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}}\n\n",
+    );
+    let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(Some(
+        Bytes::from_static(body.as_bytes()),
+    )));
+    let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+    let err = hold_until_first_stream_commit(
+        &mut AttemptDiagnostics::default(),
+        &mut stream,
+        &mut decoder,
+        true,
+        "gpt-5.4",
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .expect_err("sideband + created + failed must remain retryable");
+    assert!(err.retryable, "err={err:?}");
+    assert_eq!(err.code.as_str(), "server_is_overloaded");
+}
+
 /// The conversion encoder is the path a Responses stream actually takes today (the raw
 /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
 /// the HTTP SSE and the WebSocket flavour.

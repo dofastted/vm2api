@@ -1214,9 +1214,15 @@ impl ResponsesUpstreamEventDecoder {
             | "ping"
             | "keepalive"
             | "response.keepalive"
-            | "codex.rate_limits"
+            | "response.queued"
+            | "response.metadata"
             | "codex.response.metadata"
-            | "response.metadata" => return Ok(()),
+            | "codex.rate_limits"
+            | "response.rate_limits"
+            | "rate_limits"
+            | "rate_limits.updated"
+            | "kin_prompt_mask" => return Ok(()),
+            t if t.starts_with("codex.") => return Ok(()),
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     self.handle_output_item(item, output_index, item_id, false, out);

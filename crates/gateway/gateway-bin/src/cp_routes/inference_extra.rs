@@ -909,7 +909,8 @@ pub(crate) fn sniff_audio_container(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Exact playback length for containers that state it in their header (WAV, FLAC).
+/// Playback length in seconds parsed from container headers/frames (WAV, FLAC, OGG/Opus,
+/// M4A/MP4 `mvhd`, WebM/Matroska EBML, and MP3 MPEG frames).
 pub(crate) fn audio_duration_secs(bytes: &[u8]) -> Option<f64> {
     let rd_u32_le = |at: usize| -> Option<u32> {
         bytes
@@ -941,7 +942,258 @@ pub(crate) fn audio_duration_secs(bytes: &[u8]) -> Option<f64> {
             return Some(total_samples as f64 / sample_rate as f64);
         }
     }
+    if bytes.starts_with(b"OggS") {
+        return ogg_opus_duration_secs(bytes);
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return mp4_mvhd_duration_secs(bytes);
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return webm_ebml_duration_secs(bytes);
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2
+            && bytes[0] == 0xFF
+            && (bytes[1] & 0xE0) == 0xE0
+            && (bytes[1] & 0xF6) != 0xF0)
+    {
+        return mp3_frames_duration_secs(bytes);
+    }
     None
+}
+
+fn ogg_opus_duration_secs(bytes: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    let mut max_granule = 0u64;
+    let mut sample_rate = 48_000u64;
+    while pos + 27 <= bytes.len() {
+        if &bytes[pos..pos + 4] != b"OggS" {
+            pos += 1;
+            continue;
+        }
+        let granule = u64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+        if granule != u64::MAX && granule > max_granule {
+            max_granule = granule;
+        }
+        let seg_count = bytes[pos + 26] as usize;
+        let seg_end = pos + 27 + seg_count;
+        if seg_end > bytes.len() {
+            break;
+        }
+        let page_body_len: usize = bytes[pos + 27..seg_end].iter().map(|&b| b as usize).sum();
+        let body_start = seg_end;
+        let body_end = body_start.saturating_add(page_body_len).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        if body.len() >= 16 && &body[0..7] == b"\x01vorbis" {
+            let sr = u32::from_le_bytes(body[12..16].try_into().ok()?);
+            if sr > 0 {
+                sample_rate = u64::from(sr);
+            }
+        }
+        pos = body_end;
+    }
+    (max_granule > 0 && sample_rate > 0).then(|| max_granule as f64 / sample_rate as f64)
+}
+
+fn mp4_mvhd_duration_secs(bytes: &[u8]) -> Option<f64> {
+    fn scan(buf: &[u8], depth: u8) -> Option<f64> {
+        if depth > 4 {
+            return None;
+        }
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
+            let box_type = &buf[pos + 4..pos + 8];
+            let (header_len, box_size) = match size32 {
+                0 => (8usize, buf.len().saturating_sub(pos)),
+                1 if pos + 16 <= buf.len() => {
+                    let s64 = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().ok()?);
+                    (16usize, usize::try_from(s64).ok()?)
+                }
+                n if n >= 8 => (8usize, n),
+                _ => return None,
+            };
+            let end = pos.checked_add(box_size)?.min(buf.len());
+            if end < pos + header_len {
+                return None;
+            }
+            let payload = &buf[pos + header_len..end];
+            if box_type == b"mvhd" && payload.len() >= 20 {
+                let version = payload[0];
+                if version == 0 && payload.len() >= 20 {
+                    let timescale = u32::from_be_bytes(payload[12..16].try_into().ok()?);
+                    let duration = u32::from_be_bytes(payload[16..20].try_into().ok()?);
+                    if timescale > 0 && duration > 0 {
+                        return Some(f64::from(duration) / f64::from(timescale));
+                    }
+                } else if version == 1 && payload.len() >= 32 {
+                    let timescale = u32::from_be_bytes(payload[20..24].try_into().ok()?);
+                    let duration = u64::from_be_bytes(payload[24..32].try_into().ok()?);
+                    if timescale > 0 && duration > 0 {
+                        return Some(duration as f64 / f64::from(timescale));
+                    }
+                }
+            } else if box_type == b"moov" {
+                if let Some(d) = scan(payload, depth + 1) {
+                    return Some(d);
+                }
+            }
+            pos = end;
+        }
+        None
+    }
+    scan(bytes, 0)
+}
+
+fn read_ebml_vint(bytes: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize)> {
+    let first = *bytes.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || pos + width > bytes.len() {
+        return None;
+    }
+    let mut val = if keep_marker {
+        u64::from(first)
+    } else {
+        u64::from(first & ((1u8 << (8 - width)) - 1))
+    };
+    for &b in &bytes[pos + 1..pos + width] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some((val, width))
+}
+
+fn webm_ebml_duration_secs(bytes: &[u8]) -> Option<f64> {
+    fn parse_info(buf: &[u8]) -> Option<f64> {
+        let mut pos = 0usize;
+        let mut scale_ns: u64 = 1_000_000;
+        let mut duration: Option<f64> = None;
+        while pos < buf.len() {
+            let (id, id_len) = read_ebml_vint(buf, pos, true)?;
+            pos += id_len;
+            let (size, sz_len) = read_ebml_vint(buf, pos, false)?;
+            pos += sz_len;
+            let sz = usize::try_from(size).ok()?;
+            let end = pos.checked_add(sz)?.min(buf.len());
+            let data = &buf[pos..end];
+            if id == 0x2AD7B1 && !data.is_empty() && data.len() <= 8 {
+                let mut v = 0u64;
+                for &b in data {
+                    v = (v << 8) | u64::from(b);
+                }
+                if v > 0 {
+                    scale_ns = v;
+                }
+            } else if id == 0x4489 {
+                if data.len() == 4 {
+                    let f = f32::from_be_bytes(data.try_into().ok()?);
+                    if f.is_finite() && f > 0.0 {
+                        duration = Some(f64::from(f));
+                    }
+                } else if data.len() == 8 {
+                    let f = f64::from_be_bytes(data.try_into().ok()?);
+                    if f.is_finite() && f > 0.0 {
+                        duration = Some(f);
+                    }
+                }
+            }
+            pos = end;
+        }
+        duration.map(|d| d * (scale_ns as f64) / 1e9)
+    }
+
+    let mut pos = 0usize;
+    let limit = bytes.len().min(512 * 1024);
+    while pos < limit {
+        let (id, id_len) = read_ebml_vint(bytes, pos, true)?;
+        pos += id_len;
+        let (size, sz_len) = read_ebml_vint(bytes, pos, false)?;
+        pos += sz_len;
+        let is_unknown = size == ((1u64 << (7 * sz_len)) - 1);
+        if id == 0x18538067 {
+            // Segment: descend into its children directly.
+            continue;
+        }
+        let sz = if is_unknown {
+            bytes.len().saturating_sub(pos)
+        } else {
+            usize::try_from(size).ok()?
+        };
+        let end = pos.checked_add(sz)?.min(bytes.len());
+        if id == 0x1549A966 {
+            return parse_info(&bytes[pos..end]);
+        }
+        if is_unknown {
+            break;
+        }
+        pos = end;
+    }
+    None
+}
+
+fn mp3_frames_duration_secs(bytes: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
+        let tag_size = ((bytes[6] as usize & 0x7F) << 21)
+            | ((bytes[7] as usize & 0x7F) << 14)
+            | ((bytes[8] as usize & 0x7F) << 7)
+            | (bytes[9] as usize & 0x7F);
+        pos = (10 + tag_size).min(bytes.len());
+    }
+    const BITRATES_V1_L3: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const BITRATES_V2_L3: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const SR_V1: [u32; 4] = [44_100, 48_000, 32_000, 0];
+    const SR_V2: [u32; 4] = [22_050, 24_000, 16_000, 0];
+    const SR_V25: [u32; 4] = [11_025, 12_000, 8_000, 0];
+
+    let mut total_secs = 0.0f64;
+    let mut frames = 0u64;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF || (bytes[pos + 1] & 0xE0) != 0xE0 {
+            pos += 1;
+            continue;
+        }
+        let ver_bits = (bytes[pos + 1] >> 3) & 0x03;
+        let layer_bits = (bytes[pos + 1] >> 1) & 0x03;
+        let br_idx = ((bytes[pos + 2] >> 4) & 0x0F) as usize;
+        let sr_idx = ((bytes[pos + 2] >> 2) & 0x03) as usize;
+        let pad = ((bytes[pos + 2] >> 1) & 0x01) as usize;
+        if ver_bits == 1 || layer_bits != 1 {
+            pos += 1;
+            continue;
+        }
+        let bitrate_kbps = if ver_bits == 3 {
+            BITRATES_V1_L3[br_idx]
+        } else {
+            BITRATES_V2_L3[br_idx]
+        };
+        let sr = match ver_bits {
+            3 => SR_V1[sr_idx],
+            2 => SR_V2[sr_idx],
+            0 => SR_V25[sr_idx],
+            _ => 0,
+        };
+        if bitrate_kbps == 0 || sr == 0 {
+            pos += 1;
+            continue;
+        }
+        let samples_per_frame = if ver_bits == 3 { 1152usize } else { 576usize };
+        let frame_len =
+            (samples_per_frame / 8) * (bitrate_kbps as usize * 1000) / (sr as usize) + pad;
+        if frame_len < 4 || pos + frame_len > bytes.len() {
+            break;
+        }
+        total_secs += samples_per_frame as f64 / f64::from(sr);
+        frames += 1;
+        pos += frame_len;
+    }
+    (frames > 0 && total_secs > 0.0).then_some(total_secs)
 }
 
 /// Maps the requested model onto the Gemini model that performs the transcription.
@@ -950,7 +1202,7 @@ pub(crate) fn resolve_transcription_model(raw: &str) -> Result<String, String> {
     let lower = model.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe"
+        "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe" | "gpt-transcribe"
     ) {
         return Ok(DEFAULT_TRANSCRIPTION_MODEL.to_owned());
     }
@@ -1366,12 +1618,10 @@ async fn handle_audio_transcriptions_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let form =
-        match parse_transcription_form(&plain_bytes, &ct, transcription_max_file_bytes(body_limit))
-        {
-            Ok(f) => f,
-            Err((status, code, msg)) => return transcription_error(status, code, msg),
-        };
+    let form = match parse_transcription_form(&plain_bytes, &ct, MAX_TRANSCRIPTION_FILE_BYTES) {
+        Ok(f) => f,
+        Err((status, code, msg)) => return transcription_error(status, code, msg),
+    };
     drop(plain_bytes);
     let Some(mime) = sniff_audio_container(&form.file) else {
         return transcription_error(
@@ -1404,6 +1654,18 @@ async fn handle_audio_transcriptions_inner(
             &routing.raw,
         )
         .await;
+    }
+
+    let gemini_max_file_bytes = transcription_max_file_bytes(body_limit);
+    if form.file.len() > gemini_max_file_bytes {
+        return transcription_error(
+            413,
+            "file_too_large",
+            format!(
+                "Audio file is {} bytes; the limit is {gemini_max_file_bytes} bytes",
+                form.file.len()
+            ),
+        );
     }
 
     let gemini_model = match resolve_transcription_model(&form.model) {

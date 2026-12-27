@@ -41,6 +41,9 @@ const DEFAULT_TRANSCRIBE_UPSTREAM_URL: &str = "https://chatgpt.com/backend-api/t
 const TRANSCRIBE_USER_AGENT: &str = "codex_cli_rs/0.0.0";
 const MAX_TRANSCRIBE_UPSTREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const TRANSCRIBE_UPSTREAM_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_TRANSCRIBE_PRICE_USD_PER_MIN: f64 = 0.006;
+const MIN_TRANSCRIBE_BILLABLE_SECS: f64 = 10.0;
+const FALLBACK_AUDIO_BYTES_PER_SEC: f64 = 16_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptionBackendPreference {
@@ -66,7 +69,7 @@ pub(crate) fn effective_transcription_backend_preference() -> TranscriptionBacke
 pub(crate) fn is_openai_transcription_alias(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe"
+        "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe" | "gpt-transcribe"
     )
 }
 
@@ -78,12 +81,43 @@ fn effective_transcribe_upstream_url() -> String {
         .unwrap_or_else(|| DEFAULT_TRANSCRIBE_UPSTREAM_URL.to_owned())
 }
 
-fn effective_transcribe_price_usd() -> f64 {
+fn effective_transcribe_price_usd_per_min() -> f64 {
+    std::env::var("KIN_CODEX_TRANSCRIBE_PRICE_USD_PER_MIN")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10.0)
+        .unwrap_or(DEFAULT_TRANSCRIBE_PRICE_USD_PER_MIN)
+}
+
+fn explicit_fixed_transcribe_price_usd() -> Option<f64> {
+    if std::env::var("KIN_CODEX_TRANSCRIBE_PRICE_USD_PER_MIN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
     std::env::var("KIN_CODEX_TRANSCRIBE_PRICE_USD")
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10.0)
-        .unwrap_or(0.0)
+}
+
+pub(crate) fn compute_transcribe_equiv_usd(
+    audio_duration_secs: Option<f64>,
+    file_bytes: usize,
+    price_usd_per_min: f64,
+    explicit_fixed_usd: Option<f64>,
+) -> f64 {
+    if let Some(fixed) = explicit_fixed_usd {
+        return (fixed * 1e6).round() / 1e6;
+    }
+    let raw_secs = match audio_duration_secs {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        _ => (file_bytes as f64) / FALLBACK_AUDIO_BYTES_PER_SEC,
+    };
+    let billed_secs = raw_secs.ceil().max(MIN_TRANSCRIBE_BILLABLE_SECS);
+    let usd = (billed_secs / 60.0) * price_usd_per_min;
+    (usd * 1e6).round() / 1e6
 }
 
 /// Prefer `openai-degraded` Codex slots first so audio transcription does not compete with
@@ -328,9 +362,16 @@ async fn record_codex_transcribe_usage(
     status: u16,
     attempt_count: i32,
     duration_ms: i64,
+    audio_duration_secs: Option<f64>,
+    file_bytes: usize,
     session_id: Option<String>,
 ) {
-    let equiv_usd = effective_transcribe_price_usd();
+    let equiv_usd = compute_transcribe_equiv_usd(
+        audio_duration_secs,
+        file_bytes,
+        effective_transcribe_price_usd_per_min(),
+        explicit_fixed_transcribe_price_usd(),
+    );
     let rate_mult = if api_key.rate_multiplier.is_finite() && api_key.rate_multiplier > 0.0 {
         api_key.rate_multiplier
     } else {
@@ -372,7 +413,7 @@ async fn record_codex_transcribe_usage(
         rate_multiplier: Some(rate_mult),
         total_cost: Some(equiv_usd),
         actual_cost: Some(actual_usd),
-        price_source: Some("codex_transcribe".into()),
+        price_source: Some(vm2_core::routing::CODEX_TRANSCRIBE_PRICE_SOURCE.into()),
         session_id,
         ..UsageLogRow::default()
     };
@@ -760,6 +801,8 @@ pub(crate) async fn handle_codex_transcription(
                     status,
                     attempt_idx as i32,
                     started_at.elapsed().as_millis() as i64,
+                    duration,
+                    form.file.len(),
                     sess_id,
                 )
                 .await;
@@ -844,8 +887,38 @@ mod tests {
         assert!(is_openai_transcription_alias(" WHISPER-1 "));
         assert!(is_openai_transcription_alias("gpt-4o-transcribe"));
         assert!(is_openai_transcription_alias("gpt-4o-mini-transcribe"));
+        assert!(is_openai_transcription_alias("gpt-transcribe"));
         assert!(!is_openai_transcription_alias("gemini-3.8-flash"));
         assert!(!is_openai_transcription_alias("gpt-5.4"));
+    }
+
+    #[test]
+    fn transcribe_duration_cost_math() {
+        // Under 10s floors to 10s ($0.006/min => $0.001).
+        assert_eq!(
+            compute_transcribe_equiv_usd(Some(3.2), 1024, 0.006, None),
+            0.001
+        );
+        // 60s => $0.006.
+        assert_eq!(
+            compute_transcribe_equiv_usd(Some(60.0), 1024, 0.006, None),
+            0.006
+        );
+        // 61.1s ceils to 62s => $0.0062.
+        assert_eq!(
+            compute_transcribe_equiv_usd(Some(61.1), 1024, 0.006, None),
+            0.0062
+        );
+        // Unknown duration falls back to bytes / 16KB/s with 10s floor.
+        assert_eq!(
+            compute_transcribe_equiv_usd(None, 320_000, 0.006, None),
+            0.002
+        );
+        // Explicit fixed override still respected when configured.
+        assert_eq!(
+            compute_transcribe_equiv_usd(Some(120.0), 1024, 0.006, Some(0.01)),
+            0.01
+        );
     }
 
     #[test]

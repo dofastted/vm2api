@@ -484,6 +484,10 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
     };
     let truncated = outcome.is_none();
+    // Release the downstream SSE body sender immediately once the stream pump finishes so
+    // hyper flushes HTTP/1.1 chunked EOF (`0\r\n\r\n`) before lease release and PG/Redis billing.
+    drop(processor_opt);
+    drop(tx_watch);
 
     let (
         mut usage,
@@ -1366,6 +1370,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut first_token_ms: Option<i64> = None;
     let mut hop_first_token_ms: Option<i64> = None;
     let mut t6_first_flush_ms: Option<i64> = None;
+    let mut hop_first_flush_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
     let mut observed_claude_tool_use_ids: Vec<String> = Vec::new();
 
@@ -1440,6 +1445,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         if t6_first_flush_ms.is_none() {
             t6_first_flush_ms = Some(started_at.elapsed().as_millis() as i64);
+            hop_first_flush_ms = Some(hop_started_at.elapsed().as_millis() as i64);
         }
         if tx.send(frozen).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
@@ -1753,6 +1759,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                         if t6_first_flush_ms.is_none() {
                             t6_first_flush_ms = Some(started_at.elapsed().as_millis() as i64);
+                            hop_first_flush_ms = Some(hop_started_at.elapsed().as_millis() as i64);
                         }
                         if tx.send(frozen).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
@@ -2158,7 +2165,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             None
         };
         if let Some(frame) = terminal_frame {
-            let Ok(permit) = tx.reserve().await else {
+            let Ok(permit) = tx.clone().reserve_owned().await else {
                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                 if defer_gemini_terminal_stop {
                     clear_gemini_continuation_ids(
@@ -2266,6 +2273,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         permit.send(frame);
     }
+    // Close the downstream SSE channel as soon as the terminal frame is queued so hyper emits
+    // HTTP/1.1 chunked EOF (`0\r\n\r\n`) immediately instead of waiting on lease/billing writes.
+    drop(tx);
     drop(stream_gemini_lineage_lease);
 
     let mid_stream_verdict = stream_error
@@ -2392,6 +2402,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         let _ = lease_guard.release_ok(
             release_ttft_for_decoded_stream(
                 upstream_is_sse,
+                hop_first_flush_ms,
                 generic_hop_first_byte_ms,
                 hop_first_token_ms,
             ),
@@ -3108,16 +3119,22 @@ fn release_ttft_from_first_token(first_token_ms: Option<i64>) -> Option<u64> {
     first_token_ms.map(|ms| ms.max(0) as u64)
 }
 
-/// For SSE streams, upstream HTTP/SSE framing (first event/preamble) reflects slot/proxy
-/// responsiveness without charging model silent reasoning time into the node's EWMA.
-/// For non-SSE streams, keep charging only a measured first token (`#4495` follow-up).
+/// For SSE streams, prefer the first real downstream SSE flush clock (`hop_first_flush_ms`)
+/// so QualityStats EWMA reflects actual first-event latency rather than pre-commit sideband
+/// frames like `codex.rate_limits`; fall back to `generic_hop_first_byte_ms` when no chunk was
+/// flushed. For non-SSE streams, keep charging only a measured first token (`#4495` follow-up).
 fn release_ttft_for_decoded_stream(
     upstream_is_sse: bool,
+    hop_first_flush_ms: Option<i64>,
     generic_hop_first_byte_ms: i64,
     hop_first_token_ms: Option<i64>,
 ) -> Option<u64> {
     if upstream_is_sse {
-        Some(generic_hop_first_byte_ms.max(0) as u64)
+        Some(
+            hop_first_flush_ms
+                .unwrap_or(generic_hop_first_byte_ms)
+                .max(0) as u64,
+        )
     } else {
         release_ttft_from_first_token(hop_first_token_ms)
     }
@@ -3135,16 +3152,26 @@ mod release_ttft_tests {
     }
 
     #[test]
-    fn sse_stream_uses_hop_first_byte_ms_instead_of_reasoning_delayed_token() {
+    fn sse_stream_uses_first_flush_ms_with_hop_first_byte_fallback() {
         assert_eq!(
-            release_ttft_for_decoded_stream(true, 850, Some(9200)),
+            release_ttft_for_decoded_stream(true, Some(1520), 716, Some(9200)),
+            Some(1520)
+        );
+        assert_eq!(
+            release_ttft_for_decoded_stream(true, None, 850, Some(9200)),
             Some(850)
         );
-        assert_eq!(release_ttft_for_decoded_stream(true, -3, None), Some(0));
         assert_eq!(
-            release_ttft_for_decoded_stream(false, 850, Some(9200)),
+            release_ttft_for_decoded_stream(true, None, -3, None),
+            Some(0)
+        );
+        assert_eq!(
+            release_ttft_for_decoded_stream(false, Some(1520), 850, Some(9200)),
             Some(9200)
         );
-        assert_eq!(release_ttft_for_decoded_stream(false, 850, None), None);
+        assert_eq!(
+            release_ttft_for_decoded_stream(false, Some(1520), 850, None),
+            None
+        );
     }
 }
