@@ -2609,6 +2609,8 @@ pub struct CommitOpts {
     pub occupied: Vec<String>,
     pub actor: String,
     pub load_source: String,
+    /// Explicitly bypass cross-slot duplicate `refresh_token` conflict refusal (default `false`).
+    pub allow_duplicate_refresh: bool,
 }
 
 /// The commit result (`{ ok, status, vm, renamed_from, fingerprint_preserved, proxy_created }`).
@@ -2912,6 +2914,30 @@ impl PackageCommit<'_> {
         let mut prev_raw: Option<String> = None;
         let mut vm: JsObject;
         let mut created_files = false;
+        // Cross-slot duplicate refresh_token guard (before pinning specs or creating files):
+        // refuse importing a Claude OAuth refresh_token already held on disk by another live slot
+        // (including running slots temporarily marked `unschedulable`) unless explicitly opted in.
+        if !pkg_is_codex && !opts.allow_duplicate_refresh {
+            if let Some(pkg_rt) = spec
+                .credential
+                .as_ref()
+                .and_then(|c| plain(c.get("oauth")))
+                .and_then(|o| o.get("refresh_token").or_else(|| o.get("refreshToken")))
+                .map(JsValue::to_js_string)
+            {
+                if let Some(conflict_slot_id) =
+                    detect_cross_slot_duplicate_refresh_token(&self.store.vms_dir(), &id, &pkg_rt)
+                {
+                    return Err(PkgError {
+                        status: 409,
+                        code: "duplicate_refresh_token_conflict".into(),
+                        message: format!(
+                            "该 refresh_token 已在活跃槽位 {conflict_slot_id} 中使用，已拒绝双写导入以避免单次轮换令牌并发刷新吊销"
+                        ),
+                    });
+                }
+            }
+        }
         // The packaged source is pinned for the new slot before its computer is built from it;
         // a failure later on removes the copy again.
         let mut pinned: Option<(crate::identity::custom_spec::ComputerSpecStore, JsValue)> = None;
@@ -3202,10 +3228,9 @@ impl PackageCommit<'_> {
                 disk_cred.as_ref(),
                 spec.credential.as_ref().and_then(|c| plain(c.get("oauth"))),
             ) {
-                if vm2_oauth::credfile::credential_newer_on_disk(
-                    &to_serde(&JsValue::Object(disk.clone())),
-                    &to_serde(&JsValue::Object(oauth.clone())),
-                ) {
+                let disk_v = to_serde(&JsValue::Object(disk.clone()));
+                let oauth_v = to_serde(&JsValue::Object(oauth.clone()));
+                if vm2_oauth::credfile::credential_newer_on_disk(&disk_v, &oauth_v) {
                     return Err(newer_on_disk_error("过期时间更晚"));
                 }
                 let refreshed = vm
@@ -3221,9 +3246,24 @@ impl PackageCommit<'_> {
                     .get("refresh_token")
                     .map(JsValue::to_js_string)
                     .unwrap_or_default();
+                let disk_rt_t = disk_rt.trim();
+                let pkg_rt_t = pkg_rt.trim();
                 if let (Some(r), Some(e)) = (refreshed, spec.exported_at_ms) {
-                    if r > e && !disk_rt.trim().is_empty() && disk_rt.trim() != pkg_rt.trim() {
+                    if r > e && !disk_rt_t.is_empty() && disk_rt_t != pkg_rt_t {
                         return Err(newer_on_disk_error("导出之后刷新过"));
+                    }
+                }
+                if !disk_rt_t.is_empty() && !pkg_rt_t.is_empty() && disk_rt_t != pkg_rt_t {
+                    let disk_exp = vm2_oauth::credfile::expires_at_to_ms(
+                        disk_v.get("expires_at").or_else(|| disk_v.get("expiresAt")),
+                    );
+                    let pkg_exp = vm2_oauth::credfile::expires_at_to_ms(
+                        oauth_v
+                            .get("expires_at")
+                            .or_else(|| oauth_v.get("expiresAt")),
+                    );
+                    if pkg_exp <= 0.0 && disk_exp > self.now_ms as f64 {
+                        return Err(newer_on_disk_error("未带过期时间且盘上存在未过期轮换令牌"));
                     }
                 }
             }
@@ -3891,6 +3931,46 @@ impl PackageCommit<'_> {
         let _ = credential_mode_from_oauth;
         Ok(())
     }
+}
+
+fn detect_cross_slot_duplicate_refresh_token(
+    vms_dir: &str,
+    target_vm_id: &str,
+    incoming_rt: &str,
+) -> Option<String> {
+    let trimmed = js_trim(incoming_rt);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let incoming_digest = vm2_oauth::journal::token_digest(trimmed);
+    let (records, _) = crate::vm_file::scan_vm_records(vms_dir);
+    for (other_id, obj) in records {
+        if other_id == target_vm_id {
+            continue;
+        }
+        let status = obj
+            .get("status")
+            .map(JsValue::to_js_string)
+            .map(|s| js_trim(&s).to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(status.as_str(), "deleted" | "deleting" | "stopped") {
+            continue;
+        }
+        let other_home = Path::new(vms_dir).join(&other_id).join("cli-home");
+        let Some(other_cred) = vm2_oauth::credfile::read_worker_credential_file(&other_home) else {
+            continue;
+        };
+        let other_rt = other_cred
+            .get("refresh_token")
+            .or_else(|| other_cred.get("refreshToken"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !other_rt.is_empty() && vm2_oauth::journal::token_digest(other_rt) == incoming_digest {
+            return Some(other_id);
+        }
+    }
+    None
 }
 
 fn account_hints(
@@ -4915,5 +4995,204 @@ mod computer_system_import_tests {
             out_def.get("source").and_then(JsValue::as_str),
             Some("sub2api-account-export")
         );
+    }
+
+    #[test]
+    fn package_commit_guards_cross_slot_duplicate_rt_and_dateless_stale_writeback() {
+        let now_ms = 1_700_000_000_000_i64;
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-pkg-afo-rt-guard-{}",
+            crate::lifecycle::power::uuid_v4()
+        ));
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let store = crate::vm_file::VmStore::new(
+            root_str.clone(),
+            std::sync::Arc::new(crate::util::FixedClock(now_ms)),
+        );
+
+        let write_slot = |vm_id: &str, status: &str, unschedulable: bool, rt: &str, exp_ms: i64| {
+            let mut rec = JsObject::new();
+            rec.set("id", vm_id);
+            rec.set("status", status);
+            rec.set("unschedulable", unschedulable);
+            rec.set("platform", "anthropic");
+            let mut claude = JsObject::new();
+            claude.set("account_uuid", format!("acct-{vm_id}"));
+            claude.set("has_refresh", true);
+            rec.set("claude", JsValue::Object(claude));
+            store.write(vm_id, &rec).unwrap();
+            let home = root.join("vms").join(vm_id).join("cli-home");
+            vm2_oauth::credfile::write_worker_credential_file(
+                &home,
+                &serde_json::json!({
+                    "access_token": format!("sk-ant-oat01-{vm_id}"),
+                    "refresh_token": rt,
+                    "expires_at": exp_ms,
+                    "account_uuid": format!("acct-{vm_id}"),
+                    "source": "afo-second-link",
+                }),
+                &WriteOptions {
+                    now_ms: Some(now_ms),
+                    ..WriteOptions::default()
+                },
+            )
+            .unwrap();
+        };
+
+        // 1. Live running slot (even temporarily quarantined/unschedulable) holds rt-live-001.
+        write_slot(
+            "vm-live-01",
+            "running",
+            true,
+            "sk-ant-ort01-live-001",
+            now_ms + 3_600_000,
+        );
+        // 2. Stopped slot holds rt-stopped-002 (must NOT block new imports).
+        write_slot(
+            "vm-stop-02",
+            "stopped",
+            false,
+            "sk-ant-ort01-stopped-002",
+            now_ms + 3_600_000,
+        );
+
+        let make_pkg = |rt: &str, acct: &str, exp_ms: Option<i64>| {
+            let mut oauth = JsObject::new();
+            oauth.set("access_token", "sk-ant-oat01-incoming");
+            oauth.set("refresh_token", rt);
+            oauth.set("account_uuid", acct);
+            oauth.set("source", "afo-second-link");
+            if let Some(e) = exp_ms {
+                oauth.set("expires_at", e as f64);
+            }
+            let mut export_doc = JsObject::new();
+            export_doc.set("credentials", JsValue::Object(oauth));
+            let mut cred = JsObject::new();
+            cred.set("platform", "anthropic");
+            cred.set("export", JsValue::Object(export_doc));
+            let mut vm = JsObject::new();
+            vm.set("platform", "anthropic");
+            vm.set("runtime_type", "docker");
+            let mut doc = JsObject::new();
+            doc.set("type", "vm2api-vm-package");
+            doc.set("version", 2.0);
+            doc.set("vm", JsValue::Object(vm));
+            doc.set("credential", JsValue::Object(cred));
+            parse_vm_package(&JsValue::Object(doc), true, true, now_ms).unwrap()
+        };
+
+        struct UniqueTool(std::sync::atomic::AtomicUsize);
+        impl ComputerTool for UniqueTool {
+            fn bin(&self) -> String {
+                "/opt/kin/bin/kin-computer".into()
+            }
+            fn exists(&self) -> bool {
+                true
+            }
+            fn create_flags(&self) -> Option<BTreeSet<String>> {
+                None
+            }
+            fn run(&self, argv: &[String], _: u64) -> Result<(), String> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let i = argv.iter().position(|a| a == "--out").unwrap();
+                let out = Path::new(&argv[i + 1]);
+                let put = |rel: &str, body: String| {
+                    let p = out.join(rel);
+                    fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    fs::write(p, body).unwrap();
+                };
+                put("system/etc/hostname", format!("pc-a{n}\n"));
+                put("system/etc/machine-id", format!("{n:032x}\n"));
+                put("system/hardware/mac", format!("aa:bb:cc:dd:ee:{n:02x}\n"));
+                fs::create_dir_all(out.join("system/dmi/id")).unwrap();
+                Ok(())
+            }
+        }
+        let identity = IdentityPackage {
+            identity: Arc::new(SlotIdentity::new(
+                root_str.clone(),
+                Arc::new(UniqueTool(std::sync::atomic::AtomicUsize::new(0))),
+                Arc::new(crate::machine_spec::SystemRandom),
+                crate::env::SlotEnv::empty(),
+                Arc::new(FixedPepper("pepper".into())),
+                Arc::new(crate::util::FixedClock(now_ms)),
+            )),
+            rest: Arc::new(Rest),
+        };
+        let commit = PackageCommit {
+            project_root: &root_str,
+            store: &store,
+            exit: &Exit,
+            identity: &identity,
+            credentials: &UnlockedPackageCredentials,
+            now_ms,
+        };
+
+        // Cross-slot duplicate RT via POST /vms/package (create) is refused with 409 and creates no slot.
+        let dup_spec = make_pkg(
+            "sk-ant-ort01-live-001",
+            "acct-vm-live-01",
+            Some(now_ms + 1000),
+        );
+        let err = commit
+            .commit(&dup_spec, None, &CommitOpts::default(), &|_| true)
+            .expect_err("duplicate active RT must be refused");
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "duplicate_refresh_token_conflict");
+
+        // Explicit allow_duplicate_refresh: true bypasses the refusal when intended.
+        let allowed = commit.commit(
+            &dup_spec,
+            None,
+            &CommitOpts {
+                allow_duplicate_refresh: true,
+                ..CommitOpts::default()
+            },
+            &|_| true,
+        );
+        assert!(
+            allowed.is_ok(),
+            "explicit allow_duplicate_refresh should succeed: {allowed:?}"
+        );
+
+        // Brand-new afo-second-link account with distinct RT succeeds with default opts.
+        let fresh_spec = make_pkg(
+            "sk-ant-ort01-brand-new",
+            "acct-fresh",
+            Some(now_ms + 3_600_000),
+        );
+        let fresh = commit.commit(&fresh_spec, None, &CommitOpts::default(), &|_| true);
+        assert!(
+            fresh.is_ok(),
+            "brand-new account auto-import must succeed: {fresh:?}"
+        );
+
+        // Stopped slot RT does NOT block creating a new slot.
+        let stopped_rt_spec = make_pkg(
+            "sk-ant-ort01-stopped-002",
+            "acct-vm-stop-02",
+            Some(now_ms + 3_600_000),
+        );
+        let from_stopped = commit.commit(&stopped_rt_spec, None, &CommitOpts::default(), &|_| true);
+        assert!(
+            from_stopped.is_ok(),
+            "stopped slot RT must not block import: {from_stopped:?}"
+        );
+
+        // Same-slot write-back with missing expires_at (0) and stale RT is refused over unexpired live RT.
+        let dateless_stale = make_pkg("sk-ant-ort01-stale-old", "acct-vm-live-01", None);
+        let stale_err = commit
+            .commit(
+                &dateless_stale,
+                Some("vm-live-01"),
+                &CommitOpts::default(),
+                &|_| true,
+            )
+            .expect_err("dateless stale RT must not clobber live unexpired rotated RT");
+        assert_eq!(stale_err.status, 409);
+        assert_eq!(stale_err.code, vm2_oauth::refresh::CREDENTIAL_NEWER_ON_DISK);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

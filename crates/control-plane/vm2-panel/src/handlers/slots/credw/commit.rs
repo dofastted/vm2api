@@ -352,9 +352,9 @@ fn detect_cross_slot_oauth_conflict(
         if matches!(status.as_str(), "deleted" | "deleting" | "stopped") {
             continue;
         }
-        if truthy(other.get("unschedulable")) {
-            continue;
-        }
+        // Exact single-use refresh_token collisions are refused even if the other live slot is
+        // temporarily marked `unschedulable` (e.g. AFO slot_judge quarantine) so a later restore
+        // or background refresh never races on the same grant.
         if !incoming_rt_digest.is_empty()
             && let Some(other_cred) =
                 vm2_oauth::credfile::read_worker_credential_file(&cx.home_dir(&other_id))
@@ -370,6 +370,9 @@ fn detect_cross_slot_oauth_conflict(
                     conflict_slot_id: other_id,
                 };
             }
+        }
+        if truthy(other.get("unschedulable")) {
+            continue;
         }
         if account_conflict.is_none()
             && !incoming_rt_digest.is_empty()
@@ -391,6 +394,69 @@ fn detect_cross_slot_oauth_conflict(
         Some(conflict_slot_id) => CrossSlotConflict::DuplicateActiveAccount { conflict_slot_id },
         None => CrossSlotConflict::None,
     }
+}
+
+/// Same-account pre-flight staleness check mirroring SAFEFIX M3 (`package_import.rs`) so periodic
+/// external sync loops (`afo-second-link`, `sub2api-account-export`) never boot a slot or clobber
+/// a fresher rotated `refresh_token` on disk — including when the incoming payload omits
+/// `expires_at` (`0`) or carries an `exported_at` older than `vm.claude.refreshed_at`.
+fn stale_same_slot_import_reason(
+    disk: &Value,
+    incoming: &Value,
+    raw_oauth: &Value,
+    existing_vm: &Value,
+    now_ms: i64,
+) -> Option<&'static str> {
+    if vm2_oauth::credfile::credential_newer_on_disk(disk, incoming) {
+        return Some(
+            "the slot's credential on disk is newer than the one being written (refreshed since); not overwritten",
+        );
+    }
+    let rt_of = |v: &Value| {
+        crate::handlers::slots::js::trim(&s(v
+            .get("refresh_token")
+            .or_else(|| v.get("refreshToken"))))
+        .to_owned()
+    };
+    let d_rt = rt_of(disk);
+    let i_rt = rt_of(incoming);
+    if d_rt.is_empty() || i_rt.is_empty() || d_rt == i_rt {
+        return None;
+    }
+    let d_exp = vm2_oauth::credfile::expires_at_to_ms(
+        disk.get("expires_at").or_else(|| disk.get("expiresAt")),
+    );
+    let i_exp = vm2_oauth::credfile::expires_at_to_ms(
+        incoming
+            .get("expires_at")
+            .or_else(|| incoming.get("expiresAt")),
+    );
+    if i_exp <= 0.0 && d_exp > now_ms as f64 {
+        return Some(
+            "the slot's credential on disk is live and unexpired while incoming credential lacks expires_at; pass force_overwrite=true to replace",
+        );
+    }
+    let refreshed_ms = path(Some(existing_vm), &["claude", "refreshed_at"])
+        .and_then(Value::as_str)
+        .and_then(vm2_oauth::js::date_parse);
+    let exported_ms = raw_oauth
+        .get("exported_at")
+        .or_else(|| incoming.get("exported_at"))
+        .and_then(|v| {
+            v.as_str().and_then(vm2_oauth::js::date_parse).or_else(|| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(|n| n as i64)
+            })
+        });
+    if let (Some(r), Some(e)) = (refreshed_ms, exported_ms)
+        && r > e
+    {
+        return Some(
+            "the slot's credential on disk was refreshed after this export; not overwritten",
+        );
+    }
+    None
 }
 
 async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -> Committed {
@@ -485,6 +551,28 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
                 set(existing, "locale", p["locale"].clone());
             }
         }
+    }
+    // Same-account external re-imports enforce `refuse_if_newer` before booting/touching the slot
+    // (and again under the coordinator's locks in `write_credential_guarded` below) so periodic
+    // stale `afo-second-link` / `sub2api-account-export` pushes cannot overwrite a rotated RT.
+    let refuse_if_newer = !swapped && !args.from_native_login && !args.force_overwrite;
+    if refuse_if_newer
+        && let Some(disk) = vm2_oauth::credfile::read_worker_credential_file(&cx.home_dir(vm_id))
+        && let Some(reason) =
+            stale_same_slot_import_reason(&disk, &imported, oauth, existing, cx.now())
+    {
+        tracing::warn!(
+            vm_id = %vm_id,
+            source = %args.source,
+            "refusing stale OAuth import pre-flight: slot already holds a newer rotated credential on disk"
+        );
+        return Committed::fail(
+            Some(409),
+            json!({
+                "code": CREDENTIAL_NEWER_ON_DISK,
+                "message": reason,
+            }),
+        );
     }
     let slot_dir = cx.slot_dir(vm_id);
     if swapped {
@@ -592,9 +680,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         MachineProfileSource::Exclude
     };
     // importWorkerCredential: up to 30 attempts, 100 ms apart.
-    // Same-account external re-imports enforce `refuse_if_newer` so a stale sub2api / afo export
-    // cannot silently overwrite a fresher rotated refresh_token already sealed on disk.
-    let refuse_if_newer = !swapped && !args.from_native_login && !args.force_overwrite;
+    // Re-checked atomically under host + go locks via `refuse_if_newer`.
     let mut imported_ok = false;
     for attempt in 0..30 {
         let wrote = cx
@@ -953,5 +1039,89 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         official_cc_bootstrap: official_cc,
         telemetry_error: None,
         dual_write_warning,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_same_slot_import_blocks_older_dateless_and_pre_refresh_exports() {
+        let now_ms = 1_700_000_000_000_i64;
+        let disk = json!({
+            "access_token": "sk-ant-oat01-live",
+            "refresh_token": "sk-ant-ort01-rotated-v2",
+            "expires_at": now_ms + 3_600_000,
+        });
+        let existing_vm = json!({
+            "claude": { "refreshed_at": "2026-12-27T16:00:00Z" }
+        });
+
+        // 1. Older expires_at -> refused
+        let older = json!({
+            "refresh_token": "sk-ant-ort01-stale-v1",
+            "expires_at": now_ms + 1_000_000,
+        });
+        assert!(
+            stale_same_slot_import_reason(&disk, &older, &older, &existing_vm, now_ms).is_some()
+        );
+
+        // 2. Dateless (expires_at = 0 / missing) over unexpired live rotated RT -> refused
+        let dateless = json!({
+            "refresh_token": "sk-ant-ort01-stale-v1",
+            "expires_at": 0,
+        });
+        assert!(
+            stale_same_slot_import_reason(&disk, &dateless, &dateless, &existing_vm, now_ms)
+                .is_some()
+        );
+
+        // 3. Export timestamp older than vm.claude.refreshed_at -> refused
+        let older_export = json!({
+            "refresh_token": "sk-ant-ort01-stale-v1",
+            "expires_at": now_ms + 4_000_000,
+            "exported_at": "2026-12-27T15:00:00Z",
+        });
+        assert!(
+            stale_same_slot_import_reason(
+                &disk,
+                &older_export,
+                &older_export,
+                &existing_vm,
+                now_ms
+            )
+            .is_some()
+        );
+
+        // 4. Same refresh_token (idempotent re-sync) -> allowed
+        let same_rt = json!({
+            "refresh_token": "sk-ant-ort01-rotated-v2",
+            "expires_at": 0,
+        });
+        assert!(
+            stale_same_slot_import_reason(&disk, &same_rt, &same_rt, &existing_vm, now_ms)
+                .is_none()
+        );
+
+        // 5. Fresher rotated token (newer expires_at, no stale exported_at) -> allowed
+        let fresher = json!({
+            "refresh_token": "sk-ant-ort01-rotated-v3",
+            "expires_at": now_ms + 7_200_000,
+        });
+        assert!(
+            stale_same_slot_import_reason(&disk, &fresher, &fresher, &existing_vm, now_ms)
+                .is_none()
+        );
+
+        // 6. Expired disk credential can be replaced even by dateless manual paste
+        let expired_disk = json!({
+            "refresh_token": "sk-ant-ort01-expired",
+            "expires_at": now_ms - 60_000,
+        });
+        assert!(
+            stale_same_slot_import_reason(&expired_disk, &dateless, &dateless, &json!({}), now_ms)
+                .is_none()
+        );
     }
 }

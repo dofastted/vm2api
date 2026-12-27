@@ -791,10 +791,11 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
     executor.test_addr = fx.executor.test_addr;
     let coord = RefreshCoordinator::new(&fx.root, Arc::new(executor));
 
+    let slot1 = fx.slot();
     // Seed vm-1 ownership via import, then attempt vm-2 refresh with the exact same RT.
     coord
         .import_credential(
-            &fx.target,
+            &slot1,
             &json!({"type":"oauth","access_token":"fixture-access","refresh_token":"fixture-refresh"}),
             &Default::default(),
         )
@@ -824,7 +825,7 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
         ..Default::default()
     };
     let (rejected, _) = tokio::join!(
-        coord.ensure(&fx.target, &force_opts),
+        coord.ensure(&slot1, &force_opts),
         fx.reply(400, r#"{"error":"invalid_grant"}"#)
     );
     assert_eq!(rejected.mapped["grant_rejected"], true);
