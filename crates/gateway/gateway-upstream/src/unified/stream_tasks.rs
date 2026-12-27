@@ -6,19 +6,19 @@
 
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptIdMap, BTreeMap, BTreeSet, Bytes,
-    CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
-    CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
+    CancelledUsageBilling, CanonicalStreamError, ClientOutputLimiter, ClientStreamEncoder,
+    CodexReceipt, CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
     DebugResponseCapture, ErrorClass, ExtraBillingUsage, FailureReport, FlatItem,
     FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiConversationLineageStore,
     GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
-    GenericStreamMaskState, HeaderMap, Instant, KeepaliveTarget, LeaseGuard, LogSink,
-    PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
+    GenericStreamMaskState, HeaderMap, InboundEndpointKind, Instant, KeepaliveTarget, LeaseGuard,
+    LogSink, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog,
     ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog,
     RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode, SseRedactionRestorer,
     SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective, TargetChannel,
     ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream, UnifiedRequestContext,
-    UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
+    UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord, WireProtocol,
     advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
     collect_response_custom_call_ids, collect_response_namespaced_tools,
@@ -46,6 +46,44 @@ fn mark_gemini_stream_conv_conflicted(
     ) {
         gemini_lineage_store.mark_conv_conflicted(account_id, base_cid, active_cid);
     }
+}
+
+/// The retryable error an OpenAI client gets when the upstream is cut off after the HTTP 200.
+///
+/// Codex CLI reconnects on `response.failed` with either code. Anthropic and Gemini clients get
+/// `None`, a plain EOF: Claude Code retries a dropped stream by itself, but an `error` event makes
+/// it fall back to a non-streaming request, or fail the turn when that fallback is off.
+fn truncated_stream_error(
+    endpoint: &InboundEndpointKind,
+    transport: Option<crate::error::UpstreamTransportKind>,
+) -> Option<CanonicalStreamError> {
+    if !matches!(
+        endpoint.wire_protocol(),
+        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+    ) {
+        return None;
+    }
+    let timed_out = transport.is_some_and(|kind| kind.as_error_class() == ErrorClass::Timeout);
+    let (code, status, message) = if timed_out {
+        (
+            "stream_timeout",
+            504,
+            "Upstream stream timed out mid-response; please retry",
+        )
+    } else {
+        (
+            "server_error",
+            502,
+            "Upstream stream was interrupted mid-response; please retry",
+        )
+    };
+    Some(CanonicalStreamError {
+        code: CompactString::const_new(code),
+        message: message.to_owned(),
+        status,
+        retryable: true,
+        is_context_length_exceeded: false,
+    })
 }
 
 pub(super) struct RawSseStreamTaskArgs {
@@ -1683,8 +1721,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 }
                 Some(Err(err)) => {
                     transport_error = Some(err.kind);
-                    // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
-                    // NEVER fabricate terminal frame!
+                    // Upstream TCP/UDS truncated mid-stream (#22 Rule 6): never fake a completed
+                    // turn. `truncated_stream_error` decides who gets an explicit error instead.
                     truncated = true;
                     break;
                 }
@@ -1922,6 +1960,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             let _ = encoder.encode(stop, &mut stop_bytes);
             if !stop_bytes.is_empty() {
                 let frozen = stop_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_mut() {
+                    tap.push_bytes(&frozen);
+                }
+                let _ = tx.send(frozen).await;
+            }
+        }
+        // `saw_error_event` / `stream_error` stay untouched: they describe what the upstream sent.
+        // The encoder drops this if a terminal event already went out.
+        if truncated
+            && !saw_error_event
+            && !limiter_triggered
+            && let Some(err) = truncated_stream_error(&ctx_clone.endpoint_kind, transport_error)
+        {
+            let mut error_bytes = bytes::BytesMut::new();
+            let _ = encoder.encode(FlatStreamEvent::Error(err), &mut error_bytes);
+            if !error_bytes.is_empty() {
+                let frozen = error_bytes.freeze();
                 if let Some(tap) = debug_resp_tap.as_mut() {
                     tap.push_bytes(&frozen);
                 }
@@ -2398,6 +2453,34 @@ fn decoded_stream_failure(
 mod decoded_failure_tests {
     use super::*;
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset};
+
+    #[test]
+    fn truncation_error_is_openai_only_and_names_the_timeout() {
+        use super::super::InboundEndpointKind::*;
+        for endpoint in [
+            OpenAiResponsesHttp,
+            OpenAiResponsesWs,
+            OpenAiChatCompletions,
+        ] {
+            for (transport, code, status) in [
+                (Some(IdleTimeout), "stream_timeout", 504),
+                (Some(StreamReset), "server_error", 502),
+                (None, "server_error", 502),
+            ] {
+                let err = truncated_stream_error(&endpoint, transport).unwrap();
+                assert_eq!((err.code.as_str(), err.status), (code, status));
+                assert!(err.retryable);
+            }
+        }
+        let gemini = Gemini {
+            path_and_query: String::new(),
+        };
+        for endpoint in [AnthropicMessages, gemini] {
+            assert_eq!(truncated_stream_error(&endpoint, Some(IdleTimeout)), None);
+            assert_eq!(truncated_stream_error(&endpoint, None), None);
+        }
+    }
+
     #[test]
     fn only_codex_clients_on_managed_responses_streams_opt_in() {
         use super::super::{InboundEndpointKind::*, WireProtocol};

@@ -60,8 +60,8 @@ pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 25;
 pub const DEFAULT_WS_IDLE_TTL_MS: u64 = 240_000;
 /// Default max lifetime of a single pooled WebSocket (55 minutes).
 pub const DEFAULT_WS_MAX_AGE_MS: u64 = 3_300_000;
-/// Default stream read idle timeout (300 seconds).
-pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 300_000;
+/// Default stream read idle timeout (1200 seconds, same as the kernel `ws_limits.read_idle_ms`).
+pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 1_200_000;
 /// Default graceful drain timeout after sending `response.cancel` on direct WS (5 seconds).
 pub const DEFAULT_WS_CANCEL_DRAIN_MS: u64 = 5_000;
 

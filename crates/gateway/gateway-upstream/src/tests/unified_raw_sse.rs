@@ -329,6 +329,57 @@ async fn converted_stream_keepalive_survives_empty_events() {
     check_stream_keepalive(true).await;
 }
 
+/// The upstream connection drops after content went out. A Chat client gets one explicit error;
+/// an Anthropic client gets a plain EOF, which Claude Code retries by itself. Neither may look done.
+#[tokio::test]
+async fn upstream_cut_after_content_never_looks_complete() {
+    for (convert, cut) in [(false, true), (true, true), (true, false)] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+        let UnifiedExecutionOutcome::Stream(mut response) = runner
+            .execute_unified(keepalive_request(convert, true))
+            .await
+            .unwrap()
+        else {
+            panic!("convert={convert}: expected SSE");
+        };
+        chunks.send(Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n")).await.unwrap();
+        let tail = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = response.body_rx.recv().await.unwrap();
+                if String::from_utf8_lossy(&frame).contains("visible") {
+                    break;
+                }
+            }
+            if cut {
+                // Closes the socket inside the chunked body: a transport error, not a clean EOF.
+                server.abort();
+            } else {
+                chunks.send(Bytes::from_static(b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")).await.unwrap();
+                chunks.send(Bytes::from_static(MESSAGE_END)).await.unwrap();
+                drop(chunks);
+            }
+            collect_rx_bytes(response.body_rx).await
+        })
+        .await
+        .unwrap();
+        let tail = String::from_utf8(tail).unwrap();
+        let errors = tail.matches("\"error\"").count();
+        if !convert {
+            assert_eq!(errors, 0, "{tail}");
+            assert!(!tail.contains("message_stop"), "{tail}");
+        } else if cut {
+            assert_eq!(tail.matches("data: {\"error\":").count(), 1, "{tail}");
+            assert!(tail.contains("\"code\":\"server_error\""), "{tail}");
+            assert!(!tail.contains("[DONE]"), "{tail}");
+            assert!(!tail.contains("\"finish_reason\":\"stop\""), "{tail}");
+        } else {
+            assert_eq!(errors, 0, "{tail}");
+            assert_eq!(tail.matches("data: [DONE]").count(), 1, "{tail}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn non_stream_keepalive_collection_outlives_silent_cap() {
     for convert in [false, true] {
