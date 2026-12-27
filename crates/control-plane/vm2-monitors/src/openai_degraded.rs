@@ -64,7 +64,13 @@ pub const DEFAULT_DEGRADED_THRESHOLD: u32 = 3;
 pub const DEFAULT_MAX_BUSY_RETRIES: u32 = 2;
 pub const DEFAULT_AUTO_SWITCH_PROXY: bool = true;
 pub const DEFAULT_PASSIVE_DETECT_ENABLED: bool = true;
+pub const DEFAULT_SCHEDULED_PROBE_ENABLED: bool = true;
 pub const DEFAULT_RESTRICT_ON_DEGRADED: bool = true;
+
+fn default_scheduled_probe_enabled() -> bool {
+    DEFAULT_SCHEDULED_PROBE_ENABLED
+}
+
 pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 pub const DEFAULT_CONCURRENCY: usize = 11;
 /// Digits spoken in the built-in digits clip.
@@ -88,6 +94,8 @@ pub struct OpenAiDegradedConfig {
     pub max_busy_retries: u32,
     pub auto_switch_proxy: bool,
     pub passive_detect_enabled: bool,
+    #[serde(default = "default_scheduled_probe_enabled")]
+    pub scheduled_probe_enabled: bool,
     pub restrict_on_degraded: bool,
     #[serde(default)]
     pub test_question_on_normal: bool,
@@ -108,6 +116,7 @@ impl Default for OpenAiDegradedConfig {
             max_busy_retries: DEFAULT_MAX_BUSY_RETRIES,
             auto_switch_proxy: DEFAULT_AUTO_SWITCH_PROXY,
             passive_detect_enabled: DEFAULT_PASSIVE_DETECT_ENABLED,
+            scheduled_probe_enabled: DEFAULT_SCHEDULED_PROBE_ENABLED,
             restrict_on_degraded: DEFAULT_RESTRICT_ON_DEGRADED,
             test_question_on_normal: false,
             custom_question: None,
@@ -152,6 +161,9 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("passive_detect_enabled").and_then(Value::as_bool) {
             cfg.passive_detect_enabled = v;
+        }
+        if let Some(v) = obj.get("scheduled_probe_enabled").and_then(Value::as_bool) {
+            cfg.scheduled_probe_enabled = v;
         }
         if let Some(v) = obj.get("restrict_on_degraded").and_then(Value::as_bool) {
             cfg.restrict_on_degraded = v;
@@ -235,6 +247,11 @@ impl OpenAiDegradedConfig {
             next.passive_detect_enabled = v
                 .as_bool()
                 .ok_or_else(|| "passive_detect_enabled must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("scheduled_probe_enabled") {
+            next.scheduled_probe_enabled = v
+                .as_bool()
+                .ok_or_else(|| "scheduled_probe_enabled must be a boolean".to_owned())?;
         }
         if let Some(v) = obj.get("restrict_on_degraded") {
             next.restrict_on_degraded = v
@@ -323,7 +340,7 @@ pub fn next_scheduled_run_ms(
     last_run_at: Option<&str>,
     now_ms: i64,
 ) -> Option<i64> {
-    if !enabled {
+    if !enabled || !cfg.scheduled_probe_enabled {
         return None;
     }
     let last_ms = last_run_at
@@ -1162,7 +1179,8 @@ impl OpenAiDegradedMonitor {
         self.detail(50).await
     }
 
-    /// Scheduled leader tick: runs only if enabled and `interval_sec` elapsed since `last_run_at`.
+    /// Scheduled leader tick: runs only if enabled, `scheduled_probe_enabled` is true, and
+    /// `interval_sec` elapsed since `last_run_at`.
     pub async fn maybe_run_scheduled(&self) -> Option<OpenAiDegradedRunResult> {
         let Ok((enabled, cfg, rec)) = self.load_effective_record().await else {
             return None;
@@ -1175,7 +1193,14 @@ impl OpenAiDegradedMonitor {
         }
         match self.run_internal("scheduled", None).await {
             Ok(res) => Some(res),
-            Err(e) if matches!(e.code, "plugin_busy" | "plugin_disabled") => None,
+            Err(e)
+                if matches!(
+                    e.code,
+                    "plugin_busy" | "plugin_disabled" | "scheduled_probe_disabled"
+                ) =>
+            {
+                None
+            }
             Err(e) => {
                 tracing::warn!(
                     code = e.code,
@@ -1581,6 +1606,12 @@ impl OpenAiDegradedMonitor {
             return Err(PluginRunError::conflict(
                 "plugin_disabled",
                 "OpenAI 降级检测插件已停用，请先启用后再执行探测",
+            ));
+        }
+        if trigger_kind == "scheduled" && !cfg.scheduled_probe_enabled {
+            return Err(PluginRunError::conflict(
+                "scheduled_probe_disabled",
+                "定时探测已关闭",
             ));
         }
 
@@ -2027,20 +2058,32 @@ mod tests {
         assert_eq!(def.degraded_threshold, 3);
         assert_eq!(def.max_busy_retries, 2);
         assert!(def.auto_switch_proxy);
+        assert!(def.passive_detect_enabled);
+        assert!(def.scheduled_probe_enabled);
         // Auto-promotion is retired: the keys are no longer emitted.
         assert!(def.to_json().get("auto_promote_enabled").is_none());
         assert!(def.to_json().get("auto_promote_level").is_none());
 
         let patched = OpenAiDegradedConfig::apply_patch(
             &def,
-            &json!({ "interval_sec": 1800, "degraded_threshold": 4, "auto_switch_proxy": false }),
+            &json!({
+                "interval_sec": 1800,
+                "degraded_threshold": 4,
+                "auto_switch_proxy": false,
+                "scheduled_probe_enabled": false,
+            }),
         )
         .unwrap();
         assert_eq!(patched.interval_sec, 1800);
         assert_eq!(patched.degraded_threshold, 4);
         assert!(!patched.auto_switch_proxy);
+        assert!(!patched.scheduled_probe_enabled);
 
         assert!(OpenAiDegradedConfig::apply_patch(&def, &json!({ "interval_sec": 10 })).is_err());
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "scheduled_probe_enabled": "no" }))
+                .is_err()
+        );
         assert!(
             OpenAiDegradedConfig::apply_patch(&def, &json!({ "model": "claude-opus" })).is_err()
         );
@@ -4049,5 +4092,147 @@ mod tests {
                 vec![("vm-normal".into(), Some("px-old".into()), "px-new".into())]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scheduled_probe_toggle_stops_timer_while_keeping_passive_and_manual_active() {
+        let world = FakeWorld::new(FakeWorldState {
+            plugin: Some(PluginRecord {
+                id: PLUGIN_ID.into(),
+                enabled: true,
+                config: json!({
+                    "interval_sec": 300,
+                    "scheduled_probe_enabled": false,
+                    "passive_detect_enabled": true,
+                    "restrict_on_degraded": true,
+                    "auto_switch_proxy": false,
+                }),
+                ..Default::default()
+            }),
+            slots: vec![slot("vm-normal", "running"), slot("vm-deg", "running")],
+            slot_states: HashMap::from([
+                ("vm-normal".into(), state("vm-normal", "normal", false, 0)),
+                ("vm-deg".into(), state("vm-deg", "degraded", true, 3)),
+            ]),
+            probe_replies: HashMap::from([
+                (
+                    "vm-normal".into(),
+                    VecDeque::from([
+                        json!({
+                            "ok": true,
+                            "status": 200,
+                            "duration_ms": 50,
+                            "text": "742",
+                            "usage": { "input_tokens": 42 },
+                        }),
+                        json!({
+                            "ok": true,
+                            "status": 200,
+                            "duration_ms": 40,
+                            "text": "21",
+                            "usage": { "input_tokens": 20 },
+                        }),
+                    ]),
+                ),
+                (
+                    "vm-deg".into(),
+                    VecDeque::from([
+                        json!({
+                            "ok": false,
+                            "status": 400,
+                            "duration_ms": 12,
+                            "error": { "message": "Audio input is not supported by this model." }
+                        }),
+                        json!({
+                            "ok": false,
+                            "status": 400,
+                            "duration_ms": 12,
+                            "error": { "message": "Audio input is not supported by this model." }
+                        }),
+                    ]),
+                ),
+            ]),
+            ..Default::default()
+        });
+
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_770_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+
+        // 1. Scheduled probe is off: next_scheduled_run_at and per-slot next_scheduled_probe_at
+        // are null, while eligible target count remains visible for manual batch runs.
+        let detail = mon.detail(10).await.unwrap();
+        assert_eq!(detail["enabled"], true);
+        assert_eq!(detail["config"]["scheduled_probe_enabled"], false);
+        assert_eq!(detail["next_scheduled_run_at"], Value::Null);
+        assert_eq!(detail["scheduled_target_count"], 1);
+        let deg_view = detail["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-deg")
+            .unwrap();
+        assert_eq!(deg_view["scheduled_eligible"], true);
+        assert_eq!(deg_view["next_scheduled_probe_at"], Value::Null);
+
+        let sched_ctx = ScheduleContext::from_record(
+            world.st.lock().plugin.as_ref(),
+            clock.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let vm_view = sched_ctx.vm_view("running", world.st.lock().slot_states.get("vm-deg"));
+        assert_eq!(vm_view["scheduled_eligible"], true);
+        assert_eq!(vm_view["next_scheduled_probe_at"], Value::Null);
+
+        // 2. Leader tick does not send any scheduled probe.
+        assert!(mon.maybe_run_scheduled().await.is_none());
+        assert!(world.st.lock().seen_sessions.is_empty());
+
+        // 3. Real-time passive detection still works and restricts at threshold.
+        let obs = PassiveDegradationInput {
+            vm_id: "vm-normal".into(),
+            degraded: true,
+            model: DEFAULT_MODEL.into(),
+            detail: "top_p=0.98 + safety-buffering absent".into(),
+            signals: json!({ "degraded": true, "observed_top_p": 0.98 }),
+        };
+        for _ in 0..3 {
+            assert!(
+                mon.record_passive_observation(obs.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        {
+            let st = world.st.lock();
+            assert_eq!(st.slot_states["vm-normal"].status, "degraded");
+            assert!(st.slot_states["vm-normal"].restricted);
+            assert_eq!(
+                st.restrict_calls,
+                vec![("vm-normal".into(), true, Some("openai_degraded".into()))]
+            );
+        }
+
+        // 4. Manual single-slot and manual batch runs still work while scheduled probing is off.
+        let single = mon.run_now(Some("vm-normal")).await.unwrap();
+        assert_eq!(single.run.trigger_kind, "single");
+        assert_eq!(single.run.total, 1);
+        assert_eq!(single.run.normal_count, 1);
+
+        let batch = mon.run_now(None).await.unwrap();
+        assert_eq!(batch.run.trigger_kind, "manual");
+        assert_eq!(batch.run.total, 1);
+        assert_eq!(batch.run.degraded_count, 1);
+
+        // 5. Re-enabling scheduled_probe_enabled restores next_scheduled_run_at and leader ticks.
+        clock.fetch_add(400_000, std::sync::atomic::Ordering::Relaxed);
+        let updated = mon
+            .update(&json!({ "config": { "scheduled_probe_enabled": true } }))
+            .await
+            .unwrap();
+        assert_eq!(updated["config"]["scheduled_probe_enabled"], true);
+        assert!(updated["next_scheduled_run_at"].is_string());
+        let scheduled = mon.maybe_run_scheduled().await;
+        assert!(scheduled.is_some());
+        assert_eq!(scheduled.unwrap().run.trigger_kind, "scheduled");
     }
 }
