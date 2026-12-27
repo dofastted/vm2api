@@ -2202,7 +2202,8 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
         readonly_protected: false,
     });
     req_empty_id.items.push(FlatItem::user_text(2, "next"));
-    req_empty_id.after_parse();
+    // Skip `after_parse()` (which auto-backfills blank `call_id`) so this exercises
+    // `repair_outbound_anthropic_tool_pairs`'s defense-in-depth empty-id guard directly.
     let out_empty_id = CcNativeBuilder
         .fill(&AttemptDraft::from_shared(Arc::new(req_empty_id)), &ctx)
         .unwrap();
