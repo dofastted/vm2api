@@ -104,7 +104,7 @@ jobs:
           OUT: ${{ github.workspace }}/out
         run: |
           chmod +x kit/bin/*
-          loadtest/run.sh "$SCENARIO" "$RATES"
+          bash loadtest/run.sh "$SCENARIO" "$RATES"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
