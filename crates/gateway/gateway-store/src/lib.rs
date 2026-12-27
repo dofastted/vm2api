@@ -61,6 +61,13 @@ pub struct StoreHealthStats {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    #[serde(default)]
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    #[serde(default)]
+    pub billing_staged_bills: usize,
 }
 
 /// Unified bundle wiring all concrete `gateway-store` implementations together
@@ -151,7 +158,7 @@ impl GatewayStore {
         })
     }
 
-    /// Return a lock-free/O(1) health & queue depth snapshot for ops observability.
+    /// Return a cheap in-memory health & queue depth snapshot for ops observability.
     pub fn health_stats(&self) -> StoreHealthStats {
         let (pg_pool_size, pg_pool_available) = self.db.pg_pool_status().unwrap_or((0, 0));
         let log_stats = self.logs.stats();
@@ -173,6 +180,8 @@ impl GatewayStore {
             log_queue_depth,
             log_inflight: log_stats.inflight,
             billing_pending: self.auth.pending_billing_count(),
+            billing_uncharged_requests: self.auth.uncharged_request_count(),
+            billing_staged_bills: self.auth.staged_bill_count(),
         }
     }
 

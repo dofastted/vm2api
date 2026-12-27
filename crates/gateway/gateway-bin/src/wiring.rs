@@ -59,7 +59,7 @@ use vm2_schedcfg::gate::{
 use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
 use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
-/// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
+/// Lightweight operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
 pub struct GatewayStatsResponse {
     pub ok: bool,
@@ -87,10 +87,15 @@ pub struct GatewayStatsResponse {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    pub billing_staged_bills: usize,
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector served by the HTTP gateway.
+/// In-memory stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
@@ -143,6 +148,8 @@ impl GatewayStatsCollector {
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
+            billing_uncharged_requests: store_stats.billing_uncharged_requests,
+            billing_staged_bills: store_stats.billing_staged_bills,
             background_tasks: (*self.background_tasks).clone(),
         }
     }

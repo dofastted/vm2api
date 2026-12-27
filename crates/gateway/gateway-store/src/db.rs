@@ -32,6 +32,12 @@ const DEFAULT_PG_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_PG_RECYCLE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_KEEPALIVE_IDLE_SECS: u64 = 30;
 const DEFAULT_PG_APPLICATION_NAME: &str = "vm2api-gateway";
+/// Longest wait for a query behind a lock which other requests need, equal to
+/// the settlement's `statement_timeout`. A dead connection never answers, so PG
+/// cannot end the wait. The pool wait has its own limit and does not count: a
+/// busy pool is no failed query. Close the connection afterwards, since the
+/// pool would hand it to the next caller.
+pub(crate) const LOCKED_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Production PostgreSQL 18 pool and TCP keepalive tuning options.
 #[derive(Clone, Debug)]

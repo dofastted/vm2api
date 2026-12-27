@@ -77,6 +77,10 @@ suite recovery 2 --ignored \
   "$quota::process_exit_leaves_unknown_held_and_terminal_recoverable"
 suite permits 11 --ignored \
   "$window::ingress_" "$window::voided_admission_" "$window::unconfirmed_admission_"
+# Without Redis these return at once and still count as passed.
+suite redis 2 --show-output \
+  "$quota::reconciled_bill_never_exposes_the_stale_redis_window" \
+  "$window::p1_2_foreign_flusher_retires_"
 
 left=$(($(leftovers) - old))
 echo "quota-pg schemas_left=$left"
