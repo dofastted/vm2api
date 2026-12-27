@@ -357,7 +357,7 @@ impl FailoverRunner {
                 .collect();
             if !ids.is_empty() {
                 self.non_resumable_tool_continuations()
-                    .record_non_resumable_tool_ids(ids);
+                    .record_non_resumable_tool_ids(ctx.api_key.id.as_str(), ids);
             }
         }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
@@ -616,7 +616,7 @@ impl FailoverRunner {
                     .collect();
                 if !ids.is_empty() {
                     self.non_resumable_tool_continuations()
-                        .record_non_resumable_tool_ids(ids);
+                        .record_non_resumable_tool_ids(ctx.api_key.id.as_str(), ids);
                 }
             }
         }

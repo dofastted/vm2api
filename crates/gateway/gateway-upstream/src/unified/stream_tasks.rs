@@ -626,7 +626,8 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             }
             blocked_ids.push(client_id);
         }
-        non_resumable_tool_continuations.record_non_resumable_tool_ids(blocked_ids);
+        non_resumable_tool_continuations
+            .record_non_resumable_tool_ids(ctx_clone.api_key.id.as_str(), blocked_ids);
     }
     let final_state = if ended_as_refusal {
         "refusal"
@@ -2297,8 +2298,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             ended_as_refusal,
         )
     {
-        non_resumable_tool_continuations
-            .record_non_resumable_tool_ids(observed_claude_tool_use_ids);
+        non_resumable_tool_continuations.record_non_resumable_tool_ids(
+            ctx_clone.api_key.id.as_str(),
+            observed_claude_tool_use_ids,
+        );
     }
     if target_channel == TargetChannel::GeminiCrag
         && !stream_is_ephemeral_probe

@@ -147,7 +147,7 @@ static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
 
 // Blocked clients regexes
 static T3_CODE_MARKER_1: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
+    Regex::new(r"(?i)<runtime_info>\s*In case you['’]re asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
 });
 static T3_CODE_MARKER_2: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^## T3 Code orchestration\s*$").unwrap());

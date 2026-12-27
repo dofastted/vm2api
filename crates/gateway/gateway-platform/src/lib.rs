@@ -361,6 +361,9 @@ pub(crate) fn repair_outbound_anthropic_tool_pairs(messages: &mut Vec<serde_json
                     tool_use_ids.push(id.to_owned());
                     true
                 });
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "." }));
+                }
             }
 
             if !tool_use_ids.is_empty() {

@@ -2078,4 +2078,41 @@ pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_tur
     assert_eq!(last["role"], "user");
     assert_eq!(last["content"][0]["type"], "tool_result");
     assert_eq!(last["content"][0]["tool_use_id"], "toolu_trailing_1");
+
+    // 4. Assistant turn containing ONLY an empty-id `tool_use` block must not emit `content: []`.
+    let mut req_empty_id = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-5",
+        false,
+    ));
+    req_empty_id.params.thinking = gateway_ir::ThinkingMode::Disabled;
+    req_empty_id.items.push(FlatItem::user_text(0, "hello"));
+    req_empty_id.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "   ".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_empty_id.items.push(FlatItem::user_text(2, "next"));
+    req_empty_id.after_parse();
+    let out_empty_id = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(req_empty_id)), &ctx)
+        .unwrap();
+    let asst_blocks = out_empty_id.payload.messages[1]["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !asst_blocks.is_empty(),
+        "assistant turn must never emit empty content array after dropping empty-id tool_use"
+    );
+    assert_eq!(asst_blocks[0]["type"], "text");
 }

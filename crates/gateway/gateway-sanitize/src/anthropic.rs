@@ -742,7 +742,7 @@ static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
 static RE_BARE_ROO_AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\broo\b").unwrap());
 
 static RE_THIRD_PARTY_WRAPPER_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<runtime_info>\s*In\s+case\s+you're\s+asked:\s*you\s+are\s+running\s+in\s+T3\s+Code\b.*?</runtime_info>").unwrap()
+    Regex::new(r"(?is)<runtime_info>\s*In\s+case\s+you['’]re\s+asked:\s*you\s+are\s+running\s+in\s+T3\s+Code\b.*?</runtime_info>").unwrap()
 });
 
 static RE_CODEBUDDY_BG_TAGS: LazyLock<Regex> =
@@ -1723,12 +1723,10 @@ fn scrub_third_party_agent_structural_headers<'a>(
         return Cow::Borrowed(text);
     }
     let mut cur = Cow::Borrowed(text);
-    if cur.contains("<runtime_info") && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
+    if cur.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
         cur = Cow::Owned(RE_THIRD_PARTY_WRAPPER_TAGS.replace_all(&cur, "").into_owned());
     }
-    if (cur.contains("codebuddy_background_info") || cur.contains("CODEBUDDY_BACKGROUND_INFO"))
-        && RE_CODEBUDDY_BG_TAGS.is_match(&cur)
-    {
+    if cur.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(&cur) {
         cur = Cow::Owned(RE_CODEBUDDY_BG_TAGS.replace_all(&cur, "").into_owned());
     }
     if RE_THIRD_PARTY_SECTION_HEADINGS.is_match(&cur) {
@@ -4081,9 +4079,10 @@ impl AnthropicPreSanitizer {
             !text.is_empty() && (has_custom || AC_ANTHROPIC_BRAND_PREFILTER.is_match(text))
         };
 
-        // Detect explicit third-party coding agent headers on Leading CustomSystem before scrubbing
-        // so CcNativeBuilder can upgrade `zero_inject`/`custom` pools to official Claude Code
-        // system prompts without affecting normal official Claude Code or PR #5300 thinking sigs.
+        // Detect explicit third-party coding agent headers on Leading CustomSystem (and leading
+        // system-context / structural wrapper tags in `messages[0]`, e.g. T3 Code `<runtime_info>`)
+        // before scrubbing so CcNativeBuilder can upgrade `zero_inject`/`custom` pools to official
+        // Claude Code without affecting normal official Claude Code or PR #5300 thinking sigs.
         let mut detected_third_party_agent: Option<&'static str> = None;
         if has_agent_header_work {
             for dir in draft.directives() {
@@ -4100,6 +4099,36 @@ impl AnthropicPreSanitizer {
                 if let Some(agent) = detect_third_party_agent_header_in_text(&dir.text) {
                     detected_third_party_agent = Some(agent);
                     break;
+                }
+            }
+            if detected_third_party_agent.is_none() {
+                for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
+                    if item.readonly_protected || item.role != FlatRole::User {
+                        continue;
+                    }
+                    let FlatBlock::Text {
+                        text,
+                        signature: None,
+                        ..
+                    } = &item.block
+                    else {
+                        continue;
+                    };
+                    let hit = if item.is_system_context
+                        || Some(idx) != final_leading_user_text_idx
+                    {
+                        detect_third_party_agent_header_in_text(text)
+                    } else if text.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text) {
+                        Some("t3_code")
+                    } else if text.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(text) {
+                        Some("codebuddy")
+                    } else {
+                        None
+                    };
+                    if let Some(agent) = hit {
+                        detected_third_party_agent = Some(agent);
+                        break;
+                    }
                 }
             }
         }
@@ -4130,12 +4159,8 @@ impl AnthropicPreSanitizer {
                 if !in_leading {
                     continue;
                 }
-                let is_third_party_dir = has_agent_header_work
-                    && detect_third_party_agent_header_in_text(&dir.text).is_some();
-                if !has_prompt_work && !is_third_party_dir {
-                    continue;
-                }
-                if !is_third_party_dir && !needs_fence_pass(&dir.text) {
+                let has_structural_tag = has_agent_header_work && dir.text.contains('<');
+                if !has_structural_tag && !needs_fence_pass(&dir.text) {
                     continue;
                 }
                 let eff_cfg = header_scrub_cfg.as_ref();
@@ -4186,31 +4211,66 @@ impl AnthropicPreSanitizer {
             );
         }
 
-        if has_prompt_work {
+        if has_prompt_work || detected_third_party_agent.is_some() {
+            let eff_cfg = header_scrub_cfg.as_ref();
             let mut item_edits: Vec<(usize, String)> = Vec::new();
             for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
-                if item.readonly_protected
-                    || item.role != FlatRole::User
-                    || Some(idx) == final_leading_user_text_idx
-                {
+                if item.readonly_protected || item.role != FlatRole::User {
                     continue;
                 }
-                if let FlatBlock::Text {
+                let FlatBlock::Text {
                     text,
                     signature: None,
                     ..
                 } = &item.block
-                    && needs_fence_pass(text)
+                else {
+                    continue;
+                };
+                if Some(idx) == final_leading_user_text_idx {
+                    if has_agent_header_work
+                        && text.contains('<')
+                        && (RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text)
+                            || RE_CODEBUDDY_BG_TAGS.is_match(text))
+                        && let Cow::Owned(updated) = transform_with_protection(
+                            text,
+                            FenceProtectionMode::FencedAndInline,
+                            |s| {
+                                let mut cur = Cow::Borrowed(s);
+                                if cur.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
+                                    cur = Cow::Owned(
+                                        RE_THIRD_PARTY_WRAPPER_TAGS
+                                            .replace_all(&cur, "")
+                                            .into_owned(),
+                                    );
+                                }
+                                if cur.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(&cur) {
+                                    cur = Cow::Owned(
+                                        RE_CODEBUDDY_BG_TAGS.replace_all(&cur, "").into_owned(),
+                                    );
+                                }
+                                cur
+                            },
+                        )
+                        && updated != *text
+                    {
+                        item_edits.push((idx, updated));
+                    }
+                    continue;
+                }
+                if (needs_fence_pass(text) || (has_agent_header_work && text.contains('<')))
                     && let Cow::Owned(updated) =
                         transform_with_protection(text, FenceProtectionMode::FencedAndInline, |s| {
                             let structural = if has_agent_header_work {
-                                scrub_third_party_agent_structural_headers(s, cfg.replacement_mode)
+                                scrub_third_party_agent_structural_headers(
+                                    s,
+                                    eff_cfg.replacement_mode,
+                                )
                             } else {
                                 Cow::Borrowed(s)
                             };
                             let sanitized = match sanitize_brand_text_slice_for_track(
                                 &structural,
-                                cfg,
+                                eff_cfg,
                                 false,
                             ) {
                                 Cow::Owned(next) => Some(next),

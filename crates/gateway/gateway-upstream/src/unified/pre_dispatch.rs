@@ -92,15 +92,25 @@ fn estimate_conservative_text_tokens(s: &str) -> u64 {
 }
 
 #[inline]
-fn looks_like_base64_blob_or_data_uri(s: &str) -> bool {
-    if s.starts_with("data:") && s.contains(";base64,") {
-        return true;
-    }
-    s.len() >= 512
-        && s.as_bytes()
-            .iter()
-            .take(128)
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+fn is_data_uri_base64(s: &str) -> bool {
+    s.starts_with("data:") && s.contains(";base64,")
+}
+
+#[inline]
+fn looks_like_base64_blob(s: &str) -> bool {
+    is_data_uri_base64(s)
+        || (s.len() >= 512
+            && s.as_bytes().iter().take(128).all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            }))
+}
+
+#[inline]
+fn is_binary_media_payload_key(key: &str) -> bool {
+    matches!(
+        key,
+        "data" | "b64_json" | "file_data" | "inline_data" | "image_bytes"
+    )
 }
 
 #[inline]
@@ -356,7 +366,7 @@ pub(crate) fn estimate_anthropic_context_tokens_conservative(
             },
             WorkItem::Generic(val) => match val {
                 Value::String(s) => {
-                    if looks_like_base64_blob_or_data_uri(s) {
+                    if is_data_uri_base64(s) {
                         tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
                     } else {
                         tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
@@ -372,9 +382,8 @@ pub(crate) fn estimate_anthropic_context_tokens_conservative(
                         if should_skip_context_key(k) {
                             continue;
                         }
-                        if k == "data"
-                            && v.as_str()
-                                .is_some_and(looks_like_base64_blob_or_data_uri)
+                        if is_binary_media_payload_key(k)
+                            && v.as_str().is_some_and(looks_like_base64_blob)
                         {
                             tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
                             continue;
@@ -1812,10 +1821,11 @@ impl FailoverRunner {
                 effective_pre_session_id.as_deref(),
                 facts.session_key.as_deref(),
             );
-            if let Some(block_reason) = self
-                .non_resumable_tool_continuations()
-                .check_blocked(cont_scope.as_deref(), &claude_trailing_tool_ids)
-            {
+            if let Some(block_reason) = self.non_resumable_tool_continuations().check_blocked(
+                ctx.api_key.id.as_str(),
+                cont_scope.as_deref(),
+                &claude_trailing_tool_ids,
+            ) {
                 let (message, details) = match &block_reason {
                     ToolContinuationBlockReason::NonResumableToolId { tool_use_id } => (
                         format!(
@@ -3011,6 +3021,37 @@ mod tests {
         assert!(
             estimate_anthropic_context_tokens_conservative(&over_1m_tools, limit) > limit,
             "combined tools + tool_result exceeding 1M must trigger guard"
+        );
+
+        // 6. Long whitespace-free strings in `instructions` / `tool_use.input` are NOT misclassified
+        //    as base64 blobs, while `data:*;base64,...` data URIs and `b64_json` fields ARE capped.
+        let minified_over_1m = json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "A".repeat(4_200_000),
+            "messages": [{ "role": "user", "content": "ok" }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&minified_over_1m, limit) > limit,
+            "whitespace-free instructions over 1M must not bypass guard as base64"
+        );
+        let data_uri_media = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_img",
+                    "content": [{
+                        "type": "custom_blob",
+                        "url": format!("data:image/png;base64,{}", "QUFB".repeat(1_500_000)),
+                        "b64_json": "QUFB".repeat(1_500_000)
+                    }]
+                }]
+            }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&data_uri_media, limit) < 10_000,
+            "data URI and b64_json payloads must be capped as fixed binary media tokens"
         );
     }
 }

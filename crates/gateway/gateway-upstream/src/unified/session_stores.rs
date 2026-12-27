@@ -3744,6 +3744,16 @@ impl Default for NonResumableToolContinuationState {
     }
 }
 
+fn scoped_tool_id_key(api_key_id: &str, raw_id: &str) -> Option<String> {
+    let id = raw_id.trim();
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    let key = api_key_id.trim();
+    let tenant = if key.is_empty() { "anon" } else { key };
+    Some(format!("{tenant}\0{id}"))
+}
+
 impl NonResumableToolContinuationState {
     fn prune_expired(&mut self, now: Instant) {
         while let Some(front) = self.tool_id_order.front() {
@@ -3782,12 +3792,11 @@ impl NonResumableToolContinuationState {
         }
     }
 
-    fn insert_tool_id(&mut self, raw_id: &str, now: Instant) {
-        let id = raw_id.trim();
-        if id.is_empty() || id.len() > 256 {
+    fn insert_tool_id(&mut self, api_key_id: &str, raw_id: &str, now: Instant) {
+        let Some(scoped_key) = scoped_tool_id_key(api_key_id, raw_id) else {
             return;
-        }
-        if let Some(ts) = self.blocked_tool_ids.get_mut(id) {
+        };
+        if let Some(ts) = self.blocked_tool_ids.get_mut(&scoped_key) {
             *ts = now;
             return;
         }
@@ -3797,8 +3806,8 @@ impl NonResumableToolContinuationState {
             };
             self.blocked_tool_ids.remove(&oldest);
         }
-        self.tool_id_order.push_back(id.to_owned());
-        self.blocked_tool_ids.insert(id.to_owned(), now);
+        self.tool_id_order.push_back(scoped_key.clone());
+        self.blocked_tool_ids.insert(scoped_key, now);
     }
 }
 
@@ -3834,13 +3843,17 @@ impl NonResumableToolContinuationStore {
     }
 
     /// Proactively records `tool_use` IDs emitted by a Claude turn whose terminal `stop_reason`
-    /// did not authorize tool continuation (e.g. `refusal`, `max_tokens`, `end_turn`).
-    pub fn record_non_resumable_tool_ids<I, S>(&self, tool_ids: I)
+    /// did not authorize tool continuation (e.g. `refusal`, `max_tokens`, `end_turn`), scoped to
+    /// `api_key_id` so deterministic client IDs (`call_1`, `toolu_1`) never collide across tenants.
+    pub fn record_non_resumable_tool_ids<I, S>(&self, api_key_id: &str, tool_ids: I)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut iter = tool_ids.into_iter().take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN).peekable();
+        let mut iter = tool_ids
+            .into_iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+            .peekable();
         if iter.peek().is_none() {
             return;
         }
@@ -3848,16 +3861,17 @@ impl NonResumableToolContinuationStore {
         let mut state = self.inner.lock();
         state.prune_expired(now);
         for id in iter {
-            state.insert_tool_id(id.as_ref(), now);
+            state.insert_tool_id(api_key_id, id.as_ref(), now);
         }
     }
 
     /// Reactively records a `"provider stop did not authorize tool continuation"` HTTP 400:
-    /// immediately blocks all trailing `tool_use_id`s from this request and tracks per-session
-    /// strikes (opening a 5-minute session tool-continuation circuit breaker on the 2nd strike).
-    /// Returns `true` when the session-level breaker is now open.
+    /// immediately blocks all trailing `tool_use_id`s from this request (scoped to `api_key_id`)
+    /// and tracks per-session strikes (opening a 5-minute session tool-continuation circuit
+    /// breaker on the 2nd strike). Returns `true` when the session-level breaker is now open.
     pub fn record_unauthorized_continuation_400(
         &self,
+        api_key_id: &str,
         session_scope: Option<&str>,
         trailing_tool_ids: &[String],
     ) -> bool {
@@ -3865,7 +3879,7 @@ impl NonResumableToolContinuationStore {
         let mut state = self.inner.lock();
         state.prune_expired(now);
         for id in trailing_tool_ids.iter().take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN) {
-            state.insert_tool_id(id, now);
+            state.insert_tool_id(api_key_id, id, now);
         }
         let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
@@ -3905,6 +3919,7 @@ impl NonResumableToolContinuationStore {
     /// must be rejected locally before reaching CRAG / Anthropic.
     pub fn check_blocked(
         &self,
+        api_key_id: &str,
         session_scope: Option<&str>,
         trailing_tool_ids: &[String],
     ) -> Option<ToolContinuationBlockReason> {
@@ -3913,8 +3928,8 @@ impl NonResumableToolContinuationStore {
         state.prune_expired(now);
         for id in trailing_tool_ids {
             let trimmed = id.trim();
-            if !trimmed.is_empty()
-                && let Some(&stored_at) = state.blocked_tool_ids.get(trimmed)
+            if let Some(scoped_key) = scoped_tool_id_key(api_key_id, trimmed)
+                && let Some(&stored_at) = state.blocked_tool_ids.get(&scoped_key)
                 && now.duration_since(stored_at) <= state.tool_id_ttl
             {
                 return Some(ToolContinuationBlockReason::NonResumableToolId {
@@ -4031,55 +4046,67 @@ mod non_resumable_tool_continuation_tests {
             "messages.0.content: field required"
         ));
 
-        // Proactive capture blocks immediate retry with that tool_use_id.
-        store.record_non_resumable_tool_ids(["toolu_refused_1"]);
+        // Proactive capture blocks immediate retry with that tool_use_id ONLY for the same API key
+        // (deterministic client IDs like `"call_1"` never cross-contaminate other tenants!).
+        store.record_non_resumable_tool_ids("key1", ["call_1"]);
         assert_eq!(
-            store.check_blocked(Some("key1:sess1"), &["toolu_refused_1".to_owned()]),
+            store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
             Some(ToolContinuationBlockReason::NonResumableToolId {
-                tool_use_id: "toolu_refused_1".to_owned()
+                tool_use_id: "call_1".to_owned()
             })
         );
         assert_eq!(
-            store.check_blocked(Some("key1:sess1"), &["toolu_other_ok".to_owned()]),
+            store.check_blocked("key2", Some("key2:sess1"), &["call_1".to_owned()]),
+            None,
+            "blocked tool_use_ids must be isolated per API key"
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["toolu_other_ok".to_owned()]),
             None
         );
 
         // Reactive 400: 1st strike blocks those tool_use_ids immediately; 2nd strike opens session breaker.
         assert!(!store.record_unauthorized_continuation_400(
+            "key1",
             Some("key1:sess_spam"),
             &["toolu_spam_1".to_owned()]
         ));
         assert_eq!(
-            store.check_blocked(Some("key1:sess_spam"), &["toolu_spam_1".to_owned()]),
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_spam_1".to_owned()]),
             Some(ToolContinuationBlockReason::NonResumableToolId {
                 tool_use_id: "toolu_spam_1".to_owned()
             })
         );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_spam_1".to_owned()]),
+            None
+        );
         assert!(store.record_unauthorized_continuation_400(
+            "key1",
             Some("key1:sess_spam"),
             &["toolu_spam_2".to_owned()]
         ));
         assert!(matches!(
-            store.check_blocked(Some("key1:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_mutated_3".to_owned()]),
             Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec })
                 if retry_after_sec >= 1
         ));
         // Other API key with same session ID is isolated.
         assert_eq!(
-            store.check_blocked(Some("key2:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_mutated_3".to_owned()]),
             None
         );
 
         // Capacity bound evicts oldest tool_use_ids cleanly.
         for i in 0..12 {
-            store.record_non_resumable_tool_ids([format!("toolu_cap_{i}")]);
+            store.record_non_resumable_tool_ids("key1", [format!("toolu_cap_{i}")]);
         }
         assert_eq!(
-            store.check_blocked(None, &["toolu_cap_0".to_owned()]),
+            store.check_blocked("key1", None, &["toolu_cap_0".to_owned()]),
             None
         );
         assert!(store
-            .check_blocked(None, &["toolu_cap_11".to_owned()])
+            .check_blocked("key1", None, &["toolu_cap_11".to_owned()])
             .is_some());
     }
 }

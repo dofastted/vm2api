@@ -1049,23 +1049,13 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
                     .to_owned(),
             ));
         }
-        let obj = match &tool.raw_server_spec {
-            Some(Value::Object(raw)) => {
-                validate_and_sanitize_advisor_object(srv_ty, &tool.name, raw, rejected_tool_fields)?
-            }
-            _ => {
-                let fallback_name = tool.name.trim();
-                if !fallback_name.is_empty() && fallback_name != "advisor" {
-                    return Err(BuildError::InvalidDraft(format!(
-                        "invalid advisor tool name `{fallback_name}`; Anthropic advisor tool name must be \"advisor\""
-                    )));
-                }
-                let mut m = Map::new();
-                m.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
-                m.insert("name".to_owned(), Value::String("advisor".to_owned()));
-                m
-            }
+        let Some(Value::Object(raw)) = &tool.raw_server_spec else {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}`: missing required advisor specification with `model`"
+            )));
         };
+        let obj =
+            validate_and_sanitize_advisor_object(srv_ty, &tool.name, raw, rejected_tool_fields)?;
         out.push(Value::Object(obj));
         return Ok(());
     }

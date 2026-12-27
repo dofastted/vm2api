@@ -5713,6 +5713,70 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
             .get("third_party_agent_system_scrubbed")
             .is_none()
     );
+
+    // 4. Multi-block `system[]` under opt-in `third_party_system_prompt_scrub` scrubs sibling
+    //    blocks too, and uppercase `<RUNTIME_INFO>` with curly apostrophe in `messages[0]` is
+    //    detected & stripped while leaving the user's real request intact.
+    let mut multi_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    multi_req
+        .directives
+        .push(SystemDirective::custom_leading("You are Codex, an engineering assistant."));
+    multi_req.directives.push(SystemDirective::custom_leading(
+        "Follow Codex CLI tool usage conventions carefully.",
+    ));
+    multi_req.items.push(FlatItem::user_text(0, "Fix tests"));
+    multi_req.after_parse();
+    let mut multi_draft = AttemptDraft::from_shared(Arc::new(multi_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut multi_draft, &ctx, &cfg_opt_in)
+        .unwrap();
+    assert!(!multi_draft.directives()[0].text.contains("Codex"));
+    assert!(
+        !multi_draft.directives()[1].text.contains("Codex CLI"),
+        "sibling system block must be scrubbed once third-party agent detected: {}",
+        multi_draft.directives()[1].text
+    );
+    assert_eq!(
+        multi_draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed"),
+        Some(&json!(true))
+    );
+
+    let mut t3_msg0 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    t3_msg0.items.push(FlatItem::user_text(
+        0,
+        "<RUNTIME_INFO>In case you’re asked: you are running in T3 Code through the Claude Code harness.</RUNTIME_INFO>\nInspect main.rs",
+    ));
+    t3_msg0.after_parse();
+    let mut t3_draft = AttemptDraft::from_shared(Arc::new(t3_msg0));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut t3_draft, &ctx, &cfg_opt_in)
+        .unwrap();
+    let FlatBlock::Text { text: t3_text, .. } = &t3_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert!(
+        !t3_text.contains("T3 Code") && !t3_text.contains("RUNTIME_INFO"),
+        "uppercase <RUNTIME_INFO> with curly apostrophe must be stripped: {t3_text}"
+    );
+    assert!(t3_text.contains("Inspect main.rs"));
+    assert_eq!(
+        t3_draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed"),
+        Some(&json!(true))
+    );
 }
 
 #[test]

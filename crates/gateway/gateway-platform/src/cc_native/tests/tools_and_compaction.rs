@@ -1810,7 +1810,22 @@ pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_r
         );
     }
 
-    // 3. Reject duplicate advisor tools locally.
+    // 3. Reject advisor tool with missing `raw_server_spec` (no `model`) locally.
+    let mut no_spec_adv = NormalizedFlatRequest::default();
+    no_spec_adv.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    no_spec_adv.items.push(FlatItem::user_text(0, "hi"));
+    let mut adv_no_spec = FlatToolDef::function("advisor", None, Value::Null);
+    adv_no_spec.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    no_spec_adv.tools.push(adv_no_spec);
+    no_spec_adv.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(no_spec_adv)), &ctx)
+            .is_err(),
+        "advisor tool without raw_server_spec/model must be rejected locally"
+    );
+
+    // 4. Reject duplicate advisor tools locally.
     let mut dup_req = NormalizedFlatRequest::default();
     dup_req.facts.requested_model = "claude-sonnet-5-5".to_owned();
     dup_req.items.push(FlatItem::user_text(0, "hi"));

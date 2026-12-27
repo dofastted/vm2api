@@ -3720,6 +3720,7 @@ impl FailoverRunner {
                         );
                         self.non_resumable_tool_continuations()
                             .record_unauthorized_continuation_400(
+                                ctx.api_key.id.as_str(),
                                 cont_scope.as_deref(),
                                 &claude_trailing_tool_ids,
                             );
