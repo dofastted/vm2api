@@ -3150,6 +3150,109 @@ impl SchedulerEngine {
     }
 }
 
+/// The session's pinned node was excluded only because it cannot serve this
+/// model: either the caller reported it as model-gated, or Rust admission
+/// dropped it for a model reason (and for nothing else).
+/// `(restricted_band, member_role, weight_tier)` priority group key in ranking order
+/// (smaller sorts first, see `tier_rank::rank_candidates_with_context`).
+#[inline]
+fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u16>) {
+    (
+        c.restricted_band,
+        tier_rank::role_ordinal(c.member_role),
+        std::cmp::Reverse(c.effective_weight_tier),
+    )
+}
+
+/// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
+/// L1 node's priority group or a better one (P4: quality must never move a session to a
+/// lower tier), and strictly healthier than the pinned node per R7 hysteresis rules.
+fn sticky_escape_route_exists(
+    pool: &PoolConfig,
+    cand: &AdmittedCandidate<'_>,
+    pinned_quality: Option<&NodeQuality>,
+    reason: StickyEscapeReason,
+    admitted: &[AdmittedCandidate<'_>],
+    spill_exclude: &[NodeKey],
+    quality_stats: &QualityStats,
+) -> bool {
+    let home_group = priority_group_key(cand);
+    admitted.iter().any(|p| {
+        p.node_key != cand.node_key
+            && !spill_exclude.contains(&p.node_key)
+            && !p.is_probe_one
+            && !p.is_ban_probe
+            && p.metrics.has_free_slot()
+            && priority_group_key(p) <= home_group
+            && quality_stats::is_better_escape_peer(
+                reason,
+                pinned_quality,
+                quality_stats.snapshot(&p.node_key).as_ref(),
+                pool,
+            )
+    })
+}
+
+fn sticky_escape_explain(
+    node_key: &NodeKey,
+    reason: StickyEscapeReason,
+    quality: Option<&NodeQuality>,
+) -> StickyEscapeExplain {
+    StickyEscapeExplain {
+        node: node_key.clone(),
+        reason,
+        error_rate: quality.map_or(0.0, |q| q.error_rate),
+        ttft_ms: quality.and_then(NodeQuality::ttft_ms_rounded),
+    }
+}
+
+/// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
+/// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
+/// free healthier slot exists in the same or a better priority group.
+fn quality_sticky_escape(
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    cand: &AdmittedCandidate<'_>,
+    admitted: &[AdmittedCandidate<'_>],
+    spill_exclude: &[NodeKey],
+    quality: Option<NodeQuality>,
+    quality_stats: &QualityStats,
+) -> Option<StickyEscapeExplain> {
+    if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
+        return None;
+    }
+    let reason = quality_stats::quality_escape_reason(quality.as_ref(), pool)?;
+    sticky_escape_route_exists(
+        pool,
+        cand,
+        quality.as_ref(),
+        reason,
+        admitted,
+        spill_exclude,
+        quality_stats,
+    )
+    .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
+}
+
+fn pinned_node_model_gated(
+    req: &AcquireRequest,
+    explain: &DecisionExplain,
+    pinned: &NodeKey,
+) -> bool {
+    if req.model_gated_node_keys.iter().any(|k| k == pinned) {
+        return true;
+    }
+    let mut any = false;
+    for e in explain.excluded.iter().filter(|e| e.node == *pinned) {
+        match e.reason {
+            scheduler_proto::ExcludeReason::ModelCooldown
+            | scheduler_proto::ExcludeReason::ModelUnsupported => any = true,
+            _ => return false,
+        }
+    }
+    any
+}
+
 #[cfg(test)]
 mod headroom_tests {
     use super::*;
@@ -3253,107 +3356,4 @@ mod headroom_tests {
         req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
     }
-}
-
-/// The session's pinned node was excluded only because it cannot serve this
-/// model: either the caller reported it as model-gated, or Rust admission
-/// dropped it for a model reason (and for nothing else).
-/// `(restricted_band, member_role, weight_tier)` priority group key in ranking order
-/// (smaller sorts first, see `tier_rank::rank_candidates_with_context`).
-#[inline]
-fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u16>) {
-    (
-        c.restricted_band,
-        tier_rank::role_ordinal(c.member_role),
-        std::cmp::Reverse(c.effective_weight_tier),
-    )
-}
-
-/// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
-/// L1 node's priority group or a better one (P4: quality must never move a session to a
-/// lower tier), and strictly healthier than the pinned node per R7 hysteresis rules.
-fn sticky_escape_route_exists(
-    pool: &PoolConfig,
-    cand: &AdmittedCandidate<'_>,
-    pinned_quality: Option<&NodeQuality>,
-    reason: StickyEscapeReason,
-    admitted: &[AdmittedCandidate<'_>],
-    spill_exclude: &[NodeKey],
-    quality_stats: &QualityStats,
-) -> bool {
-    let home_group = priority_group_key(cand);
-    admitted.iter().any(|p| {
-        p.node_key != cand.node_key
-            && !spill_exclude.contains(&p.node_key)
-            && !p.is_probe_one
-            && !p.is_ban_probe
-            && p.metrics.has_free_slot()
-            && priority_group_key(p) <= home_group
-            && quality_stats::is_better_escape_peer(
-                reason,
-                pinned_quality,
-                quality_stats.snapshot(&p.node_key).as_ref(),
-                pool,
-            )
-    })
-}
-
-fn sticky_escape_explain(
-    node_key: &NodeKey,
-    reason: StickyEscapeReason,
-    quality: Option<&NodeQuality>,
-) -> StickyEscapeExplain {
-    StickyEscapeExplain {
-        node: node_key.clone(),
-        reason,
-        error_rate: quality.map_or(0.0, |q| q.error_rate),
-        ttft_ms: quality.and_then(NodeQuality::ttft_ms_rounded),
-    }
-}
-
-/// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
-/// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
-/// free healthier slot exists in the same or a better priority group.
-fn quality_sticky_escape(
-    pool: &PoolConfig,
-    req: &AcquireRequest,
-    cand: &AdmittedCandidate<'_>,
-    admitted: &[AdmittedCandidate<'_>],
-    spill_exclude: &[NodeKey],
-    quality: Option<NodeQuality>,
-    quality_stats: &QualityStats,
-) -> Option<StickyEscapeExplain> {
-    if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
-        return None;
-    }
-    let reason = quality_stats::quality_escape_reason(quality.as_ref(), pool)?;
-    sticky_escape_route_exists(
-        pool,
-        cand,
-        quality.as_ref(),
-        reason,
-        admitted,
-        spill_exclude,
-        quality_stats,
-    )
-    .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
-}
-
-fn pinned_node_model_gated(
-    req: &AcquireRequest,
-    explain: &DecisionExplain,
-    pinned: &NodeKey,
-) -> bool {
-    if req.model_gated_node_keys.iter().any(|k| k == pinned) {
-        return true;
-    }
-    let mut any = false;
-    for e in explain.excluded.iter().filter(|e| e.node == *pinned) {
-        match e.reason {
-            scheduler_proto::ExcludeReason::ModelCooldown
-            | scheduler_proto::ExcludeReason::ModelUnsupported => any = true,
-            _ => return false,
-        }
-    }
-    any
 }

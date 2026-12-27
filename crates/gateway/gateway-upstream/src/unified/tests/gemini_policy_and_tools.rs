@@ -3603,7 +3603,13 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
         let asked = hits.lock().unwrap().clone();
         assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
-        assert!(!asked.iter().any(|p| p.contains("/genv-b")), "{asked:?}");
+        // A late `/cancel` for the stream section 2b dropped may still arrive here.
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.contains("/genv-b") && p.ends_with("/messages")),
+            "{asked:?}"
+        );
         assert_eq!(
             engine.node_health_snapshot("gemini_env:genv-b"),
             (0, 0, false, 0)

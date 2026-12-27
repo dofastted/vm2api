@@ -366,14 +366,15 @@ fn principal(caller: &str) -> RiskPrincipal {
 }
 
 /// The dataplane's identity ban: device row plus session row.
+/// An explicit `refusal` error code bans at once; a bare `stop_reason` needs several sessions.
 async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
     gate.record_upstream_400_refusal_or_session_ban(
         &principal("author"),
         request_id,
         400,
-        None,
-        "",
         Some("refusal"),
+        "",
+        None,
     )
     .await
     .expect("record ban");

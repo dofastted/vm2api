@@ -368,7 +368,8 @@ impl SchedulerEngine {
         // Record first-byte commit on the node without resetting `consecutive_failures`,
         // `node_cooldown_step`, `sink_seq`, or `last_success_at_ms`; full healthy recovery is
         // deferred until `release(ReleaseOutcome::Ok)` so half-dead nodes that emit a first byte
-        // and then drop mid-stream cannot stay stuck at step 0 forever.
+        // and then drop mid-stream cannot stay stuck at step 0 forever. A half-open probe still
+        // releases its transient ban here.
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
             cleared_cooldown = health::record_healthy_recovery(
@@ -378,7 +379,7 @@ impl SchedulerEngine {
                 lease_snapshot.quota_group.as_deref(),
                 lease_snapshot.is_probe_one,
                 Some(&lease_snapshot.lease_id),
-                None,
+                Some(&lease_snapshot.lease_id),
                 &rt,
                 &self.delta_ring,
                 now,

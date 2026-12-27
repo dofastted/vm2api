@@ -2393,8 +2393,11 @@ pub fn record_healthy_recovery(
             // `consecutive_failures`, `node_cooldown_step`, `sink_seq`, `last_success_at_ms`,
             // and cooldowns until `release(ReleaseOutcome::Ok)` so half-dead nodes that drop
             // mid-stream can still climb the cooldown ladder and cannot fake recent 200s.
+            // Q1 = B: only the half-open probe itself releases the transient ban on first byte.
+            let released =
+                success_lease_id.is_some_and(|lid| st.release_transient_ban_on_probe_success(lid));
             st.sync_fast(&node_rt.fast);
-            return false;
+            return released;
         }
         // Q1 = B: the half-open probe succeeded -> the transient ban is released.
         if st.last_success_at_ms < now_ms {

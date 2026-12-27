@@ -1503,7 +1503,7 @@ fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
             "ua_regex": slice16(trim(&to_js_string_or_empty(prop(matc, "ua_regex"))), 200),
         },
         "block": {
-            "enabled": as_bool(prop(blk, "enabled"), true),
+            "enabled": as_bool(prop(blk, "enabled"), false),
             "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
             "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
             "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),

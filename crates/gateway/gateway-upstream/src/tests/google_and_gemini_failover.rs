@@ -436,6 +436,8 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
         "refusal_gemini_429_block_enabled".to_owned(),
         serde_json::json!(true),
     );
+    // Google accounts are outside the default scope, so the stop-loss needs both switches.
+    opt_in_snap.jev_config = serde_json::json!({ "account_platform_plans": ["google:all"] });
     let risk_store = Arc::new(MemRiskStore {
         snap: Arc::new(opt_in_snap),
         persisted_session_bans: Mutex::new(Vec::new()),

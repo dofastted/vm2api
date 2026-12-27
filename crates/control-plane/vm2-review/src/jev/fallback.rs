@@ -714,12 +714,12 @@ mod tests {
     #[test]
     fn resolves_openai_chat_completions_url_variants() {
         assert_eq!(
-            resolve_chat_completions_url("https://heyroute.ai"),
-            "https://heyroute.ai/v1/chat/completions"
+            resolve_chat_completions_url("https://example.com"),
+            "https://example.com/v1/chat/completions"
         );
         assert_eq!(
-            resolve_chat_completions_url("https://heyroute.ai/v1/"),
-            "https://heyroute.ai/v1/chat/completions"
+            resolve_chat_completions_url("https://example.com/v1/"),
+            "https://example.com/v1/chat/completions"
         );
         assert_eq!(
             resolve_chat_completions_url("https://ollama.com/v1/chat/completions"),
@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn merge_fallback_patch_preserves_existing_api_key_when_omitted_or_blank() {
         let cur = normalize_fallback_value(Some(
-            &json::parse(r#"{"enabled":true,"url":"https://heyroute.ai","api_key":"sk-secret"}"#)
+            &json::parse(r#"{"enabled":true,"url":"https://example.com","api_key":"sk-secret"}"#)
                 .unwrap(),
         ));
         let patch = json::parse(r#"{"enabled":true,"timeout_ms":10000,"api_key":""}"#).unwrap();
@@ -783,8 +783,8 @@ mod tests {
             "http://sub.metadata.google.internal/v1",
             "http://metadata.goog/v1",
             "file:///etc/passwd",
-            "ftp://heyroute.ai/v1",
-            "https://user:pass@heyroute.ai/v1",
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
         ];
         let private_relays = [
             "http://localhost:8080/v1",
@@ -802,7 +802,7 @@ mod tests {
             "http://[::ffff:127.0.0.1]/v1",
         ];
         let public_urls = [
-            "https://heyroute.ai",
+            "https://example.com",
             "https://api.deepseek.com/v1",
             "http://8.8.8.8/v1",
         ];

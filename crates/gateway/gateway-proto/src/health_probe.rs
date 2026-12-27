@@ -5,9 +5,10 @@
 //!   and `block.*`).
 //! - Cache-synthesis factory default ships OFF (`cache_default.enabled == false`, all platforms
 //!   `enabled == false`), preserving 1:1 parity with `src/lib/admin/health-probe.mjs`.
-//! - Probe hard-blocking (`block.enabled`) ships ON by default to reject trivial arithmetic
+//! - Probe hard-blocking (`block.enabled`) ships OFF by default. When on, it rejects trivial arithmetic
 //!   probes (e.g. `1+1=`) and tiny `max_tokens` single-turn probes (`max_tokens <= 8`) with HTTP
 //!   403 before slot acquisition, while exempting verified official Claude Code warmup pings,
+//!   the Claude Desktop connection test,
 //!   multi-turn/tool/multimodal requests, and long-system-prompt classifiers.
 //! - Matches short probe words (including `pong`, `ok`, `check`, `alive`, `ready`, `status`,
 //!   `health`, `你好`, `测试`, `在吗`) and bounded EN/ZH instructional probes (`Reply with pong`,
@@ -17,7 +18,7 @@
 //! - Synthesizes valid protocol responses across Anthropic Messages, OpenAI Chat/Completions,
 //!   OpenAI Responses (HTTP JSON, SSE, WebSocket bare JSON), and Google Gemini (JSON, SSE, JSON array).
 
-use crate::inbound::verify_direct_claude_code_headers;
+use crate::inbound::{is_claude_desktop_connection_probe, verify_direct_claude_code_headers};
 use crate::wire::anthropic::{
     AnthropicResponseRenderer, AnthropicStreamEncoder, detect_warmup_intercept,
     generate_warmup_message_id,
@@ -185,7 +186,7 @@ pub struct ProbeBlockConfig {
 impl Default for ProbeBlockConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             block_arithmetic: true,
             block_tiny_max_tokens: true,
             tiny_max_tokens_threshold: DEFAULT_TINY_MAX_TOKENS_THRESHOLD,
@@ -401,7 +402,7 @@ impl HealthProbeConfig {
 
         let mut block = ProbeBlockConfig::default();
         if let Some(b) = src.get("block").and_then(Value::as_object) {
-            block.enabled = json_bool(b.get("enabled"), true);
+            block.enabled = json_bool(b.get("enabled"), false);
             block.block_arithmetic = json_bool(b.get("block_arithmetic"), true);
             block.block_tiny_max_tokens = json_bool(b.get("block_tiny_max_tokens"), true);
             block.tiny_max_tokens_threshold = json_u64_clamped(
@@ -1014,6 +1015,13 @@ pub fn decide_probe_block_with_cfg(
     official_traffic: Option<bool>,
 ) -> Option<ProbeBlockDecision> {
     if !cfg.block.enabled {
+        return None;
+    }
+
+    // The Claude Desktop connection test is answered locally with 200 later on.
+    if protocol == HealthProbeProtocol::AnthropicMessages
+        && is_claude_desktop_connection_probe(headers, body)
+    {
         return None;
     }
 
@@ -1827,9 +1835,52 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_and_tiny_max_tokens_probes_are_hard_blocked_by_default() {
-        let routing_default = json!({});
+    fn arithmetic_and_tiny_max_tokens_probes_are_hard_blocked_when_enabled() {
+        let routing_on = json!({ "health_probe": { "block": { "enabled": true } } });
         let headers = HeaderMap::new();
+
+        // 0. The switch is off unless it is set, and never covers the Claude Desktop connection test.
+        for routing_off in [json!({}), json!({ "health_probe": { "block": {} } })] {
+            assert!(
+                decide_probe_block(
+                    &headers,
+                    &json!({
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 4,
+                        "messages": [{"role": "user", "content": "1+1="}]
+                    }),
+                    &routing_off,
+                    HealthProbeProtocol::AnthropicMessages,
+                    None,
+                )
+                .is_none(),
+                "probe blocking must be off by default: {routing_off}"
+            );
+        }
+        let mut desktop_headers = HeaderMap::new();
+        desktop_headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        desktop_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let desktop_probe = json!({
+            "model": "claude-haiku-4-5",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "."}]
+        });
+        for (probe_headers, blocked) in [(&desktop_headers, false), (&headers, true)] {
+            assert_eq!(
+                decide_probe_block(
+                    probe_headers,
+                    &desktop_probe,
+                    &routing_on,
+                    HealthProbeProtocol::AnthropicMessages,
+                    None,
+                )
+                .is_some(),
+                blocked
+            );
+        }
 
         // 1. Exact customer pattern: `1+1=` with `max_tokens: 4` on Anthropic Messages.
         let dec = decide_probe_block(
@@ -1839,7 +1890,7 @@ mod tests {
                 "max_tokens": 4,
                 "messages": [{"role": "user", "content": "1+1="}]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::AnthropicMessages,
             None,
         )
@@ -1858,7 +1909,7 @@ mod tests {
                 "system": "You are a helpful assistant.",
                 "messages": [{"role": "user", "content": "1 + 1 = ?"}]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::AnthropicMessages,
             Some(true),
         )
@@ -1897,7 +1948,7 @@ mod tests {
                 "model": "claude-sonnet-4-6",
                 "messages": [{"role": "user", "content": "1+1等于几"}]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::OpenAiChat,
             None,
         )
@@ -1914,7 +1965,7 @@ mod tests {
                 "max_tokens": 4,
                 "messages": [{"role": "user", "content": "say hello"}]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::AnthropicMessages,
             None,
         )
@@ -1931,7 +1982,7 @@ mod tests {
                     "max_tokens": 4,
                     "messages": [{"role": "user", "content": "say hello"}]
                 }),
-                &routing_default,
+                &routing_on,
                 HealthProbeProtocol::AnthropicMessages,
                 Some(true),
             )
@@ -1947,7 +1998,7 @@ mod tests {
                 "max_tokens": 1,
                 "messages": [{"role": "user", "content": "hi"}]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::AnthropicMessages,
             Some(true),
         );
@@ -1967,7 +2018,7 @@ mod tests {
                     "max_tokens": 4,
                     "messages": [{"role": "user", "content": "1+1="}]
                 }),
-                &routing_default,
+                &routing_on,
                 HealthProbeProtocol::AnthropicMessages,
                 None,
             )
@@ -1986,7 +2037,7 @@ mod tests {
                     {"role": "user", "content": "1+1="}
                 ]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::OpenAiChat,
             None,
         )
@@ -2003,7 +2054,7 @@ mod tests {
                     {"role": "user", "content": "1+1+1="}
                 ]
             }),
-            &routing_default,
+            &routing_on,
             HealthProbeProtocol::OpenAiResponses,
             None,
         )
@@ -2022,7 +2073,7 @@ mod tests {
                     "system": long_system,
                     "messages": [{"role": "user", "content": "退款申请怎么操作"}]
                 }),
-                &routing_default,
+                &routing_on,
                 HealthProbeProtocol::AnthropicMessages,
                 None,
             )
@@ -2038,7 +2089,7 @@ mod tests {
                     "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
                     "messages": [{"role": "user", "content": "1+1="}]
                 }),
-                &routing_default,
+                &routing_on,
                 HealthProbeProtocol::AnthropicMessages,
                 None,
             )
@@ -2053,7 +2104,7 @@ mod tests {
                     "system": long_system,
                     "messages": [{"role": "user", "content": "1+1="}]
                 }),
-                &routing_default,
+                &routing_on,
                 HealthProbeProtocol::AnthropicMessages,
                 None,
             )

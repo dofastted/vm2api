@@ -81,7 +81,7 @@ fn config_with_fallback(fail_open: bool) -> Value {
             "safety_threshold": 0.5,
             "fallback": {{
                 "enabled": true,
-                "url": "https://heyroute.ai",
+                "url": "https://example.com",
                 "api_key": "sk-fallback-secret",
                 "model": "deepseek-v4.1-flash-1017",
                 "timeout_ms": 8000,
@@ -191,7 +191,7 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
         transport.urls(),
         vec![
             "https://api.typesafe.ai/v1/systemone",
-            "https://heyroute.ai/v1/chat/completions",
+            "https://example.com/v1/chat/completions",
         ]
     );
     let rows = sink.rows.lock().unwrap().clone();

@@ -559,6 +559,10 @@ impl Background {
                 .sync_config_now("gemini_token_recovered")
                 .await;
         }
+        // A slot an operator stopped is not tested in the background.
+        if self.prefs().resolved(id)["schedulable"] == false {
+            return;
+        }
         if crate::onboarding::resumable(&after["onboarding"]) {
             return;
         }

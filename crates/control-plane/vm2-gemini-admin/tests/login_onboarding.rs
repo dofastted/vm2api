@@ -1798,7 +1798,7 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
     }
 
     // 4. test_after_refresh via usage-probe skips the model test when the account is banned,
-    //    revoked or disabled, even if next_probe_at_ms is null.
+    //    revoked, disabled or stopped by an operator, even if next_probe_at_ms is null.
     for (case, health) in [
         ("banned", json!({"status": "account_banned"})),
         (
@@ -1806,6 +1806,8 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
             json!({"status": "reauth_required", "reason": "oauth_revoked"}),
         ),
         ("disabled", Value::Null),
+        // Needs a new login, which alone would allow the model test.
+        ("stopped", json!({"status": "reauth_required"})),
     ] {
         let mut env = base_env(if case == "disabled" {
             "disabled"
@@ -1819,8 +1821,23 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
         *host.refreshed.lock() = Some(after);
         let sched = Arc::new(Sched::default());
         *sched.health.lock() = health;
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched.clone();
+        if case == "stopped" {
+            let _ = deps.prefs.patch(
+                ENV,
+                &serde_json::Map::from_iter([("schedulable".to_owned(), json!(false))]),
+            );
+        }
         let bg = Background {
-            panel: panel(host.clone(), sched.clone()),
+            panel: Arc::new(GeminiPanel::new(deps)),
         };
         PanelProbeBackend { bg }
             .probe_one(&env, 30_000, false)
