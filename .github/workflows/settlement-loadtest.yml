@@ -17,9 +17,9 @@ concurrency:
 
 env:
   BEFORE: '278febbe7c5c666542f8d746705b3bf5e5ab41a6'
-  # 修复前后的 #5325
-  PRIOR: '8a0b0ac3382e2e99c3293aebae7c9fcaa5ab6544'
-  CHANGE: 'a626b5f16cb7c5dd358e7be278ef6737b5a41083'
+  # #5325 的两个版本：只改清理顺序，和最终提交
+  PRIOR: 'a626b5f16cb7c5dd358e7be278ef6737b5a41083'
+  CHANGE: '6d97f5ec854b5f4085fb156cd1a30be463afa9f4'
   # 每档时长写在 matrix 里。
   ROUNDS: '3'
   VERIFY: '0'
@@ -49,7 +49,7 @@ jobs:
             diff pr.txt diff.txt
             test "$(wc -l <diff.txt)" -eq 7
           done
-          # 修复前后只差那一个提交
+          # 两个版本只差最后一个提交
           git diff "$PRIOR" "$CHANGE" >fix.txt
           git diff "$(git -C ../prior rev-parse HEAD)" "$(git -C ../after rev-parse HEAD)" >built.txt
           grep '^[+-]' fix.txt | grep -v '^[+-][+-]' >fix-lines.txt
@@ -89,13 +89,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 只重跑出过问题的几档，外加一档 1,000 个活跃密钥
-          - { scenario: flow, rates: '500', secs: '120', keys: '100' }
+          # 清理顺序单独的效果在提交 8a91d3eca 的运行里。这里验证最终提交
           - { scenario: flow, rates: '1000', secs: '120', keys: '100' }
           - { scenario: flow, rates: '1000', secs: '120', keys: '1000' }
-          - { scenario: uniform, rates: '8000', secs: '30', keys: '100' }
-          - { scenario: uniform, rates: '10000', secs: '30', keys: '100' }
-          - { scenario: hot, rates: '10000', secs: '30', keys: '100' }
+          - { scenario: flow, rates: '2000', secs: '120', keys: '3000' }
     steps:
       - uses: actions/checkout@v7
         with:

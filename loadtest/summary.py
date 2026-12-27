@@ -7,7 +7,7 @@ import statistics
 import sys
 
 NAMES = {"uniform": "A 均匀", "hot": "B 热点", "bad": "C 坏密钥", "flow": "D 完整流程"}
-SIDES = {"before": "改前", "prior": "修复前", "after": "修复后"}
+SIDES = {"before": "改前", "prior": "只改清理顺序", "after": "最终提交"}
 
 
 def calls(run, *kinds, key="window_statements"):
@@ -57,10 +57,12 @@ def row(run):
         "low": statistics.median(by_key[:tenth]),
         "high": statistics.median(by_key[-tenth:]),
         "refused": run["refused"],
+        "unheld": run["unheld"],
+        "rss": run["samples"]["rss_mb"],
         "first": run["first_refused_secs"],
         "cpu": 100 * (1 - idle / ticks) if ticks else float("nan"),
         "ok": run["sustained"],
-        "failed": run["failed"] + run["refused"] + run["unreturned"],
+        "failed": run["failed"] + run["refused"] + run["unheld"] + run["unreturned"],
         "failed_bad": run["failed_bad_key"],
         "audit": audit["ok"],
         "holds": audit["holds_left"],
@@ -120,12 +122,14 @@ def main(root):
     for s, rate, side, rnd, r, d in flat:
         first = "—" if r["first"] is None else f"{r['first']:.1f}"
         lines.append([
-            label(s, rate), str(rnd), side_name[side], f"{r['refused']:,}", first,
-            f"{r['memory']:,} / {r['memory_key']:,}", f"{r['low']:,.0f} / {r['high']:,.0f}",
+            label(s, rate), str(rnd), side_name[side], f"{r['refused']:,}", first, f"{r['unheld']:,}",
+            f"{r['unpaid']:,} / {r['unpaid_key']:,}", f"{r['memory']:,} / {r['memory_key']:,}", f"{r['low']:,.0f} / {r['high']:,.0f}",
             f"{r['memory_growth']:+.1f}", "是" if r["memory_flat"] else "否",
+            f"{r['rss'][0]:,.0f} / {max(r['rss']):,.0f}" if r["rss"] else "—",
         ])
-    table(out, ["场景", "轮", "版本", "拒绝", "首次拒绝 秒", "内存积压最大 总/单密钥",
-                "峰值中位 编号最小/最大的一成密钥", "内存积压每秒增长", "不持续增长"], lines)
+    table(out, ["场景", "轮", "版本", "拒绝", "首次拒绝 秒", "其他预占失败", "未扣费最大 总/单密钥",
+                "内存全部账单最大 总/单密钥",
+                "峰值中位 编号最小/最大的一成密钥", "内存账单每秒增长", "不持续增长", "进程内存 MB 开始/最大"], lines)
 
     out += ["## 每一轮", ""]
     lines = []

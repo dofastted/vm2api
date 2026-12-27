@@ -34,7 +34,10 @@ const STATS_LAG: Duration = Duration::from_secs(11);
 
 const OK: u8 = 1;
 const FAILED: u8 = 2;
+/// 积压已满，没有放行。
 const REFUSED: u8 = 3;
+/// 预占因为别的原因失败，例如等不到连接。
+const UNHELD: u8 = 4;
 
 // ---------------------------------------------------------------- 配置
 
@@ -52,7 +55,7 @@ struct Config {
     rate: f64,
     secs: u64,
     seed: u64,
-    /// 活跃密钥数，最多 1,000。
+    /// 活跃密钥数，最多 10,000。
     keys: usize,
     drain: Duration,
     /// 每隔多少笔抽一笔，在返回成功后立刻查账本。0 表示不抽。
@@ -304,6 +307,13 @@ impl Subscriber for Tap {
 // ---------------------------------------------------------------- 系统计数
 
 /// 单调递增的计数，两次相减就是区间用量。
+fn rss_mb() -> f64 {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = text.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+    let kb = line.and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok());
+    kb.unwrap_or(0.0) / 1024.0
+}
+
 fn counters() -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
@@ -526,8 +536,12 @@ async fn full_flow(ctx: &Ctx, i: usize, auth: &GatewayAuthStore) {
             tokio::time::sleep_until(ctx.at(due).into()).await;
             settle(ctx, i, store).await;
         }
-        Ok(None) => ctx.end(i, REFUSED, Some("预占：没有额度".into())),
-        Err(err) => ctx.end(i, REFUSED, Some(format!("预占：{err}"))),
+        Ok(None) => ctx.end(i, UNHELD, Some("预占：没有额度".into())),
+        Err(err) => {
+            let text = format!("预占：{err}");
+            let full = text.contains("settlement backlog full");
+            ctx.end(i, if full { REFUSED } else { UNHELD }, Some(text));
+        }
     }
 }
 
@@ -697,22 +711,24 @@ struct Samples {
     pool_waiting: Vec<u64>,
     pool_busy: Vec<u64>,
     waits: BTreeMap<String, u64>,
+    /// 压测进程的常驻内存，含发压程序自己的记录。
+    rss_mb: Vec<f64>,
 }
 
 async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let ops = schedule(&cfg);
     let total = ops.len();
-    let keys: Vec<String> = (0..cfg.keys).map(|k| format!("k{k:03}")).collect();
+    let keys: Vec<String> = (0..cfg.keys).map(|k| format!("k{k:04}")).collect();
     let db = connect(&cfg.pg).await?;
-    if !(2..=1_000).contains(&cfg.keys) {
-        return Err("密钥数要在 2 到 1,000 之间".into());
+    if !(2..=10_000).contains(&cfg.keys) {
+        return Err("密钥数要在 2 到 10,000 之间".into());
     }
     let last_key = cfg.keys - 1;
     db.batch_execute(&format!(
         "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
          INSERT INTO api_keys(id,name,key,key_hash,status,quota_requests,created_at)
          SELECT id,id,'lt-'||id,md5(id)||md5('x'||id),'active',0,now()::text FROM (
-             SELECT 'k'||lpad(i::text,3,'0') FROM generate_series(0,{last_key}) i
+             SELECT 'k'||lpad(i::text,4,'0') FROM generate_series(0,{last_key}) i
              UNION ALL SELECT 'w'||lpad(i::text,3,'0') FROM generate_series(0,47) i) AS s(id)",
     ))
     .await?;
@@ -783,7 +799,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     if cfg.scenario == Scenario::Bad {
         // 证据照常写入，实扣时违反约束（23514）。
         db.batch_execute(
-            "ALTER TABLE api_keys ADD CONSTRAINT lt_bad CHECK (id<>'k000' OR requests=0) NOT VALID",
+            "ALTER TABLE api_keys ADD CONSTRAINT lt_bad CHECK (id<>'k0000' OR requests=0) NOT VALID",
         )
         .await?;
     }
@@ -902,6 +918,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
                 let mut all = samples.lock();
                 all.n += 1;
                 all.pool_waiting.push(status.waiting as u64);
+                all.rss_mb.push(rss_mb());
                 all.pool_busy
                     .push(status.size.saturating_sub(status.available) as u64);
                 for row in found {
@@ -1027,7 +1044,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let mut expected = vec![(0i64, 0i64, 0i64, 0u64); cfg.keys];
     let mut expected_total = 0i64;
     for (op, cell) in ctx.ops.iter().zip(&ctx.cells) {
-        if cell.state.load(Ordering::Acquire) == REFUSED {
+        if matches!(cell.state.load(Ordering::Acquire), REFUSED | UNHELD) {
             continue;
         }
         let slot = &mut expected[op.key as usize];
@@ -1097,7 +1114,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let mut reserve = Vec::new();
     let (mut unpaid, mut in_memory) = (Vec::new(), Vec::new());
     let (mut due, mut done) = (Vec::new(), Vec::new());
-    let (mut ok, mut failed, mut failed_bad, mut refused) = (0, 0, 0, 0);
+    let (mut ok, mut failed, mut failed_bad, mut refused, mut unheld) = (0, 0, 0, 0, 0);
     for (op, cell) in ctx.ops.iter().zip(&ctx.cells) {
         let (d, s, e) = (load(&cell.due), load(&cell.staged), load(&cell.done));
         match cell.state.load(Ordering::Acquire) {
@@ -1105,6 +1122,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
             FAILED if is_bad(op.key) => failed_bad += 1,
             FAILED => failed += 1,
             REFUSED => refused += 1,
+            UNHELD => unheld += 1,
             _ => {}
         }
         if load(&cell.reserved) > 0 {
@@ -1175,7 +1193,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let arrivals = due.len() as f64 / cfg.secs as f64;
     let sustained = growth <= 0.01 * arrivals
         && tail_mean <= arrivals
-        && failed + refused == 0
+        && failed + refused + unheld == 0
         && unreturned == 0;
     let last_done_us = done.last().copied().unwrap_or(0);
     let done_in_window = done.partition_point(|t| *t <= window_us);
@@ -1194,7 +1212,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         "worker_threads": tokio::runtime::Handle::current().metrics().num_workers(),
         "last_done_secs": last_done_us as f64 / 1e6,
         "returned_secs": returned_us as f64 / 1e6, "stats_secs": stats_us as f64 / 1e6,
-        "ok": ok, "failed": failed, "failed_bad_key": failed_bad, "refused": refused,
+        "ok": ok, "failed": failed, "failed_bad_key": failed_bad, "refused": refused, "unheld": unheld,
         "first_refused_secs": first_refused.map(|us| us as f64 / 1e6),
         "memory_growth_per_sec": slope(&memory[memory.len() / 3..]),
         "memory_series": memory.iter().map(|p| p.1).collect::<Vec<_>>(),
@@ -1217,7 +1235,8 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         "window_counters": in_window, "counters": until_returned,
         "samples": {"n": samples.n, "pool_waiting_mean": mean(&samples.pool_waiting),
                     "pool_waiting_max": samples.pool_waiting.iter().max(),
-                    "pool_busy_mean": mean(&samples.pool_busy), "pg_waits_mean": waits},
+                    "pool_busy_mean": mean(&samples.pool_busy), "pg_waits_mean": waits,
+                    "rss_mb": samples.rss_mb},
         "redis_errors": [cache.l2_error_count(), cache.state_l2_error_count()],
         "notes": notes,
         "verified": {"checked": load(&verified.0), "missing": load(&verified.1)},
