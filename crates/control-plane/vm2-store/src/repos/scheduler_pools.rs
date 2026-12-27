@@ -606,7 +606,7 @@ const BOUND_KEY_SUMMARY_SELECT: &str = "SELECT b.api_key_id, b.pool_id, b.is_def
      k.status, k.pool_binding_mode, k.max_concurrency, k.rpm, k.requests, \
      to_jsonb(k)->>'access_mode' AS access_mode, to_jsonb(k)->'platforms' AS platforms \
      FROM api_key_pool_bindings b INNER JOIN api_keys k ON k.id = b.api_key_id";
-const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
+const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
 const POOL_TABLES: &[&str] = &["scheduler_pools", "scheduler_pool_members"];
 
 /// `mapConstraint(error, { op })`.
@@ -1398,7 +1398,9 @@ impl SchedulerPoolsRepo {
         if row.get::<_, Option<&str>>(3) == Some("image_only") {
             return Err(image_binding_conflict());
         }
-        let is_gemini = row.get::<_, Option<&str>>(0) == Some("gemini");
+        let is_gemini = row
+            .get::<_, Option<&str>>(0)
+            .is_some_and(|g| js_trim(g).eq_ignore_ascii_case("gemini"));
         let old_default: Option<&str> = row.get(1);
         let mode = requested_mode
             .or_else(|| row.get::<_, Option<&str>>(2).filter(|s| !s.is_empty()))
