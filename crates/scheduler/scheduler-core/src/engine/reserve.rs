@@ -612,6 +612,12 @@ impl SchedulerEngine {
         explain: Option<&mut DecisionExplain>,
         now: u64,
     ) -> Option<ReservedSlot> {
+        if snap
+            .excluded_from_virtual_by_exclusive_pool(&pool.id, &node.node_key, req)
+            .is_some()
+        {
+            return None;
+        }
         if req.api_key_scope.image_model_ids.is_some()
             && (snap.config_version() != self.config_snapshot().config_version()
                 || !admission::request_matches_static_node(pool, member, node, req))

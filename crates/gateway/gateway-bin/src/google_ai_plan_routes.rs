@@ -1004,6 +1004,7 @@ async fn handle_native_interactions_inner(
             is_tool_continuation: false,
             has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             max_wait_ms,
             requested_image_count: 0,
         };

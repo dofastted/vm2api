@@ -813,6 +813,48 @@ impl CodexCooldownRevalidator {
     }
 
     pub(crate) fn attach(cp: &Arc<CpRoutesState>) {
+        // Reimports have no cooldown to revalidate. Probe independently of the
+        // periodic job's enable switch and backoff, with one pending grant per slot.
+        let weak = Arc::downgrade(cp);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let limit = Arc::new(tokio::sync::Semaphore::new(3));
+        let refresh: Box<scheduler_core::engine::CodexReimportRefresh> = Box::new(
+            move |id, grant| {
+                if pending.lock().insert(id.clone(), grant).is_some() {
+                    return;
+                }
+                let pending = pending.clone();
+                let weak = weak.clone();
+                let limit = limit.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = limit.acquire().await else {
+                        return;
+                    };
+                    loop {
+                        let Some(grant) = pending.lock().get(&id).cloned() else {
+                            return;
+                        };
+                        let Some(cp) = weak.upgrade() else { return };
+                        if cp.handover.role() == crate::handover::GatewayRole::Leader {
+                            let result = tokio::time::timeout(
+                                Duration::from_secs(PROBE_TIMEOUT_SECS),
+                                query_quota_for_grant(&cp, &id, &grant),
+                            )
+                            .await;
+                            if !result.is_ok_and(|v| v["ok"] == true) {
+                                warn!(vm_id = %id, "Codex weekly quota probe after reimport failed");
+                            }
+                        }
+                        let mut slots = pending.lock();
+                        if slots.get(&id) == Some(&grant) {
+                            slots.remove(&id);
+                            break;
+                        }
+                    }
+                });
+            },
+        );
+        cp.engine.codex_reimport_refresh.get_or_init(|| refresh);
         let weak = Arc::downgrade(cp);
         let hook: Box<scheduler_core::engine::CodexCreditRecheck> = Box::new(move |id, grant| {
             let cp = weak.upgrade()?;
@@ -1701,6 +1743,84 @@ mod tests {
             "fetched_at": iso(now_ms),
         });
         (usage, credits)
+    }
+
+    #[test]
+    fn reimport_probes_only_a_known_spent_week_and_accepts_a_fresh_grant_reading() {
+        let (engine, clock) = boot_codex_engine_from_records(&codex_vm_with_account("a"), None);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .codex_reimport_refresh
+            .get_or_init(|| Box::new(move |id, grant| tx.try_send((id, grant)).unwrap()));
+        let replace = |account: &str, member: u8| {
+            let mut snap = engine.config_snapshot().raw.clone();
+            let version = snap.config_version + 1;
+            snap.nodes[0].account_session_key = Some(account.into());
+            snap.codex_grant_versions.insert(NODE_KEY.into(), version);
+            snap.codex_member_hashes
+                .insert(NODE_KEY.into(), [member; 32]);
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: snap,
+            });
+            engine.config_snapshot().codex_grant(NODE_KEY).unwrap()
+        };
+        let reset = CLOCK_T0 + 60_000;
+        let owner = engine
+            .config_snapshot()
+            .codex_grant(NODE_KEY)
+            .unwrap()
+            .account_key;
+        let old = replace(&owner, 1);
+        assert!(rx.try_recv().is_err());
+        push_passive_reading(&engine, 82.0, 100.0, Some(reset), Some(reset));
+        clock.advance_ms(1_000);
+        let new = replace(&owner, 1);
+        assert_eq!(rx.try_recv().unwrap(), ("vm-test".into(), new.clone()));
+        assert_eq!(live_node(&engine).quota_util_5h_pct, 0.0);
+        assert!(
+            engine
+                .node_quota_samples(NODE_KEY, &owner)
+                .iter()
+                .all(Option::is_none)
+        );
+
+        let probe = |grant, at| {
+            let (usage, _) = refreshed_usage(at, 12.0, 21.0);
+            push_grant_quota_reading(
+                &engine,
+                "vm-test",
+                &usage,
+                None,
+                at as i64,
+                grant,
+                &Default::default(),
+            )
+        };
+        assert!(!probe(&old, engine.now_ms()));
+        push_passive_reading(&engine, 12.0, 100.0, None, None);
+        probe(&new, CLOCK_T0 + 500);
+        assert_eq!(live_node(&engine).quota_util_7d_pct, 100.0);
+        assert_eq!(live_node(&engine).quota_reset_7d_at_ms, Some(reset));
+        clock.advance_ms(1_000);
+        assert!(probe(&new, engine.now_ms()));
+        assert_eq!(live_node(&engine).quota_util_7d_pct, 21.0);
+        assert!(!live_node(&engine).restricted);
+
+        for (account, member, pct, until) in [
+            (owner.as_str(), 1, 99.0, Some(reset)),
+            (owner.as_str(), 1, 100.0, Some(CLOCK_T0)),
+            (owner.as_str(), 1, 100.0, None),
+            (owner.as_str(), 2, 100.0, Some(reset)),
+            ("openai:b", 2, 100.0, Some(reset)),
+            (NODE_KEY, 2, 100.0, Some(reset)),
+            (NODE_KEY, 2, 100.0, Some(reset)),
+        ] {
+            push_passive_reading(&engine, 100.0, pct, Some(reset), until);
+            replace(account, member);
+            assert_eq!(live_node(&engine).quota_util_7d_pct, 0.0);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     /// Codex owned by the Rust dataplane: a refreshed GPT quota reading must reach the
