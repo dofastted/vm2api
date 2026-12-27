@@ -92,7 +92,7 @@ const CostTooltipContent = lazy(() =>
 
 export function imageAmount(row: UsageLogRow) {
   const amount = row.costBreakdown?.imageBilling?.actual_usd
-  return amount == null ? '未扣费' : formatCurrency(amount, 8)
+  return amount == null ? '未扣费' : formatCurrency(amount, 6)
 }
 
 const SCROLL_TOP_THRESHOLD = 500
@@ -682,7 +682,7 @@ const LogRow = memo(function LogRow({
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {!row.costBreakdown?.imageBilling &&
-          (nonBilling || row.costUsd == null) ? (
+          (nonBilling || row.actualCostUsd == null) ? (
             '-'
           ) : (
             <TooltipButton
@@ -698,7 +698,7 @@ const LogRow = memo(function LogRow({
             >
               {row.costBreakdown?.imageBilling
                 ? imageAmount(row)
-                : formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+                : formatCurrency(row.actualCostUsd, 6)}
               <CostBadges row={row} />
             </TooltipButton>
           )}
@@ -973,11 +973,11 @@ const MobileLogRow = memo(function MobileLogRow({
           </span>
         ) : null}
         {!row.costBreakdown?.imageBilling &&
-        (nonBilling || row.costUsd == null) ? null : (
+        (nonBilling || row.actualCostUsd == null) ? null : (
           <span className='ml-auto inline-flex shrink-0 items-center gap-1 text-foreground/90'>
             {row.costBreakdown?.imageBilling
               ? imageAmount(row)
-              : formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
+              : formatCurrency(row.actualCostUsd, 6)}
             <CostBadges row={row} />
           </span>
         )}

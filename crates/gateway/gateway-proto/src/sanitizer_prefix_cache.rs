@@ -691,6 +691,7 @@ pub struct SanitizerPrefixCommit {
 }
 
 impl SanitizerPrefixCommit {
+    #[cfg(test)]
     pub const fn is_confirmed(&self) -> bool {
         self.confirmed
     }

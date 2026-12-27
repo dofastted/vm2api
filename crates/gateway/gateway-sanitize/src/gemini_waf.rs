@@ -28,11 +28,11 @@
 use crate::{PlatformPreSanitizer, SanitizeError};
 #[cfg(test)]
 use compact_str::CompactString;
-use gateway_ir::{AttemptDraft, DirectivePos, SlotContext, TargetChannel};
+use gateway_ir::{AttemptDraft, SlotContext, TargetChannel};
 #[cfg(test)]
 use gateway_ir::{
-    DirectiveOrigin, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource,
-    OfficialHarnessKind, SystemDirective, ToolChoice,
+    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind,
+    MediaSource, OfficialHarnessKind, SystemDirective, ToolChoice,
 };
 use serde_json::Value;
 
@@ -148,6 +148,7 @@ impl GeminiWafPreSanitizer {
         cfg
     }
 
+    #[cfg(test)]
     /// Step A (C5): Strip inbound official host/CLI prompts (Antigravity, Gemini CLI,
     /// and when WAF/strict_pure is active, Claude Code & Codex boilerplate) across
     /// `DirectivePos::Leading`, `DirectivePos::AfterItem`, and user `<system-reminder>` /
@@ -161,6 +162,7 @@ impl GeminiWafPreSanitizer {
         agy_strip::apply_agy_cli_strip_with_config(draft, &cfg, TargetChannel::GeminiCrag)
     }
 
+    #[cfg(test)]
     /// Step B (standalone): Apply `system`-scoped and `all`-scoped `replacement-rules` + inbound
     /// system policy & placement (`System` | `UserAttachment` `<system_prompt>` | `Strip`)
     /// + `global_prompt` directly for standalone callers outside [`Self::sanitize`].
@@ -173,6 +175,7 @@ impl GeminiWafPreSanitizer {
         placement::apply_step_b_with_config(draft, ctx, &cfg)
     }
 
+    #[cfg(test)]
     /// Step D (C5): Three-track WAF 429 v2 sanitization over `Leading` + `Anchored` + `Content` + `Tools`.
     pub fn apply_waf_v2_three_tracks(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         let cfg = self.resolve_effective_config(draft);
@@ -183,6 +186,7 @@ impl GeminiWafPreSanitizer {
         let _ = waf_v2::apply_waf_v2_internal(draft, ctx, &cfg, false, had_leading, None);
     }
 
+    #[cfg(test)]
     /// Step E (C5): Prune empty non-thinking text blocks, hoist `Thinking` blocks first per
     /// `Assistant` turn, and resolve agy bridge `toolSummary` parameter collisions in `draft.id_map`.
     pub fn apply_post_processing(&self, draft: &mut AttemptDraft) {

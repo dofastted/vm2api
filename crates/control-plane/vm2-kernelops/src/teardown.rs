@@ -70,8 +70,3 @@ where
         Box::pin(async move { Ok(destroy_confirmed(api.as_ref(), &vm).await) })
     }
 }
-
-/// Convenience: the slot record as the teardown sees it.
-pub fn teardown_view(vm: &Value) -> Value {
-    vm.clone()
-}

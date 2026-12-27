@@ -4,7 +4,7 @@ use dashmap::DashMap;
 use scheduler_proto::{
     ApiKeyScope, BackendNodeConfig, ConfigSnapshot, NodeKey, PoolBindingMode, PoolConfig, PoolId,
     PoolRole, PromptMaskMode, PromptPolicySource, ProviderScope, ResolvedPromptPolicy,
-    ScheduleError, SystemPromptMode,
+    ScheduleError, SystemPromptMode, ThinkingSignatureReplaceMode,
 };
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -431,6 +431,7 @@ impl IndexedSnapshot {
                         &pool.system_prompt_text,
                         pool.client_system_policy,
                         member_mask().unwrap_or(pool.prompt_mask_mode),
+                        ThinkingSignatureReplaceMode::Inherit,
                         PromptPolicySource::Pool,
                     );
                 }
@@ -456,6 +457,7 @@ impl IndexedSnapshot {
                 text: None,
                 client_system_policy: None,
                 prompt_mask_mode,
+                thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
                 source: PromptPolicySource::ProviderExempt,
             };
         }
@@ -470,9 +472,16 @@ impl IndexedSnapshot {
                 &g.text,
                 g.client_system_policy,
                 resolved_mask,
+                ThinkingSignatureReplaceMode::Inherit,
                 PromptPolicySource::Global,
             );
         }
+
+        let resolved_thinking_sig = if pool.system_prompt_mode == SystemPromptMode::ZeroInject {
+            pool.thinking_signature_replace_mode
+        } else {
+            ThinkingSignatureReplaceMode::Inherit
+        };
 
         build_prompt_policy(
             pool.system_prompt_mode,
@@ -480,6 +489,7 @@ impl IndexedSnapshot {
             &pool.system_prompt_text,
             pool.client_system_policy,
             resolved_mask,
+            resolved_thinking_sig,
             PromptPolicySource::Pool,
         )
     }
@@ -526,6 +536,7 @@ fn build_prompt_policy(
     text: &str,
     client_policy: scheduler_proto::ClientSystemPolicy,
     prompt_mask_mode: PromptMaskMode,
+    thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     source: PromptPolicySource,
 ) -> ResolvedPromptPolicy {
     match mode {
@@ -539,6 +550,7 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::ZeroInject | SystemPromptMode::Passthrough => ResolvedPromptPolicy {
@@ -547,6 +559,11 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: if mode == SystemPromptMode::ZeroInject {
+                thinking_signature_replace_mode
+            } else {
+                ThinkingSignatureReplaceMode::Inherit
+            },
             source,
         },
         SystemPromptMode::Custom => ResolvedPromptPolicy {
@@ -559,6 +576,7 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::Override => ResolvedPromptPolicy {
@@ -567,6 +585,7 @@ fn build_prompt_policy(
             text: Some(text.to_owned()),
             client_system_policy: Some(client_policy),
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::Append => ResolvedPromptPolicy {
@@ -576,6 +595,7 @@ fn build_prompt_policy(
             // Append always appends at tail to preserve Prompt Cache prefix.
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
     }
@@ -797,5 +817,98 @@ mod tests {
             PromptPolicySource::ProviderExempt
         );
         assert_eq!(resolved_exempt_node.prompt_mask_mode, PromptMaskMode::Off);
+    }
+
+    #[test]
+    fn resolve_prompt_policy_carries_thinking_signature_replace_mode_only_for_zero_inject_pools() {
+        use scheduler_proto::{NodeCapacityConfig, NodeType, Provider, WeightTierMode};
+
+        let mut raw = ConfigSnapshot::default();
+        raw.global_prompt_policy.mode = SystemPromptMode::ZeroInject;
+        let snap = IndexedSnapshot::from_config(raw);
+        let anth_node = BackendNodeConfig {
+            node_key: CompactString::const_new("claude_vm:vm-1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm-1"),
+            provider: Provider::Anthropic,
+            protocol: Some(CompactString::const_new("anthropic")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: Vec::new(),
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+
+        for mode in [
+            ThinkingSignatureReplaceMode::Inherit,
+            ThinkingSignatureReplaceMode::On,
+            ThinkingSignatureReplaceMode::Off,
+        ] {
+            let zero_pool = PoolConfig {
+                id: CompactString::const_new("p-zero"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: SystemPromptMode::ZeroInject,
+                thinking_signature_replace_mode: mode,
+                ..Default::default()
+            };
+            let resolved = snap.resolve_prompt_policy(&zero_pool, &anth_node);
+            assert_eq!(resolved.mode, SystemPromptMode::ZeroInject);
+            assert_eq!(resolved.source, PromptPolicySource::Pool);
+            assert_eq!(resolved.thinking_signature_replace_mode, mode);
+        }
+
+        // Non-zero_inject pools (including inherit_global even when global mode is zero_inject)
+        // must always resolve thinking_signature_replace_mode to Inherit.
+        for prompt_mode in [
+            SystemPromptMode::Official,
+            SystemPromptMode::Override,
+            SystemPromptMode::Append,
+            SystemPromptMode::Passthrough,
+            SystemPromptMode::InheritGlobal,
+        ] {
+            let other_pool = PoolConfig {
+                id: CompactString::const_new("p-other"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: prompt_mode,
+                thinking_signature_replace_mode: ThinkingSignatureReplaceMode::On,
+                ..Default::default()
+            };
+            let resolved = snap.resolve_prompt_policy(&other_pool, &anth_node);
+            assert_eq!(
+                resolved.thinking_signature_replace_mode,
+                ThinkingSignatureReplaceMode::Inherit,
+                "non-zero_inject pool ({prompt_mode:?}) must not apply pool thinking_signature_replace_mode"
+            );
+        }
+
+        // Prompt-locked providers (OpenAI / Google) always stay Inherit.
+        let openai_pool = PoolConfig {
+            id: CompactString::const_new("p-openai"),
+            provider_scope: ProviderScope::Openai,
+            system_prompt_mode: SystemPromptMode::ZeroInject,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::On,
+            ..Default::default()
+        };
+        assert_eq!(
+            snap.resolve_prompt_policy(&openai_pool, &anth_node)
+                .thinking_signature_replace_mode,
+            ThinkingSignatureReplaceMode::Inherit
+        );
     }
 }

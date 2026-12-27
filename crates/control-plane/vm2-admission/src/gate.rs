@@ -232,12 +232,6 @@ impl MessagesAdmission {
         Some(Value::Object(out))
     }
 
-    /// `fp.client_class = 'oh_my_pi'` (set whenever the class is omp, allowed or not).
-    pub fn client_class_oh_my_pi(&self) -> bool {
-        self.admission
-            .is_some_and(|a| a.client == Some(ClientClass::Omp))
-    }
-
     /// Answer locally with [`desktop_probe_response`]; never schedule or call a model.
     pub fn desktop_probe_ack(&self) -> bool {
         self.admission
@@ -319,17 +313,6 @@ pub fn desktop_probe_response(request_id: &str, model: Option<&Value>) -> Value 
         json!({ "input_tokens": 0, "output_tokens": 0 }),
     );
     Value::Object(out)
-}
-
-/// Access-log fields Node sets for the probe acknowledgement: via, attempt_count, usage, stop_reason, final_state.
-pub fn desktop_probe_log() -> Value {
-    json!({
-        "via": "desktop-connection-probe",
-        "attempt_count": 0,
-        "usage": { "input_tokens": 0, "output_tokens": 0 },
-        "stop_reason": "end_turn",
-        "final_state": "verified",
-    })
 }
 
 #[cfg(test)]

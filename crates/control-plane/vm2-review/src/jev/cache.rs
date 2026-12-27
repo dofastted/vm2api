@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -37,10 +36,6 @@ impl KeyDigest {
     /// Digest of the key string exactly as Node builds it (UTF-16 → UTF-8, like `createHash`).
     pub fn of(key: &[u16]) -> Self {
         Self(vm2_jscompat::string::sha256_units(key))
-    }
-
-    pub fn of_bytes(key: &[u8]) -> Self {
-        Self(Sha256::digest(key).into())
     }
 }
 

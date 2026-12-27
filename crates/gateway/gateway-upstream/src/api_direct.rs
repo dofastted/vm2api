@@ -38,7 +38,7 @@ struct PoolKey {
 }
 
 impl PoolKey {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn normalize(proxy_url: Option<&str>, tls_mode: UpstreamTlsMode) -> Self {
         Self::normalize_partitioned(proxy_url, tls_mode, None)
     }
@@ -270,7 +270,7 @@ impl ApiDirectClient {
             .map(|k| SelectedSubKey {
                 key_id: Some(k.id.to_string()),
                 api_key: k.api_key.clone(),
-                proxy_url: k.proxy_url.clone().or_else(|| endpoint.proxy_url.clone()),
+                proxy_url: k.proxy_url.clone(),
             })
             .collect()
     }
@@ -429,10 +429,12 @@ impl ApiDirectClient {
         &self.spec_registry
     }
 
+    #[cfg(test)]
     pub fn cached_pool_len(&self) -> usize {
         self.clients.len()
     }
 
+    #[cfg(test)]
     pub fn client_for_proxy(
         &self,
         proxy_url: Option<&str>,
@@ -468,7 +470,7 @@ impl ApiDirectClient {
 
         if !key.proxy_url.is_empty() {
             let proxy = reqwest::Proxy::all(&key.proxy_url)
-                .map_err(|e| GatewayError::Upstream(format!("invalid proxy url: {e}")))?;
+                .map_err(|_| GatewayError::Upstream("invalid proxy url".to_owned()))?;
             builder = builder.proxy(proxy);
         } else {
             builder = builder.no_proxy();
@@ -694,11 +696,17 @@ fn resolve_effective_endpoint_for_sub_key(
 ) -> ApiEndpointRecord {
     let mut cloned = endpoint.clone();
     cloned.api_key = selected.api_key.clone();
-    cloned.proxy_url = selected
-        .proxy_url
-        .clone()
-        .or_else(|| endpoint.proxy_url.clone());
+    cloned.proxy_url = selected.proxy_url.clone();
     cloned
+}
+
+/// Public request name used by both the endpoint catalog and the panel price fallback.
+pub fn api_endpoint_model_id(prefix: &str, alias: &str) -> String {
+    let alias = alias.trim();
+    match prefix.trim() {
+        "" => alias.to_owned(),
+        prefix => format!("{prefix}/{alias}"),
+    }
 }
 
 /// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
@@ -790,7 +798,7 @@ pub fn is_sub_key_ready(
     disable_cooling: bool,
     overlay_cooldown_until_ms: Option<u64>,
 ) -> bool {
-    if key.disabled {
+    if key.disabled || key.proxy_unavailable.is_some() {
         return false;
     }
     if disable_cooling {
@@ -803,6 +811,24 @@ pub fn is_sub_key_ready(
         (None, None) => None,
     };
     effective_cooldown.is_none_or(|until| until <= now_ms)
+}
+
+/// Client-facing reason when every key of `endpoint` is bound to a proxy that cannot be used.
+pub fn unusable_proxies_message(endpoint: &ApiEndpointRecord) -> Option<String> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    for key in endpoint.api_key_entries.iter().filter(|k| !k.disabled) {
+        let reason = key.proxy_unavailable?.message();
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "渠道 {} 的密钥绑定的代理都不可用（{}），请求没有发出。请在 API 渠道页给密钥换代理，或改成直连。",
+            endpoint.id,
+            reasons.join("、")
+        )
+    })
 }
 
 /// Check whether an upstream error snippet represents a content/usage policy refusal
@@ -834,7 +860,7 @@ pub fn build_api_endpoint_telemetry_update(
         let mut ready = 0usize;
         let mut earliest: Option<u64> = None;
         for k in &endpoint.api_key_entries {
-            if k.disabled {
+            if k.disabled || k.proxy_unavailable.is_some() {
                 continue;
             }
             enabled += 1;
@@ -1068,6 +1094,7 @@ mod tests {
                     proxy_url: None,
                     disabled: true,
                     cooldown_until_ms: None,
+                    proxy_unavailable: None,
                 },
                 ApiEndpointKeyRecord {
                     id: CompactString::const_new("k2"),
@@ -1075,6 +1102,7 @@ mod tests {
                     proxy_url: Some("http://127.0.0.1:8888".to_owned()),
                     disabled: false,
                     cooldown_until_ms: Some(now + 60_000),
+                    proxy_unavailable: None,
                 },
                 ApiEndpointKeyRecord {
                     id: CompactString::const_new("k3"),
@@ -1082,6 +1110,7 @@ mod tests {
                     proxy_url: None,
                     disabled: false,
                     cooldown_until_ms: None,
+                    proxy_unavailable: None,
                 },
             ],
             ..ApiEndpointRecord::default()
@@ -1117,6 +1146,37 @@ mod tests {
             Some(Some(CompactString::const_new("all_api_keys_cooling")))
         );
         assert_eq!(tel.temp_unschedulable_until_ms, Some(Some(now + 30_000)));
+    }
+
+    #[test]
+    fn sub_key_without_a_proxy_never_borrows_the_endpoint_proxy() {
+        let key = |id: &'static str, proxy: Option<&str>| ApiEndpointKeyRecord {
+            id: CompactString::const_new(id),
+            api_key: format!("sk-{id}"),
+            proxy_url: proxy.map(str::to_owned),
+            ..ApiEndpointKeyRecord::default()
+        };
+        let mut ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-exit"),
+            enabled: true,
+            proxy_url: Some("http://127.0.0.1:8001".to_owned()),
+            api_key_entries: vec![key("a", Some("http://127.0.0.1:8001")), key("direct", None)],
+            ..ApiEndpointRecord::default()
+        };
+        let client = ApiDirectClient::default();
+        let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
+        assert_eq!(ready[1].key_id.as_deref(), Some("direct"));
+        assert_eq!(ready[1].proxy_url, None);
+        assert_eq!(
+            resolve_effective_endpoint_for_sub_key(&ep, &ready[1]).proxy_url,
+            None
+        );
+
+        // A key whose proxy is gone is skipped; the others keep serving.
+        ep.api_key_entries[0].proxy_unavailable = Some(gateway_store::ProxyUnavailable::Deleted);
+        let ready = client.ready_sub_keys(&ep, &HashSet::new(), 1);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key_id.as_deref(), Some("direct"));
     }
 
     #[tokio::test]

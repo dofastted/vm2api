@@ -1287,6 +1287,7 @@ pub fn build_gateway_model_catalog_with_mappings(
     })
 }
 
+#[cfg(test)]
 /// Pure assembly helper for `build_gateway_model_catalog`.
 pub fn build_gateway_model_catalog_from_policy(
     gpt_policy: &Value,

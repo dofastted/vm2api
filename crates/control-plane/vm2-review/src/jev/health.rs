@@ -353,13 +353,6 @@ impl JudgeHealth {
         self.pauses.lock().remove(&target.id()).is_some()
     }
 
-    /// `resumeJevKeys`: clear the pause on all configured targets (when `fingerprint` is empty) or
-    /// those matching `fingerprint`, returning deduplicated fingerprints of the ones that were
-    /// paused, in configuration order.
-    pub fn resume_by_fingerprint(&self, fingerprint: &str) -> Vec<String> {
-        self.resume_by_fingerprint_at(fingerprint, now_ms())
-    }
-
     pub fn resume_by_fingerprint_at(&self, fingerprint: &str, now_ms: i64) -> Vec<String> {
         let entries = self.entries.lock();
         let order = self.order.lock();

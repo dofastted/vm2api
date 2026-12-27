@@ -35,8 +35,3 @@ const KNOWN_KEY_TYPES: &[&str] = &[
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp521",
 ];
-
-/// Constant-time-ish compare of two digests (both are public values; plain eq is fine).
-pub fn digest_matches(expected: &str, actual: &str) -> bool {
-    expected == actual
-}

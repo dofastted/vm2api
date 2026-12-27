@@ -181,10 +181,6 @@ impl BodyStream {
         self.trailers.as_ref()
     }
 
-    pub fn set_idle_timeout(&mut self, idle: Option<Duration>) {
-        self.idle = idle;
-    }
-
     fn return_to_pool(&mut self) {
         let Some(sender) = self.sender.take() else {
             return;

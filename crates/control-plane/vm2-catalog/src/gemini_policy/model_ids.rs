@@ -36,7 +36,6 @@ static CATALOG_PAREN_TIER_RE: LazyJsRegex = js_re!(
     r"\((minimal|min|low|medium|med|high|xhigh|extra-high|extra_high|max|ultra)\)$",
     "i"
 );
-static MODEL_RE: LazyJsRegex = js_re!(r"^[a-z0-9][a-z0-9._-]{0,99}$", "");
 static DIGITS_RE: LazyJsRegex = js_re!(r"^\d+$", "");
 static SIGNED_DIGITS_RE: LazyJsRegex = js_re!(r"^-?\d+$", "");
 static REAL_NS_RE: LazyJsRegex = js_re!(
@@ -515,20 +514,6 @@ pub fn resolve_gemini_model_alias(raw_id: &str, alias_map: &[(String, String)]) 
     s.to_owned()
 }
 
-/// model-catalog.mjs:485 `isAntigravityRoutedModel` (v170+: `anti-claude-*`, `gemini-*`, `ag-*`, rejecting legacy `ag-claude-*` / `antigravity-claude-*`).
-pub fn is_antigravity_routed_model(model: &str, alias_map: &[(String, String)]) -> bool {
-    let t = js::trim(model);
-    let stripped = t.split('/').rfind(|p| !p.is_empty()).unwrap_or("");
-    let lw = lower(&resolve_gemini_model_alias(stripped, alias_map));
-    if lw.starts_with("ag-claude-") || lw.starts_with("antigravity-claude-") {
-        return false;
-    }
-    lw.starts_with("gemini-")
-        || lw.starts_with("anti-claude-")
-        || lw.starts_with(ANTIGRAVITY_PREFIX)
-        || lw == "nano-banana-2"
-}
-
 /// gemini-convert.mjs:777 `normalizeEffort`.
 pub fn normalize_effort(raw: &str) -> &'static str {
     let v = lower(js::trim(raw));
@@ -544,66 +529,6 @@ pub fn normalize_effort(raw: &str) -> &'static str {
         "max" => "max",
         _ => "",
     }
-}
-
-/// gemini-convert.mjs:824 `effortFromBudget`.
-pub fn effort_from_budget(budget: f64) -> &'static str {
-    if !budget.is_finite() || budget == 0.0 {
-        "none"
-    } else if budget < 0.0 {
-        "medium"
-    } else if budget <= 4096.0 {
-        "low"
-    } else if budget <= 12288.0 {
-        "medium"
-    } else {
-        "high"
-    }
-}
-
-/// gemini-convert.mjs:793 `parseInboundModelSpec(raw, { allowLeadingModelsPrefix: true })`.
-pub fn parse_inbound_model_spec(raw_model: &str) -> (String, &'static str) {
-    let mut work = js::trim(raw_model).to_owned();
-    if work.is_empty() {
-        return (String::new(), "");
-    }
-    if work.contains('/') {
-        let tail = work.split('/').rfind(|p| !p.is_empty());
-        if let Some(t) = tail {
-            work = t.to_owned();
-        }
-    }
-    if let Some(cut) = strip_suffix_ci(&work, "[1m]") {
-        work = cut.to_owned();
-    }
-    let mut paren = "";
-    if let Some(c) = PAREN_EFFORT_RE.exec(&work) {
-        let m0 = c.start;
-        if m0 > 0 {
-            let raw_eff = js::trim(c.group(1).unwrap_or("")).to_owned();
-            paren = if DIGITS_RE.test(&raw_eff) {
-                effort_from_budget(raw_eff.parse().unwrap_or(f64::NAN))
-            } else {
-                normalize_effort(&raw_eff)
-            };
-            if paren.is_empty() {
-                return (String::new(), "");
-            }
-            work.truncate(m0);
-        }
-    }
-    if work.len() > "-latest".len()
-        && let Some(cut) = strip_suffix_ci(&work, "-latest")
-    {
-        work = cut.to_owned();
-    }
-    if let Some(canonical) = canonicalize_builtin_google_model_id(&work) {
-        work = canonical;
-    }
-    if !MODEL_RE.test(&work) {
-        return (String::new(), "");
-    }
-    (work, paren)
 }
 
 /// model-catalog.mjs:403 `normalizeProvider`.
@@ -643,25 +568,4 @@ pub fn quota_group_for_model(raw_id: &str, provider_hint: Option<&str>) -> &'sta
     } else {
         "gemini"
     }
-}
-
-/// gemini-convert.mjs:6153 `isGeminiCompactModel`.
-pub fn is_gemini_compact_model(model: &str) -> bool {
-    let t = js::trim(model);
-    if t.is_empty() {
-        return false;
-    }
-    let bare0 = match t.rfind('/') {
-        Some(i) => &t[i + 1..],
-        None => t,
-    };
-    let mut bare = lower(bare0);
-    if bare.ends_with("[1m]") {
-        bare.truncate(bare.len() - 4);
-    }
-    bare.starts_with("gemini-")
-        || bare.starts_with("ag-")
-        || bare.starts_with("antigravity-")
-        || bare == "nano-banana-2"
-        || bare.starts_with("nano-banana-")
 }

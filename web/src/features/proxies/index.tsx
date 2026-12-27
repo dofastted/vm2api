@@ -556,7 +556,7 @@ export function ProxiesPage() {
     <PageHeader
       title={VIEW_TITLES.proxies}
       extra={
-        <div className='flex flex-wrap items-center gap-2'>
+        <div className='grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap'>
           {canManage ? (
             <>
               <ProxyBulkActions empty={!list.length} />
@@ -583,6 +583,7 @@ export function ProxiesPage() {
       <QueryGate
         loading={px.isLoading}
         error={px.error || (px.data?.error ? new Error(px.data.error) : null)}
+        onRetry={() => void px.refetch()}
         skeleton={
           <div className='space-y-4'>
             <SectionSkeleton

@@ -19,7 +19,7 @@ describe('normalizeVmConfig', () => {
     expect(normalizeVmConfig(null)).toEqual(VM_CONFIG_DEFAULTS)
     expect(normalizeVmConfig({})).toMatchObject({
       default_runtime: 'docker',
-      default_computer_os: 'macos',
+      default_computer_os: 'linux',
       memory: '512m',
       vcpus: 2,
       disk_gb: 1,
@@ -61,16 +61,16 @@ describe('normalizeVmConfig', () => {
       },
     })
     expect(normalizeVmConfig({ default_computer_os: 'win32' })).toMatchObject({
-      default_computer_os: 'windows',
+      default_computer_os: 'linux',
     })
     expect(normalizeVmConfig({ default_computer_os: 'Darwin' })).toMatchObject({
-      default_computer_os: 'macos',
+      default_computer_os: 'linux',
     })
     expect(normalizeVmConfig({ default_computer_os: 'auto' })).toMatchObject({
-      default_computer_os: 'auto',
+      default_computer_os: 'linux',
     })
     expect(normalizeVmConfig({ default_computer_os: 'solaris' })).toMatchObject(
-      { default_computer_os: 'macos' }
+      { default_computer_os: 'linux' }
     )
     expect(
       normalizeVmConfig({
@@ -111,8 +111,11 @@ describe('vmConfigFieldErrors', () => {
     ).toBeTruthy()
     expect(vmConfigFieldErrors({ default_computer_os: 'linux' })).toEqual({})
     expect(
+      vmConfigFieldErrors({ default_computer_os: 'macos' }).default_computer_os
+    ).toBe('仅支持 linux')
+    expect(
       vmConfigFieldErrors({ default_computer_os: 'beos' }).default_computer_os
-    ).toBe('必须是 macos、linux、windows 或 auto')
+    ).toBe('仅支持 linux')
     expect(vmConfigFieldErrors({ mac_oui: 'zz:zz:zz' }).mac_oui).toBeTruthy()
   })
 })

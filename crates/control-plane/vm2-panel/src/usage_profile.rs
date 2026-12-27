@@ -17,15 +17,6 @@ const DEFAULT_TIERS: [(&str, &str, f64, f64, f64); 3] = [
     ("max", "anthropic_max", 0.0, 0.95, 0.95),
 ];
 
-/// `normalizeUsageProfile(value)`.
-pub fn normalize_usage_profile(v: Option<&Value>) -> Option<&'static str> {
-    match v.and_then(Value::as_str) {
-        Some("personal") => Some("personal"),
-        Some("relay") => Some("relay"),
-        _ => None,
-    }
-}
-
 fn n(x: f64) -> Value {
     vm2_core::jscompat_local::json::num(x)
 }

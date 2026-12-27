@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, json_stringify, to_js_string, to_number, truthy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use tokio_postgres::Row;
 
 pub const MAX_ALLOCATIONS_PER_ACCOUNT: i64 = 50;
@@ -162,6 +163,13 @@ pub struct AllocationInput {
     pub tokens_in: Option<f64>,
     #[serde(default, deserialize_with = "crate::loose::opt_f64")]
     pub tokens_out: Option<f64>,
+}
+
+/// A queued sample keeps its sequence ID across an unacknowledged commit.
+pub(crate) struct PendingAllocation {
+    pub account_id: String,
+    pub sample: AllocationInput,
+    pub id: Option<i64>,
 }
 
 /// `Math.trunc(Number(x) || 0)` for a present count (`null` stays `null`).
@@ -344,46 +352,6 @@ impl AccountsRepo {
         Ok(committed_if(n > 0, n > 0, &["accounts"]))
     }
 
-    /// `addAllocationAsync(accountId, alloc, { max })`: insert, then keep the newest `max`.
-    pub async fn add_allocation(
-        &self,
-        account_id: &str,
-        alloc: &AllocationInput,
-        max: Option<i64>,
-    ) -> Result<()> {
-        let max = max.unwrap_or(MAX_ALLOCATIONS_PER_ACCOUNT);
-        let at = alloc
-            .at
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.store.now_iso());
-        let c = self.store.db().write().await?;
-        c.execute(
-            "INSERT INTO account_allocations (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[
-                &account_id,
-                &at,
-                &alloc.source,
-                &alloc.util_5h,
-                &alloc.util_7d,
-                &alloc.status_5h,
-                &alloc.status_7d,
-                &alloc.claim,
-                &alloc.tokens_in.map(crate::loose::to_i64).transpose()?,
-                &alloc.tokens_out.map(crate::loose::to_i64).transpose()?,
-            ],
-        )
-        .await?;
-        c.execute(
-            "DELETE FROM account_allocations WHERE account_id = $1 AND id NOT IN (\
-             SELECT id FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2)",
-            &[&account_id, &max],
-        )
-        .await?;
-        Ok(())
-    }
-
     /// `recentAllocationsAsync(accountId, limit = 5)`: oldest → newest.
     pub async fn recent_allocations(
         &self,
@@ -427,15 +395,16 @@ impl AccountsRepo {
     /// `_applyQuotaBatchToPg(accounts, windows, allocs)`: dirty accounts as one UNNEST upsert
     /// (counters never go backwards: `GREATEST`), session windows as one UNNEST update (+ runtime
     /// vm binding), allocations as one UNNEST insert and a lateral trim for `trim` accounts.
-    pub async fn apply_quota_batch(
+    pub(crate) async fn apply_quota_batch(
         &self,
-        accounts: &[Map<String, Value>],
-        windows: &[WindowUpdate],
-        allocs: &[(String, AllocationInput)],
+        accounts: &BTreeMap<String, Map<String, Value>>,
+        windows: &BTreeMap<String, WindowUpdate>,
+        allocs: &mut [PendingAllocation],
         trim: &[String],
     ) -> Result<()> {
         let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
+        let mut conn = self.store.db().write().await?;
+        let c = conn.transaction().await?;
         if !accounts.is_empty() {
             let mut cols_t: Vec<Vec<Option<String>>> = vec![Vec::new(); 7];
             let mut cols_i: Vec<Vec<i32>> = vec![Vec::new(); 4];
@@ -443,7 +412,7 @@ impl AccountsRepo {
             let mut extras = Vec::new();
             let mut created = Vec::new();
             let mut updated = Vec::new();
-            for acc in accounts {
+            for acc in accounts.values() {
                 let id = acc
                     .get("account_id")
                     .map(to_js_string)
@@ -517,7 +486,7 @@ impl AccountsRepo {
             let mut statuses: Vec<Option<String>> = Vec::new();
             let mut upd = Vec::new();
             let (mut rt_ids, mut rt_vms, mut rt_upd) = (Vec::new(), Vec::new(), Vec::new());
-            for w in windows {
+            for w in windows.values() {
                 let u = w
                     .updated_at
                     .clone()
@@ -556,6 +525,22 @@ impl AccountsRepo {
             }
         }
         if !allocs.is_empty() {
+            // Reserve the existing BIGSERIAL keys before INSERT. A cancelled COMMIT may
+            // already be durable, and distinct samples may have identical timestamps/data.
+            let fresh = allocs.iter().filter(|a| a.id.is_none()).count() as i32;
+            if fresh > 0 {
+                let keys = c
+                    .query(
+                        "SELECT nextval(pg_get_serial_sequence('account_allocations', 'id'))
+                         FROM generate_series(1, $1::integer)",
+                        &[&fresh],
+                    )
+                    .await?;
+                for (a, key) in allocs.iter_mut().filter(|a| a.id.is_none()).zip(keys) {
+                    a.id = Some(key.try_get(0)?);
+                }
+            }
+            let mut keys = Vec::new();
             let mut ids = Vec::new();
             let mut ats = Vec::new();
             let mut sources = Vec::new();
@@ -563,8 +548,10 @@ impl AccountsRepo {
             let (mut s5, mut s7) = (Vec::new(), Vec::new());
             let mut claims = Vec::new();
             let (mut tin, mut tout) = (Vec::new(), Vec::new());
-            for (id, a) in allocs {
-                ids.push(id.clone());
+            for pending in allocs {
+                keys.push(pending.id);
+                ids.push(pending.account_id.clone());
+                let a = &pending.sample;
                 ats.push(
                     a.at.clone()
                         .filter(|s| !s.is_empty())
@@ -581,9 +568,10 @@ impl AccountsRepo {
             }
             c.execute(
                 "INSERT INTO account_allocations (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, \
-                 tokens_in, tokens_out) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::double precision[], \
-                 $5::double precision[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[])",
-                &[&ids, &ats, &sources, &u5, &u7, &s5, &s7, &claims, &tin, &tout],
+                 tokens_in, tokens_out, id) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::double precision[], \
+                 $5::double precision[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::bigint[]) \
+                 ON CONFLICT (id) DO NOTHING",
+                &[&ids, &ats, &sources, &u5, &u7, &s5, &s7, &claims, &tin, &tout, &keys],
             )
             .await?;
         }
@@ -596,6 +584,7 @@ impl AccountsRepo {
             )
             .await?;
         }
+        c.commit().await?;
         Ok(())
     }
 }

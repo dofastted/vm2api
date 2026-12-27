@@ -1,7 +1,6 @@
 //! Small shared helpers: clock, `Date.prototype.toISOString`, randomness.
 
 use std::io::Read as _;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Wall clock in epoch milliseconds (`Date.now()`); injectable for tests.
@@ -30,10 +29,6 @@ impl Clock for FixedClock {
     fn now_ms(&self) -> i64 {
         self.0
     }
-}
-
-pub fn system_clock() -> Arc<dyn Clock> {
-    Arc::new(SystemClock)
 }
 
 pub use crate::jscompat_local::time::iso_from_ms;

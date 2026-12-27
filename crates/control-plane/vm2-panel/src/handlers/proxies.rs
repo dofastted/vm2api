@@ -202,6 +202,20 @@ fn vm_status(ctl: &ExitController<SharedSlots>, vm_id: &str) -> Option<String> {
     })
 }
 
+fn edit_workers(
+    ctl: &ExitController<SharedSlots>,
+    out: &vm2_slot::exit_control::ExplicitOutcome,
+) -> Vec<(String, Option<String>)> {
+    // The controller rewrites every record naming the exit, even if the row's list drifted.
+    out.egress
+        .iter()
+        .filter_map(|action| match action {
+            EgressAction::ReloadSlot(id) => Some((id.clone(), vm_status(ctl, id))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
 /// lives with the probe loop; the answers are Node's result objects.
 #[async_trait]
@@ -642,10 +656,24 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
+/// Config keys only an administrator sees.
+fn hide_admin_config(cfg: &mut Map<String, Value>) {
+    cfg.remove("dns_primary");
+    cfg.remove("degraded_pool_ids");
+}
+
+fn config_view(config: &JsObject, role: &str) -> Map<String, Value> {
+    let mut cfg = public_config(config, false);
+    if role != "admin" {
+        hide_admin_config(&mut cfg);
+    }
+    cfg
+}
+
 fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
     if role != "admin" {
         if let Some(Value::Object(cfg)) = snap.get_mut("config") {
-            cfg.remove("dns_primary");
+            hide_admin_config(cfg);
         }
     }
     let params =
@@ -706,6 +734,74 @@ fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
 
 #[cfg(test)]
 #[test]
+fn proxy_edit_reloads_the_workers_whose_exit_was_rewritten() {
+    let mut slots = vm2_slot::exit_control::MemSlots::default();
+    for (vm, proxy) in [("vm-a", "px-1"), ("vm-b", "px-2")] {
+        slots.put(
+            vm,
+            obj_from_serde(
+                json!({"id":vm,"status":"running","proxy":{"id":proxy}})
+                    .as_object()
+                    .unwrap(),
+            ),
+        );
+    }
+    let row = JsObject::new()
+        .with("id", "px-1")
+        .with("host", "10.0.0.1")
+        .with("port", 1080.)
+        .with("enabled", true)
+        .with("bound_vm_id", "vm-b");
+    let mut ctl = ExitController::new(
+        Pool::load(&[row], None, 0),
+        SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+    );
+    let out = ctl
+        .explicit_update_proxy("px-1", &JsObject::new().with("host", "10.0.0.2"), "admin")
+        .unwrap();
+    assert_eq!(
+        edit_workers(&ctl, &out),
+        [("vm-a".into(), Some("running".into()))]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_totals_follow_the_same_slot_limit_as_binding() {
+    let row = JsObject::new().with("id", "px-1").with("enabled", true);
+    let config = JsObject::new().with("bind_limit", 2.0);
+    let mut pool = Pool::load(&[row], Some(&config), 0);
+    pool.pool.bind("px-1", "vm-a", false).unwrap();
+    pool.pool.bind("px-1", "vm-b", false).unwrap();
+    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
+    let vms = [
+        json!({"id":"vm-a"}),
+        json!({"id":"vm-b","platform":"codex"}),
+    ];
+    let snap = panel_snapshot(
+        &SnapshotInput {
+            rows: pool.rows(),
+            config: &pool.config,
+            facts: SlotFacts {
+                vms: &vms,
+                nodes: &[],
+            },
+            probing: false,
+            anthropic: &|_| None,
+        },
+        "admin",
+        None,
+    );
+    assert_eq!(snap["totals"]["codex_slots_used"], 1);
+    assert_eq!(
+        snap["totals"]["slots_used"],
+        snap["proxies"][0]["bound_count"]
+    );
+    assert_eq!(snap["totals"]["open"], 0);
+}
+
+#[cfg(test)]
+#[test]
 fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
     let row = |id: &str, owner: &str| {
         let value = json!({"id": id, "owner_user_id": owner, "host": "example.test", "port": 8080});
@@ -723,12 +819,15 @@ fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
         anthropic: &|_| None,
     };
     let mut snap = panel_snapshot(&input, "user", Some("a"));
-    snap.insert("config".into(), json!({"dns_primary": "private"}));
+    snap.insert(
+        "config".into(),
+        json!({"dns_primary": "private", "degraded_pool_ids": ["first"]}),
+    );
     shape_proxy_list(&mut snap, "user", "?limit=1&offset=1");
     assert_eq!(snap["pagination"]["total"], 2);
     assert_eq!(snap["pagination"]["has_more"], false);
     assert_eq!(snap["proxies"][0]["id"], "second");
-    assert!(snap["config"].get("dns_primary").is_none());
+    assert_eq!(snap["config"], json!({}));
     let mut admin = panel_snapshot(&input, "admin", None);
     shape_proxy_list(&mut admin, "admin", "?limit=9999&offset=50");
     assert_eq!(admin["pagination"]["total"], 3);
@@ -792,6 +891,68 @@ fn sync_local_nodes(ctl: &mut ExitController<SharedSlots>, nodes: &[Value]) {
             || wanted.contains(&id)
             || !vm2_slot::exit::bound_vm_ids_of(p).is_empty()
     });
+}
+
+/// Only a panel administrator edits the list; an integration token's `proxies:write` does not.
+fn wants_degraded_pool(auth: &AuthContext, body: &Value) -> bool {
+    role_of(auth) == "admin"
+        && auth.kind != crate::auth::AuthKind::Integration
+        && body.get("degraded_pool") == Some(&Value::Bool(true))
+}
+
+fn public_skip_details(skipped: &[JsObject]) -> Vec<Value> {
+    skipped
+        .iter()
+        .map(|o| {
+            let mut o = obj_to_serde(o);
+            // The line of an unparsable record is the raw input, credentials included.
+            if o.get("reason") == Some(&json!("parse_failed")) {
+                o.remove("line");
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn degraded_pool_stays_with_administrators_and_raw_lines_stay_out() {
+    let body = json!({ "degraded_pool": true });
+    let tenant = AuthContext {
+        kind: crate::auth::AuthKind::Session,
+        role: Some("user".to_owned()),
+        ..AuthContext::master()
+    };
+    assert!(wants_degraded_pool(&AuthContext::master(), &body));
+    assert!(!wants_degraded_pool(&AuthContext::integration(), &body));
+    assert!(!wants_degraded_pool(&tenant, &body));
+    assert!(!wants_degraded_pool(&AuthContext::master(), &json!({})));
+
+    let config = JsObject::new()
+        .with("dns_primary", "private")
+        .with("degraded_pool_ids", vec![JsValue::from("px-a")]);
+    let admin = config_view(&config, "admin");
+    assert_eq!(admin["degraded_pool_ids"], json!(["px-a"]));
+    let user = config_view(&config, &role_of(&tenant));
+    assert!(!user.contains_key("degraded_pool_ids"));
+    assert!(!user.contains_key("dns_primary"));
+    assert!(user.contains_key("bind_limit"));
+
+    let skipped = [
+        JsObject::new()
+            .with("line", "bad-line-with-secret")
+            .with("reason", "parse_failed"),
+        JsObject::new()
+            .with("line", "192.0.2.1:1080")
+            .with("reason", "duplicate"),
+    ];
+    assert_eq!(
+        public_skip_details(&skipped),
+        [
+            json!({ "reason": "parse_failed" }),
+            json!({ "line": "192.0.2.1:1080", "reason": "duplicate" }),
+        ]
+    );
 }
 
 /// `POST /api/panel/proxies/import`.
@@ -902,6 +1063,8 @@ async fn import(
         }
     };
     extra.set("ownerUserId", from_serde(&owner));
+    let degraded_pool = wants_degraded_pool(&auth, &body);
+    extra.set("degradedPool", degraded_pool);
     let vms = facts_vms(&c.deps).await;
     let pools = c
         .deps
@@ -966,21 +1129,20 @@ async fn import(
         .iter()
         .map(|r| public_row(&c.svc, &ctl, r, &vms, &nodes))
         .collect();
-    let skip_details: Vec<Value> = result
-        .skip_details()
-        .iter()
-        .map(|o| Value::Object(obj_to_serde(o)))
-        .collect();
     let mut data = json!({
         "added": result.added.len(),
         "skipped": result.skipped.len(),
         "items": items,
-        "skip_details": skip_details,
+        "skip_details": public_skip_details(result.skip_details()),
+        "degraded_pool_added": result.degraded_pool_added,
         "bound": Value::Null,
         "worker": Value::Null,
         "timezone": Value::Null,
         "risk_warnings": risk_warnings,
     });
+    if degraded_pool {
+        data["matched_ids"] = json!(result.matched_ids);
+    }
     let mut reload_vm: Option<Option<String>> = None;
     if let Some(out) = bound.as_ref() {
         if let Some(row) = out.row.as_ref() {
@@ -1060,11 +1222,8 @@ async fn get_config(
         Err(r) => return *r,
     };
     let ctl = c.svc.ctl.lock().await;
-    let mut cfg = public_config(&ctl.pool.config, false);
+    let cfg = config_view(&ctl.pool.config, &role_of(&auth));
     drop(ctl);
-    if role_of(&auth) != "admin" {
-        cfg.remove("dns_primary");
-    }
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }
 
@@ -1255,25 +1414,14 @@ async fn update(
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
     let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
-    // Node lists the slots the row names (`result.proxy.bound_vm_ids`); the controller rewrote
-    // every slot whose record names the row (D16) and audited each.
-    let listed = vm2_slot::exit::bound_vm_ids_of(&row);
-    let connection_changed = !out.audits.is_empty()
-        || out
-            .egress
-            .iter()
-            .any(|a| matches!(a, EgressAction::ReloadSlot(_)));
-    let statuses: Vec<(String, Option<String>)> = listed
-        .iter()
-        .map(|v| (v.clone(), vm_status(&ctl, v)))
-        .collect();
+    let statuses = edit_workers(&ctl, &out);
     if c.svc.save(&ctl).await.is_err() {
         return crate::response::internal_error();
     }
     drop(ctl);
     let live = c.svc.egress.live();
     let mut egress = Value::Null;
-    if live && !listed.is_empty() {
+    if live {
         if let Some(EgressAction::Ensure(pid)) = out
             .egress
             .iter()
@@ -1284,15 +1432,13 @@ async fn update(
         }
     }
     let mut workers = Vec::new();
-    if connection_changed {
-        for (vm_id, status) in statuses {
-            match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
-                Some(r) => {
-                    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
-                    workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
-                }
-                None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
+    for (vm_id, status) in statuses {
+        match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
+            Some(r) => {
+                let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+                workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
             }
+            None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
         }
     }
     state.pool_stream.notify_proxy_change();
@@ -2329,6 +2475,7 @@ mod proxy_risk_guard_tests {
             allowed_models: Vec::new(),
             allowed_models_json: "[]".into(),
             prompt_mask_mode: "inherit".into(),
+            thinking_signature_replace_mode: "inherit".into(),
             claude_client_policy: None,
             reject_foreign_session: None,
             config_version: 1,

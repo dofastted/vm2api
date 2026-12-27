@@ -62,12 +62,12 @@ export function keyExpiryText(k: ApiKeyItem): {
   text: string
   expired: boolean
 } {
-  if (!k.expires_at) return { text: '永久', expired: false }
+  if (!k.expires_at) return { text: '永久有效', expired: false }
   const t = Date.parse(k.expires_at)
   if (!Number.isFinite(t)) return { text: String(k.expires_at), expired: false }
   const d = t - Date.now()
   if (d <= 0) return { text: '已过期', expired: true }
-  return { text: `${relMs(d)} 后`, expired: false }
+  return { text: `${relMs(d)} 后到期`, expired: false }
 }
 
 /** 模型白名单：没设是「模型不限」，设了显示个数，完整名单放 title。 */

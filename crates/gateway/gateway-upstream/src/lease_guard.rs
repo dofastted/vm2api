@@ -57,6 +57,7 @@ impl LeaseGuard {
         }
     }
 
+    #[cfg(test)]
     pub fn with_exit_id(mut self, exit_id: Option<String>) -> Self {
         self.exit_id = exit_id;
         self

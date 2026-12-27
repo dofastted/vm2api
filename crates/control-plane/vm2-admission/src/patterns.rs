@@ -56,6 +56,12 @@ pattern!(
     r"^x-anthropic-billing-header: cc_version=([0-9]+\.[0-9]+\.[0-9]+)\.[0-9a-f]+; cc_entrypoint=[a-z0-9-]+;(?: (?:cch|cc_(?:workload|is_subagent|prev_req|prompt_id|turn_origin|prompt_index|turn_index|gateway|project|project_src|prev_msg|prev_prompt_index|prev_turn_index|dispatch_entrypoint))=[^;{WS}]+;){0,16}$"
 );
 
+// Later WebFetch chunks prepend their position to the page marker (#5270).
+pattern!(
+    WEB_FETCH_CHUNK_PREFIX,
+    r"^The content below is one part of a longer page: it starts [0-9]+ characters into the page's [0-9]+\.\n\nWeb page content:\n---\n"
+);
+
 // Agent SDK title calls may prepend one tool summary to the session (#4929).
 pattern!(
     SDK_TITLE_WITH_TOOL_SUMMARY,

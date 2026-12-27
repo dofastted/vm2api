@@ -256,7 +256,6 @@ impl FlatStreamEvent {
     }
 }
 
-#[allow(dead_code)]
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     id_map.restore_mapped_text_cow(text).into_owned()
 }

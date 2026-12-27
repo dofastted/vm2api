@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { fmtUsd } from './format'
 import {
   calculateOutputRate,
   formatCurrency,
@@ -19,6 +20,28 @@ describe('formatTokenAmount', () => {
 })
 
 describe('formatCurrency', () => {
+  it.each([
+    [77971.41283746, '$77,971.41'],
+    [12.3456789, '$12.35'],
+    [0.0099999, '$0.01'],
+    [0.00185184, '$0.00185'],
+    [0.007215, '$0.00722'],
+    [0.00000001, '$0.00000001'],
+    [0, '$0.00'],
+    [-12.3456789, '$-12.35'],
+    [-0.00185184, '$-0.00185'],
+  ] as const)('formats %s consistently on all summaries', (value, expected) => {
+    expect(formatCurrency(value)).toBe(expected)
+    expect(fmtUsd(value)).toBe(expected)
+    expect(fmtUsd(value, 2)).toBe(expected)
+  })
+
+  it('keeps six digits in log rows and eight in settlement details', () => {
+    expect(formatCurrency(0.00185184, 6)).toBe('$0.001852')
+    expect(formatCurrency(0.00185184, 8)).toBe('$0.00185184')
+    expect(formatCurrency(0.00000001, 6)).toBe('$0.00000001')
+  })
+
   it('prefixes $ with fixed digits and treats null as 0', () => {
     expect(formatCurrency(1.5)).toBe('$1.50')
     expect(formatCurrency(0.0123456, 6)).toBe('$0.012346')

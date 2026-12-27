@@ -243,9 +243,30 @@ pub trait SidebandObservabilitySink: Send + Sync {
     async fn flush(&self) -> Result<usize, StoreError>;
 }
 
+/// A slot went to another tenant at `at_ms`: every request that started before belongs to
+/// `lifecycle_id`, the row that ended there under the previous owner.
+#[derive(Clone, Debug)]
+pub struct ClosedLifecycle {
+    pub slot_id: String,
+    /// The ended row, or a fresh id when the slot had none (it is then written on the first late
+    /// request).
+    pub lifecycle_id: String,
+    pub at_ms: u64,
+    pub prev_owner: Option<String>,
+    pub next_owner: Option<String>,
+}
+
+/// How long a request may still be running after its slot changed tenants.
+const CLOSED_LIFECYCLE_TTL_MS: u64 = DAY_MS;
+
+/// How long after a tenant change the scheduler may still report the previous owner.
+const NEW_OWNER_LAG_MS: u64 = 60_000;
+
 #[derive(Default)]
 struct PendingObservability {
     lifecycle_deltas: BTreeMap<String, CoalescedSlotDelta>,
+    /// Tenant changes per canonical slot id, oldest first.
+    closed_lifecycles: HashMap<String, Vec<ClosedLifecycle>>,
     evidence_captures: VecDeque<(EvidenceCaptureInput, usize)>,
     staged_snapshots: HashMap<String, (EvidenceCaptureInput, usize)>,
     snapshot_order: VecDeque<String>,
@@ -324,6 +345,28 @@ impl GatewayObservabilityStore {
             evidence_pinned: self.counters.evidence_pinned.load(Ordering::Relaxed),
             evidence_failed: self.counters.evidence_failed.load(Ordering::Relaxed),
         }
+    }
+
+    /// Hold back [`SidebandObservabilitySink::flush`] while a slot changes tenants: a flush reads
+    /// the slot's active row, which must not turn into the new tenant's in between.
+    pub async fn pause_flush(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flush_lock.lock().await
+    }
+
+    /// The slot changed tenants: what is buffered and what is still running stays with the previous
+    /// one. Call it under [`Self::pause_flush`], before the new tenant's row is written.
+    pub fn close_lifecycle(&self, closed: ClosedLifecycle) {
+        let mut p = self.pending.lock();
+        if let Some(mut buffered) = p.lifecycle_deltas.remove(&closed.slot_id) {
+            buffered.closed = Some(closed.clone());
+            p.lifecycle_deltas.insert(closed.delta_key(), buffered);
+        }
+        let cuts = p
+            .closed_lifecycles
+            .entry(closed.slot_id.clone())
+            .or_default();
+        cuts.retain(|c| c.at_ms.saturating_add(CLOSED_LIFECYCLE_TTL_MS) > closed.at_ms);
+        cuts.push(closed);
     }
 
     /// Pin evidence rows matching `account_id` and/or `vm_id` created within the last
@@ -406,7 +449,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
             return;
         }
         let mut p = self.pending.lock();
-        merge_raw_delta_into_map(&mut p.lifecycle_deltas, delta, self.max_pending);
+        let PendingObservability {
+            lifecycle_deltas,
+            closed_lifecycles,
+            ..
+        } = &mut *p;
+        merge_raw_delta_into_map(lifecycle_deltas, closed_lifecycles, delta, self.max_pending);
     }
 
     fn record_evidence_capture(&self, input: EvidenceCaptureInput) {
@@ -632,8 +680,17 @@ FROM UNNEST(
 WHERE t.lifecycle_id = d.lifecycle_id
 "#;
 
+impl ClosedLifecycle {
+    /// Key of the requests kept for this row, beside the slot's own (current) entry.
+    fn delta_key(&self) -> String {
+        format!("{}\n{}", self.slot_id, self.lifecycle_id)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CoalescedSlotDelta {
+    /// Set when these requests started before the slot changed tenants.
+    closed: Option<ClosedLifecycle>,
     slot_id: String,
     provider: String,
     account_id: Option<String>,
@@ -821,6 +878,7 @@ fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
 
 fn merge_raw_delta_into_map(
     by_slot: &mut BTreeMap<String, CoalescedSlotDelta>,
+    closed_lifecycles: &HashMap<String, Vec<ClosedLifecycle>>,
     d: CredentialLifecycleDelta,
     max_pending: usize,
 ) {
@@ -840,41 +898,62 @@ fn merge_raw_delta_into_map(
         .unwrap_or(d.http_status);
     let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
 
-    if !by_slot.contains_key(&slot_id) && by_slot.len() >= max_pending {
+    // `timestamp_iso` is when the request completed.
+    let cuts = closed_lifecycles
+        .get(&slot_id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let started = match cuts {
+        [] => None,
+        _ => parse_iso_to_ms(&ts).map(|at| at.saturating_sub(d.duration_ms.max(0) as u64)),
+    };
+    let closed = started.and_then(|at| cuts.iter().find(|c| at < c.at_ms).cloned());
+    let owner_user_id = match (&closed, cuts.last(), started) {
+        (Some(c), _, _) => c.prev_owner.clone(),
+        // The scheduler may still name the previous owner for a moment.
+        (None, Some(last), Some(at)) if at < last.at_ms + NEW_OWNER_LAG_MS => {
+            last.next_owner.clone()
+        }
+        _ => clean_opt_str(d.owner_user_id.as_deref()),
+    };
+    let key = closed
+        .as_ref()
+        .map_or_else(|| slot_id.clone(), ClosedLifecycle::delta_key);
+
+    if !by_slot.contains_key(&key) && by_slot.len() >= max_pending {
         by_slot.pop_first();
     }
 
-    let entry = by_slot
-        .entry(slot_id.clone())
-        .or_insert_with(|| CoalescedSlotDelta {
-            slot_id,
-            provider: prov.to_string(),
-            account_id: clean_opt_str(d.account_id.as_deref()),
-            credential_key: clean_opt_str(d.credential_key.as_deref()),
-            owner_user_id: clean_opt_str(d.owner_user_id.as_deref()),
-            first_used_at: None,
-            last_used_at: None,
-            updated_at: ts.clone(),
-            requests: 0,
-            success_requests: 0,
-            error_requests: 0,
-            status_429_count: 0,
-            status_401_count: 0,
-            status_403_count: 0,
-            status_5xx_count: 0,
-            status_529_count: 0,
-            attempt_errors: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_cost: 0.0,
-            actual_cost: 0.0,
-            duration_ms_sum: 0,
-            ttft_ms_sum: 0,
-            ttft_count: 0,
-            event_count: 0,
-        });
+    let entry = by_slot.entry(key).or_insert_with(|| CoalescedSlotDelta {
+        closed,
+        slot_id,
+        provider: prov.to_string(),
+        account_id: clean_opt_str(d.account_id.as_deref()),
+        credential_key: clean_opt_str(d.credential_key.as_deref()),
+        owner_user_id: owner_user_id.clone(),
+        first_used_at: None,
+        last_used_at: None,
+        updated_at: ts.clone(),
+        requests: 0,
+        success_requests: 0,
+        error_requests: 0,
+        status_429_count: 0,
+        status_401_count: 0,
+        status_403_count: 0,
+        status_5xx_count: 0,
+        status_529_count: 0,
+        attempt_errors: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost: 0.0,
+        actual_cost: 0.0,
+        duration_ms_sum: 0,
+        ttft_ms_sum: 0,
+        ttft_count: 0,
+        event_count: 0,
+    });
 
     if entry.account_id.is_none() {
         entry.account_id = clean_opt_str(d.account_id.as_deref());
@@ -883,7 +962,7 @@ fn merge_raw_delta_into_map(
         entry.credential_key = clean_opt_str(d.credential_key.as_deref());
     }
     if entry.owner_user_id.is_none() {
-        entry.owner_user_id = clean_opt_str(d.owner_user_id.as_deref());
+        entry.owner_user_id = owner_user_id;
     }
     if ts > entry.updated_at {
         entry.updated_at = ts.clone();
@@ -1012,6 +1091,44 @@ async fn flush_coalesced_lifecycle_deltas(
     }
 }
 
+/// The slot had no stored row when it changed tenants: late requests still need one that belongs to
+/// the previous owner. A row that is there stays as it is.
+async fn insert_closed_lifecycle(
+    client: &deadpool_postgres::Object,
+    d: &CoalescedSlotDelta,
+    closed: &ClosedLifecycle,
+) -> Result<(), StoreError> {
+    let ended_at = ms_to_iso(closed.at_ms);
+    let loaded_at = d
+        .first_used_at
+        .clone()
+        .filter(|at| *at < ended_at)
+        .unwrap_or_else(|| ended_at.clone());
+    client
+        .execute(
+            "INSERT INTO credential_lifecycles (
+                lifecycle_id, credential_key, provider, auth_method, slot_id,
+                external_account_id, status, loaded_at, ended_at, end_reason, last_state,
+                created_at, updated_at, owner_user_id, load_source
+             ) VALUES ($1, $2, $3, 'oauth', $4, $5, 'swapped', $6, $7, 'owner_changed', 'swapped',
+                $6, $7, $8, 'traffic_auto_open')
+             ON CONFLICT (lifecycle_id) DO NOTHING",
+            &[
+                &closed.lifecycle_id,
+                &derive_fallback_credential_key(d),
+                &d.provider,
+                &d.slot_id,
+                &d.account_id,
+                &loaded_at,
+                &ended_at,
+                &closed.prev_owner,
+            ],
+        )
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    Ok(())
+}
+
 async fn apply_lifecycle_deltas_pg(
     pool: &deadpool_postgres::Pool,
     coalesced: &[CoalescedSlotDelta],
@@ -1060,7 +1177,10 @@ async fn apply_lifecycle_deltas_pg(
 
     let mut resolved_lids = Vec::with_capacity(coalesced.len());
     for d in coalesced {
-        if let Some(lid) = active_map.get(&d.slot_id) {
+        if let Some(closed) = &d.closed {
+            insert_closed_lifecycle(&client, d, closed).await?;
+            resolved_lids.push(closed.lifecycle_id.clone());
+        } else if let Some(lid) = active_map.get(&d.slot_id) {
             resolved_lids.push(lid.clone());
         } else {
             let lid = Uuid::new_v4().to_string();
@@ -2863,6 +2983,7 @@ mod tests {
         };
         merge_raw_delta_into_map(
             &mut by_slot,
+            &HashMap::new(),
             CredentialLifecycleDelta::from_usage_log(&row_raw).unwrap(),
             16,
         );
@@ -2883,6 +3004,7 @@ mod tests {
         };
         merge_raw_delta_into_map(
             &mut by_slot_vm,
+            &HashMap::new(),
             CredentialLifecycleDelta::from_usage_log(&row_vm).unwrap(),
             16,
         );
@@ -2965,6 +3087,7 @@ mod tests {
         let mut pending = BTreeMap::new();
         merge_raw_delta_into_map(
             &mut pending,
+            &HashMap::new(),
             CredentialLifecycleDelta {
                 slot_id: "vm-01".to_string(),
                 provider: "anthropic".to_string(),
@@ -2980,6 +3103,7 @@ mod tests {
         );
         merge_raw_delta_into_map(
             &mut pending,
+            &HashMap::new(),
             CredentialLifecycleDelta {
                 slot_id: "vm-02".to_string(),
                 provider: "anthropic".to_string(),
@@ -2997,6 +3121,7 @@ mod tests {
         let mut failed = BTreeMap::new();
         merge_raw_delta_into_map(
             &mut failed,
+            &HashMap::new(),
             CredentialLifecycleDelta {
                 slot_id: "vm-01".to_string(),
                 provider: "anthropic".to_string(),
@@ -3012,6 +3137,7 @@ mod tests {
         );
         merge_raw_delta_into_map(
             &mut failed,
+            &HashMap::new(),
             CredentialLifecycleDelta {
                 slot_id: "vm-03".to_string(),
                 provider: "anthropic".to_string(),

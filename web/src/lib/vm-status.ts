@@ -802,8 +802,6 @@ export function isRestrictedSchedule(vm: Vm | undefined): boolean {
   return false
 }
 
-export const isVmRestricted = isRestrictedSchedule
-
 export function restrictionBadgeText(vm: Vm | undefined): string | null {
   if (!vm || !isRestrictedSchedule(vm)) return null
   const v = enforcedVerdictView(vm)
@@ -1436,37 +1434,6 @@ export function healthScore(vms: Vm[]): number {
   const b = vmBuckets(vms)
   const unrestricted = Math.max(0, b.available - b.restricted)
   return Math.round((unrestricted * 100 + b.restricted * 75) / vms.length)
-}
-
-export function normalizeVmFilter(f: string): 'all' | PoolAvailabilityState {
-  if (
-    f === 'available' ||
-    f === 'ok' ||
-    f === 'pool' ||
-    f === 'restricted' ||
-    f === 'caution' ||
-    f === 'cool' ||
-    f === 'warn' ||
-    f === 'quota' ||
-    f === 'quota_exhausted' ||
-    f === 'host_verified' ||
-    f === 'pending' ||
-    f === 'host_failed'
-  ) {
-    return 'available'
-  }
-  if (
-    f === 'unavailable' ||
-    f === 'off' ||
-    f === 'none' ||
-    f === 'bad' ||
-    f === 'revoke' ||
-    f === 'unschedulable' ||
-    f === 'dead'
-  ) {
-    return 'unavailable'
-  }
-  return 'all'
 }
 
 type ProxyRef = {

@@ -1,5 +1,7 @@
 pub(super) mod agent_sessions_and_images;
 pub(super) mod closures_and_acl;
+#[cfg(unix)]
+pub(super) mod codex_sound;
 pub(super) mod dataplane_and_waves;
 pub(super) mod fixtures;
 mod image_keys;

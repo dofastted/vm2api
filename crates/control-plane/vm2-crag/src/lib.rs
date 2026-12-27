@@ -1,5 +1,5 @@
 //! vm2d CRAG (plan.md S8): per-slot CRAG licenses, the host subscription (Authority protocol,
-//! host identity, H2 seat roster), the CRAG runtime inventory, the native Claude store updater
+//! host identity, H2 seat roster), the CRAG runtime inventory, shared store synchronization
 //! and the CRAG shop (orders, supplier, receipts, polling jobs).
 //!
 //! Node sources (read-only reference, `.cache/vm2-merge-2148/src/lib`):
@@ -7,7 +7,6 @@
 //! - `vm/crag-subscription.mjs`, `vm/kvm-crag-subscription.mjs` → [`subscription`], [`kvm`],
 //!   [`authority`], [`host_id`]
 //! - `vm/crag-runtime-inventory.mjs` → [`inventory`]
-//! - `vm/claude-store-updater.mjs` → [`store_updater`]
 //! - `admin/crag-shop*.mjs`, `admin/crag-subscription-routes.mjs` → [`shop`], [`routes`]
 //!
 //! - P8 additions: [`package`] (CRAG v2 package trust), [`kernel_catalog`]
@@ -55,7 +54,6 @@ pub mod release_kernel;
 pub mod routes;
 pub mod shared_store;
 pub mod shop;
-pub mod store_updater;
 pub mod subscription;
 
 pub use error::{CragError, CragResult};

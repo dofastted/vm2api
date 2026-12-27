@@ -43,6 +43,7 @@ export function DatabasePage() {
       <QueryGate
         loading={metrics.isLoading}
         error={metrics.error}
+        onRetry={() => void metrics.refetch()}
         skeleton={<DatabasePageSkeleton />}
       >
         {metrics.data ? (

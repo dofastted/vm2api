@@ -1388,67 +1388,6 @@ async fn run_active(
     json!({ "status": 200, "body": { "ok": true, "data": Value::Object(data) } })
 }
 
-/// `resolveUsageWindows({ accountQuota, accountId, vmId, exec, vm, usageCache, probe })` → `(listed, source)`.
-/// `listed_of` is the panel's `listQuotaFromHeaders(unified)`; `windows_empty` its `usageWindowsEmpty`.
-pub async fn resolve_usage_windows(
-    host: &dyn ProbeHost,
-    ports: &dyn UsagePorts,
-    cache: &UsageCache,
-    vm: &Value,
-    account_id: &str,
-    listed_of: &(dyn Fn(Option<&Value>) -> Value + Send + Sync),
-    windows_empty: &(dyn Fn(&Value) -> bool + Send + Sync),
-) -> (Value, String) {
-    let id = js::str_or_empty(vm.get("id"));
-    let acc = match host.account(account_id) {
-        Some(a) => Some(a),
-        None => {
-            host.ensure_account(account_id, &id, None, None, &json!(0));
-            host.account(account_id)
-        }
-    };
-    let unified = js::get(acc.as_ref(), "unified")
-        .cloned()
-        .unwrap_or(json!({}));
-    let listed = listed_of(Some(&unified));
-    if !windows_empty(&listed) {
-        return (listed, "extra".into());
-    }
-    if !should_hop_official_usage(Some(&unified), host.now_ms() as f64, true, false) {
-        return (listed, "extra".into());
-    }
-    let exec = host.exec(vm);
-    let mut fetched = cache
-        .load(
-            account_id,
-            || async {
-                let started = host.now_ms();
-                let gens = host.reset_generations(account_id);
-                let probed = probe_account(ports, &exec, false, None, None).await;
-                Fetched {
-                    result: probed,
-                    meta: Some(FetchMeta {
-                        started_at: Some(started),
-                        reset_generations: Some(gens),
-                    }),
-                }
-            },
-            false,
-            false,
-        )
-        .await;
-    if !fetched.result.is_object() || is_official_usage_rate_limited(&fetched.result) {
-        return (listed, "extra".into());
-    }
-    adopt_verified_plan(host, &id, &mut fetched.result);
-    host.ingest_oauth_usage(account_id, &fetched.result, fetched.meta.as_ref());
-    let next = host.account(account_id).or(acc);
-    (
-        listed_of(js::get(next.as_ref(), "unified")),
-        "oauth-usage".into(),
-    )
-}
-
 #[cfg(test)]
 #[path = "probe_one_tests.rs"]
 mod tests;

@@ -1278,6 +1278,10 @@ fn build_anthropic_direct_messages(
                                 data,
                                 origin_account_id,
                             } => {
+                                let foreign_owner = !target_acct.is_empty()
+                                    && origin_account_id.as_deref().is_some_and(|owner| {
+                                        !owner.is_empty() && owner != target_acct
+                                    });
                                 let require_known_owner = ctx.slot_switched
                                     || ctx.session_purified
                                     || ctx.needs_signature_strip;
@@ -1290,7 +1294,8 @@ fn build_anthropic_direct_messages(
                                         }
                                         _ => !require_known_owner,
                                     };
-                                if (draft.preserve_thinking_signatures || acct_ok)
+                                if !foreign_owner
+                                    && (draft.preserve_thinking_signatures || acct_ok)
                                     && !data.is_empty()
                                 {
                                     push_block(
@@ -1321,6 +1326,11 @@ fn build_anthropic_direct_messages(
                         }
                     } else if let Some(sig) = signature {
                         let think_text = text.as_deref().unwrap_or("");
+                        let foreign_owner = !target_acct.is_empty()
+                            && sig
+                                .origin_account_id
+                                .as_deref()
+                                .is_some_and(|owner| !owner.is_empty() && owner != target_acct);
                         let require_known_owner =
                             ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
                         let owner_verified = !ctx.slot_switched
@@ -1328,6 +1338,7 @@ fn build_anthropic_direct_messages(
                                 || (!target_acct.is_empty()
                                     && sig.origin_account_id.as_deref() == Some(target_acct)));
                         if sig.proto == VendorProto::Anthropic
+                            && !foreign_owner
                             && (draft.preserve_thinking_signatures
                                 || (sig.matches_account(VendorProto::Anthropic, target_acct)
                                     && owner_verified))

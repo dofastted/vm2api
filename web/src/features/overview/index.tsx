@@ -140,6 +140,7 @@ export function OverviewPage() {
       <QueryGate
         loading={dash.isLoading}
         error={dash.error || (d.error ? new Error(d.error) : null)}
+        onRetry={() => void dash.refetch()}
         skeleton={<OverviewSkeleton />}
       >
         <JumpBar items={JUMPS} />

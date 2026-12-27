@@ -75,7 +75,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
   const multiplier = effectiveMultiplier(
     breakdown?.groupMultiplier ?? row.groupCostMultiplier
   )
-  const total = row.actualCostUsd ?? row.costUsd
+  const total = row.actualCostUsd
   const baseTotal = breakdown?.baseTotal ?? row.costUsd
 
   const tokenSplit = cacheWriteSplit({
@@ -187,7 +187,7 @@ export function CostTooltipContent({ row }: { row: UsageLogRow }) {
             </div>
           ) : null}
           <div className='text-sm font-semibold text-emerald-300 dark:text-emerald-700'>
-            {formatCurrency(total, 6)}
+            {formatCurrency(total, 8)}
           </div>
         </div>
       </div>

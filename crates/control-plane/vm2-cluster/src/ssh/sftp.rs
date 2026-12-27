@@ -17,9 +17,7 @@ use crate::ssh::session::{BoxFut, BoxIo};
 
 /// `SSH_FX_*` status codes the callers look at.
 pub const FX_OK: u32 = 0;
-pub const FX_EOF: u32 = 1;
 pub const FX_NO_SUCH_FILE: u32 = 2;
-pub const FX_PERMISSION_DENIED: u32 = 3;
 pub const FX_FAILURE: u32 = 4;
 
 /// `S_IFMT` / `S_IFLNK`.

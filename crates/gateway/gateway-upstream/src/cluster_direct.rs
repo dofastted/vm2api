@@ -142,6 +142,7 @@ impl ClusterDirectLinkConfig {
     }
 }
 
+#[cfg(test)]
 /// Compute lowercase 64-char hex SHA-256 digest of a DER-encoded X.509 certificate,
 /// matching `direct-link.mjs:certSha256`.
 pub fn cert_der_sha256_hex(der: &[u8]) -> String {
@@ -216,6 +217,7 @@ pub fn decrypt_gate_token(
         .map_err(|e| GateConfigError::InvalidCiphertext(format!("invalid utf8 plaintext: {e}")))
 }
 
+#[cfg(test)]
 /// Encrypt a gate token in `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>` format,
 /// matching `src/lib/db/secure.mjs:encryptString`.
 pub fn encrypt_gate_token(plain: &str, secret: &str, iv: &[u8; 12]) -> String {
@@ -381,6 +383,7 @@ impl ClusterDirectDialer {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn with_resolver(mut self, resolver: Arc<dyn DirectLinkResolver>) -> Self {
         self.resolver = Some(resolver);
         self
@@ -415,6 +418,7 @@ impl ClusterDirectDialer {
         self.links.get(node_id).map(|r| Arc::clone(r.value()))
     }
 
+    #[cfg(test)]
     /// Explicitly bind `vm_id -> node_id` in memory (used by tests or runtime placement sync).
     pub fn register_vm_node(
         &self,
@@ -431,6 +435,7 @@ impl ClusterDirectDialer {
         }
     }
 
+    #[cfg(test)]
     pub fn unregister_vm_node(&self, vm_id: &str) {
         self.vm_nodes.remove(vm_id);
     }
@@ -1106,6 +1111,7 @@ fn gcm_gctr(rk: &[[u8; 16]; 15], initial_counter: [u8; 16], input: &[u8]) -> Vec
     out
 }
 
+#[cfg(test)]
 fn aes256_gcm_encrypt(key: &[u8; 32], iv: &[u8], plaintext: &[u8]) -> (Vec<u8>, [u8; 16]) {
     let rk = aes256_expand_key(key);
     let h = u128::from_be_bytes(aes256_encrypt_block(&rk, &[0u8; 16]));

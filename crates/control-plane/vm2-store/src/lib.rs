@@ -74,7 +74,6 @@ pub(crate) struct StoreInner {
     pub guards: Arc<repos::refusal_guards::GuardSnapshotCell>,
     pub jev_next_prune_at: std::sync::atomic::AtomicI64,
     pub direct_links: repos::cluster_nodes::DirectLinksCache,
-    pub thinking_owners: repos::thinking_owners::OwnerCaches,
 }
 
 /// Cheap-to-clone handle shared by every repository.
@@ -135,7 +134,6 @@ impl Store {
                 guards,
                 jev_next_prune_at: std::sync::atomic::AtomicI64::new(0),
                 direct_links: Default::default(),
-                thinking_owners: Default::default(),
             }),
         }
     }
@@ -263,9 +261,6 @@ impl Store {
     }
     pub fn credential_lifecycles(&self) -> repos::credential_lifecycles::CredentialLifecyclesRepo {
         repos::credential_lifecycles::CredentialLifecyclesRepo::new(self.clone())
-    }
-    pub fn thinking_owners(&self) -> repos::thinking_owners::ThinkingOwnersRepo {
-        repos::thinking_owners::ThinkingOwnersRepo::new(self.clone())
     }
     pub fn notify_audit(&self) -> repos::notify_audit::NotifyAuditRepo {
         repos::notify_audit::NotifyAuditRepo::new(self.clone())

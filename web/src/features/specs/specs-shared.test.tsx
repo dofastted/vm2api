@@ -136,11 +136,12 @@ function render(role: 'admin' | 'user' | 'super') {
   qc.setQueryData(customSpecsQueryOptions().queryKey, [
     {
       id: 'cs_0123456789abcdef',
-      name: 'Alice 的 Air',
-      os: 'macos',
+      name: 'Alice 的 Linux PC',
+      os: 'linux',
       hardware: {
-        model_identifier: 'Mac14,2',
-        chip_brand: 'Apple M2',
+        manufacturer: 'Dell Inc.',
+        product_name: 'OptiPlex 7010',
+        cpu_model: 'Intel(R) Core(TM) i5-13500',
         ram_gb: 16,
       },
       preset: {},
@@ -175,7 +176,7 @@ describe('SpecsPage by role (shared store)', () => {
       const { html, qc } = render(role)
       expect(html).toContain('自定义规格（全员共享）')
       expect(html).toContain('共享真机数据库')
-      expect(html).toContain('Alice 的 Air')
+      expect(html).toContain('Alice 的 Linux PC')
       expect(html).toContain('共 3 条模板')
       // Everyone may change the shared items: no read-only markers, no share toggle.
       expect(html).toContain('编辑')
@@ -204,66 +205,47 @@ describe('SpecsPage by role (shared store)', () => {
   })
 })
 
-const macDraft = (patch: Partial<SpecDraft['hardware']> = {}): SpecDraft => ({
-  ...emptySpecDraft('macos'),
-  name: 'Air',
+const pcDraft = (patch: Partial<SpecDraft['hardware']> = {}): SpecDraft => ({
+  ...emptySpecDraft('linux'),
+  name: 'OptiPlex',
   hardware: {
-    model_identifier: 'Mac14,2',
-    model_name: 'MacBook Air',
-    arch: 'arm64',
-    chip_brand: 'Apple M2',
-    cores_total: '8',
-    cores_perf: '4',
-    cores_eff: '4',
+    manufacturer: 'Dell Inc.',
+    product_name: 'OptiPlex 7010',
+    cpu_model: 'Intel(R) Core(TM) i5-13500',
     ram_gb: '16',
     ...patch,
   },
 })
 
 describe('manual spec validation', () => {
-  it('accepts a complete Mac and builds a whitelist payload', () => {
-    const d = { ...macDraft(), macOui: '3C:22:FB', timezone: 'Asia/Tokyo' }
+  it('accepts a complete Linux PC and builds a whitelist payload', () => {
+    const d = { ...pcDraft(), macOui: '00:1B:21', timezone: 'Asia/Tokyo' }
     expect(specDraftErrors(d)).toEqual({})
     expect(specPayload(d)).toEqual({
-      name: 'Air',
-      os: 'macos',
+      name: 'OptiPlex',
+      os: 'linux',
       hardware: {
-        model_identifier: 'Mac14,2',
-        model_name: 'MacBook Air',
-        arch: 'arm64',
-        chip_brand: 'Apple M2',
-        cores_total: 8,
-        cores_perf: 4,
-        cores_eff: 4,
+        manufacturer: 'Dell Inc.',
+        product_name: 'OptiPlex 7010',
+        cpu_model: 'Intel(R) Core(TM) i5-13500',
         ram_gb: 16,
       },
       preset: { timezone: 'Asia/Tokyo' },
-      mac_oui: '3C:22:FB',
+      mac_oui: '00:1B:21',
     })
     expect('shared' in specPayload(d)).toBe(false)
   })
 
-  it('flags the same bounds kin-computer enforces', () => {
-    expect(specDraftErrors(macDraft({ cores_eff: '3' }))).toHaveProperty(
-      'hardware.cores_perf'
-    )
-    expect(
-      specDraftErrors(macDraft({ chip_brand: 'Intel i7' }))
-    ).toHaveProperty('hardware.chip_brand')
-    expect(specDraftErrors(macDraft({ ram_gb: '4' }))).toHaveProperty(
+  it('flags missing fields, non-linux OS, and invalid OUI', () => {
+    expect(specDraftErrors(pcDraft({ ram_gb: '1' }))).toHaveProperty(
       'hardware.ram_gb'
     )
     expect(
-      specDraftErrors(macDraft({ ssd_model: 'Samsung 990' }))
-    ).toHaveProperty('hardware.ssd_model')
-    expect(
-      specDraftErrors(macDraft({ model_identifier: 'Air' }))
-    ).toHaveProperty('hardware.model_identifier')
-    expect(
-      specDraftErrors({ ...macDraft(), macOui: '01:00:5e' })
+      specDraftErrors({ ...pcDraft(), macOui: '01:00:5e' })
     ).toHaveProperty('mac_oui')
-    const pc: SpecDraft = { ...emptySpecDraft('windows'), name: 'Dell' }
-    expect(Object.keys(specDraftErrors(pc))).toEqual(
+    expect(specDraftErrors({ ...pcDraft(), os: 'macos' })).toHaveProperty('os')
+    const emptyPc: SpecDraft = { ...emptySpecDraft('linux'), name: 'Dell' }
+    expect(Object.keys(specDraftErrors(emptyPc))).toEqual(
       expect.arrayContaining([
         'hardware.manufacturer',
         'hardware.product_name',
@@ -274,7 +256,7 @@ describe('manual spec validation', () => {
   })
 
   it('previews per-slot identifiers as derived, never filled', () => {
-    const rows = specPreviewRows(macDraft())
+    const rows = specPreviewRows(pcDraft())
     const derived = rows.filter((r) => r.derived).map((r) => r.key)
     expect(derived.join(' ')).toMatch(/serial/)
     expect(derived.join(' ')).toMatch(/uuid/i)
@@ -294,18 +276,18 @@ describe('shared database dry run and import', () => {
     valid: true,
     total: 4,
     entries: 3,
-    kinds: ['macos', 'pc'],
-    distribution: { macos: 1, pc: 2 },
+    kinds: ['pc'],
+    distribution: { macos: 0, pc: 3 },
     stripped_fields: { serial_number: 2, en0_mac: 1 },
     ignored_fields: { vendor_note: 1 },
     warnings: [],
     errors: [{ index: 3, message: 'profiles[3] 无法识别' }],
   }
 
-  it('shows counts, OS distribution, stripped identifiers and errors', () => {
+  it('shows counts, PC distribution, stripped identifiers and errors', () => {
     const html = renderToStaticMarkup(<ReportView report={report} />)
     expect(html).toContain('有效模板 <strong>3</strong> / 4 条')
-    expect(html).toContain('macOS 1 · PC 2')
+    expect(html).toContain('PC 3')
     expect(html).toContain('已自动剥离 3 个个人设备标识')
     expect(html).toContain('vendor_note')
     expect(html).toContain('profiles[3] 无法识别')
@@ -359,19 +341,19 @@ describe('create form source selection', () => {
     distribution: { macos: 0, pc: 3 },
   }
   const specs = [
-    { id: 'cs_0123456789abcdef', name: 'Dell', os: 'windows' as const },
+    { id: 'cs_0123456789abcdef', name: 'Dell', os: 'linux' as const },
   ]
 
-  it('builtin sends exactly the old fields', () => {
+  it('builtin sends linux computer_os', () => {
     expect(
       claudeComputerFields({
         dataplane: 'wrap',
-        computerOs: 'macos',
+        computerOs: 'linux',
         source: 'builtin',
         specId: 'cs_0123456789abcdef',
         specs,
       })
-    ).toEqual({ dataplane: 'wrap', computer_os: 'macos' })
+    ).toEqual({ dataplane: 'wrap', computer_os: 'linux' })
   })
 
   it('shared database sources need no database id', () => {
@@ -392,18 +374,18 @@ describe('create form source selection', () => {
     }
   })
 
-  it('custom_spec sends the spec id and takes its system', () => {
+  it('custom_spec sends the spec id with linux computer_os', () => {
     expect(
       claudeComputerFields({
         dataplane: 'wrap',
-        computerOs: 'macos',
+        computerOs: 'linux',
         source: 'custom_spec',
         specId: 'cs_0123456789abcdef',
         specs,
       })
     ).toEqual({
       dataplane: 'wrap',
-      computer_os: 'windows',
+      computer_os: 'linux',
       computer_source: 'custom_spec',
       computer_spec_id: 'cs_0123456789abcdef',
     })
@@ -414,10 +396,11 @@ describe('create form source selection', () => {
     expect(
       computerSourceBlockedReason({
         ...base,
+        database: { ...db, entries: 0, distribution: { macos: 2, pc: 0 } },
         source: 'user_db',
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
-    ).toMatch(/macOS/)
+    ).toMatch(/PC（Linux）/)
     expect(
       computerSourceBlockedReason({
         ...base,
@@ -429,15 +412,16 @@ describe('create form source selection', () => {
     expect(
       computerSourceBlockedReason({
         ...base,
+        database: { ...db, entries: 0, distribution: { macos: 0, pc: 0 } },
         source: 'merged_prefer_user',
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
     ).toBeNull()
     expect(
       computerSourceBlockedReason({
         ...base,
         source: 'custom_spec',
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
     ).toBe('请选择一个自定义规格')
     expect(
@@ -445,59 +429,13 @@ describe('create form source selection', () => {
         ...base,
         specs: [],
         source: 'custom_spec',
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
     ).toMatch(/规格」页/)
   })
 })
 
 describe('Codex round 1 P2-2: form rules match the backend', () => {
-  it('x64 chips must name an Intel Core iN / Xeon W part', () => {
-    const x64 = {
-      arch: 'x64',
-      model_identifier: 'MacBookPro16,1',
-      model_name: 'MacBook Pro',
-      cores_total: '8',
-      cores_perf: '8',
-      cores_eff: '0',
-    }
-    expect(
-      specDraftErrors(macDraft({ ...x64, chip_brand: 'Intel Core i9' }))
-    ).toHaveProperty('hardware.chip_brand')
-    expect(
-      specDraftErrors(
-        macDraft({
-          ...x64,
-          chip_brand: 'Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz',
-        })
-      )
-    ).not.toHaveProperty('hardware.chip_brand')
-  })
-
-  it('a macOS version outside the bundled pool needs a matching build', () => {
-    expect(specDraftErrors(macDraft({ macos_version: '15.6' }))).toHaveProperty(
-      'hardware.macos_build'
-    )
-    expect(
-      specDraftErrors(macDraft({ macos_version: '15.6', macos_build: '23G84' }))
-    ).toHaveProperty('hardware.macos_build')
-    expect(
-      specDraftErrors(
-        macDraft({ macos_version: '13.6', macos_build: '22G120' })
-      )
-    ).toHaveProperty('hardware.macos_version')
-    expect(
-      specDraftErrors(macDraft({ macos_version: '15.6', macos_build: '24G84' }))
-    ).toEqual({})
-    // A bundled release keeps its own build.
-    expect(specDraftErrors(macDraft({ macos_version: '15.7.3' }))).toEqual({})
-    expect(
-      specDraftErrors(
-        macDraft({ macos_version: '15.7.3', macos_build: '24G84' })
-      )
-    ).toHaveProperty('hardware.macos_build')
-  })
-
   it('PC threads alone are checked against the 6-core default', () => {
     const pc: SpecDraft = {
       ...emptySpecDraft('linux'),
@@ -579,7 +517,7 @@ describe('Codex round 1 P2-8: a dry run only counts for what it checked', () => 
 describe('Codex round 1 P2-9: the picked spec must still exist', () => {
   it('a spec deleted since it was picked blocks the submit', () => {
     const specs = [
-      { id: 'cs_0123456789abcdef', name: 'Dell', os: 'windows' as const },
+      { id: 'cs_0123456789abcdef', name: 'Dell', os: 'linux' as const },
     ]
     expect(
       computerSourceBlockedReason({
@@ -587,7 +525,7 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
         specId: 'cs_ffffffffffffffff',
         specs,
         database: null,
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
     ).toMatch(/重新选择/)
     expect(
@@ -596,7 +534,7 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
         specId: 'cs_0123456789abcdef',
         specs,
         database: null,
-        computerOs: 'macos',
+        computerOs: 'linux',
       })
     ).toBeNull()
   })
@@ -630,8 +568,8 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
 
     expect(
       specDraftErrors({
-        ...emptySpecDraft('macos'),
-        name: 'MacTest',
+        ...emptySpecDraft('linux'),
+        name: 'PcTest',
         locale: 'invalid_LOCALE',
       })
     ).toHaveProperty('preset.locale')

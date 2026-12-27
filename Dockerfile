@@ -64,6 +64,10 @@ COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+# "owner/repo@vX.Y.Z" in images release.yml builds from a tag, else empty. Only an official
+# release asks the host maintenance service to follow it (docs/gemini-maintenance.md).
+ARG OFFICIAL_RELEASE=
+RUN printf '%s\n' "${OFFICIAL_RELEASE}" > OFFICIAL_RELEASE
 COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os

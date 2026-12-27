@@ -379,3 +379,78 @@ describe('CRAGGemini one-click download and system install UI', () => {
     }
   })
 })
+
+describe('host component sync', () => {
+  const COMMAND = 'prepare-gemini --dir /opt/vm2api'
+  const render = (
+    host_sync: Partial<NonNullable<MaintenanceSnapshot['host_sync']>>
+  ) =>
+    renderStatus(
+      baseSnapshot({
+        host_bundle_version: '2.0.276',
+        control_plane_version: '2.0.280',
+        host_sync: {
+          state: 'current',
+          reason: null,
+          runtime: 'current',
+          stage: null,
+          phase: null,
+          gave_up: false,
+          queued_update: false,
+          queue_error: null,
+          ...host_sync,
+        },
+      })
+    )
+
+  test('shows progress, completion and waiting for an idle host', () => {
+    const syncing = render({
+      state: 'syncing',
+      phase: 'installing',
+      queued_update: true,
+    })
+    expect(syncing).toContain('正在同步宿主组件')
+    expect(syncing).toContain('接着更新 CRAGGemini')
+    expect(syncing).not.toContain('立即同步')
+    expect(render({})).toContain('已同步')
+    const waiting = render({ state: 'waiting_idle', runtime: 'pending' })
+    expect(waiting).toContain('待同步')
+    expect(waiting).toContain('不会强制中断请求')
+    expect(waiting).not.toContain(COMMAND)
+  })
+
+  test('explains a failure and keeps the manual command', () => {
+    const failed = render({
+      state: 'failed',
+      reason: 'gemini_maintenance_sync_download_failed',
+      gave_up: true,
+      queue_error: 'gemini_maintenance_sync_download_failed',
+    })
+    expect(failed).toContain('宿主组件下载或校验失败')
+    expect(failed).toContain('已停止自动重试')
+    expect(failed).toContain('CRAGGemini 没有更新')
+    expect(failed).toContain('立即同步')
+    expect(failed).toContain(COMMAND)
+  })
+
+  test('asks an old host for one last manual sync', () => {
+    const manual = render({
+      state: 'manual',
+      reason: 'gemini_host_sync_unsupported',
+    })
+    expect(manual).toContain('最后一次手动同步')
+    expect(manual).toContain(COMMAND)
+    expect(manual).not.toContain('立即同步')
+  })
+
+  test('does not ask for a bootstrap while the sync restarts the service', () => {
+    const html = renderStatus({
+      available: false,
+      bootstrap_required: true,
+      code: 'gemini_maintenance_unavailable',
+      host_syncing: true,
+    })
+    expect(html).toContain('正在同步宿主组件')
+    expect(html).not.toContain(GEMINI_LOCAL_PREPARE_COMMAND)
+  })
+})

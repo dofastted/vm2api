@@ -1320,6 +1320,7 @@ impl UsageLogStreamHub {
         Some(published)
     }
 
+    #[cfg(test)]
     /// Non-blocking enqueue of committed request IDs (from local PG commit callback or remote
     /// Redis Pub/Sub hint / journal backfill). NEVER blocks PG flush.
     pub fn notify_committed_ids(
@@ -2189,6 +2190,7 @@ impl UsageLogStreamHub {
         }
     }
 
+    #[cfg(test)]
     /// Hydrate `request_ids` from PG using the EXACT same projection pipeline as
     /// `GET /api/panel/usage-logs` (`P/handlers/logs.rs::list_batch`) and publish each row.
     pub async fn hydrate_and_publish_pg_ids(

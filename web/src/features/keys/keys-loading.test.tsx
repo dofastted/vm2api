@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
+import { MobileKeys } from '@/features/mobile/keys-page'
 import { KeysPage, type KeysView } from './index'
 import { apiKeysQueryOptions } from './queries'
 
@@ -118,6 +119,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                       conversion: null,
                     },
                     requests: 4,
+                    quota_requests: 10,
+                    quota_used: 4,
                     revealable: true,
                   },
                 ],
@@ -341,6 +344,19 @@ describe('keys dialogs VM loading placeholders (P2④, slow VM request)', () => 
 })
 
 describe('keys page with another view', () => {
+  it('shows remaining quota in the same direction in both lists', () => {
+    for (const view of [undefined, MobileKeys]) {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeysPage view={view} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('剩 6 次')
+      expect(html).toContain('aria-valuenow="60"')
+      expect(html).toContain('aria-label="Tenant Key 剩余额度"')
+    }
+  })
+
   it('hands the same list and row operations to the view, dialogs included', () => {
     keysLoadingState.role = 'admin'
     let seen: KeysView | null = null

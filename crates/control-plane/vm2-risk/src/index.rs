@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use tokio_postgres::Row;
 
 use crate::fingerprint::decode_signature;
-use crate::js::{Obj, vs, vs_opt};
+use crate::js::{Obj, vs_opt};
 use vm2_jscompat::json::Value;
 
 /// A raw `refusal_device_blocks` row (the index keeps raw `identity_value` / `expires_at`).
@@ -562,22 +562,6 @@ impl RiskIndex {
         self.devices.read().len()
     }
 
-    /// Running bans, latest first (`list`).
-    pub fn device_list(&self, limit: usize, now_ms: i64) -> Vec<DeviceBanRecord> {
-        let g = self.devices.read();
-        let mut rows: Vec<&DeviceRow> = g.values().collect();
-        rows.sort_by(|a, b| {
-            b.last_seen_at
-                .cmp(&a.last_seen_at)
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-        rows.into_iter()
-            .take(limit)
-            .filter(|r| r.active(now_ms))
-            .map(DeviceRow::to_record)
-            .collect()
-    }
-
     pub(crate) fn apply_device(&self, id: &str, row: Option<DeviceRow>) {
         let mut g = self.devices.write();
         match row {
@@ -590,31 +574,11 @@ impl RiskIndex {
         }
     }
 
-    pub(crate) fn apply_alias(&self, alias: &str, key: Option<String>) {
-        let mut g = self.aliases.write();
-        match key {
-            Some(k) => {
-                g.insert(alias.to_string(), k);
-            }
-            None => {
-                g.remove(alias);
-            }
-        }
-    }
-
     pub(crate) fn clear_devices(&self) {
         self.devices.write().clear();
     }
 
     // ------------------------------------------------------------------ sessions
-
-    pub fn session_get(&self, session_id: &str) -> Option<SessionBlockRecord> {
-        let id = js_trim(session_id);
-        if id.is_empty() {
-            return None;
-        }
-        self.sessions.read().get(id).cloned()
-    }
 
     pub fn session_count(&self) -> usize {
         self.sessions.read().len()
@@ -658,27 +622,6 @@ impl RiskIndex {
 
     pub fn cooldown_count(&self) -> usize {
         self.cooldowns.read().len()
-    }
-
-    /// Devices cooling down right now, latest expiry first (`listActive`).
-    pub fn cooldown_list_active(&self, limit: usize, now_iso: &str) -> Vec<CooldownRecord> {
-        let g = self.cooldowns.read();
-        let mut rows: Vec<&CooldownRecord> = g
-            .values()
-            .filter(|r| r.cooldown_expires_at.as_str() > now_iso)
-            .collect();
-        rows.sort_by(|a, b| {
-            b.cooldown_expires_at
-                .cmp(&a.cooldown_expires_at)
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-        rows.into_iter()
-            .take(limit)
-            .filter(|r| {
-                r.strike_count >= DISTINCT_FINGERPRINTS_THRESHOLD || r.has_upstream_marker()
-            })
-            .cloned()
-            .collect()
     }
 
     pub(crate) fn apply_cooldown(&self, id: &str, row: Option<CooldownRecord>) {
@@ -765,15 +708,6 @@ impl RiskIndex {
         }
     }
 
-    pub fn guard_count(&self, now_ms: i64) -> usize {
-        self.guards
-            .read()
-            .by_fp
-            .values()
-            .filter(|(_, e)| !expired(*e, now_ms))
-            .count()
-    }
-
     /// Patch after a committed write: `row = None` drops it. A re-remembered fingerprint keeps
     /// its place in the signature list (refusal-guards-repo.mjs:277-288).
     pub(crate) fn apply_guard(
@@ -815,64 +749,4 @@ impl RiskIndex {
     pub(crate) fn clear_guards(&self) {
         *self.guards.write() = Guards::default();
     }
-
-    /// Everything the index holds, keys sorted (consistency checks: an incrementally patched
-    /// index must equal a fresh load). The signature list is reported as a sorted set because a
-    /// reload takes PostgreSQL's row order.
-    pub fn snapshot_value(&self) -> Value {
-        fn sorted<T>(m: &HashMap<String, T>, f: impl Fn(&T) -> Value) -> Value {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            let mut o = vm2_jscompat::json::Object::new();
-            for k in keys {
-                o.set(k, f(&m[k]));
-            }
-            Value::Object(o)
-        }
-        let devices = sorted(&self.devices.read(), |r| {
-            Obj::new()
-                .set("rec", device_record_value(&r.to_record()))
-                .set("identity_value", vs_opt(r.identity_value.as_deref()))
-                .set("expires_at", vs_opt(r.expires_at.as_deref()))
-                .done()
-        });
-        let aliases = sorted(&self.aliases.read(), |k| vs(k));
-        let sessions = sorted(&self.sessions.read(), |r| {
-            Obj::new()
-                .str("first_seen_at", &r.first_seen_at)
-                .str("last_seen_at", &r.last_seen_at)
-                .num("hit_count", r.hit_count as f64)
-                .set("reason", vs_opt(r.reason.as_deref()))
-                .done()
-        });
-        let cooldowns = sorted(&self.cooldowns.read(), cooldown_record_value);
-        let g = self.guards.read();
-        let guards = sorted(&g.by_fp, |(r, _)| guard_record_value(r));
-        let mut sigs: Vec<String> = g
-            .signatures
-            .iter()
-            .map(|(f, s, e)| format!("{f}:{}:{e:?}", s.len()))
-            .collect();
-        sigs.sort();
-        Obj::new()
-            .set("devices", devices)
-            .set("aliases", aliases)
-            .set("sessions", sessions)
-            .set("cooldowns", cooldowns)
-            .set("guards", guards)
-            .set(
-                "signatures",
-                Value::Array(sigs.iter().map(|s| vs(s)).collect()),
-            )
-            .done()
-    }
-}
-
-/// `"risk:"`-style subject (re-export for callers building identities).
-pub fn session_subject_key(identity: &BanIdentity) -> String {
-    subject_key(
-        identity,
-        "session",
-        identity.session_id.as_deref().filter(|s| !s.is_empty()),
-    )
 }

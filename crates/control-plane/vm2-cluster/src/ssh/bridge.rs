@@ -43,13 +43,6 @@ pub fn open_failure_reason_code(code: u32) -> Option<&'static str> {
     }
 }
 
-/// `openFailureReason(name)` for a reason already given as a name.
-pub fn open_failure_reason_name(name: &str) -> Option<&'static str> {
-    (1..=4)
-        .filter_map(open_failure_reason_code)
-        .find(|n| *n == name)
-}
-
 /// `forwardOutStreamLocal(client, socketPath)`.
 pub async fn forward_out_stream_local(
     s: &dyn SshSession,

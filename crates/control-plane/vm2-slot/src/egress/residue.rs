@@ -10,7 +10,7 @@
 
 use super::helper::port_from_listen_spec;
 use super::{ContainerRow, EgressDocker, HostNet, NetworkView};
-use crate::jscompat_local::json::{self as jsjson, JsValue};
+use crate::jscompat_local::json as jsjson;
 use crate::jscompat_local::path as jspath;
 use crate::kind::str_or_empty;
 use crate::naming::proxy_key;
@@ -469,11 +469,6 @@ pub fn residue_items(scan: &Scan, orphans_only: bool) -> Vec<&ResidueItem> {
         .collect()
 }
 
-/// `isClean(scan)`: every class readable and no orphan.
-pub fn is_clean(scan: &Scan) -> bool {
-    scan.unavailable.is_empty() && residue_items(scan, true).is_empty()
-}
-
 /// One cleanup action (`cleanupPlan` entry).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanupEntry {
@@ -553,23 +548,6 @@ pub fn cleanup_plan(scan: &Scan, orphans_only: bool) -> Vec<CleanupEntry> {
     plan
 }
 
-/// `cleanupPlanLines(plan)`.
-pub fn cleanup_plan_lines(plan: &[CleanupEntry]) -> Vec<String> {
-    plan.iter()
-        .flat_map(|e| {
-            e.steps.iter().map(move |s| {
-                let cmd = match e.kind {
-                    "container" | "network" => format!("docker {}", s.join(" ")),
-                    "iptables" => format!("iptables {}", s.join(" ")),
-                    "bridge" => format!("ip {}", s.join(" ")),
-                    _ => format!("rm -rf {}", s[0]),
-                };
-                format!("{} {}  {cmd}", e.kind, e.name)
-            })
-        })
-        .collect()
-}
-
 /// `sweepEgress` gate: refuse on an incomplete live set unless forced.
 pub fn sweep_refusal(live: &LiveSet, force: bool) -> Option<String> {
     (!live.complete && !force).then(|| {
@@ -582,29 +560,6 @@ pub fn sweep_refusal(live: &LiveSet, force: bool) -> Option<String> {
             }
         )
     })
-}
-
-/// For callers that have the live set as JS values.
-pub fn live_set_from(
-    proxies: &[JsValue],
-    vms: &[JsValue],
-    complete: bool,
-    reason: &str,
-) -> LiveSet {
-    LiveSet {
-        proxy_ids: proxies
-            .iter()
-            .map(|p| str_or_empty(p.get("id")))
-            .filter(|s| !s.is_empty())
-            .collect(),
-        vm_ids: vms
-            .iter()
-            .map(|v| str_or_empty(v.get("id")))
-            .filter(|s| !s.is_empty())
-            .collect(),
-        complete,
-        reason: reason.to_string(),
-    }
 }
 
 #[cfg(test)]

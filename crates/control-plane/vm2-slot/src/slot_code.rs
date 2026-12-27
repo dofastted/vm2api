@@ -1,5 +1,5 @@
 //! Slot codes and identities — port of `vm/slot-code.mjs` (pure helpers
-//! :37-181 and the `ensureSlot` / `backfillSlots` allocation of the registry
+//! :37-181 and the `ensureSlot` allocation of the registry
 //! :413-691 over an abstract repository), plus the Rust-only rule that a
 //! slot's physical id never changes.
 //!
@@ -9,7 +9,6 @@
 //! `PATCH /vms/:id {id}` with [`SLOT_ID_IMMUTABLE`] (Node renames, vm-rename.mjs:546).
 
 use crate::jscompat_local::json::{JsValue, js_trim};
-use crate::kind::{normalize_vm_kind, str_or_empty};
 
 /// Error code for an attempted physical-id change (HTTP 400). One place to change.
 pub const SLOT_ID_IMMUTABLE: &str = "slot_id_immutable";
@@ -39,37 +38,6 @@ pub fn normalize_slot_provider_str(input: &str) -> &'static str {
         "openai" | "codex" | "chatgpt" | "gpt" => "openai",
         "gemini" | "google" | "antigravity" => "gemini",
         _ => "",
-    }
-}
-
-/// `normalizeSlotProvider(input)` for any JS value (objects: VM records / Gemini envs).
-pub fn normalize_slot_provider(input: &JsValue) -> &'static str {
-    match input {
-        JsValue::Object(_) => {
-            let mut raw = String::new();
-            for k in ["provider", "platform", "family", "kind"] {
-                raw = str_or_empty(input.get(k));
-                if !raw.is_empty() {
-                    break;
-                }
-            }
-            let raw = js_trim(&raw).to_lowercase();
-            if matches!(raw.as_str(), "gemini" | "google" | "antigravity") {
-                return "gemini";
-            }
-            let id = str_or_empty(input.get("id"));
-            if id.starts_with("gemini-") || id.starts_with("gemini:") {
-                return "gemini";
-            }
-            normalize_vm_kind(input).platform()
-        }
-        JsValue::Array(_) => "",
-        other => {
-            if !other.truthy() {
-                return "";
-            }
-            normalize_slot_provider_str(&other.to_js_string())
-        }
     }
 }
 
@@ -117,21 +85,6 @@ fn parse_int_prefix(digits: &str) -> Option<u64> {
         return Some(0);
     }
     trimmed.parse::<u64>().ok().or(Some(u64::MAX))
-}
-
-/// `parseVmIndex(id)` of slot-code.mjs: `^vm-(?:[ac]-)?(\d+)$` (case-insensitive, trimmed).
-pub fn parse_vm_index(id: &str) -> Option<u64> {
-    let s = js_trim(id);
-    let lower = s.to_lowercase();
-    let rest = lower.strip_prefix("vm-")?;
-    let rest = rest
-        .strip_prefix("a-")
-        .or_else(|| rest.strip_prefix("c-"))
-        .unwrap_or(rest);
-    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    parse_int_prefix(rest)
 }
 
 /// `canonicalSlotId(rawId, provider)`: Gemini ids get the `gemini:` prefix once.
@@ -194,11 +147,6 @@ pub fn is_legacy_default_vm_name(name: &str, vm_id: &str) -> bool {
     }
     let id = js_trim(vm_id);
     !id.is_empty() && legacy_auto_vm_id(id) && lower == id.to_lowercase()
-}
-
-/// `resolveMigratedVmName`: the fork never renames a slot to its code ("不要改我的名字").
-pub fn resolve_migrated_vm_name(current_name: &JsValue) -> JsValue {
-    current_name.clone()
 }
 
 /// `parseVmDisplayName(value)` (vm-registry.mjs:1314): trimmed, no control chars, ≤ 80 chars.
@@ -480,35 +428,6 @@ impl SlotIdentityRepo for MemoryRepo {
     }
 }
 
-/// A slot or Gemini environment to backfill (`backfillSlots({ vms, geminiEnvs })`).
-#[derive(Clone, Debug, Default)]
-pub struct BackfillItem {
-    pub id: String,
-    /// Gemini: `env.slot`; ignored for VMs.
-    pub slot: Option<f64>,
-    pub created_at: String,
-    /// Persisted `slot_code` / `slot_seq` (`extractPersistedSlotSeq`).
-    pub persisted_seq: Option<u64>,
-    pub email: Option<String>,
-    pub display_name: Option<String>,
-}
-
-fn persisted_seq(item: &JsValue, provider: &str) -> Option<u64> {
-    if let Some((p, seq)) = item
-        .get("slot_code")
-        .and_then(JsValue::as_str)
-        .and_then(parse_slot_code)
-    {
-        if p == provider {
-            return Some(seq);
-        }
-    }
-    match item.get("slot_seq") {
-        Some(JsValue::Number(n)) if n.fract() == 0.0 && *n >= 1.0 => Some(*n as u64),
-        _ => None,
-    }
-}
-
 fn clean_value(v: Option<&JsValue>) -> Option<String> {
     v.filter(|x| !x.is_null())
         .map(|x| js_trim(&x.to_js_string()).to_string())
@@ -521,129 +440,6 @@ pub fn vm_email(vm: &JsValue) -> Option<String> {
         .or_else(|| clean_value(vm.get("claude").and_then(|c| c.get("email"))))
         .or_else(|| clean_value(vm.get("codex").and_then(|c| c.get("email"))))
         .or_else(|| clean_value(vm.get("account").and_then(|c| c.get("email"))))
-}
-
-/// `backfillSlots({ vms, geminiEnvs })`: persisted codes first, then the rest in
-/// order (index, created_at, id), per provider. Returns the rows per provider.
-pub fn backfill_slots(
-    repo: &mut dyn SlotIdentityRepo,
-    vms: &[JsValue],
-    gemini_envs: &[JsValue],
-    now_iso: &str,
-) -> Result<Vec<(String, Vec<SlotIdentity>)>, SlotCodeError> {
-    let mut anthropic: Vec<&JsValue> = Vec::new();
-    let mut openai: Vec<&JsValue> = Vec::new();
-    for vm in vms {
-        if !vm.get("id").is_some_and(JsValue::truthy) {
-            continue;
-        }
-        match normalize_slot_provider(vm) {
-            "openai" => openai.push(vm),
-            "anthropic" => anthropic.push(vm),
-            _ => {}
-        }
-    }
-    let id_of = |v: &JsValue| str_or_empty(v.get("id"));
-    let created = |v: &JsValue| str_or_empty(v.get("created_at"));
-    let vm_key = |v: &JsValue| parse_vm_index(&id_of(v)).map_or(f64::INFINITY, |n| n as f64);
-    let cmp_vm = |a: &&JsValue, b: &&JsValue| {
-        vm_key(a)
-            .partial_cmp(&vm_key(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| created(a).cmp(&created(b)))
-            .then_with(|| id_of(a).cmp(&id_of(b)))
-    };
-    anthropic.sort_by(cmp_vm);
-    openai.sort_by(cmp_vm);
-    let mut gemini: Vec<&JsValue> = gemini_envs
-        .iter()
-        .filter(|e| e.get("id").is_some_and(JsValue::truthy))
-        .collect();
-    let gkey = |e: &JsValue| match e.get("slot") {
-        Some(v) if !v.is_null() => {
-            let n = match v {
-                JsValue::Number(n) => *n,
-                JsValue::String(s) => crate::jscompat_local::json::js_string_to_number(s),
-                _ => f64::NAN,
-            };
-            if n.is_finite() { n } else { f64::INFINITY }
-        }
-        _ => f64::INFINITY,
-    };
-    gemini.sort_by(|a, b| {
-        gkey(a)
-            .partial_cmp(&gkey(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| created(a).cmp(&created(b)))
-            .then_with(|| id_of(a).cmp(&id_of(b)))
-    });
-    let mut out = Vec::new();
-    for (provider, items) in [
-        ("anthropic", anthropic),
-        ("openai", openai),
-        ("gemini", gemini),
-    ] {
-        let args = |item: &JsValue| {
-            let (email, display) = if provider == "gemini" {
-                let email = clean_value(item.get("email"))
-                    .or_else(|| clean_value(item.get("account").and_then(|a| a.get("email"))))
-                    .or_else(|| {
-                        clean_value(item.get("account").and_then(|a| a.get("principal_email")))
-                    })
-                    .or_else(|| {
-                        clean_value(
-                            item.get("computer_profile")
-                                .and_then(|c| c.get("account"))
-                                .and_then(|a| a.get("principal_email")),
-                        )
-                    });
-                let display = clean_value(
-                    item.get("display_name")
-                        .filter(|v| v.truthy())
-                        .or_else(|| item.get("name")),
-                );
-                (email, display)
-            } else {
-                (vm_email(item), clean_value(item.get("name")))
-            };
-            EnsureSlot {
-                raw_id: Some(id_of(item)),
-                provider: provider.to_string(),
-                email,
-                display_name: display,
-                created_at: item
-                    .get("created_at")
-                    .filter(|v| v.truthy())
-                    .map(|v| v.to_js_string()),
-                ..Default::default()
-            }
-        };
-        let mut by_id: Vec<(String, SlotIdentity)> = Vec::new();
-        let (with, without): (Vec<&JsValue>, Vec<&JsValue>) = items
-            .iter()
-            .copied()
-            .partition(|i| persisted_seq(i, provider).is_some());
-        for item in with {
-            let mut a = args(item);
-            a.preferred_seq = persisted_seq(item, provider).map(|s| s as f64);
-            by_id.push((id_of(item), ensure_slot(repo, &a, now_iso)?));
-        }
-        for item in without {
-            by_id.push((id_of(item), ensure_slot(repo, &args(item), now_iso)?));
-        }
-        let rows: Vec<SlotIdentity> = items
-            .iter()
-            .filter_map(|i| {
-                by_id
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| *id == id_of(i))
-                    .map(|(_, r)| r.clone())
-            })
-            .collect();
-        out.push((provider.to_string(), rows));
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

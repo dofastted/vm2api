@@ -1179,23 +1179,6 @@ pub fn parse_gemini_package(
     }))
 }
 
-/// `spec` as Node returns it (for golden comparisons).
-pub fn spec_json(s: &GeminiPackageSpec) -> Value {
-    let mut m = Map::new();
-    m.insert("vm".into(), s.vm.clone());
-    m.insert("account".into(), s.account.clone().unwrap_or(Value::Null));
-    m.insert("proxy".into(), s.proxy.clone().unwrap_or(Value::Null));
-    m.insert(
-        "environment".into(),
-        s.environment.clone().unwrap_or(Value::Null),
-    );
-    m.insert(
-        "credential".into(),
-        s.credential.clone().unwrap_or(Value::Null),
-    );
-    Value::Object(m)
-}
-
 /// `name.length` in UTF-16 units (the import route's 80-character check).
 pub fn name_len(s: &str) -> usize {
     len16(s)

@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::credfile;
 use crate::js;
 use crate::mode::CodedError;
+use crate::refresh::SlotRef;
 use tokio::time::Instant;
 use transport::Client;
 
@@ -45,7 +46,6 @@ pub enum WorkerOp {
     Models,
     ResetStatus,
     ResetRedeem,
-    GuardProbe,
 }
 
 impl WorkerOp {
@@ -57,7 +57,6 @@ impl WorkerOp {
             WorkerOp::Models => "models",
             WorkerOp::ResetStatus => "reset-status",
             WorkerOp::ResetRedeem => "reset-redeem",
-            WorkerOp::GuardProbe => "guard-probe",
         }
     }
 
@@ -69,7 +68,6 @@ impl WorkerOp {
             "models" => WorkerOp::Models,
             "reset-status" => WorkerOp::ResetStatus,
             "reset-redeem" => WorkerOp::ResetRedeem,
-            "guard-probe" => WorkerOp::GuardProbe,
             _ => return None,
         })
     }
@@ -206,16 +204,6 @@ pub fn path_resolve(p: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// What one OAuth worker call runs against.
-#[derive(Debug, Clone)]
-pub struct WorkerTarget {
-    /// `exec.vmId` (trimmed by the builder).
-    pub vm_id: String,
-    /// `vms/<id>/cli-home`; `None` only for `guard-probe`.
-    pub home_dir: Option<PathBuf>,
-    pub egress: EgressView,
 }
 
 /// `failure(code, message)`: the transport-error answer shape.
@@ -441,21 +429,12 @@ impl WorkerExecutor {
         .map_err(|_| format!("credential publish timed out after {}ms", cap.as_millis()))?
     }
 
-    pub async fn run_read_only(
-        &self,
-        target: &WorkerTarget,
-        op: WorkerOp,
-        call: &WorkerCall,
-    ) -> Value {
-        match op {
-            WorkerOp::Refresh => {
-                return failure(
-                    "worker_op_invalid",
-                    Some("refresh goes through the refresh coordinator"),
-                );
-            }
-            WorkerOp::GuardProbe => return success(json!({"attempt_guard":true})),
-            _ => {}
+    pub async fn run_read_only(&self, target: &SlotRef, op: WorkerOp, call: &WorkerCall) -> Value {
+        if op == WorkerOp::Refresh {
+            return failure(
+                "worker_op_invalid",
+                Some("refresh goes through the refresh coordinator"),
+            );
         }
         let deadline = deadline(call.timeout_ms);
         let client = match Client::new(self, target) {
@@ -465,14 +444,10 @@ impl WorkerExecutor {
         client.query(op, call.body.as_ref(), deadline).await
     }
 
-    pub async fn probe_attempt_guard(&self) -> bool {
-        true
-    }
-
     /// The coordinator owns the detached task, slot serializer and host lock.
     pub(crate) async fn run_refresh_guarded(
         &self,
-        target: &WorkerTarget,
+        target: &SlotRef,
         force: bool,
         timeout_ms: Option<u64>,
     ) -> Value {
@@ -506,9 +481,8 @@ impl WorkerExecutor {
             failed
         };
         let (mut response, telemetry_error) = tokio::join!(run, report);
-        if response["ok"] == true
-            && let Some(home) = target.home_dir.as_deref()
-        {
+        if response["ok"] == true {
+            let home = &target.home_dir;
             let refreshed = response["body"]["refreshed"] == true;
             if let Err(e) = credfile::seal_worker_credential_file(home) {
                 response = failure(

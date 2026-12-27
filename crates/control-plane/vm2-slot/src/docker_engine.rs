@@ -462,19 +462,6 @@ pub struct Hijacked<IO> {
     pub leftover: Vec<u8>,
 }
 
-impl<IO: AsyncRead + Unpin> Hijacked<IO> {
-    /// Next bytes of the stream (`Ok(empty)` = end).
-    pub async fn read_chunk(&mut self) -> io::Result<Vec<u8>> {
-        if !self.leftover.is_empty() {
-            return Ok(std::mem::take(&mut self.leftover));
-        }
-        let mut chunk = vec![0u8; 16 * 1024];
-        let n = self.io.read(&mut chunk).await?;
-        chunk.truncate(n);
-        Ok(chunk)
-    }
-}
-
 /// `encodeURIComponent` (path segments and query values).
 pub fn encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

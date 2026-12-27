@@ -1145,6 +1145,7 @@ async fn handle_alpha_search_inner(
         true,
         action_deadline,
         format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {

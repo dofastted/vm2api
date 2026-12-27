@@ -46,6 +46,8 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
     pub(super) panel_diagnostics: bool,
     pub(super) pinned_node_key: Option<&'a NodeKey>,
+    /// The model is switched off for Google accounts; only API endpoints may serve it.
+    pub(super) exclude_gemini_accounts: bool,
     pub(super) codex_slot_pin: Option<&'a NodeKey>,
     pub(super) codex_response_node: Option<&'a NodeKey>,
     pub(super) sched_model: &'a str,
@@ -921,6 +923,17 @@ impl FailoverRunner {
             } else {
                 None
             },
+            thinking_signature_replace_override: if acquired.prompt_policy.mode
+                == scheduler_proto::SystemPromptMode::ZeroInject
+            {
+                match acquired.prompt_policy.thinking_signature_replace_mode {
+                    scheduler_proto::ThinkingSignatureReplaceMode::On => Some(true),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Off => Some(false),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Inherit => None,
+                }
+            } else {
+                None
+            },
         };
         AssembledAttemptSlotContext {
             sticky_switched,
@@ -1121,6 +1134,13 @@ impl FailoverRunner {
         for nk in &model_gated_node_keys {
             if acq.pinned_node_key != Some(nk) && !excluded.contains(nk) {
                 excluded.push(nk.clone());
+            }
+        }
+        if acq.exclude_gemini_accounts {
+            for n in &self.engine().config_snapshot().raw.nodes {
+                if n.node_type == NodeType::GeminiEnv && !excluded.contains(&n.node_key) {
+                    excluded.push(n.node_key.clone());
+                }
             }
         }
         // Google AI Plan / dual-transport candidate filtering:

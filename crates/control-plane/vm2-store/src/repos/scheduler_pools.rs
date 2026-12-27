@@ -30,6 +30,7 @@ pub const DEFAULT_CLIENT_SYSTEM_POLICY: &str = "prepend_pool";
 pub const DEFAULT_JEV_PROFILE: &str = "inherit_global";
 pub const DEFAULT_POOL_ROLE: &str = "standard";
 pub const DEFAULT_PROMPT_MASK_MODE: &str = "inherit";
+pub const DEFAULT_THINKING_SIGNATURE_REPLACE_MODE: &str = "inherit";
 
 /// `normalizePromptMaskMode` (`on` | `off` | `inherit`, default `inherit`).
 pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
@@ -40,6 +41,18 @@ pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
     match s.as_str() {
         "on" | "off" | "inherit" => s,
         _ => DEFAULT_PROMPT_MASK_MODE.to_string(),
+    }
+}
+
+/// Normalize pool-level zero-inject thinking signature replacement mode (`on` | `off` | `inherit`).
+pub fn normalize_thinking_signature_replace_mode(raw: Option<&Value>) -> String {
+    let s = match raw {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => js_trim(&to_js_string(v)).to_lowercase(),
+    };
+    match s.as_str() {
+        "on" | "off" | "inherit" => s,
+        _ => DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string(),
     }
 }
 
@@ -274,6 +287,7 @@ pub struct SchedulerPool {
     pub allowed_models: Vec<Value>,
     pub allowed_models_json: String,
     pub prompt_mask_mode: String,
+    pub thinking_signature_replace_mode: String,
     pub claude_client_policy: Option<String>,
     pub reject_foreign_session: Option<String>,
     pub config_version: i64,
@@ -299,6 +313,12 @@ impl SchedulerPool {
             .flatten();
         let prompt_mask_mode =
             normalize_prompt_mask_mode(prompt_mask_raw.map(Value::String).as_ref());
+        let thinking_sig_raw: Option<String> = r
+            .try_get::<_, Option<String>>("thinking_signature_replace_mode")
+            .ok()
+            .flatten();
+        let thinking_signature_replace_mode =
+            normalize_thinking_signature_replace_mode(thinking_sig_raw.map(Value::String).as_ref());
         let claude_client_policy: Option<String> = r
             .try_get::<_, Option<String>>("claude_client_policy")
             .ok()
@@ -342,6 +362,7 @@ impl SchedulerPool {
             allowed_models: parse_json_array(Some(&allowed_models_json)),
             allowed_models_json,
             prompt_mask_mode,
+            thinking_signature_replace_mode,
             claude_client_policy,
             reject_foreign_session: r.try_get("reject_foreign_session").unwrap_or(None),
             config_version: if cv == 0 { 1 } else { cv },
@@ -568,30 +589,6 @@ fn nonempty(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
 }
 
-/// Sticky-binding upsert entry (`upsertStickyBinding`).
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct StickyEntry {
-    pub scope_kind: String,
-    pub pool_id: String,
-    pub model_family: String,
-    pub identity_id: String,
-    pub node_type: String,
-    pub node_id: String,
-    #[serde(default)]
-    pub machine_id: Option<String>,
-    #[serde(default, deserialize_with = "crate::loose::opt_bool")]
-    pub stood_in: Option<bool>,
-    #[serde(default)]
-    pub bound_at_ms: Option<i64>,
-    #[serde(default)]
-    pub last_seen_ms: Option<i64>,
-    pub expires_at_ms: i64,
-    #[serde(default)]
-    pub hits: Option<i64>,
-    #[serde(default)]
-    pub generation: Option<i64>,
-}
-
 /// Result of [`SchedulerPoolsRepo::bootstrap`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapReport {
@@ -806,25 +803,6 @@ impl SchedulerPoolsRepo {
         Self::get_on(&**c, id).await
     }
 
-    pub async fn get_by_slug(&self, slug: &str) -> Result<Option<SchedulerPool>> {
-        let c = self.store.db().hot().await?;
-        let Some(row) = c
-            .query_opt(
-                "SELECT * FROM scheduler_pools WHERE LOWER(slug) = LOWER($1)",
-                &[&slug],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let id: String = row.get("id");
-        let members = c.query(MEMBERS_BY_POOL, &[&id]).await?;
-        Ok(Some(SchedulerPool::from_row(
-            &row,
-            members.iter().map(PoolMember::from_row).collect(),
-        )))
-    }
-
     /// `insert(input)` (loose JS input object).
     pub async fn insert(
         &self,
@@ -854,6 +832,12 @@ impl SchedulerPoolsRepo {
         } else {
             normalize_prompt_mask_mode(js.get("prompt_mask_mode"))
         };
+        let thinking_signature_replace_mode =
+            if is_prompt_locked_provider(&provider_scope) || mode != "zero_inject" {
+                DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string()
+            } else {
+                normalize_thinking_signature_replace_mode(js.get("thinking_signature_replace_mode"))
+            };
         let claude_client_policy = normalize_claude_client_policy(js.get("claude_client_policy"))?;
         let flag = |k: &str, d: bool| -> i32 { js.nn(k).map(truthy).unwrap_or(d) as i32 };
         let num = |k: &str, d: f64| -> f64 { js.nn(k).map(to_number).unwrap_or(d) };
@@ -917,6 +901,7 @@ impl SchedulerPoolsRepo {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             ),
+            Box::new(thinking_signature_replace_mode),
         ];
         let sql = "INSERT INTO scheduler_pools (id, slug, name, description, enabled, exclusive_members, provider_scope, \
              plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback, intra_tier_strategy, \
@@ -924,9 +909,10 @@ impl SchedulerPoolsRepo {
              machine_ttl_seconds, session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms, \
              session_overflow_policy, unbound_idle_first_window_seconds, system_prompt_mode, system_prompt_preset, \
              system_prompt_text, client_system_policy, jev_profile, required_runtime_capabilities_json, \
-             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, reject_foreign_session) \
+             allowed_models_json, prompt_mask_mode, claude_client_policy, config_version, created_at, updated_at, \
+             reject_foreign_session, thinking_signature_replace_mode) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, \
-             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)";
+             $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38)";
         {
             let c = self.store.db().write().await?;
             c.execute(sql, &refs(&params))
@@ -1012,6 +998,16 @@ impl SchedulerPoolsRepo {
         } else {
             normalize_prompt_mask_mode(Some(&Value::String(ex.prompt_mask_mode.clone())))
         };
+        let thinking_signature_replace_mode =
+            if is_prompt_locked_provider(&provider_scope) || mode != "zero_inject" {
+                DEFAULT_THINKING_SIGNATURE_REPLACE_MODE.to_string()
+            } else if p.defined("thinking_signature_replace_mode") {
+                normalize_thinking_signature_replace_mode(p.get("thinking_signature_replace_mode"))
+            } else {
+                normalize_thinking_signature_replace_mode(Some(&Value::String(
+                    ex.thinking_signature_replace_mode.clone(),
+                )))
+            };
         let claude_client_policy = if p.defined("claude_client_policy") {
             normalize_claude_client_policy(p.get("claude_client_policy"))?
         } else {
@@ -1083,6 +1079,7 @@ impl SchedulerPoolsRepo {
             } else {
                 ex.reject_foreign_session.clone()
             }),
+            Box::new(thinking_signature_replace_mode),
         ];
         let sql = "UPDATE scheduler_pools SET slug = $1, name = $2, description = $3, enabled = $4, \
              exclusive_members = $5, provider_scope = $6, plan_tags_json = $7, pool_role = $8, sort_order = $9, \
@@ -1093,7 +1090,8 @@ impl SchedulerPoolsRepo {
              unbound_idle_first_window_seconds = $23, system_prompt_mode = $24, system_prompt_preset = $25, \
              system_prompt_text = $26, client_system_policy = $27, jev_profile = $28, \
              required_runtime_capabilities_json = $29, allowed_models_json = $30, prompt_mask_mode = $31, \
-             claude_client_policy = $32, reject_foreign_session = $35, config_version = config_version + 1, updated_at = $33 \
+             claude_client_policy = $32, reject_foreign_session = $35, thinking_signature_replace_mode = $36, \
+             config_version = config_version + 1, updated_at = $33 \
              WHERE id = $34";
         tx.execute(sql, &refs(&params))
             .await
@@ -1215,18 +1213,6 @@ impl SchedulerPoolsRepo {
         Ok(committed(out, POOL_TABLES))
     }
 
-    /// `removeNode(nodeType, nodeId)`: drop a node from every pool.
-    pub async fn remove_node(&self, node_type: &str, node_id: &str) -> Result<Committed<u64>> {
-        let c = self.store.db().write().await?;
-        let n = c
-            .execute(
-                "DELETE FROM scheduler_pool_members WHERE node_type = $1 AND node_id = $2",
-                &[&node_type, &node_id],
-            )
-            .await?;
-        Ok(committed_if(n, n > 0, &["scheduler_pool_members"]))
-    }
-
     // ------------------------------------------------------------------ key bindings
 
     async fn bindings(&self, sql: &str, arg: Option<&str>) -> Result<Vec<KeyPoolBinding>> {
@@ -1236,14 +1222,6 @@ impl SchedulerPoolsRepo {
             None => c.query(sql, &[]).await?,
         };
         Ok(rows.iter().map(KeyPoolBinding::from_row).collect())
-    }
-
-    pub async fn list_bindings_by_pool(&self, pool_id: &str) -> Result<Vec<KeyPoolBinding>> {
-        self.bindings(
-            "SELECT * FROM api_key_pool_bindings WHERE pool_id = $1 ORDER BY is_default DESC, api_key_id",
-            Some(pool_id),
-        )
-        .await
     }
 
     pub async fn list_bindings_by_key(&self, api_key_id: &str) -> Result<Vec<KeyPoolBinding>> {
@@ -1474,62 +1452,6 @@ impl SchedulerPoolsRepo {
         tx.commit().await?;
         Ok(committed(
             rows.iter().map(KeyPoolBinding::from_row).collect(),
-            &["api_key_pool_bindings", "api_keys"],
-        ))
-    }
-
-    /// `setKeyBindings(apiKeyId, poolIds, { defaultPoolId, bindingMode })`.
-    pub async fn set_key_bindings(
-        &self,
-        api_key_id: &str,
-        pool_ids: &[String],
-        default_pool_id: Option<&str>,
-        binding_mode: Option<&str>,
-    ) -> Result<Committed<Vec<KeyPoolBinding>>> {
-        let mut unique: Vec<String> = Vec::new();
-        for p in pool_ids {
-            let t = js_trim(p).to_string();
-            if !t.is_empty() && !unique.contains(&t) {
-                unique.push(t);
-            }
-        }
-        let resolved: Option<String> = match default_pool_id.filter(|d| !d.is_empty()) {
-            Some(d) if unique.iter().any(|u| u == d) => Some(d.to_string()),
-            _ => unique.first().cloned(),
-        };
-        let now = self.store.now_iso();
-        {
-            let mut conn = self.store.db().write().await?;
-            let tx = conn.transaction().await?;
-            self.store
-                .api_keys()
-                .acquire_pool_ref_advisory_locks_in_tx(&tx, &unique)
-                .await?;
-            lock_standard_key(&tx, api_key_id).await?;
-            if tx.query_opt("SELECT 1 FROM api_keys k WHERE id=$1 AND to_jsonb(k)->>'access_mode' IS NOT NULL", &[&api_key_id]).await?.is_some() {
-                return Err(StoreError::rejected("key_config_conflict", "请刷新后按新范围修改分组池"));
-            }
-            replace_bindings(&tx, api_key_id, &unique, resolved.as_deref(), &now).await?;
-            match binding_mode {
-                Some(mode) => {
-                    tx.execute(
-                        "UPDATE api_keys SET default_pool_id = $1, pool_binding_mode = $2 WHERE id = $3",
-                        &[&resolved, &mode, &api_key_id],
-                    )
-                    .await?
-                }
-                None => {
-                    tx.execute(
-                        "UPDATE api_keys SET default_pool_id = $1 WHERE id = $2",
-                        &[&resolved, &api_key_id],
-                    )
-                    .await?
-                }
-            };
-            tx.commit().await?;
-        }
-        Ok(committed(
-            self.list_bindings_by_key(api_key_id).await?,
             &["api_key_pool_bindings", "api_keys"],
         ))
     }
@@ -1921,31 +1843,6 @@ impl SchedulerPoolsRepo {
 
     // ------------------------------------------------------------------ sticky bindings
 
-    /// `resetMachineStickyForPool(poolId, { nodeType, nodeId })`.
-    pub async fn reset_machine_sticky_for_pool(
-        &self,
-        pool_id: &str,
-        node: Option<(&str, &str)>,
-    ) -> Result<u64> {
-        let c = self.store.db().write().await?;
-        Ok(match node.filter(|(t, i)| !t.is_empty() && !i.is_empty()) {
-            Some((t, i)) => {
-                c.execute(
-                    "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1 AND node_type = $2 AND node_id = $3",
-                    &[&pool_id, &t, &i],
-                )
-                .await?
-            }
-            None => {
-                c.execute(
-                    "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = $1",
-                    &[&pool_id],
-                )
-                .await?
-            }
-        })
-    }
-
     fn sticky_clauses(f: &StickyFilter, params: &mut Vec<String>, with_node: bool) -> Vec<String> {
         let mut clauses = Vec::new();
         let add = |params: &mut Vec<String>, v: &str| {
@@ -2042,105 +1939,32 @@ impl SchedulerPoolsRepo {
             .collect())
     }
 
-    /// `deleteStickyBindings(filter)` / `deleteStickyBindingsPgAsync` (a filter is required unless
-    /// `allowAll`).
-    pub async fn delete_sticky_bindings(&self, f: &StickyFilter) -> Result<u64> {
-        let mut text = Vec::new();
-        let clauses = Self::sticky_clauses(f, &mut text, true);
-        if clauses.is_empty() && !f.allow_all {
-            return Err(StoreError::rejected(
-                "sticky_filter_required",
-                "删除粘性绑定至少需要一个过滤条件",
-            ));
-        }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-        let params: Params = text.into_iter().map(|t| Box::new(t) as _).collect();
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            &format!("DELETE FROM scheduler_sticky_bindings {where_sql}"),
-            &refs(&params),
-        )
-        .await?)
-    }
-
-    /// `upsertStickyBinding(entry)`.
-    pub async fn upsert_sticky_binding(&self, e: &StickyEntry) -> Result<()> {
-        let now = self.store.now_ms();
-        let c = self.store.db().write().await?;
-        c.execute(
-            "INSERT INTO scheduler_sticky_bindings (scope_kind, pool_id, model_family, identity_id, node_type, node_id, \
-             machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET \
-             node_type = excluded.node_type, node_id = excluded.node_id, \
-             machine_id = COALESCE(excluded.machine_id, scheduler_sticky_bindings.machine_id), \
-             stood_in = excluded.stood_in, bound_at_ms = excluded.bound_at_ms, last_seen_ms = excluded.last_seen_ms, \
-             expires_at_ms = excluded.expires_at_ms, hits = excluded.hits, generation = excluded.generation",
-            &[
-                &e.scope_kind,
-                &e.pool_id,
-                &e.model_family,
-                &e.identity_id,
-                &e.node_type,
-                &e.node_id,
-                &e.machine_id,
-                &(e.stood_in.unwrap_or(false) as i32),
-                &e.bound_at_ms.unwrap_or(now),
-                &e.last_seen_ms.unwrap_or(now),
-                &e.expires_at_ms,
-                &e.hits.unwrap_or(0),
-                &e.generation.unwrap_or(1),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// `listLiveStickyBindings(nowMs)` (ordered) .
-    pub async fn list_live_sticky_bindings(
-        &self,
-        now_ms: Option<i64>,
-    ) -> Result<Vec<StickyBinding>> {
-        let now = now_ms.unwrap_or_else(|| self.store.now_ms());
-        let c = self.store.db().heavy().await?;
-        let rows = c
-            .query(
-                "SELECT * FROM scheduler_sticky_bindings WHERE expires_at_ms > $1 ORDER BY scope_kind, pool_id, model_family, identity_id",
-                &[&now],
-            )
-            .await?;
-        Ok(rows.iter().map(StickyBinding::from_row).collect())
-    }
-
-    pub async fn delete_sticky_binding(
-        &self,
-        scope_kind: &str,
-        pool_id: &str,
-        model_family: &str,
-        identity_id: &str,
-    ) -> Result<bool> {
-        let c = self.store.db().write().await?;
-        Ok(c
-            .execute(
-                "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4",
-                &[&scope_kind, &pool_id, &model_family, &identity_id],
-            )
-            .await?
-            > 0)
-    }
-
     pub async fn purge_expired_sticky_bindings(&self, now_ms: Option<i64>) -> Result<u64> {
+        const BATCH: i64 = 512;
+        const MAX_BATCHES: usize = 32;
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= $1",
-            &[&now],
-        )
-        .await?)
+        let mut total = 0;
+        // Commit each batch separately. Skip renewals and competing cleaners, and use
+        // the locked rows' ctids only within the statement that selected them.
+        for _ in 0..MAX_BATCHES {
+            let deleted = c
+                .execute(
+                    "DELETE FROM scheduler_sticky_bindings
+                     WHERE ctid = ANY (ARRAY(
+                         SELECT ctid FROM scheduler_sticky_bindings
+                         WHERE expires_at_ms <= $1
+                         ORDER BY expires_at_ms LIMIT $2 FOR UPDATE SKIP LOCKED
+                     ))",
+                    &[&now, &BATCH],
+                )
+                .await?;
+            total += deleted;
+            if deleted < BATCH as u64 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     // ------------------------------------------------------------------ node penalties
@@ -2215,16 +2039,6 @@ impl SchedulerPoolsRepo {
         Ok(deleted)
     }
 
-    pub async fn purge_expired_node_penalties(&self, now_ms: Option<i64>) -> Result<u64> {
-        let now = now_ms.unwrap_or_else(|| self.store.now_ms());
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_node_penalties WHERE COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms) <= $1",
-            &[&now],
-        )
-        .await?)
-    }
-
     // ------------------------------------------------------------------ credential health states (PG 034)
 
     /// `listCredentialHealthStatesPgAsync(pgPool, nowMs)` (PG 034).
@@ -2245,17 +2059,6 @@ impl SchedulerPoolsRepo {
             )
             .await?;
         Ok(rows.iter().map(CredentialHealthState::from_row).collect())
-    }
-
-    /// Purge expired capacity rows in PG 034 `scheduler_credential_health_states`.
-    pub async fn purge_expired_credential_health_states(&self, now_ms: Option<i64>) -> Result<u64> {
-        let now = now_ms.unwrap_or_else(|| self.store.now_ms());
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM scheduler_credential_health_states WHERE source <> 'model_test' AND axis = 'capacity' AND until_ms <= $1",
-            &[&now],
-        )
-        .await?)
     }
 
     // ------------------------------------------------------------------ bootstrap

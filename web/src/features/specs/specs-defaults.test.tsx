@@ -35,7 +35,7 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
       kernel: 'debian-12',
       region: 'us-west',
       locale: 'zh_CN.UTF-8',
-      computerOs: 'windows',
+      computerOs: 'linux',
       cragOsSelected: false,
       cragOsDisabledReason: null,
     })
@@ -65,7 +65,7 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
       kernel: 'ubuntu-24.04',
       region: 'ap-east',
       locale: 'ja_JP.UTF-8',
-      computerOs: 'macos',
+      computerOs: 'linux',
       cragOsSelected: false,
     })
   })
@@ -85,7 +85,6 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
         kernelOverride: 'fedora-41',
         regionOverride: 'us-east',
         localeOverride: 'zh_CN.UTF-8',
-        computerOsOverride: 'auto',
         cragDisabledReason: null,
       })
     ).toMatchObject({
@@ -94,7 +93,7 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
       kernel: 'fedora-41',
       region: 'us-east',
       locale: 'zh_CN.UTF-8',
-      computerOs: 'auto',
+      computerOs: 'linux',
     })
   })
 })
@@ -131,8 +130,8 @@ describe('SpecsPage slot defaults UI', () => {
     expect(html).toContain('Claude · CRAG')
     expect(html).toContain('默认形态')
     expect(html).toContain('默认系统与环境')
-    expect(html).toContain('Debian 12 · macOS (Apple 真机) · 美西 · zh_CN')
-    expect(html).toContain('模拟计算机')
+    expect(html).toContain('Debian 12 · 美西 · zh_CN')
+    expect(html).not.toContain('模拟计算机系统')
     expect(html).toContain('新建 / 导入默认预选')
     expect(html).toContain('中文 (zh_CN)')
     expect(html).toContain('1 GB')

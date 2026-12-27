@@ -105,8 +105,6 @@ const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_db_id",
     "computer_spec_id",
     "node_id",
-    "machine_profile_mode",
-    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -832,6 +830,7 @@ fn project_proxy_pool(raw: &Value) -> Value {
     if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
         cfg.remove("dns_primary");
         cfg.remove("dns_disable_svcb_https");
+        cfg.remove("degraded_pool_ids");
         out.insert("config".into(), Value::Object(cfg));
     }
     Value::Object(out)
@@ -3727,7 +3726,19 @@ impl IntegrationRuntime {
                     let next_val = match sanitizer {
                         None => parsed,
                         Some(BodySanitizer::VmCreate) => {
-                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                            let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
+                            if let Some(obj) = picked.as_object_mut() {
+                                if let Some(coerced) = obj
+                                    .get("computer_os")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| {
+                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                    })
+                                {
+                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                }
+                            }
+                            picked
                         }
                         Some(BodySanitizer::VmPatch) => {
                             pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)
@@ -4622,6 +4633,18 @@ pub(super) mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+    }
+
+    #[test]
+    fn proxy_pool_projection_hides_the_degraded_pool_list() {
+        let out = project_proxy_pool(&json!({
+            "proxies": [{ "id": "px-a" }],
+            "config": { "bind_limit": 5, "degraded_pool_ids": ["px-a"] }
+        }));
+        assert_eq!(
+            out,
+            json!({ "proxies": [{ "id": "px-a" }], "config": { "bind_limit": 5 } })
+        );
     }
 
     #[test]

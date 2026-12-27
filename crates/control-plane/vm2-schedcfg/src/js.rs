@@ -115,11 +115,3 @@ pub fn spread(v: Js<'_>) -> Map<String, Value> {
         _ => Map::new(),
     }
 }
-
-/// `typeof v === 'object' && v` (arrays included) as the object, else `None`.
-pub fn object_of(v: Js<'_>) -> Option<&Map<String, Value>> {
-    match v {
-        Some(Value::Object(m)) => Some(m),
-        _ => None,
-    }
-}

@@ -2,6 +2,7 @@ use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
 use crate::db::StoreDatabase;
+use crate::endpoint_proxy::{KeyEgress, ProxyDirectory};
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
@@ -112,6 +113,8 @@ struct RuntimeViewInner {
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
     /// Risk scope views by node key, replaced whole by every topology sync.
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
+    /// Probed models of the Google accounts by node key, replaced whole by a topology sync.
+    gemini_models: ArcSwap<HashMap<String, Arc<Vec<String>>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -193,6 +196,7 @@ impl RuntimeViewStore {
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
             scope_accounts: ArcSwap::default(),
+            gemini_models: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -271,11 +275,20 @@ impl RuntimeViewStore {
                             notified.await;
                             continue;
                         }
-                        if do_ep {
-                            let _ = s.refresh_api_endpoints_from_db().await;
-                        }
+                        let ep_failed = do_ep
+                            && match s.refresh_api_endpoints_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "api endpoint refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
                         if do_vm {
                             let _ = s.refresh_vm_runtime_states_from_db().await;
+                        }
+                        if ep_failed {
+                            drop(s);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                 });
@@ -393,7 +406,18 @@ impl RuntimeViewStore {
     }
 
     /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
+    /// On error the last view stays and the refresh worker tries again: a proxy that was edited or
+    /// deleted must not stay in use until some later write.
     pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_api_endpoints().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_ep.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
+    }
+
+    async fn reload_api_endpoints(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.api_endpoints.len());
         };
@@ -540,6 +564,11 @@ impl RuntimeViewStore {
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));
     }
+
+    /// Publish the probed models of every Google account, keyed by node key.
+    pub fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.inner.gemini_models.store(Arc::new(models));
+    }
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
@@ -608,6 +637,10 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
         self.inner.scope_accounts.load().get(node_key).cloned()
+    }
+
+    fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+        self.inner.gemini_models.load().get(node_key).cloned()
     }
 }
 
@@ -1036,15 +1069,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        obj.get("codex")
-            .and_then(|c| c.get("plan_type"))
-            .or_else(|| obj.get("plan_type"))
-            .or_else(|| obj.get("chatgpt_plan_type"))
-            .or_else(|| obj.get("account_tier"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
+        // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
+        let codex = obj.get("codex");
+        [
+            codex.and_then(|c| c.get("plan_type")),
+            codex.and_then(|c| c.get("chatgpt_plan_type")),
+            obj.get("plan_type"),
+            obj.get("chatgpt_plan_type"),
+            obj.get("account_tier"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
@@ -1213,51 +1252,24 @@ pub fn parse_vm_runtime_record(
             .map(str::to_owned)
     };
 
-    // Effective slot OS family & workspace root from `computer_os` / `target_computer_os` /
-    // `machine_profile` / `fingerprint`. Matches `vm2-slot/src/kernel_config.rs` and CRAG
-    // `principal.rs:merge_dedicated_kvm_identity`: KVM CRAG slots only preserve a configured
-    // non-Linux OS (`darwin` / `win32`) when `computer_os`/`target_computer_os` or
-    // `slot_machine_profile_v1` is set AND the kernel version actually supports KVM non-Linux
-    // profiles (CRAG >= 6.0.34, crag#122). CRAG <= 6.0.33 (and unknown-version KVM CRAG slots)
-    // still lock KVM to Linux and discard stale non-Linux `work_root`.
-    let normalize_os_family = |raw: &str| -> Option<&'static str> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "linux" => Some("linux"),
-            "darwin" | "macos" | "osx" => Some("darwin"),
-            "win32" | "windows" | "win" => Some("win32"),
-            _ => None,
-        }
+    // 3-OS emulation is retired: Linux Docker/KVM Claude VMs always coerce `slot_os_family`
+    // to `"linux"` and discard any stale macOS (`/Users/...`, `/Volumes/...`, `/Applications/...`,
+    // `/Library/...`) or Windows (`C:\...`, `\\...`) `work_root` / `machine_home` persisted on
+    // legacy `vms/*.json` records (`gateway-ir` `slot_os_family` stays generic for native hosts).
+    let is_known_os_family = |raw: &str| -> bool {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "linux" | "darwin" | "macos" | "osx" | "win32" | "windows" | "win" | "auto"
+        )
     };
-    let normalize_computer_os_choice = |raw: &str| -> Option<&'static str> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some("auto"),
-            other => normalize_os_family(other),
-        }
-    };
-    let parse_semver = |raw: &str| -> Option<(u64, u64, u64)> {
-        let core = raw
-            .trim()
-            .trim_start_matches(['v', 'V'])
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("");
-        let mut parts = core.split('.');
-        let maj = parts.next()?.parse::<u64>().ok()?;
-        let min = parts.next()?.parse::<u64>().ok()?;
-        let pat = parts.next()?.parse::<u64>().ok()?;
-        parts.next().is_none().then_some((maj, min, pat))
-    };
-    let path_matches_os = |path: &str, os: &str| -> bool {
+    let path_matches_linux = |path: &str| -> bool {
         let trimmed = path.trim();
         if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
             return false;
         }
         let b = trimmed.as_bytes();
-        let is_win = (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
-            || trimmed.starts_with(r"\\");
+        let is_win =
+            (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || trimmed.contains('\\');
         let is_mac_users = trimmed.eq_ignore_ascii_case("/users")
             || trimmed
                 .get(..7)
@@ -1266,87 +1278,22 @@ pub fn parse_vm_runtime_record(
             || trimmed.starts_with("/Volumes/")
             || trimmed.starts_with("/Applications/")
             || trimmed.starts_with("/Library/");
-        let is_linux_home = trimmed == "/home"
-            || trimmed.starts_with("/home/")
-            || trimmed == "/root"
-            || trimmed.starts_with("/root/");
-        match os {
-            "win32" => is_win,
-            "darwin" => trimmed.starts_with('/') && !is_linux_home,
-            _ => trimmed.starts_with('/') && !is_mac,
-        }
+        trimmed.starts_with('/') && !is_win && !is_mac
     };
-    let concrete_computer_os = obj
-        .get("target_computer_os")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_os_family)
-        .or_else(|| {
-            obj.get("computer_os")
-                .and_then(|v| v.as_str())
-                .and_then(normalize_os_family)
-        });
-    let chose_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
+    let has_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
         obj.get(*k)
             .and_then(|v| v.as_str())
-            .and_then(normalize_computer_os_choice)
-            .is_some()
+            .is_some_and(is_known_os_family)
     });
-    let has_slot_machine_profile_cap = kernel_capabilities
-        .iter()
-        .any(|c| c.as_str() == "slot_machine_profile_v1");
-    let detected_kernel_semver = [
-        obj.get("workerStatus"),
-        obj.get("worker_status"),
-        obj.get("runtime"),
-        obj.get("kernel_installation"),
-        obj.get("kernel_installation")
-            .and_then(|k| k.get("manifest")),
-        Some(val),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|holder| {
-        [
-            "software_version",
-            "version",
-            "crag_version",
-            "kernel_version",
-            "release_version",
-        ]
-        .iter()
-        .find_map(|k| {
-            holder
-                .get(*k)
-                .and_then(|v| v.as_str())
-                .and_then(parse_semver)
-        })
-    });
-    let kvm_supports_non_linux_profile = if dataplane.eq_ignore_ascii_case("crag") {
-        (chose_computer_os || has_slot_machine_profile_cap)
-            && detected_kernel_semver.is_some_and(|v| v >= (6, 0, 34))
-    } else {
-        chose_computer_os
-            || has_slot_machine_profile_cap
-            || detected_kernel_semver.is_some_and(|v| v >= (5, 0, 2))
-    };
-    let raw_os_family = obj
+    let has_raw_os_family = obj
         .get("machine_profile")
         .and_then(|m| m.get("os_family"))
         .or_else(|| obj.get("fingerprint").and_then(|f| f.get("os_family")))
         .or_else(|| obj.get("os_family"))
         .and_then(|v| v.as_str())
-        .and_then(normalize_os_family);
-    let effective_os = if is_kvm {
-        if kvm_supports_non_linux_profile {
-            concrete_computer_os.or(raw_os_family).unwrap_or("linux")
-        } else {
-            "linux"
-        }
-    } else {
-        concrete_computer_os.or(raw_os_family).unwrap_or("linux")
-    };
-    let slot_os_family = if is_kvm || concrete_computer_os.is_some() || raw_os_family.is_some() {
-        Some(CompactString::const_new(effective_os))
+        .is_some_and(is_known_os_family);
+    let slot_os_family = if is_kvm || has_computer_os || has_raw_os_family {
+        Some(CompactString::const_new("linux"))
     } else {
         None
     };
@@ -1364,33 +1311,18 @@ pub fn parse_vm_runtime_record(
         .or_else(|| mp_str("work_root"))
         .map(str::to_owned)
         .or_else(|| {
-            mp_str("machine_home").map(|home| match effective_os {
-                "win32" => format!(r"{}\work", home.trim_end_matches(['\\', '/'])),
-                _ => format!("{}/work", home.trim_end_matches(['\\', '/'])),
-            })
+            mp_str("machine_home")
+                .map(|home| format!("{}/work", home.trim_end_matches(['\\', '/'])))
         })
-        .or_else(|| {
-            mp_str("username").map(|user| match effective_os {
-                "darwin" => format!("/Users/{user}/work"),
-                "win32" => format!(r"C:\Users\{user}\work"),
-                _ => format!("/home/{user}/work"),
-            })
-        });
+        .or_else(|| mp_str("username").map(|user| format!("/home/{user}/work")));
     let slot_work_root = candidate_work_root
-        .filter(|root| path_matches_os(root, effective_os))
+        .filter(|root| path_matches_linux(root))
         .or_else(|| {
-            // If KVM had a stale `work_root` from another OS, derive a clean root matching `effective_os`.
-            if is_kvm {
-                mp_str("username")
-                    .map(|user| match effective_os {
-                        "darwin" => format!("/Users/{user}/work"),
-                        "win32" => format!(r"C:\Users\{user}\work"),
-                        _ => format!("/home/{user}/work"),
-                    })
-                    .filter(|root| path_matches_os(root, effective_os))
-            } else {
-                None
-            }
+            // If a legacy Docker/KVM record carried a stale macOS/Windows `work_root`,
+            // discard it and derive a clean Linux root when `username` is present.
+            mp_str("username")
+                .map(|user| format!("/home/{user}/work"))
+                .filter(|root| path_matches_linux(root))
         });
     // Actual Linux guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
     // distinct from `machine_profile`'s independently generated `persona_username`.
@@ -1758,8 +1690,17 @@ fn synthesize_vm_record_from_overlay(
 }
 
 async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    if let Ok(rows) = client
+    try_pg_table_columns(client, table)
+        .await
+        .unwrap_or_default()
+}
+
+/// Keeps "the lookup failed" apart from "an older schema without the column".
+async fn try_pg_table_columns(
+    client: &deadpool_postgres::Object,
+    table: &str,
+) -> Result<HashSet<String>, StoreError> {
+    let rows = client
         .query(
             "SELECT column_name
              FROM information_schema.columns
@@ -1767,14 +1708,8 @@ async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> Ha
             &[&table],
         )
         .await
-    {
-        for r in rows {
-            if let Ok(name) = r.try_get::<_, String>(0) {
-                cols.insert(name);
-            }
-        }
-    }
-    cols
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    Ok(rows.iter().filter_map(|r| r.try_get(0).ok()).collect())
 }
 
 async fn load_vm_db_overlays_pg(
@@ -1929,10 +1864,11 @@ fn select_legacy_endpoint_key(
     disable_cooling: bool,
     now_ms: u64,
 ) -> (String, Option<String>) {
+    let usable = |k: &&ApiEndpointKeyRecord| !k.disabled && k.proxy_unavailable.is_none();
     let ready = entries.iter().find(|k| {
-        !k.disabled && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
+        usable(k) && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
     });
-    let chosen = ready.or_else(|| entries.iter().find(|k| !k.disabled));
+    let chosen = ready.or_else(|| entries.iter().find(usable));
     chosen
         .map(|k| (k.api_key.clone(), k.proxy_url.clone()))
         .unwrap_or_default()
@@ -1976,7 +1912,7 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
 
-    let ep_cols = pg_table_columns(&client, "api_endpoints").await;
+    let ep_cols = try_pg_table_columns(&client, "api_endpoints").await?;
     if ep_cols.is_empty() {
         return Ok(Vec::new());
     }
@@ -2006,14 +1942,19 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
 
-    let key_cols = pg_table_columns(&client, "api_endpoint_keys").await;
+    let key_cols = try_pg_table_columns(&client, "api_endpoint_keys").await?;
     let cd_sel = if key_cols.contains("cooldown_until") {
         "cooldown_until"
     } else {
         "NULL::text"
     };
+    let pid_sel = if key_cols.contains("proxy_id") {
+        "COALESCE(proxy_id, '')"
+    } else {
+        "''::text"
+    };
     let key_sql = format!(
-        "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
+        "SELECT id, endpoint_id, api_key, COALESCE(proxy_url, ''), {cd_sel}, {pid_sel}
          FROM api_endpoint_keys
          WHERE COALESCE(disabled, 0) = 0
          ORDER BY created_at, id"
@@ -2021,14 +1962,23 @@ async fn load_api_endpoints_pg(
     let key_rows = if key_cols.is_empty() {
         Vec::new()
     } else {
-        client.query(&key_sql, &[]).await.unwrap_or_default()
+        client
+            .query(&key_sql, &[])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
     };
+    let proxies =
+        ProxyDirectory::load_with(&client, key_rows.iter().map(|r| r.get::<_, &str>(5))).await?;
     let mut keys_by_ep: BTreeMap<String, Vec<ApiEndpointKeyRecord>> = BTreeMap::new();
     for r in key_rows {
         let id: String = r.get(0);
         let ep_id: String = r.get(1);
         let api_key: String = r.get(2);
-        let proxy_url: Option<String> = r.get(3);
+        let (proxy_url, proxy_unavailable) = match proxies.egress(r.get(5), r.get(3)) {
+            KeyEgress::Direct => (None, None),
+            KeyEgress::Proxy(url) => (Some(url), None),
+            KeyEgress::Unavailable(why) => (None, Some(why)),
+        };
         let cooldown_raw: Option<String> = r.get(4);
         let cooldown_until_ms = cooldown_raw.as_deref().and_then(parse_timestamp_str);
         keys_by_ep
@@ -2037,9 +1987,10 @@ async fn load_api_endpoints_pg(
             .push(ApiEndpointKeyRecord {
                 id: CompactString::from(id),
                 api_key,
-                proxy_url: proxy_url.filter(|s| !s.is_empty()),
+                proxy_url,
                 disabled: false,
                 cooldown_until_ms,
+                proxy_unavailable,
             });
     }
 
@@ -2308,191 +2259,113 @@ mod tests {
         assert!(kvm_stale.accepts_caller_cwd());
     }
 
-    /// P1-1 regression (dofastted/vm2api#4560): KVM CRAG slots only preserve a configured
-    /// macOS/Windows profile when the kernel version actually presents KVM as non-Linux
-    /// (`>= 6.0.34`, crag#122). CRAG `<= 6.0.33` (and unknown-version CRAG KVM slots) must stay
-    /// Linux-aligned even when `slot_machine_profile_v1` or `computer_os: "macos"` is present.
+    /// 3-OS retirement: legacy Docker and KVM Claude VMs on disk carrying `darwin`/`win32`
+    /// `machine_profile` or `computer_os: "macos"`/`"windows"` always coerce `slot_os_family`
+    /// to `"linux"` and discard `/Users/...` and `C:\...` `work_root` paths.
     #[test]
-    fn parse_vm_runtime_record_preserves_macos_kvm_profile_os_and_work_root() {
+    fn parse_vm_runtime_record_coerces_legacy_3os_docker_and_kvm_to_linux() {
         use serde_json::json;
         let root = Path::new("/tmp");
         let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
 
-        // CRAG 6.0.33 KVM with `computer_os: "macos"` + `slot_machine_profile_v1` still locks KVM
-        // to Linux (`principal.rs:499` in a942f38) -> must stay Linux-aligned.
-        let crag_6033_kvm = parse(json!({
-            "id": "vm-kvm-macos-6033",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "kernel_installation": {
-                "version": "6.0.33",
-                "capabilities": ["slot_machine_profile_v1"]
-            },
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "machine_home": "/Users/macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert!(crag_6033_kvm.is_kvm);
-        assert_eq!(crag_6033_kvm.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(
-            crag_6033_kvm.slot_work_root.as_deref(),
-            Some("/home/macdev/work")
-        );
-
-        // Unknown-version CRAG KVM with macOS profile fails safe to Linux (could be <= 6.0.33).
-        let crag_unknown_kvm = parse(json!({
-            "id": "vm-kvm-macos-unknown-ver",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "capabilities": ["slot_machine_profile_v1"],
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert_eq!(crag_unknown_kvm.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(
-            crag_unknown_kvm.slot_work_root.as_deref(),
-            Some("/home/macdev/work")
-        );
-
-        // CRAG >= 6.0.34 (crag#122) KVM with macOS profile aligns as Darwin.
-        let mac_kvm = parse(json!({
-            "id": "vm-kvm-macos-6034",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "kernel_installation": { "version": "6.0.34" },
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "machine_home": "/Users/macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert!(mac_kvm.is_kvm);
-        assert_eq!(mac_kvm.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            mac_kvm.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        let mac_kvm_cap = parse(json!({
-            "id": "vm-kvm-macos-cap-6034",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "workerStatus": { "version": "6.0.34" },
-            "capabilities": ["slot_machine_profile_v1"],
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert_eq!(mac_kvm_cap.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            mac_kvm_cap.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        let auto_target_mac = parse(json!({
-            "id": "vm-kvm-auto-macos-6035",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "auto",
-            "target_computer_os": "macos",
-            "kernel_installation": { "manifest": { "software_version": "6.0.35" } },
-            "machine_profile": {
-                "username": "macdev"
-            }
-        }));
-        assert_eq!(auto_target_mac.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            auto_target_mac.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        // Legacy KVM without computer_os or slot_machine_profile_v1 stays Linux even on 6.0.34.
-        let legacy_kvm = parse(json!({
-            "id": "vm-kvm-legacy-stale",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "kernel_installation": { "version": "6.0.34" },
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "kvmdev",
-                "work_root": "/Users/stale/work"
-            }
-        }));
-        assert_eq!(legacy_kvm.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(
-            legacy_kvm.slot_work_root.as_deref(),
-            Some("/home/kvmdev/work")
-        );
-    }
-
-    /// #4806 fixture (synthetic, de-identified): a KVM CRAG slot created as "macOS (Apple 真机)".
-    /// Only a recorded CRAG >= 6.0.34 resolves to Darwin; a missing version and a recorded
-    /// <= 6.0.33 both stay Linux (#4560 fail-safe) and are indistinguishable here. Docker and
-    /// plain Linux records are controls.
-    #[test]
-    fn parse_vm_runtime_record_kvm_macos_choice_os_depends_only_on_recorded_version() {
-        use serde_json::json;
-        let root = Path::new("/tmp");
-        let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
-        let kvm_mac = |extra: serde_json::Value| {
-            let mut v = json!({
-                "id": "vm-4806",
-                "dataplane": "crag",
-                "runtime": { "type": "kvm" },
-                "computer_os": "macos",
-                "fingerprint": { "username": "slotuser" },
-                "machine_profile": { "os_family": "darwin", "username": "slotuser" }
-            });
-            for (k, val) in extra.as_object().unwrap() {
-                v[k] = val.clone();
-            }
-            v
-        };
-
-        for (label, extra) in [
-            ("no version metadata", json!({})),
+        for (label, raw) in [
             (
-                "crag <= 6.0.33",
-                json!({ "kernel_installation": { "version": "6.0.33" } }),
+                "crag-6033-kvm-macos",
+                json!({
+                    "id": "vm-kvm-macos-6033",
+                    "dataplane": "crag",
+                    "runtime": { "type": "kvm" },
+                    "computer_os": "macos",
+                    "kernel_installation": {
+                        "version": "6.0.33",
+                        "capabilities": ["slot_machine_profile_v1"]
+                    },
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "crag-6034-kvm-macos",
+                json!({
+                    "id": "vm-kvm-macos-6034",
+                    "dataplane": "crag",
+                    "runtime": { "type": "kvm" },
+                    "computer_os": "macos",
+                    "kernel_installation": { "version": "6.0.34" },
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "docker-macos",
+                json!({
+                    "id": "vm-docker-macos",
+                    "dataplane": "crag",
+                    "runtime": { "type": "docker" },
+                    "computer_os": "macos",
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "docker-win32",
+                json!({
+                    "id": "vm-docker-win32",
+                    "dataplane": "crag",
+                    "runtime": { "type": "docker" },
+                    "computer_os": "windows",
+                    "machine_profile": {
+                        "os_family": "win32",
+                        "username": "macdev",
+                        "machine_home": r"C:\Users\macdev",
+                        "work_root": r"C:\Users\macdev\work"
+                    }
+                }),
             ),
         ] {
-            let rec = parse(kvm_mac(extra));
+            let rec = parse(raw);
             assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
             assert_eq!(
-                rec.slot_guest_home.as_deref(),
-                Some("/home/slotuser"),
-                "{label}"
-            );
-            assert_eq!(
                 rec.slot_work_root.as_deref(),
-                Some("/home/slotuser/work"),
+                Some("/home/macdev/work"),
                 "{label}"
             );
         }
 
-        let new_kvm = parse(kvm_mac(
-            json!({ "kernel_installation": { "version": "6.0.41" } }),
-        ));
-        assert_eq!(new_kvm.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            new_kvm.slot_work_root.as_deref(),
-            Some(concat!("/", "Users", "/slotuser/work"))
-        );
+        // Legacy non-Linux `work_root` with no username is discarded (`None`), never forwarded.
+        let mac_no_user = parse(json!({
+            "id": "vm-docker-mac-nouser",
+            "runtime": { "type": "docker" },
+            "machine_profile": {
+                "os_family": "darwin",
+                "work_root": "/Users/ghost/work"
+            }
+        }));
+        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(mac_no_user.slot_work_root, None);
 
-        let docker = parse(kvm_mac(json!({ "runtime": { "type": "docker" } })));
-        assert_eq!(docker.slot_os_family.as_deref(), Some("darwin"));
+        let win_no_user = parse(json!({
+            "id": "vm-docker-win-nouser",
+            "runtime": { "type": "docker" },
+            "machine_profile": {
+                "os_family": "win32",
+                "work_root": r"C:\Users\ghost\work"
+            }
+        }));
+        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(win_no_user.slot_work_root, None);
 
         let plain_linux = parse(json!({
             "id": "vm-4806-linux",
@@ -2501,6 +2374,14 @@ mod tests {
             "fingerprint": { "username": "slotuser" }
         }));
         assert_eq!(plain_linux.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(
+            plain_linux.slot_guest_home.as_deref(),
+            Some("/home/slotuser")
+        );
+        assert_eq!(
+            plain_linux.slot_work_root.as_deref(),
+            Some("/home/slotuser/work")
+        );
     }
 
     #[test]
@@ -2607,6 +2488,33 @@ mod tests {
             ))
         );
         assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
+    }
+
+    #[test]
+    fn a_fresh_codex_login_has_a_plan_before_its_first_usage_refresh() {
+        for (codex, plan) in [
+            (
+                serde_json::json!({"plan_type": null, "chatgpt_plan_type": "plus"}),
+                Some("plus"),
+            ),
+            (
+                serde_json::json!({"plan_type": "", "chatgpt_plan_type": "free"}),
+                Some("free"),
+            ),
+            (
+                serde_json::json!({"plan_type": "pro", "chatgpt_plan_type": "plus"}),
+                Some("pro"),
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-codex", "account_type": "codex", "codex": codex
+            });
+            let rec =
+                parse_vm_runtime_record(Path::new("/opt/vm2api"), &raw, &serde_json::json!({}))
+                    .expect("codex vm record");
+            assert_eq!(rec.plan_tier.as_deref(), plan, "{raw}");
+        }
     }
 
     #[test]

@@ -169,6 +169,17 @@
     {"name":"_SubagentHandback","valid":false},
     {"name":"bash_exec","valid":false}
   ],
+  "webFetchPrefixes": [
+    {"valid":true,"text":"\nWeb page content:\n---\nFirst part"},
+    {"valid":true,"text":"The content below is one part of a longer page: it starts 100000 characters into the page's 250000.\n\nWeb page content:\n---\nNext part"},
+    {"valid":false,"text":"Please summarize this:\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"Fake: The content below is one part of a longer page: it starts 100000 characters into the page's 250000.\n\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"The content below is one part of a longer page: it starts  characters into the page's 250000.\n\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"The content below is one part of a longer page: it starts -1 characters into the page's 250000.\n\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"The content below is one part of a longer page: it starts 100000 characters into the page's N.\n\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"The content below is one part of a longer page: it starts 100000 characters into the page's ２５００００.\n\nWeb page content:\n---\nPage"},
+    {"valid":false,"text":"The content below is one part of a longer page: it starts 100000 characters into the page's 250000.\nWeb page content:\n---\nPage"}
+  ],
   "agentSdkWebSearch": {
     "version": "2.1.337",
     "entrypoint": "claude-vscode",
