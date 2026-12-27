@@ -12,6 +12,8 @@ use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
     FlatRole, OfficialHarnessKind, ReminderWrapper, TargetChannel, transform_with_protection,
 };
+use gateway_proto::body_prep::{scrub_internal_leaks_with_context, strip_official_env_tags};
+use gateway_proto::wire::anthropic::strip_official_boilerplate_from_text;
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -76,15 +78,25 @@ pub(super) fn apply_agy_cli_strip_with_config(
         // `<skills>` (otherwise `is_agy_cli_system_text` sees already-stripped text and fails).
         let raw_is_agy = is_agy_cli_system_text(&dir.text);
         let strip_full_agy = raw_is_agy || is_agy_origin || origin_is_agy;
-        let stripped =
-            strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy);
-        let next = if is_cc_origin && strip_cc_codex && stripped == dir.text {
-            // Pure official CC/Env/Attribution block that did not carry mixed custom remainder.
+        // The classifier marks the whole directive as soon as it contains an environment block, so
+        // cut that block out instead of treating the caller's surrounding rules as official text.
+        let is_env_block = strip_cc_codex
+            && dir.origin
+                == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
+        let stripped = if is_env_block {
+            strip_env_block_from_directive(&dir.text, strip_full_agy)
+        } else {
+            strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy)
+        };
+        let next = if is_cc_origin && strip_cc_codex && !is_env_block && stripped == dir.text {
+            // Pure official CC/Attribution block that did not carry mixed custom remainder.
             String::new()
         } else {
             stripped
         };
-        if next != dir.text {
+        // Env directives are always updated: their origin must be reset below even when the only
+        // match was a fenced example, otherwise the native builder drops the caller's text.
+        if is_env_block || next != dir.text {
             any_dir_mutated = true;
             dir_updates.push(Some(next));
         } else {
@@ -476,6 +488,164 @@ static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+const ENV_FACT_KEYS: &[&str] = &[
+    "primary working directory",
+    "current working directory",
+    "working directory",
+    "additional working directories",
+    "cwd",
+    "pwd",
+    "is a git repository",
+    "is directory a git repo",
+    "platform",
+    "shell",
+    "os version",
+    "today's date",
+    "current date",
+    "timezone",
+    "time zone",
+    "tz",
+    "locale",
+    "language",
+];
+
+/// Fixed sentences Claude Code prints among the environment facts.
+const ENV_SENTENCES: &[&str] = &[
+    "You have been invoked in the following environment:",
+    "This is a git worktree",
+    "The most recent Claude models are",
+    "The most recent Claude model family is",
+    "Claude Code is available as a CLI",
+    "Fast mode for Claude Code",
+];
+
+/// Model and date sentences that also follow a legacy `<env>` block, outside any section.
+const MODEL_SENTENCES: &[&str] = &[
+    "You are powered by the model ",
+    "Assistant knowledge cutoff is ",
+    "Today's date is ",
+];
+
+const GIT_STATUS_INTRO: &str =
+    "gitStatus: This is the git status at the start of the conversation.";
+const GIT_STATUS_PARAGRAPHS: &[&str] = &[
+    "Current branch:",
+    "Main branch",
+    "Git user:",
+    "Status:",
+    "Recent commits:",
+];
+
+/// Marks where lines were cut, so text after the cut is not mistaken for the section before it.
+const ENV_CUT: &str = "\u{0}env-cut\u{0}\n";
+
+fn is_env_fact(content: &str) -> bool {
+    ENV_SENTENCES.iter().any(|s| content.starts_with(s))
+        || content.split_once([':', '=']).is_some_and(|(key, _)| {
+            ENV_FACT_KEYS
+                .iter()
+                .any(|k| key.trim().eq_ignore_ascii_case(k))
+        })
+}
+
+/// Drops the environment facts and git snapshot from fence-shielded text, line by line, so that
+/// caller text glued to the block survives.
+fn strip_env_lines(text: &str) -> String {
+    // Where the plain section regex cannot match, the whole directive used to be emptied, so unknown
+    // bullets listed next to known facts must stay removed.
+    let drop_unknown_bullets = !RE_CC_OFFICIAL_ENV_SECTION.is_match(text);
+    let (text, _) = strip_official_env_tags(text);
+    let mut out = String::with_capacity(text.len());
+    // Heading of the current `# Environment` section, held back until a non-fact line needs it.
+    let mut heading: Option<&str> = None;
+    let mut in_section = false;
+    let mut in_git_status = false;
+    // Indent of the last dropped fact while still in the same paragraph.
+    let mut fact_indent: Option<usize> = None;
+    let mut paragraph_start = true;
+    let mut drop_paragraph = false;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if trimmed.is_empty() {
+            fact_indent = None;
+            paragraph_start = true;
+            drop_paragraph = false;
+            out.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(heading.take().unwrap_or_default());
+            in_section = matches!(trimmed, "# Environment" | "# Environment update");
+            in_git_status = false;
+            fact_indent = None;
+            paragraph_start = true;
+            drop_paragraph = false;
+            if in_section {
+                heading = Some(line);
+            } else {
+                out.push_str(line);
+            }
+            continue;
+        }
+        if trimmed.starts_with(GIT_STATUS_INTRO) {
+            in_git_status = true;
+            drop_paragraph = true;
+        } else if paragraph_start && in_git_status {
+            drop_paragraph = GIT_STATUS_PARAGRAPHS.iter().any(|p| trimmed.starts_with(p));
+            in_git_status = drop_paragraph;
+        }
+        paragraph_start = false;
+        if drop_paragraph {
+            out.push_str(ENV_CUT);
+            continue;
+        }
+
+        let content = trimmed.trim_start_matches(['-', '*']).trim_start();
+        let is_fact = MODEL_SENTENCES.iter().any(|s| content.starts_with(s))
+            || (in_section && is_env_fact(content));
+        // Nested values belong to the fact above them; official bullets are themselves indented.
+        let belongs_to_fact = fact_indent.is_some_and(|fact| {
+            indent > fact || (drop_unknown_bullets && indent > 0 && indent == fact)
+        });
+        if is_fact || belongs_to_fact {
+            if is_fact {
+                fact_indent = Some(indent);
+            }
+            // The heading introduced facts, so it goes with them.
+            heading = None;
+            out.push_str(ENV_CUT);
+            continue;
+        }
+        fact_indent = None;
+        out.push_str(heading.take().unwrap_or_default());
+        out.push_str(line);
+    }
+    out.push_str(heading.take().unwrap_or_default());
+    out
+}
+
+/// Removes the official environment block from a directive classified as one. Official sections,
+/// the git snapshot and the account email used to disappear only because the whole directive was
+/// emptied, so they are removed explicitly here.
+fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
+    let cut = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+        Cow::Owned(strip_env_lines(seg))
+    });
+    cut.split(ENV_CUT)
+        .map(|piece| {
+            let piece = scrub_internal_leaks_with_context(piece, true, false, true);
+            let piece = strip_official_boilerplate_from_text(&piece).unwrap_or(piece);
+            strip_inbound_official_text_with_agy(&piece, true, strip_full_agy)
+                .trim()
+                .to_owned()
+        })
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// Envelope regex for the DEFAULT wrapper tag plus the legacy alias (hot path, no allocation).
 static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> =

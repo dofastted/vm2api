@@ -5984,6 +5984,202 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
     }
 }
 
+/// The classifier marks a whole system text as an official environment block as soon as it
+/// contains one, so the WAF must cut only that block and keep the caller's own rules around it.
+#[test]
+fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthropic() {
+    use gateway_ir::{DirectiveOrigin, OfficialHarnessKind};
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+    use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+
+    const FACTS: &str = concat!(
+        " - Primary working directory: /srv/secret-cwd\n",
+        "  - This is a git worktree of /srv/secret-parent\n",
+        " - Is a git repository: true\n",
+        " - Additional working directories:\n",
+        "  - /srv/secret-extra\n",
+        " - Platform: secret-platform\n",
+        " - Shell: secret-shell\n",
+        " - OS Version: secret-os\n",
+        " - Timezone: secret-zone\n",
+        " - Language: de-DE\n",
+        " - You are powered by the model named secret-model. The exact model ID is secret-model.\n",
+    );
+    const INTRO: &str = "You have been invoked in the following environment: \n";
+    const FENCED: &str = "Example:\n```yaml\n# Environment\nPlatform: sample\nShell: sample\n```";
+    let env = format!("# Environment\n{INTRO}{FACTS}");
+    let language = "# Language\nAlways respond in Chinese.";
+    let mixed = "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.";
+
+    // (label, inbound system, expected outbound system, classified as an environment block)
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        (
+            "rules before and after",
+            format!("Team rule: run tests first.\n\n{env}\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule glued to the block",
+            format!("{env}Team rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule list glued to the block",
+            format!("{env}- Team rule: run tests first.\n\n{language}"),
+            "- Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "facts after a blank line",
+            format!("# Environment\n{INTRO}\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "no intro line",
+            format!("# Environment\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "CRLF",
+            format!("{env}\nTeam rule: run tests first.\n").replace('\n', "\r\n"),
+            "Team rule: run tests first.",
+            true,
+        ),
+        (
+            "legacy env tag",
+            format!(
+                "Team rule: run tests first.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /srv/secret-cwd\nIs directory a git repo: Yes\nPlatform: secret-platform\n</env>\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "fenced example next to a real block",
+            format!("{env}\n{FENCED}"),
+            FENCED,
+            true,
+        ),
+        (
+            "other official private sections",
+            format!(
+                "Team rule: run tests first.\n\n# Memory\nYou have a persistent file-based memory at `/Users/secret-user/.claude/projects/x/memory/`. This directory already exists — write to it directly with the Write tool (do not run mkdir or check for its existence).\n\n{env}\n# userEmail\nThe user's email address is secret@example.com.\n\n{language}\n\ngitStatus: This is the git status at the start of the conversation. Note that this status is a snapshot in time.\n\nCurrent branch: secret-branch\n\nMain branch (you will usually use this for PRs): main\n\nGit user: secret-user\n\nStatus:\nM secret.rs\n\nRecent commits:\nabc123 secret commit\n\nAnswer briefly."
+            ),
+            "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.\n\nAnswer briefly.",
+            true,
+        ),
+        ("fenced example only", FENCED.to_owned(), FENCED, true),
+        (
+            "official harness before the block",
+            format!(
+                "You are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Text you output outside of tool use is displayed to the user.\n\n{env}\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "environment update and unlisted fact",
+            format!(
+                "# Environment\n - Timezone: secret-zone\n{FACTS} - Scratchpad: /srv/secret-scratch\n\n# Environment update\n - Primary working directory: /srv/secret-new\n\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        ("environment only", env.clone(), "", true),
+        ("custom only", mixed.to_owned(), mixed, false),
+        (
+            "environment variables section",
+            "# Environment Variables\n- Platform: keep\n- Shell: keep".to_owned(),
+            "# Environment Variables\n- Platform: keep\n- Shell: keep",
+            false,
+        ),
+    ];
+
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-env");
+    let mut failures = Vec::new();
+    for (label, system, expected, is_env) in &cases {
+        let chat = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": "hello" }
+            ]
+        }))
+        .unwrap();
+        let anthropic = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": system }],
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+        let headers = HeaderMap::new();
+        for (entry, norm) in [
+            (
+                "openai_chat",
+                OpenAiChatWireParser
+                    .parse_normalized(&chat, &headers)
+                    .unwrap(),
+            ),
+            (
+                "anthropic",
+                AnthropicWireParser
+                    .parse_normalized(&anthropic, &headers)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                norm.directives[0].origin
+                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                *is_env,
+                "{entry}/{label}: unexpected origin"
+            );
+            let shared = Arc::new(norm);
+            for placement in [
+                gateway_sanitize::gemini_waf::SystemPlacementMode::System,
+                gateway_sanitize::gemini_waf::SystemPlacementMode::UserAttachment,
+            ] {
+                let waf = GeminiWafPreSanitizer::new(GeminiWafConfig {
+                    system_placement: placement,
+                    ..GeminiWafConfig::default()
+                });
+                let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+                // The second pass must leave the first pass's result alone.
+                for pass in 1..=2 {
+                    waf.sanitize(&mut draft, &slot).unwrap();
+                    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+                    let wire = serde_json::to_value(&outbound.payload).unwrap();
+                    let system_text = wire["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let first_user = wire["contents"][0]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let got = if first_user == "hello" {
+                        system_text
+                    } else {
+                        first_user
+                            .trim_start_matches("<system_prompt>\n")
+                            .split("\n</system_prompt>")
+                            .next()
+                            .unwrap_or_default()
+                    };
+                    if got != *expected || wire.to_string().contains("secret") {
+                        failures.push(format!(
+                            "{entry}/{label}/{placement}/pass {pass}: expected {expected:?}, got {wire}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
 /// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
 #[test]

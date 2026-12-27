@@ -1209,7 +1209,9 @@ fn is_env_intro_line(line: &str) -> bool {
     t.eq_ignore_ascii_case("Here is useful information about the environment you are running in:")
 }
 
-fn strip_official_env_tags(text: &str) -> (String, bool) {
+/// Removes closed official `<env>...</env>` blocks (and their legacy intro line) and reports whether
+/// any were removed. Not fence-aware: callers must shield code fences first.
+pub fn strip_official_env_tags(text: &str) -> (String, bool) {
     if !crate::inbound::contains_ignore_ascii_case(text, "<env>") {
         return (text.to_owned(), false);
     }
