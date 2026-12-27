@@ -1547,6 +1547,9 @@ mod instruction_limit_tests {
         ))
         .unwrap();
         let problems = validate_jev_patch(&b, &bad_patch);
-        assert!(!problems.is_empty(), "over-limit instructions must be rejected explicitly");
+        assert!(
+            !problems.is_empty(),
+            "over-limit instructions must be rejected explicitly"
+        );
     }
 }

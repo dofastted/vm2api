@@ -2971,10 +2971,8 @@ async fn create_codex_realtime_call(
                         }
                     }
                     if let Ok(slot_hv) = HeaderValue::from_str(vm.vm_id.as_str()) {
-                        resp.headers_mut().insert(
-                            HeaderName::from_static("x-kin-realtime-slot-id"),
-                            slot_hv,
-                        );
+                        resp.headers_mut()
+                            .insert(HeaderName::from_static("x-kin-realtime-slot-id"), slot_hv);
                     }
                     let expected_proxy_secret =
                         std::env::var("KIN_SKYDIVE_INTERNAL_PROXY_SECRET").ok();
@@ -3338,13 +3336,16 @@ async fn open_codex_realtime_sideband(
                 if let Ok((client_upgraded, upstream_upgraded)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
                 {
-                    let last_active_ms = Arc::new(std::sync::atomic::AtomicU64::new(
-                        current_unix_ms_u64(),
-                    ));
-                    let mut client_io =
-                        IdleWatchIo::new(TokioIo::new(client_upgraded), Arc::clone(&last_active_ms));
-                    let mut upstream_io =
-                        IdleWatchIo::new(TokioIo::new(upstream_upgraded), Arc::clone(&last_active_ms));
+                    let last_active_ms =
+                        Arc::new(std::sync::atomic::AtomicU64::new(current_unix_ms_u64()));
+                    let mut client_io = IdleWatchIo::new(
+                        TokioIo::new(client_upgraded),
+                        Arc::clone(&last_active_ms),
+                    );
+                    let mut upstream_io = IdleWatchIo::new(
+                        TokioIo::new(upstream_upgraded),
+                        Arc::clone(&last_active_ms),
+                    );
                     let idle_fut = async {
                         let mut tick = tokio::time::interval(REALTIME_SIDEBAND_IDLE_CHECK_INTERVAL);
                         tick.tick().await;

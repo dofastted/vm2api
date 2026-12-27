@@ -82,9 +82,9 @@ pub(crate) fn contains_anthropic_portal_host(text_lower: &str) -> bool {
             );
         let valid_after = match bytes.get(end).copied() {
             None => true,
-            Some(
-                b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';',
-            ) => true,
+            Some(b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';') => {
+                true
+            }
             Some(b) if b.is_ascii_whitespace() => true,
             Some(b'.') => bytes.get(end + 1).is_none_or(|&next| {
                 next.is_ascii_whitespace()
@@ -128,7 +128,10 @@ pub(crate) fn extract_anthropic_validation_url(raw: Option<&str>) -> Option<Stri
         let end = candidate_slice
             .find(|c: char| {
                 c.is_whitespace()
-                    || matches!(c, '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';')
+                    || matches!(
+                        c,
+                        '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';'
+                    )
             })
             .unwrap_or(candidate_slice.len());
         let candidate = candidate_slice[..end].trim_end_matches('.');

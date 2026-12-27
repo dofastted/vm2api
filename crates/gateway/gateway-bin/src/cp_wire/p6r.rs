@@ -2199,8 +2199,7 @@ pub struct P6Runtime {
     pub billing: OnceLock<Arc<vm2_panel::billing_stats::BillingStats>>,
     /// Shared Claude `/24` subnet cascade hook invoked by both inference `auth_dead` failover and
     /// background OAuth `refresh_revoked` / `organization_disabled` transitions.
-    pub claude_auth_dead_hook:
-        OnceLock<Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync>>,
+    pub claude_auth_dead_hook: OnceLock<Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync>>,
 }
 
 /// Inputs of [`P6Runtime::new`].

@@ -573,12 +573,8 @@ impl RemediationRuntime {
                     }
                 }
                 if vm.get("unschedulable").is_some_and(JsValue::truthy)
-                    && vm2_slot::schedule_state::apply_clear_unschedulable(
-                        vm,
-                        "recover_ok",
-                        now,
-                    )
-                    .is_ok()
+                    && vm2_slot::schedule_state::apply_clear_unschedulable(vm, "recover_ok", now)
+                        .is_ok()
                 {
                     mutated = true;
                 }
@@ -1267,10 +1263,9 @@ impl RemediationRuntime {
                                     == Some("authorized");
                                 let pref = self.gemini_plane.prefs.resolved(&open.node_id);
                                 let sched_ok = pref["schedulable"] != false;
-                                let onboarding_failed = ev
-                                    .pointer("/onboarding/state")
-                                    .and_then(Value::as_str)
-                                    == Some("failed");
+                                let onboarding_failed =
+                                    ev.pointer("/onboarding/state").and_then(Value::as_str)
+                                        == Some("failed");
                                 auth_ok && sched_ok && !onboarding_failed
                             }
                             "codex_vm" => {
@@ -1340,10 +1335,7 @@ impl RemediationRuntime {
                         if open.node_type == "gemini_env" {
                             let _ = self.gemini_plane.prefs.patch(
                                 &open.node_id,
-                                &Map::from_iter([(
-                                    "remediation_reason".to_owned(),
-                                    Value::Null,
-                                )]),
+                                &Map::from_iter([("remediation_reason".to_owned(), Value::Null)]),
                             );
                         }
                         let (pool_active, pool_total) = match open.node_type.as_str() {
@@ -1374,8 +1366,7 @@ impl RemediationRuntime {
                             }
                         };
                         let ts = now_unix_secs();
-                        let event_id =
-                            format!("rec_auto_{}_{}_{}", open.platform, open.id, ts);
+                        let event_id = format!("rec_auto_{}_{}_{}", open.platform, open.id, ts);
                         let actions = vec!["auto_reconciled_healthy".to_owned()];
                         let payload = build_recovered_event_payload(
                             &event_id,
@@ -1936,8 +1927,7 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     let chat_ok = chat.get("ok") == Some(&Value::Bool(true))
                         || chat.get("status").and_then(Value::as_u64) == Some(429);
                     if !chat_ok {
-                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A")
-                        {
+                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A") {
                             "A"
                         } else {
                             "B"
@@ -2004,14 +1994,12 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_total = wm.total;
         } else {
             // Claude dual-key recovery (`account_id` + optional `vm_id`).
-            let target_vm_id = resolved_vm_id
-                .clone()
-                .or_else(|| {
-                    self.slots
-                        .get()
-                        .and_then(|s| s.vm_store.read(&canonical_node_id).ok().flatten())
-                        .map(|_| canonical_node_id.clone())
-                });
+            let target_vm_id = resolved_vm_id.clone().or_else(|| {
+                self.slots
+                    .get()
+                    .and_then(|s| s.vm_store.read(&canonical_node_id).ok().flatten())
+                    .map(|_| canonical_node_id.clone())
+            });
             let prev_disk_unsched = target_vm_id
                 .as_deref()
                 .and_then(|vid| self.read_disk_vm_unschedulable(vid).1);
@@ -2094,8 +2082,7 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     let chat_ok = chat.get("ok") == Some(&Value::Bool(true))
                         || chat.get("status").and_then(Value::as_u64) == Some(429);
                     if !chat_ok {
-                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A")
-                        {
+                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A") {
                             "A"
                         } else {
                             "B"

@@ -1400,7 +1400,10 @@ mod snapshot_tests {
             .expect("patch disable");
         assert_eq!(r["schedulable"], false);
         assert_eq!(r["remediation_reason"], "account_banned");
-        assert_eq!(prefs.resolved("env-r1")["remediation_reason"], "account_banned");
+        assert_eq!(
+            prefs.resolved("env-r1")["remediation_reason"],
+            "account_banned"
+        );
 
         let r2 = prefs
             .patch(

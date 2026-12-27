@@ -1120,8 +1120,8 @@ impl ControlPlaneRuntime {
             let proxies_weak = Arc::downgrade(&slot_plane.proxies);
             let engine_weak = Arc::downgrade(&engine);
             let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
-            let hook: Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync> = Arc::new(
-                move |node_key: &scheduler_proto::NodeKey, reason: &str| {
+            let hook: Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync> =
+                Arc::new(move |node_key: &scheduler_proto::NodeKey, reason: &str| {
                     let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
                         return;
                     };
@@ -1212,8 +1212,7 @@ impl ControlPlaneRuntime {
                             "recorded Claude /24 ban with no surviving Claude peers"
                         );
                     }
-                },
-            );
+                });
             let _ = p6_runtime.claude_auth_dead_hook.set(Arc::clone(&hook));
             let _ = wired.dataplane.failover.claude_auth_dead_hook.set(hook);
         }

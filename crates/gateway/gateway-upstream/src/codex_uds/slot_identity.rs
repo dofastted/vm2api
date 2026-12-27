@@ -314,11 +314,7 @@ pub fn resolve_codex_slot_identity(
         return hit.identity.clone();
     }
 
-    let resolved = resolve_codex_slot_identity_uncached(
-        project_root,
-        slot_id,
-        &profile_path,
-    );
+    let resolved = resolve_codex_slot_identity_uncached(project_root, slot_id, &profile_path);
     if CODEX_IDENTITY_CACHE.len() < MAX_CODEX_IDENTITY_CACHE_ENTRIES
         || CODEX_IDENTITY_CACHE.contains_key(&cache_key)
     {

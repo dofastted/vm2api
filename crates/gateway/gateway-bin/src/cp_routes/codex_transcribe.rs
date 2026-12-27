@@ -339,8 +339,8 @@ async fn record_codex_transcribe_usage(
     let actual_usd = ((equiv_usd * rate_mult) * 1e6).round() / 1e6;
     let now_ms = current_time_ms();
     let acct_opt = (!account_id.trim().is_empty()).then(|| account_id.trim().to_owned());
-    let usage_acct = Some(canonical_openai_usage_account_id(vm_id, account_id.trim()))
-        .filter(|s| !s.is_empty());
+    let usage_acct =
+        Some(canonical_openai_usage_account_id(vm_id, account_id.trim())).filter(|s| !s.is_empty());
 
     let row = UsageLogRow {
         id: req_id.to_owned(),
@@ -425,7 +425,10 @@ pub(crate) async fn handle_codex_transcription(
         return transcription_error(400, "codex_disabled", "Codex routing is disabled");
     }
 
-    let eff_cfg = dp.failover.config().resolve_with_routing(openai_routing_raw);
+    let eff_cfg = dp
+        .failover
+        .config()
+        .resolve_with_routing(openai_routing_raw);
     let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
     let started_at = Instant::now();
@@ -515,8 +518,7 @@ pub(crate) async fn handle_codex_transcription(
             None
         };
         let trying_degraded_only = degraded_only_exclusions.is_some();
-        let attempt_exclusions =
-            degraded_only_exclusions.unwrap_or_else(|| exclude_nodes.clone());
+        let attempt_exclusions = degraded_only_exclusions.unwrap_or_else(|| exclude_nodes.clone());
 
         let build_req = |excl: Vec<NodeKey>, no_queue: bool| {
             build_action_acquire_request(
@@ -683,7 +685,10 @@ pub(crate) async fn handle_codex_transcription(
                 Ok(r) => r,
                 Err(e) => {
                     let st = if e.is_timeout() { 504 } else { 502 };
-                    break Err((st, format!("Codex transcribe upstream transport error: {e}")));
+                    break Err((
+                        st,
+                        format!("Codex transcribe upstream transport error: {e}"),
+                    ));
                 }
             };
             let status = resp.status().as_u16();
@@ -785,10 +790,8 @@ pub(crate) async fn handle_codex_transcription(
                             .map(str::to_owned)
                     })
                     .unwrap_or_else(|| {
-                        let snippet: String = String::from_utf8_lossy(&raw)
-                            .chars()
-                            .take(240)
-                            .collect();
+                        let snippet: String =
+                            String::from_utf8_lossy(&raw).chars().take(240).collect();
                         if snippet.trim().is_empty() {
                             format!("Codex transcribe upstream rejected audio (HTTP {status})")
                         } else {
@@ -874,8 +877,14 @@ mod tests {
         let body = build_transcribe_multipart_body(&form, "audio/wav", "BOUND");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF1234WAVE\r\n"));
-        assert!(text.contains("--BOUND\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"));
-        assert!(text.contains("--BOUND\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n742\r\n"));
+        assert!(text.contains(
+            "--BOUND\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+        ));
+        assert!(
+            text.contains(
+                "--BOUND\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n742\r\n"
+            )
+        );
         assert!(text.ends_with("--BOUND--\r\n"));
     }
 

@@ -303,9 +303,9 @@ impl OpenAiDegradedConfig {
             next.passive_window_size = n as u32;
         }
         if let Some(v) = obj.get("passive_window_degraded_threshold") {
-            let n = v.as_u64().ok_or_else(|| {
-                "passive_window_degraded_threshold must be an integer".to_owned()
-            })?;
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "passive_window_degraded_threshold must be an integer".to_owned())?;
             if !(1..=50).contains(&n) {
                 return Err("passive_window_degraded_threshold must be between 1 and 50".into());
             }
@@ -1060,7 +1060,12 @@ impl OpenAiDegradedMonitor {
         let scheduled_target_count = slots
             .iter()
             .filter(|s| {
-                scheduled_eligible_with_config(&s.status, states.get(&s.id), &sched.cfg, sched.now_ms)
+                scheduled_eligible_with_config(
+                    &s.status,
+                    states.get(&s.id),
+                    &sched.cfg,
+                    sched.now_ms,
+                )
             })
             .count();
         for s in &slots {
@@ -1436,7 +1441,8 @@ impl OpenAiDegradedMonitor {
         if input.degraded {
             let reached_threshold = record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
             st_rec.last_probe_detail = Some(input.detail);
-            let streak_hit = reached_threshold || st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold;
+            let streak_hit =
+                reached_threshold || st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold;
             let window_hit = cfg.passive_window_size > 0
                 && win_degraded >= cfg.passive_window_degraded_threshold;
             if (streak_hit || window_hit) && cfg.restrict_on_degraded {
@@ -2049,7 +2055,10 @@ impl OpenAiDegradedMonitor {
             st_rec.detection_source = Some(source.to_owned());
             st_rec.last_probe_detail = Some(detail_str.clone());
             let mut sig_obj = serde_json::Map::new();
-            sig_obj.insert("decision_id".into(), json!(uuid::Uuid::new_v4().to_string()));
+            sig_obj.insert(
+                "decision_id".into(),
+                json!(uuid::Uuid::new_v4().to_string()),
+            );
             sig_obj.insert("source".into(), json!(source));
             sig_obj.insert("audio".into(), json!(cfg.probe_audio));
             sig_obj.insert(
@@ -3912,7 +3921,9 @@ mod tests {
             slot_states: HashMap::from([("vm-hard".into(), state("vm-hard", "degraded", true, 3))]),
             probe_replies: HashMap::from([(
                 "vm-hard".into(),
-                VecDeque::from([json!({"ok":true,"status":200,"text":"742","usage":{"input_tokens":88}})]),
+                VecDeque::from([
+                    json!({"ok":true,"status":200,"text":"742","usage":{"input_tokens":88}}),
+                ]),
             )]),
             ..Default::default()
         });
@@ -3924,7 +3935,10 @@ mod tests {
         assert_eq!(res.run.normal_count, 1);
         assert_eq!(res.results[0]["action"], "AUTO_RECOVER");
         let st = world.st.lock();
-        assert!(st.questions.is_empty(), "default recovery must not ask candy question");
+        assert!(
+            st.questions.is_empty(),
+            "default recovery must not ask candy question"
+        );
         assert_eq!(st.seen_sessions.len(), 1);
         let rec = &st.slot_states["vm-hard"];
         assert_eq!(rec.status, "normal");
@@ -3952,12 +3966,26 @@ mod tests {
 
         // Intermittent: D, N, D, N -> streak never exceeds 1, not yet restricted (2/4 < 3).
         for deg in [true, false, true, false] {
-            let rec = mon.record_passive_observation(mk(deg)).await.unwrap().unwrap();
-            assert!(!rec.restricted, "should not restrict before 3 degraded in window");
+            let rec = mon
+                .record_passive_observation(mk(deg))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !rec.restricted,
+                "should not restrict before 3 degraded in window"
+            );
         }
         // 5th observation is degraded -> 3 degraded in last 5 (<=10) triggers window restriction.
-        let rec = mon.record_passive_observation(mk(true)).await.unwrap().unwrap();
-        assert!(rec.restricted, "intermittent 3/5 in sliding window must restrict");
+        let rec = mon
+            .record_passive_observation(mk(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            rec.restricted,
+            "intermittent 3/5 in sliding window must restrict"
+        );
         assert_eq!(rec.consecutive_degraded, 1);
         assert!(
             rec.last_action
@@ -3970,7 +3998,11 @@ mod tests {
 
         // Manual recovery clears the sliding window so the next single degraded does not re-restrict.
         let _ = mon.recover_slot("vm-win").await.unwrap();
-        let after = mon.record_passive_observation(mk(true)).await.unwrap().unwrap();
+        let after = mon
+            .record_passive_observation(mk(true))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!after.restricted);
     }
 
@@ -3989,9 +4021,11 @@ mod tests {
         });
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
-        mon.update(&json!({"enabled":true,"config":{"interval_sec":300,"normal_audio_recheck_sec":3600}}))
-            .await
-            .unwrap();
+        mon.update(
+            &json!({"enabled":true,"config":{"interval_sec":300,"normal_audio_recheck_sec":3600}}),
+        )
+        .await
+        .unwrap();
 
         // Passive normal alone makes the slot `normal` but without audio proof -> eligible!
         let rec = mon

@@ -2380,7 +2380,11 @@ pub fn converge_live_session_identity(
                 .first_user_anchor
                 .trim()
                 .trim_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '。' | '，' | '！' | '？')
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '.' | ',' | '!' | '?' | ';' | ':' | '。' | '，' | '！' | '？'
+                        )
                 })
                 .to_ascii_lowercase();
             crate::health_probe::DEFAULT_PROBE_PROMPTS
@@ -2438,19 +2442,20 @@ pub fn converge_live_session_identity(
     let scope_hash = conversation_scope_hash(pool_trim, key_trim, machine_trim);
     let turn_pairs = extract_conversation_turn_pair_hashes(eff);
 
-    let (root_session, continuity_hit) = if let Some(prev) =
-        conversation_continuity_lookup(scope_hash, &turn_pairs, now_ms)
-    {
-        (prev, true)
-    } else {
-        (stable_root, false)
-    };
+    let (root_session, continuity_hit) =
+        if let Some(prev) = conversation_continuity_lookup(scope_hash, &turn_pairs, now_ms) {
+            (prev, true)
+        } else {
+            (stable_root, false)
+        };
     conversation_continuity_record(scope_hash, &turn_pairs, &root_session, now_ms);
 
     let prev_sid = resolved.session_id.clone();
     resolved.legacy_session_id = Some(prev_sid);
     if resolved.session_id_source.as_deref() == Some("subagent") {
-        if let Some(aid) = resolve_claude_code_agent_id(input.headers, eff, &resolved.first_user_anchor) {
+        if let Some(aid) =
+            resolve_claude_code_agent_id(input.headers, eff, &resolved.first_user_anchor)
+        {
             resolved.session_id = derive_agent_session_id(&root_session, &aid);
             resolved.parent_session_id = Some(root_session);
             return;
@@ -4542,7 +4547,10 @@ mod tests {
         let mut r2 = resolve_scheduler_session_identity(&inp2);
         converge_live_session_identity(&inp1, &mut r1, now_ms);
         converge_live_session_identity(&inp2, &mut r2, now_ms + 5_000);
-        assert_eq!(r1.session_id, r2.session_id, "model switch + tools drift must keep same session");
+        assert_eq!(
+            r1.session_id, r2.session_id,
+            "model switch + tools drift must keep same session"
+        );
 
         // 2. Sliding-window truncation dropping messages[0] continues the same session via turn-pair chain.
         let b3 = json!({
@@ -4576,14 +4584,20 @@ mod tests {
                 {"role": "user", "content": "What next?"}
             ]
         });
-        let inp2f = SessionIdentityInput { body_json: &b2_full, ..inp2.clone() };
+        let inp2f = SessionIdentityInput {
+            body_json: &b2_full,
+            ..inp2.clone()
+        };
         let mut r2f = resolve_scheduler_session_identity(&inp2f);
         converge_live_session_identity(&inp2f, &mut r2f, now_ms + 10_000);
         assert_eq!(r2f.session_id, r1.session_id);
 
         let mut r3 = resolve_scheduler_session_identity(&inp3);
         converge_live_session_identity(&inp3, &mut r3, now_ms + 15_000);
-        assert_eq!(r3.session_id, r1.session_id, "sliding window truncation must continue same session");
+        assert_eq!(
+            r3.session_id, r1.session_id,
+            "sliding window truncation must continue same session"
+        );
         assert_eq!(r3.session_id_source.as_deref(), Some("continuity_chain"));
 
         // 3. Periodic short probes reuse a 2-hour bucket session while keeping is_ephemeral_probe=true.
@@ -4601,7 +4615,10 @@ mod tests {
             headers: &headers,
             body_json: &p_body,
         };
-        let pi2 = SessionIdentityInput { request_id: "probe-req-2", ..pi1.clone() };
+        let pi2 = SessionIdentityInput {
+            request_id: "probe-req-2",
+            ..pi1.clone()
+        };
         let mut rp1 = resolve_scheduler_session_identity(&pi1);
         let mut rp2 = resolve_scheduler_session_identity(&pi2);
         let mut rp3 = resolve_scheduler_session_identity(&pi2);
@@ -4609,8 +4626,17 @@ mod tests {
         converge_live_session_identity(&pi2, &mut rp2, now_ms + 300_000);
         converge_live_session_identity(&pi2, &mut rp3, now_ms + 7_200_000);
         assert!(rp1.is_ephemeral_probe && rp2.is_ephemeral_probe);
-        assert_eq!(rp1.session_id, rp2.session_id, "probes inside same 2h bucket must share session");
-        assert_ne!(rp1.session_id, rp3.session_id, "probes in next 2h bucket must rotate");
-        assert_eq!(rp1.session_id_source.as_deref(), Some("ephemeral_probe_bucket"));
+        assert_eq!(
+            rp1.session_id, rp2.session_id,
+            "probes inside same 2h bucket must share session"
+        );
+        assert_ne!(
+            rp1.session_id, rp3.session_id,
+            "probes in next 2h bucket must rotate"
+        );
+        assert_eq!(
+            rp1.session_id_source.as_deref(),
+            Some("ephemeral_probe_bucket")
+        );
     }
 }

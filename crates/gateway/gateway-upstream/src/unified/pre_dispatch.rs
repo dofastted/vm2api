@@ -1785,7 +1785,9 @@ impl FailoverRunner {
         let openai_flat_ir = if matches!(
             inbound_proto,
             WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-        ) && self.pre_dispatch().applicability(pre_input, panel_diagnostics)
+        ) && self
+            .pre_dispatch()
+            .applicability(pre_input, panel_diagnostics)
             == super::RiskApplicability::InScope
             && self
                 .pre_dispatch()

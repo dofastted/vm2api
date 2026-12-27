@@ -174,7 +174,10 @@ mod tests {
             "gpt",
             "chatgpt",
         ] {
-            assert!(is_supported_remediation_platform(p), "expected {p} to be supported");
+            assert!(
+                is_supported_remediation_platform(p),
+                "expected {p} to be supported"
+            );
         }
         assert!(!is_supported_remediation_platform(""));
         assert!(!is_supported_remediation_platform("unknown"));

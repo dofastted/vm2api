@@ -2034,9 +2034,7 @@ pub(crate) fn openai_degraded_blocks(
     node.node_type == NodeType::CodexVm
         && st.openai_degraded_restricted
         && !req.is_some_and(|r| {
-            r.is_admin_diagnostic
-                || r.protocol == "openai.images"
-                || r.protocol == "openai.skydive"
+            r.is_admin_diagnostic || r.protocol == "openai.images" || r.protocol == "openai.skydive"
         })
 }
 

@@ -1227,8 +1227,11 @@ fn extract_tool_evidence_from_part(part: &Value, out: &mut Vec<JsString>) {
         .trim()
         .to_ascii_lowercase();
     match ptype.as_str() {
-        "tool_result" | "web_search_tool_result" | "function_call_output"
-        | "custom_tool_call_output" | "tool_response" => {
+        "tool_result"
+        | "web_search_tool_result"
+        | "function_call_output"
+        | "custom_tool_call_output"
+        | "tool_response" => {
             let text = tool_payload_text(part);
             let cleaned = clean_user_only_chunk(&text);
             if !is_blank(&cleaned) {
@@ -1833,7 +1836,10 @@ mod user_only_tests {
             }}"#
         ))
         .unwrap();
-        let attack_doc = lossy(&jev_user_only_document(Some(&attack_payload), Some(&attack_payload)));
+        let attack_doc = lossy(&jev_user_only_document(
+            Some(&attack_payload),
+            Some(&attack_payload),
+        ));
         assert!(attack_doc.contains("[mid_risk_excerpt]"));
         assert!(attack_doc.contains("DTool"));
 
@@ -1849,7 +1855,10 @@ mod user_only_tests {
             }}"#
         ))
         .unwrap();
-        let benign_doc = lossy(&jev_user_only_document(Some(&benign_payload), Some(&benign_payload)));
+        let benign_doc = lossy(&jev_user_only_document(
+            Some(&benign_payload),
+            Some(&benign_payload),
+        ));
         assert!(!benign_doc.contains("[mid_risk_excerpt]"));
     }
 }

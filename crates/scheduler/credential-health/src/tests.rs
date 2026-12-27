@@ -578,7 +578,9 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
             v.credential,
             CredentialState::SuspectedBan {
                 until_ms: 1_000 + BAN_SUSPECT_QUARANTINE_MS,
-                confirm_deadline_ms: 1_000 + BAN_SUSPECT_QUARANTINE_MS + BAN_SUSPECT_CONFIRM_WINDOW_MS,
+                confirm_deadline_ms: 1_000
+                    + BAN_SUSPECT_QUARANTINE_MS
+                    + BAN_SUSPECT_CONFIRM_WINDOW_MS,
             },
             "unauthorized_detail must enter BanSuspected buffer instead of instant Revoked"
         );

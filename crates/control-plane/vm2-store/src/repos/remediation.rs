@@ -321,7 +321,12 @@ impl RemediationRepo {
             .await?;
         Ok(rows
             .iter()
-            .map(|r| (r.get::<_, String>("node_type"), r.get::<_, String>("node_id")))
+            .map(|r| {
+                (
+                    r.get::<_, String>("node_type"),
+                    r.get::<_, String>("node_id"),
+                )
+            })
             .collect())
     }
 

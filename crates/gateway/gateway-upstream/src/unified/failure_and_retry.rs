@@ -1801,8 +1801,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
     } else {
         sse_err.error_class
     };
-    let unauthorized_detail =
-        crate::quota_headers::is_openai_unauthorized_detail(&sse_err.message);
+    let unauthorized_detail = crate::quota_headers::is_openai_unauthorized_detail(&sse_err.message);
     let wording_only_ban = error_class == ErrorClass::PermanentBan
         && (unauthorized_detail || crate::quota_headers::is_wording_only_ban_text(&combined));
     let upstream_reason = crate::quota_headers::extract_structured_upstream_reason(&combined);

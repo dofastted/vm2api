@@ -40,10 +40,10 @@ use scheduler_proto::{
     ReleaseOutcome, RestrictReason,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sha2::{Digest, Sha256};
 
 const DEFAULT_SKYDIVE_UPSTREAM_URL: &str = "https://chatgpt.com/realtime/sd";
 const SKYDIVE_DEFAULT_MODEL: &str = "gpt-realtime";
@@ -136,11 +136,7 @@ pub(crate) fn claim_local_usage_idempotency(composite_key: &str, ttl: Duration) 
     if map.len() >= SKYDIVE_USAGE_IDEM_MAX_ENTRIES {
         map.retain(|_, v| *v > now);
         if map.len() >= SKYDIVE_USAGE_IDEM_MAX_ENTRIES {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, v)| **v)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
             }
         }
@@ -240,8 +236,8 @@ async fn record_skydive_supplier_usage(
     let actual_usd = ((equiv_usd * rate_mult) * 1e6).round() / 1e6;
     let now_ms = current_time_ms();
     let acct_opt = (!account_id.trim().is_empty()).then(|| account_id.trim().to_owned());
-    let usage_acct = Some(canonical_openai_usage_account_id(vm_id, account_id.trim()))
-        .filter(|s| !s.is_empty());
+    let usage_acct =
+        Some(canonical_openai_usage_account_id(vm_id, account_id.trim())).filter(|s| !s.is_empty());
 
     let row = UsageLogRow {
         id: req_id.to_owned(),
@@ -480,7 +476,13 @@ pub async fn handle_codex_skydive(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    let resp = Box::pin(handle_codex_skydive_inner(state, req_id.clone(), req, inflight)).await;
+    let resp = Box::pin(handle_codex_skydive_inner(
+        state,
+        req_id.clone(),
+        req,
+        inflight,
+    ))
+    .await;
     stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
 }
 
@@ -623,7 +625,9 @@ async fn handle_codex_skydive_inner(
             .get("billed_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if slot_id.is_empty() || !(MIN_SKYDIVE_BILLED_SEC..=MAX_SKYDIVE_BILLED_SEC).contains(&billed_sec) {
+        if slot_id.is_empty()
+            || !(MIN_SKYDIVE_BILLED_SEC..=MAX_SKYDIVE_BILLED_SEC).contains(&billed_sec)
+        {
             return localized_error_response(
                 WireProtocol::OpenAiResponses,
                 400,
@@ -649,7 +653,12 @@ async fn handle_codex_skydive_inner(
                     400 => "invalid_request_error",
                     _ => "slot_unavailable",
                 };
-                return localized_error_response(WireProtocol::OpenAiResponses, status, err_code, msg);
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    status,
+                    err_code,
+                    msg,
+                );
             }
         };
         let raw_proto = report_val
@@ -840,8 +849,7 @@ async fn handle_codex_skydive_inner(
             None
         };
         let trying_degraded_only = degraded_only_exclusions.is_some();
-        let attempt_exclusions =
-            degraded_only_exclusions.unwrap_or_else(|| exclude_nodes.clone());
+        let attempt_exclusions = degraded_only_exclusions.unwrap_or_else(|| exclude_nodes.clone());
 
         let build_req = |excl: Vec<NodeKey>, no_queue: bool| {
             build_action_acquire_request(
@@ -1112,16 +1120,14 @@ async fn handle_codex_skydive_inner(
                         }
                     }
                 }
-                return builder
-                    .body(Body::from(clean_body))
-                    .unwrap_or_else(|_| {
-                        localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            500,
-                            "internal_error",
-                            "Failed to build Skydive response",
-                        )
-                    });
+                return builder.body(Body::from(clean_body)).unwrap_or_else(|_| {
+                    localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        500,
+                        "internal_error",
+                        "Failed to build Skydive response",
+                    )
+                });
             }
             Ok((status, raw)) if !should_failover_skydive_status(status) => {
                 // Client-side error (e.g. 400/422 bad SDP): do not penalize the slot.
@@ -1206,9 +1212,15 @@ mod tests {
 
         let mut hdrs = HeaderMap::new();
         assert_eq!(resolve_skydive_billed_seconds(&hdrs, 180), 180);
-        hdrs.insert("x-heyroute-skydive-billed-sec", HeaderValue::from_static("90"));
+        hdrs.insert(
+            "x-heyroute-skydive-billed-sec",
+            HeaderValue::from_static("90"),
+        );
         assert_eq!(resolve_skydive_billed_seconds(&hdrs, 180), 90);
-        hdrs.insert("x-heyroute-skydive-billed-sec", HeaderValue::from_static("99999"));
+        hdrs.insert(
+            "x-heyroute-skydive-billed-sec",
+            HeaderValue::from_static("99999"),
+        );
         assert_eq!(resolve_skydive_billed_seconds(&hdrs, 180), 1800);
     }
 
@@ -1226,8 +1238,16 @@ mod tests {
         assert_eq!(normalized["session"]["type"], "skydive");
         assert!(normalized["session"].get("speed").is_none());
         assert!(normalized["session"].get("reasoning_effort").is_none());
-        assert!(normalized["session"]["computer"].get("modelSpeed").is_none());
-        assert!(normalized["session"]["computer"].get("reasoning_effort").is_none());
+        assert!(
+            normalized["session"]["computer"]
+                .get("modelSpeed")
+                .is_none()
+        );
+        assert!(
+            normalized["session"]["computer"]
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1259,10 +1279,18 @@ mod tests {
 
     #[test]
     fn skydive_plan_prefilter_skips_free_and_plus_only() {
-        assert!(slot_known_ineligible_for_skydive(&json!({"codex": {"plan_type": "free"}})));
-        assert!(slot_known_ineligible_for_skydive(&json!({"codex": {"plan_type": "Plus"}})));
-        assert!(!slot_known_ineligible_for_skydive(&json!({"codex": {"plan_type": "pro"}})));
-        assert!(!slot_known_ineligible_for_skydive(&json!({"codex": {"plan_type": "business"}})));
+        assert!(slot_known_ineligible_for_skydive(
+            &json!({"codex": {"plan_type": "free"}})
+        ));
+        assert!(slot_known_ineligible_for_skydive(
+            &json!({"codex": {"plan_type": "Plus"}})
+        ));
+        assert!(!slot_known_ineligible_for_skydive(
+            &json!({"codex": {"plan_type": "pro"}})
+        ));
+        assert!(!slot_known_ineligible_for_skydive(
+            &json!({"codex": {"plan_type": "business"}})
+        ));
         assert!(!slot_known_ineligible_for_skydive(&json!({})));
     }
 
@@ -1282,17 +1310,35 @@ mod tests {
 
         let mut hdrs = HeaderMap::new();
         assert!(!allow_skydive_egress_proxy_export(&hdrs, Some("sec123")));
-        hdrs.insert("x-heyroute-skydive-want-proxy", HeaderValue::from_static("1"));
+        hdrs.insert(
+            "x-heyroute-skydive-want-proxy",
+            HeaderValue::from_static("1"),
+        );
         assert!(!allow_skydive_egress_proxy_export(&hdrs, None));
         assert!(!allow_skydive_egress_proxy_export(&hdrs, Some("   ")));
         assert!(!allow_skydive_egress_proxy_export(&hdrs, Some("sec123")));
-        hdrs.insert("x-heyroute-skydive-proxy-secret", HeaderValue::from_static("wrong"));
+        hdrs.insert(
+            "x-heyroute-skydive-proxy-secret",
+            HeaderValue::from_static("wrong"),
+        );
         assert!(!allow_skydive_egress_proxy_export(&hdrs, Some("sec123")));
-        hdrs.insert("x-heyroute-skydive-proxy-secret", HeaderValue::from_static("sec123"));
+        hdrs.insert(
+            "x-heyroute-skydive-proxy-secret",
+            HeaderValue::from_static("sec123"),
+        );
         assert!(allow_skydive_egress_proxy_export(&hdrs, Some("sec123")));
-        assert!(claim_local_usage_idempotency("k1:idem_test_1", Duration::from_secs(60)));
-        assert!(!claim_local_usage_idempotency("k1:idem_test_1", Duration::from_secs(60)));
-        assert!(claim_local_usage_idempotency("k2:idem_test_1", Duration::from_secs(60)));
+        assert!(claim_local_usage_idempotency(
+            "k1:idem_test_1",
+            Duration::from_secs(60)
+        ));
+        assert!(!claim_local_usage_idempotency(
+            "k1:idem_test_1",
+            Duration::from_secs(60)
+        ));
+        assert!(claim_local_usage_idempotency(
+            "k2:idem_test_1",
+            Duration::from_secs(60)
+        ));
 
         let dirty = br#"{"session":{"id":"rtc_1","account_id":"acct_secret","email":"sup@example.com","type":"skydive"},"transport":{"sdp":"v=0"}}"#;
         let scrubbed = scrub_skydive_response_body(dirty);

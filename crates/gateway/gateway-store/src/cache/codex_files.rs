@@ -50,7 +50,12 @@ impl GatewayCache {
         .await
     }
 
-    pub async fn codex_realtime_put(&self, call_id: &str, value: &str, ttl: Duration) -> Option<()> {
+    pub async fn codex_realtime_put(
+        &self,
+        call_id: &str,
+        value: &str,
+        ttl: Duration,
+    ) -> Option<()> {
         let mut connection = self.state_redis_connection()?;
         let key = self.redis_key(&format!("{REALTIME_PREFIX}{call_id}"));
         self.state_redis_op(async {

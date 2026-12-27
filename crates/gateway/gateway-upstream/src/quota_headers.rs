@@ -1121,9 +1121,9 @@ fn contains_anthropic_portal_host(text_lower: &str) -> bool {
             );
         let valid_after = match bytes.get(end).copied() {
             None => true,
-            Some(
-                b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';',
-            ) => true,
+            Some(b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';') => {
+                true
+            }
             Some(b) if b.is_ascii_whitespace() => true,
             Some(b'.') => bytes.get(end + 1).is_none_or(|&next| {
                 next.is_ascii_whitespace()
@@ -1309,7 +1309,10 @@ fn extract_anthropic_action_url_from_text(raw: &str) -> Option<String> {
         let end = candidate_slice
             .find(|c: char| {
                 c.is_whitespace()
-                    || matches!(c, '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';')
+                    || matches!(
+                        c,
+                        '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';'
+                    )
             })
             .unwrap_or(candidate_slice.len());
         let candidate = candidate_slice[..end].trim_end_matches('.');
@@ -4729,12 +4732,8 @@ mod tests {
 
         // 1. Claude 403 permission_error with portal.anthropic.com/verify URL -> verification_required + action_url
         let body_403 = r#"{"type":"error","error":{"type":"permission_error","message":"Please verify your account at https://portal.anthropic.com/verify?org=org_abc123&step=id."}}"#;
-        let c403 = classify_upstream_http_response(
-            StatusCode::FORBIDDEN,
-            &headers,
-            Some(body_403),
-            0,
-        );
+        let c403 =
+            classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(body_403), 0);
         assert_eq!(c403.error_class, ErrorClass::AuthError);
         assert!(c403.auth_dead);
         assert_eq!(c403.reason.as_str(), "verification_required");
@@ -4761,12 +4760,8 @@ mod tests {
 
         // 3. Claude 400 with portal.anthropic.com + verif wording & JSON-escaped query
         let body_400 = r#"{"type":"error","error":{"message":"Additional verification required at https:\/\/portal.anthropic.com\/account\/verify?org=1\u0026lang=en"}}"#;
-        let c400 = classify_upstream_http_response(
-            StatusCode::BAD_REQUEST,
-            &headers,
-            Some(body_400),
-            0,
-        );
+        let c400 =
+            classify_upstream_http_response(StatusCode::BAD_REQUEST, &headers, Some(body_400), 0);
         assert_eq!(c400.error_class, ErrorClass::AuthError);
         assert!(c400.auth_dead);
         assert_eq!(c400.reason.as_str(), "verification_required");
@@ -4806,7 +4801,9 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_anthropic_action_candidate("https://portal.anthropic.com/verify\r\nX-Injected: 1"),
+            validate_anthropic_action_candidate(
+                "https://portal.anthropic.com/verify\r\nX-Injected: 1"
+            ),
             None
         );
         assert_eq!(
@@ -4817,18 +4814,17 @@ mod tests {
         );
         // Multi-line prose truncates safely before CRLF, never leaking injected lines
         assert_eq!(
-            extract_anthropic_action_url("Please verify at https://portal.anthropic.com/verify\r\nNext line").as_deref(),
+            extract_anthropic_action_url(
+                "Please verify at https://portal.anthropic.com/verify\r\nNext line"
+            )
+            .as_deref(),
             Some("https://portal.anthropic.com/verify")
         );
 
         // 6. Spoofed host in 403 body must not falsely classify as verification_required or extract URL
         let spoofed = r#"{"type":"error","error":{"type":"permission_error","message":"Visit https://portal.anthropic.com.evil.example/verify?org=xxx"}}"#;
-        let c_spoof = classify_upstream_http_response(
-            StatusCode::FORBIDDEN,
-            &headers,
-            Some(spoofed),
-            0,
-        );
+        let c_spoof =
+            classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(spoofed), 0);
         assert_ne!(c_spoof.reason.as_str(), "verification_required");
         assert_eq!(c_spoof.action_url, None);
 

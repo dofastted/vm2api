@@ -1240,14 +1240,8 @@ async fn query_pool_mortality(
         );
     }
 
-    let mut resp = aggregate_pool_mortality(
-        q,
-        now_ms,
-        &members,
-        &deaths,
-        &usage_by_vm,
-        &attempts_by_vm,
-    );
+    let mut resp =
+        aggregate_pool_mortality(q, now_ms, &members, &deaths, &usage_by_vm, &attempts_by_vm);
     for pool_row in &mut resp.pools {
         let rr_count = members
             .iter()

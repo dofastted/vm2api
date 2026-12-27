@@ -6042,7 +6042,8 @@ impl FailoverRunner {
                     }
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
                     let generic_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
-                    let pre_commit_ms = generic_hop_first_byte_ms.saturating_sub(upstream_headers_ms);
+                    let pre_commit_ms =
+                        generic_hop_first_byte_ms.saturating_sub(upstream_headers_ms);
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("streaming");
                         m.ttft_ms = Some(generic_first_byte_ms);

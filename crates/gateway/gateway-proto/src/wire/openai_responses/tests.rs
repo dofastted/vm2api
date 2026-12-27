@@ -1728,7 +1728,12 @@ fn native_thinking_start_emits_reasoning_item_immediately_without_duplicate_on_s
     )
     .unwrap();
     let after_start = String::from_utf8(out.to_vec()).unwrap();
-    assert_eq!(after_start.matches("event: response.output_item.added\n").count(), 1);
+    assert_eq!(
+        after_start
+            .matches("event: response.output_item.added\n")
+            .count(),
+        1
+    );
     assert!(after_start.contains("\"id\":\"rs_native_1\""));
     assert!(after_start.contains("\"type\":\"reasoning\""));
 
@@ -1753,8 +1758,14 @@ fn native_thinking_start_emits_reasoning_item_immediately_without_duplicate_on_s
     )
     .unwrap();
     let full = String::from_utf8(out.to_vec()).unwrap();
-    assert_eq!(full.matches("event: response.output_item.added\n").count(), 1);
-    assert_eq!(full.matches("event: response.output_item.done\n").count(), 1);
+    assert_eq!(
+        full.matches("event: response.output_item.added\n").count(),
+        1
+    );
+    assert_eq!(
+        full.matches("event: response.output_item.done\n").count(),
+        1
+    );
     assert!(full.contains("\"encrypted_content\":\"enc_blob\""));
 }
 
