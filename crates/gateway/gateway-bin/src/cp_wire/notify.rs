@@ -831,10 +831,11 @@ impl ProcessNotify {
 
     async fn telegram_value(&self, cfg: &Value, message: &Value) -> Result<Value, String> {
         let tg = cfg.get("telegram").cloned().unwrap_or(Value::Null);
-        if !is_truthy(tg.get("bot_token")) || !is_truthy(tg.get("chat_id")) {
+        let resolved = crate::cp_wire::telegram::resolve_route_target(Some(&tg), message);
+        if resolved.bot_token.is_empty() || resolved.chat_id.is_empty() {
             return Err("telegram_not_configured".into());
         }
-        let token = tg.get("bot_token").map(js_str).unwrap_or_default();
+        let token = resolved.bot_token;
         let proxy = tg
             .get("proxy_url")
             .filter(|v| is_truthy(Some(v)))

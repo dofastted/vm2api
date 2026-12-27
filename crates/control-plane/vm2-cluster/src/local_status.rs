@@ -11,8 +11,9 @@
 //! [`LocalHost`] so vm2d supplies the real ones ([`SystemLocalHost`]) and tests fake them.
 
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -478,16 +479,11 @@ pub async fn nat_status(
         out["note"] = json!(format!("面板只监听 {}", js_string(&control["listen_host"])));
         return out;
     }
-    let port = js_number(&control["listen_port"]);
-    let port = js_string(&num_json_any(port));
-    let target = if is_ipv6(&ip) {
-        format!("[{ip}]")
-    } else {
-        ip.clone()
+    let Some((target, port, cmd)) = build_nat_probe_cmd(&ip, &control["listen_port"]) else {
+        out["inbound"] = Value::Null;
+        out["note"] = json!("公网地址或监听端口非法，已拒绝回连探测");
+        return out;
     };
-    let cmd = format!(
-        "timeout 4 bash -c 'exec 3<>/dev/tcp/{ip}/{port}' 2>/dev/null && echo open || echo closed"
-    );
     let probe = exec_collect(&*ob.session, &cmd, EXEC_TIMEOUT, EXEC_MAX)
         .await
         .ok();
@@ -503,15 +499,24 @@ pub async fn nat_status(
     out
 }
 
-/// A JS number for string interpolation (`NaN`, integers without `.0`).
-fn num_json_any(x: f64) -> Value {
-    if x.is_nan() {
-        json!("NaN")
-    } else if x.is_infinite() {
-        json!(if x > 0.0 { "Infinity" } else { "-Infinity" })
-    } else {
-        num_json(x)
+/// Strictly validate `ip` (`std::net::IpAddr`) and `port` (`1..=65535`) before interpolating
+/// into the remote `bash -c 'exec 3<>/dev/tcp/...'` NAT probe command to prevent command
+/// injection via crafted `SSH_CLIENT` or panel port values.
+fn build_nat_probe_cmd(ip: &str, listen_port: &Value) -> Option<(String, u16, String)> {
+    let parsed_ip = IpAddr::from_str(ip.trim()).ok()?;
+    let port_f = js_number(listen_port);
+    if !port_f.is_finite() || port_f.fract() != 0.0 || !(1.0..=65535.0).contains(&port_f) {
+        return None;
     }
+    let port = port_f as u16;
+    let target = match parsed_ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let cmd = format!(
+        "timeout 4 bash -c 'exec 3<>/dev/tcp/{parsed_ip}/{port}' 2>/dev/null && echo open || echo closed"
+    );
+    Some((target, port, cmd))
 }
 
 /// `collectLocalStatus({ listen, containerName, observer, docker })`.
@@ -734,4 +739,61 @@ pub fn system_interfaces() -> Vec<(String, bool)> {
     // SAFETY: `head` came from getifaddrs.
     unsafe { libc::freeifaddrs(head) };
     out
+}
+
+#[cfg(test)]
+mod nat_probe_security_tests {
+    use super::*;
+
+    #[test]
+    fn build_nat_probe_cmd_accepts_valid_ipv4_and_ipv6() {
+        let (target4, port4, cmd4) =
+            build_nat_probe_cmd("203.0.113.10", &json!(8787)).expect("valid ipv4");
+        assert_eq!(target4, "203.0.113.10");
+        assert_eq!(port4, 8787);
+        assert_eq!(
+            cmd4,
+            "timeout 4 bash -c 'exec 3<>/dev/tcp/203.0.113.10/8787' 2>/dev/null && echo open || echo closed"
+        );
+
+        let (target6, port6, cmd6) =
+            build_nat_probe_cmd("2001:db8::1", &json!("443")).expect("valid ipv6");
+        assert_eq!(target6, "[2001:db8::1]");
+        assert_eq!(port6, 443);
+        assert_eq!(
+            cmd6,
+            "timeout 4 bash -c 'exec 3<>/dev/tcp/2001:db8::1/443' 2>/dev/null && echo open || echo closed"
+        );
+    }
+
+    #[test]
+    fn build_nat_probe_cmd_rejects_injection_and_invalid_ports() {
+        for bad_ip in [
+            "1.2.3.4'; id; #",
+            "1.2.3.4$(whoami)",
+            "fe80::1%eth0",
+            "127.0.0.1/80;id",
+            "",
+            "not-an-ip",
+        ] {
+            assert!(
+                build_nat_probe_cmd(bad_ip, &json!(8080)).is_none(),
+                "must reject invalid/malicious ip: {bad_ip}"
+            );
+        }
+
+        for bad_port in [
+            json!(0),
+            json!(-1),
+            json!(65536),
+            json!(8080.5),
+            json!("8080; id"),
+            json!(null),
+        ] {
+            assert!(
+                build_nat_probe_cmd("203.0.113.10", &bad_port).is_none(),
+                "must reject invalid port: {bad_port}"
+            );
+        }
+    }
 }

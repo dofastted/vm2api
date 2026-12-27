@@ -1479,9 +1479,9 @@ mod user_only_tests {
         assert!(user_only_text.contains("User first ask"));
         assert!(user_only_text.contains("attachment_secret_payload"));
 
-        // > 8000 tokens keeps head 8000 tokens only.
-        let mut words = Vec::with_capacity(9_600);
-        for i in 0..9_600 {
+        // > 8000 tokens is capped at the first 8000 tokens (latest turn prioritized first).
+        let mut words = Vec::with_capacity(12_000);
+        for i in 0..12_000 {
             if i == 2_000 {
                 words.push("M2K".to_owned());
             } else if i == 9_500 {

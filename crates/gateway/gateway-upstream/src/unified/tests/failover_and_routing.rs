@@ -3064,7 +3064,7 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     };
     assert_eq!(imm1.status.as_u16(), 400);
     let body1 = String::from_utf8_lossy(&imm1.body);
-    assert!(body1.contains("refusal_guard"), "got: {body1}");
+    assert!(body1.contains("client_protocol_400_guard"), "got: {body1}");
     assert!(body1.contains("工具调用历史配对损坏"), "got: {body1}");
     assert!(
         !body1.contains("toolu_01abc"),
@@ -4292,4 +4292,57 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
 
     a_srv.abort();
     b_srv.abort();
+}
+
+/// Two policy refusals within ten minutes pause the whole account only when
+/// `failover.refusal_account_cooldown` is on.
+pub(super) async fn upstream_refusals_pause_the_account_only_when_switched_on() {
+    use super::thinking_signature_repair::{
+        build_single_anthropic_runner, exec_anthropic_json_or_sse,
+    };
+    for (routing, paused) in [
+        (json!({}), false),
+        (
+            json!({ "failover": { "refusal_account_cooldown": false } }),
+            false,
+        ),
+        (
+            json!({ "failover": { "refusal_account_cooldown": true } }),
+            true,
+        ),
+    ] {
+        let (base_url, server) = spawn_qa_mock_server(|_req| async {
+            http::Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"This request violates our usage policy."}}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+        let runner = build_single_anthropic_runner(&base_url, None, routing.clone());
+        for n in 1..=2 {
+            let (status, _) = exec_anthropic_json_or_sse(
+                &runner,
+                &format!("req-refusal-cooldown-{n}"),
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": false,
+                    "max_tokens": 64,
+                    "messages": [{ "role": "user", "content": "Hello" }]
+                }),
+            )
+            .await;
+            assert_eq!(status, 400, "{routing}");
+        }
+        let node = runner.engine().live_snapshot().nodes.remove(0);
+        assert_eq!(
+            node.node_cooldown_reason.as_deref() == Some("refusal_protective_cooldown"),
+            paused,
+            "{routing}: {:?}",
+            node.node_cooldown_reason
+        );
+        server.abort();
+    }
 }

@@ -281,6 +281,32 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let dynamic_rules = load_dynamic_rules_json(d).await?;
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
     out.insert("dynamic_rules".into(), Value::Array(dynamic_rules));
+    let mut config_warnings: Vec<Value> = Vec::new();
+    let sim_enabled = out.get("similarity_enabled").and_then(Value::as_bool) != Some(false);
+    if !sim_enabled {
+        config_warnings.push(json!({
+            "code": "refusal_similarity_disabled",
+            "severity": "critical",
+            "message": "高危：refusal_similarity_enabled 已关闭，相似违规拒答将无法被本地拦截，账号可能反复命中上游风控。"
+        }));
+    }
+    let hard_rules_on = out
+        .get("risk_audit")
+        .and_then(|v| v.get("hard_rules_enabled"))
+        .and_then(Value::as_bool)
+        != Some(false);
+    if !hard_rules_on {
+        config_warnings.push(json!({
+            "code": "hard_rules_disabled",
+            "severity": "critical",
+            "message": "高危：risk_audit_policy.hard_rules_enabled 已关闭，蒸馏/违规硬规则拦截未生效。"
+        }));
+    }
+    out.insert(
+        "risk_guard_degraded".into(),
+        json!(!config_warnings.is_empty()),
+    );
+    out.insert("config_warnings".into(), Value::Array(config_warnings));
     Ok(Value::Object(out))
 }
 
@@ -906,15 +932,20 @@ async fn session_blocks_post(State(state): State<PanelState>, body: Body) -> Res
                     last_seen_at = EXCLUDED.last_seen_at,
                     source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_session_blocks.source_request_id),
                     reason = EXCLUDED.reason",
-                &[&sess, &now_iso, &request_id, &reason],
+                &[&subject_key, &now_iso, &request_id, &reason],
             )
             .await
         {
             return store_failed(&e);
         }
     } else if expires_at.is_some() && !sess.starts_with("risk:") {
-        if let Err(e) = d.risk.session_remove(&sess).await {
+        if let Err(e) = d.risk.session_remove(&subject_key).await {
             return store_failed(&e);
+        }
+        if subject_key != sess {
+            if let Err(e) = d.risk.session_remove(&sess).await {
+                return store_failed(&e);
+            }
         }
     }
 
@@ -3551,6 +3582,7 @@ fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
             "jev" => "Jev 模型放行".into(),
             "regex" => "正则未命中".into(),
             "fail-open" => "模型故障放行".into(),
+            "user-empty" => "无用户输入豁免".into(),
             "classifier" => "内置分类器豁免".into(),
             "unchecked" => "未检查".into(),
             "platform" => "OpenAI 平台未接入".into(),

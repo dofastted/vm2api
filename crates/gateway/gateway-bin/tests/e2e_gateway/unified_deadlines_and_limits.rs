@@ -45,6 +45,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         auth_delay_ms: AtomicU64,
         conc_delay_ms: AtomicU64,
         rpm_limit: AtomicU32,
+        ingress_cap: AtomicU32,
         rollback_rpm_calls: Arc<AtomicUsize>,
     }
 
@@ -70,6 +71,21 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
             } else {
                 Ok(None)
             }
+        }
+
+        async fn admit_ingress(
+            &self,
+            key: &ApiKeyAuthRecord,
+            now_ms: u64,
+            _request_id: &str,
+        ) -> Result<(gateway_store::RpmCheckResult, Option<ConcurrencyPermit>), StoreError>
+        {
+            self.ingress_cap
+                .store(key.max_concurrency.unwrap_or(0), Ordering::SeqCst);
+            let rpm = self
+                .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+                .await?;
+            Ok((rpm, None))
         }
 
         async fn check_and_incr_rpm(
@@ -287,6 +303,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         auth_delay_ms: AtomicU64::new(0),
         conc_delay_ms: AtomicU64::new(0),
         rpm_limit: AtomicU32::new(0),
+        ingress_cap: AtomicU32::new(0),
         rollback_rpm_calls: Arc::clone(&rollback_rpm_calls),
     });
     let auth_store: Arc<dyn AuthStore> = auth_concrete.clone();
@@ -474,6 +491,9 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         .await
         .unwrap();
     assert_eq!(resp_conc.status(), StatusCode::GATEWAY_TIMEOUT);
+    // A lost Redis reply can retain the original permit without a second acquisition.
+    // The one-account watermark must already apply to the combined admission.
+    assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 3);
     assert!(
         t_conc.elapsed() < Duration::from_millis(350),
         "slow conc exceeded pre-commit deadline: {:?}",

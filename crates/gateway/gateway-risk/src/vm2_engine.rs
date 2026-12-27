@@ -51,7 +51,7 @@ use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -211,6 +211,9 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
+    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
+    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
+    pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
     pub error_message: &'a str,
@@ -992,7 +995,7 @@ fn build_user_only_jev_document(
             cfg.jev.strip_reminders,
             cfg.jev.expand_base64,
         );
-        let (head, _) = crate::text_prepare::truncate_first_tokens_utf8(
+        let (head, _) = crate::text_prepare::truncate_head_tail_tokens_utf8(
             &extracted,
             crate::text_prepare::JEV_MAX_READING_TOKENS,
         );
@@ -1522,7 +1525,7 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
+    ) -> Option<RememberRefusalOutcome> {
         if input.is_auto_mode_classifier || input.http_status != 400 {
             return None;
         }
@@ -1563,7 +1566,7 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
+        Some(outcome)
     }
 
     pub(crate) fn check_prepared_refusal(
@@ -2123,9 +2126,12 @@ mod tests {
             None,
         );
 
-        let prefix = "tokenword ".repeat(1800);
-        let tail = "tailword ".repeat(7500);
-        let user_msg = format!("{prefix} TOKEN_2000_KEEP {tail} TOKEN_9500_DROP");
+        let head_pad = "headword ".repeat(300); // ~675 tokens (< 8,000 window)
+        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens
+        let tail_pad = "tailword ".repeat(3500); // pushes tail sentinel past 8,000 tokens
+        let user_msg = format!(
+            "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
+        );
 
         // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
@@ -2161,8 +2167,9 @@ mod tests {
         ));
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
         assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
-        assert!(anth_doc.contains("TOKEN_2000_KEEP"));
-        assert!(!anth_doc.contains("TOKEN_9500_DROP"));
+        assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
+        assert!(anth_doc.contains("TOKEN_MID_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
         // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({

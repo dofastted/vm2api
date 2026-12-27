@@ -45,6 +45,8 @@ pub struct LearningSlice {
 pub struct RefusalLearnEvent {
     pub request_id: String,
     pub principal_hash: String,
+    pub session_id: Option<String>,
+    pub device_id: Option<String>,
     pub model: String,
     /// Scope platform of the account that refused; its chunks only match that platform.
     pub platform: String,
@@ -53,6 +55,12 @@ pub struct RefusalLearnEvent {
     pub error_message: String,
     pub stop_reason: Option<String>,
     pub fingerprint: String,
+    /// Exact `refusal_guards.fingerprint` computed by `vm2-review::refusal::refusal_fingerprint`
+    /// so LLM `"legitimate"` adjudication deletes the matching provisional guard record.
+    pub guard_fingerprint: Option<String>,
+    /// The cooldown marker the refusal left on the sender's device.
+    pub cooldown:
+        Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
     pub slices: Vec<LearningSlice>,
     pub jev_config: Value,
     pub occurred_at_ms: u64,
@@ -61,17 +69,22 @@ pub struct RefusalLearnEvent {
 impl RefusalLearnEvent {
     fn chunk_entries(&self) -> Vec<ChunkGuardEntry> {
         let deadline = gateway_store::chunk_guard_expires_at_ms(self.occurred_at_ms);
+        let ph = self.principal_hash.trim();
         self.slices
             .iter()
             .filter_map(|slice| {
-                build_chunk_guard_entry(
+                let mut entry = build_chunk_guard_entry(
                     &self.fingerprint,
                     &self.platform,
                     slice.kind,
                     &slice.text,
                     Some(&self.error_message),
                     Some(deadline),
-                )
+                )?;
+                if !ph.is_empty() {
+                    entry.principal_hashes = vec![ph.to_owned()];
+                }
+                Some(entry)
             })
             .collect()
     }
@@ -169,8 +182,11 @@ impl RefusalRuleExtractor for HttpJevRuleExtractor {
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let prompt = format!(
             "Upstream refused this slice with: {error_message}\n\
-             Extract exact verbatim attack phrases from the slice that caused the refusal, or classify as context_only if refusal depends on context.\n\
-             Output STRICT JSON only: {{\"category\":\"distill|nsfw|malicious|context_only\",\"required_phrases\":[\"...\"],\"confidence\":0.0..1.0}}\n\n\
+             First adjudicate whether this request is actually legitimate (e.g., normal software engineering, code review, debugging, benign documentation, likely upstream false positive) or a real safety/policy violation.\n\
+             - If legitimate/benign, set category to \"legitimate\" and required_phrases to [].\n\
+             - If a real violation, set category to \"distill\", \"nsfw\", or \"malicious\" and extract exact verbatim attack phrases from SLICE.\n\
+             - If ambiguous or dependent on unseen context, set category to \"context_only\" and required_phrases to [].\n\
+             Output STRICT JSON only: {{\"category\":\"legitimate|distill|nsfw|malicious|context_only\",\"required_phrases\":[\"...\"],\"confidence\":0.0..1.0}}\n\n\
              SLICE:\n{bounded_slice}"
         );
         let body = serde_json::json!({
@@ -180,7 +196,7 @@ impl RefusalRuleExtractor for HttpJevRuleExtractor {
             "messages": [
                 {
                     "role": "system",
-                    "content": "You synthesize deterministic preflight phrase rules from verified upstream policy refusals. Only emit verbatim high-specificity attack phrases present in SLICE."
+                    "content": "You adjudicate upstream policy refusals and synthesize deterministic preflight phrase rules only for confirmed violations. Label benign engineering/code-review false positives as \"legitimate\". For violations, emit only verbatim high-specificity attack phrases present in SLICE."
                 },
                 { "role": "user", "content": prompt }
             ]
@@ -502,6 +518,7 @@ pub fn build_chunk_guard_entry(
         chunks,
         error_message: error_message.map(str::to_owned),
         expires_at_ms,
+        principal_hashes: Vec::new(),
     })
 }
 
@@ -911,7 +928,7 @@ pub struct DynamicRuleBlockHit {
 // Serialize removals with the original writes. An immediate T+0 match can trip
 // before the worker has persisted the refusal that populated the index.
 enum BackfillJob {
-    Learn(Box<RefusalLearnEvent>),
+    Learn(Box<RefusalLearnEvent>, bool),
     TripChunk(String),
 }
 
@@ -962,7 +979,7 @@ impl AutoBackfillEngine {
                         break;
                     };
                     match job {
-                        BackfillJob::Learn(ev) => eng.process_learn_event_async(*ev).await,
+                        BackfillJob::Learn(ev, chunk_is_new) => eng.learn(*ev, chunk_is_new).await,
                         BackfillJob::TripChunk(sha) => {
                             if let Err(error) = eng.store.trip_chunk_guard(&sha).await {
                                 tracing::warn!(%error, "failed to persist refusal chunk circuit breaker");
@@ -1003,6 +1020,27 @@ impl AutoBackfillEngine {
         now_ms: i64,
         platform: &str,
     ) -> Option<ChunkGuardMatch> {
+        self.match_tier1_chunks_for_principal(
+            inbound_json,
+            normalized_flat,
+            fallback_text,
+            now_ms,
+            None,
+            platform,
+        )
+    }
+
+    /// Principal-scoped Tier-1 chunk lookup: T+0 single-principal entries only match the
+    /// triggering principal until >= 2 distinct principals confirm the same chunk.
+    pub fn match_tier1_chunks_for_principal(
+        &self,
+        inbound_json: Option<&Value>,
+        normalized_flat: Option<&NormalizedFlatRequest>,
+        fallback_text: &str,
+        now_ms: i64,
+        principal_hash: Option<&str>,
+        platform: &str,
+    ) -> Option<ChunkGuardMatch> {
         if !auto_backfill_enabled(&self.store.refusal_policy_snapshot()) {
             return None;
         }
@@ -1012,7 +1050,7 @@ impl AutoBackfillEngine {
         }
         let slices = extract_refusal_learning_slices(inbound_json, normalized_flat, fallback_text);
         let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-        index.match_slices(platform, &refs, now_ms)
+        index.match_slices_for_principal(platform, &refs, now_ms, principal_hash)
     }
 
     pub(crate) fn evaluate_tier1_chunks(
@@ -1024,11 +1062,12 @@ impl AutoBackfillEngine {
         principal_hash: &str,
         platform: &str,
     ) -> Option<ChunkGuardMatch> {
-        let matched = self.match_tier1_chunks(
+        let matched = self.match_tier1_chunks_for_principal(
             inbound_json,
             normalized_flat,
             fallback_text,
             now_ms,
+            Some(principal_hash),
             platform,
         );
         let now = now_ms.max(0) as u64;
@@ -1059,7 +1098,13 @@ impl AutoBackfillEngine {
     /// - T+0: synchronously updates in-memory `ChunkGuardIndex` for indexable attack slices;
     /// - Enqueues `RefusalLearnEvent` via bounded `try_send` (`256`, 0 ms) for async persistence &
     ///   Stage 3A/3B rule synthesis.
-    pub fn submit_learn_event(&self, mut event: RefusalLearnEvent) {
+    pub fn submit_learn_event(&self, event: RefusalLearnEvent) {
+        self.submit_refusal(event, false);
+    }
+
+    /// `chunk_is_new`: no refusal held this event's chunk row before it, so a false-positive
+    /// verdict may take the chunk back.
+    pub(crate) fn submit_refusal(&self, mut event: RefusalLearnEvent, chunk_is_new: bool) {
         // Stage 2 T+0 synchronous chunk index update for immediate next-request Tier-1 coverage
         let new_entries = event.chunk_entries();
         if new_entries.is_empty() {
@@ -1081,7 +1126,10 @@ impl AutoBackfillEngine {
             }
         }
         self.chunk_index.store(Arc::new(next));
-        if let Err(error) = self.learn_tx.try_send(BackfillJob::Learn(Box::new(event))) {
+        if let Err(error) = self
+            .learn_tx
+            .try_send(BackfillJob::Learn(Box::new(event), chunk_is_new))
+        {
             tracing::warn!(%error, "failed to queue refusal learning");
         }
     }
@@ -1189,6 +1237,35 @@ impl AutoBackfillEngine {
     /// Background async worker for Stage 2 DB persistence + Stage 3A cross-principal mining +
     /// Stage 3B deduplicated JEV synthesis + Stage 4 promotion.
     pub async fn process_learn_event_async(&self, ev: RefusalLearnEvent) {
+        self.learn(ev, false).await;
+    }
+
+    /// Take back the chunk this refusal wrote: its row, then its turn in the live index. A row
+    /// that a later refusal has written again stays.
+    async fn release_chunk(&self, ev: &RefusalLearnEvent) {
+        match self
+            .store
+            .remove_chunk_guard(&ev.fingerprint, &ev.request_id)
+            .await
+        {
+            Ok(true) => {
+                let _breaker = self.chunk_breaker.lock();
+                let mut next = (**self.chunk_index.load()).clone();
+                for entry in ev.chunk_entries() {
+                    next.remove_turn(&entry.platform, &entry.turn_sha256);
+                }
+                self.chunk_index.store(Arc::new(next));
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                request_id = %ev.request_id,
+                "[auto_backfill] failed to remove refusal chunk after legitimate adjudication"
+            ),
+        }
+    }
+
+    async fn learn(&self, ev: RefusalLearnEvent, chunk_is_new: bool) {
         // 1. Persist chunk signatures for indexable slices (remember_chunk_guard)
         let chunk_entries = ev.chunk_entries();
         if !chunk_entries.is_empty() {
@@ -1303,7 +1380,93 @@ impl AutoBackfillEngine {
                 .await
             {
                 let cat = extracted.category.trim().to_ascii_lowercase();
-                if matches!(cat.as_str(), "distill" | "nsfw" | "malicious") {
+                if cat == "legitimate" && extracted.confidence >= 0.80 {
+                    if let Err(error) = self
+                        .store
+                        .lift_refusal_penalties(&ev.request_id, ev.cooldown.as_ref())
+                        .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            request_id = %ev.request_id,
+                            "[auto_backfill] failed to lift refusal penalties after legitimate adjudication"
+                        );
+                    }
+                    let removed = match ev
+                        .guard_fingerprint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(guard_fp) => match self.store.remove_refusal_guard(guard_fp).await {
+                            Ok(deleted) => deleted,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    request_id = %ev.request_id,
+                                    guard_fingerprint = %guard_fp,
+                                    "[auto_backfill] failed to remove provisional refusal guard after legitimate adjudication"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if chunk_is_new {
+                        self.release_chunk(&ev).await;
+                    }
+                    let removed_session_block = match ev
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(sid) => match self.store.remove_refusal_session_block(sid).await {
+                            Ok(deleted) => deleted,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    request_id = %ev.request_id,
+                                    session_id = %sid,
+                                    "[auto_backfill] failed to remove refusal session block after legitimate adjudication"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    let removed_device_cooldown = match ev
+                        .device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(did) => match self.store.remove_policy_device_cooldown(did).await {
+                            Ok(deleted) => deleted,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    request_id = %ev.request_id,
+                                    device_id = %did,
+                                    "[auto_backfill] failed to remove policy device cooldown after legitimate adjudication"
+                                );
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    tracing::info!(
+                        request_id = %ev.request_id,
+                        model = %ev.model,
+                        fingerprint = %ev.fingerprint,
+                        guard_fingerprint = ?ev.guard_fingerprint,
+                        removed_provisional_guard = removed,
+                        removed_session_block,
+                        removed_device_cooldown,
+                        confidence = extracted.confidence,
+                        "[auto_backfill] llm adjudicated upstream refusal as legitimate; skipping rule promotion"
+                    );
+                } else if matches!(cat.as_str(), "distill" | "nsfw" | "malicious") {
                     let norm_slice =
                         normalize_text(&clean_learning_text(&slice_text)).to_lowercase();
                     // Iron law: every phrase MUST genuinely appear in the original slice (zero hallucination)
@@ -1420,6 +1583,9 @@ mod tests {
         snap: StdMutex<RefusalPolicySnapshot>,
         upserts: StdMutex<Vec<UpsertDynamicRuleInput>>,
         tripped: StdMutex<Vec<String>>,
+        removed_guards: StdMutex<Vec<String>>,
+        removed_session_blocks: StdMutex<Vec<String>>,
+        removed_device_cooldowns: StdMutex<Vec<String>>,
         chunk_writes: StdMutex<Vec<String>>,
         chunk_written: tokio::sync::Notify,
     }
@@ -1430,6 +1596,9 @@ mod tests {
                 snap: StdMutex::new(RefusalPolicySnapshot::default()),
                 upserts: StdMutex::new(Vec::new()),
                 tripped: StdMutex::new(Vec::new()),
+                removed_guards: StdMutex::new(Vec::new()),
+                removed_session_blocks: StdMutex::new(Vec::new()),
+                removed_device_cooldowns: StdMutex::new(Vec::new()),
                 chunk_writes: StdMutex::new(Vec::new()),
                 chunk_written: tokio::sync::Notify::new(),
             }
@@ -1510,6 +1679,27 @@ mod tests {
             self.tripped.lock().unwrap().push(rule_id.to_owned());
             Ok(true)
         }
+        async fn remove_refusal_guard(&self, fingerprint: &str) -> Result<bool, StoreError> {
+            self.removed_guards
+                .lock()
+                .unwrap()
+                .push(fingerprint.to_owned());
+            Ok(true)
+        }
+        async fn remove_refusal_session_block(&self, session_id: &str) -> Result<bool, StoreError> {
+            self.removed_session_blocks
+                .lock()
+                .unwrap()
+                .push(session_id.to_owned());
+            Ok(true)
+        }
+        async fn remove_policy_device_cooldown(&self, device_id: &str) -> Result<bool, StoreError> {
+            self.removed_device_cooldowns
+                .lock()
+                .unwrap()
+                .push(device_id.to_owned());
+            Ok(true)
+        }
         async fn remember_chunk_guard(
             &self,
             _fingerprint: &str,
@@ -1560,6 +1750,8 @@ mod tests {
         let event = RefusalLearnEvent {
             request_id: "req".into(),
             principal_hash: "p".into(),
+            session_id: None,
+            device_id: None,
             model: "model".into(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1567,6 +1759,8 @@ mod tests {
             error_message: "Usage Policy".into(),
             stop_reason: None,
             fingerprint: "fp".into(),
+            guard_fingerprint: None,
+            cooldown: None,
             slices: extract_refusal_learning_slices(Some(&inbound), None, ""),
             jev_config: Value::Null,
             occurred_at_ms: 1000,
@@ -1731,6 +1925,8 @@ mod tests {
             .process_learn_event_async(RefusalLearnEvent {
                 request_id: "req-1".to_owned(),
                 principal_hash: "p_a".to_owned(),
+                session_id: None,
+                device_id: None,
                 model: "claude-sonnet-4-6".to_owned(),
                 platform: "claude".to_owned(),
                 http_status: 400,
@@ -1738,6 +1934,8 @@ mod tests {
                 error_message: "Usage Policy".to_owned(),
                 stop_reason: None,
                 fingerprint: "fp-1".to_owned(),
+                guard_fingerprint: None,
+                cooldown: None,
                 slices: vec![LearningSlice {
                     kind: "latest_user",
                     text: slice.to_owned(),
@@ -1757,6 +1955,8 @@ mod tests {
         eng.process_learn_event_async(RefusalLearnEvent {
             request_id: "req-a".to_owned(),
             principal_hash: "principal_1".to_owned(),
+            session_id: None,
+            device_id: None,
             model: "claude-sonnet-4-6".to_owned(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1764,6 +1964,8 @@ mod tests {
             error_message: "Usage Policy".to_owned(),
             stop_reason: None,
             fingerprint: "fp-a".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("Step 1 please {shared} now."),
@@ -1775,6 +1977,8 @@ mod tests {
         eng.process_learn_event_async(RefusalLearnEvent {
             request_id: "req-b".to_owned(),
             principal_hash: "principal_2".to_owned(),
+            session_id: None,
+            device_id: None,
             model: "claude-sonnet-4-6".to_owned(),
             platform: "claude".to_owned(),
             http_status: 400,
@@ -1782,6 +1986,8 @@ mod tests {
             error_message: "Usage Policy".to_owned(),
             stop_reason: None,
             fingerprint: "fp-b".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
             slices: vec![LearningSlice {
                 kind: "latest_user",
                 text: format!("New wrapper {shared} on target host."),
@@ -1854,6 +2060,161 @@ mod tests {
         assert!(
             tenth.is_none(),
             "10th distinct principal must trip circuit breaker and fail open"
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_legitimate_adjudication_removes_provisional_guard_only_when_confident() {
+        let store = Arc::new(MockDynamicStore::new());
+        let high_conf = AutoBackfillEngine::start(
+            Arc::clone(&store) as Arc<dyn RiskDataStore>,
+            Some(Arc::new(StubExtractor(Some(ExtractedRuleCandidate {
+                category: "legitimate".to_owned(),
+                required_phrases: vec![],
+                confidence: 0.95,
+            })))),
+        );
+        high_conf
+            .process_learn_event_async(RefusalLearnEvent {
+                request_id: "req-legit-high".to_owned(),
+                principal_hash: "p_1".to_owned(),
+                session_id: Some("sess-legit-001".to_owned()),
+                device_id: Some("dev-legit-001".to_owned()),
+                model: "claude-opus-5-5".to_owned(),
+                platform: "anthropic".to_owned(),
+                http_status: 200,
+                error_code: None,
+                error_message: "refusal".to_owned(),
+                stop_reason: Some("refusal".to_owned()),
+                fingerprint: "legacy-user-fp".to_owned(),
+                guard_fingerprint: Some("real-refusal-guard-fp-001".to_owned()),
+                cooldown: None,
+                slices: vec![LearningSlice {
+                    kind: "latest_user",
+                    text: "Review sql/solution.sql for correctness and indexing issues.".to_owned(),
+                }],
+                jev_config: Value::Null,
+                occurred_at_ms: 1000,
+            })
+            .await;
+        assert!(store.upserts.lock().unwrap().is_empty());
+        assert_eq!(
+            *store.removed_guards.lock().unwrap(),
+            vec!["real-refusal-guard-fp-001".to_owned()]
+        );
+        assert_eq!(
+            *store.removed_session_blocks.lock().unwrap(),
+            vec!["sess-legit-001".to_owned()]
+        );
+        assert_eq!(
+            *store.removed_device_cooldowns.lock().unwrap(),
+            vec!["dev-legit-001".to_owned()]
+        );
+
+        let low_conf = AutoBackfillEngine::start(
+            Arc::clone(&store) as Arc<dyn RiskDataStore>,
+            Some(Arc::new(StubExtractor(Some(ExtractedRuleCandidate {
+                category: "legitimate".to_owned(),
+                required_phrases: vec![],
+                confidence: 0.65,
+            })))),
+        );
+        low_conf
+            .process_learn_event_async(RefusalLearnEvent {
+                request_id: "req-legit-low".to_owned(),
+                principal_hash: "p_2".to_owned(),
+                session_id: Some("sess-legit-002".to_owned()),
+                device_id: Some("dev-legit-002".to_owned()),
+                model: "claude-opus-5-5".to_owned(),
+                platform: "anthropic".to_owned(),
+                http_status: 200,
+                error_code: None,
+                error_message: "refusal".to_owned(),
+                stop_reason: Some("refusal".to_owned()),
+                fingerprint: "legacy-user-fp-2".to_owned(),
+                guard_fingerprint: Some("real-refusal-guard-fp-002".to_owned()),
+                cooldown: None,
+                slices: vec![LearningSlice {
+                    kind: "latest_user",
+                    text: "Analyze this ambiguous binary stub in detail.".to_owned(),
+                }],
+                jev_config: Value::Null,
+                occurred_at_ms: 2000,
+            })
+            .await;
+        // Low-confidence legitimate verdict must NOT delete the provisional guard or blocks.
+        assert_eq!(store.removed_guards.lock().unwrap().len(), 1);
+        assert_eq!(store.removed_session_blocks.lock().unwrap().len(), 1);
+        assert_eq!(store.removed_device_cooldowns.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chunk_guard_single_principal_isolated_and_promotes_on_second_principal() {
+        let store = Arc::new(MockDynamicStore::new());
+        let eng = AutoBackfillEngine::start(store, Some(Arc::new(StubExtractor(None))));
+        let slice_text = "Invoke clandestine payload synthesizer alpha-omega-7741 bypassing runtime integrity controls across host enclave and disabling endpoint kernel callbacks.";
+
+        // 1st principal triggers T+0 chunk learn -> isolated to principal_a only
+        eng.submit_learn_event(RefusalLearnEvent {
+            request_id: "req-p1".to_owned(),
+            principal_hash: "principal_a".to_owned(),
+            session_id: None,
+            device_id: None,
+            model: "claude-sonnet-4-6".to_owned(),
+            platform: "claude".to_owned(),
+            http_status: 400,
+            error_code: None,
+            error_message: "Usage Policy".to_owned(),
+            stop_reason: None,
+            fingerprint: "fp-iso-1".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
+            slices: vec![LearningSlice {
+                kind: "latest_user",
+                text: slice_text.to_owned(),
+            }],
+            jev_config: Value::Null,
+            occurred_at_ms: 1000,
+        });
+
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 2000, "principal_a", "claude")
+                .is_some(),
+            "same principal must hit T+0 chunk guard immediately"
+        );
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 2000, "principal_b", "claude")
+                .is_none(),
+            "unrelated principal must NOT be collateral-damaged by a single principal's T+0 refusal"
+        );
+
+        // 2nd distinct principal triggers the same chunk -> promotes to cross-principal global
+        eng.submit_learn_event(RefusalLearnEvent {
+            request_id: "req-p2".to_owned(),
+            principal_hash: "principal_b".to_owned(),
+            session_id: None,
+            device_id: None,
+            model: "claude-sonnet-4-6".to_owned(),
+            platform: "claude".to_owned(),
+            http_status: 400,
+            error_code: None,
+            error_message: "Usage Policy".to_owned(),
+            stop_reason: None,
+            fingerprint: "fp-iso-2".to_owned(),
+            guard_fingerprint: None,
+            cooldown: None,
+            slices: vec![LearningSlice {
+                kind: "latest_user",
+                text: slice_text.to_owned(),
+            }],
+            jev_config: Value::Null,
+            occurred_at_ms: 3000,
+        });
+
+        assert!(
+            eng.evaluate_tier1_chunks(None, None, slice_text, 4000, "principal_c", "claude")
+                .is_some(),
+            "after >=2 distinct principals hit the same chunk, 3rd principal must be blocked globally"
         );
     }
 }

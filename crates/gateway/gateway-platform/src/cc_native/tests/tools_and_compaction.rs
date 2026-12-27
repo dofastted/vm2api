@@ -1635,3 +1635,78 @@ pub(super) fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_opena
     assert!(tools[1].get("description").is_none());
     assert!(tools[1].get("strict").is_none());
 }
+
+#[test]
+fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "claude-opus-5-5".to_owned();
+    req.items.push(FlatItem::user_text(0, "review code"));
+
+    // 1. Versioned server tool carrying non-Anthropic `model: "group/ds-km"` & extra fields
+    let mut fetch = gateway_ir::FlatToolDef::function("web_fetch", None, Value::Null);
+    fetch.server_tool_type = Some(CompactString::const_new("web_fetch_20250910"));
+    fetch.raw_server_spec = Some(json!({
+        "type": "web_fetch_20250910",
+        "name": "web_fetch",
+        "model": "group/ds-km",
+        "vendor_ext": "drop_me",
+        "max_uses": 3
+    }));
+    req.tools.push(fetch);
+
+    // 2. Advisor tool carrying bogus third-party model vs valid Claude model
+    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
+    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_bad.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km",
+        "max_uses": 2,
+        "extra_flag": true
+    }));
+    req.tools.push(adv_bad);
+
+    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor_ok", None, Value::Null);
+    adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_ok.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor_ok",
+        "model": "claude-opus-4-6",
+        "max_uses": 1
+    }));
+    req.tools.push(adv_ok);
+
+    // 3. Regular function tool carrying `model` in raw_server_spec
+    let mut fn_tool = gateway_ir::FlatToolDef::function(
+        "Read",
+        Some("read file".to_owned()),
+        json!({"type": "object"}),
+    );
+    fn_tool.raw_server_spec = Some(json!({
+        "name": "Read",
+        "model": "group/ds-km",
+        "allowed_callers": ["direct"]
+    }));
+    req.tools.push(fn_tool);
+
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-wl");
+    let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+    let tools = outbound.payload.tools.expect("tools present");
+    assert_eq!(tools.len(), 4);
+
+    assert_eq!(tools[0]["type"], "web_fetch_20250910");
+    assert_eq!(tools[0]["max_uses"], 3);
+    assert!(tools[0].get("model").is_none());
+    assert!(tools[0].get("vendor_ext").is_none());
+
+    assert_eq!(tools[1]["type"], "advisor_20260301");
+    assert!(tools[1].get("model").is_none());
+    assert!(tools[1].get("extra_flag").is_none());
+
+    assert_eq!(tools[2]["model"], "claude-opus-4-6");
+
+    assert_eq!(tools[3]["name"], "Read");
+    assert_eq!(tools[3]["allowed_callers"], json!(["direct"]));
+    assert!(tools[3].get("model").is_none());
+}

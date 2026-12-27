@@ -121,6 +121,16 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 
 `evidence.snapshot_enabled`（布尔，默认 false）决定普通成功请求是否新增会话快照，只有写成 `true` 才开启，保存后不用重启。它不影响拒绝和认证事件留证。关闭时，这些事件之前的正常请求不会留下会话快照，只有事件当次的请求会留证。已有快照仍按上面的规则清理。面板没有这个开关，PUT 也不写它，要直接改 `config/routing.json`。面板保存设置时会用它启动时读到的内容写回，长期开启请改完后重启一次，否则下次保存会把这个键恢复成改动前的样子。
 
+三个保护开关默认都关闭，缺省或不是布尔 `true` 时也按关闭处理。用 `PUT /api/panel/routing` 提交，或直接改 `routing.json`，保存后生效，不用重启。面板没有对应控件。
+
+|路径|打开后的行为|读取方|
+|---|---|---|
+|failover.account_auto_stop|每 30 秒检查一次账号健康记录，把已封号、凭据吊销、需验证或需重新登录的 Claude、Codex、Google 账号停用，并写处置记录和通知。所属厂牌的 `credential_health` 不是 `enforce`，或该厂牌批量熔断时，本轮跳过。手动启用、解封或重新导入凭据后，只有之后的新记录才会再次停用。关闭时不停用、不写处置记录|gateway-bin 账号处置任务|
+|failover.refusal_account_cooldown|同一账号 10 分钟内收到 2 次内容拒答，整个账号冷却 20 分钟，1 小时内再犯冷却 30 分钟|gateway-upstream unified|
+|concurrency.small_pool_key_cap|Key 绑定的 Claude 池可用账号少于 4 个，或在途请求达到可用账号数的 3 倍时，把该 Key 的并发压到可用账号数的 3 倍。没绑池的 Key 不受影响|gateway-bin Key 并发检查|
+
+例如 `{"failover":{"account_auto_stop":true}}`。
+
 GET 和 PUT 回执按运行时读取规则补齐省略的设置，缺省值仅用于返回。
 
 - `quota.exhaustion_guard` 默认 false，`quota.exhaustion_guard_new_session` 默认 0.85，取值不超过 `quota.exhaustion_guard_stop`（默认 0.95）。`inference.prewarm_enabled` 默认 false。

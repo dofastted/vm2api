@@ -270,7 +270,7 @@ impl GeminiPanel {
                     )));
                 };
                 if schedulable {
-                    self.retest(id, None, None).await?;
+                    self.retest_for_enable(id).await?;
                     self.cancel_auto_stop(id, &actor, "schedule_reopened", None, None, true);
                 }
                 let mut patch = Map::new();
@@ -876,15 +876,15 @@ impl GeminiPanel {
         })
     }
 
-    pub(crate) fn test_model(
+    pub(crate) fn test_model_candidates(
         &self,
         env: &Value,
         requested: Option<&str>,
         after: Option<&str>,
         allowed: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         let models = self.deps.catalog.project_models(env).testable;
-        let mut candidates: Vec<_> = models
+        let mut candidates: Vec<&String> = models
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")
@@ -911,30 +911,85 @@ impl GeminiPanel {
             )
         });
         // Last attempted model is the cursor. A removed model starts a new pass.
-        let next = after
-            .and_then(|last| candidates.iter().position(|m| m.as_str() == last))
-            .and_then(|pos| candidates.get(pos + 1));
-        next.or_else(|| candidates.first()).copied().cloned()
+        if let Some(pos) = after.and_then(|last| candidates.iter().position(|m| m.as_str() == last))
+        {
+            let mut rotated = Vec::with_capacity(candidates.len());
+            rotated.extend(candidates[pos + 1..].iter().copied().cloned());
+            rotated.extend(candidates[..=pos].iter().copied().cloned());
+            return rotated;
+        }
+        candidates.into_iter().cloned().collect()
     }
 
-    pub(crate) async fn retest(
+    pub(crate) fn test_model(
+        &self,
+        env: &Value,
+        requested: Option<&str>,
+        after: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.test_model_candidates(env, requested, after, allowed)
+            .into_iter()
+            .next()
+    }
+
+    pub async fn retest(
         &self,
         id: &str,
         requested: Option<&str>,
         group: Option<&str>,
     ) -> Result<crate::testchat::Run, PanelError> {
         let env = self.deps.host.call("get", id_payload(id)).await?;
-        let model = self
-            .test_model(&env, requested, None, |model| {
-                group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
-            })
-            .ok_or_else(|| PanelError::host("gemini_model_unavailable", 409))?;
-        let run_id = self
-            .start_model_test(id, &model, "Reply OK", &Value::Null)
-            .await?;
+        let mut candidates = self.test_model_candidates(&env, requested, None, |model| {
+            group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
+        });
+        // If a quota-group probe matches no visible model on this tier (e.g. Starter without
+        // gemini-4-neon), fall back to the environment's visible models instead of getting stuck
+        // with HTTP 409 gemini_model_unavailable.
+        if candidates.is_empty() && group.is_some() {
+            candidates = self.test_model_candidates(&env, requested, None, |_| true);
+        }
+        if candidates.is_empty() {
+            return Err(PanelError::host("gemini_model_unavailable", 409));
+        }
+        let mut last_err: Option<PanelError> = None;
+        let mut started_run_id: Option<String> = None;
+        for model in candidates {
+            match self
+                .start_model_test(id, &model, "Reply OK", &Value::Null)
+                .await
+            {
+                Ok(run_id) => {
+                    started_run_id = Some(run_id);
+                    break;
+                }
+                Err(err) if err.code() == "gemini_model_unavailable" => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let run_id = match started_run_id {
+            Some(run_id) => run_id,
+            None => {
+                return Err(
+                    last_err.unwrap_or_else(|| PanelError::host("gemini_model_unavailable", 409))
+                );
+            }
+        };
         let run = self.test_runs.wait(id, &run_id).await?;
         self.invalidate_inventory_cache(Some(id));
         Ok(run)
+    }
+
+    /// The model test of a manual enable. An earlier ban is lifted first, because a passing test
+    /// cannot replace it; what the test itself reports does not stop the environment again.
+    pub(crate) async fn retest_for_enable(&self, id: &str) -> Result<(), PanelError> {
+        self.deps.slot_sync.manual_enabled(id).await;
+        let run = self.retest(id, None, None).await;
+        self.deps.slot_sync.manual_enabled(id).await;
+        run.map(drop)
     }
 
     async fn start_model_test(
@@ -1136,7 +1191,7 @@ impl GeminiPanel {
         if !patch.is_empty() {
             let reopened = patch.get("schedulable") == Some(&Value::Bool(true));
             if reopened {
-                self.retest(id, None, None).await?;
+                self.retest_for_enable(id).await?;
                 self.cancel_auto_stop(id, actor, "schedule_reopened", None, None, true);
             }
             if let Err(e) = self.deps.prefs.patch(id, &patch) {
@@ -1199,7 +1254,7 @@ impl GeminiPanel {
         self.deps.catalog_sync.sync_discovered_models(&env);
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_enable").await;
-        self.retest(id, None, None).await?;
+        self.retest_for_enable(id).await?;
         self.deps
             .prefs
             .patch(

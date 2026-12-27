@@ -161,11 +161,12 @@ fn iso_parses(s: &str) -> bool {
 /// `normalizeJevUsage(value)` with the row id supplied (`randomUUID()` in Node) and the clock for
 /// the fallback `created_at`.
 pub fn normalize_jev_usage(value: &AttemptUsage, id: String, now_ms: i64) -> JevUsageEvent {
-    let provider = if ["jev", "laya", "modernbert"].contains(&value.provider.as_str()) {
-        value.provider.clone()
-    } else {
-        "jev".into()
-    };
+    let provider =
+        if ["jev", "laya", "modernbert", "deepseek_fallback"].contains(&value.provider.as_str()) {
+            value.provider.clone()
+        } else {
+            "jev".into()
+        };
     let usage = value.usage.as_ref();
     let input = count(usage.and_then(|u| u.get("input_tokens")));
     let output = count(usage.and_then(|u| u.get("output_tokens")));

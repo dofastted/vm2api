@@ -390,6 +390,11 @@ async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_deadline() 
 }
 
 #[tokio::test]
+async fn upstream_refusals_pause_the_account_only_when_switched_on() {
+    failover_and_routing::upstream_refusals_pause_the_account_only_when_switched_on().await;
+}
+
+#[tokio::test]
 async fn upstream_refusal_stalled_risk_store_retains_inflight_token_and_respects_deadline() {
     failover_and_routing::upstream_refusal_stalled_risk_store_retains_inflight_token_and_respects_deadline().await;
 }

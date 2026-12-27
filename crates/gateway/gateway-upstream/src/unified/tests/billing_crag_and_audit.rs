@@ -5032,6 +5032,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                     },
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                 });
             }
@@ -5043,6 +5044,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                         message: "请求被协议拦截: 决策模型判定违规".to_owned(),
                     },
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                     intercept: Some(BLOCK_INTERCEPT.to_owned()),
                 })
@@ -5050,6 +5052,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                 Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Allow,
                     block_labels: None,
+                    refusal_kind: None,
                     block_details: None,
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                 })

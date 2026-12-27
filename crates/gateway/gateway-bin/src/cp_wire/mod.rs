@@ -82,6 +82,7 @@ pub mod probe;
 pub mod quota_feed;
 pub mod refresh_record;
 pub mod release;
+pub mod remediation;
 pub mod retention;
 pub mod slotexec;
 pub mod slots;

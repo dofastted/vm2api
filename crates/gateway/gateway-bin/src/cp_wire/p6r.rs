@@ -2781,6 +2781,27 @@ impl P6Runtime {
         self.engine_unrest_with(vm_id, false)
     }
 
+    /// Undoes an automatic stop of this slot. `account_uuid` is the account just imported.
+    async fn undo_auto_stop(&self, vm_id: &str, account_uuid: Option<&str>) {
+        let key = self.node_key(vm_id);
+        let node_type = key.split(':').next().unwrap_or_default();
+        let done = self
+            .store
+            .remediation()
+            .finish_manual_enable(node_type, vm_id, account_uuid)
+            .await;
+        match done {
+            Ok(c) => {
+                if c.publish(self.store.cache().as_ref()) {
+                    // A held ban is never refreshed by later evidence, so it has to go too.
+                    self.engine_unrest_with(vm_id, true);
+                    (self.on_resync)("manual_enable");
+                }
+            }
+            Err(e) => tracing::warn!(vm_id, error = %e, "manual enable was not recorded"),
+        }
+    }
+
     fn engine_delete_sticky(&self, vm_id: &str) {
         if let Ok(q) = serde_json::from_value::<scheduler_proto::StickyQuery>(
             json!({ "node_key": self.node_key(vm_id) }),
@@ -3044,6 +3065,10 @@ impl SlotSchedRuntime for P6Runtime {
     async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
         self.engine_unrest_with(vm_id, clear_ban);
         (self.on_resync)("slot_unrest");
+    }
+
+    async fn manual_enabled(&self, vm_id: &str) {
+        self.undo_auto_stop(vm_id, None).await;
     }
 
     fn notify_capacity(&self, _key: &str) {
@@ -4830,7 +4855,14 @@ impl SlotCredRuntime for P6Runtime {
         let sup = self.host.supervisor.clone();
         let vm_owned = vm.clone();
         tokio::spawn(async move {
-            let _ = sup.restart(&vm_owned, 15_000, false).await;
+            let res = sup.restart(&vm_owned, 15_000, false).await;
+            if res.get("ok") != Some(&Value::Bool(true)) {
+                tracing::warn!(
+                    vm = %s(&vm_owned, "id"),
+                    result = %res,
+                    "[p6r] reload_kernel_when_idle restart failed"
+                );
+            }
         });
     }
 
@@ -5090,6 +5122,17 @@ impl SlotCredRuntime for P6Runtime {
         self.engine_unrest(vm_id);
     }
 
+    async fn credential_imported(&self, vm_id: &str, account_uuid: Option<&str>) {
+        self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(self.node_key(vm_id)),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: true,
+        });
+        self.undo_auto_stop(vm_id, account_uuid).await;
+    }
+
     fn account_repo_clear_email(&self, vm_id: &str) {
         if let Some(mut acc) = self.accounts.get(vm_id) {
             acct::clear_email(&mut acc, vm_id);
@@ -5140,7 +5183,9 @@ impl SlotCredRuntime for P6Runtime {
     async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
         let seats = {
             let ctl = self.proxies_view.0.ctl.lock().await;
-            ctl.pool.pool.open_seats(proxy_id)
+            ctl.pool
+                .pool
+                .open_seats(proxy_id, vm2_slot::exit::BindPlatform::Codex)
         };
         Ok(self.codex_cred.batch_capacity(seats))
     }

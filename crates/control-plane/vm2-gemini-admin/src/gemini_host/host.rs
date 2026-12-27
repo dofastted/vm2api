@@ -91,6 +91,7 @@ host_ops! {
     LicenseStatus => "license-status",
     LicenseReleaseCandidate => "license-release-candidate",
     LicenseClear => "license-clear",
+    ReapOrphanDirs => "reap_orphan_dirs",
 }
 
 impl HostOp {
