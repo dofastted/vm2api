@@ -1791,7 +1791,8 @@ impl FailoverRunner {
         // rather than silent HTTP headers, so they must not hit the 55s silent HTTP proxy cap.
         let has_live_keepalive =
             pre_commit_keepalive || ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs;
-        let eff_deadline_ms = if has_live_keepalive && facts.stream && !panel_diagnostics {
+        let keepalive_stream = has_live_keepalive && facts.stream && !panel_diagnostics;
+        let eff_deadline_ms = if keepalive_stream {
             super::lifecycle::keepalive_deadline_for_family(
                 &eff_cfg,
                 &routing_snap.raw,
@@ -1854,6 +1855,7 @@ impl FailoverRunner {
             eff_cfg,
             account_cap,
             max_switches,
+            keepalive_stream,
             eff_deadline_ms,
             local_deadline,
             deadline,
@@ -2420,6 +2422,8 @@ pub(super) struct PreDispatchGateReady<'a> {
     pub(super) eff_cfg: FailoverConfig,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
+    /// The client gets heartbeats before the first byte, so the long pre-commit deadline applies.
+    pub(super) keepalive_stream: bool,
     pub(super) eff_deadline_ms: u64,
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,

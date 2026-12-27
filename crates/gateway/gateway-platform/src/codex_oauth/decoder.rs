@@ -1209,7 +1209,14 @@ impl ResponsesUpstreamEventDecoder {
                 self.ensure_message_started(out);
                 return Ok(());
             }
-            "" | "ping" | "keepalive" | "response.keepalive" => return Ok(()),
+            // Quota and session metadata arrive before the output. The quota tap reads the raw frames.
+            ""
+            | "ping"
+            | "keepalive"
+            | "response.keepalive"
+            | "codex.rate_limits"
+            | "codex.response.metadata"
+            | "response.metadata" => return Ok(()),
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     self.handle_output_item(item, output_index, item_id, false, out);

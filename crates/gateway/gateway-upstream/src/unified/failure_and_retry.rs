@@ -534,6 +534,17 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
+    /// tier: one long silent step must not ban a healthy account.
+    pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
+        self.error_class = ErrorClass::Transport;
+        self.retry_after_sec = Some(cooldown_sec);
+        self.scheduler_signature = Some(CompactString::const_new(
+            super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
+        ));
+        self
+    }
+
     /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
     /// another node, and stamp the scheduler signature that cools this model on this node.
     /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
@@ -820,6 +831,8 @@ pub(super) struct AttemptDiagnostics {
     pub(super) request_id: Option<String>,
     pub(super) fallback_id: Option<String>,
     pub(super) upstream_type: Option<String>,
+    /// Why reading the upstream body failed, when it did.
+    pub(super) stream_transport_error: Option<crate::error::UpstreamTransportKind>,
     pub(super) error_details: serde_json::Map<String, Value>,
 }
 

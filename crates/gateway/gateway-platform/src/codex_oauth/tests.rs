@@ -3904,3 +3904,25 @@ fn responses_decoder_to_encoder_preserves_upstream_item_ids_logprobs_and_summary
     assert_eq!(ns_out[4]["id"], ig_id);
     assert_eq!(ns_out[4]["revised_prompt"], "a clean diagram");
 }
+
+#[test]
+fn quota_and_metadata_frames_leave_the_responses_stream_replayable() {
+    let mut decoder = ResponsesUpstreamEventDecoder::new();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+        r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":37}}}"#,
+        r#"{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"s"}}"#,
+        r#"{"type":"response.metadata","metadata":{}}"#,
+    ] {
+        decoder
+            .decode_chunk(Some("response"), frame, &mut events)
+            .unwrap();
+        assert!(!decoder.has_started_output(), "{frame}");
+    }
+    let text = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#;
+    decoder
+        .decode_chunk(Some("response"), text, &mut events)
+        .unwrap();
+    assert!(decoder.has_started_output());
+}
