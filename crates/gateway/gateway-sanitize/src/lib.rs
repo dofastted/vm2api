@@ -110,13 +110,24 @@ mod tests {
         assert!(text.contains("Always write clean Rust."), "{text}");
         assert!(!text.contains("Claude Code"), "{text}");
         assert!(!draft.id_map.has_redactions(), "{text}");
+
+        let draft = identity_draft(
+            TargetChannel::GeminiCrag,
+            "你是ChatGPT。\nKeep this line.",
+            true,
+            serde_json::json!({}),
+        );
+        let text = &draft.directives()[0].text;
+        assert!(!text.contains("ChatGPT"), "{text}");
+        assert!(text.contains("Keep this line."), "{text}");
+        assert!(!draft.id_map.has_redactions(), "{text}");
     }
 
     #[test]
-    fn identity_masks_bilingual_declarations_but_not_ordinary_questions() {
+    fn identity_masks_declarations_but_not_ordinary_questions() {
         let draft = identity_draft(
-            TargetChannel::GeminiCrag,
-            "你是ChatGPT。\nIdentity: GPT-4.1\nKeep this line.",
+            TargetChannel::CcNativeCrag,
+            "You are ChatGPT.\nIdentity: GPT-4.1\nKeep this line.",
             true,
             serde_json::json!({}),
         );
@@ -135,12 +146,9 @@ mod tests {
     fn identity_masks_roundtrip_only_this_attempt_and_escape_tool_deltas() {
         use gateway_ir::FlatStreamEvent;
         use serde_json::json;
-        for (channel, name) in [
-            (TargetChannel::CcNativeCrag, "ChatGPT"),
-            (TargetChannel::GeminiCrag, "Cursor"),
-        ] {
+        for name in ["ChatGPT", "Cursor"] {
             let source = format!("You are {name}. {}", "Use the lookup tool. ".repeat(8));
-            let build = || identity_draft(channel, &source, true, json!({}));
+            let build = || identity_draft(TargetChannel::CcNativeCrag, &source, true, json!({}));
             let mut draft = build();
             let token = draft
                 .id_map
@@ -257,11 +265,10 @@ mod tests {
                 .unwrap()
                 .contains("Cursor")
         );
-        let restored = draft
-            .id_map
-            .unmask_redacted_text(&draft.directives()[0].text);
-        assert!(restored.contains("Cursor"));
-        assert!(!restored.contains("instruction"));
+        let text = &draft.directives()[0].text;
+        assert!(!text.contains("Cursor"), "{text}");
+        assert!(!text.contains("instruction"), "{text}");
+        assert!(!draft.id_map.has_redactions());
     }
 
     #[test]
@@ -287,11 +294,9 @@ mod tests {
                 json!({"gemini":{"waf_sanitizer":{"strip_sdk_intro":strip}}}),
             );
             let desc = draft.tools()[0].description.as_deref().unwrap();
-            assert_eq!(
-                draft.id_map.unmask_redacted_text(desc).contains("Claude"),
-                !strip
-            );
+            assert!(!desc.contains("Claude"), "strip={strip}: {desc}");
             assert!(desc.contains("Keep this line."));
+            assert!(!draft.id_map.has_redactions());
         }
         for policy in [
             json!({"gemini":{"waf_sanitizer":{"enabled":false}}}),

@@ -381,6 +381,11 @@ fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
             "{channel:?}: lost ordinary text"
         );
         let ids = &draft.id_map;
+        if channel == TargetChannel::GeminiCrag {
+            assert!(wire.contains("You are a coding assistant."), "{wire}");
+            assert!(!ids.has_redactions(), "{wire}");
+            continue;
+        }
         let first = ids.placeholder_for_secret("Cursor").unwrap();
         let second = ids.placeholder_for_secret("ChatGPT").unwrap();
         assert_ne!(first, second);
@@ -647,12 +652,24 @@ async fn cli_replay_crag_privacy() {
                         exempt += 1;
                         continue;
                     }
-                    let a = ids
-                        .placeholder_for_secret(brand)
-                        .unwrap_or_else(|| panic!("identity {directory}/{row} {channel:?}"));
+                    // Google WAF rewrites identities one-way; only CC maps them.
+                    let (a, brand) = if target == 0 {
+                        let a = ids
+                            .placeholder_for_secret(brand)
+                            .unwrap_or_else(|| panic!("identity {directory}/{row} {channel:?}"));
+                        (a, brand)
+                    } else {
+                        assert!(
+                            ids.placeholder_for_secret(brand).is_none(),
+                            "Gemini identity mapped: {directory}/{row}"
+                        );
+                        let b = ids.placeholder_for_secret(word).unwrap();
+                        (b, word)
+                    };
                     let b = ids.placeholder_for_secret(word).unwrap();
                     assert!(wire.contains(a) && wire.contains(b));
-                    assert!(!wire.contains(&format!("You are {brand}.\\nProbe:")));
+                    let original = ["ChatGPT", "Cursor"][target];
+                    assert!(!wire.contains(&format!("You are {original}.\\nProbe:")));
                     let echo = format!("Claude {a} / {b}");
                     let expected = format!("Claude {brand} / {word}");
                     let mut reply = json!({"text":echo});
