@@ -480,7 +480,8 @@ async fn database_outage_isolates_no_key_and_charges_once_after_it() {
 
     // Errors which PG reports, but which no single operation can cause.
     for code in [
-        "08006", "25006", "40001", "40P01", "53200", "57P01", "58030",
+        "08006", "0A000", "25006", "25P03", "25P04", "26000", "40001", "40P01", "42501", "42703",
+        "53200", "57P01", "58030",
     ] {
         let raised = db
             .batch_execute(&format!(

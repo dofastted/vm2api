@@ -1122,7 +1122,7 @@ impl GatewayAuthStore {
         tracing::error!(
             count = ops.len(),
             ?ops,
-            "billing operations need review, not charged"
+            "billing operations need review, not charged by this batch"
         );
     }
 

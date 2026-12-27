@@ -834,8 +834,9 @@ impl From<tokio_postgres::Error> for CommitError {
         match (code.as_str(), code.get(..2).unwrap_or_default()) {
             ("55P03" | "57014", _) => Self::Busy(err),
             (_, "22" | "23") => Self::Refused(err),
-            // 25006: a read-only server, as after a failover.
-            ("25006", _) | (_, "08" | "40" | "53" | "57" | "58") => Self::Retry(err),
+            // The server, its schema or the session is at fault, never one operation.
+            // 25 has the read-only server after a failover and transaction timeouts.
+            (_, "08" | "0A" | "25" | "26" | "40" | "42" | "53" | "57" | "58") => Self::Retry(err),
             _ => Self::Reported(code, err),
         }
     }
