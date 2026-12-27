@@ -24,7 +24,6 @@ def row(run):
     counters = run["window_counters"]
     ticks = sum(v for k, v in counters.items() if k.startswith("cpu_"))
     idle = counters.get("cpu_idle_ticks", 0) + counters.get("cpu_iowait_ticks", 0)
-    flushes = sum(v for k, v in counters.items() if k.startswith("disk_") and k.endswith("_flushes"))
     written = sum(v for k, v in counters.items() if k.startswith("disk_") and k.endswith("_sectors"))
     fsyncs = sum(i["fsyncs"] or 0 for i in run["io"] if i["object"] == "wal")
     audit = run["audit"]
@@ -34,7 +33,8 @@ def row(run):
         "reserve": calls(run, "hold", "intent") / secs,
         # 数据库要等连接空闲才上报这一项，所以除以全部扣完所用的时间
         "fsync": fsyncs / span,
-        "flush": flushes / secs,
+        # 整次运行里每笔请求摊到的提交次数，D 含预占的两次
+        "each": calls(run, "evidence", "charge", "hold", "intent", key="statements") / run["total"],
         "mb": written * 512 / 1e6 / secs,
         "both50": ms(run["batches"]["both"], "p50"),
         "both99": ms(run["batches"]["both"], "p99"),
@@ -95,14 +95,14 @@ def main(root):
         mid = lambda k: statistics.median(r[k] for r in rs)
         lines.append([
             label(s, rate), side_name[side], f"{mid('settle'):,.0f}",
-            *([f"{mid('reserve'):,.0f}"]), f"{mid('fsync'):,.0f}", f"{mid('flush'):,.0f}",
+            *([f"{mid('reserve'):,.0f}"]), f"{mid('fsync'):,.0f}", f"{mid('each'):.2f}",
             f"{mid('both50'):.1f} / {mid('both99'):.1f}", f"{mid('ops'):.1f}",
             f"{mid('p50'):.1f} / {mid('p99'):.1f}",
             f"{max(r['memory'] for r in rs):,} / {max(r['memory_key'] for r in rs):,}",
             f"{mid('cpu'):.0f}%", f"{sum(r['ok'] for r in rs)}/{len(rs)}",
             f"{sum(r['audit'] for r in rs)}/{len(rs)}",
         ])
-    table(out, ["场景", "版本", "结算提交/秒", "预占提交/秒", "WAL 刷盘/秒", "磁盘 flush/秒",
+    table(out, ["场景", "版本", "结算提交/秒", "预占提交/秒", "WAL 刷盘/秒", "每笔提交次数",
                 "每批含等连接 中位/p99 ms", "每批笔数", "单笔 中位/p99 ms",
                 "最大积压 总/单密钥（三轮最大）", "整机 CPU", "跟上", "对账"], lines)
 
@@ -127,6 +127,7 @@ def main(root):
         out += ["## 没跑完的", ""] + [f"- {b}" for b in broken] + [""]
     out += [
         "结算提交 = 写终态证据 + 实扣两条语句的调用次数，每次调用对应一次提交。",
+        "WAL 刷盘次数取自 pg_stat_io。云盘不上报 flush 次数，所以没有这一列。",
         "单笔耗时从计划发出的时刻算到返回成功；失败的笔算到后台补扣成功。C 不含坏密钥自己的耗时。",
         "跟上 = 后三分之二时间积压每秒增长不到到达速率的 1%，最后 5 秒平均积压不到 1 秒的量，没有失败。",
         "",

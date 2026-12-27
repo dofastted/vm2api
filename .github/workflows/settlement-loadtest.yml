@@ -19,9 +19,9 @@ env:
   BEFORE: '278febbe7c5c666542f8d746705b3bf5e5ab41a6'
   CHANGE: '8a0b0ac3382e2e99c3293aebae7c9fcaa5ab6544'
   # 短版：ROUNDS=1 SECS=5 VERIFY=20。完整版：ROUNDS=3 SECS=30 VERIFY=0。
-  ROUNDS: '1'
-  SECS: '5'
-  VERIFY: '20'
+  ROUNDS: '3'
+  SECS: '30'
+  VERIFY: '0'
   DRAIN_SECS: '120'
 
 jobs:
@@ -82,6 +82,11 @@ jobs:
           - { scenario: uniform, rates: '100' }
           - { scenario: uniform, rates: '1000' }
           - { scenario: uniform, rates: '10000' }
+          # 1 万笔两侧各加几档，找能稳定跟上的上限
+          - { scenario: uniform, rates: '8000' }
+          - { scenario: uniform, rates: '12500' }
+          - { scenario: uniform, rates: '15000' }
+          - { scenario: uniform, rates: '20000' }
           - { scenario: hot, rates: '1000' }
           - { scenario: hot, rates: '10000' }
           - { scenario: bad, rates: '1000' }
