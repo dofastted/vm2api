@@ -773,6 +773,7 @@ const ANTHROPIC_ADVISOR_TOOL_KEEP: &[&str] = &[
     "max_tokens",
     "caching",
     "cache_control",
+    "allowed_callers",
 ];
 
 const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
@@ -808,18 +809,7 @@ const ANTHROPIC_FUNCTION_TOOL_KEEP: &[&str] = &[
 ];
 
 fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
-    if srv_ty.starts_with("advisor_") {
-        &[
-            "type",
-            "name",
-            "model",
-            "max_uses",
-            "caching",
-            "cache_control",
-            "defer_loading",
-            "allowed_callers",
-        ]
-    } else if srv_ty.starts_with("web_fetch_") {
+    if srv_ty.starts_with("web_fetch_") {
         &[
             "type",
             "name",

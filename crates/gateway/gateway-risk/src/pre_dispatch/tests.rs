@@ -5365,6 +5365,7 @@ async fn upstream_400_corpus_honors_disable_switches() {
             device_trusted: false,
             is_auto_mode_classifier: false,
             platform: "claude",
+            principal_id: None,
         })
         .await
         .unwrap();
