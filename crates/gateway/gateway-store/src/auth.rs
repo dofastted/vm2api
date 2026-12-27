@@ -683,8 +683,16 @@ impl GatewayAuthStore {
                 .unwrap_or_default()
         };
         let predicted = hint.as_deref().map(pending_ids).unwrap_or_default();
-        let (record, applied) = tokio::try_join!(
+        // The caller stops waiting after the same time and closes the client.
+        // PG does not notice that, and would keep a blocked query and its backend.
+        let limit = async {
+            tx.batch_execute("SET LOCAL statement_timeout='3s'")
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))
+        };
+        let ((), record, applied) = tokio::try_join!(
             biased;
+            limit,
             load_api_key_pg_with_client(&tx, key_hash, false),
             read_applied_ops(&tx, &predicted)
         )?;
@@ -914,6 +922,7 @@ impl AuthStore for GatewayAuthStore {
                 continue;
             }
             let bypass_l2 = self.is_l2_bypassed(&hash);
+            let stale_before = self.l2_stale_until.get(&hash).map(|until| *until);
             let force_db = _attempt >= 2 || bypass_l2;
             let mut baseline_opt: Option<ApiKeyAuthRecord> = None;
             let mut from_db = false;
@@ -1030,7 +1039,9 @@ impl AuthStore for GatewayAuthStore {
                             if self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
                                 && self.auth_read_seq.load(Ordering::Acquire) == auth_before
                             {
-                                self.l2_stale_until.remove(&hash);
+                                // A newer mark is about a charge this read may have missed.
+                                self.l2_stale_until
+                                    .remove_if(&hash, |_, until| Some(*until) == stale_before);
                             } else {
                                 let l2_ok = self
                                     .cache

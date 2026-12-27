@@ -1839,9 +1839,12 @@ impl GatewayAuthStore {
                             }
                             let wait_left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if tokio::time::timeout(wait_left, notified).await.is_err() {
+                            if wait_left.is_zero() {
                                 return Err(self.drain_expired(None));
                             }
+                            // A bill which comes to the queue wakes nobody.
+                            let wait = wait_left.min(Duration::from_millis(50));
+                            let _ = tokio::time::timeout(wait, notified).await;
                         }
                         continue;
                     }

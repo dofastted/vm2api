@@ -1176,33 +1176,14 @@ pub(super) async fn refresh_api_keys_pg(
 }
 
 /// One limit for all keys. After it the client is closed and not returned.
+/// Keys which were read in time still count: a key without a known hash makes
+/// the caller drop the cached records of every key.
 async fn refresh_with_client(
     client: deadpool_postgres::Client,
     key_ids: &[String],
 ) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
-    let read = read_api_keys(&client, key_ids);
-    let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
-    match read {
-        Ok(applied) => (applied, Some(client)),
-        Err(_) => {
-            tracing::warn!(
-                keys = key_ids.len(),
-                "post-commit api_key refresh timed out; billing batch already committed"
-            );
-            drop(deadpool_postgres::Object::take(client));
-            let applied = AppliedBillingBatch {
-                refreshed: Vec::new(),
-                refresh_failed_ids: key_ids.to_vec(),
-            };
-            (applied, None)
-        }
-    }
-}
-
-async fn read_api_keys(
-    client: &deadpool_postgres::Client,
-    key_ids: &[String],
-) -> AppliedBillingBatch {
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let mut client = Some(client);
     let mut refreshed = Vec::with_capacity(key_ids.len());
     let mut refresh_failed_ids = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
@@ -1210,10 +1191,16 @@ async fn read_api_keys(
         if !seen.insert(id.as_str()) {
             continue;
         }
-        match load_api_key_pg_with_client(client, id, true).await {
-            Ok(Some(rec)) => refreshed.push(rec),
-            Ok(None) => {}
-            Err(err) => {
+        let Some(open) = &client else {
+            refresh_failed_ids.push(id.clone());
+            continue;
+        };
+        let read = load_api_key_pg_with_client(open, id, true);
+        let read = tokio::time::timeout_at(deadline, read).await;
+        match read {
+            Ok(Ok(Some(rec))) => refreshed.push(rec),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
                 tracing::warn!(
                     key_id = %id,
                     error = %err,
@@ -1221,10 +1208,20 @@ async fn read_api_keys(
                 );
                 refresh_failed_ids.push(id.clone());
             }
+            Err(_) => {
+                tracing::warn!(
+                    keys = key_ids.len(),
+                    refreshed = refreshed.len(),
+                    "post-commit api_key refresh timed out; billing batch already committed"
+                );
+                drop(client.take().map(deadpool_postgres::Object::take));
+                refresh_failed_ids.push(id.clone());
+            }
         }
     }
-    AppliedBillingBatch {
+    let applied = AppliedBillingBatch {
         refreshed,
         refresh_failed_ids,
-    }
+    };
+    (applied, client)
 }

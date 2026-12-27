@@ -1369,6 +1369,7 @@ return seq
                     )
                     .await;
                     if sent.is_err() {
+                        tracing::warn!("pg_notify timed out, peers may miss this invalidation");
                         drop(deadpool_postgres::Object::take(client));
                     }
                 }
