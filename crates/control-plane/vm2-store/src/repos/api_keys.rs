@@ -746,6 +746,8 @@ impl ApiKeysRepo {
                 || locked.owner_id != expected.owner_id
                 || locked.default_pool_id != expected.default_pool_id
                 || locked.key_mode != expected.key_mode
+                || locked.name != expected.name
+                || locked.status != expected.status
             {
                 return Err(StoreError::rejected(
                     "key_config_conflict",

@@ -756,6 +756,13 @@ impl ProxyPool {
             {
                 return false;
             }
+            if self
+                .config
+                .degraded_pool_ids
+                .contains(&str_or_empty(p.get("id")))
+            {
+                return false;
+            }
             if is_local_egress_proxy(Some(&row_value(p)))
                 && str_or_empty(p.get("id")) != local_target
             {

@@ -1,4 +1,9 @@
-import { VIEW_TITLES, canOpenPath, normalizeMeViews, viewForPath } from '@/config/nav'
+import {
+  VIEW_TITLES,
+  canOpenPath,
+  normalizeMeViews,
+  viewForPath,
+} from '@/config/nav'
 import { extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import {
