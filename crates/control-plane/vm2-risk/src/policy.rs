@@ -50,6 +50,8 @@ pub fn default_risk_policy() -> Object {
         .str("commercial_400_preset", DEFAULT_COMMERCIAL_400_PRESET)
         .bool("hard_rules_enabled", true)
         .bool("auto_backfill_enabled", true)
+        .bool("upstream_400_similarity_enabled", false)
+        .num("upstream_400_similarity_threshold", 95.0)
         .done()
     else {
         unreachable!("object literal")
@@ -350,6 +352,16 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
             problems.push("auto_backfill_enabled 必须是布尔".into());
         }
     }
+    if let Some(v) = p.get("upstream_400_similarity_enabled") {
+        if !matches!(v, Value::Bool(_)) {
+            problems.push("upstream_400_similarity_enabled 必须是布尔".into());
+        }
+    }
+    if let Some(v) = p.get("upstream_400_similarity_threshold") {
+        if !matches!(is_int(v), Some(n) if (60.0..=100.0).contains(&n)) {
+            problems.push("upstream_400_similarity_threshold 必须是 60～100 的整数".into());
+        }
+    }
     if let Some(v) = p.get("hard_rules") {
         match v {
             Value::Object(hr) => {
@@ -360,6 +372,7 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
                     "rpm_enabled",
                     "concurrency_enabled",
                     "duplicate_enabled",
+                    "high_risk_rpm_enabled",
                 ] {
                     if let Some(flag) = hr.get(key) {
                         if !matches!(flag, Value::Bool(_)) {
@@ -372,11 +385,29 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
                     ("max_concurrency", 0.0, 100_000.0),
                     ("duplicate_window_sec", 0.0, 86_400.0),
                     ("duplicate_max_repeats", 0.0, 10_000.0),
+                    ("high_risk_max_rpm", 1.0, 100_000.0),
+                    ("high_risk_rpm_window_sec", 1.0, 3_600.0),
                 ] {
                     if let Some(num) = hr.get(key) {
                         if !matches!(is_int(num), Some(n) if (min..=max).contains(&n)) {
                             problems.push(format!("hard_rules.{key} 必须是 {min}～{max} 的整数"));
                         }
+                    }
+                }
+                if let Some(patterns) = hr.get("high_risk_rpm_patterns") {
+                    let patterns_ok = match patterns {
+                        Value::Array(list) if list.len() <= 32 => {
+                            !list.iter().any(|item| match item {
+                                Value::String(s) => trim(s).is_empty() || s.len() > 240,
+                                _ => true,
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !patterns_ok {
+                        problems.push(
+                            "hard_rules.high_risk_rpm_patterns 须为最多 32 条非空字符串".into(),
+                        );
                     }
                 }
             }
@@ -458,6 +489,22 @@ pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Valu
                 Some(Value::Bool(false))
             )),
         );
+        out.set(
+            "upstream_400_similarity_enabled",
+            Value::Bool(matches!(
+                r.get("upstream_400_similarity_enabled"),
+                Some(Value::Bool(true))
+            )),
+        );
+        out.set(
+            "upstream_400_similarity_threshold",
+            Value::Number(
+                r.get("upstream_400_similarity_threshold")
+                    .and_then(is_int)
+                    .filter(|n| (60.0..=100.0).contains(n))
+                    .unwrap_or(95.0),
+            ),
+        );
         writes.push((RISK_AUDIT_SETTING, Value::Object(out)));
     }
     Ok(writes)
@@ -494,6 +541,96 @@ mod tests {
             pol.risk_audit.get("auto_backfill_enabled"),
             Some(&Value::Bool(true))
         );
+        assert_eq!(
+            pol.risk_audit.get("upstream_400_similarity_enabled"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            pol.risk_audit.get("upstream_400_similarity_threshold"),
+            Some(&Value::Number(95.0))
+        );
+    }
+
+    #[test]
+    fn validate_and_patch_accept_upstream_400_similarity_and_high_risk_rpm() {
+        let mut policy = default_risk_policy();
+        policy.set("upstream_400_similarity_enabled", Value::Bool(true));
+        policy.set("upstream_400_similarity_threshold", Value::Number(85.0));
+        policy.set(
+            "hard_rules",
+            Obj::new()
+                .bool("high_risk_rpm_enabled", true)
+                .num("high_risk_max_rpm", 20.0)
+                .num("high_risk_rpm_window_sec", 60.0)
+                .set(
+                    "high_risk_rpm_patterns",
+                    Value::Array(vec![vs("build_train_data"), vs("rvpack")]),
+                )
+                .done(),
+        );
+        let pv = Value::Object(policy);
+        assert!(
+            validate_risk_policy(&pv).is_empty(),
+            "{:?}",
+            validate_risk_policy(&pv)
+        );
+        let writes = apply_refusal_guard_patch(&Obj::new().set("risk_audit", pv).done())
+            .expect("valid patch");
+        let loaded = refusal_guard_policy(None, &|k| {
+            writes
+                .iter()
+                .find(|(wk, _)| *wk == k)
+                .map(|(_, v)| v.clone())
+        });
+        assert_eq!(
+            loaded.risk_audit.get("upstream_400_similarity_enabled"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            loaded.risk_audit.get("upstream_400_similarity_threshold"),
+            Some(&Value::Number(85.0))
+        );
+        let hr = loaded
+            .risk_audit
+            .get("hard_rules")
+            .expect("hard_rules preserved");
+        assert_eq!(hr.get("high_risk_rpm_enabled"), Some(&Value::Bool(true)));
+        assert_eq!(hr.get("high_risk_max_rpm"), Some(&Value::Number(20.0)));
+        assert_eq!(
+            hr.get("high_risk_rpm_window_sec"),
+            Some(&Value::Number(60.0))
+        );
+
+        // Single-violation negative checks for every new rule.
+        for (field, bad_val) in [
+            ("upstream_400_similarity_enabled", vs("true")),
+            ("upstream_400_similarity_threshold", Value::Number(59.0)),
+            ("upstream_400_similarity_threshold", Value::Number(101.0)),
+            ("upstream_400_similarity_threshold", Value::Number(95.5)),
+        ] {
+            let mut bad = default_risk_policy();
+            bad.set(field, bad_val);
+            let errs = validate_risk_policy(&Value::Object(bad));
+            assert_eq!(errs.len(), 1, "field={field} errs={errs:?}");
+        }
+        for (field, bad_val) in [
+            ("high_risk_rpm_enabled", vs("false")),
+            ("high_risk_max_rpm", Value::Number(0.0)),
+            ("high_risk_max_rpm", Value::Number(100_001.0)),
+            ("high_risk_rpm_window_sec", Value::Number(0.0)),
+            ("high_risk_rpm_window_sec", Value::Number(3_601.0)),
+            ("high_risk_rpm_patterns", vs("not-an-array")),
+            ("high_risk_rpm_patterns", Value::Array(vec![vs("   ")])),
+            (
+                "high_risk_rpm_patterns",
+                Value::Array((0..33).map(|i| vs(&format!("p{i}"))).collect()),
+            ),
+        ] {
+            let mut bad = default_risk_policy();
+            bad.set("hard_rules", Obj::new().set(field, bad_val).done());
+            let errs = validate_risk_policy(&Value::Object(bad));
+            assert_eq!(errs.len(), 1, "hard_rules.{field} errs={errs:?}");
+        }
     }
 
     #[test]

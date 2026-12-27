@@ -940,7 +940,20 @@ function redaction(v: VendorId): SettingPage {
         S('个人信息', p('personal'), { needs: on }),
       ]),
       v === 'anthropic' &&
-        G('品牌清洗', [S('清理其他厂牌和模型名', brand('enabled'))]),
+        G('品牌清洗', [
+          S('清理其他厂牌和模型名', brand('enabled'), {
+            read: (raw) => raw === true,
+            hint: '默认关闭。仅在选择 Anthropic 模型且进入 Anthropic 托管槽位时生效，不触及 OpenAI / Gemini 路由。',
+          }),
+          S(
+            '第三方品牌提示词清洗替换为 Claude Code',
+            'anthropic.third_party_system_prompt_scrub',
+            {
+              read: (raw) => raw === true,
+              hint: '默认关闭。类似 WAF 品牌字段清理：严格仅在选择 Anthropic 模型且命中 Anthropic 托管槽位时生效，将第三方编程客户端系统提示词清洗并替换为官方 Claude Code。',
+            }
+          ),
+        ]),
       v === 'google' &&
         G('Google 清洗', [
           S('清理容易被拦截的内容', waf('enabled'), {
@@ -1061,6 +1074,17 @@ const ACCESS_ANTHROPIC: SettingPage = {
     ]),
     G('请求', [
       S('保留 Claude Code 自带提示词', c('official_cc_passthrough')),
+      N(
+        '本地上下文上限',
+        'anthropic.max_context_tokens',
+        'token',
+        0,
+        100000000,
+        {
+          read: (raw) => (raw === undefined ? 1000000 : raw),
+          hint: '超过该阈值在转发给 Anthropic 前本地返回 400；默认 1000000，填 0 关闭本地拦截。',
+        }
+      ),
       C('自动压缩窗口', c('auto_compact_window'), [
         [null, '按模型'],
         [200000, '200K'],

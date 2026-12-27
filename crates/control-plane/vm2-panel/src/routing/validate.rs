@@ -1076,6 +1076,26 @@ pub fn anthropic(body: &Value) -> VResult {
     if let Some(raw) = an.get("thinking_signature_pool") {
         thinking_signature_pool_patch(raw, "anthropic.thinking_signature_pool")?;
     }
+    if an.contains_key("third_party_system_prompt_scrub")
+        && !is_bool(an.get("third_party_system_prompt_scrub"))
+    {
+        return Err(bad(
+            code,
+            "anthropic.third_party_system_prompt_scrub 必须是布尔值",
+        ));
+    }
+    if let Some(raw) = an.get("max_context_tokens") {
+        let max_tokens = vm2_core::routing::normalize::MAX_ANTHROPIC_MAX_CONTEXT_TOKENS;
+        let valid = raw.as_f64().is_some_and(|n| {
+            n.is_finite() && n.fract() == 0.0 && (0.0..=max_tokens as f64).contains(&n)
+        });
+        if !valid {
+            return Err(bad(
+                "invalid_anthropic_max_context_tokens",
+                format!("anthropic.max_context_tokens 必须是 0 到 {max_tokens} 之间的整数"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1183,6 +1203,7 @@ pub fn brand_sanitizer_patch(raw: &Value, p: &str) -> VResult {
     };
     for k in [
         "enabled",
+        "scrub_third_party_agent_headers",
         "clean_competitor_brands",
         "clean_open_source_models",
         "sanitize_tools_description",

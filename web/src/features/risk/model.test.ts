@@ -25,12 +25,19 @@ import {
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
 import {
   DEFAULT_BAN_STEPS,
+  DEFAULT_HIGH_RISK_MAX_RPM,
+  DEFAULT_HIGH_RISK_RPM_WINDOW_SEC,
+  DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD,
   UPSTREAM_400_CATEGORY_LABELS,
   formatBanReasonLabel,
   formatBanStepLabel,
   formatUpstream400ActionLabel,
+  resolveUpstream400SimilarityThreshold,
+  tier2DraftOf,
   upstream400CategoryLabel,
   validateBanSteps,
+  validateHighRiskRpmConfig,
+  validateUpstream400SimilarityThreshold,
 } from './upstream-400'
 
 describe('risk audit navigation', () => {
@@ -326,11 +333,75 @@ describe('risk audit target options', () => {
         max_concurrency: 16,
         duplicate_window_sec: 60,
         duplicate_max_repeats: 5,
+        high_risk_rpm_enabled: false,
+        high_risk_max_rpm: 20,
+        high_risk_rpm_window_sec: 60,
       },
       auto_backfill_enabled: true,
+      upstream_400_similarity_enabled: false,
+      upstream_400_similarity_threshold: 95,
     }
     expect(compatPolicy.hard_rules_enabled).toBe(false)
     expect(compatPolicy.auto_backfill_enabled).toBe(true)
+    expect(compatPolicy.upstream_400_similarity_enabled).toBe(false)
+    expect(compatPolicy.upstream_400_similarity_threshold).toBe(95)
+  })
+
+  it('defaults and validates upstream 400 similarity threshold and cluster high-risk RPM', () => {
+    expect(DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(undefined)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(null)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(59)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(101)).toBe(95)
+    expect(resolveUpstream400SimilarityThreshold(80)).toBe(80)
+    expect(resolveUpstream400SimilarityThreshold(60)).toBe(60)
+    expect(resolveUpstream400SimilarityThreshold(100)).toBe(100)
+
+    expect(validateUpstream400SimilarityThreshold(59)).toBe(false)
+    expect(validateUpstream400SimilarityThreshold(60)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(95)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(100)).toBe(true)
+    expect(validateUpstream400SimilarityThreshold(101)).toBe(false)
+    expect(validateUpstream400SimilarityThreshold(95.5)).toBe(false)
+
+    expect(DEFAULT_HIGH_RISK_MAX_RPM).toBe(20)
+    expect(DEFAULT_HIGH_RISK_RPM_WINDOW_SEC).toBe(60)
+    expect(validateHighRiskRpmConfig(20, 60)).toBe(true)
+    expect(validateHighRiskRpmConfig(1, 1)).toBe(true)
+    expect(validateHighRiskRpmConfig(100_000, 3_600)).toBe(true)
+    expect(validateHighRiskRpmConfig(0, 60)).toBe(false)
+    expect(validateHighRiskRpmConfig(100_001, 60)).toBe(false)
+    expect(validateHighRiskRpmConfig(20, 0)).toBe(false)
+    expect(validateHighRiskRpmConfig(20, 3_601)).toBe(false)
+    expect(validateHighRiskRpmConfig(20.5, 60)).toBe(false)
+
+    const basePolicy: RiskAuditPolicy = {
+      ban_steps: [...DEFAULT_BAN_STEPS],
+      blocked_tools: [],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: [],
+      downgrade_pool: '',
+      downgrade_endpoint: '',
+      downgrade_model: '',
+      route_margin: 0.15,
+      model_margin: 0.05,
+    }
+    const defaultDraft = tier2DraftOf(basePolicy)
+    expect(defaultDraft.hard_rules.high_risk_rpm_enabled).toBe(false)
+    expect(defaultDraft.hard_rules.high_risk_max_rpm).toBe(20)
+    expect(defaultDraft.hard_rules.high_risk_rpm_window_sec).toBe(60)
+
+    const configuredDraft = tier2DraftOf({
+      ...basePolicy,
+      hard_rules: {
+        high_risk_rpm_enabled: true,
+        high_risk_max_rpm: 15,
+        high_risk_rpm_window_sec: 120,
+      },
+    })
+    expect(configuredDraft.hard_rules.high_risk_rpm_enabled).toBe(true)
+    expect(configuredDraft.hard_rules.high_risk_max_rpm).toBe(15)
+    expect(configuredDraft.hard_rules.high_risk_rpm_window_sec).toBe(120)
   })
 })
 

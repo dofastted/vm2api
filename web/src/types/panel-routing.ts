@@ -132,6 +132,10 @@ export type HardRulesPolicy = {
   max_concurrency?: number
   duplicate_window_sec?: number
   duplicate_max_repeats?: number
+  high_risk_rpm_enabled?: boolean
+  high_risk_max_rpm?: number
+  high_risk_rpm_window_sec?: number
+  high_risk_rpm_patterns?: string[]
   [key: string]: unknown
 }
 
@@ -151,6 +155,8 @@ export type RiskAuditPolicy = {
   hard_rules_enabled?: boolean
   hard_rules?: HardRulesPolicy
   auto_backfill_enabled?: boolean
+  upstream_400_similarity_enabled?: boolean
+  upstream_400_similarity_threshold?: number
 }
 
 export type RiskDynamicRuleCategory =
