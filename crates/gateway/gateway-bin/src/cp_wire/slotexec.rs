@@ -235,11 +235,13 @@ impl HostPlane {
     ) -> Value {
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = vm2_slot::json_bridge::from_serde(&(self.routing)());
         let ctx = vm2_hostports::materialize::LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         vm2_hostports::materialize::materialize_dataplane(&ctx, vm, dataplane, uid, gid)
     }

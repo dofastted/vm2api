@@ -113,6 +113,16 @@ pub fn is_crag_v2(vm: &JsValue, routing: &JsValue) -> bool {
         && resolve_crag_kernel_version(vm, routing) == Some("v2")
 }
 
+/// Whether CRAG v2 is (or was last installed as) the slot's inference kernel: the resolved
+/// dataplane (own value, alias or the global routing it inherits), the recorded kernel install, or
+/// the runtime variant. Such a slot executes the CRAG tree a login only needs `claude` from.
+pub fn is_active_crag_slot(vm: &JsValue, routing: &JsValue) -> bool {
+    let word = |v: Option<&JsValue>| js_trim(&str_nullish(v)).to_lowercase();
+    resolve_kernel_dataplane(vm, routing) == Some("crag")
+        || word(get(vm.get("kernel_installation"), "kernel")) == "crag"
+        || word(get(vm.get("runtime"), "runtime_variant")) == "crag-v2"
+}
+
 /// `normalizeCragShmProfile(value, { inherit })`: `Some("")` = inherit, `None` = invalid.
 pub fn normalize_crag_shm_profile(value: Option<&JsValue>, inherit: bool) -> Option<&'static str> {
     let raw = js_trim(&str_nullish(value))
