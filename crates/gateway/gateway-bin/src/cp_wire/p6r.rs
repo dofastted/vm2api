@@ -3720,8 +3720,9 @@ impl SlotCreateRuntime for P6Runtime {
             },
         })
     }
-    fn historic_ids(&self) -> Vec<String> {
-        self.accounts
+    async fn historic_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = self
+            .accounts
             .list()
             .iter()
             .filter_map(|a| {
@@ -3729,7 +3730,36 @@ impl SlotCreateRuntime for P6Runtime {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .collect()
+            .collect();
+        match self.store.slot_identities().list(None, false).await {
+            Ok(rows) => {
+                for row in rows {
+                    if !row.slot_id.is_empty() {
+                        ids.insert(row.slot_id);
+                    }
+                    if !row.raw_id.is_empty() {
+                        ids.insert(row.raw_id);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("load historic slot_identities failed: {err}");
+            }
+        }
+        match self
+            .store
+            .codex_slot_runtime()
+            .list_historic_slot_ids()
+            .await
+        {
+            Ok(rows) => {
+                ids.extend(rows.into_iter().filter(|id| !id.is_empty()));
+            }
+            Err(err) => {
+                tracing::warn!("load historic codex slot ids failed: {err}");
+            }
+        }
+        ids.into_iter().collect()
     }
     fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
         self.vm_create_quota(id)
