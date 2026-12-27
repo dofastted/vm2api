@@ -806,6 +806,13 @@ impl GeminiWafConfig {
         {
             self.strip_billing_headers = sb;
         }
+        if let Some(strip) = waf
+            .get("strip_sdk_intro")
+            .or_else(|| waf.get("stripSdkIntro"))
+            .and_then(Value::as_bool)
+        {
+            self.strip_sdk_intro = strip;
+        }
         if let Some(ctf_val) = waf
             .get("strip_ctf_policy")
             .or_else(|| waf.get("stripCtfPolicy"))

@@ -270,7 +270,9 @@ impl FlatStreamEvent {
 }
 
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
-    id_map.restore_mapped_text_cow(text).into_owned()
+    let text = id_map.unmask_redacted_json_fragment(text);
+    let text = id_map.restore_virtual_paths_in_json(&text);
+    id_map.restore_git_shas_in_text(&text)
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
