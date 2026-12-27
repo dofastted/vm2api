@@ -229,6 +229,13 @@ impl SchedulerEngine {
                     && snap.get_node(key).is_some_and(|node| {
                         pool.members.iter().any(|member| {
                             member.node_key == *key
+                                && snap
+                                    .excluded_from_virtual_by_exclusive_pool(
+                                        &pool.id,
+                                        &node.node_key,
+                                        req,
+                                    )
+                                    .is_none()
                                 && admission::request_matches_static_node(pool, member, node, req)
                         })
                     })
@@ -1030,7 +1037,13 @@ impl SchedulerEngine {
             let has_other_member = cur_pool.members.iter().any(|m| {
                 m.node_key != holder_node_key
                     && snap.get_node(&m.node_key).is_some_and(|node| {
-                        admission::request_matches_static_node(cur_pool, m, node, req)
+                        snap.excluded_from_virtual_by_exclusive_pool(
+                            &cur_pool.id,
+                            &node.node_key,
+                            req,
+                        )
+                        .is_none()
+                            && admission::request_matches_static_node(cur_pool, m, node, req)
                     })
             });
             if has_other_member {
