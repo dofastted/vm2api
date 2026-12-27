@@ -49,7 +49,7 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
@@ -86,6 +86,8 @@ struct WaitablePoolPlan {
 /// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
 #[derive(Default)]
 struct SelectionProbeBudget {
+    credit_check: Option<watch::Receiver<bool>>,
+    allow_credit_check: bool,
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
     /// The part of `blocked` where only the shared board has no unit left.
@@ -294,7 +296,12 @@ struct SessionLink {
     publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
 }
 
+/// Start or join the gateway's read-only quota query. Dropping the receiver never cancels it.
+pub type CodexCreditRecheck =
+    dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
+
 pub struct SchedulerEngine {
+    pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
@@ -367,6 +374,7 @@ impl SchedulerEngine {
             Arc::clone(&clock),
         ));
         Self {
+            codex_credit_recheck: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),

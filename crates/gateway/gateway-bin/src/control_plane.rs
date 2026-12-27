@@ -945,6 +945,7 @@ impl ControlPlaneRuntime {
             supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
+        CodexCooldownRevalidator::attach(&cp_routes_state);
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
         {
