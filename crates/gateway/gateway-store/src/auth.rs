@@ -1216,6 +1216,34 @@ impl AuthStore for GatewayAuthStore {
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                // A VM may retain rows for previous organizations. Only consider the
+                // current subscription and its pre-upgrade account row, in that order.
+                if let (Some(key), Some(vm)) = (aid, vid)
+                    && let Some((uuid, org)) = vm2_schedcfg::claude::scoped_identity(key)
+                {
+                    let row = client
+                        .query_opt(
+                            "SELECT id, vm_id, extra FROM accounts \
+                             WHERE id IN ($1::text, $2::text) AND deleted_at IS NULL \
+                             ORDER BY (id = $1::text) DESC LIMIT 1",
+                            &[&key, &uuid],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                    return Ok(row.and_then(|r| {
+                        let raw = r.get::<_, Option<&str>>("extra")?;
+                        let mut extra = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+                        if r.get::<_, &str>("id") == uuid {
+                            let legacy = extra.as_object_mut()?;
+                            let bound = r.get::<_, Option<&str>>("vm_id");
+                            legacy.insert("vm_id".into(), serde_json::json!(bound));
+                            if !vm2_schedcfg::claude::legacy_matches(legacy, org, vm) {
+                                return None;
+                            }
+                        }
+                        Some(extra)
+                    }));
+                }
                 let row = if let Some(a) = aid {
                     client
                         .query_opt(

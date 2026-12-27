@@ -8,6 +8,7 @@ use crate::js::{
 use crate::tier::{claude_schedule_level_at, resolve_claude_plan_tier};
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::string::js_trim;
+pub use vm2_sched_helpers::claude::{legacy_matches, scoped_identity};
 use vm2_sched_helpers::slot::engine::CragOpts;
 use vm2_sched_helpers::slot::env::SlotEnv;
 use vm2_sched_helpers::slot::jscompat_local::json::JsValue;
@@ -66,7 +67,7 @@ pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a 
     };
     // byId keeps the last account with a given id (Map#set overwrites).
     let key = resolve_account_session_key(vm);
-    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+    if scoped_identity(&key).is_some() {
         let id = vm["id"].as_str().unwrap_or_default();
         return vm2_sched_helpers::claude::lookup(&key, id, |k| {
             accounts.iter().rev().find(|a| id_of(a) == k)
