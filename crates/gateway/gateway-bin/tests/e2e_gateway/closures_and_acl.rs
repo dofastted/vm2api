@@ -1704,7 +1704,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false}"#,
+        r#"{"claude_code_only":false,"evidence":{"snapshot_enabled":true}}"#,
     )
     .unwrap();
 

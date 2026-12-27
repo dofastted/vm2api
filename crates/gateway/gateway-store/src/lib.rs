@@ -128,6 +128,7 @@ impl GatewayStore {
             Some(Arc::clone(&cache)),
             config.data_dir.clone(),
         );
+        observability.attach_routing(runtime_view.clone());
         let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
         let vm2_risk = vm2_risk_repo::Vm2RiskStore::new(db.clone(), Arc::clone(&cache));
 

@@ -119,6 +119,8 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 
 证据文件保留设置三家共用，在 `evidence` 下：`refusal_retain_days`（拒绝和认证事件，默认 30，1–365 天）、`snapshot_retain_days`（会话快照，默认 7，1–30 天；发生过拒绝的会话按前一项保留）、`max_total_mb`（总量，默认 10240，64–1048576 MiB）。超过后从最旧的开始删，已固定的不删，下一次清理生效。PUT 只写这三项且只接受范围内的整数，`evidence` 下其他键保持原值。
 
+`evidence.snapshot_enabled`（布尔，默认 false）决定普通成功请求是否新增会话快照，只有写成 `true` 才开启，保存后不用重启。它不影响拒绝和认证事件留证。关闭时，这些事件之前的正常请求不会留下会话快照，只有事件当次的请求会留证。已有快照仍按上面的规则清理。面板没有这个开关，PUT 也不写它，要直接改 `config/routing.json`。面板保存设置时会用它启动时读到的内容写回，长期开启请改完后重启一次，否则下次保存会把这个键恢复成改动前的样子。
+
 GET 和 PUT 回执按运行时读取规则补齐省略的设置，缺省值仅用于返回。
 
 - `quota.exhaustion_guard` 默认 false，`quota.exhaustion_guard_new_session` 默认 0.85，取值不超过 `quota.exhaustion_guard_stop`（默认 0.95）。`inference.prewarm_enabled` 默认 false。
