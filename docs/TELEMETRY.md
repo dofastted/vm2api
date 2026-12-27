@@ -293,13 +293,16 @@ publication remain separate verification boundaries.
 - **Legacy slot preservation & traits rotation**:
   Pre-existing slots with a legacy `fingerprint.device_id` / Linux identity are
   never lazily overwritten on the request hot path unless explicitly opted in
-  (`machine_profile_opt_in: true` or `machine_profile_mode: "3os"`). Newly
-  created Claude slots opt in automatically, and `traits` rebuilds rotate
-  `profile_generation` + `profile_reseed_nonce` + persisted `slot_epoch`.
-- **One-way OS/Git persona rewrite (default OFF)**:
-  Reversible path/tool-ID/session-ID/commit-SHA isolation runs automatically on
-  slots with an active `machine_profile`, while one-way OS/Git persona text
-  rewriting (`Platform:`, `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`,
-  `user.email=`, `# userEmail`) is OFF by default and requires explicit opt-in
-  (`KIN_SLOT_PERSONA_REWRITE=1`, `routing.slot_persona_rewrite: true`, or
-  `vm.machine_profile.persona_rewrite: true`).
+  (`machine_profile_opt_in: true`, `machine_profile_mode: "3os"`, or
+  `KIN_SLOT_MACHINE_3OS=1`). Newly created Claude slots opt in automatically,
+  and `traits` rebuilds rotate `profile_generation` + `profile_reseed_nonce` +
+  persisted `slot_epoch`.
+- **Reversible isolation & persona presets**:
+  Reversible path/tool-ID/session-ID/Git commit-SHA isolation and scoped
+  system-context `# userEmail` scrubbing run in `gateway-sanitize` according to
+  each slot's `machine_profile` and effective `persona_preset` (`official`,
+  `official_full`, `zero`, or `custom`, configured via
+  `routing.compatibility.persona_preset` or per-slot `persona_preset`). Note:
+  the legacy Node-era opt-in flags `KIN_SLOT_PERSONA_REWRITE`,
+  `routing.slot_persona_rewrite`, and `vm.machine_profile.persona_rewrite` are
+  no longer present in the Rust control plane or gateway.

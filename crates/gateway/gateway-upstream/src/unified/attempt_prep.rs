@@ -923,6 +923,17 @@ impl FailoverRunner {
             } else {
                 None
             },
+            thinking_signature_replace_override: if acquired.prompt_policy.mode
+                == scheduler_proto::SystemPromptMode::ZeroInject
+            {
+                match acquired.prompt_policy.thinking_signature_replace_mode {
+                    scheduler_proto::ThinkingSignatureReplaceMode::On => Some(true),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Off => Some(false),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Inherit => None,
+                }
+            } else {
+                None
+            },
         };
         AssembledAttemptSlotContext {
             sticky_switched,

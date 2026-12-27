@@ -12,6 +12,9 @@
 //! 4. Re-read active penalty immediately before `unrest`: clears only while `reason == "quota_exhausted"`
 //!    and `until` still matches the penalty that was verified.
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
+//!
+//! An expired positive balance behind a plan gate has no penalty to clear. Selection and
+//! the periodic scan share a read-only refresh for these slots and never call `unrest`.
 
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::vm_codex::query_quota_for_grant;
@@ -21,12 +24,15 @@ use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::codex_quota::{QuotaField, Stamped, WINDOW_7D_MINUTES};
 use scheduler_proto::{
-    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
+    CodexGrant, NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{info, warn};
 use vm2_schedcfg::codex::codex_sample_time_ms as to_ms;
 use vm2_schedcfg::codex_quota_record::{CLEARED_5H, FieldValue};
@@ -760,9 +766,17 @@ struct Candidate {
     first_seen_ms: i64,
 }
 
+struct CreditCheck {
+    grant: CodexGrant,
+    result: watch::Receiver<bool>,
+    retry_at: Option<Instant>,
+}
+
 pub struct CodexCooldownRevalidator {
     config: Mutex<QuotaCooldownRevalidationConfig>,
     tracked: Mutex<HashMap<String, TrackedPenalty>>,
+    credits: Mutex<HashMap<String, CreditCheck>>,
+    credit_limit: Arc<tokio::sync::Semaphore>,
     last_run: Mutex<Option<Value>>,
     last_scheduled_at_ms: AtomicI64,
     inflight: tokio::sync::Mutex<()>,
@@ -776,6 +790,8 @@ impl CodexCooldownRevalidator {
         Self {
             config: Mutex::new(cfg),
             tracked: Mutex::new(HashMap::new()),
+            credits: Mutex::default(),
+            credit_limit: Arc::new(tokio::sync::Semaphore::new(3)),
             last_run: Mutex::new(None),
             last_scheduled_at_ms: AtomicI64::new(0),
             inflight: tokio::sync::Mutex::new(()),
@@ -794,6 +810,86 @@ impl CodexCooldownRevalidator {
 
     pub fn snapshot(&self) -> Option<Value> {
         self.last_run.lock().clone()
+    }
+
+    pub(crate) fn attach(cp: &Arc<CpRoutesState>) {
+        let weak = Arc::downgrade(cp);
+        let hook: Box<scheduler_core::engine::CodexCreditRecheck> = Box::new(move |id, grant| {
+            let cp = weak.upgrade()?;
+            if cp.handover.role() != crate::handover::GatewayRole::Leader
+                || !cp.engine.is_dataplane_owned(NodeType::CodexVm)
+            {
+                return None;
+            }
+            let key = format!("codex_vm:{id}");
+            if !cp.engine.codex_credit_check_pending(&key, &grant) {
+                return None;
+            }
+            let monitor = Arc::clone(&cp.cooldown_revalidator);
+            let vm_id = id.to_owned();
+            monitor.check_credits(id, grant.clone(), async move {
+                query_quota_for_grant(&cp, &vm_id, &grant).await
+            })
+        });
+        cp.engine.codex_credit_recheck.get_or_init(|| hook);
+    }
+
+    fn check_credits(
+        self: &Arc<Self>,
+        id: &str,
+        grant: CodexGrant,
+        query: impl Future<Output = Value> + Send + 'static,
+    ) -> Option<watch::Receiver<bool>> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return None;
+        }
+        let mut checks = self.credits.lock();
+        if let Some(check) = checks.get(id) {
+            match check.retry_at {
+                None if check.result.has_changed().is_ok() => {
+                    return (check.grant == grant).then(|| check.result.clone());
+                }
+                Some(at) if check.grant == grant && at > Instant::now() => return None,
+                _ => {}
+            }
+        }
+        // Bound fan-out even across disjoint pools. No task queues behind a slow read.
+        let permit = self.credit_limit.clone().try_acquire_owned().ok()?;
+        let (tx, rx) = watch::channel(false);
+        checks.insert(
+            id.to_owned(),
+            CreditCheck {
+                grant,
+                result: rx.clone(),
+                retry_at: None,
+            },
+        );
+        let id = id.to_owned();
+        let monitor = Arc::clone(self);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let recovered = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), query)
+                .await
+                .ok()
+                .and_then(|v| extract_quota_sample(&v).ok())
+                .as_ref()
+                .and_then(codex_credits_from_sample)
+                .is_some_and(|c| c.expires_at_ms().is_some());
+            // A successful query already pushed telemetry. Only a new admission pass can
+            // authorize the slot, including any 429 that arrived while the read was pending.
+            let mut checks = monitor.credits.lock();
+            if let Some(check) = checks.get_mut(&id) {
+                let delay = if recovered {
+                    60
+                } else {
+                    cfg.recheck_backoff_secs.max(60)
+                };
+                check.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+            }
+            let _ = tx.send(recovered);
+        });
+        Some(rx)
     }
 
     /// Invoked by the Leader `JobRunner` heartbeat tick; respects `config.interval_secs` dynamically.
@@ -815,6 +911,7 @@ impl CodexCooldownRevalidator {
     async fn list_active_codex_penalties(
         cp: &CpRoutesState,
         now_ms: i64,
+        stale: Option<&mut Vec<(CompactString, CodexGrant)>>,
     ) -> HashMap<String, ActivePenaltyView> {
         let db_rows = cp
             .vm2_store
@@ -840,7 +937,7 @@ impl CodexCooldownRevalidator {
             }
         }
 
-        let live = cp.engine.live_snapshot();
+        let live = cp.engine.live_snapshot_with_credit_checks(stale);
         let mut live_codex_ids = HashSet::new();
         let mut out: HashMap<String, ActivePenaltyView> = HashMap::new();
         for node in &live.nodes {
@@ -933,7 +1030,8 @@ impl CodexCooldownRevalidator {
             return summary;
         }
 
-        let active_map = Self::list_active_codex_penalties(cp, started_ms).await;
+        let mut stale = Vec::new();
+        let active_map = Self::list_active_codex_penalties(cp, started_ms, Some(&mut stale)).await;
         let penalties_count = active_map.len();
         let min_age_ms = (cfg.min_penalty_age_secs as i64).saturating_mul(1000);
         let min_remaining_ms = (cfg.min_remaining_secs as i64).saturating_mul(1000);
@@ -1049,7 +1147,7 @@ impl CodexCooldownRevalidator {
             });
         }
 
-        let candidates_count = candidates.len();
+        let candidates_count = candidates.len() + stale.len();
 
         // Guard 2d: serial (`concurrency = 1`), capped by `max_per_tick`, 60s probe timeout.
         for cand in candidates.into_iter().take(cfg.max_per_tick) {
@@ -1094,7 +1192,7 @@ impl CodexCooldownRevalidator {
                 // Guard 4: re-read active penalty before unrest; proceed ONLY if exact same
                 // `quota_exhausted` penalty with identical `until` is still active.
                 let now_check = CpRoutesState::now_ms();
-                let fresh_penalties = Self::list_active_codex_penalties(cp, now_check).await;
+                let fresh_penalties = Self::list_active_codex_penalties(cp, now_check, None).await;
                 let still_same = fresh_penalties.get(&cand.vm_id).is_some_and(|cur| {
                     cp.engine
                         .config_snapshot()
@@ -1187,6 +1285,35 @@ impl CodexCooldownRevalidator {
                 "action": action,
                 "reason": reason,
             }));
+        }
+
+        {
+            // A tick can run less often than the credit TTL. Rotate through the fleet
+            // instead of spending every tick on the same first few expired balances.
+            let mut checks = self.credits.lock();
+            stale.sort_by_key(|(id, _)| checks.get(id.as_str()).and_then(|c| c.retry_at));
+            let pending: HashSet<_> = stale.iter().map(|(id, _)| id.as_str()).collect();
+            let now = Instant::now();
+            checks.retain(|id, check| {
+                pending.contains(id.as_str()) || check.retry_at.is_none_or(|at| at > now)
+            });
+        }
+        if let Some(check) = cp.engine.codex_credit_recheck.get() {
+            for (id, grant) in stale {
+                if probed_count >= cfg.max_per_tick {
+                    break;
+                }
+                let Some(mut result) = check(&id, grant) else {
+                    continue;
+                };
+                probed_count += 1;
+                let recovered = result.changed().await.is_ok() && *result.borrow();
+                items.push(json!({
+                    "vm_id": id,
+                    "action": "recheck_credits",
+                    "recovered": recovered,
+                }));
+            }
         }
 
         if quota_penalties_count > 0 {
@@ -1648,6 +1775,243 @@ mod tests {
         live_node(engine)
             .restrict_reasons
             .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+    }
+
+    fn weekly_reading(engine: &SchedulerEngine, spendable: bool) -> Value {
+        let now = engine.now_ms();
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({"primary_window": {
+                "used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 86400
+            }}),
+            now as i64,
+        );
+        let credits = json!({
+            "has_credits": spendable, "unlimited": false, "fetched_at": iso(now)
+        });
+        assert!(push_persisted_quota_reading(
+            engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+        json!({"ok": true, "usage": usage, "credits": credits})
+    }
+
+    fn credit_request(id: &str) -> scheduler_proto::AcquireRequest {
+        scheduler_proto::AcquireRequest {
+            request_id: id.into(),
+            origin_pool_id: "__virtual_codex__".into(),
+            api_key_scope: scheduler_proto::ApiKeyScope {
+                default_pool_id: Some("__virtual_codex__".into()),
+                ..Default::default()
+            },
+            model: "gpt-5.4".into(),
+            model_family: scheduler_proto::ModelFamily::Openai,
+            protocol: "openai_responses".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_weekly_credits_share_one_read_and_reselect() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let engine = Arc::new(engine);
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS);
+        assert!(!gate_reached(&engine));
+        clock.advance_ms(1);
+        let mut stale = Vec::new();
+        let live = engine.live_snapshot_with_credit_checks(Some(&mut stale));
+        assert_eq!(live.nodes[0].node_cooldown_until_ms, 0);
+        assert_eq!(stale.len(), 1);
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let calls = Arc::new(AtomicI64::new(0));
+        let count = calls.clone();
+        let weak = Arc::downgrade(&engine);
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, grant| {
+                let engine = weak.upgrade()?;
+                assert!(engine.codex_credit_check_pending(NODE_KEY, &grant));
+                let count = count.clone();
+                monitor.check_credits(id, grant, async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    weekly_reading(&engine, true)
+                })
+            })
+        });
+        assert!(!engine.explain(credit_request("dry")).await.unwrap().ok);
+        let (id, grant) = stale.pop().unwrap();
+        let mut scheduled = engine.codex_credit_recheck.get().unwrap()(&id, grant).unwrap();
+        let (a, b) = tokio::join!(
+            engine.acquire(credit_request("a")),
+            engine.acquire(credit_request("b"))
+        );
+        scheduled.changed().await.unwrap();
+        assert!(*scheduled.borrow());
+        assert_eq!(a.unwrap().selected_node.node_key, NODE_KEY);
+        assert_eq!(b.unwrap().selected_node.node_key, NODE_KEY);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!gate_reached(&engine));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_credit_failure_backs_off_and_independent_cooldowns_stay_closed() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let failed =
+            || monitor.check_credits("vm-test", grant.clone(), async { json!({"ok":false}) });
+        let mut result = failed().unwrap();
+        result.changed().await.unwrap();
+        assert!(!*result.borrow());
+        assert!(failed().is_none());
+        assert!(gate_reached(&engine));
+        for reason in ["rate_limit_429", "quota_exhausted", "auth_error"] {
+            let until = engine.now_ms() + 60_000;
+            let penalty = scheduler_proto::NodePenaltyDto {
+                codex_grant: grant.clone(),
+                node_key: NODE_KEY.into(),
+                node_type: NodeType::CodexVm,
+                node_id: "vm-test".into(),
+                model_scope: "*".into(),
+                reason: reason.into(),
+                cooldown_until_ms: until,
+                ladder_step: 1,
+                permanent: false,
+                updated_at_ms: engine.now_ms(),
+            };
+            engine.hydrate_persisted_state(&[], &[penalty], &[]);
+            let mut stale = Vec::new();
+            let live = engine.live_snapshot_with_credit_checks(Some(&mut stale));
+            assert!(stale.is_empty());
+            assert_eq!(live.nodes[0].node_cooldown_until_ms, until);
+            clock.advance_ms(60_001);
+        }
+        tokio::time::advance(Duration::from_secs(1801)).await;
+        let empty = weekly_reading(&engine, false);
+        let mut result = monitor
+            .check_credits("vm-test", grant.clone(), async move { empty })
+            .unwrap();
+        result.changed().await.unwrap();
+        assert!(!*result.borrow());
+        assert!(failed().is_none());
+        let mut stale = Vec::new();
+        engine.live_snapshot_with_credit_checks(Some(&mut stale));
+        assert!(stale.is_empty() && gate_reached(&engine));
+    }
+
+    fn stale_credit_pool_with_peer() -> (SchedulerEngine, Arc<scheduler_core::ManualClock>) {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let mut boot = codex_bootstrap_request();
+        let mut peer = boot.config_snapshot.nodes[0].clone();
+        peer.node_id = "peer".into();
+        peer.node_key = "codex_vm:peer".into();
+        peer.account_session_key = Some(peer.node_key.clone());
+        let pool = &mut boot.config_snapshot.pools[0];
+        let mut member = pool.members[0].clone();
+        member.node_key = peer.node_key.clone();
+        member.node_id = peer.node_id.clone();
+        pool.members.push(member);
+        boot.config_snapshot.nodes.push(peer);
+        boot.config_snapshot.config_version = 2;
+        boot.config_version = Some(2);
+        engine.bootstrap(boot);
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        (engine, clock)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_credit_check_never_delays_a_peer_and_obeys_the_request_deadline() {
+        let (engine, _) = stale_credit_pool_with_peer();
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let checks = monitor.clone();
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, grant| checks.check_credits(id, grant, std::future::pending()))
+        });
+        let start = Instant::now();
+        let lease = engine.acquire(credit_request("peer")).await.unwrap();
+        assert_eq!(lease.selected_node.node_id, "peer");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(monitor.credits.lock().contains_key("vm-test"));
+        let mut req = credit_request("alone");
+        req.exclude_nodes.push("codex_vm:peer".into());
+        req.max_wait_ms = Some(50);
+        assert!(engine.acquire(req).await.is_err());
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    async fn assert_credit_check_recovery(timeout: bool) {
+        use scheduler_proto::QueueKind;
+
+        let (engine, clock) = stale_credit_pool_with_peer();
+        let key = "codex_vm:peer";
+        let penalty = scheduler_proto::NodePenaltyDto {
+            codex_grant: engine.config_snapshot().codex_grant(key).unwrap(),
+            node_key: key.into(),
+            node_type: NodeType::CodexVm,
+            node_id: "peer".into(),
+            model_scope: "*".into(),
+            reason: "rate_limit_429".into(),
+            cooldown_until_ms: engine.now_ms() + 5_000,
+            ladder_step: 1,
+            permanent: false,
+            updated_at_ms: engine.now_ms(),
+        };
+        engine.hydrate_persisted_state(&[], std::slice::from_ref(&penalty), &[]);
+        let (tx, rx) = watch::channel(false);
+        let calls = Arc::new(AtomicI64::new(0));
+        let count = calls.clone();
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, _| {
+                assert_eq!(id, "vm-test");
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(rx.clone())
+            })
+        });
+        if !timeout {
+            let mut fast = credit_request("no-queue");
+            fast.no_queue = true;
+            fast.exclude_nodes.push(key.into());
+            let start = Instant::now();
+            assert!(engine.acquire(fast).await.is_err());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            tx.send(false).unwrap();
+        }
+
+        let mut req = credit_request("recover");
+        req.max_wait_ms = Some(8_000);
+        let acquire = engine.acquire(req);
+        tokio::pin!(acquire);
+        if timeout {
+            let before = tokio::time::timeout(Duration::from_millis(2_900), &mut acquire).await;
+            assert!(before.is_err());
+            assert_eq!(engine.live_snapshot().global_queue_depth, 0);
+            clock.advance_ms(3_000);
+        }
+        let queued = tokio::time::timeout(Duration::from_millis(200), &mut acquire).await;
+        assert!(queued.is_err());
+        assert_eq!(engine.live_snapshot().global_queue_depth, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        clock.set(penalty.cooldown_until_ms + 1);
+        engine.process_due_cooldown_wakeups();
+        let lease = acquire.await.unwrap();
+        assert_eq!(lease.selected_node.node_key, key);
+        assert_eq!(lease.explain.queue_kind, Some(QueueKind::Recovery));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_credit_check_preserves_peer_recovery_and_no_queue() {
+        assert_credit_check_recovery(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_credit_check_preserves_peer_recovery() {
+        assert_credit_check_recovery(true).await;
     }
 
     /// vm.json knows the ChatGPT account but the runtime row does not (the data plane's

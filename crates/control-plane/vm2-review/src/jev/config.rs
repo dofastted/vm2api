@@ -12,6 +12,10 @@ use vm2_jscompat::regexp::{Re, Regex};
 use vm2_jscompat::string::{JsString, eq_str, lossy, slice_head, to_lower, trim, w};
 
 use super::builtins::JevBuiltins;
+use super::fallback::{
+    JevFallbackConfig, merge_fallback_patch, normalize_fallback_value, parse_fallback_config,
+    public_fallback_value, validate_fallback_patch,
+};
 use super::scope::{pairs_from_legacy_plans, scope_list, scope_pairs};
 use crate::hard::HardRule;
 use crate::js::{is_integer, is_true, not_false, number, string_or_empty};
@@ -567,6 +571,9 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
             None => Value::Null,
         },
     );
+    if let Some(fb) = normalize_fallback_value(get(raw, "fallback")) {
+        o.set("fallback", fb);
+    }
     Value::Object(o)
 }
 
@@ -605,6 +612,7 @@ pub struct JevConfig {
     pub strip_reminders: bool,
     pub patterns: Vec<JsString>,
     pub rules: Option<Vec<HardRule>>,
+    pub fallback: Option<JevFallbackConfig>,
 }
 
 fn strs_of(v: Option<&Value>) -> Vec<JsString> {
@@ -685,6 +693,7 @@ impl JevConfig {
             strip_reminders: not_false(v.get("strip_reminders")),
             patterns: strs_of(v.get("patterns")),
             rules,
+            fallback: parse_fallback_config(v),
         }
     }
 
@@ -938,6 +947,9 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     o.set("max_state_chars", clone_field(&c, "max_state_chars"));
     o.set("expand_base64", clone_field(&c, "expand_base64"));
     o.set("strip_reminders", clone_field(&c, "strip_reminders"));
+    if let Some(fb) = public_fallback_value(&c) {
+        o.set("fallback", fb);
+    }
     let mut defaults = Object::new();
     defaults.set("safety_instruction", s(""));
     defaults.set("question_ids", str_arr(&b.question_ids()));
@@ -1219,6 +1231,9 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     if has(o, "endpoints") {
         validate_endpoints(o.get("endpoints"), &mut problems);
     }
+    if has(o, "fallback") {
+        validate_fallback_patch(o.get("fallback"), &mut problems);
+    }
     problems
 }
 
@@ -1468,6 +1483,18 @@ pub fn apply_jev_patch(
         cur.get("rules")
     };
     merged.set("rules", rules.cloned().unwrap_or(Value::Null));
+    if patch.has("fallback") {
+        match merge_fallback_patch(cur.get("fallback"), patch.get("fallback")) {
+            Some(fb) => merged.set("fallback", fb),
+            None => {
+                merged.remove("fallback");
+            }
+        }
+    } else if let Some(cur_fb) = cur.get("fallback") {
+        if let Some(fb) = normalize_fallback_value(Some(cur_fb)) {
+            merged.set("fallback", fb);
+        }
+    }
     let next = normalize_jev_config(b, Some(&Value::Object(merged)));
     PatchOutcome::Applied {
         public: public_jev_config(b, Some(&next)),

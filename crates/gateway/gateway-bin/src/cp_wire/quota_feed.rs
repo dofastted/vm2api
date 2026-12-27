@@ -270,9 +270,17 @@ pub fn seed_scheduler_from_accounts(
     now: f64,
 ) -> usize {
     let snapshot = engine.config_snapshot();
+    let accounts: Vec<_> = accounts.into_iter().map(Value::Object).collect();
+    let ids: HashSet<_> = accounts
+        .iter()
+        .filter_map(|row| row.get("account_id")?.as_str())
+        .collect();
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
-    for acc in accounts {
+    for acc_v in &accounts {
+        let Some(acc) = acc_v.as_object() else {
+            continue;
+        };
         let Some(vm_id) = acc
             .get("vm_id")
             .and_then(Value::as_str)
@@ -286,17 +294,24 @@ pub fn seed_scheduler_from_accounts(
         };
         // Only the account the slot currently binds owns its gate.
         let account = acc.get("account_id").and_then(Value::as_str).unwrap_or("");
-        if node
-            .account_session_key
-            .as_deref()
-            .is_some_and(|k| k != account)
-            || !seen.insert(node_key.clone())
+        if let Some(key) = node.account_session_key.as_deref()
+            && key != account
         {
+            let Some((uuid, org)) = vm2_sched_helpers::claude::scoped_identity(key) else {
+                continue;
+            };
+            if uuid != account
+                || ids.contains(key)
+                || !vm2_sched_helpers::claude::legacy_matches(acc, org, vm_id)
+            {
+                continue;
+            }
+        }
+        if !seen.insert(node_key.clone()) {
             continue;
         }
-        let acc_v = Value::Object(acc);
         let unified = acc_v.get("unified").filter(|v| v.is_object());
-        let q = vm2_schedcfg::gate::quota_details(&json!({}), Some(&acc_v), now);
+        let q = vm2_schedcfg::gate::quota_details(&json!({}), Some(acc_v), now);
         let reset = |ms: Option<f64>| ms.filter(|m| m.is_finite() && *m > now).map(|m| m as u64);
         let reset_5h = reset(q.reset_5h_ms);
         let reset_7d = reset(q.reset_7d_ms);

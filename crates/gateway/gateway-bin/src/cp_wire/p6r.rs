@@ -1333,7 +1333,25 @@ pub mod acct {
             }
             None => {
                 let (max, rpm) = rows.defaults();
-                let row = new_row(id, vm_id, email, max, rpm);
+                let mut row = new_row(id, vm_id, email, max, rpm);
+                if let Some((uuid, org)) = vm2_sched_helpers::claude::scoped_identity(id) {
+                    row.insert("org_uuid".into(), json!(org));
+                    // Carry the other window through a partial first observation after upgrade.
+                    if let Some(mut old) = rows.get(uuid)
+                        && vm2_sched_helpers::claude::legacy_matches(&old, org, vm_id.unwrap_or(""))
+                    {
+                        for k in [
+                            "unified",
+                            "window_history",
+                            "last_blocked",
+                            "last_cli_rate_limit",
+                        ] {
+                            if let Some(value) = old.remove(k) {
+                                row.insert(k.into(), value);
+                            }
+                        }
+                    }
+                }
                 rows.save(row.clone());
                 row
             }
@@ -2455,7 +2473,15 @@ impl P6Runtime {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let initial_account_id = initial_uuid.clone().unwrap_or_else(|| vm_id.to_owned());
+        let initial_account_id = vm_before
+            .as_ref()
+            .map(vm2_schedcfg::claude::resolve_account_session_key)
+            .unwrap_or_else(|| vm_id.to_owned());
+        if let Some(vm) = &vm_before
+            && !vm2_oauth::probe_one::same_probe_record(vm, vm, stats)
+        {
+            return;
+        }
         let reset_generations = self.accounts.quota.reset_generations(&initial_account_id);
 
         let sub_profile = stats.get("subscription_profile").filter(|v| v.is_object());
@@ -2515,8 +2541,9 @@ impl P6Runtime {
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                     });
-                if let Some(ref acc_id) = target_acc_id {
-                    probe_host.rebind_to_vm(acc_id, vm_id, Some(&email));
+                if let Some(current) = updated_vm.as_ref().or(vm_before.as_ref()) {
+                    let key = vm2_schedcfg::claude::resolve_account_session_key(current);
+                    probe_host.rebind_to_vm(&key, vm_id, Some(&email));
                 }
                 probe_host.sync_slot_metadata(vm_id, &email);
                 if let Some(active) = probe_host.lifecycle_summary(vm_id) {
@@ -2539,16 +2566,13 @@ impl P6Runtime {
             vm2_oauth::probe_one::adopt_verified_plan(probe_host, vm_id, &mut stats);
         }
         let latest_vm = self.record(vm_id);
-        let account_id = initial_uuid
-            .or_else(|| {
-                latest_vm
-                    .as_ref()
-                    .and_then(|v| v.pointer("/claude/account_uuid"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| vm_id.to_owned());
+        let Some(current) = &latest_vm else { return };
+        let account_id = vm2_schedcfg::claude::resolve_account_session_key(current);
+        if let Some(before) = &vm_before
+            && !vm2_oauth::probe_one::same_probe_record(current, before, &stats)
+        {
+            return;
+        }
 
         let has_windows = ["five_hour", "seven_day", "seven_day_oi", "extra_usage"]
             .iter()
@@ -2685,13 +2709,7 @@ impl P6Runtime {
             })
             .await;
         if let Some(vm) = self.record(vm_id) {
-            let account = vm
-                .get("claude")
-                .and_then(|c| c.get("account_uuid"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| vm_id.to_owned());
+            let account = vm2_schedcfg::claude::resolve_account_session_key(&vm);
             if let Some(n) = conc {
                 self.accounts.set_max_concurrency(&account, n, false);
             }
@@ -2779,6 +2797,28 @@ impl P6Runtime {
 
     fn engine_unrest(&self, vm_id: &str) -> usize {
         self.engine_unrest_with(vm_id, false)
+    }
+
+    /// Undoes an automatic stop of this slot. `account_key` is the `accounts.id` of the account just
+    /// imported.
+    async fn undo_auto_stop(&self, vm_id: &str, account_key: Option<&str>) {
+        let key = self.node_key(vm_id);
+        let node_type = key.split(':').next().unwrap_or_default();
+        let done = self
+            .store
+            .remediation()
+            .finish_manual_enable(node_type, vm_id, account_key)
+            .await;
+        match done {
+            Ok(c) => {
+                if c.publish(self.store.cache().as_ref()) {
+                    // A held ban is never refreshed by later evidence, so it has to go too.
+                    self.engine_unrest_with(vm_id, true);
+                    (self.on_resync)("manual_enable");
+                }
+            }
+            Err(e) => tracing::warn!(vm_id, error = %e, "manual enable was not recorded"),
+        }
     }
 
     fn engine_delete_sticky(&self, vm_id: &str) {
@@ -3046,6 +3086,10 @@ impl SlotSchedRuntime for P6Runtime {
         (self.on_resync)("slot_unrest");
     }
 
+    async fn manual_enabled(&self, vm_id: &str) {
+        self.undo_auto_stop(vm_id, None).await;
+    }
+
     fn notify_capacity(&self, _key: &str) {
         (self.on_resync)("notify_capacity");
     }
@@ -3143,13 +3187,7 @@ impl SlotSchedRuntime for P6Runtime {
     fn active_changed(&self, vm_id: Option<&str>) {
         if let Some(id) = vm_id {
             if let Some(vm) = self.record(id) {
-                let acc = vm
-                    .get("claude")
-                    .and_then(|c| c.get("account_uuid"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| id.to_owned());
+                let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
                 let email = vm
                     .get("claude")
                     .and_then(|c| c.get("email"))
@@ -3781,13 +3819,7 @@ impl SlotOpsRuntime for P6Runtime {
         (self.on_resync)(reason);
     }
     fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool) {
-        let id = vm
-            .get("claude")
-            .and_then(|c| c.get("account_uuid"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| s(vm, "id"));
+        let id = vm2_schedcfg::claude::resolve_account_session_key(vm);
         if id.is_empty() {
             return;
         }
@@ -4050,7 +4082,9 @@ impl SlotOpsRuntime for P6Runtime {
                 return;
             }
             if quota.account(&c.account_id).is_none() {
-                let row = accounts_rows.accounts.ensure(&c.account_id, None, None);
+                let row = accounts_rows
+                    .accounts
+                    .ensure(&c.account_id, Some(vm_id), None);
                 quota.load(row);
             }
             let applied = quota
@@ -4830,7 +4864,14 @@ impl SlotCredRuntime for P6Runtime {
         let sup = self.host.supervisor.clone();
         let vm_owned = vm.clone();
         tokio::spawn(async move {
-            let _ = sup.restart(&vm_owned, 15_000, false).await;
+            let res = sup.restart(&vm_owned, 15_000, false).await;
+            if res.get("ok") != Some(&Value::Bool(true)) {
+                tracing::warn!(
+                    vm = %s(&vm_owned, "id"),
+                    result = %res,
+                    "[p6r] reload_kernel_when_idle restart failed"
+                );
+            }
         });
     }
 
@@ -5090,6 +5131,17 @@ impl SlotCredRuntime for P6Runtime {
         self.engine_unrest(vm_id);
     }
 
+    async fn credential_imported(&self, vm_id: &str, account_key: Option<&str>) {
+        self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(self.node_key(vm_id)),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: true,
+        });
+        self.undo_auto_stop(vm_id, account_key).await;
+    }
+
     fn account_repo_clear_email(&self, vm_id: &str) {
         if let Some(mut acc) = self.accounts.get(vm_id) {
             acct::clear_email(&mut acc, vm_id);
@@ -5140,7 +5192,9 @@ impl SlotCredRuntime for P6Runtime {
     async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
         let seats = {
             let ctl = self.proxies_view.0.ctl.lock().await;
-            ctl.pool.pool.open_seats(proxy_id)
+            ctl.pool
+                .pool
+                .open_seats(proxy_id, vm2_slot::exit::BindPlatform::Codex)
         };
         Ok(self.codex_cred.batch_capacity(seats))
     }

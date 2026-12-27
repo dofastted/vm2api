@@ -33,6 +33,9 @@ pub struct AccountRecord {
     pub account_id: String,
     pub vm_id: Option<String>,
     pub email: Option<String>,
+    /// Claude organization identity kept in the existing `extra` JSON column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_uuid: Option<String>,
     pub name: Option<String>,
     pub platform: String,
     #[serde(rename = "type")]
@@ -74,6 +77,7 @@ impl AccountRecord {
             account_id: r.get("id"),
             vm_id: r.get("vm_id"),
             email: r.get("email"),
+            org_uuid: extra["org_uuid"].as_str().map(str::to_owned),
             name: non_empty(r.get("name")),
             platform: non_empty(r.get("platform")).unwrap_or_else(|| "claude".into()),
             kind: non_empty(r.get("type")).unwrap_or_else(|| "oauth".into()),
@@ -122,6 +126,9 @@ pub fn build_extra(acc: &Map<String, Value>) -> String {
     m.insert("last_blocked".into(), g("last_blocked"));
     m.insert("last_cli_rate_limit".into(), g("last_cli_rate_limit"));
     m.insert("window_history".into(), g("window_history"));
+    if let Some(org) = acc.get("org_uuid").filter(|v| v.is_string()) {
+        m.insert("org_uuid".into(), org.clone());
+    }
     json_stringify(&Value::Object(m))
 }
 

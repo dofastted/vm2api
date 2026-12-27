@@ -345,6 +345,12 @@ async fn gemini_health_queue_wakes_and_measures_both_modes() {
 }
 
 #[tokio::test]
+async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
+ {
+    gemini_pool_and_quota::gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until().await;
+}
+
+#[tokio::test]
 async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown() {
     gemini_pool_and_quota::gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown().await;
 }
@@ -704,4 +710,50 @@ async fn release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_fl
 #[tokio::test]
 async fn release_403_from_a_stale_lease_still_bans() {
     oauth_rotation::release_403_from_a_stale_lease_still_bans().await;
+}
+
+#[tokio::test]
+async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
+    gemini_pool_and_quota::gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown() {
+    gemini_pool_and_quota::gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change() {
+    gemini_pool_and_quota::gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
+    gemini_pool_and_quota::gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck()
+        .await;
+}
+
+#[tokio::test]
+async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak() {
+    gemini_pool_and_quota::c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200() {
+    gemini_pool_and_quota::gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200().await;
+}
+
+#[tokio::test]
+async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
+    gemini_pool_and_quota::gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped()
+        .await;
+}
+
+#[tokio::test]
+async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats() {
+    ranking_and_swrr::hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats().await;
 }

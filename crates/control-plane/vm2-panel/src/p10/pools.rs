@@ -218,7 +218,8 @@ fn default_of(k: &str) -> Value {
         "exclusive_members" | "allow_cross_prompt_fallback" => json!(false),
         "provider_scope" => json!("mixed"),
         "pool_role" => json!("standard"),
-        "sort_order" | "session_busy_wait_ms" => json!(0),
+        "sort_order" => json!(0),
+        "session_busy_wait_ms" => json!(5000),
         "intra_tier_strategy" => json!("inherit"),
         "session_queue_max" => json!(16),
         "session_queue_timeout_ms" => json!(60000),
@@ -226,7 +227,7 @@ fn default_of(k: &str) -> Value {
         "queue_max" => json!(50),
         "machine_ttl_seconds" => json!(604800),
         "session_ttl_seconds" => json!(86400),
-        "session_overflow_policy" => json!("spill_immediately"),
+        "session_overflow_policy" => json!("wait_then_spill"),
         "system_prompt_preset" => json!("official_full"),
         "client_system_policy" => json!("prepend_pool"),
         "jev_profile" => json!("inherit_global"),
@@ -792,6 +793,40 @@ pub fn validate_pool_input(
             .unwrap_or("inherit")
             .to_owned()
     };
+    let parsed_thinking_sig_mode = if has("thinking_signature_replace_mode") {
+        let v = &raw["thinking_signature_replace_mode"];
+        let s_raw = if v.is_null() {
+            String::new()
+        } else {
+            js_trim(&js_str(v)).to_ascii_lowercase()
+        };
+        match s_raw.as_str() {
+            "" | "inherit" => "inherit".to_owned(),
+            "on" => "on".to_owned(),
+            "off" => "off".to_owned(),
+            other => {
+                return Err(bad(
+                    "invalid_thinking_signature_replace_mode",
+                    format!("不支持的 thinking_signature_replace_mode: {other}"),
+                ));
+            }
+        }
+    } else {
+        ex("thinking_signature_replace_mode")
+            .and_then(Value::as_str)
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "on" => "on",
+                "off" => "off",
+                _ => "inherit",
+            })
+            .unwrap_or("inherit")
+            .to_owned()
+    };
+    let thinking_signature_replace_mode = if locked || system_prompt_mode != "zero_inject" {
+        "inherit".to_owned()
+    } else {
+        parsed_thinking_sig_mode
+    };
     let claude_client_policy = if has("claude_client_policy") {
         let v = &raw["claude_client_policy"];
         if v.is_null() {
@@ -817,6 +852,10 @@ pub fn validate_pool_input(
     out.insert("required_runtime_capabilities".into(), caps);
     out.insert("allowed_models".into(), allowed_models);
     out.insert("prompt_mask_mode".into(), json!(prompt_mask_mode));
+    out.insert(
+        "thinking_signature_replace_mode".into(),
+        json!(thinking_signature_replace_mode),
+    );
     out.insert("claude_client_policy".into(), claude_client_policy);
     let foreign = raw
         .get("reject_foreign_session")
@@ -1125,6 +1164,286 @@ pub fn evaluate_member_conflicts(
                     "node_id": ci,
                     "conflicting_pools": summary,
                     "message": format!("风控警告：Anthropic CRAG VM {ci} 同时属于不同 Prompt 模式池（{listed}），已按 D1 允许复用"),
+                }));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// Whether a pool sends its members' requests without the official system prompt.
+fn is_zero_inject(pool: &Value) -> bool {
+    pool.get("system_prompt_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("zero_inject"))
+}
+
+/// The Claude slots this write moves into zero-inject: every member when the pool is created with
+/// it or switches to it, otherwise only the members it did not have. Disabled members count, so
+/// enabling one later needs no second check.
+fn slots_entering_zero_inject(
+    existing: Option<&Value>,
+    target: &Value,
+    members: &[Value],
+) -> Vec<String> {
+    if !is_zero_inject(target) {
+        return Vec::new();
+    }
+    let claude_ids = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .filter(|m| m.get("node_type").and_then(Value::as_str) == Some("claude_vm"))
+            .filter_map(|m| m.get("node_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    };
+    let known = existing
+        .filter(|pool| is_zero_inject(pool))
+        .and_then(|pool| pool.get("members").and_then(Value::as_array))
+        .map(|list| claude_ids(list))
+        .unwrap_or_default();
+    let mut entering = claude_ids(members);
+    entering.retain(|id| !known.contains(id));
+    entering
+}
+
+/// Enforce proxy `/24` exclusivity, zero-inject datacenter ISP restriction, and legacy
+/// `official_full` -> `zero_inject` account switch guard across active Claude VM members.
+///
+/// Prefers the in-memory `ProxyService::cached_copy()` snapshot when available to avoid
+/// full-table `proxies().load_all()` PG queries on every pool write.
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_pool_risk_guards(
+    p7: &crate::p7::P7Deps,
+    existing: Option<&Value>,
+    target: &Value,
+    members: &[Value],
+    vm_by_id: &HashMap<String, Value>,
+    routing: &Value,
+    now_ms: i64,
+    confirm_legacy_persona_switch: bool,
+) -> Result<Vec<Value>, PoolErr> {
+    let str_of = |p: &Value, k: &str| p.get(k).map(to_js_string).unwrap_or_default();
+    let not_false = |v: Option<&Value>| v != Some(&Value::Bool(false));
+    let mut warnings = Vec::new();
+    let pool_id = str_of(target, "id");
+    let pool_name = str_of(target, "name");
+    let target_is_zero = is_zero_inject(target);
+
+    if target_is_zero
+        && str_of(target, "session_overflow_policy").eq_ignore_ascii_case("spill_immediately")
+    {
+        warnings.push(json!({
+            "code": "zero_inject_spill_immediately",
+            "message": "风险提示：零注入池建议将 session_overflow_policy 设为 wait_then_spill 且 session_busy_wait_ms >= 5000，避免高并发会话瞬间横向扩散。"
+        }));
+    }
+
+    let entering = slots_entering_zero_inject(existing, target, members);
+    if !entering.is_empty() {
+        let routing_js = vm2_slot::json_bridge::from_serde(routing);
+        for vm_id in &entering {
+            let Some(vm) = vm_by_id.get(vm_id) else {
+                continue;
+            };
+            let prev_persona = vm2_slot::kernel_config::resolve_slot_persona_preset(
+                &vm2_slot::json_bridge::from_serde(vm),
+                &routing_js,
+            );
+            let created_ms = vm2_slot::proxy_risk::parse_timestamp_ms(vm.get("created_at"));
+            if let Some(check) = vm2_slot::proxy_risk::check_legacy_persona_zero_switch(
+                vm_id,
+                created_ms,
+                now_ms,
+                prev_persona,
+                true,
+                confirm_legacy_persona_switch,
+            ) {
+                if check.blocked {
+                    return Err(PoolErr {
+                        status: Some(StatusCode::CONFLICT.as_u16()),
+                        code: "legacy_persona_switch_blocked".into(),
+                        message: check.message,
+                        conflicting_pools: None,
+                    });
+                }
+                warnings.push(json!({
+                    "code": "legacy_persona_switch_confirmed",
+                    "node_id": vm_id,
+                    "age_days": check.age_days,
+                    "message": check.message,
+                }));
+            }
+        }
+    }
+
+    let claude_ids: Vec<String> = members
+        .iter()
+        .filter(|m| not_false(m.get("enabled")) && str_of(m, "node_type") == "claude_vm")
+        .map(|m| str_of(m, "node_id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    if claude_ids.is_empty() {
+        return Ok(warnings);
+    }
+
+    let rows: Option<Vec<Map<String, Value>>> = if let Some(svc) = p7.proxies.as_deref() {
+        let snap = svc.cached_copy();
+        Some(
+            snap.rows
+                .iter()
+                .map(|p| {
+                    let mut m = vm2_slot::json_bridge::obj_to_serde(p);
+                    let ids = vm2_slot::exit::bound_vm_ids_of(p);
+                    m.insert(
+                        "bound_vm_id".into(),
+                        vm2_slot::exit::encode_bound_vm_ids(&ids)
+                            .map_or(Value::Null, Value::String),
+                    );
+                    m
+                })
+                .collect(),
+        )
+    } else {
+        p7.store.proxies().load_all().await.ok()
+    };
+    if let Some(rows) = rows {
+        let enforce = crate::handlers::proxies::proxy_risk_enforce_enabled();
+        warnings.extend(evaluate_pool_proxy_risk(
+            &pool_id,
+            &pool_name,
+            target_is_zero,
+            &claude_ids,
+            &rows,
+            enforce,
+        )?);
+    }
+
+    Ok(warnings)
+}
+
+/// Evaluate same-pool `/24` subnet collision and zero-inject datacenter ISP risk over loaded
+/// proxy rows. Defaults to warn-only (`enforce == false`): logs structured warnings and returns
+/// them in `Ok(warnings)` so downstream UIs can highlight risk in red; returns 409 CONFLICT only
+/// when `KIN_PROXY_RISK_ENFORCE` is explicitly enabled (`enforce == true`).
+fn evaluate_pool_proxy_risk(
+    pool_id: &str,
+    pool_name: &str,
+    target_is_zero: bool,
+    claude_ids: &[String],
+    rows: &[Map<String, Value>],
+    enforce: bool,
+) -> Result<Vec<Value>, PoolErr> {
+    let mut warnings = Vec::new();
+    let mut vm_subnets: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut vm_dc_isp: HashMap<String, (Option<String>, &'static str)> = HashMap::new();
+    for row in rows {
+        let rv = Value::Object(row.clone());
+        let pid = rv.get("id").and_then(Value::as_str).map(str::to_owned);
+        let subnet = vm2_slot::proxy_risk::proxy_slash24(&rv);
+        let (tier, matched_isp) = vm2_slot::proxy_risk::classify_proxy_value(&rv);
+        let bound = vm2_slot::exit::parse_bound_vm_ids(
+            rv.get("bound_vm_id")
+                .map(vm2_slot::json_bridge::from_serde)
+                .as_ref(),
+        );
+        for vm_id in bound {
+            if let Some(ref s) = subnet {
+                vm_subnets.insert(vm_id.clone(), (pid.clone(), s.clone()));
+            }
+            if tier == vm2_slot::proxy_risk::ProxyIspTier::DatacenterHighRisk {
+                vm_dc_isp.insert(vm_id, (pid.clone(), matched_isp.unwrap_or("datacenter")));
+            }
+        }
+    }
+    let conflicts = vm2_slot::proxy_risk::audit_pool_member_subnets(
+        pool_id,
+        pool_name,
+        &vm_subnets,
+        claude_ids,
+    );
+    if enforce {
+        if let Some(first) = conflicts.first() {
+            return Err(PoolErr {
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                code: "proxy_subnet_conflict".into(),
+                message: format!(
+                    "同池 /24 子网互斥：活跃账号 {} 与 {} 共用 {}，禁止同池绑定以免连坐封号。",
+                    first.vm_id, first.peer_vm_id, first.subnet
+                ),
+                conflicting_pools: None,
+            });
+        }
+    } else {
+        for c in &conflicts {
+            let msg = format!(
+                "同池 /24 子网风控告警：活跃账号 {} 与 {} 共用 {}，存在连坐封号风险。",
+                c.vm_id, c.peer_vm_id, c.subnet
+            );
+            tracing::warn!(
+                target: "proxy_risk_warn",
+                code = "proxy_subnet_conflict",
+                severity = "danger",
+                pool_id = %c.pool_id,
+                pool_name = %c.pool_name,
+                subnet = %c.subnet,
+                vm_id = %c.vm_id,
+                peer_vm_id = %c.peer_vm_id,
+                "[proxy-risk-warn] {msg}"
+            );
+            warnings.push(json!({
+                "code": "proxy_subnet_conflict",
+                "severity": "danger",
+                "message": msg,
+                "details": {
+                    "pool_id": c.pool_id,
+                    "pool_name": c.pool_name,
+                    "subnet": c.subnet,
+                    "vm_id": c.vm_id,
+                    "peer_vm_id": c.peer_vm_id,
+                    "proxy_id": c.proxy_id,
+                    "peer_proxy_id": c.peer_proxy_id,
+                }
+            }));
+        }
+    }
+    if target_is_zero {
+        for vm_id in claude_ids {
+            if let Some((pid, isp)) = vm_dc_isp.get(vm_id) {
+                if enforce {
+                    return Err(PoolErr {
+                        status: Some(StatusCode::CONFLICT.as_u16()),
+                        code: "proxy_datacenter_isp_forbidden".into(),
+                        message: format!(
+                            "零注入池禁止加入使用高危机房代理（{isp}）的账号 {vm_id}，请先换绑家宽 ISP 代理。"
+                        ),
+                        conflicting_pools: None,
+                    });
+                }
+                let msg = format!(
+                    "零注入池机房代理风控告警：账号 {vm_id} 使用高危机房代理（{isp}），建议换绑家宽 ISP 代理。"
+                );
+                tracing::warn!(
+                    target: "proxy_risk_warn",
+                    code = "proxy_datacenter_isp_risk",
+                    severity = "danger",
+                    pool_id,
+                    pool_name,
+                    vm_id = %vm_id,
+                    proxy_id = ?pid,
+                    matched_isp = isp,
+                    "[proxy-risk-warn] {msg}"
+                );
+                warnings.push(json!({
+                    "code": "proxy_datacenter_isp_risk",
+                    "severity": "danger",
+                    "message": msg,
+                    "details": {
+                        "pool_id": pool_id,
+                        "pool_name": pool_name,
+                        "vm_id": vm_id,
+                        "proxy_id": pid,
+                        "matched_isp": isp,
+                    }
                 }));
             }
         }
@@ -1443,6 +1762,10 @@ pub fn find_account_in<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
 
 fn find_account<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
     let accounts = snap.get("accounts").and_then(Value::as_array)?;
+    let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        return crate::handlers::slots::view::find_account(accounts, vm);
+    }
     let uuid = first_truthy(&[
         vm.get("account_uuid"),
         at(Some(vm), &["claude", "account_uuid"]),
@@ -2250,10 +2573,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         let unsched_reason = if schedulable {
             Value::Null
         } else {
-            nn(lnv("unschedulable_reason"))
-                .or_else(|| lnv("unavailable_reasons")?.get(0))
-                .cloned()
-                .unwrap_or(json!("model_test_pending"))
+            resolve_pool_gemini_unschedulable_reason(ln, env, ctx.credential_health.get(&node_key))
         };
         let (state, restricted, rr, ur) = two_state(
             ln,
@@ -3069,6 +3389,7 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
         let mut members = None;
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
         if body.as_object().is_some_and(|o| o.contains_key("members")) {
             let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
             let mut target = norm_v.clone();
@@ -3080,6 +3401,19 @@ async fn pool_create(State(state): State<PanelState>, body: Body) -> Response {
                 &ctx.vm_by_id,
                 &ctx.routing,
             )?);
+            warnings.extend(
+                evaluate_pool_risk_guards(
+                    &p7,
+                    None,
+                    &target,
+                    &list,
+                    &ctx.vm_by_id,
+                    &ctx.routing,
+                    now,
+                    confirm_legacy,
+                )
+                .await?,
+            );
             members = Some(list);
         }
         let repo = p7.store.scheduler_pools();
@@ -3156,44 +3490,47 @@ async fn pool_patch(
             )?);
         }
         let ctx = build_live_ctx(&d, &p7.store, now).await?;
-        // body 带 members 键 = 成员整表替换（旧 Node 版 PATCH 的行为，移植到 Rust 时被
-        // 遗漏，导致面板编辑弹窗勾选入池账号保存后被静默丢弃）；否则配置相关字段变化
-        // 时，仅对既有成员做约束复评。
-        let member_list = if body.as_object().is_some_and(|o| o.contains_key("members")) {
-            let list = normalize_member_list(body.get("members"), &ctx.vm_by_id, &ctx.ep_by_id)?;
+        // PATCH 带 members 时整表替换，冲突和风控都必须检查即将保存的名单。
+        let member_list = body
+            .get("members")
+            .map(|raw| normalize_member_list(Some(raw), &ctx.vm_by_id, &ctx.ep_by_id))
+            .transpose()?;
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        if member_list.is_some()
+            || changed("exclusive_members")
+            || changed("system_prompt_mode")
+            || changed("provider_scope")
+            || changed("enabled")
+            || changed("session_overflow_policy")
+        {
+            let members = member_list
+                .as_ref()
+                .or_else(|| existing.get("members").and_then(Value::as_array))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let mut target = next_v.clone();
             target["id"] = json!(id);
             warnings.extend(evaluate_member_conflicts(
                 &target,
-                &list,
+                members,
                 &all,
                 &ctx.vm_by_id,
                 &ctx.routing,
             )?);
-            Some(list)
-        } else {
-            if changed("exclusive_members")
-                || changed("system_prompt_mode")
-                || changed("provider_scope")
-                || changed("enabled")
-            {
-                let mut target = next_v.clone();
-                target["id"] = json!(id);
-                let members = existing
-                    .get("members")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                warnings.extend(evaluate_member_conflicts(
+            warnings.extend(
+                evaluate_pool_risk_guards(
+                    &p7,
+                    Some(&existing),
                     &target,
-                    &members,
-                    &all,
+                    members,
                     &ctx.vm_by_id,
                     &ctx.routing,
-                )?);
-            }
-            None
-        };
+                    now,
+                    confirm_legacy,
+                )
+                .await?,
+            );
+        }
         let updated = repo
             .update(&id, &next)
             .await?
@@ -3279,8 +3616,22 @@ async fn pool_members(
         };
         let members = normalize_member_list(raw, &ctx.vm_by_id, &ctx.ep_by_id)?;
         let all = all_pools(&p7.store).await?;
-        let warnings =
+        let confirm_legacy = body.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+        let mut warnings =
             evaluate_member_conflicts(&existing, &members, &all, &ctx.vm_by_id, &ctx.routing)?;
+        warnings.extend(
+            evaluate_pool_risk_guards(
+                &p7,
+                Some(&existing),
+                &existing,
+                &members,
+                &ctx.vm_by_id,
+                &ctx.routing,
+                now,
+                confirm_legacy,
+            )
+            .await?,
+        );
         let maps: Vec<Map<String, Value>> = members
             .iter()
             .filter_map(|m| m.as_object().cloned())
@@ -3308,6 +3659,151 @@ async fn pool_members(
             )
         }
         Err(e) => pool_failure(&e, "update_members_failed"),
+    }
+}
+
+fn pool_reason_priority(raw: &str) -> Option<(u8, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "permanent_ban" | "account_banned" | "tos_violation" | "banned" | "accountbanned" => {
+            Some((1, "permanent_ban".to_owned()))
+        }
+        "account_ineligible"
+        | "gemini_account_ineligible"
+        | "check_eligibility"
+        | "checkeligibility"
+        | "ineligible" => Some((2, "account_ineligible".to_owned())),
+        "verification_required" | "verify_account" | "verifyaccount" => {
+            Some((3, "verification_required".to_owned()))
+        }
+        "reauth_required"
+        | "reauth"
+        | "oauth_reauth_required"
+        | "oauth_revoked"
+        | "credential_revoked"
+        | "invalid_grant"
+        | "host_reauth_required"
+        | "revoked"
+        | "credentialrevoked"
+        | "new_credential"
+        | "newcredential" => Some((4, "reauth_required".to_owned())),
+        "gemini_proxy_unavailable" | "proxy_unavailable" | "proxy_egress" => {
+            Some((5, "gemini_proxy_unavailable".to_owned()))
+        }
+        "manual_off" => Some((7, "manual_off".to_owned())),
+        "model_test_pending" => Some((8, "model_test_pending".to_owned())),
+        "ok" | "available" | "ready" | "initializing" | "eligible" | "valid" | "restricted"
+        | "unavailable" | "disabled" | "needs_user_action" | "needsuseraction" => None,
+        _ => Some((6, trimmed.to_owned())),
+    }
+}
+
+fn push_pool_health_reasons(val: &Value, out: &mut Vec<String>) {
+    if let Some(s) = val.as_str() {
+        out.push(s.to_owned());
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(cred) = obj.get("credential") {
+        push_pool_health_reasons(cred, out);
+    }
+    if let (Some(kind), action) = (
+        obj.get("kind").and_then(Value::as_str),
+        obj.get("action").and_then(Value::as_str),
+    ) {
+        match (kind, action) {
+            ("banned", _) => out.push("permanent_ban".to_owned()),
+            ("revoked", _) => out.push("reauth_required".to_owned()),
+            ("needs_user_action", Some("verify_account")) => {
+                out.push("verification_required".to_owned())
+            }
+            ("needs_user_action", Some("check_eligibility")) => {
+                out.push("account_ineligible".to_owned())
+            }
+            ("needs_user_action", Some("reauth" | "new_credential")) => {
+                out.push("reauth_required".to_owned())
+            }
+            _ => {}
+        }
+    }
+    if let Some(findings) = obj.get("findings").and_then(Value::as_array) {
+        for finding in findings {
+            for k in ["code", "reason"] {
+                if let Some(s) = finding.get(k).and_then(Value::as_str) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(gem) = obj.get("gemini") {
+        push_pool_health_reasons(gem, out);
+    }
+    for k in [
+        "reason_code",
+        "reason",
+        "code",
+        "error_code",
+        "runtime_fault",
+        "status",
+    ] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            out.push(s.to_owned());
+        }
+    }
+}
+
+/// Resolve the highest-priority unschedulable reason for a Gemini pool member so terminal
+/// health/remediation reasons never collapse to `model_test_pending`.
+fn resolve_pool_gemini_unschedulable_reason(
+    ln: Option<&Value>,
+    env: Option<&Value>,
+    credential_health: Option<&Value>,
+) -> Value {
+    let mut candidates: Vec<String> = Vec::new();
+    for src in [ln, env].into_iter().flatten() {
+        for key in [
+            "health_verdict",
+            "credential_health",
+            "account_health",
+            "remediation",
+        ] {
+            if let Some(v) = src.get(key) {
+                push_pool_health_reasons(v, &mut candidates);
+            }
+        }
+        for key in ["unschedulable_reason", "disabled_reason"] {
+            if let Some(s) = src.get(key).and_then(Value::as_str) {
+                candidates.push(s.to_owned());
+            }
+        }
+        if let Some(arr) = src.get("unavailable_reasons").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    candidates.push(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ch) = credential_health {
+        push_pool_health_reasons(ch, &mut candidates);
+    }
+    let mut best: Option<(u8, String)> = None;
+    for raw in candidates {
+        let Some((prio, canon)) = pool_reason_priority(&raw) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
+            best = Some((prio, canon));
+        }
+    }
+    match best {
+        Some((_, canon)) => Value::String(canon),
+        None => json!("model_test_pending"),
     }
 }
 
@@ -3406,6 +3902,94 @@ mod saturation_attribute_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn zero_inject_thinking_signature_replace_mode_validates_and_normalizes() {
+        use super::validate_pool_input;
+
+        // Default is inherit.
+        let created = validate_pool_input(
+            &json!({"name": "ZeroPool", "provider_scope": "anthropic", "system_prompt_mode": "zero_inject"}),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(created["thinking_signature_replace_mode"], "inherit");
+
+        // On / Off / Inherit accepted and preserved on partial updates while in zero_inject mode.
+        for mode in ["on", "off", "inherit"] {
+            let out = validate_pool_input(
+                &json!({
+                    "name": "ZeroPool",
+                    "provider_scope": "anthropic",
+                    "system_prompt_mode": "zero_inject",
+                    "thinking_signature_replace_mode": mode
+                }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(out["thinking_signature_replace_mode"], mode);
+        }
+
+        let existing_zero = json!({
+            "name": "ZeroPool",
+            "slug": "zero-pool",
+            "provider_scope": "anthropic",
+            "system_prompt_mode": "zero_inject",
+            "thinking_signature_replace_mode": "on"
+        });
+        let renamed = validate_pool_input(
+            &json!({"name": "ZeroPool2"}),
+            Some(&existing_zero),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(renamed["thinking_signature_replace_mode"], "on");
+
+        // Switching away from zero_inject normalizes back to inherit so no stale override sticks.
+        let switched_official = validate_pool_input(
+            &json!({"system_prompt_mode": "official"}),
+            Some(&existing_zero),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            switched_official["thinking_signature_replace_mode"],
+            "inherit"
+        );
+
+        // Non-zero_inject pool forces inherit even if caller passes "on".
+        let official_with_on = validate_pool_input(
+            &json!({
+                "name": "OfficialPool",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "official",
+                "thinking_signature_replace_mode": "on"
+            }),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            official_with_on["thinking_signature_replace_mode"],
+            "inherit"
+        );
+
+        // Invalid values are rejected fail-closed regardless of mode.
+        let err = validate_pool_input(
+            &json!({
+                "name": "ZeroPool",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "zero_inject",
+                "thinking_signature_replace_mode": "bogus"
+            }),
+            None,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_thinking_signature_replace_mode");
     }
 
     #[test]
@@ -3602,5 +4186,130 @@ mod saturation_attribute_tests {
         );
         assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_p1["base_weight_tier"], json!(1));
+    }
+
+    #[test]
+    fn an_existing_zero_inject_pool_only_checks_the_members_it_gains() {
+        let member = |id: &str| json!({"node_type": "claude_vm", "node_id": id, "enabled": true});
+        let pool = |mode: &str, ids: &[&str]| {
+            let members: Vec<_> = ids.iter().map(|id| member(id)).collect();
+            json!({"system_prompt_mode": mode, "enabled": true, "members": members})
+        };
+        let entering = |existing: Option<&serde_json::Value>, target: &serde_json::Value| {
+            let members = target["members"].as_array().unwrap();
+            super::slots_entering_zero_inject(existing, target, members)
+        };
+        let zero = pool("zero_inject", &["vm-a", "vm-b"]);
+        let mut disabled = zero.clone();
+        disabled["enabled"] = json!(false);
+        assert!(entering(Some(&zero), &disabled).is_empty());
+        assert!(entering(Some(&disabled), &zero).is_empty());
+        assert!(entering(Some(&zero), &pool("zero_inject", &["vm-b"])).is_empty());
+        let grown = pool("zero_inject", &["vm-a", "vm-b", "vm-c"]);
+        assert_eq!(entering(Some(&zero), &grown), ["vm-c"]);
+
+        let passthrough = pool("passthrough", &["vm-a", "vm-b"]);
+        assert_eq!(entering(Some(&passthrough), &zero), ["vm-a", "vm-b"]);
+        assert_eq!(entering(None, &zero), ["vm-a", "vm-b"]);
+        assert!(entering(Some(&zero), &passthrough).is_empty());
+    }
+
+    #[test]
+    fn pool_proxy_risk_warns_by_default_and_blocks_only_when_enforced() {
+        use serde_json::{Map, Value};
+        let rows: Vec<Map<String, Value>> = vec![
+            json!({
+                "id": "px-1",
+                "host": "192.0.2.10",
+                "geo_ip": "192.0.2.10",
+                "geo_isp": "Cogent Communications",
+                "bound_vm_id": "vm-a"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            json!({
+                "id": "px-2",
+                "host": "192.0.2.20",
+                "geo_ip": "192.0.2.20",
+                "geo_isp": "AT&T Enterprises, LLC",
+                "bound_vm_id": "vm-b"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ];
+        let members = vec!["vm-a".to_owned(), "vm-b".to_owned()];
+
+        // Default warn-only mode (enforce=false): allows pool mutation and returns structured warnings.
+        let warnings =
+            super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, false)
+                .expect("default warn-only mode must allow /24 conflict and DC ISP with warnings");
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0]["code"], json!("proxy_subnet_conflict"));
+        assert_eq!(warnings[0]["severity"], json!("danger"));
+        assert_eq!(warnings[1]["code"], json!("proxy_datacenter_isp_risk"));
+        assert_eq!(warnings[1]["severity"], json!("danger"));
+
+        // Explicit enforce=true returns 409 CONFLICT.
+        let err_subnet =
+            super::evaluate_pool_proxy_risk("pool-zero", "零注入池", true, &members, &rows, true)
+                .expect_err("enforce=true must reject /24 conflict with 409");
+        assert_eq!(err_subnet.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_subnet.code, "proxy_subnet_conflict");
+
+        let dc_only_members = vec!["vm-a".to_owned()];
+        let err_dc = super::evaluate_pool_proxy_risk(
+            "pool-zero",
+            "零注入池",
+            true,
+            &dc_only_members,
+            &rows,
+            true,
+        )
+        .expect_err("enforce=true must reject DC ISP in zero_inject pool with 409");
+        assert_eq!(err_dc.status, Some(http::StatusCode::CONFLICT.as_u16()));
+        assert_eq!(err_dc.code, "proxy_datacenter_isp_forbidden");
+    }
+
+    #[test]
+    fn pool_gemini_unschedulable_reason_preserves_terminal_root_cause_over_model_test_pending() {
+        let ln = json!({
+            "unschedulable_reason": "model_test_pending",
+            "health_verdict": {
+                "gemini": { "status": "initializing", "reason": "model_test_pending" },
+                "findings": [{ "code": "account_banned" }]
+            }
+        });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(Some(&ln), None, None),
+            json!("permanent_ban")
+        );
+
+        let ln_pending = json!({ "unschedulable_reason": "model_test_pending" });
+        let ch_verify = json!({ "code": "verify_account" });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(
+                Some(&ln_pending),
+                None,
+                Some(&ch_verify)
+            ),
+            json!("verification_required")
+        );
+
+        let env_reauth = json!({ "remediation": { "reason_code": "oauth_reauth_required" } });
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(
+                Some(&ln_pending),
+                Some(&env_reauth),
+                None
+            ),
+            json!("reauth_required")
+        );
+
+        assert_eq!(
+            super::resolve_pool_gemini_unschedulable_reason(Some(&ln_pending), None, None),
+            json!("model_test_pending")
+        );
     }
 }

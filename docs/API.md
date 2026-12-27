@@ -589,12 +589,14 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 ### Claude 订阅账号的外来会话检查
 
-管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。全局策略和信任记录保留时间随「保存 Anthropic」一起提交。展开后可查看各池继承的全局策略或本池指定的策略。点击池旁的「配置」可单独保存该池的策略，恢复继承时使用已保存的全局值。
+
+建议升级后先观察。请求详情的「会话信息」在「思考强度」之后显示外来会话标记，缺少思考强度也会显示已有的标记。可在「风控与审核裁决」核对结果。历史未验证只表示没有匹配的信任记录，不能据此确定历史来自其他平台。升级时不从旧日志或调度粘性记录补登记，已有会话可能反复被标记。没有标记也不能证明已通过验证。
 
 `PUT /api/panel/routing` 示例
 
 ```json
-{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+{"vendors":{"anthropic":{"session":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}}}
 ```
 
 | 模式 | 遇到没有本地可信记录的历史会话 |
@@ -709,6 +711,8 @@ stateDiagram-v2
 - 5h/7d 闸（`routing.quota`）：用量进入闸线下 `critical_band`（默认 5 个百分点）起为「临近闸线」，一直到闸线上 `gate_overshoot`（默认 5 个百分点）。这一段里已入座的 device 留在原 VM，此区不额外限制同账号的并发请求；同一调度等级内，新 device 优先开到其他正常 VM，用量已过闸线时不再开新席位。用量达到闸线 + `gate_overshoot` 才让出席位换 VM；上游 rejected / 100% / 429 冷却始终立即换。
 - Claude 号池重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。Web 设置的 `failover.max_accounts_per_request` 严格限制单请求账号总数（含首号，`1–16`，默认 `4`），`max_account_switches` 严格限制切号次数；达到任一上限就不再尝试新账号，返回最后一次错误。`max_total_attempts` 限制同号重试，整个请求仍受 `total_retry_deadline_ms` 限制。上游 400 `refusal_guard` 直接终止，不修复重试、不切号。
 - 流空闲上限：上游流连续无事件超过 `failover.stream_idle_timeout_ms`（默认 180 秒，面板「设置 → 对应厂牌 → 调度 → 详细设置 → 超时与保活」可调，30 秒–60 分钟）即判超时。网关、槽内 kernel 的流空闲上限和 job 看门狗（kernel 读的是不带前缀的环境变量 `JOB_IDLE_SECS`，由 kernel 启动脚本从 `kernel.json` 读取并导出；`KIN_JOB_IDLE_SECS` 不生效）共用这个值。保存后立即热写入各槽 `kernel.json`；job 看门狗只在 kernel 启动时读取，所以值变化后各运行中的 Claude 槽会在没有任务时自动重启 kernel（有任务则等它结束，另每 15 秒复查一次）。不带 `eager_input_streaming` 时，上游会把大工具入参（如长 `Write` 内容）整段缓冲，期间可能静默数分钟。未配置时用环境变量 `KIN_STREAM_IDLE_TIMEOUT`。
+- 上游中途断流：HTTP 200 开始下发后，上游连接异常中断或空闲超时，网关不会补 `response.completed`、`[DONE]` 或 `message_stop`。Responses（HTTP SSE 与 WebSocket）改发一条 `response.failed`，Chat Completions 改发一条 `data: {"error":…}`；`code` 为 `stream_timeout`（超时）或 `server_error`（其他断流），客户端可以重试。Anthropic Messages 与 Gemini 保持直接断流：Claude Code 遇到断流会自行重试，收到错误事件反而会改发非流式请求或直接报错。
+- Codex kernel 读空闲上限：`codex.ws_limits.read_idle_ms`，默认 1200000（20 分钟）。kernel 只在启动时读取，修改后要重启 kernel 才生效。实际生效的是它和 `failover.stream_idle_timeout_ms` 中较小的一个。
 - 排队保活（仅 Claude `stream: true`）：选席、同会话串行、失败重试都发生在上游尝试开始之前，这段时间原先不下发任何字节。Cloudflare 约 100 秒收不到响应会回 524。`failover.queue_keepalive_delay_ms`（默认 60 秒，上限 90 秒，也可用 `KIN_QUEUE_KEEPALIVE_DELAY`）过后开始写 SSE `event: ping`，间隔与 `stream_keepalive_ms` 相同，并一直持续到首个内容事件。延迟之内失败仍返回对应的 HTTP 状态码。一旦写出 ping，状态码不能再改，后续失败改为 SSE `event: error`。同会话排队另有号池级 `session_queue_timeout_ms`（号池中心配置，默认 60 秒），超时按 429 `pool_overloaded` 返回，不会和仍在跑的上一轮并发。Codex / OpenAI 路径不变。
 - 流内保活帧：流开始后上游静默时定期下发保活（间隔 15 秒）。OpenAI 协议默认是 SSE 注释 `: keepalive`；Responses 协议上的 Codex（User-Agent 以 originator 开头，如 `codex_cli_rs/`、`codex-tui/`、`codex_exec/`、`codex_vscode/`、`codex_chatgpt_desktop/`、`Codex Desktop/`）改为收到不带 `response` 负载的 `response.in_progress` 事件：HTTP SSE 使用 `event:` / `data:` 帧，WebSocket 使用 JSON 事件；Rust 编码器沿用同一事件序号递增，并在终止后停止保活。Codex 的 `stream_idle_timeout_ms`（默认 300 秒）只认 SSE 事件，注释不会重置它：上游长时间静默（例如模型一次生成很大的工具参数）时，即使注释保活一直在发，Codex 也会判定空闲、断开并整轮重试。Codex 解析并忽略 `response.in_progress`，只用它重置空闲计时。
 - 工具参数流式下发：`failover.eager_tool_streaming`（默认开，面板「设置 → Anthropic → 调度 → 详细设置 → 连接」开关；显式 `false` 关闭）。开启后给所有自定义工具加 `eager_input_streaming: true`（服务端工具不动），上游边生成边下发大参数，不再长时间静默。这与官方 Claude Code 开启细粒度工具流式时的形态一致：官方只在直连官方 base URL 且服务端开关 `tengu_fgts` 打开，或设置 `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` 时给全部工具加这个字段，所以经中转的客户端默认不带。客户端自己带了这个布尔值时以客户端为准。参数在 `max_tokens` 截断时可能是不完整的 JSON。OpenAI chat/responses 入口的 function 工具在转成 Anthropic 后同样加这个字段。

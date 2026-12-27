@@ -2432,6 +2432,7 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
         search_results: vec![],
         usage_iterations: None,
         safeguard_results: None,
+        ..CollectedFlatResponse::default()
     };
     let explicit_rendered = AnthropicResponseRenderer.render(&explicit_resp).unwrap();
     let explicit_body: Value = serde_json::from_slice(&explicit_rendered.body).unwrap();

@@ -39,6 +39,7 @@ pub struct ObserveOutcome {
     pub verdict: Option<Verdict>,
     pub breaker_tripped: bool,
     pub accepted: usize,
+    pub quarantine_suppressed: bool,
 }
 
 #[derive(Default)]
@@ -247,26 +248,27 @@ impl CredentialHealthTracker {
         key: &NodeKey,
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         now_ms: u64,
-    ) -> Option<Verdict> {
+    ) -> (Option<Verdict>, bool) {
         let Some(binding) = binding else {
-            if self.gemini_generations.remove(key).is_some() {
+            let changed = self.gemini_generations.remove(key).is_some();
+            if changed {
                 self.states.remove(key);
             }
-            return None;
+            return (None, changed);
         };
         let generation = binding.credential_generation.clone();
-        if self
+        let generation_changed = self
             .gemini_generations
             .insert(key.clone(), generation.clone())
-            != Some(generation)
-        {
+            != Some(generation);
+        if generation_changed {
             self.states.remove(key);
         }
         let state = self
             .states
             .entry(key.clone())
             .or_insert_with(|| HealthState::new(Channel::GeminiHost));
-        Some(verdict(&state, now_ms))
+        (Some(verdict(&state, now_ms)), generation_changed)
     }
 
     pub(crate) fn uses_gemini_model_test(&self, key: &str) -> bool {
@@ -345,6 +347,14 @@ impl CredentialHealthTracker {
         Value::Object(map)
     }
 
+    pub fn is_breaker_tripped(&self, platform: Platform, now_ms: u64) -> bool {
+        self.breaker
+            .lock()
+            .snapshot(now_ms)
+            .get(&platform)
+            .is_some_and(|s| s.tripped)
+    }
+
     pub fn shadow_report(
         &self,
         policy: &CredentialHealthPolicy,
@@ -410,6 +420,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let scope = quota_group
@@ -477,6 +488,7 @@ impl CredentialHealthTracker {
                         | "invalid_grant"
                         | "account_banned"
                         | "organization_disabled"
+                        | "account_on_hold"
                         | "tos_violation"
                         | "account_suspended"
                         | "gemini_account_suspended",
@@ -666,6 +678,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -691,6 +704,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -972,6 +986,11 @@ impl CredentialHealthTracker {
                 ReasonCode::AccountBanned
                     | ReasonCode::CredentialRevoked
                     | ReasonCode::BanSuspected
+                    | ReasonCode::Reauth
+                    | ReasonCode::VerifyAccount
+                    | ReasonCode::LocationUnsupported
+                    | ReasonCode::ClientUnsupported
+                    | ReasonCode::AccountIneligible
             )
         });
         let total_nodes = cfg
@@ -989,8 +1008,7 @@ impl CredentialHealthTracker {
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if channel != Channel::GeminiHost
-            && mode == CredentialHealthMode::Enforce
+        if (mode == CredentialHealthMode::Enforce || channel == Channel::GeminiHost)
             && entered_quarantine
             && breaker_tripped
         {
@@ -999,6 +1017,7 @@ impl CredentialHealthTracker {
                 verdict: self.verdict_for(node_key.as_str(), now_ms),
                 breaker_tripped: true,
                 accepted: 0,
+                quarantine_suppressed: true,
             };
         }
         let v = verdict(&tr.state, now_ms);
@@ -1033,6 +1052,7 @@ impl CredentialHealthTracker {
             verdict: Some(v),
             breaker_tripped,
             accepted,
+            quarantine_suppressed: false,
         }
     }
 

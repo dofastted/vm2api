@@ -240,6 +240,7 @@ impl ClientOutputLimiter {
                     FlatStreamEvent::Usage(_)
                         | FlatStreamEvent::KeepAlive
                         | FlatStreamEvent::MessageStart { .. }
+                        | FlatStreamEvent::ItemMeta { .. }
                 ) {
                     self.flush_pending_text(out);
                     if self.triggered {

@@ -1334,6 +1334,7 @@ impl SseRedactionRestorer {
                     flushed_before_terminal,
                 );
             }
+            FlatStreamEvent::ItemMeta { .. } => {}
             FlatStreamEvent::TextSignature { index, .. } => {
                 self.flush_event_buffer(
                     StreamBufKey::Text(*index),

@@ -326,12 +326,14 @@ export function PoolFormDialog({
             system_prompt_mode: 'passthrough',
             system_prompt_text: '',
             prompt_mask_mode: 'off',
+            thinking_signature_replace_mode: 'inherit',
             allow_cross_prompt_fallback: false,
           }
         : prev.system_prompt_mode === 'passthrough' && mode === 'create'
           ? {
               system_prompt_mode: 'inherit_global',
               prompt_mask_mode: 'inherit',
+              thinking_signature_replace_mode: 'inherit',
             }
           : {}),
     }))

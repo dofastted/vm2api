@@ -1022,6 +1022,20 @@
   },
   {
    "method": "POST",
+   "path": "/api/panel/remediation/recover",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
+   "path": "/api/panel/analytics/pool-mortality",
+   "aliases": [],
+   "group": "panel",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
    "path": "/api/panel/risk/dynamic-rules",
    "aliases": [],
    "group": "panel",

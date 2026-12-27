@@ -1195,6 +1195,8 @@ pub struct PanelInputs<'a> {
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1466,6 +1468,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
     p10.pool_live = Arc::new(ProcessPoolLive::new(
         i.engine.clone(),
@@ -1638,6 +1641,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     let state = match i.extension {
         Some(ext) => state.extension(ext),
+        None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
         None => state,
     }
     .build();

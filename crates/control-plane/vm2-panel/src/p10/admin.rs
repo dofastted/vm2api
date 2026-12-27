@@ -260,7 +260,8 @@ async fn activate(d: &P10Deps, id: &str) -> Value {
             &["account_uuid"],
         ])
     } else {
-        pick(&[&["account_uuid"], &["claude", "account_uuid"]])
+        let key = vm2_schedcfg::claude::resolve_account_session_key(&vm);
+        (!key.is_empty()).then_some(Value::String(key))
     }
     .unwrap_or_else(|| json!(id));
     let email = if is_codex {

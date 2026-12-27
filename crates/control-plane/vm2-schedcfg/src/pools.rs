@@ -243,11 +243,11 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     );
     m.insert(
         "session_busy_wait_ms".into(),
-        ci("session_busy_wait_ms", 0.0, 30_000.0, 0.0),
+        ci("session_busy_wait_ms", 0.0, 30_000.0, 5_000.0),
     );
     m.insert(
         "session_overflow_policy".into(),
-        str_or("session_overflow_policy", "spill_immediately"),
+        str_or("session_overflow_policy", "wait_then_spill"),
     );
     // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
     if let Some(vendor) = main_pool {
@@ -331,6 +331,16 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             Some(mode @ ("on" | "off")) => mode,
             _ => "inherit",
         }),
+    );
+    // 068: `thinking_signature_replace_mode: on | off | inherit` (effective on `zero_inject` pools).
+    m.insert(
+        "thinking_signature_replace_mode".into(),
+        s(
+            match prop(pv, "thinking_signature_replace_mode").and_then(Value::as_str) {
+                Some(mode @ ("on" | "off")) => mode,
+                _ => "inherit",
+            },
+        ),
     );
     m.insert("members".into(), Value::Array(members));
     Value::Object(m)

@@ -696,7 +696,7 @@ impl SchedulerEngine {
         let (lease_id, daily_check_info, root_online) = {
             let mut st = rt.inner.lock();
             // The kernel limit may have changed since `overflow` was read.
-            let overflow = overflow.min(st.usable_overflow(node));
+            let overflow = overflow.min(st.usable_overflow_at(node, now));
             // Read before this lease marks the root online itself.
             let root_online = DailySessionLedger::codex_child_root(req).is_some()
                 && parent_key
@@ -844,7 +844,7 @@ impl SchedulerEngine {
 
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
-            let eff_max_concurrency = st.effective_max_concurrency(cap);
+            let eff_max_concurrency = st.effective_max_concurrency_at(cap, now);
             // `ready_slots == 0` means every kernel slot ran a request when the kernel was
             // sampled. The end of any request here discards that sample.
             let kernel_slots_full =

@@ -1489,7 +1489,23 @@ async fn assert_ineligible_standby_keeps_fifo_wait(live_allowlist: bool) {
 #[tokio::test]
 async fn claude_spill_reuses_stand_in_without_repeating_the_gate_wait() {
     let engine = build_two_node_engine();
-    let request = |id: &str| make_req(id, "pool_1", ModelFamily::Claude, "busy-session");
+    // The early spill after 3s exists for `SpillImmediately` pools only.
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let request = |id: &str| {
+        let mut req = make_req(id, "pool_1", ModelFamily::Claude, "busy-session");
+        req.min_config_version = 2;
+        req
+    };
     let release = |lease_id| {
         engine.release(ReleaseRequest {
             lease_id,

@@ -5,7 +5,7 @@ use super::*;
 ///   Any `--config` flag, unknown flag, or wrong arity prints `usage:` to stderr and exits `2`.
 /// - Enforces `SharedConfig`, `SingleAccountConfig`, `AccountEnv`, and `AccountDelete` schemas.
 /// - Records every invocation's argv JSON line to `argv_log`.
-fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
+pub(super) fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
     if let Some(parent) = bin_path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -523,7 +523,7 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
     supervisor.bin_override = Some(bin);
 
     let handle = supervisor
-        .ensure_shared_codex_kernel()
+        .ensure_shared_codex_kernel(&json!({}))
         .await
         .expect("shared kernel must start without --config flag");
     assert_eq!(handle.mode, CodexKernelMode::Shared);
@@ -566,6 +566,7 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
         cfg_raw.get("breaker_cooldown_ms").and_then(Value::as_u64),
         Some(DEFAULT_BREAKER_COOLDOWN_MS)
     );
+    assert_eq!(cfg_raw["ws_limits"]["read_idle_ms"], 1_200_000);
 
     let info = supervisor.shared_kernel_info();
     assert_eq!(info.get("version").and_then(Value::as_str), Some("0.5.9"));
@@ -595,6 +596,39 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
         .remove_shared_codex_account("vm-codex-01")
         .await
         .expect("DELETE account with env_generation body must succeed");
+
+    supervisor.stop_shared_codex_kernel().await;
+}
+
+/// `codex.ws_limits` / `codex.ingress_limits` must reach the config file the shared kernel is
+/// started with, not only the per-slot one.
+#[tokio::test]
+async fn shared_start_writes_routing_limits_over_the_defaults() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("limits");
+    let root = root_guard.0.clone();
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.join("argv.log"));
+
+    let mut supervisor = CodexKernelSupervisor::new(root);
+    supervisor.mode = CodexKernelMode::Shared;
+    supervisor.bin_override = Some(bin);
+    supervisor
+        .ensure_shared_codex_kernel(&json!({
+            "codex": {
+                "ws_limits": {"read_idle_ms": 900_000},
+                "ingress_limits": {"requests": 256}
+            }
+        }))
+        .await
+        .unwrap();
+
+    let cfg: Value =
+        serde_json::from_str(&fs::read_to_string(supervisor.shared_paths().cfg_path).unwrap())
+            .unwrap();
+    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 900_000);
+    assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
+    assert_eq!(cfg["ingress_limits"]["requests"], 256);
 
     supervisor.stop_shared_codex_kernel().await;
 }
@@ -1212,7 +1246,7 @@ async fn real_kin_codex_kernel_binary_end_to_end_smoke() {
 
     // 2. Shared start + verified reconcile + PUT upsert
     let shared_handle = supervisor
-        .ensure_shared_codex_kernel()
+        .ensure_shared_codex_kernel(&json!({}))
         .await
         .expect("real shared start failed");
     assert_eq!(shared_handle.abi_version, 2);
@@ -2044,10 +2078,15 @@ async fn shared_spec_and_per_slot_config_resolve_client_environment_from_compute
 
 #[test]
 fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
-    let cfg = build_shared_kernel_config_doc(Path::new("/tmp/codex.sock"), "tok-1", None);
+    let cfg = build_shared_kernel_config_doc_with_routing(
+        Path::new("/tmp/codex.sock"),
+        "tok-1",
+        None,
+        None,
+    );
     assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
     assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
-    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 300_000);
+    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 1_200_000);
     assert_eq!(cfg["ws_limits"]["max_age_ms"], 3_300_000);
     assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
     assert_eq!(cfg["ingress_limits"]["requests"], 128);
@@ -2091,13 +2130,13 @@ async fn promoted_stream_finishes_after_old_gateway_and_kernel_exit() {
     };
     let old = supervisor(8788);
     let new = supervisor(8789);
-    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let original = old.ensure_shared_codex_kernel(&json!({})).await.unwrap();
     let slots = [json!({"id":"vm-bg", "enabled":true})];
     let ready = new
         .reconcile_shared_codex_accounts_verified(&slots, &json!({}), 1)
         .await;
     assert!(ready.ok, "{ready:?}");
-    let active = new.ensure_shared_codex_kernel().await.unwrap();
+    let active = new.ensure_shared_codex_kernel(&json!({})).await.unwrap();
     assert_ne!(active.pid, original.pid);
     let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
         .await
@@ -2145,7 +2184,7 @@ async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_reco
     };
     let old = supervisor();
     let new = supervisor();
-    let original = old.ensure_shared_codex_kernel().await.unwrap();
+    let original = old.ensure_shared_codex_kernel(&json!({})).await.unwrap();
     let key = socket_stat_key(&original.socket_path).unwrap();
     let slots = [json!({"id": "vm-bg", "enabled": true})];
     let routing = json!({});
@@ -2154,7 +2193,10 @@ async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_reco
         .await;
     assert!(adopted.ok, "{adopted:?}");
     assert_eq!(
-        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        new.ensure_shared_codex_kernel(&json!({}))
+            .await
+            .unwrap()
+            .pid,
         original.pid
     );
 
@@ -2169,7 +2211,10 @@ async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_reco
     assert_eq!(socket_stat_key(&original.socket_path), Some(key));
     assert!(new.account_health("vm-bg").await.ok);
     assert_eq!(
-        new.ensure_shared_codex_kernel().await.unwrap().pid,
+        new.ensure_shared_codex_kernel(&json!({}))
+            .await
+            .unwrap()
+            .pid,
         original.pid
     );
 
@@ -2353,7 +2398,10 @@ async fn p2_2_premature_exit_classifies_error_without_leaking_raw_kernel_log() {
     sup.mode = CodexKernelMode::Shared;
     sup.bin_override = Some(bin);
 
-    let err = sup.ensure_shared_codex_kernel().await.unwrap_err();
+    let err = sup
+        .ensure_shared_codex_kernel(&json!({}))
+        .await
+        .unwrap_err();
     assert!(
         err.contains("socket_owned_by_another_process"),
         "expected classified reason code in error: {err}"

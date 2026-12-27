@@ -35,6 +35,11 @@ pub trait ProxyPoolView: Send + Sync {
     fn bind_limit_gemini(&self) -> Option<f64> {
         None
     }
+    /// `degraded_pool_ids`: rows kept for degraded accounts, never picked automatically.
+    /// `None` = the pool could not be read, so nothing may be picked.
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
     /// `pool.labelOf(id)` (`None` = method absent: the route uses `proxy.label`).
     fn label_of(&self, _id: &str) -> Option<Option<String>> {
         None
@@ -365,6 +370,11 @@ pub trait SlotSync: Send + Sync {
     fn lifecycle_event(&self, _event: Value) {}
     /// `syncGeminiSlotAndLifecycle(env, { loaded, ownerUserId, loadSource, actor })`.
     fn sync_slot_and_lifecycle(&self, _env: &Value, _opts: &Value) {}
+    /// A person is enabling this environment: automatic stops made before now are undone and only
+    /// newer evidence may stop it again.
+    fn manual_enabled<'a>(&'a self, _env_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NoSlotSync;

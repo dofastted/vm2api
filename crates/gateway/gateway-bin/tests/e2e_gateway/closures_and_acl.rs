@@ -438,6 +438,98 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
     pg.cleanup().await;
 }
 
+#[tokio::test]
+async fn pool_patch_judges_subnet_risk_on_replacement_members() {
+    use super::fixtures::http::resp_json_and_status;
+    use vm2_panel::{
+        config::{Env, PanelConfig},
+        p7, p10,
+        state::PanelStateBuilder,
+        store::{MemorySessions, MemorySettings, MemoryUsers},
+    };
+    use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
+
+    let Some(pg) = TestPg::open("pool_patch").await else {
+        return;
+    };
+    apply_migrations(
+        &gateway_store::StoreConfig {
+            database_url: Some(pg.url.clone()),
+            ..Default::default()
+        },
+        &MigrateOptions {
+            source: MigrationSource::Embedded,
+            lock_scope: LockScope::Schema,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let store = vm2_store::Store::new(
+        vm2_store::pool::Db::from_pool(pg.pool.clone()),
+        Arc::new(vm2_store::time::SystemClock),
+        vm2_store::config::CacheConfig {
+            disabled: true,
+            ..vm2_store::config::CacheConfig::from_env()
+        },
+        vm2_store::secure::SecretBox::new(None),
+    );
+    pg.pool.get().await.unwrap().batch_execute(
+        "INSERT INTO scheduler_pools (id,slug,name,description,enabled,provider_scope,created_at,updated_at)
+         VALUES ('p','pool','Pool','',1,'anthropic','now','now');
+         INSERT INTO scheduler_pool_members (pool_id,node_type,node_id,created_at,updated_at)
+         VALUES ('p','claude_vm','old','now','now');
+         INSERT INTO proxies (id,host,bound_vm_id) VALUES
+         ('a','192.0.2.1','vm-a'), ('b','192.0.2.2','vm-b')",
+    ).await.unwrap();
+    let tmp = TempDir::new("pool-patch");
+    let state = PanelStateBuilder::new(
+        PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-pool-patch")])),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .p10(Arc::new(p10::P10Deps::new(&tmp.path)))
+    .p7(Arc::new(p7::P7Deps {
+        store: store.clone(),
+        slots: Arc::new(p7::NoSlotViews),
+        gemini: Arc::new(p7::NoGemini),
+        scheduler: Arc::new(p7::NoSchedulerHooks),
+        routing: Arc::new(p7::DefaultRouting),
+        proxies: None,
+        cluster: None,
+        cluster_cache: Default::default(),
+        machines: None,
+    }))
+    .build();
+    let app = vm2_panel::app::panel_app(state);
+    let a = json!({"node_type":"claude_vm","node_id":"vm-a"});
+    let b = json!({"node_type":"claude_vm","node_id":"vm-b"});
+    // `/24` sharing only warns unless `KIN_PROXY_RISK_ENFORCE` is set, and it is judged on the
+    // replacement members: the second patch no longer shares a subnet, so it carries no warning.
+    for (members, saved, warned) in [
+        (json!([a, b]), vec!["vm-a", "vm-b"], true),
+        (json!([a]), vec!["vm-a"], false),
+    ] {
+        let req = Request::patch("/api/panel/pools/p")
+            .header("authorization", "Bearer sk-pool-patch")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"members":members}).to_string()))
+            .unwrap();
+        let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let conflict = body["data"]["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w["code"] == "proxy_subnet_conflict"));
+        assert_eq!(conflict, warned, "{body}");
+        let pool = store.scheduler_pools().get("p").await.unwrap().unwrap();
+        let mut ids: Vec<_> = pool.members.iter().map(|m| m.node_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, saved);
+    }
+    pg.cleanup().await;
+}
+
 pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
     use vm2_cluster::repo::NodeRepo;
     use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
@@ -1704,7 +1796,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false}"#,
+        r#"{"claude_code_only":false,"evidence":{"snapshot_enabled":true}}"#,
     )
     .unwrap();
 

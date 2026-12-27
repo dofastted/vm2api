@@ -16,8 +16,11 @@ mod links;
 mod live_snapshot;
 mod queue_handoff;
 mod reserve;
+mod risk_ops;
 mod sticky;
 mod topology;
+
+pub use risk_ops::{SubnetCascadeConfig, SubnetCascadeOutcome};
 
 use self::topology::TopologyOverlayState;
 use crate::account_cap::AccountConcurrency;
@@ -49,7 +52,7 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
@@ -86,6 +89,8 @@ struct WaitablePoolPlan {
 /// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
 #[derive(Default)]
 struct SelectionProbeBudget {
+    credit_check: Option<watch::Receiver<bool>>,
+    allow_credit_check: bool,
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
     /// The part of `blocked` where only the shared board has no unit left.
@@ -238,6 +243,13 @@ impl Drop for InflightCasGuard<'_> {
 pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
+    /// Percentage (`0..=90`) of healthy pool concurrency reserved against
+    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` keeps
+    /// 30% free for them). `0` disables the reservation.
+    pub reserved_headroom_pct: u8,
+    /// API key IDs that yield new requests once free healthy capacity falls to
+    /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
+    pub reserved_headroom_yield_keys: Vec<CompactString>,
 }
 
 impl Default for EngineOptions {
@@ -245,6 +257,8 @@ impl Default for EngineOptions {
         Self {
             lease_ttl_ms: 120_000,
             config_barrier_timeout_ms: 2_000,
+            reserved_headroom_pct: 0,
+            reserved_headroom_yield_keys: Vec::new(),
         }
     }
 }
@@ -294,7 +308,12 @@ struct SessionLink {
     publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
 }
 
+/// Start or join the gateway's read-only quota query. Dropping the receiver never cancels it.
+pub type CodexCreditRecheck =
+    dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
+
 pub struct SchedulerEngine {
+    pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
@@ -340,6 +359,10 @@ pub struct SchedulerEngine {
     quality: QualityStats,
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
+    /// Per-node 10m sliding-window tracker for protective cooldown on 2+ real upstream refusals.
+    refusal_cooldowns: Mutex<crate::risk_guards::NodeRefusalCooldownTracker>,
+    /// Per-`/24` 24h sliding-window tracker for same-subnet Claude A-class ban cascades.
+    subnet_cascade_tracker: Mutex<crate::risk_guards::SubnetCascadeTracker>,
     daily_ledger: DailySessionLedger,
     daily_image_ledger: DailyImageLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
@@ -367,6 +390,7 @@ impl SchedulerEngine {
             Arc::clone(&clock),
         ));
         Self {
+            codex_credit_recheck: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),
@@ -400,6 +424,8 @@ impl SchedulerEngine {
             pool_last_probe_at_ms: DashMap::new(),
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
+            refusal_cooldowns: Mutex::new(crate::risk_guards::NodeRefusalCooldownTracker::default()),
+            subnet_cascade_tracker: Mutex::new(crate::risk_guards::SubnetCascadeTracker::default()),
             daily_ledger: DailySessionLedger::new(),
             daily_image_ledger: DailyImageLedger::new(),
             account_caps: AccountConcurrency::default(),

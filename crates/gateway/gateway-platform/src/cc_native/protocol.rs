@@ -21,6 +21,7 @@ pub(super) fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
+            sanitize_anthropic_tool_value_allowlist(&mut def);
             let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
                 if let Some(obj) = def.as_object_mut() {
                     if obj
@@ -78,8 +79,10 @@ pub(super) fn serialize_inline_tool_op(
             );
             obj.insert("tool_name".to_owned(), Value::String(tool_name.clone()));
             if let Some(Value::Object(extra)) = payload {
-                for (k, v) in extra {
-                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                for &key in ANTHROPIC_TOOL_REFERENCE_KEEP {
+                    if let Some(v) = extra.get(key) {
+                        obj.entry(key.to_owned()).or_insert_with(|| v.clone());
+                    }
                 }
             }
             Some(Value::Object(obj))
@@ -759,14 +762,6 @@ pub(super) fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
-    "input_schema",
-    "description",
-    "parameters",
-    "function",
-    "strict",
-];
-
 const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "type",
     "name",
@@ -777,6 +772,139 @@ const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "cache_control",
     "defer_loading",
 ];
+
+const ANTHROPIC_TOOL_REFERENCE_KEEP: &[&str] = &[
+    "type",
+    "tool_name",
+    "name",
+    "cache_control",
+    "defer_loading",
+];
+
+const ANTHROPIC_FUNCTION_TOOL_KEEP: &[&str] = &[
+    "type",
+    "name",
+    "description",
+    "input_schema",
+    "strict",
+    "defer_loading",
+    "eager_input_streaming",
+    "cache_control",
+    "allowed_callers",
+    "input_examples",
+];
+
+fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
+    if srv_ty.starts_with("advisor_") {
+        &[
+            "type",
+            "name",
+            "model",
+            "max_uses",
+            "caching",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+        ]
+    } else if srv_ty.starts_with("web_fetch_") {
+        &[
+            "type",
+            "name",
+            "allowed_domains",
+            "blocked_domains",
+            "citations",
+            "max_content_tokens",
+            "max_uses",
+            "cache_control",
+            "defer_loading",
+        ]
+    } else if srv_ty.starts_with("computer_") {
+        &[
+            "type",
+            "name",
+            "display_width_px",
+            "display_height_px",
+            "display_number",
+            "enable_zoom",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    } else if srv_ty.starts_with("text_editor_") {
+        &[
+            "type",
+            "name",
+            "max_characters",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    } else {
+        &[
+            "type",
+            "name",
+            "max_uses",
+            "allowed_domains",
+            "blocked_domains",
+            "user_location",
+            "citations",
+            "max_content_tokens",
+            "max_characters",
+            "display_width_px",
+            "display_height_px",
+            "display_number",
+            "enable_zoom",
+            "caching",
+            "cache_control",
+            "defer_loading",
+            "allowed_callers",
+            "input_examples",
+        ]
+    }
+}
+
+fn is_valid_anthropic_advisor_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    !lower.is_empty() && !lower.contains('/') && lower.starts_with("claude-")
+}
+
+/// Strictly whitelist keys on inline `tool_addition` definitions so non-Anthropic extension
+/// fields (e.g. `tools[].model: "group/ds-km"`) never reach upstream.
+fn sanitize_anthropic_tool_value_allowlist(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(nested) = obj.get_mut("definition") {
+        sanitize_anthropic_tool_value_allowlist(nested);
+        return;
+    }
+    let ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if ty == "tool_reference" {
+        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+    } else if is_versioned_anthropic_server_tool_type(&ty) {
+        let allow = anthropic_server_tool_allowlist(&ty);
+        obj.retain(|k, _| allow.contains(&k.as_str()));
+        if ty.starts_with("advisor_") {
+            if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
+                let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
+                if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
+                    obj.remove("model");
+                } else if normalized.as_ref() != adv_model {
+                    obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
+                }
+            }
+        }
+    } else {
+        obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
+    }
+}
 
 fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
     let bytes = ty.as_bytes();
@@ -858,8 +986,20 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
         return;
     }
 
+    let allow = anthropic_server_tool_allowlist(srv_ty);
     let mut obj = match &tool.raw_server_spec {
-        Some(Value::Object(raw)) => raw.clone(),
+        Some(Value::Object(raw)) => {
+            let mut filtered = Map::new();
+            for &key in allow {
+                if rejected_tool_fields.contains(key) {
+                    continue;
+                }
+                if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+                    filtered.insert(key.to_owned(), v.clone());
+                }
+            }
+            filtered
+        }
         _ => {
             let mut m = Map::new();
             m.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
@@ -872,16 +1012,15 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
             m
         }
     };
-    for &drop_key in ANTHROPIC_SERVER_TOOL_DROP {
-        obj.remove(drop_key);
-    }
-    for &rf in rejected_tool_fields {
-        obj.remove(rf);
+    if !obj.contains_key("type") {
+        obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
     }
     if srv_ty.starts_with("advisor_") {
         if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
             let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
-            if normalized.as_ref() != adv_model {
+            if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
+                obj.remove("model");
+            } else if normalized.as_ref() != adv_model {
                 obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
             }
         }

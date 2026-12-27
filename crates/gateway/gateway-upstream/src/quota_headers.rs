@@ -1341,6 +1341,8 @@ pub(crate) fn is_structured_permanent_ban_code(text_lower: &str) -> bool {
         || text_lower.contains("deactivated_workspace")
         || text_lower.contains("tos_violation")
         || text_lower.contains("account_suspended")
+        || text_lower.contains("account_on_hold")
+        || text_lower.contains("account is on hold")
         || text_lower.contains("account_tos_disabled")
         || text_lower.contains("gemini_account_suspended")
         || text_lower.contains("gemini_account_ineligible")
@@ -1351,6 +1353,8 @@ fn auth_dead_classification_reason(raw: &str, text_lower: &str) -> CompactString
     if text_lower.contains("deactivated_workspace") || text_lower.contains("workspace_deactivated")
     {
         CompactString::const_new("deactivated_workspace")
+    } else if text_lower.contains("account_on_hold") || text_lower.contains("account is on hold") {
+        CompactString::const_new("account_on_hold")
     } else if text_lower.contains("token_invalidated") {
         CompactString::const_new("token_invalidated")
     } else if is_openai_unauthorized_detail(raw) {
@@ -1499,8 +1503,10 @@ pub(crate) fn is_plan_limit_text(text_lower: &str) -> bool {
         || is_codex_usage_limit_text(text_lower)
 }
 
+/// Codex also stamps the `usage_limit_reached` code on capacity rejections, so that code alone
+/// does not veto explicit capacity wording. Usage-limit wording still does.
 pub(crate) fn is_single_model_capacity_body(text_lower: &str) -> bool {
-    !is_plan_limit_text(text_lower)
+    !is_plan_limit_text(&text_lower.replace("usage_limit_reached", ""))
         && scheduler_core::health::is_single_model_capacity_rate_limit_text(text_lower)
 }
 
@@ -1751,9 +1757,11 @@ pub fn classify_upstream_http_response(
 
     // OpenAI/Codex explicit usage-limit error (`usage_limit_reached` / "The usage limit has been reached")
     // can arrive as HTTP 429 or HTTP 400 without rate-limit headers (`codex-slot-pool.mjs:358-370`).
-    // Always classify as `ErrorClass::QuotaExhausted` with `reason = "quota_exhausted"` so it never
-    // degrades to `rate_limited_429` (bypassing `codex_cooldown_revalidation`) or non-retryable `Client4xx`.
-    if is_codex_usage_limit_text(&text_lower) {
+    // Unless it is a model capacity rejection, classify as `ErrorClass::QuotaExhausted` with
+    // `reason = "quota_exhausted"` so it never degrades to `rate_limited_429` (bypassing
+    // `codex_cooldown_revalidation`) or non-retryable `Client4xx`.
+    if is_codex_usage_limit_text(&text_lower) && !is_single_model_capacity_error(code, &text_lower)
+    {
         return UpstreamHttpClassification {
             error_class: ErrorClass::QuotaExhausted,
             retryable: true,
@@ -4460,6 +4468,49 @@ mod tests {
         let rejected = classify(401, "UNAUTHENTICATED");
         assert!(rejected.auth_dead, "{rejected:?}");
         assert_eq!(rejected.error_class, ErrorClass::AuthError);
+    }
+
+    #[test]
+    fn codex_capacity_wording_outranks_usage_limit_reached_code() {
+        let now_ms = 1_700_000_000_000;
+        let empty = HeaderMap::new();
+        // The two body shapes production recorded as quota_exhausted.
+        let flat = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"Codex is at capacity, please try again later"}}"#;
+        let nested = r#"{"error":{"type":"api_error","code":"usage_limit_reached","message":"upstream status 429: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"turn_rate_limit_exceeded\",\"message\":\"Codex is at capacity, please try again later\"}}"}}"#;
+        for (status, body) in [
+            (StatusCode::TOO_MANY_REQUESTS, flat),
+            (StatusCode::TOO_MANY_REQUESTS, nested),
+            (StatusCode::SERVICE_UNAVAILABLE, flat),
+        ] {
+            let cls = classify_upstream_http_response(status, &empty, Some(body), now_ms);
+            assert_eq!(cls.error_class, ErrorClass::RateLimit429, "{status}");
+            assert_eq!(
+                cls.reason.as_str(),
+                scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+            );
+            assert_eq!(cls.quota_exhausted_confirmed, Some(false));
+            assert!(
+                extract_codex_runtime_persist_event(
+                    &scheduler_proto::CodexGrant::default(),
+                    "vm-04",
+                    status,
+                    &empty,
+                    Some(body),
+                    now_ms,
+                )
+                .is_none(),
+                "capacity must not persist account-wide codex_limited_until"
+            );
+        }
+        // Stream errors reach model scoping through this predicate.
+        assert!(is_single_model_capacity_body(&flat.to_ascii_lowercase()));
+        // Only the structured code is ignored; usage-limit wording still means the account.
+        for genuine in [
+            "usage_limit_reached: you've hit your weekly limit; codex is at capacity",
+            "the usage limit has been reached; codex is at capacity",
+        ] {
+            assert!(!is_single_model_capacity_body(genuine), "{genuine}");
+        }
     }
 
     #[test]

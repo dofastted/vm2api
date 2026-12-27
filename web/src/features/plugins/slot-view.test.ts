@@ -326,6 +326,11 @@ describe('last action in plain words', () => {
       restricted,
       '换代理失败：bind limit，继续受限',
     ],
+    [
+      'SWAP_ERR: degraded_pool_changed',
+      {},
+      '换代理失败：选中的节点已不在专属代理池里，下次再选',
+    ],
     ['NEW_ACTION (42)', {}, 'NEW_ACTION (42)'],
     ['NEW_ACTION; RESTRICTED', restricted, 'NEW_ACTION; RESTRICTED'],
   ])('%s', (raw, over, text) => {

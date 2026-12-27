@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use vm2_admission::classify::ClientClass;
 use vm2_admission::gate::{
     MessagesAdmission, MessagesGateInput, blocked_client_rejection, count_tokens_rejection,
@@ -43,14 +44,14 @@ use vm2_gate::config::GateConfig;
 use vm2_gate::decision::Decision;
 use vm2_gate::request::{ClassifierPurpose, GateRequest};
 use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu, Judge};
-use vm2_gate::usage_sink::StoreUsageSink;
+use vm2_gate::usage_sink::{StoreUsageSink, UsageWriter};
 use vm2_jscompat::json::{Object as JsObject, Value as JsValue, parse as js_parse};
 use vm2_review::distill::DistillRules;
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -210,6 +211,9 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
+    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
+    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
+    pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
     pub error_message: &'a str,
@@ -991,7 +995,7 @@ fn build_user_only_jev_document(
             cfg.jev.strip_reminders,
             cfg.jev.expand_base64,
         );
-        let (head, _) = crate::text_prepare::truncate_first_tokens_utf8(
+        let (head, _) = crate::text_prepare::truncate_head_tail_tokens_utf8(
             &extracted,
             crate::text_prepare::JEV_MAX_READING_TOKENS,
         );
@@ -1062,6 +1066,7 @@ pub struct Vm2RiskEngine {
     relay_verifier: Arc<RelayVerifier>,
     replay400: Arc<Upstream400Replay>,
     bg_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    usage_writer: Mutex<Option<UsageWriter>>,
 }
 
 impl Vm2RiskEngine {
@@ -1102,8 +1107,8 @@ impl Vm2RiskEngine {
             }));
         }
 
-        let (usage_sink, usage_handle) = StoreUsageSink::spawn(store.jev_usage(), 2048);
-        bg_handles.push(usage_handle);
+        // 1.6 s of 10,000 reviews/s: a few failed tries of one batch do not drop rows.
+        let (usage_sink, usage_writer) = StoreUsageSink::spawn(store.jev_usage(), 16_384);
 
         let transport: Arc<dyn JudgeTransport> = match ReqwestTransport::new() {
             Ok(t) => Arc::new(t),
@@ -1166,6 +1171,7 @@ impl Vm2RiskEngine {
             relay_verifier: Arc::new(RelayVerifier::default()),
             replay400: Arc::new(Upstream400Replay::new(UPSTREAM_400_REPLAY_MAX_ENTRIES)),
             bg_handles: Mutex::new(bg_handles),
+            usage_writer: Mutex::new(Some(usage_writer)),
         });
 
         // Re-sync compiled GateConfig whenever settings / risk cache invalidates.
@@ -1519,7 +1525,7 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
+    ) -> Option<RememberRefusalOutcome> {
         if input.is_auto_mode_classifier || input.http_status != 400 {
             return None;
         }
@@ -1560,7 +1566,7 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
+        Some(outcome)
     }
 
     pub(crate) fn check_prepared_refusal(
@@ -1713,8 +1719,22 @@ impl Vm2RiskEngine {
         (status, CompactString::from(code), message)
     }
 
-    /// Abort background tasks cleanly during graceful shutdown.
+    /// [`Self::shutdown`], but the queued JEV usage rows are still written, for up to `limit`.
+    pub async fn shutdown_graceful(&self, limit: Duration) {
+        let writer = self.usage_writer.lock().take();
+        self.shutdown();
+        if let Some(writer) = writer
+            && !writer.drain(limit).await
+        {
+            tracing::warn!("jev usage rows were left unwritten at shutdown");
+        }
+    }
+
+    /// Abort background tasks at once.
     pub fn shutdown(&self) {
+        if let Some(writer) = self.usage_writer.lock().take() {
+            writer.abort();
+        }
         let mut handles = self.bg_handles.lock();
         for h in handles.drain(..) {
             h.abort();
@@ -2106,9 +2126,12 @@ mod tests {
             None,
         );
 
-        let prefix = "tokenword ".repeat(1800);
-        let tail = "tailword ".repeat(7500);
-        let user_msg = format!("{prefix} TOKEN_2000_KEEP {tail} TOKEN_9500_DROP");
+        let head_pad = "headword ".repeat(300); // ~675 tokens (< 8,000 window)
+        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens
+        let tail_pad = "tailword ".repeat(3500); // pushes tail sentinel past 8,000 tokens
+        let user_msg = format!(
+            "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
+        );
 
         // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
@@ -2144,8 +2167,9 @@ mod tests {
         ));
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
         assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
-        assert!(anth_doc.contains("TOKEN_2000_KEEP"));
-        assert!(!anth_doc.contains("TOKEN_9500_DROP"));
+        assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
+        assert!(anth_doc.contains("TOKEN_MID_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
         // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({

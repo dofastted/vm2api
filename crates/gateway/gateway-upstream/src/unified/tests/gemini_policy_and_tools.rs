@@ -853,6 +853,7 @@ pub(super) fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() 
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         },
     );
@@ -1267,6 +1268,7 @@ pub(super) fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_js
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -1419,6 +1421,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2026,6 +2029,7 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             text: Some("POOL_OPERATOR_OVERRIDE_RULE".to_owned()),
             client_system_policy: Some(merge_policy),
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         };
 
@@ -3569,6 +3573,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "forged inbound gateway_policy must not reach the kernel"
             );
         }
+    }
+
+    // 2b') genv-a used up the budget: genv-b is not asked, gets no failure and keeps no lease,
+    //      and the client gets genv-a's own error.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let now = Instant::now();
+        let out = runner
+            .execute_unified_with_options(
+                make_gem_req("req-fb-budget", "sess-fb-budget", true),
+                Some(now - Duration::from_secs(41)),
+                Some(now + Duration::from_secs(14)),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("no time is left for genv-b: {:?}", hits.lock().unwrap());
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
+        let asked = hits.lock().unwrap().clone();
+        assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
+        // A late `/cancel` for the stream section 2b dropped may still arrive here.
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.contains("/genv-b") && p.ends_with("/messages")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            engine.node_health_snapshot("gemini_env:genv-b"),
+            (0, 0, false, 0)
+        );
+        let ban = engine.transient_ban_snapshot("gemini_env:genv-b");
+        assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
+        let rows = attempts.lock().unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|a| a.error_code.as_deref() == Some("first_byte_timeout"))
+        );
     }
 
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a

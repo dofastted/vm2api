@@ -830,6 +830,7 @@ fn project_proxy_pool(raw: &Value) -> Value {
     if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
         cfg.remove("dns_primary");
         cfg.remove("dns_disable_svcb_https");
+        cfg.remove("degraded_pool_ids");
         out.insert("config".into(), Value::Object(cfg));
     }
     Value::Object(out)
@@ -1326,6 +1327,10 @@ enum MatchedRoute {
         sanitizer: Option<BodySanitizer>,
         projector: Option<ResponseProjector>,
     },
+    DelegateAnyScope {
+        any_of_scopes: &'static [&'static str],
+        panel_path: String,
+    },
 }
 
 fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
@@ -1337,7 +1342,7 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
         return Some(MatchedRoute::Ping);
     }
 
-    // 1. Overview / Dashboard
+    // 1. Overview / Dashboard & read-only Analytics
     if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
         return Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
@@ -1346,6 +1351,12 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             unwrap_item: false,
             sanitizer: None,
             projector: Some(ResponseProjector::Overview),
+        });
+    }
+    if *method == HttpMethod::GET && sub == "/analytics/pool-mortality" {
+        return Some(MatchedRoute::DelegateAnyScope {
+            any_of_scopes: &["overview:read", "analytics:read"],
+            panel_path: "/api/panel/analytics/pool-mortality".to_owned(),
         });
     }
 
@@ -3536,6 +3547,41 @@ impl IntegrationRuntime {
                     self.public_base_url.as_deref(),
                 )
             }
+            MatchedRoute::DelegateAnyScope {
+                any_of_scopes,
+                panel_path,
+            } => {
+                if !any_of_scopes.iter().any(|scope| token.has_scope(scope)) {
+                    let mut extra = Map::new();
+                    extra.insert("required_any_scope".into(), json!(any_of_scopes));
+                    return err_response(
+                        StatusCode::FORBIDDEN,
+                        "scope_denied",
+                        &format!(
+                            "Integration token lacks any required scope ({})",
+                            any_of_scopes.join(" | ")
+                        ),
+                        Some(extra),
+                        &req_headers,
+                        self.public_base_url.as_deref(),
+                    );
+                }
+                let (status, body) = self
+                    .run_delegated(
+                        &method,
+                        &panel_path,
+                        query.as_deref(),
+                        host_header.as_deref(),
+                        req_headers.get(header::IF_MATCH),
+                        &token.id,
+                        token.permissions(),
+                        Bytes::new(),
+                        None,
+                        false,
+                    )
+                    .await;
+                json_response(status, &body, &req_headers, self.public_base_url.as_deref())
+            }
             MatchedRoute::Delegate {
                 scopes,
                 panel_path,
@@ -4578,6 +4624,18 @@ pub(super) mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+    }
+
+    #[test]
+    fn proxy_pool_projection_hides_the_degraded_pool_list() {
+        let out = project_proxy_pool(&json!({
+            "proxies": [{ "id": "px-a" }],
+            "config": { "bind_limit": 5, "degraded_pool_ids": ["px-a"] }
+        }));
+        assert_eq!(
+            out,
+            json!({ "proxies": [{ "id": "px-a" }], "config": { "bind_limit": 5 } })
+        );
     }
 
     #[test]

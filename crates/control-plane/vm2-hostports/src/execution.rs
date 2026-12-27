@@ -125,11 +125,13 @@ impl ExecDeps {
     fn layout(&self, vm: &Value, dataplane: &str, uid: Option<u32>, gid: Option<u32>) -> Value {
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = self.routing_js();
         let ctx = LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         materialize_dataplane(&ctx, vm, dataplane, uid, gid)
     }
@@ -329,11 +331,13 @@ impl ExecDeps {
         let (u, g) = self.owner_of(vm);
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = self.routing_js();
         let ctx = LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         let kvm = vm2_slot::kind::is_kvm_runtime(&js);
         if preinstall_both {
@@ -516,6 +520,7 @@ impl InstallOps for HostInstallOps {
             &self.deps.project_root,
             &self.deps.package,
             vm,
+            &self.deps.routing_js(),
             &check,
         )
     }
@@ -1096,11 +1101,13 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
             // `inspectKernelChanges(projectRoot, [vm], { routing })` (wrap-cli-runtime.mjs:2385).
             let lic = self.deps.license.clone();
             let check = move |v: &Value| lic.check_license(v, "crag", false);
+            let routing = self.deps.routing_js();
             let ctx = LayoutCtx {
                 project_root: &self.deps.project_root,
                 wrap: &self.deps.wrap,
                 package: &self.deps.package,
                 check_license: &check,
+                routing: &routing,
             };
             obj(&crate::materialize::inspect_kernel_change(
                 &ctx,
@@ -1400,13 +1407,38 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                 let (u, g) = self.deps.owner_of(&v);
                 let lic = self.deps.license.clone();
                 let check = move |r: &Value| lic.check_license(r, "crag", false);
+                let routing = self.deps.routing_js();
                 let ctx = LayoutCtx {
                     project_root: &self.deps.project_root,
                     wrap: &self.deps.wrap,
                     package: &self.deps.package,
                     check_license: &check,
+                    routing: &routing,
                 };
-                let _ = crate::materialize::materialize_crag_v2(&ctx, &v, u, g, false);
+                let protected = crate::materialize::protects_installed_crag(
+                    self.deps.package.env(),
+                    &v,
+                    &routing,
+                );
+                let vm_id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                if protected {
+                    tracing::warn!(
+                        vm = %vm_id,
+                        "[official-cc] native Claude missing on an active CRAG slot; its kernel files were left alone"
+                    );
+                } else {
+                    let r = crate::materialize::materialize_crag_v2(&ctx, &v, u, g, false);
+                    if r.get("ok") != Some(&Value::Bool(true)) {
+                        tracing::warn!(
+                            vm = %vm_id,
+                            code = r["code"].as_str().unwrap_or(""),
+                            error = %vm2_cluster::migration::redact_secrets(
+                                r["error"].as_str().unwrap_or("")
+                            ),
+                            "[official-cc] staging the CRAG native Claude failed"
+                        );
+                    }
+                }
                 staged = crate::official_cc::official_cc_native_cli(
                     &self.deps.project_root,
                     &v,

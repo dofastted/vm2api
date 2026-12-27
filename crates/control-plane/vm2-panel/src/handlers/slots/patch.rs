@@ -67,7 +67,14 @@ pub trait SlotPatchRuntime: Send + Sync {
     /// `proxyPool.snapshot().proxies` row (for the AFO `proxy_id` checks).
     fn proxy_row(&self, proxy_id: &str) -> Option<Value>;
     /// Explicit exit rebind (`proxyPool.bind` + `bindVmProxy`, audited) or unbind (`None`).
-    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String>;
+    /// `degraded_switch`: bind only while the `degraded_pool_ids` list allows this proxy, checked
+    /// under the lock that binds; otherwise `Err("degraded_pool_changed")` and nothing changes.
+    async fn rebind_exit(
+        &self,
+        vm_id: &str,
+        proxy_id: Option<&str>,
+        degraded_switch: bool,
+    ) -> Result<(), String>;
     /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
     /// `afoBackendModeStore.getConfig()`.
@@ -686,6 +693,50 @@ async fn run_patch(
     } else {
         None
     };
+    if let Some(ref p) = policy_patch_obj {
+        let target_is_zero = p
+            .get("persona_preset")
+            .and_then(JsValue::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("zero"));
+        if target_is_zero {
+            let confirmed = b.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+            let prev_persona = vm2_slot::kernel_config::resolve_slot_persona_preset(
+                &from_serde(&cur),
+                &from_serde(&routing),
+            );
+            let created_at_ms = vm2_slot::proxy_risk::parse_timestamp_ms(cur.get("created_at"));
+            let now_ms = vm2_jscompat::time::now_millis() as i64;
+            if let Some(check) = vm2_slot::proxy_risk::check_legacy_persona_zero_switch(
+                id,
+                created_at_ms,
+                now_ms,
+                prev_persona,
+                true,
+                confirmed,
+            ) {
+                if check.blocked {
+                    return fail(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "legacy_persona_switch_blocked",
+                                "message": check.message,
+                                "details": {
+                                    "vm_id": check.vm_id,
+                                    "age_days": check.age_days,
+                                    "previous_persona": check.previous_persona,
+                                    "target_persona": check.target_persona,
+                                    "confirm_field": "confirm_legacy_persona_switch"
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+    }
     let mut timezone_sync: Option<Map<String, Value>> = None;
     if has_tz {
         match valid_timezone(b.get("timezone")) {
@@ -1172,6 +1223,11 @@ async fn run_patch(
         if let Err(resp) = apply_afo(lc, rt, id, &cur, &afo, &b).await {
             return resp;
         }
+        if afo.schedulable == Some(true)
+            && let Some(r) = svc.sched_runtime.as_ref()
+        {
+            r.manual_enabled(id).await;
+        }
     }
     // 3. The drawer view.
     let resp = super::list::detail_response(state, svc, id, role, auth).await;
@@ -1585,7 +1641,7 @@ async fn apply_afo(
             p.is_some() && path_v(cur, &["proxy", "id"]).and_then(Value::as_str) == p.as_deref();
         if !same {
             if let Some(r) = rt {
-                if let Err(e) = r.rebind_exit(id, p.as_deref()).await {
+                if let Err(e) = r.rebind_exit(id, p.as_deref(), false).await {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
                         json!({ "ok": false, "error": { "code": e, "message": e } }),

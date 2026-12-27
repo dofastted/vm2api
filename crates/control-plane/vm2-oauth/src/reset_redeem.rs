@@ -177,10 +177,7 @@ fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Va
             400,
         ));
     }
-    let account = js::get(vm.get("claude"), "account_uuid")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| js::to_string(Some(v)))
-        .unwrap_or_else(|| js::str_or_empty(vm.get("id")));
+    let account = vm2_sched_helpers::claude::account_session_key_for_vm(&vm);
     Ok((vm, account))
 }
 

@@ -216,7 +216,10 @@ impl EnvCatalog for UnportedCatalog {
             .map(|_| list("call_models"));
         ModelProjection {
             raw_enabled: models.clone(),
-            testable: call_visible.clone().unwrap_or_else(|| models.clone()),
+            testable: call_visible
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| models.clone()),
             visible: models,
             call_visible,
             model_efforts: serde_json::Map::new(),
@@ -301,9 +304,17 @@ pub struct GeminiPanel {
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
     pub(crate) host_sync: Arc<crate::gemini_host::host_sync::HostSync>,
+    /// Environments with an async post-proxy-bind model discovery already in flight.
+    pub(crate) proxy_discovery_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GeminiPanel {
+    /// Returns whether the live scheduler health verdict for `id` is currently quarantined.
+    pub fn is_env_quarantined(&self, id: &str) -> bool {
+        let rt = self.deps.scheduler.environment_restriction(id);
+        crate::background::is_quarantined_health_verdict(&rt["liveNode"]["health_verdict"])
+    }
+
     /// Returns interrupted model tests for the incoming leader to reschedule.
     pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
         self.test_runs.set_leader(leader)
@@ -330,6 +341,7 @@ impl GeminiPanel {
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
+            proxy_discovery_inflight: Mutex::new(std::collections::HashSet::new()),
         }
     }
 

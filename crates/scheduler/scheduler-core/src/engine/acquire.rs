@@ -30,6 +30,11 @@ impl Drop for SharedDepth {
     }
 }
 
+fn should_wait_for_credit_check(req: &AcquireRequest, explain: &DecisionExplain) -> bool {
+    // Image-only grants cannot be replanned across a topology sync caused by the read.
+    !req.no_queue && req.api_key_scope.image_model_ids.is_none() && !explain.admitted_before_rank
+}
+
 impl SchedulerEngine {
     fn prioritize_session_account(
         &self,
@@ -714,13 +719,16 @@ impl SchedulerEngine {
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
+        let is_c_class_soft =
+            health::is_c_class_soft_backoff_failure(old_lease.node_type, &req.failure);
         let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure)
             // A 401 from a lease that began before the slot's latest OAuth rotation reports the
             // token that rotation replaced (#4740), so it is not a fault of this node.
             && !self.is_stale_rotation_credential_rejection(&old_lease, &req.failure, now);
-        // A slot that is only parked keeps its quality score and sticky pins.
-        let penalise =
-            node_fault && !health::is_kernel_local_cooldown(old_lease.node_type, &req.failure);
+        // A slot that is only parked or in C-class soft backoff keeps its quality score and sticky pins.
+        let penalise = node_fault
+            && !is_c_class_soft
+            && !health::is_kernel_local_cooldown(old_lease.node_type, &req.failure);
         if penalise {
             // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);
@@ -1312,11 +1320,13 @@ impl SchedulerEngine {
         let mut refreshed = false;
         let mut spill_waited = false;
         let mut carried = None;
+        let mut allow_credit_check = !dry_run && !req.is_ephemeral_probe;
         loop {
             if let Some(w) = waiter.as_mut() {
                 turns.append(&mut w.take_turns());
             }
             let mut probes = SelectionProbeBudget {
+                allow_credit_check,
                 carried: carried.take(),
                 spill_waited,
                 queue_on_snapshot_change: spill_waited && refreshed,
@@ -1359,6 +1369,23 @@ impl SchedulerEngine {
                 }
                 _ => round.await,
             };
+            if let Some(mut check) = probes.credit_check.take() {
+                allow_credit_check = false;
+                if let Err(ScheduleError::PoolExhausted { explain, .. }) = &result
+                    && should_wait_for_credit_check(req, explain)
+                {
+                    let budget = queue_deadline.or(req_deadline);
+                    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+                    let deadline = budget.map_or(end, |d| d.min(end));
+                    // Even a negative, closed or timed-out read must restore the recovery
+                    // queue skipped on the first pass. Admission checks the live balance.
+                    let _ = tokio::time::timeout_at(deadline, check.changed()).await;
+                    if budget.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return result;
+                    }
+                    continue;
+                }
+            }
             if probes.deferred_seats > 0 {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
                     request_id = %req.request_id, count = probes.deferred_seats);
@@ -1730,7 +1757,7 @@ impl SchedulerEngine {
                 0
             };
             let (mut admitted, excluded, pool_earliest_until) =
-                admission::filter_members_detailed_with_recovery_window(
+                admission::filter_members_for_selection(
                     snap,
                     cur_pool,
                     req,
@@ -1744,6 +1771,15 @@ impl SchedulerEngine {
                     eff_recovery_wait_ms,
                     true,
                     Some(&self.account_caps),
+                    |node| {
+                        if probe_budget.allow_credit_check
+                            && probe_budget.credit_check.is_none()
+                            && let Some(check) = self.codex_credit_recheck.get()
+                            && let Some(grant) = snap.codex_grant(&node.node_key)
+                        {
+                            probe_budget.credit_check = check(&node.node_id, grant);
+                        }
+                    },
                 );
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
@@ -1806,6 +1842,14 @@ impl SchedulerEngine {
             }
 
             if !admitted.is_empty() {
+                if self.reserved_headroom_blocks_request(req, &admitted, dry_run) {
+                    explain.concurrency_only_exhausted = true;
+                    explain.decide_us = t_total.elapsed().as_micros() as u64;
+                    return Err(ScheduleError::PoolExhausted {
+                        retry_after_sec: Some(2),
+                        explain: Box::new(explain),
+                    });
+                }
                 if !dry_run && self.execution.get().is_some() {
                     for c in &admitted {
                         if c.metrics.concurrency_saturated()
@@ -2959,7 +3003,11 @@ impl SchedulerEngine {
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             let mut image_limited = self.daily_image_limit_exhausted(snap, &scanned_pools, req);
-            if !waitable_pools.is_empty() && !image_limited {
+            // Return to the caller to join the credit check before the recovery queue
+            // spends the request budget waiting for a distant plan reset.
+            let checking_credits =
+                probe_budget.credit_check.is_some() && should_wait_for_credit_check(req, &explain);
+            if !waitable_pools.is_empty() && !image_limited && !checking_credits {
                 let queue_started = Instant::now();
                 let (queue_kind, won) = self
                     .wait_joint_pool_queues(
@@ -3044,6 +3092,61 @@ impl SchedulerEngine {
                 explain: Box::new(explain),
             });
         }
+    }
+
+    fn reserved_headroom_blocks_request(
+        &self,
+        req: &AcquireRequest,
+        admitted: &[AdmittedCandidate<'_>],
+        dry_run: bool,
+    ) -> bool {
+        if dry_run
+            || self.opts.reserved_headroom_pct == 0
+            || self.opts.reserved_headroom_yield_keys.is_empty()
+            || req.is_admin_diagnostic
+            || req.is_ephemeral_probe
+            || req.is_tool_continuation
+        {
+            return false;
+        }
+        if !self
+            .opts
+            .reserved_headroom_yield_keys
+            .iter()
+            .any(|k| *k == req.api_key_scope.api_key_id)
+        {
+            return false;
+        }
+        let mut total_cap: u64 = 0;
+        let mut free_cap: u64 = 0;
+        for c in admitted {
+            if c.is_probe_one || c.is_ban_probe || c.restricted_band >= 2 {
+                continue;
+            }
+            let cap = u64::from(c.metrics.max_concurrency);
+            let used = u64::from(c.metrics.in_flight);
+            total_cap = total_cap.saturating_add(cap);
+            free_cap = free_cap.saturating_add(cap.saturating_sub(used));
+        }
+        if total_cap < 2 {
+            return false;
+        }
+        let pct = u64::from(self.opts.reserved_headroom_pct.min(90));
+        let reserved = (total_cap * pct).div_ceil(100);
+        let reserved = reserved.min(total_cap - 1);
+        if free_cap <= reserved {
+            tracing::debug!(
+                request_id = %req.request_id,
+                api_key_id = %req.api_key_scope.api_key_id,
+                total_cap,
+                free_cap,
+                reserved,
+                pct,
+                "yielding request rejected to preserve dynamic pool headroom"
+            );
+            return true;
+        }
+        false
     }
 }
 
@@ -3148,4 +3251,109 @@ fn pinned_node_model_gated(
         }
     }
     any
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+    use crate::EngineOptions;
+    use scheduler_proto::{BackendNodeConfig, MemberRole, NodeType, Provider};
+
+    fn make_cand<'a>(
+        cfg: &'a BackendNodeConfig,
+        max_concurrency: u32,
+        in_flight: u32,
+        restricted_band: u8,
+    ) -> AdmittedCandidate<'a> {
+        AdmittedCandidate {
+            node_key: cfg.node_key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: cfg.node_id.clone(),
+            provider: Provider::Google,
+            effective_weight_tier: 1,
+            sub_weight: 100,
+            member_role: MemberRole::Active,
+            member_order: 0,
+            is_probe_one: false,
+            is_ban_probe: false,
+            node_cfg: cfg,
+            node_rt: None,
+            metrics: crate::node_state::NodeMetricsSnapshot {
+                max_concurrency,
+                in_flight,
+                ..Default::default()
+            },
+            restricted_band,
+            restricted: restricted_band > 0,
+            restrict_reasons: SmallVec::new(),
+            restriction_until_ms: None,
+            waitable_seats: true,
+            continuing: false,
+            continuing_known_session: false,
+            continuing_own_session: false,
+        }
+    }
+
+    #[test]
+    fn reserves_dynamic_headroom_for_non_yield_keys() {
+        let engine = SchedulerEngine::new(EngineOptions {
+            reserved_headroom_pct: 30,
+            reserved_headroom_yield_keys: vec![CompactString::const_new("key_yield")],
+            ..Default::default()
+        });
+        let cfg = BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g1"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("gemini")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 8,
+            auto_weight_tier: None,
+            sub_weight: 100,
+            supported_models: vec![],
+            quota_override: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            capacity: scheduler_proto::NodeCapacityConfig {
+                sticky_overflow: 0,
+                max_concurrency: 10,
+                max_sessions: 10,
+                max_primary_sessions: None,
+                max_subagents_per_session: None,
+                max_rpm: None,
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+        };
+        let mut req = AcquireRequest::default();
+        req.api_key_scope.api_key_id = CompactString::const_new("key_yield");
+
+        // 10 healthy slots -> reserve ceil(10 * 30%) = 3 slots.
+        let free_4 = vec![make_cand(&cfg, 10, 6, 0)];
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_4, false));
+
+        let free_3 = vec![make_cand(&cfg, 10, 7, 0)];
+        assert!(engine.reserved_headroom_blocks_request(&req, &free_3, false));
+
+        // Band-2 cooling slot is excluded from dynamic healthy capacity.
+        let with_cooling = vec![make_cand(&cfg, 10, 6, 0), make_cand(&cfg, 10, 10, 2)];
+        assert!(!engine.reserved_headroom_blocks_request(&req, &with_cooling, false));
+
+        // Tool continuations bypass the reservation so running turns finish.
+        req.is_tool_continuation = true;
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
+        req.is_tool_continuation = false;
+
+        // A non-yielding key can use the reserved 30%.
+        req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
+    }
 }
