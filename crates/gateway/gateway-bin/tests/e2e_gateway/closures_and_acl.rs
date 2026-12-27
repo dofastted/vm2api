@@ -517,10 +517,12 @@ async fn pool_patch_checks_replacement_members_before_writing() {
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         if expect_warning {
-            assert_eq!(body["warnings"][0]["code"], "proxy_subnet_conflict");
+            assert_eq!(body["data"]["warnings"][0]["code"], "proxy_subnet_conflict");
         } else {
             assert!(
-                body["warnings"].as_array().is_none_or(Vec::is_empty),
+                body["data"]["warnings"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
                 "{body}"
             );
         }

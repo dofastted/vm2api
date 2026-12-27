@@ -372,8 +372,8 @@ async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
         request_id,
         400,
         None,
-        "",
-        Some("refusal"),
+        "Output blocked by content filtering policy",
+        None,
     )
     .await
     .expect("record ban");
