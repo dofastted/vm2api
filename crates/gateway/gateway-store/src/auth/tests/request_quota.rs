@@ -3572,12 +3572,14 @@ async fn slow_key_read_keeps_the_keys_it_already_has() {
         "CREATE FUNCTION slow_key(id text) RETURNS boolean LANGUAGE plpgsql COST 1000 AS $$
          BEGIN IF id='b002' THEN PERFORM pg_sleep(5); END IF; RETURN true; END $$;
          ALTER TABLE api_keys RENAME TO all_keys;
-         CREATE VIEW api_keys AS SELECT * FROM all_keys WHERE slow_key(id)",
+         CREATE VIEW api_keys AS SELECT xmin, * FROM all_keys WHERE slow_key(id)",
     )
     .await
     .unwrap();
     drop(db);
     let keys: Vec<String> = (0..4).map(|i| format!("b{i:03}")).collect();
+    let quick = crate::auth::pg::refresh_api_keys_pg(&pg.pool, &keys[..2]).await;
+    assert_eq!(quick.refreshed.len(), 2, "the view cannot be read at all");
     let own = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
         .await
         .unwrap();
