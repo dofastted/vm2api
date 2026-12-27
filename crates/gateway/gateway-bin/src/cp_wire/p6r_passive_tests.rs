@@ -352,6 +352,112 @@ fn claude_legacy_windows_only_fill_a_missing_compatible_organization() {
     }
 }
 
+/// Account rows in memory; the configured defaults are 2 concurrent requests and 30 RPM.
+struct MemRows {
+    rows: Mutex<HashMap<String, Map<String, Value>>>,
+    slots: Vec<Value>,
+}
+
+impl MemRows {
+    fn new(old: &Map<String, Value>, slots: Vec<Value>) -> Self {
+        Self {
+            rows: Mutex::new(HashMap::from([("acct".to_owned(), old.clone())])),
+            slots,
+        }
+    }
+}
+
+impl acct::AccountRows for MemRows {
+    fn get(&self, id: &str) -> Option<Map<String, Value>> {
+        self.rows.lock().get(id).cloned()
+    }
+    fn list(&self) -> Vec<Map<String, Value>> {
+        self.rows.lock().values().cloned().collect()
+    }
+    fn save(&self, acc: Map<String, Value>) {
+        let id = acc["account_id"].as_str().unwrap().to_owned();
+        self.rows.lock().insert(id, acc);
+    }
+    fn defaults(&self) -> (f64, f64) {
+        (2.0, 30.0)
+    }
+    fn slot(&self, vm_id: &str) -> Option<Value> {
+        self.slots.iter().find(|vm| vm["id"] == vm_id).cloned()
+    }
+}
+
+/// The pre-upgrade row of a Max slot: plan RPM, pinned concurrency and a used 5h window.
+fn legacy_max_row() -> Map<String, Value> {
+    let mut old = acct::new_row("acct", Some("vm-a"), None, 2.0, 120.0);
+    acct::set_max_concurrency(&mut old, 9.0, true);
+    old["unified"]["headers"] = json!({"5h":{"utilization":0.5}});
+    old
+}
+
+fn limits_of(row: &Map<String, Value>) -> [Value; 4] {
+    [
+        "max_rpm",
+        "rpm_override",
+        "max_concurrency",
+        "concurrency_override",
+    ]
+    .map(|k| row[k].clone())
+}
+
+#[test]
+fn claude_org_row_keeps_the_limits_of_its_pre_upgrade_row() {
+    use acct::AccountRows as _;
+    let key = "claude:acct:team";
+    let slot = json!({"id":"vm-a","claude":{"account_uuid":"acct","org_uuid":"team"},
+        "policy":{"maxRpm":120,"rpmOverride":false,"maxConcurrency":2,"concurrencyOverride":false}});
+    for slots in [vec![], vec![slot]] {
+        let rows = MemRows::new(&legacy_max_row(), slots);
+        let row = acct::ensure(&rows, key, Some("vm-a"), None);
+        assert_eq!(limits_of(&row), [120, 0, 9, 1].map(|n| json!(n)));
+    }
+
+    // The first write after the upgrade may be a single limit.
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_concurrency_of(&rows, key, Some("vm-a"), 4.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [120, 0, 4, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_rpm_of(&rows, key, Some("vm-a"), 80.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [80, 1, 9, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+}
+
+#[test]
+fn claude_org_row_never_takes_the_limits_of_another_organization() {
+    let mut slot = json!({"id":"vm-b","claude":{"account_uuid":"acct","org_uuid":"pro"},
+        "policy":{"maxRpm":60,"rpmOverride":false,"maxConcurrency":3,"concurrencyOverride":true}});
+    let mut tagged = legacy_max_row();
+    tagged.insert("org_uuid".into(), json!("team"));
+    tagged.insert("vm_id".into(), json!("vm-b"));
+    // Untagged but bound to the other slot, then tagged with the other organization.
+    for old in [legacy_max_row(), tagged] {
+        let rows = MemRows::new(&old, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [60, 0, 3, 1].map(|n| json!(n)));
+        assert!(row["unified"].get("headers").is_none());
+        // A late write for an organization the slot has left takes neither.
+        let row = acct::ensure(&rows, "claude:acct:left", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [30, 0, 2, 0].map(|n| json!(n)));
+    }
+    // Both slots wrote the shared row and this one was bound last: the RPM is the other plan's.
+    let mut shared = legacy_max_row();
+    shared.insert("vm_id".into(), json!("vm-b"));
+    for rpm in [60, 0] {
+        slot["policy"]["maxRpm"] = json!(rpm);
+        let rows = MemRows::new(&shared, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [rpm, 0, 3, 1].map(|n| json!(n)));
+    }
+}
+
 #[test]
 fn claude_org_headers_panel_restart_and_session_limits_are_independent() {
     use scheduler_core::daily_gate::{DailySessionLedger, SessionGateLimits};
