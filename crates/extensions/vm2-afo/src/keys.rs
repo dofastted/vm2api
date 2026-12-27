@@ -300,3 +300,218 @@ impl KeyScopeOverlay for Plugin {
         })
     }
 }
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use compact_str::CompactString;
+    use gateway_store::{RuntimeViewConfig, build_pg_pool};
+    use scheduler_proto::{ConfigSnapshot, PoolConfig};
+    use std::collections::HashSet;
+    use std::time::Duration;
+    use vm2_panel::store::MemorySettings;
+
+    fn test_plugin_with_fleet() -> (std::path::PathBuf, Arc<RuntimeViewStore>, Arc<Plugin>) {
+        let root =
+            std::env::temp_dir().join(format!("vm2-afo-keys-overlay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        std::fs::write(root.join("config/routing.json"), "{}").unwrap();
+        for (id, owner) in [
+            ("cf-official-afo", "sup-afo"),
+            ("cf-0inj-afo", "sup-afo"),
+            ("cf-official-untagged", "sup-other"),
+        ] {
+            std::fs::write(
+                root.join(format!("vms/{id}.json")),
+                json!({
+                    "id": id,
+                    "provider": "anthropic",
+                    "status": "running",
+                    "schedulable": true,
+                    "owner_id": owner,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let fleet = RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root.clone(),
+                routing_file: root.join("config/routing.json"),
+                mtime_fallback_interval: Duration::ZERO,
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .expect("runtime view");
+        let pool =
+            build_pg_pool("postgresql://unused@127.0.0.1:1/unused", 2).expect("lazy pg pool");
+        let store = Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let mode = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|k| (k == "VM2API_BACKEND_MODE").then(|| "afo".to_owned())),
+            Arc::new(|| 1_700_000_000_000),
+        ));
+        let tags = Arc::new(SupplierTagStore::new(
+            None,
+            None,
+            Arc::new(|| 1_700_000_000_000),
+        ));
+        tags.set(
+            "vm",
+            "cf-official-afo",
+            &json!({"supplier_id": "sup-afo", "external_source": "afo"}),
+        );
+        tags.set(
+            "vm",
+            "cf-0inj-afo",
+            &json!({"supplier_id": "sup-afo", "external_source": "afo"}),
+        );
+        tags.set(
+            "vm",
+            "cf-official-untagged",
+            &json!({"supplier_id": "sup-other", "external_source": "manual"}),
+        );
+        let context = Arc::new(crate::state::Context::new(
+            Arc::new(MemorySettings::default()),
+            None,
+        ));
+        let plugin = Plugin::new(
+            store,
+            mode,
+            tags,
+            Arc::downgrade(&fleet),
+            context,
+            |_, _| {},
+        );
+        plugin.keys.rows.write().insert(
+            "key_afo_buyer_overlay".to_owned(),
+            json!({
+                "role": "buyer",
+                "afo_user_id": "u-buyer-overlay",
+                "exclude_from_consumption": false,
+                "format": null,
+                "dynamic_afo_pool": true,
+            }),
+        );
+        (root, fleet, plugin)
+    }
+
+    #[tokio::test]
+    async fn plugin_resolve_allows_buyer_scheduler_pool_and_rejects_legacy_vm_pool() {
+        let (root, fleet, plugin) = test_plugin_with_fleet();
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_official_1"),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let expected_nodes: HashSet<CompactString> = [
+            CompactString::const_new("claude_vm:cf-official-afo"),
+            CompactString::const_new("claude_vm:cf-0inj-afo"),
+        ]
+        .into_iter()
+        .collect();
+
+        // 1. Buyer key bound to a scheduler pool resolves AFO-tagged nodes with cross_owner=true.
+        let bound_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_afo_buyer_overlay"),
+            owner_id: Some(CompactString::const_new("afo-buyer:u-buyer-overlay")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_official_1")],
+            tier_policy: Some(json!({
+                "owner_id": "afo-buyer:u-buyer-overlay",
+                "permission_tier": "tenant",
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_official_1",
+                "vm_pool_id": "pool_official_1",
+            })),
+            ..Default::default()
+        };
+        let resolved = KeyScopeOverlay::resolve(plugin.as_ref(), &bound_key, &snap)
+            .expect("buyer key must receive scope overlay");
+        assert!(resolved.cross_owner);
+        assert_eq!(resolved.nodes, expected_nodes);
+
+        // 2. Buyer key with only a scheduler pool ID in `vm_pool_id` (present in `snap.pools`)
+        // is also allowed.
+        let sched_vm_pool_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_afo_buyer_overlay"),
+            owner_id: Some(CompactString::const_new("afo-buyer:u-buyer-overlay")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({
+                "owner_id": "afo-buyer:u-buyer-overlay",
+                "permission_tier": "tenant",
+                "vm_pool_id": "pool_official_1",
+            })),
+            ..Default::default()
+        };
+        let resolved_sched = KeyScopeOverlay::resolve(plugin.as_ref(), &sched_vm_pool_key, &snap)
+            .expect("buyer key referencing scheduler pool must resolve");
+        assert!(resolved_sched.cross_owner);
+        assert_eq!(resolved_sched.nodes, expected_nodes);
+
+        // 3. Buyer key referencing only a legacy VM pool (absent from `snap.pools`) fails closed.
+        let legacy_vm_pool_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_afo_buyer_overlay"),
+            owner_id: Some(CompactString::const_new("afo-buyer:u-buyer-overlay")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({
+                "owner_id": "afo-buyer:u-buyer-overlay",
+                "permission_tier": "tenant",
+                "vm_pool_id": "legacy_vm_pool_only",
+            })),
+            ..Default::default()
+        };
+        let denied_legacy = KeyScopeOverlay::resolve(plugin.as_ref(), &legacy_vm_pool_key, &snap)
+            .expect("legacy vm_pool_id must fail closed");
+        assert!(!denied_legacy.cross_owner);
+        assert!(denied_legacy.nodes.is_empty());
+
+        // 4. Buyer key with explicit resource scope (`access_mode`) still fails closed.
+        let resource_scoped_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_afo_buyer_overlay"),
+            owner_id: Some(CompactString::const_new("afo-buyer:u-buyer-overlay")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({
+                "owner_id": "afo-buyer:u-buyer-overlay",
+                "access_mode": "scoped",
+            })),
+            ..Default::default()
+        };
+        let denied_resource =
+            KeyScopeOverlay::resolve(plugin.as_ref(), &resource_scoped_key, &snap)
+                .expect("resource-scoped buyer key must fail closed");
+        assert!(!denied_resource.cross_owner);
+        assert!(denied_resource.nodes.is_empty());
+
+        // 5. Master session bypasses buyer overlay cleanly (`None`).
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert!(KeyScopeOverlay::resolve(plugin.as_ref(), &master_key, &snap).is_none());
+
+        fleet.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
