@@ -22,6 +22,7 @@ pub struct VmConsoleSlot {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub engine: Arc<Engine<UnixConnector>>,
     pub host: Arc<HostPlane>,
+    pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     /// The credential single writer (vm2-oauth).
     pub refresh: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
     /// The slot runtime (its cluster half projects credentials to a node).
@@ -330,6 +331,10 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
         vm2_hostports::slothost::exec_user(vm, &self.host.env)
     }
 
+    fn ipv6_enabled(&self) -> bool {
+        crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&self.proxies))
+    }
+
     fn cli_bin(&self, vm: &Value) -> String {
         let arch = if cfg!(target_arch = "aarch64") {
             "arm64"
@@ -617,6 +622,7 @@ pub fn consoles(
         vm_store: slots.vm_store.clone(),
         engine: slots.engine.clone(),
         host: host.clone(),
+        proxies: slots.proxies.clone(),
         refresh: Some(slots.refresh.clone()),
         runtime: Some(slots.runtime.clone()),
         cred: cred.map(|r| (r, slots.lifecycle.clone())),
