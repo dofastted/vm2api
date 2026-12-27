@@ -33,11 +33,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vm2_slot::exit_control::{ControlError, EgressAction, ExitAudit, ExitController, SlotRecords};
-use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue, is_js_whitespace, js_trim};
 use vm2_slot::json_bridge::{from_serde, obj_from_serde, obj_to_serde, to_serde};
 use vm2_slot::naming::{LOCAL_EGRESS_ID, is_local_egress_proxy, network_name};
 use vm2_slot::proxy_pool::{Pool, PoolError, parse_socks5_line, proxy_scheme};
-use vm2_slot::socks::socks_endpoint;
+use vm2_slot::socks::{ip_family, normalize_socks_host, socks_endpoint};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -652,31 +652,66 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
+/// Search terms of a query, by the same rules as `normalizeProxySearchTerms` (web). A recognized
+/// proxy URI, import line or IP (also as `user:pass@IP`) is reduced to its address, and only then
+/// are credentials dropped; anything else stays one keyword, whatever it contains.
 fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
-    let q = raw.trim().to_ascii_lowercase();
+    let q = js_trim(raw).to_ascii_lowercase();
     if q.is_empty() {
         return Vec::new();
     }
-    let authority = q
+    let text = q.trim_matches(|c: char| matches!(c, '\'' | '"') || is_js_whitespace(c));
+    let uri_host = text
         .split_once("://")
-        .filter(|(scheme, _)| !scheme.contains(':'))
-        .map_or(q.as_str(), |(_, rest)| {
-            rest.split(['/', '?', '#']).next().unwrap_or("")
+        .filter(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        })
+        .map(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            authority.rsplit_once('@').map_or(authority, |(_, h)| h)
         });
-    let candidate = authority.rsplit('@').next().unwrap_or("");
-    // Only the endpoint may become a search term, never the original import line.
-    if let Some(proxy) = parse_socks5_line(candidate, "socks5") {
-        return vec![socks_endpoint(&proxy.host, &JsValue::from(proxy.port))];
+    // An empty term would match every row.
+    if uri_host == Some("") {
+        return vec![q];
     }
-    if let Some((host, tail)) = candidate.strip_prefix('[').and_then(|s| s.split_once(']')) {
-        if tail.is_empty() {
-            return vec![host.to_string()];
-        }
-        if let Some(port) = tail.strip_prefix(':') {
-            return vec![format!("[{host}]:{}", port.split(':').next().unwrap_or(""))];
-        }
+    let candidate = uri_host.unwrap_or(text);
+
+    // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
+    let host = candidate.rsplit_once('@').map_or(candidate, |(_, h)| h);
+    if ip_family(host) == 4 {
+        return vec![host.to_string()];
     }
-    vec![candidate.to_string()]
+    // Without a port, IPv6 searches by address, as typed or as stored; with one, the endpoint has
+    // to match. After `@` it needs brackets, or its port would be ambiguous.
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(candidate);
+    if ip_family(bare) == 6 {
+        let mut terms = vec![bare.to_string(), normalize_socks_host(bare)];
+        terms.dedup();
+        return terms;
+    }
+    let term = import_line_endpoint(candidate).or_else(|| uri_host.map(str::to_string));
+    vec![term.unwrap_or(q)]
+}
+
+/// `host:port` of a line the importer accepts ([`parse_socks5_line`]).
+fn import_line_endpoint(line: &str) -> Option<String> {
+    // A partly typed IPv6 (`2001:db8:cafe:1234`) also reads as `user:pass:host:port`.
+    if line
+        .split(':')
+        .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let parsed = parse_socks5_line(line, "socks5")?;
+    let endpoint = socks_endpoint(&parsed.host, &JsValue::from(parsed.port));
+    // A proxy named `jp:01` would be missed as `jp:1`; only IPs and domains get the port rewritten.
+    (parsed.host.contains([':', '.']) || line.contains(&endpoint)).then_some(endpoint)
 }
 
 fn proxy_host_endpoint(row: &Value) -> Option<String> {
@@ -971,6 +1006,172 @@ fn proxy_search_keeps_the_port_and_discards_import_credentials() {
         ("user:pass:198.51.100.22:1080", "198.51.100.22:1080"),
     ] {
         assert_eq!(normalize_proxy_query_terms(query), [endpoint]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_query_terms_follow_the_importer() {
+    // Same cases as the `reads %s as %j` table in `proxy-sort.test.ts` (web).
+    let cases: &[(&str, &[&str])] = &[
+        // An IPv6 address without a port searches by host, also in the stored spelling.
+        ("[2001:db8::1]", &["2001:db8::1"]),
+        ("socks5://alice:secret@[2001:db8::1]", &["2001:db8::1"]),
+        ("2001:0db8::1", &["2001:0db8::1", "2001:db8::1"]),
+        ("[2001:0db8::1]", &["2001:0db8::1", "2001:db8::1"]),
+        (
+            "socks5://alice:secret@[2001:0db8::1]",
+            &["2001:0db8::1", "2001:db8::1"],
+        ),
+        // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
+        ("alice:secret@198.51.100.11", &["198.51.100.11"]),
+        (
+            "alice:secret@[2001:0db8::1]",
+            &["2001:0db8::1", "2001:db8::1"],
+        ),
+        ("\"198.51.100.11\"", &["198.51.100.11"]),
+        // With a port only the endpoint matches.
+        ("[2001:db8::1]:10808", &["[2001:db8::1]:10808"]),
+        ("[2001:0db8::1]:10808", &["[2001:db8::1]:10808"]),
+        (
+            "socks5://alice:secret@[2001:db8::1]:9999",
+            &["[2001:db8::1]:9999"],
+        ),
+        (
+            "socks5://alice:secret@[2001:0db8::1]:10808",
+            &["[2001:db8::1]:10808"],
+        ),
+        // Import lines.
+        ("[2001:db8::1]:10808:alice:secret", &["[2001:db8::1]:10808"]),
+        (
+            "[2001:0DB8:0::1]:10808:alice:secret",
+            &["[2001:db8::1]:10808"],
+        ),
+        ("alice:secret@[2001:db8::1]:10808", &["[2001:db8::1]:10808"]),
+        (
+            "alice:secret@[2001:0db8::1]:10808",
+            &["[2001:db8::1]:10808"],
+        ),
+        ("alice:secret@198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("alice:se@cr:et@proxy.example:1080", &["proxy.example:1080"]),
+        ("alice:secret:198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("alice:se:cret:198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("198.51.100.11:1080:alice:secret", &["198.51.100.11:1080"]),
+        ("198.51.100.11:01080:alice:secret", &["198.51.100.11:1080"]),
+        ("'198.51.100.11:1080:alice:secret'", &["198.51.100.11:1080"]),
+        (
+            "\"alice:secret@198.51.100.11:1080\"",
+            &["198.51.100.11:1080"],
+        ),
+        (
+            "\"[2001:0db8::1]:10808:alice:secret\"",
+            &["[2001:db8::1]:10808"],
+        ),
+        // `host:port:user:pass` wins when both ends fit, as in the importer.
+        ("198.51.100.11:1080:relay:9999", &["198.51.100.11:1080"]),
+        ("alice:1234:198.51.100.11:1080", &["alice:1234"]),
+        // Not importable: stays a keyword.
+        (
+            "[2001:db8::1]:0:alice:secret",
+            &["[2001:db8::1]:0:alice:secret"],
+        ),
+        (
+            "alice:secret@198.51.100.11:65536",
+            &["alice:secret@198.51.100.11:65536"],
+        ),
+        (
+            "alice:secret:198.51.100.11:0",
+            &["alice:secret:198.51.100.11:0"],
+        ),
+        ("alice:secret@2001:db8::1", &["alice:secret@2001:db8::1"]),
+        (
+            "alice:secret@198.51.100.256",
+            &["alice:secret@198.51.100.256"],
+        ),
+        (
+            "alice:secret:[2001:db8::1]:10808",
+            &["alice:secret:[2001:db8::1]:10808"],
+        ),
+        (
+            "2001:db8:1:2:3:4:5:cafe:1080",
+            &["2001:db8:1:2:3:4:5:cafe:1080"],
+        ),
+        ("2001:db8:cafe:1234", &["2001:db8:cafe:1234"]),
+        ("jp:01", &["jp:01"]),
+        ("jp:01:a:b", &["jp:01:a:b"]),
+        ("[jp] tokyo", &["[jp] tokyo"]),
+        ("ops@tokyo", &["ops@tokyo"]),
+        ("tom@example.com", &["tom@example.com"]),
+        // No address left: the input itself, never an empty term that matches every row.
+        ("alice:secret@", &["alice:secret@"]),
+        ("socks5://", &["socks5://"]),
+        ("socks5://alice:secret@", &["socks5://alice:secret@"]),
+        ("ftp:///a@proxy.example:80", &["ftp:///a@proxy.example:80"]),
+        ("\"\"", &["\"\""]),
+        ("  ", &[]),
+    ];
+    for (query, terms) in cases {
+        assert_eq!(normalize_proxy_query_terms(query), *terms, "{query}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_list_search_finds_the_pasted_proxy() {
+    let mut snap = Map::new();
+    snap.insert(
+        "proxies".into(),
+        json!([
+            { "id": "px-1", "host": "198.51.100.11", "port": 1080, "label": "tom@example.com" },
+            { "id": "px-2", "host": "2001:db8::1", "port": 10808, "label": "Osaka" },
+            { "id": "px-3", "host": "203.0.113.33", "port": 3128, "label": "bob@example.com" }
+        ]),
+    );
+    let ids = |key: &str, query: &str| {
+        let search = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(key, query)
+            .finish();
+        let mut out = snap.clone();
+        shape_proxy_list(&mut out, "admin", &format!("?{search}"));
+        let rows = out["proxies"].as_array().unwrap();
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // Same cases as the `search %s finds %s` table in `proxy-sort.test.ts` (web).
+    let cases: &[(&str, Option<&str>)] = &[
+        ("2001:0db8::1", Some("px-2")),
+        ("[2001:db8::1]", Some("px-2")),
+        ("[2001:0db8::1]", Some("px-2")),
+        ("[2001:db8::1]:10808", Some("px-2")),
+        ("[2001:db8::1]:1080", None),
+        ("[2001:db8::1]:9999", None),
+        ("[2001:0db8::1]:1080", None),
+        ("socks5://alice:secret@[2001:0db8::1]:10808", Some("px-2")),
+        ("socks5://alice:secret@[2001:0db8::1]:9999", None),
+        ("[2001:0db8::1]:10808:alice:secret", Some("px-2")),
+        ("[2001:0db8::1]:1080:alice:secret", None),
+        ("alice:secret@[2001:0db8::1]:10808", Some("px-2")),
+        ("alice:secret@[2001:0db8::1]:9999", None),
+        ("alice:secret@198.51.100.11:1080", Some("px-1")),
+        ("alice:secret@198.51.100.11:9999", None),
+        ("alice:secret:198.51.100.11:1080", Some("px-1")),
+        ("alice:secret:198.51.100.11:9999", None),
+        ("'198.51.100.11:1080:alice:secret'", Some("px-1")),
+        ("\"alice:secret@198.51.100.11:1080\"", Some("px-1")),
+        ("alice:secret@", None),
+        ("socks5://", None),
+        ("ftp:///a@proxy.example:80", None),
+        ("tom@example.com", Some("px-1")),
+        ("bob@example.com", Some("px-3")),
+    ];
+    for (query, id) in cases {
+        let found: Vec<&str> = id.iter().copied().collect();
+        assert_eq!(ids("q", query), found, "q={query}");
+        // `ip` does not search names.
+        if !query.ends_with("@example.com") {
+            assert_eq!(ids("ip", query), found, "ip={query}");
+        }
     }
 }
 
