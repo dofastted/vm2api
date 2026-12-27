@@ -2259,6 +2259,43 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
 }
 
 #[test]
+fn web_fetch_chunks_require_an_exact_prefix_under_claude_code_only() {
+    let fixture = official_cc_compatibility_fixture();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let headers = build_headers_with_ua(
+        "claude-cli/2.1.358 (external, cli, agent-sdk/0.3.346)",
+        session,
+        false,
+    );
+    let routing = json!({"compatibility": {"claude_code_only": true}});
+    let device = "a".repeat(64);
+    for case in fixture["webFetchPrefixes"].as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let valid = case["valid"].as_bool().unwrap();
+        let fp3 = compute_fingerprint_from_text_utf16(text, "2.1.358");
+        let body = json!({
+            "model": "claude-haiku-5-5",
+            "metadata": {"user_id": format!("user_{device}_account__session_{session}")},
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version=2.1.358.{fp3}; cc_entrypoint=cli;")},
+                {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}
+            ],
+            "tools": [],
+            "messages": [{"role": "user", "content": text}]
+        });
+        assert_eq!(is_official_auxiliary_request(&body, None), valid, "{text:?}");
+        let req = parse_anthropic_inbound(body.to_string().into()).unwrap();
+        match evaluate_inbound_gates(&headers, &req, &routing, false) {
+            InboundGateOutcome::Allowed { verdict, .. } if valid => {
+                assert_eq!(verdict.tier, OfficialCcTier::OfficialAuxiliary);
+            }
+            InboundGateOutcome::ClaudeCodeOnlyRejected { .. } if !valid => {}
+            other => panic!("unexpected WebFetch verdict for {text:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
     let routing_fixed = json!({
         "compatibility": {
