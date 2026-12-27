@@ -615,13 +615,21 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     )
 
     const call = vi.mocked(api)
-    // The list changed elsewhere since the page loaded: px-new must survive.
-    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-v6', 'px-new'] })
+    call.mockClear()
     await changeDegradedPool({ add: ['px-a'], remove: ['px-v6'] })
-    expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/config', {
-      method: 'PUT',
-      body: JSON.stringify({ degraded_pool_ids: ['px-new', 'px-a'] }),
-    })
+    // Only the change is sent, so a node someone else just added survives.
+    expect(call.mock.calls).toEqual([
+      [
+        '/api/panel/proxies/config',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            degraded_pool_add: ['px-a'],
+            degraded_pool_remove: ['px-v6'],
+          }),
+        },
+      ],
+    ])
     await importToDegradedPool('[2001:db8::2]:1080', 'socks5')
     expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/import', {
       method: 'POST',
