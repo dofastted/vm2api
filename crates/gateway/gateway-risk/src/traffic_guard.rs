@@ -1195,15 +1195,43 @@ fn extract_system_harness_seed(inbound_json: &serde_json::Value) -> String {
     seed
 }
 
-/// Derive a fine-grained cluster key identifying a specific repeating high-risk session or
-/// prompt template on a shared API key (without using Device ID):
-/// - If `principal.session_id` is present: `sess:<sha256_16(session_id)>`.
-/// - Otherwise: `tpl:<system_harness_hash16>:<normalized_user_template_prefix_hash16>`.
+/// Derive a fine-grained cluster key identifying a specific repeating high-risk prompt template
+/// or pipeline on a shared API key (without using Device ID):
+/// - Always prefers `tpl:<system_harness_hash16>:<normalized_user_template_prefix_hash16>` when
+///   either a system/tool harness seed or normalized user template prefix is available, because
+///   live `kin-gateway` always populates `PreDispatchInput.session_id` (via derived first-turn
+///   hash or fresh UUID) — keying by template ensures repeating batch tasks (`challenge_01`..`50`),
+///   stateless bots, rotating-session bots, and multi-turn loops map to one cluster while
+///   unrelated users and normal traffic on the same shared API key remain 100% isolated.
+/// - Falls back to `sess:<sha256_16(session_id)>` only when both system harness and user text
+///   are empty, or `"empty"` if neither is available.
 pub fn derive_high_risk_cluster_key(
     principal: &RiskPrincipal,
     inbound_json: Option<&serde_json::Value>,
     fallback_scan_text: &str,
 ) -> String {
+    let sys_seed = inbound_json
+        .map(extract_system_harness_seed)
+        .filter(|s| !s.is_empty());
+
+    let user_raw = inbound_json
+        .and_then(crate::minhash::extract_cleaned_refusal_user_text)
+        .unwrap_or_else(|| crate::minhash::clean_refusal_ask(fallback_scan_text));
+    let user_tpl = normalize_cluster_template(&user_raw, 160);
+
+    if sys_seed.is_some() || !user_tpl.is_empty() {
+        let sys_hash = sys_seed
+            .as_deref()
+            .map(short_sha256_hex_16)
+            .unwrap_or_else(|| "nosys".to_owned());
+        let usr_hash = if user_tpl.is_empty() {
+            "nouser".to_owned()
+        } else {
+            short_sha256_hex_16(&user_tpl)
+        };
+        return format!("tpl:{sys_hash}:{usr_hash}");
+    }
+
     if let Some(sid) = principal
         .session_id
         .as_deref()
@@ -1213,23 +1241,7 @@ pub fn derive_high_risk_cluster_key(
         return format!("sess:{}", short_sha256_hex_16(sid));
     }
 
-    let sys_hash = inbound_json
-        .map(extract_system_harness_seed)
-        .filter(|s| !s.is_empty())
-        .map(|s| short_sha256_hex_16(&s))
-        .unwrap_or_else(|| "nosys".to_owned());
-
-    let user_raw = inbound_json
-        .and_then(crate::minhash::extract_cleaned_refusal_user_text)
-        .unwrap_or_else(|| crate::minhash::clean_refusal_ask(fallback_scan_text));
-    let user_tpl = normalize_cluster_template(&user_raw, 160);
-    let usr_hash = if user_tpl.is_empty() {
-        "nouser".to_owned()
-    } else {
-        short_sha256_hex_16(&user_tpl)
-    };
-
-    format!("tpl:{sys_hash}:{usr_hash}")
+    "empty".to_owned()
 }
 
 fn high_risk_rpm_subject_key(
@@ -1948,13 +1960,15 @@ mod tests {
         assert!(policy.is_high_risk_rpm_active());
         assert_eq!(policy.high_risk_max_rpm, 3);
 
-        // 2. Stateless repeating pipeline template across rotating/missing Device IDs shares ONE cluster key.
+        // 2. Repeating pipeline template across rotating/distinct session_ids (mirroring live
+        //    `kin-gateway`'s always-present `effective_pre_session_id`) AND rotating/missing
+        //    Device IDs still shares ONE `tpl:` cluster key.
         let mut p_none = test_principal("", "ak-shared-relay");
-        p_none.session_id = None;
+        p_none.session_id = Some(CompactString::const_new("derived-sess-01"));
         let mut p_dev1 = test_principal("dev-rot-1", "ak-shared-relay");
-        p_dev1.session_id = None;
+        p_dev1.session_id = Some(CompactString::const_new("derived-sess-02"));
         let mut p_dev2 = test_principal("dev-rot-2", "ak-shared-relay");
-        p_dev2.session_id = None;
+        p_dev2.session_id = Some(CompactString::const_new("uuid-sess-03"));
         let mut p_dev3 = test_principal("dev-rot-3", "ak-shared-relay");
         p_dev3.session_id = None;
 
@@ -1970,7 +1984,7 @@ mod tests {
         let c2 = derive_high_risk_cluster_key(&p_dev1, Some(&bot_body_2), "");
         assert_eq!(
             c1, c2,
-            "same pipeline template with varying numeric/hex IDs must hash to the same cluster"
+            "same pipeline template with varying session_id / numeric / hex IDs must hash to the same cluster"
         );
         assert!(c1.starts_with("tpl:"));
 
@@ -1997,25 +2011,28 @@ mod tests {
         assert_eq!(rej.retry_after_sec, Some(30));
         assert!(rej.message.contains("请 30 秒后重试"));
 
-        // 3. Another user on the SAME shared API key with a different template or session is NEVER throttled!
+        // 3. Another user on the SAME shared API key with a different template (even with a
+        //    session_id) gets a distinct `tpl:` cluster and is NEVER throttled; `sess:` fallback
+        //    is used only when both system harness and user text are empty.
         let other_user_body = serde_json::json!({
             "messages": [{ "role": "user", "content": "Help audit this legacy ELF binary from IDA Pro; write solve.py to verify checksum." }]
         });
-        let other_cluster = derive_high_risk_cluster_key(&p_none, Some(&other_user_body), "");
+        let mut p_user_b = test_principal("", "ak-shared-relay");
+        p_user_b.session_id = Some(CompactString::const_new("sess-user-b"));
+        let other_cluster = derive_high_risk_cluster_key(&p_user_b, Some(&other_user_body), "");
+        assert!(other_cluster.starts_with("tpl:"));
         assert_ne!(other_cluster, c1);
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_none, "re_ctf_bench", &other_cluster, &policy, 40_000)
+                .check_high_risk_rpm_at(&p_user_b, "re_ctf_bench", &other_cluster, &policy, 40_000)
                 .is_ok()
         );
 
-        let mut p_sess = test_principal("", "ak-shared-relay");
-        p_sess.session_id = Some(CompactString::const_new("sess-user-b"));
-        let sess_cluster = derive_high_risk_cluster_key(&p_sess, Some(&bot_body_1), "");
-        assert!(sess_cluster.starts_with("sess:"));
+        let empty_sess = derive_high_risk_cluster_key(&p_user_b, None, "");
+        assert!(empty_sess.starts_with("sess:"));
         assert!(
             guard
-                .check_high_risk_rpm_at(&p_sess, "re_ctf_bench", &sess_cluster, &policy, 40_000)
+                .check_high_risk_rpm_at(&p_user_b, "re_ctf_bench", &empty_sess, &policy, 40_000)
                 .is_ok()
         );
 
