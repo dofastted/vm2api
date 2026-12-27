@@ -1,0 +1,137 @@
+# 只跑压测，不合并。对比 #5325 前后的结算写盘次数、耗时和对账结果。
+name: settlement-loadtest
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'loadtest/**'
+      - '.github/workflows/settlement-loadtest.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: settlement-loadtest-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BEFORE: '278febbe7c5c666542f8d746705b3bf5e5ab41a6'
+  CHANGE: '8a0b0ac3382e2e99c3293aebae7c9fcaa5ab6544'
+  # 短版：ROUNDS=1 SECS=5 VERIFY=20。完整版：ROUNDS=3 SECS=30 VERIFY=0。
+  ROUNDS: '1'
+  SECS: '5'
+  VERIFY: '20'
+  DRAIN_SECS: '120'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 准备两份源码
+        run: |
+          git fetch --no-tags origin refs/pull/5325/head
+          git worktree add --detach ../before "$BEFORE"
+          git worktree add --detach ../after "$BEFORE"
+          git -C ../after -c user.name=ci -c user.email=ci@localhost merge --no-edit "$CHANGE"
+          # 两份源码只能差这个 PR 改的文件
+          git diff --name-only "$(git merge-base "$BEFORE" "$CHANGE")" "$CHANGE" | sort >pr.txt
+          git -C ../after diff --name-only "$BEFORE" HEAD | sort >diff.txt
+          cat diff.txt
+          diff pr.txt diff.txt
+          test "$(wc -l <diff.txt)" -eq 7
+          for side in before after; do
+            mkdir -p "../$side/crates/gateway/gateway-store/examples"
+            cp loadtest/settlement_load.rs "../$side/crates/gateway/gateway-store/examples/"
+          done
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: 用仓库自己的 Cargo.lock 编译
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          mkdir -p kit/bin kit/src
+          for side in before after; do
+            (cd "../$side" && cargo build --release --locked -p gateway-store --example settlement_load)
+            cp "$CARGO_TARGET_DIR/release/examples/settlement_load" "kit/bin/$side"
+          done
+          # 确认没有拿错程序：这句话只有改后的代码里有
+          grep -q 'settlement backlog full' kit/bin/after
+          ! grep -q 'settlement backlog full' kit/bin/before
+          git archive "$BEFORE" migrations docker-compose.yml | tar -x -C kit/src
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kit
+          path: kit
+          if-no-files-found: error
+          retention-days: 7
+
+  load:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: uniform, rates: '100' }
+          - { scenario: uniform, rates: '1000' }
+          - { scenario: uniform, rates: '10000' }
+          - { scenario: hot, rates: '1000' }
+          - { scenario: hot, rates: '10000' }
+          - { scenario: bad, rates: '1000' }
+          - { scenario: flow, rates: '100' }
+          - { scenario: flow, rates: '1000' }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: kit
+          path: kit
+      - name: 压测
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          RATES: ${{ matrix.rates }}
+          SRC: ${{ github.workspace }}/kit/src
+          BIN: ${{ github.workspace }}/kit/bin
+          OUT: ${{ github.workspace }}/out
+        run: |
+          chmod +x kit/bin/*
+          loadtest/run.sh "$SCENARIO" "$RATES"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-${{ matrix.scenario }}-${{ matrix.rates }}
+          path: out
+          retention-days: 90
+
+  report:
+    needs: load
+    if: ${{ !cancelled() && needs.load.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: result-*
+          path: results
+      - name: 对比表
+        run: |
+          python3 loadtest/summary.py results >summary.md
+          cat summary.md
+          cat summary.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: summary
+          path: summary.md
+          retention-days: 90
