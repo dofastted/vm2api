@@ -3151,6 +3151,31 @@ async fn backlog_of_one_refused_key_stops_only_that_key() {
     pg.cleanup().await;
 }
 
+#[test]
+fn refresh_passes_over_no_key_while_others_stay_busy() {
+    let mut refresh = billing::Refresh::default();
+    let queue = |refresh: &mut billing::Refresh, count: usize| {
+        for i in 0..count {
+            let (op, mut delta) = operation("op");
+            delta.key_id = format!("b{i:03}");
+            let queued = refresh.pending.entry(delta.key_id.clone()).or_default();
+            queued.push((op, delta));
+        }
+    };
+    queue(&mut refresh, 40);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (keys, _) = refresh.next_keys().unwrap();
+        seen.extend(keys);
+        queue(&mut refresh, 20);
+    }
+    assert_eq!(seen.len(), 40);
+    // What came in meanwhile is not lost.
+    assert_eq!(refresh.next_keys().unwrap().1.len(), 16 * 3);
+    assert_eq!(refresh.next_keys().unwrap().1.len(), 4 * 3);
+    assert!(refresh.next_keys().is_none());
+}
+
 #[tokio::test]
 async fn full_settlement_backlog_refuses_new_requests_but_keeps_finished_ones() {
     let Some(pg) = fixture().await else { return };

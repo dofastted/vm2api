@@ -158,9 +158,21 @@ pub(super) struct Settlements {
 }
 
 #[derive(Default)]
-struct Refresh {
-    pending: OpsByKey,
+pub(super) struct Refresh {
+    /// The pass under way. A key queued meanwhile waits for the next pass, or
+    /// busy keys at the front would keep the others from ever being refreshed.
+    pass: OpsByKey,
+    pub(super) pending: OpsByKey,
     running: bool,
+}
+
+impl Refresh {
+    pub(super) fn next_keys(&mut self) -> Option<(Vec<String>, BillingOps)> {
+        if self.pass.is_empty() {
+            self.pass = std::mem::take(&mut self.pending);
+        }
+        next_refresh(&mut self.pass)
+    }
 }
 
 /// Where every operation of a claimed batch went. `done` left the queue: it is
@@ -1669,7 +1681,7 @@ impl GatewayAuthStore {
             loop {
                 let next = {
                     let mut refresh = store.settlements.refresh.lock();
-                    let next = next_refresh(&mut refresh.pending);
+                    let next = refresh.next_keys();
                     refresh.running = next.is_some();
                     next
                 };
