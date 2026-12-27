@@ -322,8 +322,8 @@ impl IndexedSnapshot {
 
     /// Nodes belonging to an enabled custom pool with `exclusive_members == true` must not be
     /// poached by unbound requests scheduling through built-in `__virtual_*` pools.
-    /// Admin diagnostic probes, explicit `pin_node_key` probes, and strict tenant/resource-pinned
-    /// self-test keys remain allowed to address their pinned node directly.
+    /// Only explicit routing through that custom pool, admin diagnostic probes, and explicit
+    /// `pin_node_key` probes may address those nodes.
     #[inline]
     pub fn excluded_from_virtual_by_exclusive_pool(
         &self,
@@ -334,7 +334,6 @@ impl IndexedSnapshot {
         if !Self::is_builtin_virtual_pool_id(pool_id)
             || req.is_admin_diagnostic
             || req.pin_node_key.as_ref() == Some(node_key)
-            || req.api_key_scope.strict_tenant_only
         {
             return None;
         }
