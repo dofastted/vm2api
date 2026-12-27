@@ -109,6 +109,76 @@ pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     Some((identity, version))
 }
 
+/// The healthy non-local rows a degraded slot may be switched to. A non-empty `degraded_pool_ids`
+/// limits them to that list, with no fallback to the rest of the pool.
+fn switch_candidates(
+    rows: &[JsObject],
+    config: &JsObject,
+    running_by_proxy: &HashMap<String, u32>,
+) -> Vec<ProxyCandidate> {
+    let ipv6_enabled = config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
+    let bind_limit =
+        vm2_panel::handlers::proxy_view::clamp_bind_limit(config.get("bind_limit"), 5.0).max(0.0)
+            as u32;
+    let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(config);
+    let mut out = Vec::new();
+    for row in rows {
+        let row_val = JsValue::Object(row.clone());
+        if vm2_slot::naming::is_local_egress_proxy(Some(&row_val)) {
+            continue;
+        }
+        let enabled = row.get("enabled").is_some_and(JsValue::truthy);
+        let status = row.get("status").and_then(JsValue::as_str).unwrap_or("");
+        if !enabled || status != "ok" {
+            continue;
+        }
+        if vm2_slot::socks::proxy_blocked_reason(Some(&row_val), ipv6_enabled).is_some() {
+            continue;
+        }
+        let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
+        let host = row
+            .get("host")
+            .map(JsValue::to_js_string)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if id.is_empty() || host.is_empty() || host.eq_ignore_ascii_case("local") {
+            continue;
+        }
+        if !dedicated.is_empty() && !dedicated.contains(&id) {
+            continue;
+        }
+        let port = row.get("port").and_then(JsValue::as_f64).unwrap_or(0.0) as u16;
+        let label = row
+            .get("label")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let geo_country_code = row
+            .get("geo")
+            .and_then(|g| g.get("country_code"))
+            .or_else(|| row.get("geo_country_code"))
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len() as u32;
+        let running_vms = running_by_proxy.get(&id).copied().unwrap_or(0);
+        out.push(ProxyCandidate {
+            id,
+            host,
+            port,
+            label,
+            geo_country_code,
+            running_vms,
+            bound_count,
+            bind_limit,
+        });
+    }
+    out.sort_by(|a, b| (a.running_vms, a.host.as_str()).cmp(&(b.running_vms, b.host.as_str())));
+    out
+}
+
 impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
     fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>> {
         Box::pin(async move {
@@ -216,67 +286,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             }
 
             let ctl = self.slots.proxies.ctl.lock().await;
-            let ipv6_enabled = ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-            let bind_limit = vm2_panel::handlers::proxy_view::clamp_bind_limit(
-                ctl.pool.config.get("bind_limit"),
-                5.0,
-            )
-            .max(0.0) as u32;
-            let mut out = Vec::new();
-            for row in ctl.pool.rows() {
-                let row_val = JsValue::Object(row.clone());
-                if vm2_slot::naming::is_local_egress_proxy(Some(&row_val)) {
-                    continue;
-                }
-                let enabled = row.get("enabled").is_some_and(JsValue::truthy);
-                let status = row.get("status").and_then(JsValue::as_str).unwrap_or("");
-                if !enabled || status != "ok" {
-                    continue;
-                }
-                if vm2_slot::socks::proxy_blocked_reason(Some(&row_val), ipv6_enabled).is_some() {
-                    continue;
-                }
-                let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
-                let host = row
-                    .get("host")
-                    .map(JsValue::to_js_string)
-                    .map(|s| s.trim().to_owned())
-                    .unwrap_or_default();
-                if id.is_empty() || host.is_empty() || host.eq_ignore_ascii_case("local") {
-                    continue;
-                }
-                let port = row.get("port").and_then(JsValue::as_f64).unwrap_or(0.0) as u16;
-                let label = row
-                    .get("label")
-                    .filter(|v| v.truthy())
-                    .map(JsValue::to_js_string)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let geo_country_code = row
-                    .get("geo")
-                    .and_then(|g| g.get("country_code"))
-                    .or_else(|| row.get("geo_country_code"))
-                    .filter(|v| v.truthy())
-                    .map(JsValue::to_js_string)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len() as u32;
-                let running_vms = running_by_proxy.get(&id).copied().unwrap_or(0);
-                out.push(ProxyCandidate {
-                    id,
-                    host,
-                    port,
-                    label,
-                    geo_country_code,
-                    running_vms,
-                    bound_count,
-                    bind_limit,
-                });
-            }
-            out.sort_by(|a, b| {
-                (a.running_vms, a.host.as_str()).cmp(&(b.running_vms, b.host.as_str()))
-            });
-            out
+            switch_candidates(ctl.pool.rows(), &ctl.pool.config, &running_by_proxy)
         })
     }
 
@@ -1642,6 +1652,53 @@ mod slot_identity_tests {
         siwc["codex"]["siwc"] = json!({"subject": "user-1"});
         assert!(!is_audio_probe_slot(&siwc));
         assert!(!is_audio_probe_slot(&json!({"id": "vm-01"})));
+    }
+
+    #[test]
+    fn switch_candidates_stay_inside_the_dedicated_pool() {
+        let row = |id: &str, host: &str, status: &str| {
+            JsObject::new()
+                .with("id", id)
+                .with("scheme", "socks5")
+                .with("host", host)
+                .with("port", 1080.0)
+                .with("enabled", true)
+                .with("status", status)
+        };
+        let rows = [
+            row("px-local", "local", "ok"),
+            row("px-a", "192.0.2.1", "ok"),
+            row("px-b", "192.0.2.2", "ok"),
+            row("px-new", "192.0.2.3", "unknown"),
+        ];
+        let ids = |list: &[&str]| {
+            let list = list.iter().map(|id| JsValue::from(*id)).collect();
+            let config = JsObject::new().with("degraded_pool_ids", JsValue::Array(list));
+            switch_candidates(&rows, &config, &HashMap::new())
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+        let whole: Vec<String> = switch_candidates(&rows, &JsObject::new(), &HashMap::new())
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(whole, ["px-a", "px-b"]);
+        assert_eq!(ids(&[]), whole);
+        assert_eq!(ids(&["px-b", "px-new"]), ["px-b"]);
+        // Unprobed or deleted: nothing to switch to, and no fallback to the whole pool.
+        assert!(ids(&["px-new"]).is_empty());
+        assert!(ids(&["px-deleted"]).is_empty());
+
+        // A listed IPv6 row is a candidate only while the pool allows IPv6.
+        let rows = [row("px-v6", "2001:db8::1", "ok")];
+        for ipv6 in [false, true] {
+            let config = JsObject::new()
+                .with("degraded_pool_ids", vec![JsValue::from("px-v6")])
+                .with("ipv6_enabled", ipv6);
+            let found = switch_candidates(&rows, &config, &HashMap::new());
+            assert_eq!(found.len(), usize::from(ipv6));
+        }
     }
 
     #[test]

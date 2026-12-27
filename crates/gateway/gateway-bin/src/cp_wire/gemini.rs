@@ -182,6 +182,10 @@ impl ProxyPoolView for PoolCopy {
         ))
     }
 
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        Some(vm2_slot::proxy_pool::degraded_pool_ids_of(&self.src.config))
+    }
+
     fn label_of(&self, id: &str) -> Option<Option<String>> {
         Some(self.row(id).and_then(|r| {
             r.get("label")
@@ -327,6 +331,11 @@ impl ProxyPoolView for ServiceProxyView {
             &v,
             vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
         ))
+    }
+
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        let ctl = self.ctl()?;
+        Some(vm2_slot::proxy_pool::degraded_pool_ids_of(&ctl.pool.config))
     }
 
     fn snapshot(
@@ -2802,6 +2811,63 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["error"]["code"], "proxy_forbidden");
         assert!(host.created_payloads.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_auto_allocation_skips_the_degraded_pool() {
+        let row = |id: &str, host: &str| {
+            make_proxy_row(
+                id,
+                "socks5",
+                host,
+                1080.0,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                &[],
+            )
+        };
+        let (svc, _persist) =
+            make_proxy_service(vec![row("px-a", "192.0.2.1"), row("px-b", "192.0.2.2")]);
+        let host = Arc::new(FakeGeminiHost {
+            env: None,
+            credential: None,
+            fail_create: false,
+            created_payloads: parking_lot::Mutex::new(Vec::new()),
+        });
+        let panel = make_gemini_panel(Arc::clone(&svc), Arc::clone(&host));
+        let auth = admin_auth();
+        let mut pkg = sample_oauth_package(Value::Null);
+        pkg.as_object_mut().unwrap().remove("proxy");
+        let body = json!({ "package": pkg, "auto_allocate_proxy": true });
+        for (listed, picked) in [(vec!["px-a", "px-b"], None), (vec!["px-a"], Some("px-b"))] {
+            let ids: Vec<JsValue> = listed.into_iter().map(JsValue::from).collect();
+            svc.ctl
+                .lock()
+                .await
+                .pool
+                .update_config(&JsObject::new().with("degraded_pool_ids", ids))
+                .unwrap();
+            let (status, answer) = resp_json(
+                vm2_gemini_admin::axum_routes::dispatch_buffered(
+                    &panel,
+                    &panel_meta("POST", "/api/panel/gemini/package"),
+                    Some(&auth),
+                    "POST",
+                    "/api/panel/gemini/package",
+                    serde_json::to_vec(&body).unwrap(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status.is_success(), picked.is_some(), "{answer}");
+            let created = host.created_payloads.lock();
+            let used = created.first().and_then(|p| p["proxy_id"].as_str());
+            assert_eq!(used, picked);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
