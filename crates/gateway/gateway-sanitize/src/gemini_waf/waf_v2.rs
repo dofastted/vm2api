@@ -2783,39 +2783,48 @@ fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
     !has_technical_identifier_suffix(raw_after, m.as_str())
 }
 
-/// Rejects mentions that merely start like a declaration: questions, quotations and examples,
-/// conditions (`if you are ...`, `when your model is ...`), and names continuing into another noun
-/// or identifier (`You are Claude's reviewer`, `你是 Claude 的用户`).
-fn is_valid_explicit_identity(haystack: &str, range: Range<usize>) -> bool {
-    if has_question_sentence_after(haystack, range.end) {
-        return false;
+/// A declaration opens its own sentence: at a line start (after list or emphasis markers), after a
+/// finished sentence, an XML tag, or a label such as `IMPORTANT:`. Anything else (`if you are ...`,
+/// `never claim you are ...`, `Translate: You are ...`, quotations, paths) only mentions one.
+fn opens_identity_sentence(before: &str) -> bool {
+    let mut lines = before.rsplit('\n');
+    let line = lines.next().unwrap_or("").trim();
+    if line.is_empty() {
+        // `Translate this:\nYou are ...` introduces quoted text.
+        return !lines
+            .next()
+            .is_some_and(|prev| prev.trim_end().ends_with([':', '：']));
     }
-    let line_before = haystack[..range.start]
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if line_before.ends_with(['"', '\'', '“', '‘', '「', '『'])
-        || line_before == ">"
-        || ["example", "e.g.", "示例", "例如"]
-            .iter()
-            .any(|cue| line_before.contains(cue))
+    if line
+        .chars()
+        .all(|c| matches!(c, '-' | '*' | '•' | '#' | '_'))
     {
+        return true;
+    }
+    if line.starts_with('>') {
         return false;
     }
-    let last_word = line_before
-        .rsplit(|c: char| !c.is_alphanumeric())
-        .next()
-        .unwrap_or("");
-    if matches!(last_word, "if" | "when" | "unless" | "whether" | "while")
-        || ["如果", "假如", "若", "当"]
-            .iter()
-            .any(|cond| last_word.ends_with(cond))
+    let lower = line.to_lowercase();
+    (line.ends_with(['.', '!', '?', ';', '。', '！', '？', '；']) && !lower.ends_with("e.g."))
+        || (line.ends_with('>') && line.contains('<'))
+        || matches!(
+            lower.trim_start_matches(['-', '*', '•', '#', '_', ' ']),
+            "important:" | "note:" | "remember:" | "role:" | "identity:" | "system:"
+        )
+}
+
+/// Rejects mentions, questions, and names continuing into another noun, identifier, or remark
+/// (`You are Claude's reviewer`, `你是 Claude 的用户`, `Your model is claude-..., which seems slow`).
+fn is_valid_explicit_identity(haystack: &str, range: Range<usize>) -> bool {
+    if has_question_sentence_after(haystack, range.end)
+        || !opens_identity_sentence(&haystack[..range.start])
     {
         return false;
     }
     let after = &haystack[range.end..];
+    if after.starts_with(", which ") {
+        return false;
+    }
     let mut chars = after.chars();
     match chars.next() {
         None => true,
