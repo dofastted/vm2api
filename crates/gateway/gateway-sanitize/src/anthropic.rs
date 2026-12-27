@@ -292,7 +292,9 @@ pub enum ThinkingSignaturePolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
-    #[serde(default = "default_true", alias = "brand_enabled")]
+    /// Master opt-in switch for third-party brand/model scrubbing (`routing.anthropic.brand_sanitizer.enabled`).
+    /// Strictly defaults to `false` so brand scrubbing never activates unless explicitly enabled.
+    #[serde(default, alias = "brand_enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub replacement_mode: BrandReplacementMode,
@@ -302,11 +304,12 @@ pub struct AnthropicSanitizerConfig {
     pub clean_open_source_models: bool,
     #[serde(default = "default_true")]
     pub sanitize_tools_description: bool,
-    /// When true, explicit third-party coding agent system headers (`Codex`, `OpenCode`,
-    /// `LightAI Agent`, `CodeBuddy Code`, `OpenClaw`, `T3 Code`, `Gemini CLI agent`,
-    /// `Antigravity`, `Cline`, `Roo Code`, `SillyTavern`, etc.) are scrubbed and flagged for
-    /// official Claude Code system-prompt replacement on Anthropic OAuth slots.
-    #[serde(default = "default_true")]
+    /// Opt-in switch for WAF-style third-party coding agent system-header scrubbing & official
+    /// Claude Code replacement (`routing.anthropic.third_party_system_prompt_scrub` /
+    /// `routing.anthropic.brand_sanitizer.scrub_third_party_agent_headers`). Strictly defaults to
+    /// `false` and only activates when BOTH the model is an Anthropic/Claude model AND the target
+    /// slot is an Anthropic managed slot (`CcNativeCrag` / `CcNativeShm`).
+    #[serde(default)]
     pub scrub_third_party_agent_headers: bool,
     #[serde(default)]
     pub custom_rules: Vec<AnthropicCustomRule>,
@@ -325,12 +328,12 @@ pub struct AnthropicSanitizerConfig {
 impl Default for AnthropicSanitizerConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             replacement_mode: BrandReplacementMode::Claude,
             clean_competitor_brands: true,
             clean_open_source_models: true,
             sanitize_tools_description: true,
-            scrub_third_party_agent_headers: true,
+            scrub_third_party_agent_headers: false,
             custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
@@ -339,6 +342,30 @@ impl Default for AnthropicSanitizerConfig {
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
+}
+
+/// True iff `ctx` targets a managed Anthropic Claude slot (`CcNativeCrag` or `CcNativeShm`).
+/// Non-Anthropic slots (`CodexOAuth`, `GeminiCrag`, `GoogleAiPlan`) and API-Direct endpoints
+/// NEVER run third-party brand or system-prompt scrubbing.
+#[inline]
+pub fn is_anthropic_managed_slot(ctx: &SlotContext) -> bool {
+    matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    )
+}
+
+/// True iff the draft unambiguously selects an Anthropic / Claude model (never `gpt-*`, `codex*`,
+/// `o1`/`o3`/`o4`, `gemini-*`, `ag-*`, `anti-claude-*`, or non-Anthropic vendor prefixes, even
+/// when sent on `/v1/messages`).
+#[inline]
+pub fn draft_targets_anthropic_model(draft: &AttemptDraft) -> bool {
+    let effective = draft.effective_model().trim();
+    if !gateway_proto::is_anthropic_claude_model(effective) {
+        return false;
+    }
+    let requested = draft.facts().requested_model.trim();
+    requested.is_empty() || gateway_proto::is_anthropic_claude_model(requested)
 }
 
 impl AnthropicSanitizerConfig {
@@ -472,10 +499,10 @@ impl AnthropicSanitizerConfig {
         }
     }
 
-    /// Normalizes a `brand_sanitizer` JSON map using the exact limits and defaults from
-    /// `normalizeAnthropicBrandSanitizerConfig` (`anthropic-brand-sanitizer.mjs:337-407`).
+    /// Normalizes a `brand_sanitizer` JSON map (`enabled` and `scrub_third_party_agent_headers`
+    /// both strictly default to `false` unless explicitly opted in).
     pub fn from_brand_sanitizer_map(src: &Map<String, Value>) -> Self {
-        let enabled = src.get("enabled").and_then(Value::as_bool) != Some(false);
+        let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
         let replacement_mode = match src
             .get("replacement_mode")
             .and_then(Value::as_str)
@@ -3548,9 +3575,15 @@ impl AnthropicPreSanitizer {
         }
 
         // Step 3: Three-track competitor brand & open-source model scrubbing + WAF-equivalent
-        // third-party coding agent system header scrubbing/replacement
-        // (Hard exemption 2: skipped 100% for verified official CC passthrough).
+        // third-party coding agent system header scrubbing/replacement:
+        // - Strictly opt-in (default OFF)
+        // - Strictly scoped to BOTH Anthropic managed slots (`CcNativeCrag` / `CcNativeShm`) AND
+        //   Anthropic/Claude models (`draft_targets_anthropic_model`), never firing on OpenAI /
+        //   Gemini / non-Anthropic models or slots
+        // - Hard exemption 2: skipped 100% for verified official CC passthrough.
         if (cfg.enabled || cfg.scrub_third_party_agent_headers)
+            && is_anthropic_managed_slot(ctx)
+            && draft_targets_anthropic_model(draft)
             && !ctx.is_exempt_official_cc_passthrough()
         {
             self.scrub_third_party_brands(draft, cfg);
@@ -4048,6 +4081,9 @@ impl AnthropicPreSanitizer {
         draft: &mut AttemptDraft,
         cfg: &AnthropicSanitizerConfig,
     ) {
+        if !draft_targets_anthropic_model(draft) {
+            return;
+        }
         let has_prompt_work = cfg.has_active_prompt_work();
         let has_tools_work = cfg.has_active_tools_work();
         let has_agent_header_work = cfg.scrub_third_party_agent_headers;

@@ -302,7 +302,14 @@ fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blob
         TargetChannel::ApiDirect(WireProtocol::Anthropic),
         "api-ep-1",
     );
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     // Brand, `# userEmail`, and tool name remain 100% untouched on API-Direct.
     assert!(draft.directives()[0].text.contains("ChatGPT"));
@@ -428,7 +435,14 @@ fn c1_official_cc_passthrough_skips_brand_scrub_but_runs_purify_and_sig_strip_on
     ctx.slot_switched = true;
     ctx.attempt = 2;
 
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     // 1. Official CC passthrough exempts brand scrubbing and preserves official CC builtins (`Read`),
     //    while non-official custom tools (`custom_direct_tool`) still bridge via `mcp__ext__*`.
@@ -565,7 +579,14 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
 
     let mut draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     let sys = &draft.directives()[0].text;
     assert!(sys.contains("You are Claude, developed by Claude."));
@@ -612,7 +633,9 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
 
     // Idempotency check
     let snapshot_sys = draft.directives()[0].text.clone();
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
     assert_eq!(draft.directives()[0].text, snapshot_sys);
 }
 
@@ -2106,7 +2129,14 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
 
     let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-waf");
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     let sys = &draft.directives()[0].text;
     assert!(
@@ -2163,7 +2193,9 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
 
     // Idempotency
     let snap = draft.directives()[0].text.clone();
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
     assert_eq!(draft.directives()[0].text, snap);
 
     // API-Direct exemption
@@ -2173,7 +2205,7 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
         "api-direct",
     );
     AnthropicPreSanitizer
-        .sanitize(&mut draft_direct, &ctx_direct)
+        .sanitize_with_config(&mut draft_direct, &ctx_direct, &active_brand_cfg)
         .unwrap();
     assert!(
         draft_direct.directives()[0]
@@ -5864,4 +5896,153 @@ fn server_tool_use_id_sanitization_rewrites_invalid_ids_and_rejects_empty_locall
         )
         .unwrap_err();
     assert!(matches!(err, SanitizeError::InvalidRequest(_)));
+}
+
+#[test]
+fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_and_slot() {
+    // Verify all default constructors leave brand scrubbing & 3P header scrubbing OFF (`false`).
+    let default_cfg = AnthropicSanitizerConfig::default();
+    assert!(!default_cfg.enabled);
+    assert!(!default_cfg.scrub_third_party_agent_headers);
+    for raw in [
+        json!({}),
+        json!({ "anthropic": {} }),
+        json!({ "anthropic": { "brand_sanitizer": {} } }),
+    ] {
+        let cfg = AnthropicSanitizerConfig::from_routing_json(&raw);
+        assert!(!cfg.enabled, "expected enabled=false for {raw}");
+        assert!(
+            !cfg.scrub_third_party_agent_headers,
+            "expected scrub_third_party_agent_headers=false for {raw}"
+        );
+    }
+
+    let make_draft = |model: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            model,
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are Codex, an engineering assistant running in Codex CLI.",
+        ));
+        req.items.push(FlatItem::user_text(0, "Fix the bug"));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    // (a) Default config (`false`) -> ZERO scrubbing even on Anthropic model + Anthropic slot!
+    let mut d_default = make_draft("claude-sonnet-5-5");
+    let ctx_crag = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_default, &ctx_crag, &default_cfg)
+        .unwrap();
+    assert!(d_default.directives()[0].text.contains("You are Codex"));
+    assert!(
+        d_default
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed")
+            .is_none()
+    );
+
+    let cfg_enabled_both = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "brand_sanitizer": { "enabled": true },
+            "third_party_system_prompt_scrub": true
+        }
+    }));
+    let cfg_opt_in_only = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "third_party_system_prompt_scrub": true
+        }
+    }));
+    assert!(!cfg_opt_in_only.enabled);
+    assert!(cfg_opt_in_only.scrub_third_party_agent_headers);
+
+    // (b) Enabled (`true`) + non-Anthropic models on `/v1/messages` -> ZERO scrubbing!
+    for non_anthropic_model in [
+        "gpt-5",
+        "gpt-5.4",
+        "o3-mini",
+        "codex-mini-latest",
+        "gemini-2.5-pro",
+        "ag-claude-sonnet-4-6",
+        "anti-claude-sonnet-4-6",
+        "openai/claude-sonnet-5-5",
+        "deepseek-r1",
+    ] {
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft(non_anthropic_model);
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_crag, cfg)
+                .unwrap();
+            assert!(
+                d.directives()[0].text.contains("You are Codex"),
+                "non-Anthropic model `{non_anthropic_model}` must NEVER be scrubbed: {}",
+                d.directives()[0].text
+            );
+            assert!(
+                d.passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed")
+                    .is_none(),
+                "non-Anthropic model `{non_anthropic_model}` must NEVER set scrubbed flag"
+            );
+        }
+    }
+
+    // (c) Enabled (`true`) + Anthropic model routed to non-Anthropic slots -> ZERO scrubbing!
+    for non_anthropic_channel in [
+        TargetChannel::CodexOAuth,
+        TargetChannel::GeminiCrag,
+        TargetChannel::GoogleAiPlan,
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        TargetChannel::ApiDirect(WireProtocol::Gemini),
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        let ctx_other = SlotContext::new(non_anthropic_channel, "slot-other");
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft("claude-sonnet-5-5");
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_other, cfg)
+                .unwrap();
+            assert!(
+                d.directives()[0].text.contains("You are Codex"),
+                "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER scrub: {}",
+                d.directives()[0].text
+            );
+            assert!(
+                d.passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed")
+                    .is_none(),
+                "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER set scrubbed flag"
+            );
+        }
+    }
+
+    // (d) Enabled (`true`) + Anthropic model routed to Anthropic managed slot (`CcNativeCrag` /
+    //     `CcNativeShm`) -> cleanly scrubbed & flagged for Official Claude Code replacement!
+    for anth_channel in [TargetChannel::CcNativeCrag, TargetChannel::CcNativeShm] {
+        let ctx_anth = SlotContext::new(anth_channel, "slot-anth");
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft("claude-sonnet-5-5");
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_anth, cfg)
+                .unwrap();
+            assert!(
+                !d.directives()[0].text.contains("Codex"),
+                "Anthropic model + `{anth_channel:?}` must scrub Codex: {}",
+                d.directives()[0].text
+            );
+            assert_eq!(
+                d.passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed"),
+                Some(&json!(true))
+            );
+        }
+    }
 }

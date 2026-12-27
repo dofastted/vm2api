@@ -5843,3 +5843,49 @@ fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_pos
         );
     }
 }
+
+#[test]
+fn is_anthropic_claude_model_accepts_only_anthropic_models() {
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-opus-4-6[1m]",
+        "anthropic/claude-opus-4-6",
+        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "sonnet",
+        "opus-4-6",
+        "haiku-4-5",
+        "fable-5-2",
+        "mythos-1",
+        "auto",
+    ] {
+        assert!(
+            is_anthropic_claude_model(model),
+            "expected Anthropic model `{model}` to match"
+        );
+    }
+    for model in [
+        "",
+        "   ",
+        "gpt-5",
+        "gpt-5.4",
+        "chatgpt-4o-latest",
+        "codex-mini-latest",
+        "o1",
+        "o3-mini",
+        "o4-mini",
+        "gemini-2.5-pro",
+        "ag-claude-sonnet-4-6",
+        "anti-claude-sonnet-4-6",
+        "antigravity-claude-opus-4-6",
+        "openai/claude-sonnet-5-5",
+        "google/claude-opus-4-6",
+        "group/master",
+        "deepseek-r1",
+        "qwen2.5-coder",
+    ] {
+        assert!(
+            !is_anthropic_claude_model(model),
+            "non-Anthropic model `{model}` must be rejected"
+        );
+    }
+}
