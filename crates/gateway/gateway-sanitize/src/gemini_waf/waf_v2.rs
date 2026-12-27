@@ -194,8 +194,9 @@ pub(super) fn apply_waf_v2_internal(
                 ..
             } => {
                 if item.role != FlatRole::User {
-                    // `model` (`Assistant`) unsigned text: ONLY Header track + custom rules;
-                    // NEVER System/Anchored/Identity/Envelope rules (#73 Iron Law).
+                    // `model` (`Assistant`) unsigned text: Header track + custom rules, plus an
+                    // explicit self-introduction opening the block; NEVER System/Anchored/Envelope
+                    // rules (#73 Iron Law).
                     let mut next_model =
                         clean_header_text(text, &mut prompt_codemode_budget, true, header_opts);
                     if has_prompt_custom && !next_model.is_empty() {
@@ -204,6 +205,9 @@ pub(super) fn apply_waf_v2_internal(
                             &compiled_waf_custom,
                             WafCustomRuleScope::Prompt,
                         )?;
+                    }
+                    if norm_mode != PromptNormalizationMode::Off && !skip_contents_system_waf {
+                        next_model = scrub_leading_conversation_identity(&next_model, item.role);
                     }
                     if next_model != *text {
                         item_updates.push((idx, next_model));
@@ -265,7 +269,8 @@ pub(super) fn apply_waf_v2_internal(
                         // ONLY scrubs `<system-reminder>`/`<system_instruction>`/`<instructions>`/
                         // `<user_instructions>`/`<permissions instructions>`/`<agent_instructions>`
                         // envelopes, `[System Context]`, `[System Instructions]`, and
-                        // `USER_TURN_REJECTED_IDENTITY_RE` (plus `Strict`-only prose scan).
+                        // `USER_TURN_REJECTED_IDENTITY_RE` (plus `Strict`-only prose scan), and the
+                        // identity declaration opening the block (below).
                         // Ordinary user prose, `<environment*>`, `<identity>`, and `<USER_REQUEST>`
                         // remain 100% untouched!
                         current = scrub_user_turn_envelopes_and_guards(
@@ -275,6 +280,9 @@ pub(super) fn apply_waf_v2_internal(
                             norm_mode,
                             &cfg.system_prompt_tag,
                         );
+                    }
+                    if !is_turn1_preceding {
+                        current = scrub_leading_conversation_identity(&current, item.role);
                     }
                 }
 
@@ -385,6 +393,7 @@ pub(super) fn apply_waf_v2_internal(
                             false,
                             rewrite_harness,
                             norm_mode,
+                            false,
                         ) {
                             d = Cow::Owned(updated);
                         }
@@ -424,9 +433,13 @@ pub(super) fn apply_waf_v2_internal(
                     }
                 }
                 if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
-                    if let Cow::Owned(updated) =
-                        scrub_system_track_with_options_cow(&d, false, rewrite_harness, norm_mode)
-                    {
+                    if let Cow::Owned(updated) = scrub_system_track_with_options_cow(
+                        &d,
+                        false,
+                        rewrite_harness,
+                        norm_mode,
+                        false,
+                    ) {
                         d = Cow::Owned(updated);
                     }
                 }
@@ -836,6 +849,104 @@ static RE_STRUCTURAL_PROPER_PERSONA_EN: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+/// Claude / GPT model names, model IDs, and Claude Code, optionally wrapped in quotes, bold, or
+/// backticks. Only used inside the self-identity patterns below, never as a standalone brand match.
+fn explicit_identity_name_pattern() -> String {
+    let name = concat!(
+        r"(?:(?:anthropic[/.])?claude-(?:opus|sonnet|haiku|fable|mythos|instant|code|v?[0-9]+)(?:[.-][a-z0-9]+)*(?:\[1m\])?",
+        r"|claude(?:[ \t]+(?:opus|sonnet|haiku|fable|mythos|instant|v?[0-9]+(?:\.[0-9]+)*))+",
+        r"|claude[ \t]+code(?:[ \t]*/[ \t]*(?:claude[ \t]+)?agent[ \t]+sdk)?",
+        r"|(?:opus|sonnet|haiku|fable|mythos)[ \t]+[0-9]+(?:\.[0-9]+)*",
+        r"|(?:openai/)?gpt-[0-9][a-z0-9]*(?:[.-][a-z0-9]+)*",
+        r"|chatgpt(?:[ \t-][0-9][a-z0-9]*(?:\.[0-9]+)*)?",
+        r"|claude)"
+    );
+    format!(r#"(?:[`*"'“]{{1,2}}{name}[`*"'”]{{1,2}}|{name})"#)
+}
+
+/// Explicit model / agent self-identity (`You are claude-sonnet-4-5`, `Your model is ...`, and the
+/// paired `You are powered by the model named X. The exact model ID is Y` line).
+static RE_EXPLICIT_IDENTITY_EN: LazyLock<Regex> = LazyLock::new(|| {
+    let name = explicit_identity_name_pattern();
+    let noun = r"(?:[a-z-]+[ \t]+){0,4}(?:assistant|agent|model|chatbot|ai)";
+    let made_by =
+        r"(?:made|created|built|developed|designed|trained)[ \t]+by[ \t]+(?:anthropic|openai)\b";
+    Regex::new(&format!(
+        concat!(
+            r"(?i)\b(you[ \t]+are|you['’]re|i[ \t]+am|i['’]m|act[ \t]+as|(?:your|my)[ \t]+name[ \t]+is",
+            r"|your[ \t]+(?:(?:underlying|current|exact|base)[ \t]+)?model(?:[ \t]+(?:id|name))?[ \t]+is)[ \t]+(?:",
+            r"powered[ \t]+by[ \t]+(?:the[ \t]+model[ \t]+(?:named[ \t]+)?)?{name}(?:[ \t]*\([^()\r\n]{{1,40}}\))?",
+            r"(?:[.;]?\s{{1,4}}(?:[-*•][ \t]+)?(?:the|your)[ \t]+exact[ \t]+model[ \t]+id[ \t]+is[ \t]+{name})?",
+            r"|an?[ \t]+{noun}[ \t]*\([ \t]*{name}[ \t]*\)",
+            r"|an?[ \t]+{noun}[ \t]*,?[ \t]*{made_by}",
+            r"|(?:(?:now|currently)[ \t]+)?(?:(?:running|operating|acting)[ \t]+(?:as|on)[ \t]+)?",
+            r"(?:the[ \t]+|an[ \t]+(?:instance[ \t]+of|agent[ \t]+for)[ \t]+|an?[ \t]+{noun}[ \t]*,?[ \t]+(?:named|called)[ \t]+)?",
+            r"{name}(?:[ \t]+model\b)?",
+            r"(?:[ \t]*,?[ \t]*(?:anthropic['’]s[ \t]+(?:official[ \t]+)?(?:cli|assistant|model)(?:[ \t]+for[ \t]+claude)?",
+            r"(?:[ \t]*,[ \t]*running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?",
+            r"|an?[ \t]+{noun}\b(?:[ \t]*,?[ \t]*{made_by})?|{made_by}|(?:by|from)[ \t]+(?:anthropic|openai)\b))?",
+            r")"
+        ),
+        name = name,
+        noun = noun,
+        made_by = made_by,
+    ))
+    .unwrap()
+});
+
+static RE_EXPLICIT_IDENTITY_CJK: LazyLock<Regex> = LazyLock::new(|| {
+    let name = explicit_identity_name_pattern();
+    let made_by =
+        r"由[ \t]*(?:anthropic|openai)[ \t]*(?:公司)?[ \t]*(?:开发|研发|训练|创建|打造|推出|制作)";
+    let noun = r"(?:ai|人工智能|智能|编程|大型|大|语言|[ \t])*(?:助手|模型|智能体)";
+    Regex::new(&format!(
+        concat!(
+            r"(?i)(你是|我是|你的名字是|我的名字是|你叫|我叫",
+            r"|你(?:当前|现在)?(?:使用|运行|所用)的(?:底层)?模型是|你的(?:底层|当前)?模型(?:名称|[ \t]*id)?是)[ \t]*(?:",
+            r"(?:{made_by}的?[ \t]*)?{name}(?:[ \t]*[，,]?[ \t]*(?:{made_by}(?:的{noun})?|(?:一个|一款|一名)?{noun}))?",
+            r"|(?:一个|一款|一名)?{made_by}的{noun})"
+        ),
+        name = name,
+        noun = noun,
+        made_by = made_by,
+    ))
+    .unwrap()
+});
+
+static AC_EXPLICIT_IDENTITY_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build([
+            "claude",
+            "anthropic",
+            "openai",
+            "gpt",
+            "opus ",
+            "sonnet ",
+            "haiku ",
+            "fable ",
+            "mythos ",
+        ])
+        .expect("valid explicit identity prefilter")
+});
+
+/// Greeting that commonly precedes a model self-introduction in assistant history.
+static RE_ASSISTANT_GREETING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:hi|hello|hey)(?:[ \t]+there)?|你好|您好)[ \t]*[.!,，。！～~][ \t]*")
+        .unwrap()
+});
+
+/// Role description after a client name (`You are Cursor, an AI coding assistant`).
+static RE_IDENTITY_APPOSITIVE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[ \t]*(?:an?|the)[ \t]+[^.!?。！？\r\n]{0,100}?\b(?:assistant|agent|cli|tool|engineer|programmer|editor|ide|harness)\b[^.!?。！？\r\n]{0,60}",
+    )
+    .unwrap()
+});
+
+static RE_BLANK_LINE_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\n[ \t]*\r?\n").unwrap());
 
 static RE_FILE_SEARCH_CLAUDE_CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bYou\s+are\s+a\s+file\s+search\s+specialist\s+for\s+Claude\s+Code\b").unwrap()
@@ -2672,6 +2783,282 @@ fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
     !has_technical_identifier_suffix(raw_after, m.as_str())
 }
 
+/// A declaration opens its own sentence: at a line start (after list or emphasis markers), after a
+/// finished sentence, an XML tag, or a label such as `IMPORTANT:`. Anything else (`if you are ...`,
+/// `never claim you are ...`, `Translate: You are ...`, quotations, paths) only mentions one.
+fn opens_identity_sentence(before: &str) -> bool {
+    let mut lines = before.rsplit('\n');
+    let line = lines.next().unwrap_or("").trim();
+    if line.is_empty() {
+        // `Translate this:\nYou are ...` introduces quoted text.
+        return !lines
+            .next()
+            .is_some_and(|prev| prev.trim_end().ends_with([':', '：']));
+    }
+    if line
+        .chars()
+        .all(|c| matches!(c, '-' | '*' | '•' | '#' | '_'))
+    {
+        return true;
+    }
+    if line.starts_with('>') {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    (line.ends_with(['.', '!', '?', ';', '。', '！', '？', '；']) && !lower.ends_with("e.g."))
+        || (line.ends_with('>') && line.contains('<'))
+        || matches!(
+            lower.trim_start_matches(['-', '*', '•', '#', '_', ' ']),
+            "important:" | "note:" | "remember:" | "role:" | "identity:" | "system:"
+        )
+}
+
+/// Rejects mentions, questions, and names continuing into another noun, identifier, or remark
+/// (`You are Claude's reviewer`, `你是 Claude 的用户`, `Your model is claude-..., which seems slow`).
+fn is_valid_explicit_identity(haystack: &str, range: Range<usize>) -> bool {
+    if has_question_sentence_after(haystack, range.end)
+        || !opens_identity_sentence(&haystack[..range.start])
+    {
+        return false;
+    }
+    let after = &haystack[range.end..];
+    if after.starts_with(", which ") {
+        return false;
+    }
+    let mut chars = after.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => !chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        Some('\'' | '’') => !chars.next().is_some_and(|c| c.is_alphanumeric()),
+        Some(' ' | '\t') => {
+            let rest = after.trim_start_matches([' ', '\t']);
+            let word = rest
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("");
+            word.is_empty()
+                || matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "running"
+                        | "operating"
+                        | "working"
+                        | "that"
+                        | "who"
+                        | "which"
+                        | "and"
+                        | "in"
+                        | "inside"
+                        | "with"
+                )
+        }
+        Some(c) => !c.is_alphanumeric() && !matches!(c, '-' | '_' | '/' | '@'),
+    }
+}
+
+/// Neutral wording in the declaration's own grammatical person and language.
+fn explicit_identity_replacement(head: &str, after: &str) -> String {
+    let lower = head.to_lowercase();
+    let is_cjk = lower.starts_with(['你', '我']);
+    let stem = if lower.starts_with('你') {
+        "你是一个编程助手"
+    } else if lower.starts_with('我') {
+        "我是一个编程助手"
+    } else if lower.starts_with("act") {
+        "Act as a coding assistant"
+    } else if lower.starts_with('i') || lower.starts_with("my") {
+        "I am a coding assistant"
+    } else {
+        "You are a coding assistant"
+    };
+    let stop = match (after.is_empty() || after.starts_with(['\n', '\r']), is_cjk) {
+        (false, _) => "",
+        (true, true) => "。",
+        (true, false) => ".",
+    };
+    format!("{stem}{stop}")
+}
+
+/// Rewrites explicit Claude / GPT self-identity to the neutral identity. Expects fenced code to be
+/// masked already; declarations that are themselves inline code (`` `You are Claude Code.` ``) stay.
+fn scrub_explicit_identity(text: &str) -> String {
+    if !AC_EXPLICIT_IDENTITY_PREFILTER.is_match(text) {
+        return text.to_owned();
+    }
+    let mut current = text.to_owned();
+    for re in [&*RE_EXPLICIT_IDENTITY_EN, &*RE_EXPLICIT_IDENTITY_CJK] {
+        let code_spans: Vec<Range<usize>> = RE_FULL_CODE_SPAN
+            .find_iter(&current)
+            .map(|m| m.range())
+            .collect();
+        current = re
+            .replace_all(&current, |caps: &Captures| {
+                let m = caps.get(0).unwrap();
+                if code_spans.iter().any(|span| span.contains(&m.start()))
+                    || !is_valid_explicit_identity(&current, m.range())
+                {
+                    return m.as_str().to_owned();
+                }
+                explicit_identity_replacement(&caps[1], &current[m.end()..])
+            })
+            .into_owned();
+    }
+    current
+}
+
+/// End offset of an identity declaration that opens `body`, or `None`. Reuses the known-client,
+/// OpenClaw / Hermes, and `*-harness` rules, and requires the declaration to end its clause.
+fn leading_identity_declaration_end(body: &str) -> Option<usize> {
+    for re in [&*RE_EXPLICIT_IDENTITY_EN, &*RE_EXPLICIT_IDENTITY_CJK] {
+        if let Some(m) = re.find(body).filter(|m| m.start() == 0) {
+            if is_valid_explicit_identity(body, m.range()) {
+                return Some(m.end());
+            }
+        }
+    }
+    let ends_clause = |caps: &Captures, tail_group: usize| {
+        let after = &body[caps.get(0).unwrap().end()..];
+        caps.get(tail_group).is_some_and(|t| !t.is_empty())
+            || after.is_empty()
+            || after.starts_with(['\n', '\r'])
+    };
+    let not_question = |caps: &Captures, tail_group: usize| {
+        !matches!(caps.get(tail_group).map(|t| t.as_str()), Some("?" | "？"))
+            && !has_question_sentence_after(body, caps.get(0).unwrap().end())
+    };
+    let leading = |re: &Regex, tail_group: usize, valid: &dyn Fn(&Captures) -> bool| {
+        re.captures(body).and_then(|caps| {
+            let m = caps.get(0).unwrap();
+            (m.start() == 0 && ends_clause(&caps, tail_group) && valid(&caps)).then(|| m.end())
+        })
+    };
+    leading(&RE_OPENCLAW_HERMES_IDENTITY_EN, 2, &|c| {
+        is_valid_openclaw_hermes_en_match(body, c)
+    })
+    .or_else(|| leading(&RE_OPENCLAW_HERMES_IDENTITY_CJK, 1, &|c| not_question(c, 1)))
+    .or_else(|| {
+        leading(&RE_COMPETITOR_HARNESS_DECLARATION_EN, 2, &|c| {
+            not_question(c, 2)
+        })
+    })
+    .or_else(|| {
+        leading(&RE_COMPETITOR_HARNESS_DECLARATION_CJK, 1, &|c| {
+            not_question(c, 1)
+        })
+    })
+    .or_else(|| {
+        leading(&RE_KNOWN_CLIENT_DECLARATION, 2, &|c| {
+            is_valid_known_client_declaration(body, c)
+        })
+    })
+}
+
+/// Neutralizes only the identity declaration that opens an ordinary conversation text block.
+/// User text must address the model (`You are ...`) in a paragraph of its own, so a banner quoted
+/// above a question about it survives; assistant history must introduce itself (`I am ...`).
+/// Everything after the declaration, and any mention elsewhere, stays verbatim.
+fn scrub_leading_conversation_identity(text: &str, role: FlatRole) -> String {
+    let (marker, rest) = strip_leading_marker_prefix(text);
+    let mut start = marker.len() + (rest.len() - rest.trim_start().len());
+    if role != FlatRole::User {
+        if let Some(greeting) = RE_ASSISTANT_GREETING.find(&text[start..]) {
+            start += greeting.end();
+        }
+    }
+    let body = &text[start..];
+    let starts_with_any = |heads: &[&str]| {
+        heads.iter().any(|head| {
+            body.get(..head.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(head))
+        })
+    };
+
+    let first_person = role != FlatRole::User;
+    let expected: &[&str] = if first_person {
+        &[
+            "i am ",
+            "i'm ",
+            "i’m ",
+            "my name is ",
+            "我是",
+            "我的名字是",
+            "我叫",
+        ]
+    } else {
+        &[
+            "you are ",
+            "you're ",
+            "you’re ",
+            "act as ",
+            "your name is ",
+            "你是",
+            "你叫",
+            "你的名字是",
+        ]
+    };
+    if !starts_with_any(expected) {
+        return text.to_owned();
+    }
+    // Assistant self-introductions share the second-person client rules via a rewritten head.
+    let first_person_head = ["i am ", "i'm ", "i’m "]
+        .into_iter()
+        .find(|head| first_person && starts_with_any(&[head]));
+    let (subject, end) = match (leading_identity_declaration_end(body), first_person_head) {
+        (Some(end), _) => (Cow::Borrowed(body), end),
+        (None, Some(head)) => {
+            let probe = format!("You are {}", &body[head.len()..]);
+            match leading_identity_declaration_end(&probe) {
+                Some(end) => (Cow::Owned(probe), end),
+                None => return text.to_owned(),
+            }
+        }
+        (None, None) => return text.to_owned(),
+    };
+    let mut declaration = &subject[..end];
+    let mut after = &subject[end..];
+    if let Some(head) = declaration.strip_suffix([',', '，']) {
+        if let Some(appositive) = RE_IDENTITY_APPOSITIVE_TAIL.find(after) {
+            declaration = head;
+            after = &after[appositive.end()..];
+        }
+    }
+    let rest = after
+        .trim_start_matches(['.', '。', '!', '！'])
+        .trim_start_matches([' ', '\t', '\r']);
+    if !first_person && !(rest.trim().is_empty() || RE_BLANK_LINE_START.is_match(rest)) {
+        return text.to_owned();
+    }
+    let mut scrubbed = scrub_identity_declaration(declaration, after);
+    if after.starts_with(['.', '。', '!', '！']) {
+        scrubbed.truncate(scrubbed.trim_end_matches(['.', '。']).len());
+    }
+    // The shared client rules always answer in the second person.
+    if first_person {
+        if let Some(tail) = scrubbed.strip_prefix("You are ") {
+            scrubbed = format!("I am {tail}");
+        } else if let Some(tail) = scrubbed.strip_prefix("你是") {
+            scrubbed = format!("我是{tail}");
+        }
+    }
+    format!("{}{scrubbed}{after}", &text[..start])
+}
+
+/// Applies the matching identity rule to a single, already validated declaration.
+fn scrub_identity_declaration(declaration: &str, after: &str) -> String {
+    for re in [&*RE_EXPLICIT_IDENTITY_EN, &*RE_EXPLICIT_IDENTITY_CJK] {
+        if let Some(caps) = re.captures(declaration) {
+            if caps.get(0).unwrap().range() == (0..declaration.len()) {
+                return explicit_identity_replacement(&caps[1], after);
+            }
+        }
+    }
+    let dedicated = scrub_competitor_harness_identity(&scrub_openclaw_hermes_identity(declaration));
+    RE_KNOWN_CLIENT_DECLARATION
+        .replace(&dedicated, |caps: &Captures| {
+            neutral_identity_with_tail(caps.get(2).map_or("", |m| m.as_str()))
+        })
+        .into_owned()
+}
+
 fn is_sentence_delimiter(text: &str, byte_idx: usize, ch: char) -> bool {
     match ch {
         '!' | '?' | '。' | '！' | '？' | '\n' | '\r' => true,
@@ -3303,15 +3690,23 @@ pub(super) fn scrub_system_track_with_options(
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
 ) -> String {
-    scrub_system_track_with_options_cow(text, deconflict_host_tags, rewrite_harness, norm_mode)
-        .into_owned()
+    scrub_system_track_with_options_cow(
+        text,
+        deconflict_host_tags,
+        rewrite_harness,
+        norm_mode,
+        true,
+    )
+    .into_owned()
 }
 
+/// `explicit_identity` is off for tool descriptions so their existing output never changes.
 fn scrub_system_track_with_options_cow<'a>(
     text: &'a str,
     deconflict_host_tags: bool,
     rewrite_harness: bool,
     norm_mode: PromptNormalizationMode,
+    explicit_identity: bool,
 ) -> Cow<'a, str> {
     if text.trim().len() == text.len()
         && !text.contains("\n\n\n")
@@ -3327,8 +3722,10 @@ fn scrub_system_track_with_options_cow<'a>(
             PromptNormalizationMode::Auto => 1u8,
             PromptNormalizationMode::Strict => 2u8,
         };
-        let flags =
-            (u8::from(deconflict_host_tags)) | (u8::from(rewrite_harness) << 1) | (mode_bits << 2);
+        let flags = (u8::from(deconflict_host_tags))
+            | (u8::from(rewrite_harness) << 1)
+            | (mode_bits << 2)
+            | (u8::from(explicit_identity) << 4);
         let mut h1 = 0xcbf29ce484222325u64;
         let mut h2 = 0x243f6a8885a308d3u64;
         fnv_mix(&mut h1, &mut h2, text.as_bytes());
@@ -3360,7 +3757,12 @@ fn scrub_system_track_with_options_cow<'a>(
         } else {
             policy_scrubbed
         };
-        let unpasted_paths = restore_code_spans(&path_scrubbed, &fenced_placeholders);
+        let identity_scrubbed = if explicit_identity {
+            scrub_explicit_identity(&path_scrubbed)
+        } else {
+            path_scrubbed
+        };
+        let unpasted_paths = restore_code_spans(&identity_scrubbed, &fenced_placeholders);
 
         let (protected, placeholders) = protect_code_spans(&unpasted_paths, true);
 
