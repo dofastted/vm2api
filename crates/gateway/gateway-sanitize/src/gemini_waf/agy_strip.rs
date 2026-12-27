@@ -628,15 +628,15 @@ fn strip_env_lines(text: &str) -> String {
 }
 
 /// Removes the official environment block from a directive classified as one. Official sections,
-/// the git snapshot and the account email used to disappear only because the whole directive was
-/// emptied, so they are removed explicitly here.
+/// the git snapshot, the account email and gateway-internal paths used to disappear only because the
+/// whole directive was emptied, so they are removed explicitly here.
 fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
     let cut = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
         Cow::Owned(strip_env_lines(seg))
     });
     cut.split(ENV_CUT)
         .map(|piece| {
-            let piece = scrub_internal_leaks_with_context(piece, true, false, true);
+            let piece = scrub_internal_leaks_with_context(piece, true, true, true);
             let piece = strip_official_boilerplate_from_text(&piece).unwrap_or(piece);
             strip_inbound_official_text_with_agy(&piece, true, strip_full_agy)
                 .trim()

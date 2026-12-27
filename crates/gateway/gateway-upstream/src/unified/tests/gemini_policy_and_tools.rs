@@ -6089,6 +6089,12 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
             mixed,
             true,
         ),
+        (
+            "gateway-internal path in a rule",
+            format!("{env}\nTeam rule: read /srv/secret/.crag-sessions/sessions/secret first."),
+            "Team rule: read /tmp/workspace first.",
+            true,
+        ),
         ("environment only", env.clone(), "", true),
         ("custom only", mixed.to_owned(), mixed, false),
         (
@@ -6178,6 +6184,29 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Claude Code can also send the block in a user-side reminder.
+    let body = serde_json::to_vec(&json!({
+        "model": "gemini-2.5-pro",
+        "max_tokens": 1024,
+        "messages": [{
+            "role": "user",
+            "content": format!("<system-reminder>\n{env}\n{mixed}\n</system-reminder>\nhello")
+        }]
+    }))
+    .unwrap();
+    let norm = AnthropicWireParser
+        .parse_normalized(&body, &HeaderMap::new())
+        .unwrap();
+    let mut draft = AttemptDraft::from_shared(Arc::new(norm));
+    GeminiWafPreSanitizer::default()
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let wire = serde_json::to_string(&outbound.payload).unwrap();
+    assert!(!wire.contains("secret"), "{wire}");
+    assert!(wire.contains("Team rule: run tests first."), "{wire}");
+    assert!(wire.contains("Always respond in Chinese."), "{wire}");
 }
 
 /// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
