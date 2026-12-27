@@ -431,6 +431,36 @@ describe('/plugins openai-degraded panel (UI review round 2)', () => {
     expect(recoverBtn).not.toContain('disabled=""')
   })
 
+  it('allows disabling scheduled probing independently while keeping passive detection and manual probes active', () => {
+    const html = renderPage({
+      ...detail,
+      enabled: true,
+      next_scheduled_run_at: null,
+      config: {
+        ...cfg,
+        scheduled_probe_enabled: false,
+        passive_detect_enabled: true,
+      },
+      slots: slots.map((s) => ({ ...s, next_scheduled_probe_at: null })),
+    })
+    expect(html).toContain('插件已启用')
+    expect(html).toContain('实时被动检测已开')
+    expect(html).toContain('定时检测已关')
+    const schedSwitch = html.match(
+      /<button[^>]*id="scheduled-probe-switch"[^>]*>/
+    )?.[0]
+    expect(schedSwitch).toContain('aria-checked="false"')
+    expect(html).toMatch(/data-slot="next-scheduled-run"[^>]*>已关闭</)
+
+    const degRow = rowOf(html, 'vm-deg')
+    expect(degRow).toContain('定时已停用')
+    const probeBtn = degRow.match(
+      /<button[^>]*data-slot-action="probe"[^>]*>/
+    )?.[0]
+    expect(probeBtn).toBeDefined()
+    expect(probeBtn).not.toContain('disabled=""')
+  })
+
   it('keeps the raw records and every proxy switch in the expanded detail', () => {
     const at = '2026-12-24T19:11:55.025Z'
     const html = detailOf(
