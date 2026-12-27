@@ -520,9 +520,6 @@ pub(super) async fn read_sse(
     Ok((reader.events.output, reader.events.boundaries))
 }
 
-/// How long a stream which ran out of time waits for its last write receipt.
-const LAST_RECEIPT: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// At most one unacknowledged batch. An upstream failure, a timeout and a downstream
 /// cancellation all retain, and charge, the images confirmed as written.
 pub(super) async fn stream_fixed(
@@ -546,8 +543,9 @@ pub(super) async fn stream_fixed(
                     let data = std::mem::take(&mut reader.events.output);
                     let size = data.len();
                     let boundaries = std::mem::take(&mut reader.events.boundaries);
+                    let start = data.as_ptr() as usize;
                     let (bytes, receipt) = connection.track(data, deadline);
-                    let (boundaries, receipt) = unconfirmed.insert((boundaries, receipt));
+                    let (boundaries, _, receipt) = unconfirmed.insert((boundaries, start, receipt));
                     if tx.send(Ok(bytes)).await.is_err() {
                         return "cancelled";
                     }
@@ -590,10 +588,13 @@ pub(super) async fn stream_fixed(
                 b"event: error\ndata: {\"type\":\"error\",\"code\":\"image_stream_failed\"}\n\n",
             )));
         }
-        // The time ran out during a write, which may still have been complete.
-        if let Some((boundaries, receipt)) = unconfirmed
-            && let Ok(Ok(written)) = tokio::time::timeout(LAST_RECEIPT, receipt).await
-        {
+        // The time ran out during a write, which may have delivered some images.
+        // The data is either still tracked or gone with a receipt.
+        if let Some((boundaries, start, mut receipt)) = unconfirmed {
+            let written = connection
+                .written(start)
+                .or_else(|| receipt.try_recv().ok())
+                .unwrap_or(0);
             count += boundaries.partition_point(|end| *end <= written) as u32;
         }
         bill.finish(count);
