@@ -90,6 +90,7 @@ impl AdmissionTicket {
     /// Whether `node` may take this ticket once it has room.
     pub fn accepts(
         &self,
+        snap: &crate::snapshot::IndexedSnapshot,
         pool: &PoolConfig,
         member: &PoolMemberConfig,
         node: &BackendNodeConfig,
@@ -97,6 +98,9 @@ impl AdmissionTicket {
         self.only_node
             .as_ref()
             .is_none_or(|only| *only == node.node_key)
+            && snap
+                .excluded_from_virtual_by_exclusive_pool(&pool.id, &node.node_key, &self.req)
+                .is_none()
             && crate::admission::request_matches_static_node(pool, member, node, &self.req)
     }
 

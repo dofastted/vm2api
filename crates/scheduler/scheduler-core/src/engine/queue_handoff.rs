@@ -512,7 +512,7 @@ impl SchedulerEngine {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
                     (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
-                        && t.accepts(pool, member, node)
+                        && t.accepts(snap, pool, member, node)
                 })
             };
 

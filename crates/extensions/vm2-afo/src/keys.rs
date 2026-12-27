@@ -78,19 +78,6 @@ impl Keys {
             }
             if let Some(meta) = &parsed.meta {
                 if meta["role"] == "buyer" {
-                    if ["default_pool_id", "vm_pool_id"]
-                        .iter()
-                        .any(|k| normalize_key_owner_id(body.get(*k)).is_some())
-                        || body["allowed_pool_ids"]
-                            .as_array()
-                            .is_some_and(|a| !a.is_empty())
-                    {
-                        return Err(KeyError::new(
-                            "scope_owner_mismatch",
-                            "AFO 买家密钥不能绑定平台调度池或 VM 池",
-                        )
-                        .with_status(403));
-                    }
                     let owner = meta["afo_user_id"]
                         .as_str()
                         .and_then(afo_buyer_owner_id)
@@ -190,22 +177,26 @@ impl KeyWriteHook for Write {
                 .as_ref()
                 .is_some_and(|m| m["role"] == "buyer")
             {
-                let bound: bool = tx
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM api_key_pool_bindings WHERE api_key_id=$1)",
-                        &[&key.id],
-                    )
-                    .await?
-                    .get(0);
-                if bound
-                    || key.vm_pool_id.is_some()
-                    || key.default_pool_id.is_some()
-                    || key.access_mode.is_some()
-                {
+                if key.access_mode.is_some() {
                     return Err(StoreError::rejected(
                         "scope_owner_mismatch",
-                        "买家密钥不能绑定调度池",
+                        "买家密钥不能切换资源授权模式",
                     ));
+                }
+                if let Some(ref pid) = key.vm_pool_id {
+                    let is_sched_pool: bool = tx
+                        .query_one(
+                            "SELECT EXISTS(SELECT 1 FROM scheduler_pools WHERE id=$1)",
+                            &[pid],
+                        )
+                        .await?
+                        .get(0);
+                    if !is_sched_pool {
+                        return Err(StoreError::rejected(
+                            "scope_owner_mismatch",
+                            "AFO 买家密钥不能绑定旧版 VM 池",
+                        ));
+                    }
                 }
             }
             if self.parsed.present {
@@ -254,7 +245,7 @@ impl KeyScopeOverlay for Plugin {
     fn resolve(
         &self,
         key: &ApiKeyAuthRecord,
-        _: &scheduler_proto::ConfigSnapshot,
+        snap: &scheduler_proto::ConfigSnapshot,
     ) -> Option<ScopeOverride> {
         if key.is_master_session() {
             return None;
@@ -269,11 +260,10 @@ impl KeyScopeOverlay for Plugin {
             .as_ref()
             .and_then(|m| m["afo_user_id"].as_str())
             .and_then(afo_buyer_owner_id);
-        if !buyer
-            || owner != expected.as_deref()
-            || key.has_resource_scope()
-            || key.has_pool_binding()
-            || key.policy_str("vm_pool_id").is_some()
+        let legacy_only_vm_pool = key.policy_str("vm_pool_id").is_some_and(|pid| {
+            !key.has_pool_binding() && !snap.pools.iter().any(|p| p.id.as_str() == pid)
+        });
+        if !buyer || owner != expected.as_deref() || key.has_resource_scope() || legacy_only_vm_pool
         {
             return Some(ScopeOverride::default());
         }

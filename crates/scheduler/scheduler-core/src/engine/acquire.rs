@@ -224,6 +224,13 @@ impl SchedulerEngine {
                     && snap.get_node(key).is_some_and(|node| {
                         pool.members.iter().any(|member| {
                             member.node_key == *key
+                                && snap
+                                    .excluded_from_virtual_by_exclusive_pool(
+                                        &pool.id,
+                                        &node.node_key,
+                                        req,
+                                    )
+                                    .is_none()
                                 && admission::request_matches_static_node(pool, member, node, req)
                         })
                     })
@@ -1025,7 +1032,13 @@ impl SchedulerEngine {
             let has_other_member = cur_pool.members.iter().any(|m| {
                 m.node_key != holder_node_key
                     && snap.get_node(&m.node_key).is_some_and(|node| {
-                        admission::request_matches_static_node(cur_pool, m, node, req)
+                        snap.excluded_from_virtual_by_exclusive_pool(
+                            &cur_pool.id,
+                            &node.node_key,
+                            req,
+                        )
+                        .is_none()
+                            && admission::request_matches_static_node(cur_pool, m, node, req)
                     })
             });
             if has_other_member {
@@ -3113,111 +3126,6 @@ impl SchedulerEngine {
     }
 }
 
-#[cfg(test)]
-mod headroom_tests {
-    use super::*;
-    use crate::EngineOptions;
-    use scheduler_proto::{BackendNodeConfig, MemberRole, NodeType, Provider};
-
-    fn make_cand<'a>(
-        cfg: &'a BackendNodeConfig,
-        max_concurrency: u32,
-        in_flight: u32,
-        restricted_band: u8,
-    ) -> AdmittedCandidate<'a> {
-        AdmittedCandidate {
-            node_key: cfg.node_key.clone(),
-            node_type: NodeType::GeminiEnv,
-            node_id: cfg.node_id.clone(),
-            provider: Provider::Google,
-            effective_weight_tier: 1,
-            sub_weight: 100,
-            member_role: MemberRole::Active,
-            member_order: 0,
-            is_probe_one: false,
-            is_ban_probe: false,
-            node_cfg: cfg,
-            node_rt: None,
-            metrics: crate::node_state::NodeMetricsSnapshot {
-                max_concurrency,
-                in_flight,
-                ..Default::default()
-            },
-            restricted_band,
-            restricted: restricted_band > 0,
-            restrict_reasons: SmallVec::new(),
-            restriction_until_ms: None,
-            waitable_seats: true,
-            continuing: false,
-            continuing_known_session: false,
-            continuing_own_session: false,
-        }
-    }
-
-    #[test]
-    fn reserves_dynamic_headroom_for_non_yield_keys() {
-        let engine = SchedulerEngine::new(EngineOptions {
-            reserved_headroom_pct: 30,
-            reserved_headroom_yield_keys: vec![CompactString::const_new("key_yield")],
-            ..Default::default()
-        });
-        let cfg = BackendNodeConfig {
-            node_key: CompactString::const_new("gemini_env:g1"),
-            node_type: NodeType::GeminiEnv,
-            node_id: CompactString::const_new("g1"),
-            provider: Provider::Google,
-            protocol: Some(CompactString::const_new("gemini")),
-            owner_id: None,
-            plan_tier: None,
-            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
-            weight_tier: 8,
-            auto_weight_tier: None,
-            sub_weight: 100,
-            supported_models: vec![],
-            quota_override: None,
-            has_spendable_credits: None,
-            codex_credits_expires_at_ms: None,
-            codex_credits_balance: None,
-            model_allowlist: vec![],
-            active_hours_window: None,
-            account_session_key: None,
-            capacity: scheduler_proto::NodeCapacityConfig {
-                sticky_overflow: 0,
-                max_concurrency: 10,
-                max_sessions: 10,
-                max_primary_sessions: None,
-                max_subagents_per_session: None,
-                max_rpm: None,
-            },
-            enabled: true,
-            temp_unschedulable_until_ms: None,
-            temp_unschedulable_reason: None,
-        };
-        let mut req = AcquireRequest::default();
-        req.api_key_scope.api_key_id = CompactString::const_new("key_yield");
-
-        // 10 healthy slots -> reserve ceil(10 * 30%) = 3 slots.
-        let free_4 = vec![make_cand(&cfg, 10, 6, 0)];
-        assert!(!engine.reserved_headroom_blocks_request(&req, &free_4, false));
-
-        let free_3 = vec![make_cand(&cfg, 10, 7, 0)];
-        assert!(engine.reserved_headroom_blocks_request(&req, &free_3, false));
-
-        // Band-2 cooling slot is excluded from dynamic healthy capacity.
-        let with_cooling = vec![make_cand(&cfg, 10, 6, 0), make_cand(&cfg, 10, 10, 2)];
-        assert!(!engine.reserved_headroom_blocks_request(&req, &with_cooling, false));
-
-        // Tool continuations bypass the reservation so running turns finish.
-        req.is_tool_continuation = true;
-        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
-        req.is_tool_continuation = false;
-
-        // Non-yielding key (e.g. heyroute-gemini 3384) can use the reserved 30%.
-        req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
-        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
-    }
-}
-
 /// The session's pinned node was excluded only because it cannot serve this
 /// model: either the caller reported it as model-gated, or Rust admission
 /// dropped it for a model reason (and for nothing else).
@@ -3319,4 +3227,109 @@ fn pinned_node_model_gated(
         }
     }
     any
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+    use crate::EngineOptions;
+    use scheduler_proto::{BackendNodeConfig, MemberRole, NodeType, Provider};
+
+    fn make_cand<'a>(
+        cfg: &'a BackendNodeConfig,
+        max_concurrency: u32,
+        in_flight: u32,
+        restricted_band: u8,
+    ) -> AdmittedCandidate<'a> {
+        AdmittedCandidate {
+            node_key: cfg.node_key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: cfg.node_id.clone(),
+            provider: Provider::Google,
+            effective_weight_tier: 1,
+            sub_weight: 100,
+            member_role: MemberRole::Active,
+            member_order: 0,
+            is_probe_one: false,
+            is_ban_probe: false,
+            node_cfg: cfg,
+            node_rt: None,
+            metrics: crate::node_state::NodeMetricsSnapshot {
+                max_concurrency,
+                in_flight,
+                ..Default::default()
+            },
+            restricted_band,
+            restricted: restricted_band > 0,
+            restrict_reasons: SmallVec::new(),
+            restriction_until_ms: None,
+            waitable_seats: true,
+            continuing: false,
+            continuing_known_session: false,
+            continuing_own_session: false,
+        }
+    }
+
+    #[test]
+    fn reserves_dynamic_headroom_for_non_yield_keys() {
+        let engine = SchedulerEngine::new(EngineOptions {
+            reserved_headroom_pct: 30,
+            reserved_headroom_yield_keys: vec![CompactString::const_new("key_yield")],
+            ..Default::default()
+        });
+        let cfg = BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g1"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("gemini")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 8,
+            auto_weight_tier: None,
+            sub_weight: 100,
+            supported_models: vec![],
+            quota_override: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            capacity: scheduler_proto::NodeCapacityConfig {
+                sticky_overflow: 0,
+                max_concurrency: 10,
+                max_sessions: 10,
+                max_primary_sessions: None,
+                max_subagents_per_session: None,
+                max_rpm: None,
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+        };
+        let mut req = AcquireRequest::default();
+        req.api_key_scope.api_key_id = CompactString::const_new("key_yield");
+
+        // 10 healthy slots -> reserve ceil(10 * 30%) = 3 slots.
+        let free_4 = vec![make_cand(&cfg, 10, 6, 0)];
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_4, false));
+
+        let free_3 = vec![make_cand(&cfg, 10, 7, 0)];
+        assert!(engine.reserved_headroom_blocks_request(&req, &free_3, false));
+
+        // Band-2 cooling slot is excluded from dynamic healthy capacity.
+        let with_cooling = vec![make_cand(&cfg, 10, 6, 0), make_cand(&cfg, 10, 10, 2)];
+        assert!(!engine.reserved_headroom_blocks_request(&req, &with_cooling, false));
+
+        // Tool continuations bypass the reservation so running turns finish.
+        req.is_tool_continuation = true;
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
+        req.is_tool_continuation = false;
+
+        // Non-yielding primary key can use the reserved 30%.
+        req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
+        assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
+    }
 }
