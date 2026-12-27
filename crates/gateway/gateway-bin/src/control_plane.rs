@@ -1120,7 +1120,7 @@ impl ControlPlaneRuntime {
             let proxies_weak = Arc::downgrade(&slot_plane.proxies);
             let engine_weak = Arc::downgrade(&engine);
             let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
-            let hook: Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync> =
+            let hook: crate::cp_wire::p6r::ClaudeAuthDeadHook =
                 Arc::new(move |node_key: &scheduler_proto::NodeKey, reason: &str| {
                     let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
                         return;
