@@ -641,6 +641,12 @@ pub trait UsagePorts: Send + Sync {
     /// 'go-worker' }` or the transport failure `{ ok:false, status:0, body:{ error:{ code, message } },
     /// headers:{}, via:'go-worker', transportError:true }`.
     async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value;
+    /// Optional `GET /internal/v1/oauth/profile` on the slot kernel socket (unified Bun transport).
+    /// Returns `None` when the host port does not wire the kernel profile endpoint so callers
+    /// fall back cleanly to `slot_oauth(exec, "profile", timeout_ms)`.
+    async fn kernel_profile_get(&self, _exec: &ProbeExec, _timeout_ms: u64) -> Option<Value> {
+        None
+    }
     /// `runSlotOauth(exec, op, { timeoutMs })` for `usage` / `profile` (refresh-first when due, through
     /// the single writer). `Value::Null` = Node's `null` (KIN_CRS_MOCK).
     async fn slot_oauth(&self, exec: &ProbeExec, op: &str, timeout_ms: u64) -> Value;
@@ -692,6 +698,28 @@ pub async fn call_usage_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_ms
         }
     }
     ports.slot_oauth(exec, "usage", timeout_ms).await
+}
+
+/// Prefer the active slot CRAG kernel socket (`GET /internal/v1/oauth/profile` over Bun FetchSession)
+/// so `/api/oauth/profile` shares the exact same TLS/HTTP transport stack as `/api/oauth/usage` and
+/// `/v1/messages`, falling back to `slot_oauth(exec, "profile", ...)` for older kernels or non-CRAG slots.
+pub async fn call_profile_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_ms: u64) -> Value {
+    if ports.crag_usage_kernel(exec)
+        && let Some(mut r) = ports.kernel_profile_get(exec, timeout_ms).await
+    {
+        let st = js::to_number(r.get("status"));
+        if !truthy(r.get("transportError")) && st != 404.0 && st != 503.0 {
+            let via = js::str_or_empty(r.get("via"));
+            let via = if via.is_empty() {
+                "go-worker".to_string()
+            } else {
+                via
+            };
+            r["via"] = json!(via.replace("go-worker", "crag-kernel"));
+            return r;
+        }
+    }
+    ports.slot_oauth(exec, "profile", timeout_ms).await
 }
 
 /// `probeFableEntitlement({ exec, timeoutMs, identity })` → `{ tier, fable }`.
@@ -829,7 +857,7 @@ pub async fn probe_vm_usage(
     let profile_started_at = ports.now_ms();
     let (usage_res, profile_res) = tokio::join!(
         call_usage_get(ports, exec, timeout_ms),
-        ports.slot_oauth(exec, "profile", timeout_ms)
+        call_profile_get(ports, exec, timeout_ms)
     );
     let profile_ok = truthy(js::get(Some(&profile_res), "ok"));
     let profile_body = js::get(Some(&profile_res), "body")

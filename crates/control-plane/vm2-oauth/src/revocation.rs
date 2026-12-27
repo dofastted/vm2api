@@ -85,7 +85,10 @@ pub fn classify_credential_refresh(result: &Value) -> &'static str {
     }
     if status == 429.0
         || status >= 500.0
-        || matches!(code.as_str(), "credential_required" | "proxy_required")
+        || matches!(
+            code.as_str(),
+            "credential_required" | "proxy_required" | "oauth_duplicate_refresh_token"
+        )
         || WORKER_TRANSPORT_CODES.is_match(&code)
         || RETRYABLE.is_match(&blob)
     {
@@ -1013,6 +1016,51 @@ pub fn mark_vm_refresh_error(
         detail.insert("refresh_error".into(), json!(code));
         if truthy(result.get("grant_rejected")) {
             detail.insert("grant_rejected".into(), Value::Bool(true));
+        }
+        let upstream_error = result
+            .get("upstream_error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ue) = upstream_error {
+            detail.insert("upstream_error".into(), json!(ue));
+        }
+        let cred_source = vm
+            .pointer("/claude/source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .get("credential_source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        if let Some(src) = &cred_source {
+            detail.insert("credential_source".into(), json!(src));
+        }
+        let is_external_export_source = cred_source.as_deref().is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "sub2api-account-export" | "afo-second-link"
+            )
+        });
+        let external_dual_refresh_suspected = truthy(result.get("grant_rejected"))
+            && (is_external_export_source
+                || matches!(
+                    upstream_error,
+                    Some("invalid_grant" | "invalid_refresh_token")
+                ));
+        if external_dual_refresh_suspected {
+            detail.insert("external_dual_refresh_suspected".into(), Value::Bool(true));
+            tracing::warn!(
+                vm_id = %vm_id_fallback,
+                credential_source = cred_source.as_deref().unwrap_or("unknown"),
+                upstream_error = upstream_error.unwrap_or("unknown"),
+                "OAuth grant rejected on refresh; external dual-write refresh collision suspected"
+            );
         }
         if let Some(m) = &detail_msg {
             detail.insert("message".into(), json!(m));

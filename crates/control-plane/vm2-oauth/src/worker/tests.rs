@@ -201,7 +201,7 @@ async fn rotation_preserves_unknown_fields_and_generation_strips_email_and_resea
         assert_eq!(
             request,
             format!(
-                "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nUser-Agent: axios/1.15.2\r\nContent-Length: {}\r\nAccept: application/json, text/plain, */*\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{body}",
+                "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nUser-Agent: axios/1.15.2\r\nContent-Length: {}\r\nAccept: application/json, text/plain, */*\r\nContent-Type: application/json\r\nAccept-Encoding: gzip, compress, deflate, br\r\n\r\n{body}",
                 body.len()
             )
         );
@@ -468,14 +468,26 @@ async fn read_only_requests_match_wire_contract_and_ignore_slot_endpoint_overrid
             payload = r#"{"grant_id":"grant_1","program":"cedar_ember","request_id":"A-2"}"#;
             expected.push_str(&format!("Content-Length: {}\r\n", payload.len()));
         }
-        expected.push_str("Accept: application/json\r\nAnthropic-Beta: oauth-2025-04-20\r\nAnthropic-Version: 2023-06-01\r\nAuthorization: Bearer fixture-access\r\n");
+        let oauth_read = matches!(
+            op,
+            WorkerOp::Usage | WorkerOp::Profile | WorkerOp::ResetStatus
+        );
+        if oauth_read {
+            expected.push_str(
+                "Accept: application/json, text/plain, */*\r\nAnthropic-Beta: oauth-2025-04-20\r\nAuthorization: Bearer fixture-access\r\n",
+            );
+        } else {
+            expected.push_str(
+                "Accept: application/json\r\nAnthropic-Beta: oauth-2025-04-20\r\nAnthropic-Version: 2023-06-01\r\nAuthorization: Bearer fixture-access\r\n",
+            );
+        }
         if !payload.is_empty() {
             expected.push_str("Content-Type: application/json\r\n");
         }
         if reset {
             expected.push_str("X-App: cli\r\n");
         }
-        expected.push_str("Accept-Encoding: gzip\r\n\r\n");
+        expected.push_str("Accept-Encoding: gzip, compress, deflate, br\r\n\r\n");
         expected.push_str(payload);
         assert_eq!(wire, expected);
     }
@@ -767,4 +779,191 @@ async fn failed_commit_keeps_attempt_and_newer_generation_wins_over_rejection() 
             .unwrap()
             .blocks_refresh()
     );
+}
+
+#[tokio::test]
+async fn stale_cli_2_1_348_upgrades_and_brotli_response_decompresses() {
+    assert_eq!(
+        normalize_panel_cli_version(Some(&json!("2.1.348"))),
+        CURRENT_OAUTH_CLI_VERSION
+    );
+    assert_eq!(
+        normalize_panel_oauth_user_agent(Some(&json!("claude-cli/2.1.348 (external, cli)"))),
+        format!("claude-cli/{CURRENT_OAUTH_CLI_VERSION} (external, cli)")
+    );
+    let fx = Fixture::new().await;
+    let server = async {
+        let (mut socket, req) = fx.accept().await;
+        assert!(req.contains("Accept-Encoding: gzip, compress, deflate, br\r\n"));
+        assert!(!req.contains("Anthropic-Version:"));
+        let mut compressed = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut compressed, 4096, 4, 22);
+            enc.write_all(br#"{"account":{"uuid":"acct-br"}}"#).unwrap();
+        }
+        respond(&mut socket, 200, "Content-Encoding: br\r\n", &compressed).await;
+    };
+    let call = WorkerCall::default();
+    let (out, ()) = tokio::join!(
+        fx.executor
+            .run_read_only(&fx.target, WorkerOp::Profile, &call),
+        server
+    );
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["body"]["account"]["uuid"], "acct-br");
+}
+
+#[tokio::test]
+async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_dual_write_on_reject()
+ {
+    let fx = Fixture::new().await;
+    let home2 = fx.root.join("vm-2/cli-home");
+    let file2 = credfile::slot_worker_credential_path(&home2);
+    fs::create_dir_all(file2.parent().unwrap()).unwrap();
+    fs::write(
+        &file2,
+        json!({"source":"sub2api-account-export","claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh"}})
+            .to_string(),
+    )
+    .unwrap();
+    let slot2 = SlotRef {
+        vm_id: "vm-2".into(),
+        home_dir: home2,
+        egress: EgressView::Local(Ok(String::new())),
+    };
+    let mut executor = WorkerExecutor::new(&fx.root);
+    executor.test_addr = fx.executor.test_addr;
+    let coord = RefreshCoordinator::new(&fx.root, Arc::new(executor));
+
+    // Seed vm-1 ownership via import, then attempt vm-2 refresh with the exact same RT.
+    coord
+        .import_credential(
+            &fx.target,
+            &json!({"type":"oauth","access_token":"fixture-access","refresh_token":"fixture-refresh"}),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let dup = coord
+        .ensure(
+            &slot2,
+            &EnsureOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!dup.ok());
+    assert_eq!(dup.mapped["error"]["code"], "oauth_duplicate_refresh_token");
+    assert_eq!(dup.mapped["conflict_slot_id"], "vm-1");
+    assert_eq!(
+        crate::revocation::classify_credential_refresh(&dup.mapped),
+        "retryable"
+    );
+    fx.assert_idle().await;
+
+    // Now test grant_rejected from external export source surfaces upstream_error + dual-write alert.
+    let force_opts = EnsureOptions {
+        force: true,
+        ..Default::default()
+    };
+    let (rejected, _) = tokio::join!(
+        coord.ensure(&fx.target, &force_opts),
+        fx.reply(400, r#"{"error":"invalid_grant"}"#)
+    );
+    assert_eq!(rejected.mapped["grant_rejected"], true);
+    assert_eq!(rejected.mapped["upstream_error"], "invalid_grant");
+    let mut vm = json!({
+        "id": "vm-1",
+        "status": "running",
+        "claude": { "source": "sub2api-account-export" }
+    });
+    let mark = crate::revocation::mark_vm_refresh_error(
+        &mut vm,
+        "vm-1",
+        &rejected.mapped,
+        &Default::default(),
+        js::now_ms(),
+    );
+    assert!(mark.fatal);
+    assert_eq!(
+        vm["unschedulable"]["detail"]["upstream_error"],
+        "invalid_grant"
+    );
+    assert_eq!(
+        vm["unschedulable"]["detail"]["credential_source"],
+        "sub2api-account-export"
+    );
+    assert_eq!(
+        vm["unschedulable"]["detail"]["external_dual_refresh_suspected"],
+        true
+    );
+
+    // Once vm-1's credential file is removed (slot deleted/migrated), vm-2 must reclaim ownership
+    // cleanly on disk revalidation without getting stuck on a stale in-memory owner entry.
+    fs::remove_file(&fx.file).unwrap();
+    let (reclaimed, _) = tokio::join!(
+        coord.ensure(&slot2, &force_opts),
+        fx.reply(
+            200,
+            r#"{"access_token":"vm2-new-access","refresh_token":"vm2-new-refresh"}"#
+        )
+    );
+    assert!(
+        reclaimed.ok(),
+        "vm-2 must succeed after vm-1 is deleted/migrated: {:?}",
+        reclaimed.mapped
+    );
+}
+
+#[tokio::test]
+async fn usage_probe_routes_profile_via_crag_kernel_with_fallback() {
+    use crate::usage_probe::{ProbeExec, UsagePorts, call_profile_get};
+    struct MockPorts {
+        kernel_status: u16,
+    }
+    #[async_trait::async_trait]
+    impl UsagePorts for MockPorts {
+        fn crag_usage_kernel(&self, _exec: &ProbeExec) -> bool {
+            true
+        }
+        async fn kernel_usage_get(&self, _exec: &ProbeExec, _timeout_ms: u64) -> Value {
+            json!({ "ok": true, "status": 200, "body": {}, "headers": {}, "via": "go-worker" })
+        }
+        async fn kernel_profile_get(&self, _exec: &ProbeExec, _timeout_ms: u64) -> Option<Value> {
+            Some(json!({
+                "ok": self.kernel_status == 200,
+                "status": self.kernel_status,
+                "body": { "account": { "uuid": "from-kernel" } },
+                "headers": {},
+                "via": "go-worker",
+            }))
+        }
+        async fn slot_oauth(&self, _exec: &ProbeExec, _op: &str, _timeout_ms: u64) -> Value {
+            json!({ "ok": true, "status": 200, "body": { "account": { "uuid": "from-fallback" } }, "headers": {}, "via": "panel-worker" })
+        }
+        fn fable_hop_available(&self, _exec: &ProbeExec) -> bool {
+            false
+        }
+        async fn fable_hop(
+            &self,
+            _exec: &ProbeExec,
+            _body: &Value,
+            _identity: Option<&Value>,
+            _timeout_ms: u64,
+        ) -> Value {
+            json!({})
+        }
+    }
+    let exec = ProbeExec {
+        vm_id: "vm-1".into(),
+        home_dir: PathBuf::from("/tmp/vm-1/cli-home"),
+        vm: json!({ "id": "vm-1" }),
+    };
+    let via_kernel = call_profile_get(&MockPorts { kernel_status: 200 }, &exec, 5000).await;
+    assert_eq!(via_kernel["via"], "crag-kernel");
+    assert_eq!(via_kernel["body"]["account"]["uuid"], "from-kernel");
+    let via_fallback = call_profile_get(&MockPorts { kernel_status: 404 }, &exec, 5000).await;
+    assert_eq!(via_fallback["via"], "panel-worker");
+    assert_eq!(via_fallback["body"]["account"]["uuid"], "from-fallback");
 }
