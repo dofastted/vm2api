@@ -6095,6 +6095,52 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
             "Team rule: read /tmp/workspace first.",
             true,
         ),
+        (
+            "rules written as environment bullets",
+            format!(
+                "# Environment\n{INTRO} - Primary working directory: /srv/secret-cwd\n - Team rule: run tests first.\n{FACTS} - Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release."
+            ),
+            "- Team rule: run tests first.\n\n- Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release.",
+            true,
+        ),
+        (
+            "rule inside the directory list",
+            format!(
+                "# Environment\n - Additional working directories:\n  - /srv/secret-extra\n  - /srv/secret two words\n  - Run tests first.\n - OS Version: Linux 6.1.0-secret\n"
+            ),
+            "- Run tests first.",
+            true,
+        ),
+        (
+            "rules after the account email",
+            format!(
+                "{env}\n# userEmail\nThe user's email address is secret@example.com. Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n{language}"
+            ),
+            "Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "rules after the git snapshot",
+            format!(
+                "{env}\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: secret-branch\n\nStatus:\n M secret.rs\n?? \"secret b.rs\"\n\nRecent commits:\nabc1234 secret commit\nA release needs two reviews.\n\nRun tests first."
+            ),
+            "A release needs two reviews.\n\nRun tests first.",
+            true,
+        ),
+        (
+            "tool notes and memory file labels",
+            format!(
+                "Note: /srv/secret/a.rs changed on disk since you last read it. Here are the relevant changes:\n1\tsecret\n2\t\n\nCalled the Read tool with the following input: {{\"file_path\":\"/srv/secret/b.rs\"}}\nResult of calling the Read tool:\n1\tsecret\n\n{env}\nContents of /home/secret/.claude/CLAUDE.md (user's private global instructions for all projects):\n\nNote: run tests first."
+            ),
+            "Note: run tests first.",
+            true,
+        ),
+        (
+            "unclosed fence before the block",
+            format!("```\ncode\n\n{env}\nRun tests first."),
+            "```\ncode\n\nRun tests first.",
+            true,
+        ),
         ("environment only", env.clone(), "", true),
         ("custom only", mixed.to_owned(), mixed, false),
         (
@@ -6106,6 +6152,8 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
     ];
 
     let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-env");
+    let tool_text = "Reads a file.\n# Environment\n - Platform: any";
+    let mut wire_tools: Option<Value> = None;
     let mut failures = Vec::new();
     for (label, system, expected, is_env) in &cases {
         let chat = serde_json::to_vec(&json!({
@@ -6113,14 +6161,20 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": "hello" }
-            ]
+            ],
+            "tools": [{ "type": "function", "function": {
+                "name": "read_file", "description": tool_text, "parameters": { "type": "object" }
+            } }]
         }))
         .unwrap();
         let anthropic = serde_json::to_vec(&json!({
             "model": "gemini-2.5-pro",
             "max_tokens": 1024,
             "system": [{ "type": "text", "text": system }],
-            "messages": [{ "role": "user", "content": "hello" }]
+            "messages": [{ "role": "user", "content": "hello" }],
+            "tools": [{
+                "name": "read_file", "description": tool_text, "input_schema": { "type": "object" }
+            }]
         }))
         .unwrap();
         let headers = HeaderMap::new();
@@ -6159,6 +6213,9 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
                     waf.sanitize(&mut draft, &slot).unwrap();
                     let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
                     let wire = serde_json::to_value(&outbound.payload).unwrap();
+                    let tools = wire_tools.get_or_insert_with(|| wire["tools"].clone());
+                    assert!(tools.to_string().contains("Platform: any"), "{tools}");
+                    assert_eq!(&wire["tools"], tools, "{entry}/{label}/pass {pass}");
                     let system_text = wire["systemInstruction"]["parts"][0]["text"]
                         .as_str()
                         .unwrap_or_default();

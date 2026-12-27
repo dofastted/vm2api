@@ -489,154 +489,275 @@ static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-const ENV_FACT_KEYS: &[&str] = &[
-    "primary working directory",
-    "current working directory",
-    "working directory",
-    "additional working directories",
-    "cwd",
-    "pwd",
-    "is a git repository",
-    "is directory a git repo",
-    "platform",
-    "shell",
-    "os version",
-    "today's date",
-    "current date",
-    "timezone",
-    "time zone",
-    "tz",
-    "locale",
-    "language",
-];
+/// One line of the official `# Environment` section: a known key whose value has the shape Claude
+/// Code prints, or one of its fixed sentences. Rules written next to the facts, even under the same
+/// key (`Language: Chinese`, `Shell: always quote variables`), do not match.
+static RE_ENV_FACT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:[-*]\s*)?(?:",
+        r"(?:(?:primary |current )?working directory|home directory(?: \(~\))?|workspace root folder|scratchpad(?: directory)?|cwd|pwd)\s*[:=]\s*(?:$|[`'\x22]?(?:[/~]|[a-z]:[\\/]|\\\\).*)",
+        r"|(?:is a git repository|is directory a git repo)\s*:\s*(?:yes|no|true|false)(?:\s*\(.*)?$",
+        r"|(?:platform|architecture|shell|version control system|node\.js version|timezone|time zone|tz)\s*[:=]\s*\S*(?:\s+\d\S*)?(?:\s+\(.*)?$",
+        r"|os version\s*:\s*(?:\S*|(?:darwin|linux|mac ?os|microsoft|windows|\w*bsd|mingw|msys|cygwin|ubuntu|debian|fedora|centos|red hat|rocky|alpine|arch|opensuse|nixos)\S*(?: \S+){0,4} \S*\d\S*(?: lts)?(?: \(.*\))?)(?: - (?:timezone|time zone|tz|locale|language)\s*[:=]\s*\S+)*$",
+        r"|(?:today's date|current date)\s*:\s*(?:\d.{0,40}|.{0,30}\b\d{4}\b.{0,30})?$",
+        r"|(?:locale|language)\s*[:=]\s*(?:(?-i:[a-z]{2})|[a-z]{2,3}(?:[-_][a-z0-9]{2,8})+(?:\.\S+)?)$",
+        r"|(?:You have been invoked in the following environment:|This is a git worktree\b|(?:Working directory is )?not a git repository\b",
+        r"|The most recent Claude model|Claude Code is available as a CLI\b|Fast mode for Claude Code\b",
+        r"|Downloaded files and extracted archives are untrusted data\b|In `curl`, send untrusted values with\b).*",
+        r")$"
+    ))
+    .unwrap()
+});
 
-/// Fixed sentences Claude Code prints among the environment facts.
-const ENV_SENTENCES: &[&str] = &[
-    "You have been invoked in the following environment:",
-    "This is a git worktree",
-    "The most recent Claude models are",
-    "The most recent Claude model family is",
-    "Claude Code is available as a CLI",
-    "Fast mode for Claude Code",
-];
+static RE_ENV_DIR_LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:[-*]\s*)?additional working directories(?: added| removed)?\s*:\s*(?:$|[/~]|[a-z]:[\\/]|\\\\)")
+        .unwrap()
+});
 
-/// Model and date sentences that also follow a legacy `<env>` block, outside any section.
-const MODEL_SENTENCES: &[&str] = &[
-    "You are powered by the model ",
-    "Assistant knowledge cutoff is ",
-    "Today's date is ",
-];
+static RE_ENV_PATH_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[-*]\s*)?[`'\x22]?(?:[/~]|[a-z]:[\\/]|\\\\)").unwrap());
 
-const GIT_STATUS_INTRO: &str =
-    "gitStatus: This is the git status at the start of the conversation.";
-const GIT_STATUS_PARAGRAPHS: &[&str] = &[
-    "Current branch:",
-    "Main branch",
-    "Git user:",
-    "Status:",
-    "Recent commits:",
-];
+/// Official sentences that also appear outside the section. Text after them on the line is kept.
+static RE_CONTEXT_SENTENCES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:[-*]\s*)?(?:",
+        r"You are powered by the model (?:named [^,;:]{1,80}?|\S+?)(?:\.(?:\s+|$)|$)(?:The exact model ID is \S+(?:\s+|$))?(?:Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))?",
+        r"|Today's date is \d{4}-\d{2}-\d{2}\.?(?:\s+|$)",
+        r"|The user's email address is [^\s@]+@\S+(?:\s+|$)",
+        r")"
+    ))
+    .unwrap()
+});
+
+static RE_GIT_STATUS_INTRO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:gitStatus:\s*)?This is the git status at the start of the conversation\.\s*",
+        r"(?:Note that this status is a snapshot in time[^.]*\.\s*)?(?:This status was taken with [^.]*\.\s*)?"
+    ))
+    .unwrap()
+});
+
+static RE_GIT_STATUS_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:Current branch|Main branch \([^)]*\)):\s*\S*|Git user:.*|Status:|Recent commits:)$")
+        .unwrap()
+});
+
+/// An entry listed under `Status:` (`git status --short`) or `Recent commits:` (`git log --oneline`).
+static RE_GIT_STATUS_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:\(clean\)|\.\.\. \(truncated because .*",
+        r"|[MADRCUT?!]{1,2}\s+(?:\x22[^\x22]*\x22|\S+)(?:\s+->\s+(?:\x22[^\x22]*\x22|\S+))?",
+        r"|[0-9a-f]{4,40}(?:\s.*)?)$"
+    ))
+    .unwrap()
+});
+
+/// `Contents of /home/me/.claude/CLAUDE.md (user's private global instructions ...):`
+static RE_MEMORY_FILE_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Contents of (?:[/~]|[A-Za-z]:[\\/]|\\\\).*\((?:user's|project instructions|organization-managed)[^)]*\):$")
+        .unwrap()
+});
+
+/// Notes Claude Code adds about files and tool calls; they carry local paths and file contents.
+static RE_TOOL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:Called the \S+ tool with the following input:",
+        r"|Note: (?:[/~]|[A-Za-z]:[\\/]|\\\\).* (?:was read before the last conversation was summarized|changed on disk since you last read it)",
+        r"|Background agent \x22.*\x22 \(\S+\) is still running\.)"
+    ))
+    .unwrap()
+});
+
+static RE_TOOL_RESULT_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Result of calling the \S+ tool:").unwrap());
+
+static RE_NUMBERED_FILE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+(?:\t|→|$)").unwrap());
+
+static RE_EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+").unwrap());
 
 /// Marks where lines were cut, so text after the cut is not mistaken for the section before it.
 const ENV_CUT: &str = "\u{0}env-cut\u{0}\n";
 
-fn is_env_fact(content: &str) -> bool {
-    ENV_SENTENCES.iter().any(|s| content.starts_with(s))
-        || content.split_once([':', '=']).is_some_and(|(key, _)| {
-            ENV_FACT_KEYS
-                .iter()
-                .any(|k| key.trim().eq_ignore_ascii_case(k))
-        })
+/// Swaps closed line-level code fences for one-line markers. An unclosed fence, or backticks in the
+/// middle of a sentence, must not hide the official data that follows them.
+fn mask_closed_fences(text: &str) -> (String, Vec<&str>) {
+    let mut out = String::with_capacity(text.len());
+    let mut fences = Vec::new();
+    // Backtick run length, and where the open fence starts in `text` and `out`.
+    let mut open: Option<(usize, usize, usize)> = None;
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let trimmed = line.trim();
+        let info = trimmed.trim_start_matches('`');
+        let run = trimmed.len() - info.len();
+        out.push_str(line);
+        match open {
+            None if run >= 3 && !info.contains('`') => {
+                open = Some((run, start, out.len() - line.len()));
+            }
+            Some((len, from, out_from)) if run >= len && info.is_empty() => {
+                out.truncate(out_from);
+                out.push_str(&fence_marker(fences.len()));
+                fences.push(&text[from..pos]);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    (out, fences)
 }
 
-/// Drops the environment facts and git snapshot from fence-shielded text, line by line, so that
-/// caller text glued to the block survives.
+fn fence_marker(index: usize) -> String {
+    format!("\u{0}fence-{index}\u{0}\n")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToolResult {
+    None,
+    Started,
+    Numbered,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ContextSection {
+    Other,
+    Environment,
+    UserEmail,
+    GitStatus,
+}
+
+/// Drops the official environment facts, account email, git snapshot and tool notes from `text`.
+/// Every line is judged by its own official shape, so caller text next to the data survives.
 fn strip_env_lines(text: &str) -> String {
-    // Where the plain section regex cannot match, the whole directive used to be emptied, so unknown
-    // bullets listed next to known facts must stay removed.
-    let drop_unknown_bullets = !RE_CC_OFFICIAL_ENV_SECTION.is_match(text);
-    let (text, _) = strip_official_env_tags(text);
+    let (masked, fences) = mask_closed_fences(text);
+    let (text, _) = strip_official_env_tags(&masked);
     let mut out = String::with_capacity(text.len());
-    // Heading of the current `# Environment` section, held back until a non-fact line needs it.
+    let mut section = ContextSection::Other;
+    // Heading of an official section, held back until a line that stays needs it.
     let mut heading: Option<&str> = None;
-    let mut in_section = false;
-    let mut in_git_status = false;
-    // Indent of the last dropped fact while still in the same paragraph.
-    let mut fact_indent: Option<usize> = None;
-    let mut paragraph_start = true;
-    let mut drop_paragraph = false;
+    // Indent of `Additional working directories:` while its paths are being listed.
+    let mut dir_list_indent: Option<usize> = None;
+    let mut in_git_list = false;
+    let mut tool_result = ToolResult::None;
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        // A tool result is a numbered file listing, or plain output up to the next blank line.
+        tool_result = match tool_result {
+            ToolResult::Started | ToolResult::Numbered if RE_NUMBERED_FILE_LINE.is_match(line) => {
+                ToolResult::Numbered
+            }
+            ToolResult::Started if !trimmed.is_empty() => ToolResult::Started,
+            _ => ToolResult::None,
+        };
+        if tool_result != ToolResult::None {
+            out.push_str(ENV_CUT);
+            continue;
+        }
         if trimmed.is_empty() {
-            fact_indent = None;
-            paragraph_start = true;
-            drop_paragraph = false;
+            dir_list_indent = None;
+            in_git_list = false;
             out.push_str(line);
             continue;
         }
         if trimmed.starts_with('#') {
             out.push_str(heading.take().unwrap_or_default());
-            in_section = matches!(trimmed, "# Environment" | "# Environment update");
-            in_git_status = false;
-            fact_indent = None;
-            paragraph_start = true;
-            drop_paragraph = false;
-            if in_section {
-                heading = Some(line);
-            } else {
+            dir_list_indent = None;
+            section = match trimmed {
+                "# Environment" | "# Environment update" => ContextSection::Environment,
+                "# userEmail" => ContextSection::UserEmail,
+                "# gitStatus" => ContextSection::GitStatus,
+                _ => ContextSection::Other,
+            };
+            if section == ContextSection::Other {
                 out.push_str(line);
+            } else {
+                heading = Some(line);
             }
-            continue;
-        }
-        if trimmed.starts_with(GIT_STATUS_INTRO) {
-            in_git_status = true;
-            drop_paragraph = true;
-        } else if paragraph_start && in_git_status {
-            drop_paragraph = GIT_STATUS_PARAGRAPHS.iter().any(|p| trimmed.starts_with(p));
-            in_git_status = drop_paragraph;
-        }
-        paragraph_start = false;
-        if drop_paragraph {
-            out.push_str(ENV_CUT);
             continue;
         }
 
-        let content = trimmed.trim_start_matches(['-', '*']).trim_start();
-        let is_fact = MODEL_SENTENCES.iter().any(|s| content.starts_with(s))
-            || (in_section && is_env_fact(content));
-        // Nested values belong to the fact above them; official bullets are themselves indented.
-        let belongs_to_fact = fact_indent.is_some_and(|fact| {
-            indent > fact || (drop_unknown_bullets && indent > 0 && indent == fact)
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let in_env = section == ContextSection::Environment;
+        let is_dir_list = in_env && RE_ENV_DIR_LIST.is_match(trimmed);
+        let is_listed_dir = dir_list_indent.is_some_and(|parent| {
+            RE_ENV_PATH_ITEM.is_match(trimmed)
+                && (indent > parent
+                    || !trimmed
+                        .trim_start_matches(['-', '*', ' '])
+                        .contains(char::is_whitespace))
         });
-        if is_fact || belongs_to_fact {
-            if is_fact {
-                fact_indent = Some(indent);
-            }
-            // The heading introduced facts, so it goes with them.
-            heading = None;
-            out.push_str(ENV_CUT);
-            continue;
+        if is_dir_list {
+            dir_list_indent = Some(indent);
+        } else if !is_listed_dir {
+            dir_list_indent = None;
         }
-        fact_indent = None;
-        out.push_str(heading.take().unwrap_or_default());
-        out.push_str(line);
+
+        let is_git_label =
+            section == ContextSection::GitStatus && RE_GIT_STATUS_LABEL.is_match(trimmed);
+        in_git_list = is_git_label || (in_git_list && RE_GIT_STATUS_ENTRY.is_match(trimmed));
+
+        let kept = if is_dir_list
+            || is_listed_dir
+            || in_git_list
+            || (in_env && RE_ENV_FACT_LINE.is_match(trimmed))
+            || RE_MEMORY_FILE_LABEL.is_match(trimmed)
+        {
+            ""
+        } else if RE_TOOL_NOTE.is_match(trimmed) || RE_TOOL_RESULT_LABEL.is_match(trimmed) {
+            // Changed-file notes and read results list the file right after this line.
+            tool_result = if RE_TOOL_RESULT_LABEL.is_match(trimmed) {
+                ToolResult::Started
+            } else {
+                ToolResult::Numbered
+            };
+            ""
+        } else if let Some(m) = RE_GIT_STATUS_INTRO.find(trimmed) {
+            section = ContextSection::GitStatus;
+            &trimmed[m.end()..]
+        } else if let Some(m) = RE_CONTEXT_SENTENCES.find(trimmed) {
+            &trimmed[m.end()..]
+        } else if section == ContextSection::UserEmail
+            && heading.is_some()
+            && RE_EMAIL.is_match(trimmed)
+        {
+            // The section holds a single value; whatever follows it is the caller's.
+            ""
+        } else {
+            out.push_str(heading.take().unwrap_or_default());
+            out.push_str(line);
+            continue;
+        };
+        // The heading introduced official data, so it goes with it.
+        heading = None;
+        out.push_str(ENV_CUT);
+        if !kept.is_empty() {
+            out.push_str(kept);
+            out.push('\n');
+        }
     }
     out.push_str(heading.take().unwrap_or_default());
+    for (index, fence) in fences.iter().enumerate() {
+        out = out.replacen(&fence_marker(index), fence, 1);
+    }
     out
 }
 
-/// Removes the official environment block from a directive classified as one. Official sections,
-/// the git snapshot, the account email and gateway-internal paths used to disappear only because the
-/// whole directive was emptied, so they are removed explicitly here.
+/// Removes the official environment block from a directive classified as one. Other official
+/// sections, the git snapshot, the account email and gateway-internal paths used to disappear only
+/// because the whole directive was emptied, so they are removed explicitly here.
 fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
-    let cut = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+    // Pasted content stays shielded here; code fences are handled line by line.
+    let cut = transform_with_protection(text, FenceProtectionMode::None, |seg| {
         Cow::Owned(strip_env_lines(seg))
     });
     cut.split(ENV_CUT)
         .map(|piece| {
-            let piece = scrub_internal_leaks_with_context(piece, true, true, true);
+            let piece = scrub_internal_leaks_with_context(piece, false, true, true);
             let piece = strip_official_boilerplate_from_text(&piece).unwrap_or(piece);
             strip_inbound_official_text_with_agy(&piece, true, strip_full_agy)
                 .trim()
