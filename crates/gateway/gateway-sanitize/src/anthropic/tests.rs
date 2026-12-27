@@ -6116,7 +6116,9 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
         true,
     ));
     multi_user.items.push(FlatItem::user_text(0, pr_diff));
-    multi_user.items.push(FlatItem::user_text(0, "Review this diff"));
+    multi_user
+        .items
+        .push(FlatItem::user_text(0, "Review this diff"));
     multi_user.after_parse();
     let mut multi_user_draft = AttemptDraft::from_shared(Arc::new(multi_user));
     AnthropicPreSanitizer

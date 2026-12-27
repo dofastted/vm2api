@@ -5513,8 +5513,7 @@ async fn official_400_guards_attachments_tool_loops_and_live_session_rpm_cluster
 
     // 1. HIGH-2 Repro A: image/PDF refusal must NOT enroll benign caption globally, and requests
     //    carrying attachments must NOT match text-only guards in `Official400Corpus`.
-    let caption =
-        "Please describe this screenshot and extract all visible text accurately in clean bullet points.";
+    let caption = "Please describe this screenshot and extract all visible text accurately in clean bullet points.";
     let bad_image_body = serde_json::json!({
         "model": "claude-opus-4-6",
         "messages": [{
@@ -5612,8 +5611,7 @@ async fn official_400_guards_attachments_tool_loops_and_live_session_rpm_cluster
 
     // 2. HIGH-2 Repro B: trailing `tool_result` (and degenerate `"continue"`) multi-turn refusal
     //    must NOT poison Turn 1's benign workflow prompt globally.
-    let triage_task =
-        "【Matrix】inbox triage: check unread emails via tool and summarize urgent items with owner names.";
+    let triage_task = "【Matrix】inbox triage: check unread emails via tool and summarize urgent items with owner names.";
     let tool_refusal_body = serde_json::json!({
         "model": "claude-opus-4-6",
         "messages": [
@@ -5751,8 +5749,7 @@ async fn official_400_guards_attachments_tool_loops_and_live_session_rpm_cluster
     }
 
     // Unrelated user on the SAME shared API key with a different template & session_id -> ALLOWED.
-    let user_c_prompt =
-        "Help verify our own embedded firmware Ghidra decompiled pseudocode for parse_crc_table checksum.";
+    let user_c_prompt = "Help verify our own embedded firmware Ghidra decompiled pseudocode for parse_crc_table checksum.";
     let user_c_body = serde_json::json!({
         "model": "claude-opus-4-6",
         "messages": [{ "role": "user", "content": user_c_prompt }]
