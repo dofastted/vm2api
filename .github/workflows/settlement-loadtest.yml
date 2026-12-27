@@ -17,7 +17,9 @@ concurrency:
 
 env:
   BEFORE: '278febbe7c5c666542f8d746705b3bf5e5ab41a6'
-  CHANGE: '8a0b0ac3382e2e99c3293aebae7c9fcaa5ab6544'
+  # 修复前后的 #5325
+  PRIOR: '8a0b0ac3382e2e99c3293aebae7c9fcaa5ab6544'
+  CHANGE: 'a626b5f16cb7c5dd358e7be278ef6737b5a41083'
   # 每档时长写在 matrix 里。
   ROUNDS: '3'
   VERIFY: '0'
@@ -26,25 +28,33 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 准备两份源码
+      - name: 准备三份源码
         run: |
           git fetch --no-tags origin refs/pull/5325/head
           git worktree add --detach ../before "$BEFORE"
-          git worktree add --detach ../after "$BEFORE"
-          git -C ../after -c user.name=ci -c user.email=ci@localhost merge --no-edit "$CHANGE"
-          # 两份源码只能差这个 PR 改的文件
-          git diff --name-only "$(git merge-base "$BEFORE" "$CHANGE")" "$CHANGE" | sort >pr.txt
-          git -C ../after diff --name-only "$BEFORE" HEAD | sort >diff.txt
-          cat diff.txt
-          diff pr.txt diff.txt
-          test "$(wc -l <diff.txt)" -eq 7
-          for side in before after; do
+          for pair in "prior $PRIOR" "after $CHANGE"; do
+            read -r side commit <<<"$pair"
+            git worktree add --detach "../$side" "$BEFORE"
+            git -C "../$side" -c user.name=ci -c user.email=ci@localhost merge --no-edit "$commit"
+            # 和改前只能差这个 PR 改的文件
+            git diff --name-only "$(git merge-base "$BEFORE" "$commit")" "$commit" | sort >pr.txt
+            git -C "../$side" diff --name-only "$BEFORE" HEAD | sort >diff.txt
+            cat diff.txt
+            diff pr.txt diff.txt
+            test "$(wc -l <diff.txt)" -eq 7
+          done
+          # 修复前后只差那一个提交
+          git diff "$PRIOR" "$CHANGE" >fix.txt
+          git diff "$(git -C ../prior rev-parse HEAD)" "$(git -C ../after rev-parse HEAD)" >built.txt
+          grep '^[+-]' fix.txt | grep -v '^[+-][+-]' >fix-lines.txt
+          grep '^[+-]' built.txt | grep -v '^[+-][+-]' | diff fix-lines.txt -
+          for side in before prior after; do
             mkdir -p "../$side/crates/gateway/gateway-store/examples"
             cp loadtest/settlement_load.rs "../$side/crates/gateway/gateway-store/examples/"
           done
@@ -54,12 +64,13 @@ jobs:
           RUSTUP_TOOLCHAIN: '1.98.0'
         run: |
           mkdir -p kit/bin kit/src
-          for side in before after; do
-            # 各用各的 target：共用时 cargo 会把第二份当成已编译，拿到第一份的程序
+          for side in before prior after; do
+            # 各用各的 target：共用时 cargo 会把后面的当成已编译，拿到第一份的程序
             (cd "../$side" && cargo build --release --locked -p gateway-store --example settlement_load)
             cp "../$side/target/release/examples/settlement_load" "kit/bin/$side"
           done
           # 确认没有拿错程序：这句话只有改后的代码里有
+          grep -q 'settlement backlog full' kit/bin/prior
           grep -q 'settlement backlog full' kit/bin/after
           ! grep -q 'settlement backlog full' kit/bin/before
           git archive "$BEFORE" migrations docker-compose.yml | tar -x -C kit/src
@@ -78,11 +89,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 完整版 12 档的数据在提交 2b18a2b43 的运行里。这里只补查内存积压：
-          # 完整流程加长到 120 秒，看会不会触发积压上限而拒绝新请求。
-          - { scenario: flow, rates: '500', secs: '120' }
-          - { scenario: flow, rates: '1000', secs: '120' }
-          - { scenario: uniform, rates: '8000', secs: '30' }
+          # 只重跑出过问题的几档，外加一档 1,000 个活跃密钥
+          - { scenario: flow, rates: '500', secs: '120', keys: '100' }
+          - { scenario: flow, rates: '1000', secs: '120', keys: '100' }
+          - { scenario: flow, rates: '1000', secs: '120', keys: '1000' }
+          - { scenario: uniform, rates: '8000', secs: '30', keys: '100' }
+          - { scenario: uniform, rates: '10000', secs: '30', keys: '100' }
+          - { scenario: hot, rates: '10000', secs: '30', keys: '100' }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,6 +109,7 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
           RATES: ${{ matrix.rates }}
           SECS: ${{ matrix.secs }}
+          KEYS: ${{ matrix.keys }}
           SRC: ${{ github.workspace }}/kit/src
           BIN: ${{ github.workspace }}/kit/bin
           OUT: ${{ github.workspace }}/out
@@ -105,7 +119,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: result-${{ matrix.scenario }}-${{ matrix.rates }}
+          name: result-${{ matrix.scenario }}-${{ matrix.rates }}-k${{ matrix.keys }}
           path: out
           retention-days: 90
 

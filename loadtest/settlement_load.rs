@@ -27,7 +27,6 @@ use tracing::{Event, Level, Metadata, Subscriber};
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Handle = Arc<dyn AuthStore>;
 
-const KEYS: usize = 100;
 /// 场景 C 里一直被数据库拒绝的密钥，场景 B 里的热点密钥，都是 0 号。
 const SPECIAL: u16 = 0;
 /// PG 后端空闲时最多攒 10 秒才上报统计，读数前要等过这段时间。
@@ -53,6 +52,8 @@ struct Config {
     rate: f64,
     secs: u64,
     seed: u64,
+    /// 活跃密钥数，最多 1,000。
+    keys: usize,
     drain: Duration,
     /// 每隔多少笔抽一笔，在返回成功后立刻查账本。0 表示不抽。
     verify: usize,
@@ -81,6 +82,7 @@ impl Config {
             rate: env("LT_RATE")?.parse()?,
             secs: env("LT_SECS")?.parse()?,
             seed: env("LT_SEED")?.parse()?,
+            keys: env("LT_KEYS")?.parse()?,
             drain: Duration::from_secs(env("LT_DRAIN_SECS")?.parse()?),
             verify: env("LT_VERIFY")?.parse()?,
             pg: env("LT_PG_URL")?,
@@ -137,8 +139,8 @@ fn schedule(cfg: &Config) -> Vec<Op> {
         }
         let key = match cfg.scenario {
             Scenario::Hot if rng.unit() < 0.5 => SPECIAL,
-            Scenario::Hot => 1 + rng.below(KEYS as u64 - 1) as u16,
-            _ => rng.below(KEYS as u64) as u16,
+            Scenario::Hot => 1 + rng.below(cfg.keys as u64 - 1) as u16,
+            _ => rng.below(cfg.keys as u64) as u16,
         };
         ops.push(Op {
             at_us: at as u64,
@@ -650,11 +652,11 @@ fn quantiles(mut values: Vec<u64>) -> Value {
 }
 
 /// 同时未完成的最大笔数：合计，以及单个密钥。
-fn peaks(mut events: Vec<(u64, i8, u16)>) -> Value {
+fn peaks(mut events: Vec<(u64, i8, u16)>, keys: usize) -> Value {
     // 同一时刻先加后减，宁可多算。
     events.sort_unstable_by_key(|(t, sign, _)| (*t, -*sign));
     let (mut total, mut total_max) = (0i64, 0i64);
-    let mut by_key = vec![(0i64, 0i64); KEYS];
+    let mut by_key = vec![(0i64, 0i64); keys];
     for (_, sign, key) in events {
         total += i64::from(sign);
         total_max = total_max.max(total);
@@ -700,15 +702,19 @@ struct Samples {
 async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let ops = schedule(&cfg);
     let total = ops.len();
-    let keys: Vec<String> = (0..KEYS).map(|k| format!("k{k:03}")).collect();
+    let keys: Vec<String> = (0..cfg.keys).map(|k| format!("k{k:03}")).collect();
     let db = connect(&cfg.pg).await?;
-    db.batch_execute(
+    if !(2..=1_000).contains(&cfg.keys) {
+        return Err("密钥数要在 2 到 1,000 之间".into());
+    }
+    let last_key = cfg.keys - 1;
+    db.batch_execute(&format!(
         "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
          INSERT INTO api_keys(id,name,key,key_hash,status,quota_requests,created_at)
          SELECT id,id,'lt-'||id,md5(id)||md5('x'||id),'active',0,now()::text FROM (
-             SELECT 'k'||lpad(i::text,3,'0') FROM generate_series(0,99) i
+             SELECT 'k'||lpad(i::text,3,'0') FROM generate_series(0,{last_key}) i
              UNION ALL SELECT 'w'||lpad(i::text,3,'0') FROM generate_series(0,47) i) AS s(id)",
-    )
+    ))
     .await?;
 
     // 与 GatewayStore::open 相同的接法和默认值。
@@ -1018,7 +1024,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
     let _ = stop.send(true);
 
     // 对账。金额是 1/1024 的倍数，必须完全相等。
-    let mut expected = vec![(0i64, 0i64, 0i64, 0u64); KEYS];
+    let mut expected = vec![(0i64, 0i64, 0i64, 0u64); cfg.keys];
     let mut expected_total = 0i64;
     for (op, cell) in ctx.ops.iter().zip(&ctx.cells) {
         if cell.state.load(Ordering::Acquire) == REFUSED {
@@ -1076,7 +1082,7 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
             GROUP BY xmin::text) t",
     )
     .await?;
-    let audit_ok = charged.len() == KEYS
+    let audit_ok = charged.len() == cfg.keys
         && wrong.is_empty()
         && ledger == expected_total
         && unmatched == 0
@@ -1129,6 +1135,30 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
             cleared.push((us, key));
         }
     }
+    // 内存积压每半秒一个点，用和未扣费积压相同的办法算增长。
+    let mut staged: Vec<u64> = ctx
+        .cells
+        .iter()
+        .map(|c| load(&c.staged))
+        .filter(|t| *t > 0)
+        .collect();
+    staged.sort_unstable();
+    let mut gone: Vec<u64> = cleared.iter().map(|c| c.0).collect();
+    gone.sort_unstable();
+    let memory: Vec<(f64, f64)> = (1..=cfg.secs * 2)
+        .map(|h| {
+            let us = h * 500_000;
+            let held = staged.partition_point(|t| *t <= us) as f64
+                - gone.partition_point(|t| *t <= us) as f64;
+            (h as f64 / 2.0, held)
+        })
+        .collect();
+    let first_refused = ctx
+        .cells
+        .iter()
+        .filter(|c| c.state.load(Ordering::Acquire) == REFUSED)
+        .map(|c| load(&c.reserved))
+        .min();
     due.sort_unstable();
     done.sort_unstable();
     let backlog_at = |us: u64| {
@@ -1158,19 +1188,22 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         .map(|(k, v)| (k, *v as f64 / samples.n.max(1) as f64))
         .collect();
     let report = json!({
-        "scenario": cfg.name, "rate": cfg.rate, "secs": cfg.secs, "seed": cfg.seed,
+        "scenario": cfg.name, "rate": cfg.rate, "secs": cfg.secs, "seed": cfg.seed, "keys": cfg.keys,
         "total": total, "prepare_secs": prepare_secs,
         "settings": settings, "fsync": shown, "pool_size": pooled_fsync.len(),
         "worker_threads": tokio::runtime::Handle::current().metrics().num_workers(),
         "last_done_secs": last_done_us as f64 / 1e6,
         "returned_secs": returned_us as f64 / 1e6, "stats_secs": stats_us as f64 / 1e6,
         "ok": ok, "failed": failed, "failed_bad_key": failed_bad, "refused": refused,
+        "first_refused_secs": first_refused.map(|us| us as f64 / 1e6),
+        "memory_growth_per_sec": slope(&memory[memory.len() / 3..]),
+        "memory_series": memory.iter().map(|p| p.1).collect::<Vec<_>>(),
         "unreturned": unreturned, "errors": *ctx.errors.lock(),
         "done_in_window": done_in_window,
         "sustained": sustained, "backlog_growth_per_sec": growth, "backlog_tail_mean": tail_mean,
         "backlog_series": series.iter().map(|p| p.1).collect::<Vec<_>>(),
         "latency": quantiles(latency), "start_lag": quantiles(lag), "reserve": quantiles(reserve),
-        "peak_unpaid": peaks(unpaid), "peak_in_memory": peaks(in_memory),
+        "peak_unpaid": peaks(unpaid, cfg.keys), "peak_in_memory": peaks(in_memory, cfg.keys),
         "batches": {
             "n": batches.len(),
             "ops": batches.iter().map(|b| b.size).sum::<u64>(),
@@ -1205,11 +1238,19 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         )))
     };
     let mut out = gz("ops")?;
-    writeln!(out, "op,key,due_us,staged_us,done_us,state")?;
+    writeln!(
+        out,
+        "op,key,due_us,staged_us,done_us,state,at_us,reserved_us"
+    )?;
     for (i, (op, cell)) in ctx.ops.iter().zip(&ctx.cells).enumerate() {
         let (d, s, e) = (load(&cell.due), load(&cell.staged), load(&cell.done));
         let state = cell.state.load(Ordering::Acquire);
-        writeln!(out, "{i},{},{d},{s},{e},{state}", op.key)?;
+        let held = load(&cell.reserved);
+        writeln!(
+            out,
+            "{i},{},{d},{s},{e},{state},{},{held}",
+            op.key, op.at_us
+        )?;
     }
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     // 每笔账单从内存里清掉的时刻，用来看哪些密钥一直没轮到。

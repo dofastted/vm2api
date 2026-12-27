@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 在一台机器上把改前、改后交替跑完一个场景的所有速率和轮次。
+# 在一台机器上把改前、修复前、修复后轮换跑完一个场景的所有速率和轮次。
 # 用法：run.sh <场景> "<速率...>"
-# 需要：SRC（改前源码里的 migrations 和 docker-compose.yml）、BIN（两个程序）、OUT、
-#       ROUNDS、SECS、DRAIN_SECS、VERIFY。每次运行都用全新的数据库和 Redis。
+# 需要：SRC（改前源码里的 migrations 和 docker-compose.yml）、BIN（三个程序）、OUT、
+#       ROUNDS、SECS、KEYS、DRAIN_SECS、VERIFY。每次运行都用全新的数据库和 Redis。
 set -euo pipefail
 scenario=$1
 rates=$2
@@ -48,14 +48,18 @@ if grep -q '文件系统：tmpfs' "$OUT/machine.txt"; then echo '数据库在内
 bad=0
 for rate in $rates; do
   for round in $(seq "$ROUNDS"); do
-    order='before after'
-    ((round % 2 == 0)) && order='after before'
+    # 三轮里每个版本各排一次第一、第二、第三
+    case $((round % 3)) in
+      1) order='before prior after' ;;
+      2) order='prior after before' ;;
+      0) order='after before prior' ;;
+    esac
     for version in $order; do
       name="$scenario-$rate-r$round-$version"
       fresh
       rc=0
       start=$SECONDS
-      LT_SCENARIO=$scenario LT_RATE=$rate LT_SECS=$SECS LT_SEED=$((1000 + round)) \
+      LT_SCENARIO=$scenario LT_RATE=$rate LT_SECS=$SECS LT_SEED=$((1000 + round)) LT_KEYS=$KEYS \
         LT_DRAIN_SECS=$DRAIN_SECS LT_VERIFY=$VERIFY \
         LT_PG_URL="postgresql://vm2api:$PG_PASS@127.0.0.1:5432/vm2api?sslmode=disable" \
         LT_REDIS_URL="redis://:$PG_PASS@127.0.0.1:6379/0" \

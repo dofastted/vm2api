@@ -7,7 +7,7 @@ import statistics
 import sys
 
 NAMES = {"uniform": "A 均匀", "hot": "B 热点", "bad": "C 坏密钥", "flow": "D 完整流程"}
-SIDES = {"before": "改前", "after": "改后"}
+SIDES = {"before": "改前", "prior": "修复前", "after": "修复后"}
 
 
 def calls(run, *kinds, key="window_statements"):
@@ -27,6 +27,8 @@ def row(run):
     written = sum(v for k, v in counters.items() if k.startswith("disk_") and k.endswith("_sectors"))
     fsyncs = sum(i["fsyncs"] or 0 for i in run["io"] if i["object"] == "wal")
     audit = run["audit"]
+    by_key = run["peak_in_memory"]["by_key"]
+    tenth = len(by_key) // 10
     return {
         # 计时窗口内的次数除以窗口长度
         "settle": calls(run, "evidence", "charge") / secs,
@@ -49,6 +51,13 @@ def row(run):
         "unpaid_key": run["peak_unpaid"]["key"],
         "memory": run["peak_in_memory"]["total"],
         "memory_key": run["peak_in_memory"]["key"],
+        "memory_growth": run["memory_growth_per_sec"],
+        # 事先定下的标准：后三分之二时间每秒增长不超过到达速率的 1%
+        "memory_flat": run["memory_growth_per_sec"] <= 0.01 * run["total"] / secs,
+        "low": statistics.median(by_key[:tenth]),
+        "high": statistics.median(by_key[-tenth:]),
+        "refused": run["refused"],
+        "first": run["first_refused_secs"],
         "cpu": 100 * (1 - idle / ticks) if ticks else float("nan"),
         "ok": run["sustained"],
         "failed": run["failed"] + run["refused"] + run["unreturned"],
@@ -81,9 +90,9 @@ def main(root):
             broken.append(f"{name}：没跑完，退出码 {code}")
             continue
         runs.append((list(NAMES).index(scenario), int(rate), list(SIDES).index(side), int(rnd[1:]), data))
-    runs.sort(key=lambda r: r[:4])
-    flat = [(s, rate, side, rnd, row(data), data) for s, rate, side, rnd, data in runs]
-    label = lambda s, rate: f"{list(NAMES.values())[s]} {rate:,}/秒"
+    runs.sort(key=lambda r: (r[0], r[1], r[4]["keys"], r[2], r[3]))
+    flat = [(s, (rate, data["keys"]), side, rnd, row(data), data) for s, rate, side, rnd, data in runs]
+    label = lambda s, load: f"{list(NAMES.values())[s]} {load[0]:,}/秒 {load[1]:,} 个密钥"
     side_name = list(SIDES.values())
 
     out = ["## 每组三轮的中位数", ""]
@@ -105,6 +114,18 @@ def main(root):
     table(out, ["场景", "版本", "结算提交/秒", "预占提交/秒", "WAL 刷盘/秒", "每笔提交次数",
                 "每批含等连接 中位/p99 ms", "每批笔数", "单笔 中位/p99 ms",
                 "最大积压 总/单密钥（三轮最大）", "整机 CPU", "跟上", "对账"], lines)
+
+    out += ["## 内存积压和拒绝，每一轮", ""]
+    lines = []
+    for s, rate, side, rnd, r, d in flat:
+        first = "—" if r["first"] is None else f"{r['first']:.1f}"
+        lines.append([
+            label(s, rate), str(rnd), side_name[side], f"{r['refused']:,}", first,
+            f"{r['memory']:,} / {r['memory_key']:,}", f"{r['low']:,.0f} / {r['high']:,.0f}",
+            f"{r['memory_growth']:+.1f}", "是" if r["memory_flat"] else "否",
+        ])
+    table(out, ["场景", "轮", "版本", "拒绝", "首次拒绝 秒", "内存积压最大 总/单密钥",
+                "峰值中位 编号最小/最大的一成密钥", "内存积压每秒增长", "不持续增长"], lines)
 
     out += ["## 每一轮", ""]
     lines = []
