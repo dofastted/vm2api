@@ -3206,7 +3206,7 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
         queue(&format!("b{i:03}"), 0);
     }
     let mut seen = std::collections::BTreeSet::new();
-    for round in 1..=5 {
+    for round in 1..=6 {
         let ops = auth.take_local_ops(None, None, true, 4);
         assert_eq!(ops.len(), 4);
         for (_, delta) in ops {
@@ -3215,8 +3215,16 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
         }
     }
     assert_eq!(seen.len(), 20);
-    // A batch with room takes everything, also what came in meanwhile.
+    // A batch with room takes everything, also what came in meanwhile, although
+    // it starts in the middle of a pass.
     assert_eq!(auth.take_local_ops(None, None, true, 100).len(), 20);
+    assert!(auth.local_dirty_queue.is_empty());
+    // A key which fills a batch alone keeps the rest for the next one.
+    for round in 0..6 {
+        queue("b000", round);
+    }
+    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 4);
+    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 2);
     assert!(auth.local_dirty_queue.is_empty());
     pg.cleanup().await;
 }
