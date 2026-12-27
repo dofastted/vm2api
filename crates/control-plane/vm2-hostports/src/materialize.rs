@@ -194,6 +194,20 @@ pub fn is_crag_inference_slot(
         || crate::rollback::inspect_installed_crag_entry(env, vm)
 }
 
+/// Whether the slot has a published CRAG tree that is its inference kernel: only a kernel sync may
+/// replace it. Custom-OS slots repair the shared store instead.
+pub(crate) fn protects_installed_crag(
+    env: &vm2_crag::package::PackageEnv,
+    vm: &Value,
+    routing: &JsValue,
+) -> bool {
+    !env.is_custom_os_slot(Some(vm))
+        && env
+            .installed_root(vm)
+            .is_some_and(|p| p.join("manifest.json").is_file())
+        && is_crag_inference_slot(env, vm, routing)
+}
+
 /// `materializeWrapCli(projectRoot, vm, { uid, gid })`.
 pub fn materialize_wrap_cli(
     ctx: &LayoutCtx<'_>,
@@ -277,7 +291,9 @@ pub fn materialize_wrap_cli(
                 tracing::warn!(
                     vm = %id,
                     code = refreshed["code"].as_str().unwrap_or(""),
-                    error = refreshed["error"].as_str().unwrap_or(""),
+                    error = %vm2_cluster::migration::redact_secrets(
+                        refreshed["error"].as_str().unwrap_or("")
+                    ),
                     "[wrap-cli] CRAG auth CLI refresh failed; the wrap install goes on"
                 );
             }
@@ -1070,6 +1086,60 @@ pub(crate) mod tests {
         assert_eq!(r3["ok"], true, "{r3}");
         assert_eq!(r3["auth_cli_changed"], false);
         assert_eq!(fs::read(crag_tree.join("manifest.json")).unwrap(), stale);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The kernel switch keeps `kernel_installation`; the slot's CRAG tree is only the auth CLI
+    /// again, for the official Claude Code bootstrap and for a wrap sync.
+    #[test]
+    fn a_slot_switched_back_to_wrap_gets_its_auth_crag_repaired() {
+        let root = temp_root("wrap-again");
+        let wrap_src = root.join("share/wrap-cli");
+        fs::create_dir_all(&wrap_src).unwrap();
+        fs::write(wrap_src.join(WRAP_CLI_BIN), b"#!/bin/sh\necho cli\n").unwrap();
+        fs::write(wrap_src.join(WRAP_KERNEL_BIN), fake_elf64(b"wrap-kernel")).unwrap();
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        let mut vm = json!({
+            "id": "slot-wrap-again",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "crag",
+            "kernel_installation": { "kernel": "crag" },
+        });
+        let r = materialize_crag_v2(&ctx, &vm, None, None, true);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(protects_installed_crag(package.env(), &vm, ctx.routing));
+
+        vm["dataplane"] = json!("wrap");
+        let r = materialize_wrap_cli(&ctx, &vm, None, None);
+        assert_eq!(r["ok"], true, "{r}");
+
+        // Official Claude Code bootstrap: the native binary is gone and may be staged again.
+        let tree = wrap_cli_home_dir(&root, "slot-wrap-again").join(CRAG_V2_DIR);
+        let claude = tree.join("claude-code-2.1.321/claude");
+        fs::remove_file(&claude).unwrap();
+        assert!(!protects_installed_crag(package.env(), &vm, ctx.routing));
+        let r = materialize_crag_v2(&ctx, &vm, None, None, false);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(claude.is_file());
+
+        // Wrap sync: the same damage is repaired along with the wrap files.
+        fs::remove_file(&claude).unwrap();
+        let r = materialize_wrap_cli(&ctx, &vm, None, None);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["auth_cli_changed"], true);
+        assert!(claude.is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

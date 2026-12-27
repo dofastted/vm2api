@@ -1415,14 +1415,11 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                     check_license: &check,
                     routing: &routing,
                 };
-                let env = self.deps.package.env();
-                // A published tree of a slot serving CRAG is its inference kernel: only a kernel
-                // sync may replace it. Custom-OS slots repair the shared store instead.
-                let protected = !env.is_custom_os_slot(Some(&v))
-                    && env
-                        .installed_root(&v)
-                        .is_some_and(|p| p.join("manifest.json").is_file())
-                    && crate::materialize::is_crag_inference_slot(env, &v, &routing);
+                let protected = crate::materialize::protects_installed_crag(
+                    self.deps.package.env(),
+                    &v,
+                    &routing,
+                );
                 let vm_id = v.get("id").and_then(Value::as_str).unwrap_or("");
                 if protected {
                     tracing::warn!(
@@ -1435,7 +1432,9 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                         tracing::warn!(
                             vm = %vm_id,
                             code = r["code"].as_str().unwrap_or(""),
-                            error = r["error"].as_str().unwrap_or(""),
+                            error = %vm2_cluster::migration::redact_secrets(
+                                r["error"].as_str().unwrap_or("")
+                            ),
                             "[official-cc] staging the CRAG native Claude failed"
                         );
                     }

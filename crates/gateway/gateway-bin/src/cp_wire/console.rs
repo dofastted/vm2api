@@ -582,7 +582,7 @@ pub(crate) fn stage_auth_claude_with(
                 tracing::warn!(
                     vm = vm_id,
                     code,
-                    error,
+                    error = %vm2_cluster::migration::redact_secrets(error),
                     "[slot-shell] CRAG auth CLI refresh failed; login goes on with the installed, still valid tree"
                 );
             }
@@ -944,6 +944,8 @@ mod tests {
             "kernel": "ubuntu-24.04",
             "runtime_type": "docker",
             "dataplane": "wrap",
+            // Left over from before the slot was switched back to `wrap`.
+            "kernel_installation": { "kernel": "crag" },
         });
         let kin_dir = root.join("vms/slot-wrap-1/cli-home/.kin");
         let installed = kin_dir.join("crag-v2");
@@ -994,10 +996,10 @@ mod tests {
 
     #[test]
     fn stage_auth_claude_refuses_overwrite_on_active_crag_inference_slot() {
-        // Only the slot without a dataplane of its own inherits this.
-        let routing =
+        let crag =
             vm2_slot::json_bridge::from_serde(&json!({ "inference": { "dataplane": "crag" } }));
-        for (tag, vm, install_crag_wrapper) in [
+        let unset = JsValue::Null;
+        for (tag, vm, routing, install_crag_wrapper) in [
             (
                 "crag-inherited",
                 json!({
@@ -1005,6 +1007,7 @@ mod tests {
                     "kernel": "ubuntu-24.04",
                     "runtime_type": "docker",
                 }),
+                &crag,
                 false,
             ),
             (
@@ -1015,17 +1018,19 @@ mod tests {
                     "runtime_type": "docker",
                     "dataplane": "crag",
                 }),
+                &unset,
                 false,
             ),
+            // No dataplane anywhere: the last kernel install decides.
             (
                 "crag-kernel-install",
                 json!({
                     "id": "slot-crag-ki",
                     "kernel": "ubuntu-24.04",
                     "runtime_type": "docker",
-                    "dataplane": "wrap",
                     "kernel_installation": { "kernel": "crag" },
                 }),
+                &unset,
                 false,
             ),
             (
@@ -1036,6 +1041,7 @@ mod tests {
                     "runtime_type": "docker",
                     "dataplane": "wrap",
                 }),
+                &unset,
                 true,
             ),
         ] {
@@ -1065,7 +1071,7 @@ mod tests {
                 wrap: &wrap,
                 package: &package,
                 check_license: &allow_license,
-                routing: &routing,
+                routing,
             };
             let slot_env = vm2_slot::env::SlotEnv::empty();
 

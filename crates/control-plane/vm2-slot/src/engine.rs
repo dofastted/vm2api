@@ -113,13 +113,25 @@ pub fn is_crag_v2(vm: &JsValue, routing: &JsValue) -> bool {
         && resolve_crag_kernel_version(vm, routing) == Some("v2")
 }
 
-/// Whether CRAG v2 is (or was last installed as) the slot's inference kernel: the resolved
-/// dataplane (own value, alias or the global routing it inherits), the recorded kernel install, or
-/// the runtime variant. Such a slot executes the CRAG tree a login only needs `claude` from.
+/// Whether CRAG v2 is the slot's inference kernel. Such a slot executes the CRAG tree a login only
+/// needs `claude` from.
+///
+/// The dataplane decides: the slot's own (or an alias), else the global one it inherits. The last
+/// kernel install and the runtime variant count only when neither names one: a kernel switch
+/// leaves both behind, so a slot moved back to `wrap` still carries its CRAG install.
 pub fn is_active_crag_slot(vm: &JsValue, routing: &JsValue) -> bool {
+    if is_codex_vm(vm) {
+        return false;
+    }
+    let mut plane = normalize_kernel_dataplane(vm.get("dataplane"), true);
+    if plane.is_empty() {
+        plane = normalize_kernel_dataplane(get(routing.get("inference"), "dataplane"), true);
+    }
+    if !plane.is_empty() {
+        return plane == "crag";
+    }
     let word = |v: Option<&JsValue>| js_trim(&str_nullish(v)).to_lowercase();
-    resolve_kernel_dataplane(vm, routing) == Some("crag")
-        || word(get(vm.get("kernel_installation"), "kernel")) == "crag"
+    word(get(vm.get("kernel_installation"), "kernel")) == "crag"
         || word(get(vm.get("runtime"), "runtime_variant")) == "crag-v2"
 }
 
