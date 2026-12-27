@@ -974,6 +974,9 @@ mod check_boot_tests {
             .update_config(&patch(json!([" px-1 ", "", "px-1"])))
             .unwrap();
         assert_eq!(listed(&c), ["px-1"]);
+        // The check a degraded switch repeats under the lock that binds.
+        assert!(c.pool.allows_degraded_switch("px-1"));
+        assert!(!c.pool.allows_degraded_switch("px-2"));
         for (ids, code) in [
             (json!("px-1"), "invalid_degraded_pool_ids"),
             (json!(["px-gone"]), "degraded_pool_proxy_not_found"),
@@ -988,6 +991,7 @@ mod check_boot_tests {
         assert_eq!(listed(&c), ["px-1"]);
         c.pool.update_config(&patch(json!([]))).unwrap();
         assert!(listed(&c).is_empty());
+        assert!(c.pool.allows_degraded_switch("px-2"));
     }
 
     #[test]

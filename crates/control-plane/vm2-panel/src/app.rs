@@ -976,7 +976,13 @@ mod mutation_cache_tests {
         fn proxy_row(&self, _: &str) -> Option<Value> {
             Some(json!({"enabled":true}))
         }
-        async fn rebind_exit(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        async fn rebind_exit(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            degraded_switch: bool,
+        ) -> Result<(), String> {
+            assert!(!degraded_switch, "a manual rebind is not held to the list");
             Err("rebind_failed".into())
         }
         fn user_exists(&self, _: &str) -> bool {

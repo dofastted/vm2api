@@ -97,6 +97,10 @@ pub trait ConsoleSlot: Send + Sync {
         oauth: Value,
         actor: &'a str,
     ) -> BoxFut<'a, Result<Value, (Option<String>, String)>>;
+    /// The proxy pool's IPv6 switch (`proxy_pool_config.ipv6_enabled`).
+    fn ipv6_enabled(&self) -> bool {
+        false
+    }
     /// `Date.now()`.
     fn now_ms(&self) -> i64;
 }
@@ -294,14 +298,10 @@ impl DockerSlotConsole {
     fn exit_ready(&self, vm: &Value) -> bool {
         let js = Self::js(vm);
         let proxy = js.get("proxy");
+        let allowed = |ipv6: bool| vm2_slot::socks::proxy_blocked_reason(proxy, ipv6).is_none();
+        // Reading the switch can wait for the pool lock, so only an IPv6 exit reads it.
         vm2_slot::naming::has_bound_exit(proxy)
-            && vm2_slot::socks::proxy_blocked_reason(proxy, self.ipv6_enabled()).is_none()
-    }
-
-    fn ipv6_enabled(&self) -> bool {
-        self.env
-            .get("VM2API_IPV6_ENABLED")
-            .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+            && (allowed(false) || allowed(self.slot.ipv6_enabled()))
     }
 
     /// `capture(args, options)`: `slotExecCmd(vm, args, { user: execUser })` + `execCapture`.
@@ -840,6 +840,8 @@ mod tests {
     struct PathSlot {
         vm: Value,
         env: SlotEnv,
+        /// `None`: reading the switch fails the test.
+        ipv6: Option<bool>,
     }
 
     impl ConsoleSlot for PathSlot {
@@ -880,9 +882,48 @@ mod tests {
         ) -> BoxFut<'a, Result<Value, (Option<String>, String)>> {
             Box::pin(async { Ok(json!({ "ok": true })) })
         }
+        fn ipv6_enabled(&self) -> bool {
+            self.ipv6.expect("only an IPv6 exit reads the switch")
+        }
         fn now_ms(&self) -> i64 {
             0
         }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_exit_is_ready_only_while_the_pool_allows_ipv6() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-v6-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = start_mock_docker(&dir.join("docker.sock"), |_, _| {
+            (0, String::new(), String::new())
+        });
+        for (host, ipv6, ready) in [
+            ("2001:db8::1", Some(false), false),
+            ("2001:db8::1", Some(true), true),
+            ("192.0.2.1", None, true),
+        ] {
+            let slot = PathSlot {
+                vm: json!({
+                    "id": "vm-6",
+                    "proxy": { "id": "px-1", "scheme": "socks5", "host": host, "port": 1080 },
+                }),
+                env: SlotEnv::empty(),
+                ipv6,
+            };
+            // The old process variable no longer decides.
+            let env = SlotEnv::empty().with("VM2API_IPV6_ENABLED", if ready { "0" } else { "1" });
+            let console = DockerSlotConsole::new(Arc::new(slot), docker.docker_hosts(), env);
+            let SlotShellCheck::Ok { exit_ready, .. } = console.check_shell("vm-6") else {
+                panic!("the slot has a terminal");
+            };
+            assert_eq!(exit_ready, ready, "{host}");
+        }
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -909,6 +950,7 @@ mod tests {
             Arc::new(PathSlot {
                 vm,
                 env: SlotEnv::empty(),
+                ipv6: None,
             }),
             docker.docker_hosts(),
             SlotEnv::empty(),
@@ -957,6 +999,7 @@ mod tests {
             Arc::new(PathSlot {
                 vm,
                 env: SlotEnv::empty(),
+                ipv6: None,
             }),
             docker.docker_hosts(),
             SlotEnv::empty(),
@@ -992,6 +1035,7 @@ mod tests {
             Arc::new(PathSlot {
                 vm,
                 env: SlotEnv::empty(),
+                ipv6: None,
             }),
             docker.docker_hosts(),
             SlotEnv::empty(),

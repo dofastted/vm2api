@@ -21,6 +21,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import {
   partitionProxyBatchTargets,
+  type ProxyBatchProgress,
   runProxyBatchOperation,
   summarizeProxyBatchOutcomes,
 } from '@/features/proxies/proxy-batch-model'
@@ -47,9 +48,12 @@ import {
   degradedPoolChange,
   degradedPoolEntries,
   degradedPoolIds,
+  importOutcome,
   importProbeTargets,
   importToDegradedPool,
+  leavesNoneToAssign,
   poolBindLimit,
+  poolErrorText,
   searchPoolChoices,
   setAllChecked,
 } from './degraded-pool'
@@ -129,6 +133,7 @@ function PickerForm({
     setSelected((cur) => setAllChecked(cur, [proxy], checked))
   }, [])
   const { add, remove } = degradedPoolChange(initial, selected, proxies)
+  const noneLeft = leavesNoneToAssign(proxies, initial, selected, limit)
 
   return (
     <>
@@ -170,6 +175,18 @@ function PickerForm({
           {query.trim() ? '没有匹配的节点。' : '代理池里还没有可选的节点。'}
         </p>
       )}
+      {noneLeft ? (
+        <p
+          role='alert'
+          className='flex items-start gap-2 rounded-lg bg-caution-1 px-3 py-2 text-xs text-caution-5'
+        >
+          <AlertTriangle
+            aria-hidden='true'
+            className='mt-0.5 size-3.5 shrink-0'
+          />
+          保存后，名单外没有能自动分配的代理节点。新账号会分不到代理，或只能用本地代理。
+        </p>
+      ) : null}
       <DialogFooter className='items-center'>
         <span className='text-xs text-muted-foreground tabular-nums'>
           新加入 {add.length} 个，移除 {remove.length} 个
@@ -181,7 +198,7 @@ function PickerForm({
           disabled={saving || add.length + remove.length === 0}
           onClick={() => onSave({ add, remove })}
         >
-          保存名单
+          {noneLeft ? '仍然保存' : '保存名单'}
         </Button>
       </DialogFooter>
     </>
@@ -190,9 +207,12 @@ function PickerForm({
 
 function ImportForm({
   importing,
+  failed,
   onImport,
 }: {
   importing: boolean
+  /** 上次导入里无法识别的行数。 */
+  failed: number
   onImport: (text: string, scheme: ProxyScheme) => void
 }) {
   const [text, setText] = useState('')
@@ -228,6 +248,11 @@ function ImportForm({
           IPv6 地址要加方括号，写成 [地址]:端口，例如
           [2001:db8::1]:1080。代理池里已有的节点不会重复添加，会直接加入名单。
         </p>
+        {failed ? (
+          <p role='alert' className='text-xs text-caution-5'>
+            {`有 ${failed} 行无法识别（# 开头的注释行也算），没有导入，其余的已处理。原文还在上面，改好后可以整段再导入一次。`}
+          </p>
+        ) : null}
       </div>
       <DialogFooter>
         <Button
@@ -250,7 +275,22 @@ export function DegradedProxyPool() {
   const qc = useQueryClient()
   const refresh = useRefreshProxies()
   const [dialog, setDialog] = useState<'pick' | 'import' | null>(null)
-  const [probing, setProbing] = useState<string | null>(null)
+  // 每批导入各探测各的；探测期间可以继续改名单或再导入。
+  const [probes, setProbes] = useState<ReadonlyMap<symbol, ProxyBatchProgress>>(
+    new Map()
+  )
+  const probeNodes = async (targets: VmProxySnap[]) => {
+    const batch = Symbol('probe')
+    const done = await runProxyBatchOperation({
+      action: 'probe',
+      targets,
+      onProgress: (p) => setProbes((cur) => new Map(cur).set(batch, p)),
+    })
+    setProbes((cur) => new Map([...cur].filter(([key]) => key !== batch)))
+    const { succeeded, failed } = summarizeProxyBatchOutcomes(done.outcomes)
+    toast.info(`节点探测完成：${succeeded} 个正常，${failed} 个失败`)
+    await refresh()
+  }
 
   const change = useMutation({
     mutationFn: changeDegradedPool,
@@ -260,7 +300,7 @@ export function DegradedProxyPool() {
       await refresh()
     },
     onError: async (error: Error) => {
-      toast.error(`专属代理池没有保存：${error.message}`)
+      toast.error(poolErrorText('保存名单', error, pool.data?.proxies ?? []))
       await refresh()
     },
   })
@@ -269,11 +309,8 @@ export function DegradedProxyPool() {
     mutationFn: (v: { text: string; scheme: ProxyScheme }) =>
       importToDegradedPool(v.text, v.scheme),
     onSuccess: async (data) => {
-      const skipped = Number(data.skipped ?? 0)
-      const summary = `新增 ${data.added ?? 0} 个节点，加入名单 ${data.degraded_pool_added ?? 0} 个${
-        skipped ? `；${skipped} 行重复或无法识别` : ''
-      }`
-      if (data.added || data.degraded_pool_added) {
+      const { done, summary } = importOutcome(data)
+      if (done) {
         setDialog(null)
         toast.success(summary)
       } else toast.warning(summary)
@@ -283,18 +320,12 @@ export function DegradedProxyPool() {
         'probe',
         importProbeTargets(data, latest?.proxies ?? [])
       )
-      if (!eligible.length) return
-      const done = await runProxyBatchOperation({
-        action: 'probe',
-        targets: eligible,
-        onProgress: (p) => setProbing(`${p.completed}/${p.total}`),
-      })
-      setProbing(null)
-      const { succeeded, failed } = summarizeProxyBatchOutcomes(done.outcomes)
-      toast.info(`节点探测完成：${succeeded} 个正常，${failed} 个失败`)
+      if (eligible.length) void probeNodes(eligible)
+    },
+    onError: async (error: Error) => {
+      toast.error(poolErrorText('导入', error, pool.data?.proxies ?? []))
       await refresh()
     },
-    onError: (error: Error) => toast.error(`导入失败：${error.message}`),
   })
 
   const entries = degradedPoolEntries(pool.data)
@@ -305,6 +336,9 @@ export function DegradedProxyPool() {
     (e) => e.proxy?.blocked_reason === 'ipv6_disabled'
   )
   const busy = change.isPending || importNodes.isPending
+  const running = [...probes.values()]
+  const total = (key: 'completed' | 'total') =>
+    running.reduce((sum, p) => sum + p[key], 0)
 
   return (
     <section
@@ -336,7 +370,10 @@ export function DegradedProxyPool() {
             size='sm'
             variant='outline'
             disabled={!pool.data || busy}
-            onClick={() => setDialog('import')}
+            onClick={() => {
+              importNodes.reset()
+              setDialog('import')
+            }}
           >
             <Import aria-hidden='true' />
             导入新节点
@@ -433,9 +470,9 @@ export function DegradedProxyPool() {
           </ul>
         </>
       )}
-      {probing ? (
+      {running.length ? (
         <p role='status' className='text-xs text-muted-foreground tabular-nums'>
-          正在探测节点 {probing}
+          正在探测节点 {total('completed')}/{total('total')}
         </p>
       ) : null}
 
@@ -472,6 +509,9 @@ export function DegradedProxyPool() {
           </DialogHeader>
           <ImportForm
             importing={importNodes.isPending}
+            failed={
+              importNodes.data ? importOutcome(importNodes.data).failed : 0
+            }
             onImport={(text, scheme) => importNodes.mutate({ text, scheme })}
           />
         </DialogContent>
