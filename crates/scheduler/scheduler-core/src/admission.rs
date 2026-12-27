@@ -4877,4 +4877,218 @@ mod api_endpoint_protocol_tests {
                 .any(|a| a.node_key == zero_inj_node.node_key)
         );
     }
+
+    #[test]
+    fn exclusive_custom_pool_isolates_strict_tenant_only_keys_on_virtual_pools() {
+        let mk_claude = |id: &str, owner: Option<&str>| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: owner.map(CompactString::from),
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let plat_excl = mk_claude("cf-plat-zero", None);
+        let plat_shared = mk_claude("cf-plat-shared", None);
+        let tenant_excl = mk_claude("cf-tenant-zero", Some("usr_tenant_1"));
+        let tenant_shared = mk_claude("cf-tenant-shared", Some("usr_tenant_1"));
+        let mk_member = |nk: &str, order: i32| PoolMemberConfig {
+            node_key: CompactString::from(nk),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(nk.trim_start_matches("claude_vm:")),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                plat_excl.clone(),
+                plat_shared.clone(),
+                tenant_excl.clone(),
+                tenant_shared.clone(),
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("pool_exclusive_1"),
+                    enabled: true,
+                    exclusive_members: true,
+                    members: vec![
+                        mk_member("claude_vm:cf-plat-zero", 0),
+                        mk_member("claude_vm:cf-tenant-zero", 1),
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("pool_shared_1"),
+                    enabled: true,
+                    exclusive_members: false,
+                    members: vec![
+                        mk_member("claude_vm:cf-plat-shared", 0),
+                        mk_member("claude_vm:cf-tenant-shared", 1),
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    enabled: true,
+                    members: vec![
+                        mk_member("claude_vm:cf-plat-zero", 0),
+                        mk_member("claude_vm:cf-plat-shared", 1),
+                        mk_member("claude_vm:cf-tenant-zero", 2),
+                        mk_member("claude_vm:cf-tenant-shared", 3),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        for node in [&plat_excl, &plat_shared, &tenant_excl, &tenant_shared] {
+            nodes.insert(node.node_key.clone(), Arc::new(NodeRuntimeState::new()));
+        }
+        let now = 1_700_000_000_000u64;
+        let virtual_pool = snap.get_pool("__virtual_claude__").unwrap();
+        let exclusive_pool = snap.get_pool("pool_exclusive_1").unwrap();
+
+        // 1. `__master__` and admin `legacy_scope` keys carry `strict_tenant_only: true` in
+        // production (`resolve_scheduler_owner_scope(false)` -> `("__platform__", true)`).
+        // Neither may poach `pool_exclusive_1` through `__virtual_claude__`.
+        for key_id in ["__master__", "ak_admin_legacy"] {
+            let mut req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+            req.origin_pool_id = virtual_pool.id.clone();
+            req.api_key_scope = scheduler_proto::ApiKeyScope {
+                api_key_id: CompactString::const_new(key_id),
+                pool_binding_mode: PoolBindingMode::LegacyScope,
+                owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                strict_tenant_only: true,
+                ..Default::default()
+            };
+            let (admitted, excluded) = filter_members(&snap, virtual_pool, &req, &nodes, now);
+            assert_eq!(
+                admitted.len(),
+                1,
+                "{key_id} must only admit shared platform node"
+            );
+            assert_eq!(admitted[0].node_key, plat_shared.node_key);
+            assert!(
+                excluded.iter().any(|e| {
+                    e.node == plat_excl.node_key
+                        && e.reason == ExcludeReason::KeyScopeFiltered
+                        && e.detail.contains("pool_exclusive_1")
+                }),
+                "{key_id} must exclude exclusive platform node on virtual pool"
+            );
+        }
+
+        // 2. Regular tenant `legacy_scope` key (`strict_tenant_only: true`) must not poach
+        // even its own tenant-owned node reserved by `pool_exclusive_1` via `__virtual_claude__`.
+        let mut tenant_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        tenant_req.origin_pool_id = virtual_pool.id.clone();
+        tenant_req.api_key_scope = scheduler_proto::ApiKeyScope {
+            api_key_id: CompactString::const_new("ak_tenant_legacy"),
+            pool_binding_mode: PoolBindingMode::LegacyScope,
+            owner_id: Some(CompactString::const_new("usr_tenant_1")),
+            strict_tenant_only: true,
+            ..Default::default()
+        };
+        let (admitted_tenant, excluded_tenant) =
+            filter_members(&snap, virtual_pool, &tenant_req, &nodes, now);
+        assert_eq!(admitted_tenant.len(), 1);
+        assert_eq!(admitted_tenant[0].node_key, tenant_shared.node_key);
+        assert!(excluded_tenant.iter().any(|e| {
+            e.node == tenant_excl.node_key
+                && e.reason == ExcludeReason::KeyScopeFiltered
+                && e.detail.contains("pool_exclusive_1")
+        }));
+
+        // 3. Explicit binding to `pool_exclusive_1` (with `strict_tenant_only: true`) still admits.
+        let mut bound_plat = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        bound_plat.origin_pool_id = exclusive_pool.id.clone();
+        bound_plat.api_key_scope = scheduler_proto::ApiKeyScope {
+            api_key_id: CompactString::const_new("ak_bound_plat"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(exclusive_pool.id.clone()),
+            allowed_pool_ids: vec![exclusive_pool.id.clone()],
+            owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+            strict_tenant_only: true,
+            ..Default::default()
+        };
+        let (admitted_bound_plat, _) =
+            filter_members(&snap, exclusive_pool, &bound_plat, &nodes, now);
+        assert_eq!(admitted_bound_plat.len(), 1);
+        assert_eq!(admitted_bound_plat[0].node_key, plat_excl.node_key);
+
+        let mut bound_tenant = tenant_req.clone();
+        bound_tenant.origin_pool_id = exclusive_pool.id.clone();
+        bound_tenant.api_key_scope.pool_binding_mode = PoolBindingMode::StrictPool;
+        bound_tenant.api_key_scope.default_pool_id = Some(exclusive_pool.id.clone());
+        bound_tenant.api_key_scope.allowed_pool_ids = vec![exclusive_pool.id.clone()];
+        let (admitted_bound_tenant, _) =
+            filter_members(&snap, exclusive_pool, &bound_tenant, &nodes, now);
+        assert_eq!(admitted_bound_tenant.len(), 1);
+        assert_eq!(admitted_bound_tenant[0].node_key, tenant_excl.node_key);
+
+        // 4. `is_admin_diagnostic: true` alone (without `pin_node_key`) reaches `cf-plat-zero`.
+        let mut diag_only = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        diag_only.origin_pool_id = virtual_pool.id.clone();
+        diag_only.is_admin_diagnostic = true;
+        let (admitted_diag_only, _) = filter_members(&snap, virtual_pool, &diag_only, &nodes, now);
+        assert!(
+            admitted_diag_only
+                .iter()
+                .any(|a| a.node_key == plat_excl.node_key)
+        );
+
+        // 5. Explicit `pin_node_key` alone admits only the pinned exclusive node, not others.
+        let mut pin_only = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
+        pin_only.origin_pool_id = virtual_pool.id.clone();
+        pin_only.api_key_scope = scheduler_proto::ApiKeyScope {
+            api_key_id: CompactString::const_new("__master__"),
+            pool_binding_mode: PoolBindingMode::LegacyScope,
+            owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+            strict_tenant_only: true,
+            ..Default::default()
+        };
+        pin_only.pin_node_key = Some(plat_excl.node_key.clone());
+        let (admitted_pin_only, _) = filter_members(&snap, virtual_pool, &pin_only, &nodes, now);
+        assert!(
+            admitted_pin_only
+                .iter()
+                .any(|a| a.node_key == plat_excl.node_key)
+        );
+        pin_only.pin_node_key = Some(plat_shared.node_key.clone());
+        let (admitted_other_pin, excluded_other_pin) =
+            filter_members(&snap, virtual_pool, &pin_only, &nodes, now);
+        assert_eq!(admitted_other_pin.len(), 1);
+        assert_eq!(admitted_other_pin[0].node_key, plat_shared.node_key);
+        assert!(excluded_other_pin.iter().any(|e| {
+            e.node == plat_excl.node_key
+                && e.reason == ExcludeReason::KeyScopeFiltered
+                && e.detail.contains("pool_exclusive_1")
+        }));
+    }
 }
