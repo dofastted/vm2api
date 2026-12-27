@@ -116,6 +116,8 @@ pub(super) struct StagedOverlayOp {
     pub(super) delta: AccumulatedBillingDelta,
     pub(super) handed_off: bool,
     outcome: Option<Receipt>,
+    /// Counted in [`Settlements::backlog`].
+    in_backlog: bool,
 }
 
 /// Most operations in one settlement transaction.
@@ -886,8 +888,7 @@ impl GatewayAuthStore {
             if ops.len() < MAX_KEY_BACKLOG {
                 return 0;
             }
-            // Only reserved operations count, as in the total.
-            ops.values().filter(|op| op.outcome.is_some()).count()
+            ops.values().filter(|op| op.in_backlog).count()
         });
         let backlog = self.settlements.backlog.load(Ordering::Acquire);
         let (scope, refused) = if of_key >= MAX_KEY_BACKLOG {
@@ -911,6 +912,22 @@ impl GatewayAuthStore {
         Err(StoreError::Database("settlement backlog full".into()))
     }
 
+    /// Charged operations, and those reported for review, only wait for their
+    /// cache refresh. A slow refresh must not refuse new requests.
+    fn leave_backlog(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        let mut settled = 0;
+        for (op_id, delta) in ops {
+            if let Some(mut map) = self.pending_overlay.get_mut(&delta.key_id)
+                && let Some(op) = map.get_mut(op_id)
+            {
+                settled += usize::from(std::mem::take(&mut op.in_backlog));
+            }
+        }
+        self.settlements
+            .backlog
+            .fetch_sub(settled, Ordering::AcqRel);
+    }
+
     pub(super) fn retire_local_overlay_ops_locked(
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
@@ -932,7 +949,7 @@ impl GatewayAuthStore {
             self.pending_overlay.remove_if_mut(key_id, |_, map| {
                 for op_id in &op_ids {
                     let removed = map.remove(*op_id);
-                    settled += usize::from(removed.is_some_and(|op| op.outcome.is_some()));
+                    settled += usize::from(removed.is_some_and(|op| op.in_backlog));
                 }
                 has_remaining_handed_off = map.values().any(|entry| entry.handed_off);
                 map.is_empty()
@@ -1097,6 +1114,7 @@ impl GatewayAuthStore {
             Some(checkout),
         )
         .await?;
+        self.leave_backlog(ops);
         // Reserved operations always use synchronous_commit, including
         // background flushes. No final outcome on rollback or unknown COMMIT.
         for (op, receipt) in &receipts {
@@ -1653,6 +1671,7 @@ impl GatewayAuthStore {
         for op in &bad {
             tracing::error!(?op, "malformed billing operation");
         }
+        self.leave_backlog(&bad);
         let ids: Vec<String> = bad.iter().map(|(op, _)| op.clone()).collect();
         self.report_unresolved(&ids, &self.receipts(&bad));
         settled.done.append(&mut bad);
@@ -1992,6 +2011,7 @@ impl GatewayAuthStore {
                     delta: acc.clone(),
                     handed_off: false,
                     outcome: self.request_hold.as_ref().map(|h| h.outcome.clone()),
+                    in_backlog: self.request_hold.is_some(),
                 },
             );
         // Synchronously enqueue into the in-process queue before HTTP response returns so

@@ -3151,6 +3151,48 @@ async fn backlog_of_one_refused_key_stops_only_that_key() {
     pg.cleanup().await;
 }
 
+#[tokio::test]
+async fn charged_requests_leave_the_backlog_before_their_cache_refresh() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 2).await;
+    let held = hold_keys(&auth, ["b000".to_owned(), "b001".to_owned()]).await;
+    let backlog = &auth.settlements.backlog;
+    let cache = auth.post_commit_cache_lock.lock().await;
+    let mut calls = tokio::task::JoinSet::new();
+    for (key, hold) in &held {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+        let (key, hold) = (key.clone(), hold.clone());
+        calls.spawn(async move {
+            hold.record_billing_delta_with_stage(usage_of(&key), true)
+                .await
+        });
+    }
+    assert_eq!(backlog.load(Ordering::Acquire), 2);
+    for (_, hold) in &held {
+        let mut receipt = hold.settlement_receipt().unwrap();
+        let charged = receipt.wait_for(|o| *o == SettlementOutcome::Applied);
+        tokio::time::timeout(Duration::from_secs(3), charged)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Still held in memory, but nothing is left to charge.
+    assert_eq!(auth.pending_overlay.len(), 2);
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    drop(cache);
+    while let Some(done) = calls.join_next().await {
+        done.unwrap().unwrap();
+    }
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    // The refresh does not count them a second time.
+    assert!(auth.pending_overlay.is_empty());
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    pg.cleanup().await;
+}
+
 #[test]
 fn refresh_passes_over_no_key_while_others_stay_busy() {
     let mut refresh = billing::Refresh::default();
