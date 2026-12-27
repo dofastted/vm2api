@@ -1499,8 +1499,10 @@ pub(crate) fn is_plan_limit_text(text_lower: &str) -> bool {
         || is_codex_usage_limit_text(text_lower)
 }
 
+/// Codex also stamps `usage_limit_reached` on capacity rejections, so its usage-limit signal
+/// does not veto explicit capacity wording.
 pub(crate) fn is_single_model_capacity_body(text_lower: &str) -> bool {
-    !is_plan_limit_text(text_lower)
+    (is_codex_usage_limit_text(text_lower) || !is_plan_limit_text(text_lower))
         && scheduler_core::health::is_single_model_capacity_rate_limit_text(text_lower)
 }
 
@@ -1751,9 +1753,11 @@ pub fn classify_upstream_http_response(
 
     // OpenAI/Codex explicit usage-limit error (`usage_limit_reached` / "The usage limit has been reached")
     // can arrive as HTTP 429 or HTTP 400 without rate-limit headers (`codex-slot-pool.mjs:358-370`).
-    // Always classify as `ErrorClass::QuotaExhausted` with `reason = "quota_exhausted"` so it never
-    // degrades to `rate_limited_429` (bypassing `codex_cooldown_revalidation`) or non-retryable `Client4xx`.
-    if is_codex_usage_limit_text(&text_lower) {
+    // Unless it is a model capacity rejection, classify as `ErrorClass::QuotaExhausted` with
+    // `reason = "quota_exhausted"` so it never degrades to `rate_limited_429` (bypassing
+    // `codex_cooldown_revalidation`) or non-retryable `Client4xx`.
+    if is_codex_usage_limit_text(&text_lower) && !is_single_model_capacity_error(code, &text_lower)
+    {
         return UpstreamHttpClassification {
             error_class: ErrorClass::QuotaExhausted,
             retryable: true,
@@ -4460,6 +4464,39 @@ mod tests {
         let rejected = classify(401, "UNAUTHENTICATED");
         assert!(rejected.auth_dead, "{rejected:?}");
         assert_eq!(rejected.error_class, ErrorClass::AuthError);
+    }
+
+    #[test]
+    fn codex_capacity_wording_outranks_usage_limit_reached_code() {
+        let now_ms = 1_700_000_000_000;
+        let empty = HeaderMap::new();
+        let body = r#"{"error":{"type":"usage_limit_reached","message":"Codex is at capacity, please try again later","resets_in_seconds":600}}"#;
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let cls = classify_upstream_http_response(status, &empty, Some(body), now_ms);
+            assert_eq!(cls.error_class, ErrorClass::RateLimit429, "{status}");
+            assert_eq!(
+                cls.reason.as_str(),
+                scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+            );
+            assert_eq!(cls.quota_exhausted_confirmed, Some(false));
+            assert!(
+                extract_codex_runtime_persist_event(
+                    &scheduler_proto::CodexGrant::default(),
+                    "vm-04",
+                    status,
+                    &empty,
+                    Some(body),
+                    now_ms,
+                )
+                .is_none(),
+                "capacity must not persist account-wide codex_limited_until"
+            );
+        }
+        // Stream errors reach model scoping through this predicate.
+        assert!(is_single_model_capacity_body(&body.to_ascii_lowercase()));
     }
 
     #[test]
