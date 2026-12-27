@@ -45,7 +45,7 @@ pub use persona_audit::{
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
     ensure_additional_properties_false, has_assistant_without_signed_thinking_in_open_loop,
-    supports_adaptive_thinking_model,
+    sanitize_inline_anthropic_tool_definition, supports_adaptive_thinking_model,
 };
 #[cfg(test)]
 pub(crate) use system_prompt::official_cc_model_line;
@@ -176,15 +176,36 @@ fn normalize_cc_preset_name(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn resolve_cc_prompt_mode(_draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
+fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
     // Zero passthrough: every inbound CC and non-CC request on CRAG / CC slot traffic is
     // rebuilt into `2.1.337` interactive `cli` structure (never `Passthrough`).
-    match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
+    let base_mode = match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
         "zero" => CcPromptMode::Zero,
         "custom" => CcPromptMode::Custom,
         "official" => CcPromptMode::Official,
         _ => CcPromptMode::OfficialFull,
+    };
+    // When `AnthropicPreSanitizer` detected and scrubbed an explicit third-party coding agent
+    // system header (Codex / OpenCode / CodeBuddy / LightAI / OpenClaw / T3 Code / etc.) on an
+    // Anthropic OAuth/CRAG slot running `Zero` or `Custom` mode, upgrade the outbound prompt
+    // envelope to official Claude Code (`CcPromptMode::Official`) so scrubbed third-party
+    // instructions are parked in `messages[0]` `<system-reminder>` and official Claude Code
+    // identity occupies `system[]` (WAF-equivalent) while preserving PR #5300 zero-inject
+    // thinking-signature replacement semantics upstream of this builder.
+    if matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && matches!(base_mode, CcPromptMode::Zero | CcPromptMode::Custom)
+        && draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return CcPromptMode::Official;
     }
+    base_mode
 }
 
 /// Environment sub-section toggles for CRAG `prompt_spec` v1 (`sections.environment`).
@@ -940,6 +961,10 @@ impl CcNativeBuilder {
                 "content": [{"type": "text", "text": CONTINUE_FALLBACK_TEXT}]
             }));
         }
+
+        // Final structural closure: guarantee zero orphan `tool_use` / `tool_result` blocks reach
+        // Anthropic even if upstream turns were truncated or mid-conversation turns shifted.
+        crate::repair_outbound_anthropic_tool_pairs(&mut messages);
 
         // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
         // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).

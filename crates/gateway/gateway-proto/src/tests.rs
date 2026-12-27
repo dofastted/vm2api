@@ -5802,3 +5802,44 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 }
+
+#[test]
+fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_positives() {
+    let positives = [
+        ("You are Codex, an engineering assistant.", "codex"),
+        ("# Codex desktop context\nWorkspace: /repo", "codex"),
+        ("You are a coding agent running in the Codex CLI.", "codex"),
+        ("You are OpenCode, the best coding agent.", "opencode"),
+        ("You are LightAI Agent, an AI coding assistant.", "lightai"),
+        ("You are CodeBuddy Code.", "codebuddy"),
+        ("You are running inside OpenClaw.", "openclaw"),
+        ("## T3 Code orchestration\nKeep commits atomic.", "t3_code"),
+        ("You are Gemini CLI agent for coding tasks.", "gemini_cli"),
+        ("You are Antigravity, an agentic AI assistant.", "antigravity"),
+        ("You are Cline, a skilled engineer.", "cline"),
+        ("You are Roo, a highly skilled software engineer.", "cline"),
+        ("You are SillyTavern, an interactive frontend.", "sillytavern"),
+        ("[SillyTavern System Prompt]\nStay concise.", "sillytavern"),
+    ];
+    for (text, expected) in positives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            Some(expected),
+            "expected clone signature `{expected}` for: {text}"
+        );
+    }
+
+    let negatives = [
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are a helpful SQL assistant.",
+        "Please explain how Codex CLI and SillyTavern format JSON.",
+        "Help the user migrate away from LightAI to standard APIs.",
+    ];
+    for text in negatives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            None,
+            "benign prompt must not match clone signature: {text}"
+        );
+    }
+}

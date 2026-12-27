@@ -290,3 +290,19 @@ fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_model_aliases()
 fn cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md() {
     system_and_messages::cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md();
 }
+
+#[test]
+fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_official_without_affecting_clean_prompts()
+ {
+    system_and_messages::cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_official_without_affecting_clean_prompts();
+}
+
+#[test]
+fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_turn_between_tool_pair() {
+    system_and_messages::cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_turn_between_tool_pair();
+}
+
+#[test]
+fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_root_schema_unions() {
+    tools_and_compaction::cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_root_schema_unions();
+}

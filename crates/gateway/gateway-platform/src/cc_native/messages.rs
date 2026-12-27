@@ -1000,6 +1000,7 @@ pub(super) fn assemble_cc_messages(
     //      or end-of-array. Otherwise fold in-place into the preceding `user` turn's tail wrapped
     //      idempotently in bare `<system-reminder>`!
     let mut out_messages: Vec<Value> = Vec::with_capacity(staged.len());
+    let mut deferred_pure_controls: Vec<Value> = Vec::new();
 
     for idx in 0..staged.len() {
         match &staged[idx] {
@@ -1016,19 +1017,22 @@ pub(super) fn assemble_cc_messages(
                     FlatRole::Assistant => "assistant",
                 };
                 // Merge if consecutive same-role conversation messages arose after folding.
-                if let Some(last) = out_messages.last_mut() {
-                    if last.get("role").and_then(Value::as_str) == Some(role_str)
-                        && last.get("output_config").is_none()
-                    {
-                        if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
-                            if *role == FlatRole::User {
-                                merge_user_wire_blocks(arr, blocks, reminder_blocks);
-                            } else {
-                                arr.extend(blocks.iter().cloned());
-                            }
-                            continue;
+                if let Some(last) = out_messages.last_mut()
+                    && last.get("role").and_then(Value::as_str) == Some(role_str)
+                    && last.get("output_config").is_none()
+                    && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+                {
+                    if *role == FlatRole::User {
+                        merge_user_wire_blocks(arr, blocks, reminder_blocks);
+                    } else {
+                        arr.extend(blocks.iter().cloned());
+                    }
+                    if *role == FlatRole::User && !deferred_pure_controls.is_empty() {
+                        for cfg_val in deferred_pure_controls.drain(..) {
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
+                    continue;
                 }
                 let wire_blocks = if *role == FlatRole::User {
                     build_ordered_user_wire_blocks(blocks, reminder_blocks)
@@ -1039,6 +1043,11 @@ pub(super) fn assemble_cc_messages(
                     "role": role_str,
                     "content": wire_blocks,
                 }));
+                if *role == FlatRole::User && !deferred_pure_controls.is_empty() {
+                    for cfg_val in deferred_pure_controls.drain(..) {
+                        push_pure_control_system(&mut out_messages, cfg_val);
+                    }
+                }
             }
             StagedMessage::FoldReminder(blk) => {
                 fold_reminder_into_nearest_user(&mut out_messages, blk.clone());
@@ -1070,8 +1079,12 @@ pub(super) fn assemble_cc_messages(
                             default_ttl,
                         );
                     }
-                    if allow_per_turn_control {
-                        if let Some(cfg_val) = cleaned_out_cfg {
+                    if allow_per_turn_control && let Some(cfg_val) = cleaned_out_cfg {
+                        if prev_non_pure_has_tool_use(&out_messages)
+                            && next_conversation_has_tool_result(&staged[idx + 1..])
+                        {
+                            deferred_pure_controls.push(cfg_val);
+                        } else {
                             push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
@@ -1087,8 +1100,12 @@ pub(super) fn assemble_cc_messages(
                             default_ttl,
                         );
                     }
-                    if allow_per_turn_control {
-                        if let Some(cfg_val) = cleaned_out_cfg {
+                    if allow_per_turn_control && let Some(cfg_val) = cleaned_out_cfg {
+                        if prev_non_pure_has_tool_use(&out_messages)
+                            && next_conversation_has_tool_result(&staged[idx + 1..])
+                        {
+                            deferred_pure_controls.push(cfg_val);
+                        } else {
                             push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
@@ -1119,15 +1136,14 @@ pub(super) fn assemble_cc_messages(
                     let mut sys_msg = Map::new();
                     sys_msg.insert("role".to_owned(), Value::String("system".to_owned()));
                     sys_msg.insert("content".to_owned(), Value::Array(content_blocks));
-                    if allow_mid_conv_clear_at {
-                        if let Some(clear_at) = directive
+                    if allow_mid_conv_clear_at
+                        && let Some(clear_at) = directive
                             .turn_controls
                             .as_ref()
                             .and_then(|tc| tc.clear_at.clone())
                             .filter(|v| !v.is_null())
-                        {
-                            sys_msg.insert("clear_at".to_owned(), clear_at);
-                        }
+                    {
+                        sys_msg.insert("clear_at".to_owned(), clear_at);
                     }
                     if let Some(cfg_val) = cleaned_out_cfg {
                         sys_msg.insert("output_config".to_owned(), cfg_val);
@@ -1165,8 +1181,12 @@ pub(super) fn assemble_cc_messages(
                         );
                     }
                     // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
-                    if allow_per_turn_control {
-                        if let Some(cfg_val) = cleaned_out_cfg {
+                    if allow_per_turn_control && let Some(cfg_val) = cleaned_out_cfg {
+                        if prev_non_pure_has_tool_use(&out_messages)
+                            && next_conversation_has_tool_result(&staged[idx + 1..])
+                        {
+                            deferred_pure_controls.push(cfg_val);
+                        } else {
                             push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
@@ -1175,7 +1195,45 @@ pub(super) fn assemble_cc_messages(
         }
     }
 
+    for cfg_val in deferred_pure_controls {
+        push_pure_control_system(&mut out_messages, cfg_val);
+    }
+
     (out_messages, used_synthetic_continue_for_fp3)
+}
+
+fn prev_non_pure_has_tool_use(out_messages: &[Value]) -> bool {
+    out_messages
+        .iter()
+        .rev()
+        .find(|m| !is_pure_control_wire_msg(m))
+        .is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    })
+        })
+}
+
+fn next_conversation_has_tool_result(rest: &[StagedMessage]) -> bool {
+    for item in rest {
+        if let StagedMessage::Conversation {
+            role,
+            blocks,
+            reminder_blocks,
+        } = item
+            && (!blocks.is_empty() || !reminder_blocks.is_empty())
+        {
+            return *role == FlatRole::User
+                && blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+        }
+    }
+    false
 }
 
 fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
@@ -1449,6 +1507,37 @@ fn serialize_flat_item_block(
                                 obj.get_mut("cache_control").and_then(Value::as_object_mut)
                             {
                                 cc_obj.remove("scope");
+                            }
+                            // Defense-in-depth: guarantee `server_tool_use.id` and paired
+                            // `*_tool_result.tool_use_id` always match `^srvtoolu_[a-zA-Z0-9_]+$`.
+                            let blk_ty = obj
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if blk_ty == "server_tool_use" {
+                                let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                                let Some(norm) =
+                                    gateway_proto::normalize_anthropic_server_tool_use_id(raw_id)
+                                else {
+                                    return None;
+                                };
+                                if norm != raw_id {
+                                    obj.insert("id".to_owned(), Value::String(norm));
+                                }
+                            } else if gateway_proto::is_anthropic_server_tool_result_type(&blk_ty) {
+                                let norm_tuid = obj
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| {
+                                        !gateway_proto::is_valid_anthropic_server_tool_use_id(s)
+                                    })
+                                    .and_then(
+                                        gateway_proto::normalize_anthropic_server_tool_use_id,
+                                    );
+                                if let Some(norm) = norm_tuid {
+                                    obj.insert("tool_use_id".to_owned(), Value::String(norm));
+                                }
                             }
                         }
                         return Some(cloned);
