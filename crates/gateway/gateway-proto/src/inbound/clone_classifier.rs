@@ -44,7 +44,7 @@ static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "openclaw",                    // 11: openclaw 1..4
             "hermes agent",                // 12: hermes_1
             "nous research",               // 13: hermes_2 / hermes_3
-            "you are codex,",              // 14: codex_1
+            "you are codex",               // 14: codex_1 / codex_3
             "codex cli",                   // 15: codex_2
             "you are cline",               // 16: cline
             "you are roo",                 // 17: cline
@@ -54,6 +54,12 @@ static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "toonflow",                    // 21: toonflow
             "codebuddy",                   // 22: codebuddy 1..3
             "workbuddy",                   // 23: codebuddy 1
+            "codex desktop context",       // 24: codex_4
+            "lightai",                     // 25: lightai
+            "gemini cli",                  // 26: gemini_cli
+            "you are antigravity",         // 27: antigravity
+            "t3 code",                     // 28: t3_code
+            "sillytavern",                 // 29: sillytavern
         ])
         .unwrap()
 });
@@ -87,6 +93,23 @@ static CLONE_CODEX_1: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CLONE_CODEX_2: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bYou are a coding agent running in the Codex CLI\b").unwrap()
+});
+static CLONE_CODEX_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are Codex\b").unwrap());
+static CLONE_CODEX_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*#{1,6}\s*Codex desktop context\b").unwrap());
+static CLONE_LIGHTAI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^\s*(?:You are\s+)?LightAI(?:\s+Agent)?\b|(?i)\bYou are LightAI\s+Agent\b")
+        .unwrap()
+});
+static CLONE_GEMINI_CLI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:You are (?:a |an )?Gemini CLI(?:\s+agent)?|Gemini CLI\s+agent)\b")
+        .unwrap()
+});
+static CLONE_ANTIGRAVITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are Antigravity\b").unwrap());
+static CLONE_SILLYTAVERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^\s*(?:You are\s+SillyTavern\b|\[SillyTavern\b)").unwrap()
 });
 static CLONE_CLINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*You are (?:Cline|Roo|Kilo Code)\b").unwrap());
@@ -124,7 +147,7 @@ static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
 
 // Blocked clients regexes
 static T3_CODE_MARKER_1: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
+    Regex::new(r"(?i)<runtime_info>\s*In case you['’]re asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
 });
 static T3_CODE_MARKER_2: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^## T3 Code orchestration\s*$").unwrap());
@@ -136,9 +159,9 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     }
     let s: &str = &text;
 
-    let mut mask: u32 = 0;
+    let mut mask: u64 = 0;
     for m in AC_CLONE_PREFILTER.find_iter(s) {
-        mask |= 1u32 << m.pattern().as_usize();
+        mask |= 1u64 << m.pattern().as_usize();
     }
 
     // Check case-sensitive ROLE/PROJECT headings only when both uppercase words appear.
@@ -180,10 +203,26 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     {
         return Some("hermes");
     }
-    if ((mask & (1 << 14)) != 0 && CLONE_CODEX_1.is_match(s))
+    if ((mask & (1 << 14)) != 0 && (CLONE_CODEX_1.is_match(s) || CLONE_CODEX_3.is_match(s)))
         || ((mask & (1 << 15)) != 0 && CLONE_CODEX_2.is_match(s))
+        || ((mask & (1 << 24)) != 0 && CLONE_CODEX_4.is_match(s))
     {
         return Some("codex");
+    }
+    if (mask & (1 << 25)) != 0 && CLONE_LIGHTAI.is_match(s) {
+        return Some("lightai");
+    }
+    if (mask & (1 << 26)) != 0 && CLONE_GEMINI_CLI.is_match(s) {
+        return Some("gemini_cli");
+    }
+    if (mask & (1 << 27)) != 0 && CLONE_ANTIGRAVITY.is_match(s) {
+        return Some("antigravity");
+    }
+    if (mask & (1 << 28)) != 0 && (T3_CODE_MARKER_1.is_match(s) || T3_CODE_MARKER_2.is_match(s)) {
+        return Some("t3_code");
+    }
+    if (mask & (1 << 29)) != 0 && CLONE_SILLYTAVERN.is_match(s) {
+        return Some("sillytavern");
     }
     if (mask & ((1 << 16) | (1 << 17) | (1 << 18))) != 0 && CLONE_CLINE.is_match(s) {
         return Some("cline");

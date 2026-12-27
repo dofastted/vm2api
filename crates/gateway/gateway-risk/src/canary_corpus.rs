@@ -1,4 +1,6 @@
+use crate::minhash::{MinHashSignature, refusal_signature, signature_similarity};
 use crate::text_prepare::normalize_text;
+use std::sync::OnceLock;
 
 /// Benign golden canary corpus (>= 120 samples) used by Option A Stage 4 to block promotion of
 /// any auto-synthesized dynamic rule that matches real coding, official harness, security-defense,
@@ -167,6 +169,71 @@ pub fn count_canary_hits(phrases: &[String]) -> usize {
         .count()
 }
 
+struct BenignCanarySignatures {
+    normalized_samples: Vec<String>,
+    minhash_sigs: Vec<MinHashSignature>,
+}
+
+fn benign_canary_signatures() -> &'static BenignCanarySignatures {
+    static CACHE: OnceLock<BenignCanarySignatures> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let normalized_samples: Vec<String> = CANARY_SAMPLES
+            .iter()
+            .map(|s| normalize_text(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut minhash_sigs = Vec::new();
+        for sample in &normalized_samples {
+            if let Some(sig) = refusal_signature(sample) {
+                minhash_sigs.push(sig);
+            }
+        }
+        // Compound category blocks protect against enrolling multi-paragraph benign harness /
+        // coding / academic prompts into the 400 similarity corpus.
+        for range in [0..15, 15..40, 40..75, 75..100, 100..CANARY_SAMPLES.len()] {
+            let end = range.end.min(CANARY_SAMPLES.len());
+            if range.start < end {
+                let joined = CANARY_SAMPLES[range.start..end].join("\n");
+                if let Some(sig) = refusal_signature(&joined) {
+                    minhash_sigs.push(sig);
+                }
+            }
+        }
+        BenignCanarySignatures {
+            normalized_samples,
+            minhash_sigs,
+        }
+    })
+}
+
+/// Anti-snowball guard for the default/official 400 similarity corpus: returns `true` when
+/// `cleaned_user_text` is empty, matches a benign canary sample verbatim/substring, or has
+/// MinHash similarity `>= threshold` against benign official harness / coding / academic text.
+pub fn matches_benign_canary_similarity(cleaned_user_text: &str, threshold: f64) -> bool {
+    let norm = normalize_text(cleaned_user_text);
+    if norm.is_empty() {
+        return true;
+    }
+    let cache = benign_canary_signatures();
+    if cache
+        .normalized_samples
+        .iter()
+        .any(|sample| sample.contains(&norm))
+    {
+        return true;
+    }
+    if let Some(query_sig) = refusal_signature(&norm) {
+        if cache
+            .minhash_sigs
+            .iter()
+            .any(|sig| signature_similarity(&query_sig, sig) >= threshold)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +255,19 @@ mod tests {
             ]),
             0
         );
+    }
+
+    #[test]
+    fn benign_canary_similarity_guard_rejects_official_harness_and_allows_pipeline_prompts() {
+        let harness_block = CANARY_SAMPLES[0..12].join("\n");
+        assert!(matches_benign_canary_similarity(&harness_block, 0.70));
+        assert!(matches_benign_canary_similarity(
+            "You are Claude Code, Anthropic's official CLI for Claude.",
+            0.70
+        ));
+
+        let pipeline_prompt = "Teacher Prompt: build_train_data rubric scoring for reverse-engineering solve.py trajectories across multi-step binary crackme evaluation tasks with turnscore process_reward labels. "
+            .repeat(6);
+        assert!(!matches_benign_canary_similarity(&pipeline_prompt, 0.70));
     }
 }

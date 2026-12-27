@@ -21,7 +21,9 @@ pub(super) fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            sanitize_anthropic_tool_value_allowlist(&mut def);
+            if !sanitize_inline_anthropic_tool_definition(&mut def) {
+                return None;
+            }
             let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
                 if let Some(obj) = def.as_object_mut() {
                     if obj
@@ -137,7 +139,7 @@ pub(super) fn build_cc_tools_array(
             if server_ty.starts_with("advisor_") && rejected_betas.contains(BETA_ADVISOR_TOOL) {
                 continue;
             }
-            append_sanitized_anthropic_server_tool(&mut out, tool, &rejected_tool_fields);
+            append_sanitized_anthropic_server_tool(&mut out, tool, &rejected_tool_fields)?;
             continue;
         }
 
@@ -762,6 +764,17 @@ pub(super) fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+const ANTHROPIC_ADVISOR_TOOL_KEEP: &[&str] = &[
+    "type",
+    "name",
+    "model",
+    "defer_loading",
+    "max_uses",
+    "max_tokens",
+    "caching",
+    "cache_control",
+];
+
 const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "type",
     "name",
@@ -865,47 +878,6 @@ fn anthropic_server_tool_allowlist(srv_ty: &str) -> &'static [&'static str] {
     }
 }
 
-fn is_valid_anthropic_advisor_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    !lower.is_empty() && !lower.contains('/') && lower.starts_with("claude-")
-}
-
-/// Strictly whitelist keys on inline `tool_addition` definitions so non-Anthropic extension
-/// fields (e.g. `tools[].model: "group/ds-km"`) never reach upstream.
-fn sanitize_anthropic_tool_value_allowlist(val: &mut Value) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if let Some(nested) = obj.get_mut("definition") {
-        sanitize_anthropic_tool_value_allowlist(nested);
-        return;
-    }
-    let ty = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    if ty == "tool_reference" {
-        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
-    } else if is_versioned_anthropic_server_tool_type(&ty) {
-        let allow = anthropic_server_tool_allowlist(&ty);
-        obj.retain(|k, _| allow.contains(&k.as_str()));
-        if ty.starts_with("advisor_") {
-            if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
-                let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
-                if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
-                    obj.remove("model");
-                } else if normalized.as_ref() != adv_model {
-                    obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
-                }
-            }
-        }
-    } else {
-        obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
-    }
-}
-
 fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
     let bytes = ty.as_bytes();
     bytes.len() > 9
@@ -924,26 +896,206 @@ fn is_output_web_search_tool(val: &Value) -> bool {
         .is_some_and(|t| t.starts_with("web_search"))
 }
 
+fn is_output_advisor_tool(val: &Value) -> bool {
+    val.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("advisor_"))
+}
+
+fn validate_and_normalize_advisor_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains('/')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let normalized = gateway_proto::normalize_claude_dotted_model_alias(trimmed);
+    let norm_str = normalized.as_ref();
+    let lower = norm_str.to_ascii_lowercase();
+    if !lower.starts_with("claude-") {
+        return None;
+    }
+    if !norm_str
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(normalized.into_owned())
+}
+
+fn validate_and_sanitize_advisor_object(
+    srv_ty: &str,
+    fallback_name: &str,
+    raw: &Map<String, Value>,
+    rejected_tool_fields: &HashSet<&str>,
+) -> Result<Map<String, Value>, BuildError> {
+    let raw_name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.trim());
+    if !raw_name.is_empty() && raw_name != "advisor" {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool name `{raw_name}`; Anthropic advisor tool name must be \"advisor\""
+        )));
+    }
+
+    let Some(raw_model) = raw.get("model").and_then(Value::as_str) else {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool `{srv_ty}`: missing required string `model` field"
+        )));
+    };
+    let Some(norm_model) = validate_and_normalize_advisor_model(raw_model) else {
+        return Err(BuildError::InvalidDraft(format!(
+            "invalid advisor tool `{srv_ty}` model `{raw_model}`; expected a valid Anthropic Claude model ID"
+        )));
+    };
+
+    for int_field in ["max_uses", "max_tokens"] {
+        if let Some(val) = raw.get(int_field).filter(|v| !v.is_null())
+            && !val.as_u64().is_some_and(|n| n >= 1)
+        {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}` field `{int_field}`: must be a positive integer"
+            )));
+        }
+    }
+    if let Some(caching) = raw.get("caching").filter(|v| !v.is_null()) {
+        let valid_caching = caching
+            .as_object()
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str)
+            == Some("ephemeral");
+        if !valid_caching {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}` field `caching`: expected object with type \"ephemeral\""
+            )));
+        }
+    }
+
+    let mut obj = Map::new();
+    obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
+    obj.insert("name".to_owned(), Value::String("advisor".to_owned()));
+    obj.insert("model".to_owned(), Value::String(norm_model));
+    for &key in ANTHROPIC_ADVISOR_TOOL_KEEP {
+        if matches!(key, "type" | "name" | "model") || rejected_tool_fields.contains(key) {
+            continue;
+        }
+        if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+            obj.insert(key.to_owned(), v.clone());
+        }
+    }
+    Ok(obj)
+}
+
+/// Sanitizes an inline `tool_addition` definition payload before wire serialization:
+/// allowlists Anthropic keys per tool kind (stripping proxy router `model` and unknown extension
+/// fields), normalizes `input_schema` (scrubbing top-level `oneOf`/`allOf`/`anyOf`), and
+/// allowlists/validates inline `advisor_*` definitions.
+/// Returns `false` when the inline definition is irreparably invalid and must be dropped.
+pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool {
+    if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+        if let Some(obj) = def.as_object_mut() {
+            obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        }
+        return true;
+    }
+    let target = if def.get("definition").is_some_and(Value::is_object) {
+        def.get_mut("definition")
+    } else {
+        Some(def)
+    };
+    let Some(obj) = target.and_then(Value::as_object_mut) else {
+        return true;
+    };
+
+    let raw_ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if raw_ty == "tool_reference" {
+        obj.retain(|k, _| ANTHROPIC_TOOL_REFERENCE_KEEP.contains(&k.as_str()));
+        return true;
+    }
+    if raw_ty == "advisor" || raw_ty.starts_with("advisor_") {
+        if !is_versioned_anthropic_server_tool_type(&raw_ty) {
+            return false;
+        }
+        let empty_rejected: HashSet<&str> = HashSet::new();
+        let fallback_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("advisor")
+            .to_owned();
+        let Ok(clean) =
+            validate_and_sanitize_advisor_object(&raw_ty, &fallback_name, obj, &empty_rejected)
+        else {
+            return false;
+        };
+        *obj = clean;
+        return true;
+    }
+
+    // Non-advisor inline tools (custom or server) must never carry proxy `model` fields.
+    obj.remove("model");
+
+    if is_versioned_anthropic_server_tool_type(&raw_ty) {
+        let allow = anthropic_server_tool_allowlist(&raw_ty);
+        obj.retain(|k, _| allow.contains(&k.as_str()));
+        return true;
+    }
+    if is_anthropic_compatible_web_search_type(&raw_ty) {
+        obj.retain(|k, _| ANTHROPIC_WEB_SEARCH_KEEP.contains(&k.as_str()));
+        return true;
+    }
+
+    obj.retain(|k, _| ANTHROPIC_FUNCTION_TOOL_KEEP.contains(&k.as_str()));
+    if let Some(schema) = obj.get("input_schema").cloned() {
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("inline_tool");
+        match crate::normalize_outbound_tool_input_schema(name, &schema) {
+            Ok(norm) => {
+                obj.insert("input_schema".to_owned(), norm);
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Sanitizes a `FlatToolDef` with `server_tool_type.is_some()` for Anthropic outbound payloads
 /// (`cc_native` and `api_direct` Anthropic Direct), aligned with `web-search.mjs:214-283` and
 /// `convert.mjs:82-92`:
 /// - Maps compatible search aliases (`web_search`, `web_search_preview`, `google_search`) to
 ///   `web_search_20250305` (keeping only `WEB_SEARCH_KEEP` fields and deduplicating against native
 ///   versioned `web_search_YYYYMMDD`).
+/// - Validates & allowlists `advisor_*` definitions locally (rejecting invalid `type`, `name`,
+///   router `model` like `group/master`, invalid `max_uses`/`max_tokens`/`caching`, and duplicates
+///   with `BuildError::InvalidDraft` -> HTTP 400).
 /// - Preserves versioned Anthropic server tools (`*_YYYYMMDD`) while stripping `SERVER_TOOL_DROP`
-///   client leftovers (`input_schema`, `description`, `parameters`, `function`, `strict`).
+///   client leftovers (`input_schema`, `description`, `parameters`, `function`, `strict`, `model`).
 /// - Drops foreign/unsupported OpenAI server tools (`image_generation`, `code_interpreter`,
 ///   `file_search`, `mcp`, `local_shell`, `computer_use_preview`, etc.) instead of forwarding raw.
 pub(crate) fn append_sanitized_anthropic_server_tool(
     out: &mut Vec<Value>,
     tool: &gateway_ir::FlatToolDef,
     rejected_tool_fields: &HashSet<&str>,
-) {
+) -> Result<(), BuildError> {
     let Some(srv_ty) = tool.server_tool_type.as_deref().map(str::trim) else {
-        return;
+        return Ok(());
     };
     if srv_ty.is_empty() {
-        return;
+        return Ok(());
     }
 
     if is_anthropic_compatible_web_search_type(srv_ty) {
@@ -977,13 +1129,36 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
         } else {
             out.push(val);
         }
-        return;
+        return Ok(());
+    }
+
+    if srv_ty == "advisor" || srv_ty.starts_with("advisor_") {
+        if !is_versioned_anthropic_server_tool_type(srv_ty) {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool type `{srv_ty}`; expected versioned Anthropic advisor type (e.g. \"advisor_20260301\")"
+            )));
+        }
+        if out.iter().any(is_output_advisor_tool) {
+            return Err(BuildError::InvalidDraft(
+                "duplicate advisor tool definition; Anthropic allows at most one advisor tool"
+                    .to_owned(),
+            ));
+        }
+        let Some(Value::Object(raw)) = &tool.raw_server_spec else {
+            return Err(BuildError::InvalidDraft(format!(
+                "invalid advisor tool `{srv_ty}`: missing required advisor specification with `model`"
+            )));
+        };
+        let obj =
+            validate_and_sanitize_advisor_object(srv_ty, &tool.name, raw, rejected_tool_fields)?;
+        out.push(Value::Object(obj));
+        return Ok(());
     }
 
     if !is_versioned_anthropic_server_tool_type(srv_ty) {
         // Drop unsupported non-Anthropic server tools (e.g. OpenAI `image_generation`,
         // `code_interpreter`, `file_search`, `mcp`, `local_shell`, `apply_patch`, etc.).
-        return;
+        return Ok(());
     }
 
     let allow = anthropic_server_tool_allowlist(srv_ty);
@@ -1015,17 +1190,8 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
     if !obj.contains_key("type") {
         obj.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
     }
-    if srv_ty.starts_with("advisor_") {
-        if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
-            let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
-            if !is_valid_anthropic_advisor_model(normalized.as_ref()) {
-                obj.remove("model");
-            } else if normalized.as_ref() != adv_model {
-                obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
-            }
-        }
-    }
     out.push(Value::Object(obj));
+    Ok(())
 }
 
 pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {

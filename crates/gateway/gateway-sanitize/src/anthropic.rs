@@ -292,7 +292,9 @@ pub enum ThinkingSignaturePolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
-    #[serde(default = "default_true", alias = "brand_enabled")]
+    /// Master opt-in switch for third-party brand/model scrubbing (`routing.anthropic.brand_sanitizer.enabled`).
+    /// Strictly defaults to `false` so brand scrubbing never activates unless explicitly enabled.
+    #[serde(default, alias = "brand_enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub replacement_mode: BrandReplacementMode,
@@ -302,6 +304,13 @@ pub struct AnthropicSanitizerConfig {
     pub clean_open_source_models: bool,
     #[serde(default = "default_true")]
     pub sanitize_tools_description: bool,
+    /// Opt-in switch for WAF-style third-party coding agent system-header scrubbing & official
+    /// Claude Code replacement (`routing.anthropic.third_party_system_prompt_scrub` /
+    /// `routing.anthropic.brand_sanitizer.scrub_third_party_agent_headers`). Strictly defaults to
+    /// `false` and only activates when BOTH the model is an Anthropic/Claude model AND the target
+    /// slot is an Anthropic managed slot (`CcNativeCrag` / `CcNativeShm`).
+    #[serde(default)]
+    pub scrub_third_party_agent_headers: bool,
     #[serde(default)]
     pub custom_rules: Vec<AnthropicCustomRule>,
     #[serde(default = "default_true")]
@@ -319,11 +328,12 @@ pub struct AnthropicSanitizerConfig {
 impl Default for AnthropicSanitizerConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             replacement_mode: BrandReplacementMode::Claude,
             clean_competitor_brands: true,
             clean_open_source_models: true,
             sanitize_tools_description: true,
+            scrub_third_party_agent_headers: false,
             custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
@@ -332,6 +342,30 @@ impl Default for AnthropicSanitizerConfig {
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
+}
+
+/// True iff `ctx` targets a managed Anthropic Claude slot (`CcNativeCrag` or `CcNativeShm`).
+/// Non-Anthropic slots (`CodexOAuth`, `GeminiCrag`, `GoogleAiPlan`) and API-Direct endpoints
+/// NEVER run third-party brand or system-prompt scrubbing.
+#[inline]
+pub fn is_anthropic_managed_slot(ctx: &SlotContext) -> bool {
+    matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    )
+}
+
+/// True iff the draft unambiguously selects an Anthropic / Claude model (never `gpt-*`, `codex*`,
+/// `o1`/`o3`/`o4`, `gemini-*`, `ag-*`, `anti-claude-*`, or non-Anthropic vendor prefixes, even
+/// when sent on `/v1/messages`).
+#[inline]
+pub fn draft_targets_anthropic_model(draft: &AttemptDraft) -> bool {
+    let effective = draft.effective_model().trim();
+    if !gateway_proto::is_anthropic_claude_model(effective) {
+        return false;
+    }
+    let requested = draft.facts().requested_model.trim();
+    requested.is_empty() || gateway_proto::is_anthropic_claude_model(requested)
 }
 
 impl AnthropicSanitizerConfig {
@@ -387,6 +421,18 @@ impl AnthropicSanitizerConfig {
             })
             .map(AnthropicThinkingSignaturePool::from_map)
             .unwrap_or_default();
+        if let Some(explicit_tp_scrub) = root
+            .get("anthropic")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("third_party_system_prompt_scrub"))
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                root.get("third_party_system_prompt_scrub")
+                    .and_then(Value::as_bool)
+            })
+        {
+            config.scrub_third_party_agent_headers = explicit_tp_scrub;
+        }
         config
     }
 
@@ -411,6 +457,7 @@ impl AnthropicSanitizerConfig {
             "clean_competitor_brands": self.clean_competitor_brands,
             "clean_open_source_models": self.clean_open_source_models,
             "sanitize_tools_description": self.sanitize_tools_description,
+            "scrub_third_party_agent_headers": self.scrub_third_party_agent_headers,
             "custom_rules": self.custom_rules,
             "rewrite_mcp_tools": self.rewrite_mcp_tools,
             "preserve_tool_names": self.preserve_tool_names,
@@ -452,10 +499,10 @@ impl AnthropicSanitizerConfig {
         }
     }
 
-    /// Normalizes a `brand_sanitizer` JSON map using the exact limits and defaults from
-    /// `normalizeAnthropicBrandSanitizerConfig` (`anthropic-brand-sanitizer.mjs:337-407`).
+    /// Normalizes a `brand_sanitizer` JSON map (`enabled` and `scrub_third_party_agent_headers`
+    /// both strictly default to `false` unless explicitly opted in).
     pub fn from_brand_sanitizer_map(src: &Map<String, Value>) -> Self {
-        let enabled = src.get("enabled").and_then(Value::as_bool) != Some(false);
+        let enabled = src.get("enabled").and_then(Value::as_bool) == Some(true);
         let replacement_mode = match src
             .get("replacement_mode")
             .and_then(Value::as_str)
@@ -472,6 +519,10 @@ impl AnthropicSanitizerConfig {
             .get("sanitize_tools_description")
             .and_then(Value::as_bool)
             != Some(false);
+        let scrub_third_party_agent_headers = src
+            .get("scrub_third_party_agent_headers")
+            .and_then(Value::as_bool)
+            .unwrap_or(enabled);
 
         let mut custom_rules = Vec::new();
         if let Some(raw_rules) = src.get("custom_rules").and_then(Value::as_array) {
@@ -559,6 +610,7 @@ impl AnthropicSanitizerConfig {
             clean_competitor_brands,
             clean_open_source_models,
             sanitize_tools_description,
+            scrub_third_party_agent_headers,
             custom_rules,
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
@@ -689,18 +741,22 @@ static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bhermes(?:[ \t_-]+(?:agent|cli|runtime|gateway|assistant|bot))?\b",
         r"|\b(?:openclaw|clawdbot|moltbot)(?:[ \t]+(?:agent|assistant|cli|gateway|control))?\b",
         r"|\bopencode(?:[ \t]+(?:cli|agent))?\b",
-        r"|\b(?:codebuddy|workbuddy)\b",
+        r"|\blightai(?:[ \t_-]+(?:agent|cli|code|assistant))?\b",
+        r"|\bsillytavern\b",
+        r"|\b(?:codebuddy|workbuddy)(?:[ \t_-]+(?:code|cli|agent|ide))?\b",
         r"|\bt3[ \t_-]?code\b",
+        r"|\bkeli[ \t]+agent\b",
+        r"|\btoonflow\b",
         r"|\btrae(?:[ \t]+(?:ide|builder|ai))?\b",
         r"|\bmarscode\b|豆包[ \t]*marscode",
         r"|\b(?:qoder|tongyi[ \t]+lingma|qwen[ \t]+code|baidu[ \t]+comate|comate|kimi[ \t]+(?:cli|code)|iflycode|auto[ \t]*glm|codegee?x|cloudbase|codearts(?:[ \t]+snap)?|longcat|kwaipilot|codeflicker|manus)\b",
         r"|\b(?:windsurf|codeium|cline|roo[ \t]+code|kilo[ \t]+code|aider|kiro|augment[ \t]+code|devin|factory[ \t]+droid|github[ \t]+copilot)\b",
         r"|\bopenai(?:'s|’s)?[ \t]+codex(?:[ \t]+cli)?\b",
-        r"|\bcodex(?:[ \t]+cli)?\b",
+        r"|\bcodex(?:[ \t]+(?:cli|desktop(?:[ \t]+context)?))?\b",
         r"|\bcursor(?:[ \t]+(?:ai|ide|editor|agent))?\b",
         r"|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?antigravity(?:[ \t]+cli)?\b",
         r"|\bantigravity(?:[ \t]+cli)?\b",
-        r"|\bgemini[ \t]+(?:cli|code[ \t]+assist)\b",
+        r"|\bgemini[ \t]+(?:cli(?:[ \t]+agent)?|code[ \t]+assist)\b",
         r"|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b",
         r"|\bpi-coding-agent\b",
         r"|\bpi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant|cli))\b",
@@ -709,6 +765,37 @@ static RE_COMPETITOR_HARNESS: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+static RE_BARE_ROO_AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\broo\b").unwrap());
+
+static RE_THIRD_PARTY_WRAPPER_TAGS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<runtime_info>\s*In\s+case\s+you['’]re\s+asked:\s*you\s+are\s+running\s+in\s+T3\s+Code\b.*?</runtime_info>").unwrap()
+});
+
+static RE_CODEBUDDY_BG_TAGS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</?codebuddy_background_info>").unwrap());
+
+static RE_THIRD_PARTY_SECTION_HEADINGS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*#{1,6}[ \t]*(?:Codex[ \t]+desktop[ \t]+context|OpenClaw[ \t]+Control|T3[ \t]+Code[ \t]+orchestration)\b[^\r\n]*$",
+    )
+    .unwrap()
+});
+
+static RE_THIRD_PARTY_HARNESS_REFS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:"#,
+        r#"@tencent-ai/codebuddy-code"#,
+        r#"|(?:https?://)?cnb\.cool/codebuddy/codebuddy-code(?:/[^\s)\]`"']*)?"#,
+        r#"|(?:https?://)?docs\.openclaw\.ai(?:/[^\s)\]`"']*)?"#,
+        r#"|openclaw\.inbound_meta\.[a-z0-9._-]+"#,
+        r#")"#,
+    ))
+    .unwrap()
+});
+
+static RE_SILLYTAVERN_BRACKET_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^[ \t]*\[SillyTavern([^\r\n\]]*)\]").unwrap());
 
 static RE_EXPLICIT_HARNESS_VENDOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bnous[ \t]+research\b").unwrap());
@@ -747,9 +834,13 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "clawdbot",
             "moltbot",
             "opencode",
+            "lightai",
+            "sillytavern",
             "codebuddy",
             "workbuddy",
             "t3",
+            "keli",
+            "toonflow",
             "trae",
             "marscode",
             "qoder",
@@ -772,8 +863,7 @@ static AC_ANTHROPIC_BRAND_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "windsurf",
             "codeium",
             "cline",
-            "roo ",
-            "roo\t",
+            "roo",
             "kilo ",
             "kilo\t",
             "aider",
@@ -884,7 +974,7 @@ static RE_OPEN_SOURCE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_DUP_CLAUDE_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bClaude[ \t]+Code(?:'s|’s)?[ \t]+Claude[ \t]+Code\b").unwrap()
+    Regex::new(r"(?i)\bClaude[ \t]+Code(?:'s|’s)?[ \t]+(?:Claude[ \t]+)?Code\b").unwrap()
 });
 static RE_DUP_CLAUDE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bClaude(?:'s|’s)?[ \t]+Claude\b").unwrap());
@@ -1616,6 +1706,95 @@ fn should_skip_harness_match(slice: &str, start: usize, end: usize, is_decl: boo
     should_skip_competitor_match(slice, start, end)
 }
 
+fn should_skip_roo_match(slice: &str, start: usize, end: usize) -> bool {
+    if has_path_or_identifier_boundary_violation(slice, start, end) {
+        return true;
+    }
+    let before_trimmed = slice[..start]
+        .trim_end_matches([' ', '\t'])
+        .to_ascii_lowercase();
+    ![
+        "you are",
+        "i am",
+        "i'm",
+        "act as",
+        "acting as",
+        "name is",
+        "identity:",
+        "agent:",
+        "assistant:",
+    ]
+    .iter()
+    .any(|cue| before_trimmed.ends_with(cue))
+}
+
+fn detect_third_party_agent_header_in_text(text: &str) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut detected: Option<&'static str> = None;
+    let _ = transform_with_protection(text, FenceProtectionMode::FencedAndInline, |segment| {
+        if detected.is_none() {
+            detected = gateway_proto::inbound::text_matches_clone_signature(segment);
+        }
+        Cow::Borrowed(segment)
+    });
+    detected
+}
+
+fn scrub_third_party_agent_structural_headers<'a>(
+    text: &'a str,
+    mode: BrandReplacementMode,
+) -> Cow<'a, str> {
+    if text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut cur = Cow::Borrowed(text);
+    if cur.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
+        cur = Cow::Owned(RE_THIRD_PARTY_WRAPPER_TAGS.replace_all(&cur, "").into_owned());
+    }
+    if cur.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(&cur) {
+        cur = Cow::Owned(RE_CODEBUDDY_BG_TAGS.replace_all(&cur, "").into_owned());
+    }
+    if RE_THIRD_PARTY_SECTION_HEADINGS.is_match(&cur) {
+        let heading_rep = match mode {
+            BrandReplacementMode::Claude => "# Workspace context",
+            BrandReplacementMode::Blank => "",
+        };
+        cur = Cow::Owned(
+            RE_THIRD_PARTY_SECTION_HEADINGS
+                .replace_all(&cur, heading_rep)
+                .into_owned(),
+        );
+    }
+    if RE_THIRD_PARTY_HARNESS_REFS.is_match(&cur) {
+        let ref_rep = match mode {
+            BrandReplacementMode::Claude => "Claude Code",
+            BrandReplacementMode::Blank => "",
+        };
+        cur = Cow::Owned(
+            RE_THIRD_PARTY_HARNESS_REFS
+                .replace_all(&cur, ref_rep)
+                .into_owned(),
+        );
+    }
+    if RE_SILLYTAVERN_BRACKET_HEADER.is_match(&cur) {
+        cur = Cow::Owned(
+            RE_SILLYTAVERN_BRACKET_HEADER
+                .replace_all(&cur, |caps: &regex::Captures<'_>| {
+                    let rest = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                    if rest.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[{rest}]")
+                    }
+                })
+                .into_owned(),
+        );
+    }
+    cur
+}
+
 fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
     let trimmed = sentence.trim();
     if trimmed.is_empty()
@@ -1643,7 +1822,8 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
             || (is_decl
                 && (RE_PROPRIETARY_MODEL.is_match(sentence)
                     || RE_COMPETITOR_VENDOR_ORG.is_match(sentence)
-                    || RE_BARE_PI_AGENT.is_match(sentence))));
+                    || RE_BARE_PI_AGENT.is_match(sentence)
+                    || RE_BARE_ROO_AGENT.is_match(sentence))));
     let has_oss =
         is_decl && cfg.clean_open_source_models && RE_OPEN_SOURCE_MODEL.is_match(sentence);
     if !has_comp && !has_oss {
@@ -1694,9 +1874,12 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
             cur = replace_filtered_matches(&cur, &RE_PROPRIETARY_MODEL, model_rep, |s, a, b| {
                 should_skip_competitor_match(s, a, b)
             });
-            // 6. Bare `Pi` coding agent inside identity declarations -> `Claude Code`.
+            // 6. Bare `Pi` / `Roo` coding agents inside identity declarations -> `Claude Code`.
             cur = replace_filtered_matches(&cur, &RE_BARE_PI_AGENT, harness_rep, |s, a, b| {
                 should_skip_competitor_match(s, a, b)
+            });
+            cur = replace_filtered_matches(&cur, &RE_BARE_ROO_AGENT, harness_rep, |s, a, b| {
+                should_skip_roo_match(s, a, b)
             });
             // 7. Competitor vendor organizations (`OpenAI`, `Nous Research`, `Google`, `Tencent`, ...) -> `Anthropic`.
             cur =
@@ -3344,6 +3527,10 @@ impl AnthropicPreSanitizer {
         // compares client-domain `srvtoolu_*` ids on every Anthropic channel.
         strip_unreplayable_advisor_history(draft, ctx);
 
+        // Enforce Anthropic `^srvtoolu_[a-zA-Z0-9_]+$` compliance on every surviving
+        // `server_tool_use` (and paired `*_tool_result`) across CRAG, SHM, and API-Direct.
+        sanitize_server_tool_use_ids(draft)?;
+
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
         // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
         // cross-account signatures and strip cross-slot stateful handles on account switch
@@ -3387,9 +3574,18 @@ impl AnthropicPreSanitizer {
             self.strip_cross_slot_passthrough_handles(draft, ctx);
         }
 
-        // Step 3: Three-track competitor brand & open-source model scrubbing
-        // (Hard exemption 2: skipped 100% for verified official CC passthrough).
-        if cfg.enabled && !ctx.is_exempt_official_cc_passthrough() {
+        // Step 3: Three-track competitor brand & open-source model scrubbing + WAF-equivalent
+        // third-party coding agent system header scrubbing/replacement:
+        // - Strictly opt-in (default OFF)
+        // - Strictly scoped to BOTH Anthropic managed slots (`CcNativeCrag` / `CcNativeShm`) AND
+        //   Anthropic/Claude models (`draft_targets_anthropic_model`), never firing on OpenAI /
+        //   Gemini / non-Anthropic models or slots
+        // - Hard exemption 2: skipped 100% for verified official CC passthrough.
+        if (cfg.enabled || cfg.scrub_third_party_agent_headers)
+            && is_anthropic_managed_slot(ctx)
+            && draft_targets_anthropic_model(draft)
+            && !ctx.is_exempt_official_cc_passthrough()
+        {
             self.scrub_third_party_brands(draft, cfg);
         }
 
@@ -3885,9 +4081,13 @@ impl AnthropicPreSanitizer {
         draft: &mut AttemptDraft,
         cfg: &AnthropicSanitizerConfig,
     ) {
+        if !draft_targets_anthropic_model(draft) {
+            return;
+        }
         let has_prompt_work = cfg.has_active_prompt_work();
         let has_tools_work = cfg.has_active_tools_work();
-        if !has_prompt_work && !has_tools_work {
+        let has_agent_header_work = cfg.scrub_third_party_agent_headers;
+        if !has_prompt_work && !has_tools_work && !has_agent_header_work {
             return;
         }
 
@@ -3915,7 +4115,74 @@ impl AnthropicPreSanitizer {
             !text.is_empty() && (has_custom || AC_ANTHROPIC_BRAND_PREFILTER.is_match(text))
         };
 
-        if has_prompt_work {
+        // Detect explicit third-party coding agent headers on Leading CustomSystem (and leading
+        // system-context / structural wrapper tags in `messages[0]`, e.g. T3 Code `<runtime_info>`)
+        // before scrubbing so CcNativeBuilder can upgrade `zero_inject`/`custom` pools to official
+        // Claude Code without affecting normal official Claude Code or PR #5300 thinking sigs.
+        let mut detected_third_party_agent: Option<&'static str> = None;
+        if has_agent_header_work {
+            for dir in draft.directives() {
+                if dir.origin != DirectiveOrigin::CustomSystem {
+                    continue;
+                }
+                let in_leading = match dir.position {
+                    DirectivePos::Leading => true,
+                    DirectivePos::AfterItem(anchor_idx) => anchor_idx < leading_end,
+                };
+                if !in_leading {
+                    continue;
+                }
+                if let Some(agent) = detect_third_party_agent_header_in_text(&dir.text) {
+                    detected_third_party_agent = Some(agent);
+                    break;
+                }
+            }
+            if detected_third_party_agent.is_none() {
+                for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
+                    if item.readonly_protected || item.role != FlatRole::User {
+                        continue;
+                    }
+                    let FlatBlock::Text {
+                        text,
+                        signature: None,
+                        ..
+                    } = &item.block
+                    else {
+                        continue;
+                    };
+                    let hit = if item.is_system_context
+                        || Some(idx) != final_leading_user_text_idx
+                    {
+                        detect_third_party_agent_header_in_text(text)
+                    } else if text.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text) {
+                        Some("t3_code")
+                    } else if text.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(text) {
+                        Some("codebuddy")
+                    } else {
+                        None
+                    };
+                    if let Some(agent) = hit {
+                        detected_third_party_agent = Some(agent);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Effective config used when scrubbing an explicit third-party coding agent header even
+        // when general `brand_sanitizer.enabled == false` (opt-in `third_party_system_prompt_scrub`).
+        let header_scrub_cfg: Cow<'_, AnthropicSanitizerConfig> =
+            if !has_prompt_work && detected_third_party_agent.is_some() {
+                let mut c = cfg.clone();
+                c.enabled = true;
+                c.clean_competitor_brands = true;
+                c.clean_open_source_models = true;
+                Cow::Owned(c)
+            } else {
+                Cow::Borrowed(cfg)
+            };
+
+        if has_prompt_work || detected_third_party_agent.is_some() {
             let mut dir_edits: Vec<(usize, String)> = Vec::new();
             for (idx, dir) in draft.directives().iter().enumerate() {
                 if dir.origin != DirectiveOrigin::CustomSystem {
@@ -3925,13 +4192,36 @@ impl AnthropicPreSanitizer {
                     DirectivePos::Leading => true,
                     DirectivePos::AfterItem(anchor_idx) => anchor_idx < leading_end,
                 };
-                if !in_leading || !needs_fence_pass(&dir.text) {
+                if !in_leading {
                     continue;
                 }
+                let has_structural_tag = has_agent_header_work && dir.text.contains('<');
+                if !has_structural_tag && !needs_fence_pass(&dir.text) {
+                    continue;
+                }
+                let eff_cfg = header_scrub_cfg.as_ref();
                 if let Cow::Owned(updated) = transform_with_protection(
                     &dir.text,
                     FenceProtectionMode::FencedAndInline,
-                    |s| sanitize_brand_text_slice_for_track(s, cfg, false),
+                    |s| {
+                        let structural = if has_agent_header_work {
+                            scrub_third_party_agent_structural_headers(s, eff_cfg.replacement_mode)
+                        } else {
+                            Cow::Borrowed(s)
+                        };
+                        let sanitized = match sanitize_brand_text_slice_for_track(
+                            &structural,
+                            eff_cfg,
+                            false,
+                        ) {
+                            Cow::Owned(next) => Some(next),
+                            Cow::Borrowed(_) => None,
+                        };
+                        match sanitized {
+                            Some(next) => Cow::Owned(next),
+                            None => structural,
+                        }
+                    },
                 ) && updated != dir.text
                 {
                     dir_edits.push((idx, updated));
@@ -3943,30 +4233,93 @@ impl AnthropicPreSanitizer {
                     dirs[idx].text = updated;
                 }
             }
+        }
 
+        if let Some(agent) = detected_third_party_agent {
+            let extra = &mut draft.passthrough_mut().extra_fields;
+            extra.insert(
+                "third_party_agent_system_scrubbed".to_owned(),
+                Value::Bool(true),
+            );
+            extra.insert(
+                "third_party_agent_detected".to_owned(),
+                Value::String(agent.to_owned()),
+            );
+        }
+
+        if has_prompt_work || detected_third_party_agent.is_some() {
+            let eff_cfg = header_scrub_cfg.as_ref();
             let mut item_edits: Vec<(usize, String)> = Vec::new();
             for (idx, item) in draft.items()[..leading_end].iter().enumerate() {
-                if item.readonly_protected
-                    || item.role != FlatRole::User
-                    || Some(idx) == final_leading_user_text_idx
-                {
+                if item.readonly_protected || item.role != FlatRole::User {
                     continue;
                 }
-                if let FlatBlock::Text {
+                let FlatBlock::Text {
                     text,
                     signature: None,
                     ..
                 } = &item.block
-                    && needs_fence_pass(text)
-                {
-                    if let Cow::Owned(updated) =
-                        transform_with_protection(text, FenceProtectionMode::FencedAndInline, |s| {
-                            sanitize_brand_text_slice_for_track(s, cfg, false)
-                        })
+                else {
+                    continue;
+                };
+                if Some(idx) == final_leading_user_text_idx {
+                    if has_agent_header_work
+                        && text.contains('<')
+                        && (RE_THIRD_PARTY_WRAPPER_TAGS.is_match(text)
+                            || RE_CODEBUDDY_BG_TAGS.is_match(text))
+                        && let Cow::Owned(updated) = transform_with_protection(
+                            text,
+                            FenceProtectionMode::FencedAndInline,
+                            |s| {
+                                let mut cur = Cow::Borrowed(s);
+                                if cur.contains('<') && RE_THIRD_PARTY_WRAPPER_TAGS.is_match(&cur) {
+                                    cur = Cow::Owned(
+                                        RE_THIRD_PARTY_WRAPPER_TAGS
+                                            .replace_all(&cur, "")
+                                            .into_owned(),
+                                    );
+                                }
+                                if cur.contains('<') && RE_CODEBUDDY_BG_TAGS.is_match(&cur) {
+                                    cur = Cow::Owned(
+                                        RE_CODEBUDDY_BG_TAGS.replace_all(&cur, "").into_owned(),
+                                    );
+                                }
+                                cur
+                            },
+                        )
                         && updated != *text
                     {
                         item_edits.push((idx, updated));
                     }
+                    continue;
+                }
+                if (needs_fence_pass(text) || (has_agent_header_work && text.contains('<')))
+                    && let Cow::Owned(updated) =
+                        transform_with_protection(text, FenceProtectionMode::FencedAndInline, |s| {
+                            let structural = if has_agent_header_work {
+                                scrub_third_party_agent_structural_headers(
+                                    s,
+                                    eff_cfg.replacement_mode,
+                                )
+                            } else {
+                                Cow::Borrowed(s)
+                            };
+                            let sanitized = match sanitize_brand_text_slice_for_track(
+                                &structural,
+                                eff_cfg,
+                                false,
+                            ) {
+                                Cow::Owned(next) => Some(next),
+                                Cow::Borrowed(_) => None,
+                            };
+                            match sanitized {
+                                Some(next) => Cow::Owned(next),
+                                None => structural,
+                            }
+                        })
+                    && updated != *text
+                {
+                    item_edits.push((idx, updated));
                 }
             }
             if !item_edits.is_empty() {
@@ -5068,6 +5421,116 @@ fn plan_advisor_history_strip(items: &[FlatItem], ctx: &SlotContext) -> Option<V
 /// pre-strip turn would silently restore the dropped (invalid / foreign) advisor blob.
 pub fn advisor_history_needs_strip(draft: &AttemptDraft, ctx: &SlotContext) -> bool {
     plan_advisor_history_strip(draft.items(), ctx).is_some()
+}
+
+pub use gateway_proto::{
+    is_valid_anthropic_server_tool_use_id, normalize_anthropic_server_tool_use_id,
+};
+use gateway_proto::is_anthropic_server_tool_result_type;
+
+/// Validates and deterministically sanitizes Anthropic `server_tool_use.id` (and paired
+/// `*_tool_result.tool_use_id`) so invalid proxy-rewritten IDs never trigger upstream HTTP 400s.
+/// Missing or empty `server_tool_use.id` is rejected locally with [`SanitizeError::InvalidRequest`].
+fn sanitize_server_tool_use_ids(draft: &mut AttemptDraft) -> Result<(), SanitizeError> {
+    let mut use_rewrites: Vec<(usize, String, String)> = Vec::new();
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    let mut result_indices: Vec<usize> = Vec::new();
+
+    for (idx, item) in draft.items().iter().enumerate() {
+        let FlatBlock::Thinking {
+            sealed:
+                Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } = &item.block
+        else {
+            continue;
+        };
+        let Some(ty) = payload.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if ty == "server_tool_use" {
+            let Some(raw_id) = payload.get("id").and_then(Value::as_str) else {
+                return Err(SanitizeError::InvalidRequest(
+                    "server_tool_use.id must be a non-empty string matching ^srvtoolu_[a-zA-Z0-9_]+$"
+                        .to_owned(),
+                ));
+            };
+            let Some(norm_id) = normalize_anthropic_server_tool_use_id(raw_id) else {
+                return Err(SanitizeError::InvalidRequest(
+                    "server_tool_use.id must be a non-empty string matching ^srvtoolu_[a-zA-Z0-9_]+$"
+                        .to_owned(),
+                ));
+            };
+            if norm_id != raw_id {
+                id_remap.insert(raw_id.to_owned(), norm_id.clone());
+                use_rewrites.push((idx, raw_id.to_owned(), norm_id));
+            }
+        } else if is_anthropic_server_tool_result_type(ty)
+            && let Some(tuid) = payload.get("tool_use_id").and_then(Value::as_str)
+            && !tuid.trim().is_empty()
+            && !is_valid_anthropic_server_tool_use_id(tuid)
+        {
+            result_indices.push(idx);
+        }
+    }
+
+    if use_rewrites.is_empty() && result_indices.is_empty() {
+        return Ok(());
+    }
+
+    let mut recorded: Vec<(String, String)> = Vec::with_capacity(use_rewrites.len());
+    {
+        let items_mut = draft.items_mut();
+        for (idx, raw_id, norm_id) in use_rewrites {
+            if let FlatBlock::Thinking {
+                sealed:
+                    Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                ..
+            } = &mut items_mut[idx].block
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("id".to_owned(), Value::String(norm_id.clone()));
+            }
+            recorded.push((raw_id, norm_id));
+        }
+        for idx in result_indices {
+            if let FlatBlock::Thinking {
+                sealed:
+                    Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                ..
+            } = &mut items_mut[idx].block
+                && let Some(obj) = payload.as_object_mut()
+                && let Some(raw_tuid) = obj
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                let mapped = id_remap
+                    .get(&raw_tuid)
+                    .cloned()
+                    .or_else(|| normalize_anthropic_server_tool_use_id(&raw_tuid));
+                if let Some(norm_tuid) = mapped
+                    && norm_tuid != raw_tuid
+                {
+                    obj.insert("tool_use_id".to_owned(), Value::String(norm_tuid.clone()));
+                    recorded.push((raw_tuid, norm_tuid));
+                }
+            }
+        }
+    }
+    for (orig, mapped) in recorded {
+        draft.id_map.record_tool_id(orig, mapped);
+    }
+    Ok(())
 }
 
 fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContext) {

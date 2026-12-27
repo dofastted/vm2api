@@ -5802,3 +5802,90 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 }
+
+#[test]
+fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_positives() {
+    let positives = [
+        ("You are Codex, an engineering assistant.", "codex"),
+        ("# Codex desktop context\nWorkspace: /repo", "codex"),
+        ("You are a coding agent running in the Codex CLI.", "codex"),
+        ("You are OpenCode, the best coding agent.", "opencode"),
+        ("You are LightAI Agent, an AI coding assistant.", "lightai"),
+        ("You are CodeBuddy Code.", "codebuddy"),
+        ("You are running inside OpenClaw.", "openclaw"),
+        ("## T3 Code orchestration\nKeep commits atomic.", "t3_code"),
+        ("You are Gemini CLI agent for coding tasks.", "gemini_cli"),
+        ("You are Antigravity, an agentic AI assistant.", "antigravity"),
+        ("You are Cline, a skilled engineer.", "cline"),
+        ("You are Roo, a highly skilled software engineer.", "cline"),
+        ("You are SillyTavern, an interactive frontend.", "sillytavern"),
+        ("[SillyTavern System Prompt]\nStay concise.", "sillytavern"),
+    ];
+    for (text, expected) in positives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            Some(expected),
+            "expected clone signature `{expected}` for: {text}"
+        );
+    }
+
+    let negatives = [
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are a helpful SQL assistant.",
+        "Please explain how Codex CLI and SillyTavern format JSON.",
+        "Help the user migrate away from LightAI to standard APIs.",
+    ];
+    for text in negatives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            None,
+            "benign prompt must not match clone signature: {text}"
+        );
+    }
+}
+
+#[test]
+fn is_anthropic_claude_model_accepts_only_anthropic_models() {
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-opus-4-6[1m]",
+        "anthropic/claude-opus-4-6",
+        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "sonnet",
+        "opus-4-6",
+        "haiku-4-5",
+        "fable-5-2",
+        "mythos-1",
+        "auto",
+    ] {
+        assert!(
+            is_anthropic_claude_model(model),
+            "expected Anthropic model `{model}` to match"
+        );
+    }
+    for model in [
+        "",
+        "   ",
+        "gpt-5",
+        "gpt-5.4",
+        "chatgpt-4o-latest",
+        "codex-mini-latest",
+        "o1",
+        "o3-mini",
+        "o4-mini",
+        "gemini-2.5-pro",
+        "ag-claude-sonnet-4-6",
+        "anti-claude-sonnet-4-6",
+        "antigravity-claude-opus-4-6",
+        "openai/claude-sonnet-5-5",
+        "google/claude-opus-4-6",
+        "group/master",
+        "deepseek-r1",
+        "qwen2.5-coder",
+    ] {
+        assert!(
+            !is_anthropic_claude_model(model),
+            "non-Anthropic model `{model}` must be rejected"
+        );
+    }
+}

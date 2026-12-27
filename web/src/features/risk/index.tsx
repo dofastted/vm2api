@@ -274,7 +274,7 @@ function PipelineStrip({
           : undefined,
         refusal.isError
       ),
-      meta: '6 类硬规则',
+      meta: '7 类硬规则',
       active: activeView === 'policy',
       onClick: () => onNavigate('policy', 'tier2'),
     },
