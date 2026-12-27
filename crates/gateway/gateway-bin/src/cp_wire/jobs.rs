@@ -16,6 +16,7 @@
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
 //!   `routing.usage_probe`);
 //! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
+//! - **Codex credential keep-alive** (`codex-credential-keepalive`, dynamic leader interval);
 //! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
 //! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
 //!   `role.is_overlap()`);
@@ -906,6 +907,63 @@ pub fn register_usage_probe(
     );
 }
 
+/// Independent of usage probes: renew near-expiry Codex credentials through their existing owner.
+pub fn register_codex_credential_keepalive(
+    runner: &Arc<JobRunner>,
+    codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
+    live_routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    role: Arc<RoleCell>,
+) {
+    let last = Arc::new(parking_lot::Mutex::new(None::<std::time::Instant>));
+    runner.register(
+        JobSpec::leader("codex-credential-keepalive", Duration::from_secs(5))
+            .initial_delay(Duration::from_secs(5))
+            .must_finish(),
+        job(move |ctx| {
+            let codex_cred = Arc::clone(&codex_cred);
+            let live_routing = Arc::clone(&live_routing);
+            let last = Arc::clone(&last);
+            let role = Arc::clone(&role);
+            async move {
+                // must_finish protects the current exchange; role closure still stops new slots.
+                let should_stop = || ctx.should_stop() || !role.state().leader_jobs;
+                let cfg = vm2_oauth::monitor::normalize_credential_refresh_config(
+                    (live_routing)().get("credential_refresh"),
+                );
+                if !cfg.enabled || should_stop() {
+                    return Ok(JobOutcome::Skipped("disabled_or_stopped".into()));
+                }
+                let due = {
+                    let mut last = last.lock();
+                    let due = match *last {
+                        Some(at) => at.elapsed() >= Duration::from_secs(cfg.interval_sec),
+                        None => cfg.run_on_start,
+                    };
+                    if last.is_none() || due {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    due
+                };
+                if !due {
+                    return Ok(JobOutcome::Skipped("not_due".into()));
+                }
+                let (refreshed, failed) = codex_cred
+                    .codex_credential_keepalive(
+                        vm2_jscompat::time::now_millis() as i64,
+                        should_stop,
+                    )
+                    .await;
+                tracing::info!(
+                    refreshed,
+                    failed,
+                    "Codex credential keep-alive pass finished"
+                );
+                Ok(JobOutcome::Done)
+            }
+        }),
+    );
+}
+
 /// `siwc-keepalive` (leader, daily): refreshes ChatGPT sign-in credentials that have not rotated for
 /// 7 days, so the 30-day refresh token never lapses on an idle slot.
 pub fn register_siwc_keepalive(
@@ -1130,6 +1188,13 @@ pub fn register(
 
     // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
+
+    register_codex_credential_keepalive(
+        runner,
+        Arc::clone(&i.codex_cred),
+        Arc::clone(&i.live_routing),
+        Arc::clone(&i.role),
+    );
 
     // ChatGPT sign-in keep-alive (Leader-only, daily).
     register_siwc_keepalive(runner, i.codex_cred);
