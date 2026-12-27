@@ -249,6 +249,240 @@ pub fn extract_cleaned_refusal_user_text(body: &serde_json::Value) -> Option<Str
     Some(joined)
 }
 
+fn part_is_media_or_document_attachment(part: &serde_json::Value) -> bool {
+    let Some(obj) = part.as_object() else {
+        return false;
+    };
+    if let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str) {
+        let lower = ty.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "image"
+                | "image_url"
+                | "input_image"
+                | "document"
+                | "file"
+                | "input_file"
+                | "audio"
+                | "input_audio"
+                | "video"
+                | "media"
+        ) {
+            return true;
+        }
+    }
+    if obj.contains_key("image_url")
+        || obj.contains_key("inlineData")
+        || obj.contains_key("inline_data")
+        || obj.contains_key("fileData")
+        || obj.contains_key("file_data")
+        || obj.contains_key("input_audio")
+    {
+        return true;
+    }
+    if let Some(src) = obj.get("source").and_then(serde_json::Value::as_object)
+        && (src.contains_key("media_type")
+            || src.contains_key("data")
+            || src.contains_key("url")
+            || src.contains_key("file_id"))
+    {
+        return true;
+    }
+    if let Some(nested) = obj.get("content").and_then(serde_json::Value::as_array)
+        && nested.iter().any(part_is_media_or_document_attachment)
+    {
+        return true;
+    }
+    false
+}
+
+/// True when `body` carries any image, document, file, audio, or video attachment block
+/// across Anthropic `messages`, OpenAI Chat `messages`, OpenAI Responses `input`, or
+/// Gemini `contents`. Matching `vm2-review::refusal_strict_document`, requests carrying
+/// attachments must not enroll text-only captions into `Official400Corpus` or match
+/// text-only 400 guards (preventing an image/PDF refusal from poisoning benign captions).
+pub fn inbound_has_media_or_document_attachment(body: &serde_json::Value) -> bool {
+    let gemini = body
+        .get("contents")
+        .or_else(|| body.get("request").and_then(|r| r.get("contents")));
+    for turns in [body.get("messages"), body.get("input"), gemini]
+        .into_iter()
+        .flatten()
+    {
+        let Some(items) = turns.as_array() else {
+            continue;
+        };
+        for item in items {
+            if part_is_media_or_document_attachment(item) {
+                return true;
+            }
+            for key in ["content", "parts"] {
+                let Some(val) = item.get(key) else {
+                    continue;
+                };
+                if let Some(arr) = val.as_array() {
+                    if arr.iter().any(part_is_media_or_document_attachment) {
+                        return true;
+                    }
+                } else if part_is_media_or_document_attachment(val) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_tool_output_type(ty: &str) -> bool {
+    let lower = ty.trim().to_ascii_lowercase();
+    lower == "tool_result"
+        || lower.ends_with("_tool_result")
+        || lower.ends_with("_call_output")
+        || matches!(lower.as_str(), "mcp_approval_response" | "item_reference")
+}
+
+/// True when the trailing non-assistant/non-system turn in `body` is purely tool output
+/// (`tool_result` / `role: "tool"` / `function_call_output` / `functionResponse`) without
+/// new substantive user text, OR a multi-turn continuation whose latest user turn is
+/// low-signal (e.g. `"continue"` / pure `<system-reminder>`). Skipping `Official400Corpus`
+/// enrollment and matching on such turns prevents tool-output refusals from poisoning
+/// Turn 1's benign task prompt globally.
+pub fn trailing_user_turn_is_tool_output_or_low_signal(body: &serde_json::Value) -> bool {
+    let gemini = body
+        .get("contents")
+        .or_else(|| body.get("request").and_then(|r| r.get("contents")));
+    let (turns, content_key, allow_roleless) = if let Some(messages) = body.get("messages") {
+        (messages, "content", false)
+    } else if let Some(input) = body.get("input") {
+        (input, "content", true)
+    } else if let Some(contents) = gemini {
+        (contents, "parts", true)
+    } else {
+        return false;
+    };
+
+    let Some(items) = turns.as_array() else {
+        return false;
+    };
+    if items.is_empty() {
+        return false;
+    }
+
+    let trailing = items.iter().rev().find(|item| {
+        if item.is_string() {
+            return allow_roleless;
+        }
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        if let Some(role) = obj.get("role").and_then(serde_json::Value::as_str) {
+            let r = role.trim();
+            return !(r.eq_ignore_ascii_case("system")
+                || r.eq_ignore_ascii_case("developer")
+                || r.eq_ignore_ascii_case("assistant")
+                || r.eq_ignore_ascii_case("model"));
+        }
+        if !allow_roleless {
+            return false;
+        }
+        if let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str) {
+            let lower = ty.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "reasoning"
+                    | "function_call"
+                    | "computer_call"
+                    | "custom_tool_call"
+                    | "mcp_call"
+                    | "web_search_call"
+                    | "file_search_call"
+                    | "code_interpreter_call"
+                    | "image_generation_call"
+            ) {
+                return false;
+            }
+        }
+        true
+    });
+
+    let Some(last_turn) = trailing else {
+        return false;
+    };
+
+    if let Some(raw_str) = last_turn.as_str() {
+        if items.len() < 2 {
+            return false;
+        }
+        let cleaned = clean_refusal_ask(raw_str);
+        return cleaned.is_empty() || crate::vm2_engine::is_low_signal_text(&cleaned);
+    }
+
+    let Some(obj) = last_turn.as_object() else {
+        return false;
+    };
+    if let Some(role) = obj.get("role").and_then(serde_json::Value::as_str) {
+        let r = role.trim();
+        if r.eq_ignore_ascii_case("tool") || r.eq_ignore_ascii_case("function") {
+            return true;
+        }
+    }
+    if obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_tool_output_type)
+    {
+        return true;
+    }
+
+    let content = obj.get(content_key).unwrap_or(last_turn);
+    let mut has_tool_result = false;
+    let mut text_parts: Vec<String> = Vec::new();
+    for part in content
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(content))
+    {
+        if part
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_tool_output_type)
+            || part.get("functionResponse").is_some()
+            || part.get("function_response").is_some()
+        {
+            has_tool_result = true;
+            continue;
+        }
+        if !matches!(
+            part.get("type").and_then(serde_json::Value::as_str),
+            None | Some("text" | "input_text")
+        ) || part.get("functionCall").is_some()
+            || part.get("function_call").is_some()
+            || part.get("thought").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        if let Some(value) = part
+            .as_str()
+            .or_else(|| part.get("text").and_then(serde_json::Value::as_str))
+            .or_else(|| part.get("input_text").and_then(serde_json::Value::as_str))
+        {
+            let cleaned = clean_refusal_ask(value);
+            if !cleaned.is_empty() {
+                text_parts.push(cleaned);
+            }
+        }
+    }
+
+    let trailing_text = text_parts.join("\n");
+    let has_substantive_user_text =
+        !trailing_text.trim().is_empty() && !crate::vm2_engine::is_low_signal_text(&trailing_text);
+
+    if has_tool_result && !has_substantive_user_text {
+        return true;
+    }
+    items.len() >= 2 && !has_substantive_user_text
+}
+
 /// Extract a complete, bounded user document from an already parsed conversation.
 /// A clipped document could look exactly like a different, shorter request.
 pub fn refusal_user_text(body: &serde_json::Value) -> Option<String> {
@@ -1714,5 +1948,122 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn official_400_guards_detect_attachments_and_trailing_tool_output_or_low_signal_turns() {
+        let with_image = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBORw0KGgo="
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": "Please describe this screenshot and extract all visible text accurately."
+                    }
+                ]
+            }]
+        });
+        assert!(inbound_has_media_or_document_attachment(&with_image));
+
+        let with_pdf = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" } },
+                    { "type": "text", "text": "Summarize this attached invoice PDF." }
+                ]
+            }]
+        });
+        assert!(inbound_has_media_or_document_attachment(&with_pdf));
+
+        let text_only = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": "Please analyze this Rust borrow checker error in detail."
+            }]
+        });
+        assert!(!inbound_has_media_or_document_attachment(&text_only));
+        assert!(!trailing_user_turn_is_tool_output_or_low_signal(&text_only));
+
+        // Anthropic trailing tool_result + `<system-reminder>` must be detected.
+        let tool_loop = json!({
+            "model": "claude-opus-4-6",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "【Matrix】inbox triage: check unread emails via tool and summarize urgent items."
+                },
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "toolu_01", "name": "Read", "input": {} }]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_01", "content": "phishing email body" },
+                        { "type": "text", "text": "<system-reminder>hook metadata</system-reminder>" }
+                    ]
+                }
+            ]
+        });
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(&tool_loop));
+
+        // OpenAI Chat `role: "tool"`, OpenAI Responses `function_call_output`, and Gemini `functionResponse`.
+        let oai_tool = json!({
+            "messages": [
+                { "role": "user", "content": "Check inbox and summarize unread items." },
+                { "role": "assistant", "content": "" },
+                { "role": "tool", "tool_call_id": "call_1", "content": "spam body" }
+            ]
+        });
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(&oai_tool));
+
+        let resp_tool = json!({
+            "input": [
+                { "role": "user", "content": "Check inbox and summarize unread items." },
+                { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_1", "output": "spam body" }
+            ]
+        });
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(&resp_tool));
+
+        let gemini_tool = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Check inbox and summarize unread items." }] },
+                { "role": "model", "parts": [{ "functionCall": { "name": "read", "args": {} } }] },
+                { "role": "user", "parts": [{ "functionResponse": { "name": "read", "response": {} } }] }
+            ]
+        });
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(&gemini_tool));
+
+        // Multi-turn degenerate `"continue"` must also be skipped, whereas a substantive new user turn passes.
+        let continue_turn = json!({
+            "messages": [
+                { "role": "user", "content": "【Matrix】inbox triage: check unread emails via tool and summarize urgent items." },
+                { "role": "assistant", "content": "Checking..." },
+                { "role": "user", "content": "continue" }
+            ]
+        });
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(&continue_turn));
+
+        let new_substantive_turn = json!({
+            "messages": [
+                { "role": "user", "content": "hello there" },
+                { "role": "assistant", "content": "hi" },
+                { "role": "user", "content": "Now analyze this complete Rust lifetime error across three trait bounds." }
+            ]
+        });
+        assert!(!trailing_user_turn_is_tool_output_or_low_signal(&new_substantive_turn));
     }
 }

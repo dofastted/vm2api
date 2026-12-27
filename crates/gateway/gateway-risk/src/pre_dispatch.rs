@@ -11,7 +11,8 @@ use crate::error::RiskError;
 use crate::minhash::{
     Official400Corpus, Official400CorpusEntry, REFUSAL_SIMILARITY, RefusalGuardIndex,
     RefusalGuardMatch, clean_refusal_ask, encode_signature, extract_cleaned_refusal_user_text,
-    find_refusal_guard_match, normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
+    find_refusal_guard_match, inbound_has_media_or_document_attachment, normalized_turn_sha256,
+    prompt_fingerprint, refusal_user_text, trailing_user_turn_is_tool_output_or_low_signal,
 };
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, PolicyScan, detect_blocked_client,
@@ -1466,6 +1467,14 @@ impl UnifiedPreDispatchGate {
             return None;
         }
         if crate::vm2_engine::client_background_template_of_json(inbound_json).is_some() {
+            return None;
+        }
+        // Never enroll text-only captions from requests carrying media/document attachments
+        // or multi-turn tool-output / degenerate continuation turns (prevents image/PDF or
+        // `tool_result` refusals from globally poisoning benign prompts).
+        if inbound_has_media_or_document_attachment(inbound_json)
+            || trailing_user_turn_is_tool_output_or_low_signal(inbound_json)
+        {
             return None;
         }
         let snapshot = self.store.refusal_policy_snapshot();
@@ -3829,7 +3838,15 @@ impl UnifiedPreDispatchGate {
                     .filter(|s| !s.is_empty() && !crate::vm2_engine::is_low_signal_text(s)),
             };
 
-            if official_400_opt_in && let Some(ref cleaned) = cleaned_user {
+            let skip_official_400_for_body = original_body.is_some_and(|body| {
+                inbound_has_media_or_document_attachment(body)
+                    || trailing_user_turn_is_tool_output_or_low_signal(body)
+            });
+
+            if official_400_opt_in
+                && !skip_official_400_for_body
+                && let Some(ref cleaned) = cleaned_user
+            {
                 let corpus_non_empty = self
                     .official_400_corpus
                     .read()

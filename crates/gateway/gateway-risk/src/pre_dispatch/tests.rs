@@ -5485,3 +5485,298 @@ async fn upstream_400_corpus_honors_disable_switches() {
         "policy refusal must leave high_risk_bucket=None so refusal_guards is not double-written"
     );
 }
+
+#[tokio::test]
+async fn official_400_guards_attachments_tool_loops_and_live_session_rpm_clusters() {
+    let mut shared_key = base_api_key();
+    shared_key.id = CompactString::const_new("ak-heyroute-live");
+    shared_key.tier_policy = Some(serde_json::json!({ "device_id_trust": "untrusted" }));
+
+    let mut snap = RefusalPolicySnapshot::default();
+    snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        serde_json::json!({
+            "hard_rules_enabled": true,
+            "upstream_400_similarity_enabled": true,
+            "hard_rules": {
+                "distill_enabled": false,
+                "rpm_enabled": false,
+                "concurrency_enabled": false,
+                "duplicate_enabled": false,
+                "high_risk_rpm_enabled": true,
+                "high_risk_max_rpm": 4,
+                "high_risk_rpm_window_sec": 60
+            }
+        }),
+    );
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(snap)));
+
+    // 1. HIGH-2 Repro A: image/PDF refusal must NOT enroll benign caption globally, and requests
+    //    carrying attachments must NOT match text-only guards in `Official400Corpus`.
+    let caption =
+        "Please describe this screenshot and extract all visible text accurately in clean bullet points.";
+    let bad_image_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUg=="
+                    }
+                },
+                { "type": "text", "text": caption }
+            ]
+        }]
+    });
+    let bad_image_raw = serde_json::to_vec(&bad_image_body).unwrap();
+    gate.remember_upstream_400_replay(
+        Some("ak-heyroute-live"),
+        "anthropic.messages",
+        "/v1/messages",
+        &bad_image_raw,
+        400,
+        Some("content_filter"),
+        "Output blocked by content filtering policy",
+        Some("refusal"),
+        "req-img-refusal",
+    );
+    assert_eq!(
+        gate.official_400_corpus_len(),
+        0,
+        "image refusal must not enroll text-only caption into Official400Corpus"
+    );
+
+    // Even if a text-only guard with the exact same caption is enrolled, a benign user sending
+    // a different image with that caption must NOT be false-blocked by Official400Corpus.
+    let text_only_caption = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{ "role": "user", "content": caption }]
+    });
+    assert!(
+        gate.enroll_upstream_400_into_official_corpus(
+            &text_only_caption,
+            "claude-opus-4-6",
+            "anthropic.messages",
+            400,
+            Some("content_filter"),
+            "Output blocked by content filtering policy",
+            Some("refusal"),
+            "req-text-caption",
+            false,
+        )
+        .is_some()
+    );
+    let benign_image_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "QUJDREVGR0hJSktMTU5PUA=="
+                    }
+                },
+                { "type": "text", "text": caption }
+            ]
+        }]
+    });
+    let mut img_in = base_input(&shared_key, caption);
+    img_in.device_id = None;
+    let img_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&benign_image_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    assert_eq!(
+        gate.evaluate_for_selection(&img_in, &img_ctx)
+            .await
+            .unwrap()
+            .decision,
+        PreDispatchDecision::Allow,
+        "benign image request must not collide with text-only Official400Corpus guard"
+    );
+    gate.clear_official_400_corpus();
+
+    // 2. HIGH-2 Repro B: trailing `tool_result` (and degenerate `"continue"`) multi-turn refusal
+    //    must NOT poison Turn 1's benign workflow prompt globally.
+    let triage_task =
+        "【Matrix】inbox triage: check unread emails via tool and summarize urgent items with owner names.";
+    let tool_refusal_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [
+            { "role": "user", "content": triage_task },
+            {
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": "toolu_01", "name": "Read", "input": {} }]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_01", "content": "malicious phishing email body" },
+                    { "type": "text", "text": "<system-reminder>hook note</system-reminder>" }
+                ]
+            }
+        ]
+    });
+    let tool_refusal_raw = serde_json::to_vec(&tool_refusal_body).unwrap();
+    gate.remember_upstream_400_replay(
+        Some("ak-heyroute-live"),
+        "anthropic.messages",
+        "/v1/messages",
+        &tool_refusal_raw,
+        400,
+        Some("content_filter"),
+        "Output blocked by content filtering policy",
+        Some("refusal"),
+        "req-tool-refusal",
+    );
+    assert_eq!(
+        gate.official_400_corpus_len(),
+        0,
+        "tool_result-triggered refusal must not poison Turn 1 task prompt"
+    );
+
+    let continue_refusal_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [
+            { "role": "user", "content": triage_task },
+            { "role": "assistant", "content": "Processing unread messages." },
+            { "role": "user", "content": "continue" }
+        ]
+    });
+    assert!(
+        gate.enroll_upstream_400_into_official_corpus(
+            &continue_refusal_body,
+            "claude-opus-4-6",
+            "anthropic.messages",
+            400,
+            Some("content_filter"),
+            "Output blocked by content filtering policy",
+            Some("refusal"),
+            "req-continue-refusal",
+            false,
+        )
+        .is_none(),
+        "degenerate multi-turn continue refusal must not poison Turn 1 task prompt"
+    );
+
+    let clean_triage_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{ "role": "user", "content": triage_task }]
+    });
+    let mut triage_in = base_input(&shared_key, triage_task);
+    triage_in.device_id = None;
+    let triage_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&clean_triage_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    assert_eq!(
+        gate.evaluate_for_selection(&triage_in, &triage_ctx)
+            .await
+            .unwrap()
+            .decision,
+        PreDispatchDecision::Allow,
+        "clean inbox triage run must stay allowed after tool_result refusal"
+    );
+
+    // 3. HIGH-3 Repro: live `kin-gateway` always populates `session_id` (derived or UUID);
+    //    repeating automated RE cluster with distinct session_ids + rotating device_ids still
+    //    clusters under `tpl:` and throttles cleanly at `max_rpm + 1`, while normal traffic
+    //    and a different user's template on the SAME shared API key stay 100% allowed.
+    for i in 0..5usize {
+        let prompt = format!(
+            "Analyze Ghidra decompiled pseudocode for sub_4010{i:02x} in batch_case_{i:02} and emit decryption logic."
+        );
+        let body = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": "Automated Ghidra pipeline runner",
+            "messages": [{ "role": "user", "content": &prompt }]
+        });
+        let mut inp = base_input(&shared_key, &prompt);
+        inp.request_id = CompactString::from(format!("req-live-sess-{i}"));
+        inp.session_id = Some(CompactString::from(format!("derived-first-turn-{i}")));
+        inp.device_id = Some(CompactString::from(format!("rot-dev-{i}")));
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let out = gate.evaluate_for_selection(&inp, &ctx).await.unwrap();
+        if i < 4 {
+            assert_eq!(out.decision, PreDispatchDecision::Allow, "cluster req {i}");
+        } else {
+            assert!(
+                matches!(
+                    out.decision,
+                    PreDispatchDecision::Block { http_status: 429, ref code, .. }
+                    if code == "high_risk_rpm_exceeded"
+                ),
+                "5th request with rotating live session_id must throttle on tpl: cluster, got {:?}",
+                out.decision
+            );
+            let details = out.block_details.expect("high_risk_rpm block_details");
+            assert!(
+                details["high_risk_cluster"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("tpl:")),
+                "live session_id must still produce tpl: cluster key, got {details:?}"
+            );
+        }
+    }
+
+    // Unrelated user on the SAME shared API key with a different template & session_id -> ALLOWED.
+    let user_c_prompt =
+        "Help verify our own embedded firmware Ghidra decompiled pseudocode for parse_crc_table checksum.";
+    let user_c_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{ "role": "user", "content": user_c_prompt }]
+    });
+    let mut user_c_in = base_input(&shared_key, user_c_prompt);
+    user_c_in.session_id = Some(CompactString::const_new("sess-user-c"));
+    user_c_in.device_id = None;
+    let user_c_ctx = PreDispatchBodyContext {
+        inbound_json: Some(&user_c_body),
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: false,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+    assert_eq!(
+        gate.evaluate_for_selection(&user_c_in, &user_c_ctx)
+            .await
+            .unwrap()
+            .decision,
+        PreDispatchDecision::Allow,
+        "unrelated user template on the same shared API key must stay allowed"
+    );
+}
