@@ -1486,6 +1486,159 @@ async fn assert_ineligible_standby_keeps_fifo_wait(live_allowlist: bool) {
     assert_eq!(engine.health().active_session_gates, 0);
 }
 
+fn codex_gate_fixture(policy: SessionOverflowPolicy) -> (Arc<SchedulerEngine>, AcquireRequest) {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    let pool = &mut snap.pools[0];
+    pool.provider_scope = ProviderScope::Openai;
+    pool.session_overflow_policy = policy;
+    pool.session_busy_wait_ms = 30_000;
+    pool.session_queue_timeout_ms = 60_000;
+    for (node, member) in snap.nodes.iter_mut().zip(&mut pool.members) {
+        node.node_type = NodeType::CodexVm;
+        node.node_key = format!("codex_vm:{}", node.node_id).into();
+        node.provider = Provider::Openai;
+        node.plan_tier = Some("plus".into());
+        member.node_type = node.node_type;
+        member.node_key = node.node_key.clone();
+    }
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let mut req = make_req("foreground", "pool_1", ModelFamily::Openai, "shared");
+    req.model = "gpt-5.4".into();
+    req.protocol = "openai_responses".into();
+    req.self_contained_responses = true;
+    req.min_config_version = 2;
+    (engine, req)
+}
+
+#[tokio::test]
+async fn codex_history_spills_only_to_an_available_authorized_stand_in() {
+    let (engine, req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+    let mut background = req.clone();
+    background.request_id = "background".into();
+    background.self_contained_responses = false;
+    let holder = engine.acquire(background).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let next = engine.acquire(req).await.unwrap();
+    assert!(next.stood_in && next.preserve_machine_home);
+    assert_ne!(next.selected_node.node_key, holder.selected_node.node_key);
+    eprintln!("Codex FIFO wait: {} ms", next.session_gate_wait_ms);
+    assert!((3_000..7_000).contains(&next.session_gate_wait_ms));
+    for lease_id in [next.lease_id, holder.lease_id] {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn codex_cancel_and_lost_stand_in_leave_the_holder_running() {
+    let (engine, req) = codex_gate_fixture(SessionOverflowPolicy::WaitThenSpill);
+    let mut background = req.clone();
+    background.request_id = "background".into();
+    let holder = engine.acquire(background).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let mut cancelled = req.clone();
+    cancelled.request_id = "cancelled".into();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), engine.acquire(cancelled))
+            .await
+            .is_err()
+    );
+    let standby = engine
+        .config_snapshot()
+        .raw
+        .nodes
+        .iter()
+        .find(|node| node.node_key != holder.selected_node.node_key)
+        .unwrap()
+        .node_key
+        .clone();
+    let lose_stand_in = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::Full,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: standby,
+                schedulable: Some(false),
+                ..Default::default()
+            }],
+        });
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        engine.release(ReleaseRequest {
+            lease_id: holder.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let (next, _) = tokio::join!(engine.acquire(req), lose_stand_in);
+    let next = next.unwrap();
+    assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+    assert!(!next.stood_in && next.session_gate_wait_ms >= 3_500);
+    engine.release(ReleaseRequest {
+        lease_id: next.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn codex_protected_waiters_stay_in_fifo_until_release() {
+    async fn check(policy: SessionOverflowPolicy, configure: fn(&mut AcquireRequest, &NodeKey)) {
+        let (engine, mut req) = codex_gate_fixture(policy);
+        let mut background = req.clone();
+        background.request_id = "background".into();
+        let holder = engine.acquire(background).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: holder.lease_id.clone(),
+        });
+        configure(&mut req, &holder.selected_node.node_key);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(3_600)).await;
+            engine.release(ReleaseRequest {
+                lease_id: holder.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+        };
+        let (next, _) = tokio::join!(engine.acquire(req), release);
+        let next = next.unwrap();
+        assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+        assert!(!next.stood_in && next.explain.slot_switch.is_none());
+        assert!(next.session_gate_wait_ms >= 3_500);
+        engine.release(ReleaseRequest {
+            lease_id: next.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        assert_eq!(engine.health().active_session_gates, 0);
+    }
+    let wait = SessionOverflowPolicy::WaitThenSpill;
+    tokio::join!(
+        check(SessionOverflowPolicy::Strict, |_, _| {}),
+        check(wait, |req, _| req.is_tool_continuation = true),
+        check(wait, |req, _| req.self_contained_responses = false),
+        check(wait, |req, holder| req.api_key_scope.allowed_node_keys =
+            vec![holder.clone()]),
+    );
+}
+
 #[tokio::test]
 async fn claude_spill_reuses_stand_in_without_repeating_the_gate_wait() {
     let engine = build_two_node_engine();

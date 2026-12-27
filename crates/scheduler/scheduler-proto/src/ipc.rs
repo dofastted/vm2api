@@ -481,6 +481,9 @@ pub struct AcquireRequest {
     /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
+    /// Gateway-verified self-contained Responses history, never a wire hint.
+    #[serde(skip)]
+    pub self_contained_responses: bool,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -568,6 +571,7 @@ impl Default for AcquireRequest {
             is_tool_continuation: false,
             has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,
