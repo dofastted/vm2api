@@ -6105,9 +6105,7 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
         ),
         (
             "rule inside the directory list",
-            format!(
-                "# Environment\n - Additional working directories:\n  - /srv/secret-extra\n  - /srv/secret two words\n  - Run tests first.\n - OS Version: Linux 6.1.0-secret\n"
-            ),
+            "# Environment\n - Additional working directories:\n  - /srv/secret-extra\n  - /srv/secret two words\n  - Run tests first.\n - OS Version: Linux 6.1.0-secret\n".to_owned(),
             "- Run tests first.",
             true,
         ),
@@ -6133,6 +6131,14 @@ fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthr
                 "Note: /srv/secret/a.rs changed on disk since you last read it. Here are the relevant changes:\n1\tsecret\n2\t\n\nCalled the Read tool with the following input: {{\"file_path\":\"/srv/secret/b.rs\"}}\nResult of calling the Read tool:\n1\tsecret\n\n{env}\nContents of /home/secret/.claude/CLAUDE.md (user's private global instructions for all projects):\n\nNote: run tests first."
             ),
             "Note: run tests first.",
+            true,
+        ),
+        (
+            "model sentences on separate lines",
+            format!(
+                "{env}\nYou are powered by the model named Secret 5.\nThe exact model ID is secret-5.\nAssistant knowledge cutoff is May 2026.\n\nRun tests first."
+            ),
+            "Run tests first.",
             true,
         ),
         (

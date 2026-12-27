@@ -529,6 +529,14 @@ static RE_CONTEXT_SENTENCES: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Rest of the model sentence when it is printed on lines of its own.
+static RE_MODEL_SENTENCE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[-*]\s*)?(?:The exact model ID is \S+(?:\s+|$)(?:Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))?|Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))",
+    )
+    .unwrap()
+});
+
 static RE_GIT_STATUS_INTRO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:gitStatus:\s*)?This is the git status at the start of the conversation\.\s*",
@@ -643,6 +651,8 @@ fn strip_env_lines(text: &str) -> String {
     let mut dir_list_indent: Option<usize> = None;
     let mut in_git_list = false;
     let mut tool_result = ToolResult::None;
+    // The last non-blank line was the official model sentence.
+    let mut after_model = false;
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -701,6 +711,12 @@ fn strip_env_lines(text: &str) -> String {
             section == ContextSection::GitStatus && RE_GIT_STATUS_LABEL.is_match(trimmed);
         in_git_list = is_git_label || (in_git_list && RE_GIT_STATUS_ENTRY.is_match(trimmed));
 
+        let model_tail = RE_MODEL_SENTENCE_TAIL.find(trimmed).filter(|_| after_model);
+        after_model = model_tail.is_some()
+            || trimmed
+                .trim_start_matches(['-', '*', ' '])
+                .starts_with("You are powered by the model ");
+
         let kept = if is_dir_list
             || is_listed_dir
             || in_git_list
@@ -719,7 +735,7 @@ fn strip_env_lines(text: &str) -> String {
         } else if let Some(m) = RE_GIT_STATUS_INTRO.find(trimmed) {
             section = ContextSection::GitStatus;
             &trimmed[m.end()..]
-        } else if let Some(m) = RE_CONTEXT_SENTENCES.find(trimmed) {
+        } else if let Some(m) = model_tail.or_else(|| RE_CONTEXT_SENTENCES.find(trimmed)) {
             &trimmed[m.end()..]
         } else if section == ContextSection::UserEmail
             && heading.is_some()
