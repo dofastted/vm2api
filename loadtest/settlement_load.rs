@@ -672,7 +672,8 @@ fn peaks(mut events: Vec<(u64, i8, u16)>) -> Value {
             .unwrap_or(0)
     };
     json!({"total": total_max, "key": max(None), "special_key": by_key[SPECIAL as usize].1,
-           "other_key": max(Some(SPECIAL as usize)), "left_over": total})
+           "other_key": max(Some(SPECIAL as usize)), "left_over": total,
+           "by_key": by_key.iter().map(|v| v.1).collect::<Vec<_>>()})
 }
 
 fn slope(points: &[(f64, f64)]) -> f64 {
@@ -1120,10 +1121,12 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         }
     }
     let base = ctx.base;
+    let mut cleared = Vec::new();
     for (at, key) in retired.lock().iter() {
         if let Some(key) = key.strip_prefix('k').and_then(|k| k.parse().ok()) {
             let us = at.saturating_duration_since(base).as_micros() as u64;
             in_memory.push((us, -1, key));
+            cleared.push((us, key));
         }
     }
     due.sort_unstable();
@@ -1207,6 +1210,13 @@ async fn run(cfg: Config, probe: Arc<Probe>) -> Res<bool> {
         let (d, s, e) = (load(&cell.due), load(&cell.staged), load(&cell.done));
         let state = cell.state.load(Ordering::Acquire);
         writeln!(out, "{i},{},{d},{s},{e},{state}", op.key)?;
+    }
+    out.into_inner().map_err(|e| e.into_error())?.finish()?;
+    // 每笔账单从内存里清掉的时刻，用来看哪些密钥一直没轮到。
+    let mut out = gz("cleared")?;
+    writeln!(out, "cleared_us,key")?;
+    for (us, key) in &cleared {
+        writeln!(out, "{us},{key}")?;
     }
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     let mut out = gz("batches")?;
