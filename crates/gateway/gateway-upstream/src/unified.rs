@@ -4637,6 +4637,7 @@ impl FailoverRunner {
                             let codex_zero_output = (target_channel == TargetChannel::CodexOAuth)
                                 .then(|| {
                                     self.note_codex_zero_output_failure(
+                                        &mut codex_http_fallback,
                                         &diagnostics,
                                         &decoder,
                                         &node.node_key,
@@ -5657,6 +5658,7 @@ impl FailoverRunner {
                             let codex_zero_output = (target_channel == TargetChannel::CodexOAuth)
                                 .then(|| {
                                     self.note_codex_zero_output_failure(
+                                        &mut codex_http_fallback,
                                         &diagnostics,
                                         &decoder,
                                         &node.node_key,

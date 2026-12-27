@@ -52,6 +52,9 @@ impl Kernel {
                             cancelled.fetch_add(1, Ordering::SeqCst);
                             return Ok::<_, Infallible>(full(StatusCode::OK, "{}"));
                         }
+                        if !path.ends_with("/responses") {
+                            return Ok(full(StatusCode::NOT_FOUND, "{}"));
+                        }
                         let envelope: Value = serde_json::from_slice(&bytes).unwrap();
                         let transport = envelope["options"]["upstream_transport"]
                             .as_str()
@@ -212,21 +215,32 @@ async fn disconnect_after_real_output_is_never_resent() {
 #[tokio::test]
 async fn repeated_zero_output_stalls_isolate_the_slot_and_a_success_resets_the_count() {
     let stall = Turn::Stall(&[CREATED]);
-    // The first request stalls over WebSocket and again on its HTTP resend.
-    let kernel = Kernel::spawn(vec![stall, stall, Turn::Complete, stall, stall, stall]);
+    // The first request stalls over WebSocket and again on its HTTP resend: one count, not two.
+    let kernel = Kernel::spawn(vec![
+        stall,
+        stall,
+        stall,
+        Turn::Complete,
+        stall,
+        stall,
+        stall,
+    ]);
     let (runner, engine, _, _) =
         codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-stall-1", 300);
     let cooldown = || engine.live_snapshot().nodes[0].node_cooldown_until_ms;
 
-    assert!(run(&runner, &engine, "stall-1").await.is_none());
-    assert_eq!(cooldown(), 0, "one bad request must not isolate the slot");
-    assert!(run(&runner, &engine, "ok").await.is_some());
-    for id in ["stall-2", "stall-3"] {
+    for id in ["stall-1", "stall-2"] {
         assert!(run(&runner, &engine, id).await.is_none());
-        assert_eq!(cooldown(), 0, "the success started the count over");
+        assert_eq!(cooldown(), 0, "{id}: two bad requests must not isolate");
+    }
+    assert_eq!(kernel.transports(), ["prefer_websocket", "http", "http"]);
+    assert!(run(&runner, &engine, "ok").await.is_some());
+    for id in ["stall-3", "stall-4"] {
+        assert!(run(&runner, &engine, id).await.is_none());
+        assert_eq!(cooldown(), 0, "{id}: the success started the count over");
     }
     let before = engine.now_ms();
-    assert!(run(&runner, &engine, "stall-4").await.is_none());
+    assert!(run(&runner, &engine, "stall-5").await.is_none());
     let until = cooldown();
     assert!(until > before && until <= engine.now_ms() + 60_000);
     assert!(engine.live_snapshot().nodes[0].schedulable);

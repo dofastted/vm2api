@@ -2,8 +2,8 @@
 //! per-slot WebSocket cooldown. All state is in memory and starts empty after a restart.
 
 use super::{
-    AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HeaderMap, Instant, NodeKey,
-    StatusCode, Value, response_stream, stream_tasks,
+    AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HashMap, HeaderMap, Instant,
+    NodeKey, StatusCode, Value, response_stream, stream_tasks,
 };
 use crate::codex_degraded::{CodexTransportKind, extract_codex_header_signals};
 use crate::codex_ws::CodexSessionTransportRecovery;
@@ -23,6 +23,8 @@ pub(super) struct CodexHttpFallback {
     used: bool,
     /// The current attempt preferred WebSocket and can be resent in full over HTTP.
     available: bool,
+    /// Nodes whose stall this request already counted, with the cooldown that count gave.
+    counted_stalls: HashMap<NodeKey, u64>,
 }
 
 impl CodexHttpFallback {
@@ -51,6 +53,17 @@ impl CodexHttpFallback {
         } else {
             self.available = true;
         }
+    }
+
+    /// Count a stall once per request and node: the HTTP resend of a stalled turn stalls again on
+    /// the same account, and one long silent request must not look like two.
+    fn count_stall(&mut self, node_key: &NodeKey, now_ms: u64) -> u64 {
+        *self
+            .counted_stalls
+            .entry(node_key.clone())
+            .or_insert_with(|| {
+                stream_tasks::record_codex_zero_output_stall(node_key.as_str(), now_ms)
+            })
     }
 
     /// Claim the resend. `false` when it was used, does not apply, or there is no time left.
@@ -140,6 +153,7 @@ impl FailoverRunner {
     /// did not fail in transport.
     pub(super) fn note_codex_zero_output_failure(
         &self,
+        fallback: &mut CodexHttpFallback,
         diagnostics: &AttemptDiagnostics,
         decoder: &AnyUpstreamDecoder,
         node_key: &NodeKey,
@@ -156,12 +170,8 @@ impl FailoverRunner {
         let stalled =
             kind == UpstreamTransportKind::IdleTimeout && decoder.responses_response_id().is_some();
         Some(ZeroOutputFailure {
-            stall_cooldown_sec: stalled.then(|| {
-                stream_tasks::record_codex_zero_output_stall(
-                    node_key.as_str(),
-                    self.engine().now_ms(),
-                )
-            }),
+            stall_cooldown_sec: stalled
+                .then(|| fallback.count_stall(node_key, self.engine().now_ms())),
         })
     }
 
