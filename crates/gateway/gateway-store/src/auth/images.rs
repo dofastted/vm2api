@@ -149,12 +149,20 @@ pub async fn reserve_image(
 }
 
 /// Freeze the terminal evidence separately so a crash before the debit can be replayed.
+/// Evidence counts for as long as the hold exists, even past its deadline. Once it is
+/// recorded, recovery need not wait for the rest of a long deadline.
 pub async fn settle_image(pool: &PgPool, row: &UsageLogRow) -> Result<bool, ImageHoldError> {
     let key = row.api_key_id.as_deref().ok_or(Conflict)?;
     let evidence = serde_json::to_value(row).map_err(|_| Conflict)?;
-    pool.get().await?.execute("UPDATE image_billing_holds SET evidence=$3
-          WHERE request_id=$1 AND api_key_id=$2 AND evidence IS NULL AND deadline_at>clock_timestamp()",
-          &[&row.request_id, &key, &evidence]).await?;
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE image_billing_holds SET evidence=$3,
+            deadline_at=LEAST(deadline_at,clock_timestamp()+interval '30 seconds')
+          WHERE request_id=$1 AND api_key_id=$2 AND evidence IS NULL",
+            &[&row.request_id, &key, &evidence],
+        )
+        .await?;
     finish(pool, key, &row.request_id, Some(&evidence)).await
 }
 
