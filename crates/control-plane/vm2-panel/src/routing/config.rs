@@ -872,30 +872,46 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     for (k, v) in pm.iter() {
         set(&mut next, k, v.clone());
     }
-    let bs = if pm.contains_key("brand_sanitizer") {
+    let patch_bs_scrub = pm
+        .get("brand_sanitizer")
+        .and_then(|v| plain_object(Some(v)))
+        .and_then(|pp| pp.get("scrub_third_party_agent_headers"))
+        .and_then(Value::as_bool);
+    let patch_top_scrub = pm
+        .get("third_party_system_prompt_scrub")
+        .and_then(Value::as_bool);
+    let bs = if pm.contains_key("brand_sanitizer") || patch_top_scrub.is_some() {
         let b = core::normalize_anthropic_brand_sanitizer_config(base.get("brand_sanitizer"));
-        match plain_object(pm.get("brand_sanitizer")) {
-            None => b,
-            Some(pp) => {
-                let mut m = b.as_object().cloned().unwrap_or_default();
-                for k in [
-                    "enabled",
-                    "replacement_mode",
-                    "clean_competitor_brands",
-                    "clean_open_source_models",
-                    "sanitize_tools_description",
-                    "custom_rules",
-                ] {
-                    if let Some(v) = pp.get(k) {
-                        set(&mut m, k, v.clone());
-                    }
+        let mut m = b.as_object().cloned().unwrap_or_default();
+        if let Some(pp) = plain_object(pm.get("brand_sanitizer")) {
+            for k in [
+                "enabled",
+                "scrub_third_party_agent_headers",
+                "replacement_mode",
+                "clean_competitor_brands",
+                "clean_open_source_models",
+                "sanitize_tools_description",
+                "custom_rules",
+            ] {
+                if let Some(v) = pp.get(k) {
+                    set(&mut m, k, v.clone());
                 }
-                core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
             }
         }
+        if let (Some(top), None) = (patch_top_scrub, patch_bs_scrub) {
+            set(&mut m, "scrub_third_party_agent_headers", Value::Bool(top));
+        }
+        core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
     } else {
         base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
     };
+    if let (None, Some(scrub)) = (patch_top_scrub, patch_bs_scrub) {
+        set(
+            &mut next,
+            "third_party_system_prompt_scrub",
+            Value::Bool(scrub),
+        );
+    }
     set(&mut next, "brand_sanitizer", bs);
     let tsp = if pm.contains_key("thinking_signature_pool") {
         let base_pool =
@@ -1075,14 +1091,8 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
     let ant_sig_cfg =
         gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
-    if !data.get("anthropic").is_some_and(Value::is_object)
-        || !data["anthropic"]
-            .get("brand_sanitizer")
-            .is_some_and(Value::is_object)
-    {
-        data["anthropic"] =
-            vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
-    }
+    data["anthropic"] =
+        vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
     data["anthropic"]["thinking_signature_pool"] = json!({
         "enabled": ant_sig_cfg.thinking_signature_pool.enabled,
         "signatures": ant_sig_cfg.thinking_signature_pool.signatures.as_ref(),

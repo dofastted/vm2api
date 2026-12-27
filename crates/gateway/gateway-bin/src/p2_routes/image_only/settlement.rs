@@ -7,6 +7,10 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
 
 static SETTLEMENT_SLOTS: Semaphore = Semaphore::const_new(512);
+/// How long a hold without evidence outlives its request. Recovery releases it
+/// uncharged after that, so a database outage up to this long loses no charge.
+const EVIDENCE_GRACE: Duration = Duration::from_secs(600);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 
 pub(super) struct Settlement {
     pub quote: ImageBillingQuote,
@@ -53,7 +57,7 @@ impl Settlement {
             )
         };
         let started = Instant::now();
-        let ttl = deadline.saturating_duration_since(started).as_millis() as i64 + 30_000;
+        let ttl = (deadline.saturating_duration_since(started) + EVIDENCE_GRACE).as_millis() as i64;
         let mut snapshot = json!(quote);
         let references = req.body["images"].as_array().map_or(0, Vec::len);
         snapshot["v"] = json!(1);
@@ -132,12 +136,15 @@ impl Settlement {
         let observability = dp.observability.clone();
         tokio::spawn(async move {
             let _guards = (slot, permit, inflight);
-            let Ok(Ok(row)) = tokio::time::timeout_at(deadline + Duration::from_secs(2), rx).await
-            else {
-                tracing::warn!("image terminal evidence unavailable");
+            // `Drop` always reports, so this cannot outlive the request.
+            let Ok(row) = rx.await else {
+                tracing::error!("image terminal evidence unavailable");
                 return;
             };
-            for _ in 0..2 {
+            // A delivered image must be paid for. Only the database can end
+            // this, and the guards keep a graceful exit waiting meanwhile.
+            let mut delay = Duration::from_millis(250);
+            loop {
                 match tokio::time::timeout(Duration::from_secs(8), settle_image(&pool, &row)).await
                 {
                     Ok(Ok(inserted)) => {
@@ -150,13 +157,24 @@ impl Settlement {
                         }
                         return;
                     }
+                    Ok(Err(e @ (ImageHoldError::Database(_) | ImageHoldError::Pool(_)))) => {
+                        tracing::warn!(request_id=row.request_id,error=?e,"image settlement failed, retrying")
+                    }
                     Ok(Err(e)) => {
-                        tracing::warn!(request_id=row.request_id,error=?e,"image settlement failed")
+                        // The hold is gone or disagrees. Repeating cannot help.
+                        tracing::error!(request_id=row.request_id, api_key_id=?row.api_key_id,
+                            actual_cost=?row.actual_cost, error=?e, "image settlement needs review");
+                        return;
                     }
                     Err(_) => {
-                        tracing::warn!(request_id = row.request_id, "image settlement timed out")
+                        tracing::warn!(
+                            request_id = row.request_id,
+                            "image settlement timed out, retrying"
+                        )
                     }
                 }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RETRY_MAX);
             }
         });
         Ok(Self {
@@ -214,7 +232,10 @@ impl Settlement {
         };
         let cancelled = self.outcome == "cancelled";
         let mut amount = ImageAmount::default();
-        if self.outcome == "success" || cancelled {
+        // A fixed price is owed for every confirmed image, even if the stream
+        // failed after it.
+        let partial = self.outcome == "failed" && delivered > 0 && self.quote.rates.is_none();
+        if self.outcome == "success" || cancelled || partial {
             if let Some(value) = self.quote.settle(delivered, self.usage, cancelled) {
                 if self.reserved.is_some_and(|max| value.actual > max) {
                     self.outcome = "image_budget_exceeded";

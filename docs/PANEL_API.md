@@ -439,7 +439,7 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 |------|------|----------|
 | `websocket.enabled` | `true` | 全局推理 WS 总闸，不影响面板终端或集群连接 |
 | `codex.websocket.enabled` | `true` | GPT 推理 WS 子闸；必须与总闸同时开启 |
-| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接 |
+| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接。选 `prefer_websocket` 时的失败处理见下方「Codex WebSocket 失败处理」 |
 | `codex.user_agent` | `auto` | 手动填写时优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录版本），不读取下游用户的系统信息；originator/version 由内核按所选画像生成，调用方不能覆盖。手填值同样作用于控制面自己发往上游的请求：OAuth 换票与授权码兑换、额度探测与重置、搜索/生图的直连兜底（`auto` 时这些请求保持原有头）；这几处的 originator/version 取自手填 UA 的第一个产品标记。共享内核的账户操作（search / images / usage）沿用该账号最近一次推理所用的 UA，内核重启后到首次推理前仍是内置值 |
 | `codex.catalog_client_version` | `auto` | 模型目录同步的客户端版本，与推理 UA 分开 |
 | `codex.session_isolation_by_key` | `false` | 开启后把客户端自带的会话标识按 API Key 换成各自独立的值再发往 Codex 账号，不同 Key 传相同标识时互不共用；同一 Key 的同一会话保持稳定，切换时已有会话的缓存重建一次。`x-codex-turn-state`、`previous_response_id` 与轮次编号由上游签发或只标识单次请求，保持原样 |
@@ -447,6 +447,12 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 | `codex.analytics.enabled` | `false` | 显式开启后独立上报运行环境 Analytics，不是推理成功的前提 |
 | `codex.workspace_privacy.enabled` | `false` | 开启后从发往上游的 turn 元数据中移除 `workspaces`（仓库绝对路径）、`associated_remote_urls`、`latest_git_commit_hash`、`has_changes`；覆盖推理（HTTP / WebSocket）、搜索、生图与 Live 建链。与脱敏总开关无关，不影响原生直通；不处理对话正文与工具参数中的路径 |
 | `codex.model_mappings` | 见下 | 入站 `model` 精确别名 → 上游 GPT id（对标 [codex-proxy-rs `modelMappings`](https://github.com/zyycn/codex-proxy-rs)）；保存后随 `routing.json` 热读，无需重启 Node |
+
+**Codex WebSocket 失败处理**（固定行为，无设置项；状态只在内存，重启清空）：
+
+- **HTTP 重发**：上游 WebSocket 在产生输出前断开、空闲超时，或迟迟没有首个事件（派发超时；连不上本机内核不算）时，完整请求改用 HTTP 重发，每个请求最多一次，且距请求截止时间至少还有 5 秒。`response.created`、`response.in_progress`、额度帧和元数据帧不算输出。已有输出的流不重发；带未展开 `previous_response_id` 的增量请求和 `generate: false` 预热请求也不重发。
+- **槽位改走 HTTP**：发生上述失败，或流已开始但还没有正文时断开或超时，该槽位随后 5 分钟的完整请求走 HTTP，来不及重发时也一样。增量和预热请求仍按设置走 WebSocket。
+- **停顿隔离**：上游已返回 `response.created`，之后没有正文直到空闲超时，计为一次停顿；同一请求在同一槽位最多计一次，HTTP 上的停顿也计。带客户端心跳的流式请求若先到首个输出前的截止时间，且上游至少静默了整个时限的一半，同样计入。非流式或无心跳请求的短截止时间不计。同一槽位 3 小时内累计 3 次，隔离 60 秒；期间有一次成功即清零。首个输出前发生停顿、有其他可用槽位且未到截止时间时，请求换槽继续；会话固定在本槽时不换。
 
 **`codex.model_mappings`（MVP）**：键为客户端请求的模型 id（精确匹配，含 Codex CLI 硬编码的 `codex-auto-review`），值为出站 GPT 模型 id。未配置或空对象时仍应用内置默认：`codex-auto-review` → `gpt-6-luna`；若显式将该键设为空字符串，则回退 `gpt-6.1-sol`。其它别名需自行添加映射；未命中键的请求模型保持原样（不会默认透传未知 id）。目标必须是已启用的 `gpt*`；否则 400（`codex_model_mapping_invalid` / `model_disabled`），且不会误判为 Anthropic。映射在 `detectInboundPlatform` 之前执行；日志 `requested_model` 保留客户端值，`upstream_model` 为映射结果，计费按上游模型。
 

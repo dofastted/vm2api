@@ -1312,9 +1312,35 @@ pub mod acct {
         fn list(&self) -> Vec<Map<String, Value>>;
         fn save(&self, acc: Map<String, Value>);
         fn defaults(&self) -> (f64, f64);
+        /// The record of slot `vm_id`.
+        fn slot(&self, vm_id: &str) -> Option<Value>;
     }
 
-    /// `ensure({ account_id, vm_id, email })`.
+    /// Seed a new row with the slot's own limits (`0` RPM = unlimited). The plan sync skips a slot
+    /// whose policy already has the plan's RPM, so it would never correct another value here.
+    /// Only a limit pinned on the row outranks an unpinned slot value: slots of two organizations
+    /// used to share the row, so its unpinned RPM may be the other plan's.
+    fn copy_slot_limits(row: &mut Map<String, Value>, policy: &Value) {
+        let limit = |row: &Map<String, Value>, field: &str, flag: &str, row_flag: &str| {
+            let pinned = policy[flag] == true;
+            let n = num(policy.get(field).filter(|v| !v.is_null()));
+            (n.is_finite() && (pinned || num(row.get(row_flag)) != 1.0)).then_some((n, pinned))
+        };
+        if let Some((n, pinned)) = limit(
+            row,
+            "maxConcurrency",
+            "concurrencyOverride",
+            "concurrency_override",
+        ) {
+            set_max_concurrency(row, n, pinned);
+        }
+        if let Some((n, pinned)) = limit(row, "maxRpm", "rpmOverride", "rpm_override") {
+            set_max_rpm(row, n, pinned);
+        }
+    }
+
+    /// `ensure({ account_id, vm_id, email })`. A new organization row starts from the compatible
+    /// pre-upgrade row and the policy of the slot that runs this subscription.
     pub fn ensure(
         rows: &dyn AccountRows,
         id: &str,
@@ -1336,20 +1362,32 @@ pub mod acct {
                 let mut row = new_row(id, vm_id, email, max, rpm);
                 if let Some((uuid, org)) = vm2_sched_helpers::claude::scoped_identity(id) {
                     row.insert("org_uuid".into(), json!(org));
-                    // Carry the other window through a partial first observation after upgrade.
-                    if let Some(mut old) = rows.get(uuid)
-                        && vm2_sched_helpers::claude::legacy_matches(&old, org, vm_id.unwrap_or(""))
+                    let vm = vm_id.unwrap_or("");
+                    if let Some(mut old) = rows
+                        .get(uuid)
+                        .filter(|old| vm2_sched_helpers::claude::legacy_matches(old, org, vm))
                     {
+                        // Carry the other window through a partial first observation after upgrade.
                         for k in [
                             "unified",
                             "window_history",
                             "last_blocked",
                             "last_cli_rate_limit",
+                            "max_concurrency",
+                            "concurrency_override",
+                            "max_rpm",
+                            "rpm_override",
                         ] {
-                            if let Some(value) = old.remove(k) {
+                            if let Some(value) = old.remove(k).filter(|v| !v.is_null()) {
                                 row.insert(k.into(), value);
                             }
                         }
+                    }
+                    // A late write for the slot's previous organization must not take its limits.
+                    if let Some(slot) = rows.slot(vm).filter(|slot| {
+                        vm2_schedcfg::claude::resolve_account_session_key(slot) == id
+                    }) {
+                        copy_slot_limits(&mut row, &slot["policy"]);
                     }
                 }
                 rows.save(row.clone());
@@ -1358,14 +1396,35 @@ pub mod acct {
         }
     }
 
-    pub fn set_max_rpm_of(rows: &dyn AccountRows, id: &str, n: f64, override_: bool) {
-        let mut a = ensure(rows, id, None, None);
+    /// The row a limit write edits. `vm_id` only attributes a new organization row: an existing
+    /// row keeps its slot binding.
+    fn row_to_edit(rows: &dyn AccountRows, id: &str, vm_id: Option<&str>) -> Map<String, Value> {
+        rows.get(id).unwrap_or_else(|| {
+            let scoped = vm2_sched_helpers::claude::scoped_identity(id).is_some();
+            ensure(rows, id, vm_id.filter(|_| scoped), None)
+        })
+    }
+
+    pub fn set_max_rpm_of(
+        rows: &dyn AccountRows,
+        id: &str,
+        vm_id: Option<&str>,
+        n: f64,
+        override_: bool,
+    ) {
+        let mut a = row_to_edit(rows, id, vm_id);
         set_max_rpm(&mut a, n, override_);
         rows.save(a);
     }
 
-    pub fn set_max_concurrency_of(rows: &dyn AccountRows, id: &str, n: f64, override_: bool) {
-        let mut a = ensure(rows, id, None, None);
+    pub fn set_max_concurrency_of(
+        rows: &dyn AccountRows,
+        id: &str,
+        vm_id: Option<&str>,
+        n: f64,
+        override_: bool,
+    ) {
+        let mut a = row_to_edit(rows, id, vm_id);
         set_max_concurrency(&mut a, n, override_);
         rows.save(a);
     }
@@ -1382,7 +1441,7 @@ pub mod acct {
             }
         }
         if !hit {
-            set_max_rpm_of(rows, vm_id, n, override_);
+            set_max_rpm_of(rows, vm_id, None, n, override_);
         }
     }
 
@@ -1403,6 +1462,7 @@ pub struct Accounts {
     pub flusher: QuotaFlusher,
     pub store: vm2_store::Store,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub slots: Arc<vm2_slot::vm_file::VmStore>,
 }
 
 impl acct::AccountRows for Accounts {
@@ -1417,6 +1477,9 @@ impl acct::AccountRows for Accounts {
     }
     fn defaults(&self) -> (f64, f64) {
         (self.default_max(), self.default_rpm())
+    }
+    fn slot(&self, vm_id: &str) -> Option<Value> {
+        self.slots.read(vm_id).ok().flatten().map(|o| val(&o))
     }
 }
 
@@ -1489,12 +1552,12 @@ impl Accounts {
         acct::set_max_rpm_for_vm(self, vm_id, n, override_);
     }
 
-    pub fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
-        acct::set_max_rpm_of(self, id, n, override_);
+    pub fn set_max_rpm(&self, id: &str, vm_id: Option<&str>, n: f64, override_: bool) {
+        acct::set_max_rpm_of(self, id, vm_id, n, override_);
     }
 
-    pub fn set_max_concurrency(&self, id: &str, n: f64, override_: bool) {
-        acct::set_max_concurrency_of(self, id, n, override_);
+    pub fn set_max_concurrency(&self, id: &str, vm_id: Option<&str>, n: f64, override_: bool) {
+        acct::set_max_concurrency_of(self, id, vm_id, n, override_);
     }
 }
 
@@ -2324,6 +2387,7 @@ impl P6Runtime {
             flusher: i.quota_flusher,
             store: i.store.clone(),
             routing: host.routing.clone(),
+            slots: i.slots.vm_store.clone(),
         };
         let package_credentials = GatewayPackageCredentials {
             claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
@@ -2711,10 +2775,11 @@ impl P6Runtime {
         if let Some(vm) = self.record(vm_id) {
             let account = vm2_schedcfg::claude::resolve_account_session_key(&vm);
             if let Some(n) = conc {
-                self.accounts.set_max_concurrency(&account, n, false);
+                self.accounts
+                    .set_max_concurrency(&account, Some(vm_id), n, false);
             }
             if let Some(n) = rpm {
-                self.accounts.set_max_rpm(&account, n, false);
+                self.accounts.set_max_rpm(&account, Some(vm_id), n, false);
             }
         }
         (self.on_resync)("tier_limits");
@@ -3823,6 +3888,7 @@ impl SlotOpsRuntime for P6Runtime {
         if id.is_empty() {
             return;
         }
+        let vm_id = vm.get("id").and_then(Value::as_str);
         let p = vm.get("policy").cloned().unwrap_or(Value::Null);
         let truthy = |v: Option<&Value>| {
             matches!(v, Some(Value::Bool(true)))
@@ -3831,13 +3897,18 @@ impl SlotOpsRuntime for P6Runtime {
         if concurrency {
             self.accounts.set_max_concurrency(
                 &id,
+                vm_id,
                 num(p.get("maxConcurrency")),
                 truthy(p.get("concurrencyOverride")),
             );
         }
         if rpm {
-            self.accounts
-                .set_max_rpm(&id, num(p.get("maxRpm")), truthy(p.get("rpmOverride")));
+            self.accounts.set_max_rpm(
+                &id,
+                vm_id,
+                num(p.get("maxRpm")),
+                truthy(p.get("rpmOverride")),
+            );
         }
         (self.on_resync)("account_limits");
     }
@@ -5083,7 +5154,7 @@ impl SlotCredRuntime for P6Runtime {
     }
 
     fn set_max_rpm(&self, account_uuid: &str, rpm: f64) {
-        self.accounts.set_max_rpm(account_uuid, rpm, true);
+        self.accounts.set_max_rpm(account_uuid, None, rpm, true);
     }
 
     fn ensure_slot(

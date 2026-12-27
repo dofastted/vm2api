@@ -277,6 +277,10 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     if let Some(Value::Object(ra)) = out.get_mut("risk_audit") {
         ra.entry("auto_backfill_enabled")
             .or_insert_with(|| json!(true));
+        ra.entry("upstream_400_similarity_enabled")
+            .or_insert_with(|| json!(false));
+        ra.entry("upstream_400_similarity_threshold")
+            .or_insert_with(|| json!(95));
     }
     let dynamic_rules = load_dynamic_rules_json(d).await?;
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
@@ -370,7 +374,7 @@ async fn guards_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
     };
-    let body = read_json_body_or_empty(body, 8 * 1024).await;
+    let body = read_json_body_or_empty(body, 32 * 1024).await;
     let body = if crate::jscompat_local::truthy(Some(&body)) {
         body
     } else {

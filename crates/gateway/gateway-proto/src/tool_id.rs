@@ -38,6 +38,45 @@ static FALLBACK_TOOLU_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub const USE_BLOCK_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
+
+/// Returns true iff `id` strictly matches Anthropic's `^srvtoolu_[a-zA-Z0-9_]+$` constraint.
+#[inline]
+pub fn is_valid_anthropic_server_tool_use_id(id: &str) -> bool {
+    id.strip_prefix("srvtoolu_").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Deterministically normalizes a non-empty `server_tool_use.id` into Anthropic's
+/// `^srvtoolu_[a-zA-Z0-9_]+$` format (`None` when `raw` is empty/whitespace).
+pub fn normalize_anthropic_server_tool_use_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_valid_anthropic_server_tool_use_id(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let digest = sha256(format!("anthropic-srvtoolu-v1:{trimmed}").as_bytes());
+    Some(format!("srvtoolu_{}", hex_encode_lower(&digest[..12])))
+}
+
+/// Returns true iff `ty` is an Anthropic server-side `*_tool_result` (or `advisor_redacted_result`)
+/// block paired with a `server_tool_use.id`.
+#[inline]
+pub fn is_anthropic_server_tool_result_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "web_search_tool_result"
+            | "web_fetch_tool_result"
+            | "advisor_tool_result"
+            | "advisor_redacted_result"
+            | "code_execution_tool_result"
+            | "bash_code_execution_tool_result"
+            | "text_editor_code_execution_tool_result"
+            | "tool_search_tool_result"
+    )
+}
 #[inline]
 fn base62_digit(b: u8) -> Option<u8> {
     match b {

@@ -534,6 +534,17 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
+    /// tier: one long silent step must not ban a healthy account.
+    pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
+        self.error_class = ErrorClass::Transport;
+        self.retry_after_sec = Some(cooldown_sec);
+        self.scheduler_signature = Some(CompactString::const_new(
+            super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
+        ));
+        self
+    }
+
     /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
     /// another node, and stamp the scheduler signature that cools this model on this node.
     /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
@@ -820,6 +831,8 @@ pub(super) struct AttemptDiagnostics {
     pub(super) request_id: Option<String>,
     pub(super) fallback_id: Option<String>,
     pub(super) upstream_type: Option<String>,
+    /// Why reading the upstream body failed, when it did.
+    pub(super) stream_transport_error: Option<crate::error::UpstreamTransportKind>,
     pub(super) error_details: serde_json::Map<String, Value>,
 }
 
@@ -1058,6 +1071,7 @@ pub(super) struct RawAttemptTelemetry {
     pub(super) observed_extra_billing: ExtraBillingUsage,
     pub(super) observed_service_tier: Option<String>,
     pub(super) observed_stop_reason: Option<String>,
+    pub(super) observed_tool_use_ids: Vec<String>,
 }
 
 impl RawAttemptTelemetry {
@@ -1102,6 +1116,20 @@ impl RawAttemptTelemetry {
         };
         if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
+        }
+        if self.observed_tool_use_ids.len() < 64
+            && (name.as_deref() == Some("content_block_start") || data.contains("\"tool_use\""))
+            && let Ok(val) = serde_json::from_str::<Value>(&data)
+            && let Some(cb) = val.get("content_block")
+            && cb.get("type").and_then(Value::as_str) == Some("tool_use")
+            && let Some(id) = cb
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !self.observed_tool_use_ids.iter().any(|seen| seen == id)
+        {
+            self.observed_tool_use_ids.push(id.to_owned());
         }
         observe_sse_billing_frame(
             name.as_deref(),

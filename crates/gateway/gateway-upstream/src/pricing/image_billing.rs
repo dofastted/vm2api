@@ -365,7 +365,8 @@ impl ImageBillingQuote {
         i64::try_from(sum.checked_add(500_000)? / 1_000_000).ok()
     }
 
-    /// Explicit failures bypass this calculator entirely. Only confirmed writes count.
+    /// Only confirmed writes count. A failure is priced only at a fixed price, and
+    /// only after a confirmed image.
     pub fn settle(
         &self,
         delivered: u32,

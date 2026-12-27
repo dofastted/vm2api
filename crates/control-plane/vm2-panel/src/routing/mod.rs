@@ -2408,6 +2408,57 @@ mod tests {
             unrelated["anthropic"]["brand_sanitizer"].is_object(),
             "unrelated PUT receipt must project normalized brand_sanitizer when omitted on disk"
         );
+        assert_eq!(
+            unrelated["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            unrelated["anthropic"]["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+        assert_eq!(
+            unrelated["anthropic"]["max_context_tokens"],
+            json!(1_000_000)
+        );
+
+        // Standalone third_party_system_prompt_scrub & max_context_tokens validation + round-trip.
+        let scrub_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "third_party_system_prompt_scrub": true,
+                    "max_context_tokens": 0
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["third_party_system_prompt_scrub"],
+            json!(true)
+        );
+        assert_eq!(scrub_rec["anthropic"]["max_context_tokens"], json!(0));
+
+        for bad_patch in [
+            json!({ "anthropic": { "third_party_system_prompt_scrub": "yes" } }),
+            json!({
+                "anthropic": {
+                    "brand_sanitizer": { "scrub_third_party_agent_headers": 1 }
+                }
+            }),
+            json!({ "anthropic": { "max_context_tokens": -1 } }),
+            json!({ "anthropic": { "max_context_tokens": 1.5 } }),
+            json!({ "anthropic": { "max_context_tokens": 100_000_001 } }),
+        ] {
+            let err = rt_partial.put(bad_patch).await.unwrap_err();
+            assert_eq!(err.status, 400);
+        }
 
         std::fs::remove_dir_all(dir).unwrap();
     }

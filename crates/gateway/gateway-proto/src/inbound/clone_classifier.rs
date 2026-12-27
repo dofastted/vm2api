@@ -44,7 +44,7 @@ static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "openclaw",                    // 11: openclaw 1..4
             "hermes agent",                // 12: hermes_1
             "nous research",               // 13: hermes_2 / hermes_3
-            "you are codex,",              // 14: codex_1
+            "you are codex",               // 14: codex_1 / codex_3
             "codex cli",                   // 15: codex_2
             "you are cline",               // 16: cline
             "you are roo",                 // 17: cline
@@ -54,6 +54,12 @@ static AC_CLONE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
             "toonflow",                    // 21: toonflow
             "codebuddy",                   // 22: codebuddy 1..3
             "workbuddy",                   // 23: codebuddy 1
+            "codex desktop context",       // 24: codex_4
+            "lightai",                     // 25: lightai
+            "gemini cli",                  // 26: gemini_cli
+            "you are antigravity",         // 27: antigravity
+            "t3 code",                     // 28: t3_code
+            "sillytavern",                 // 29: sillytavern
         ])
         .unwrap()
 });
@@ -88,6 +94,24 @@ static CLONE_CODEX_1: LazyLock<Regex> = LazyLock::new(|| {
 static CLONE_CODEX_2: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bYou are a coding agent running in the Codex CLI\b").unwrap()
 });
+static CLONE_CODEX_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are Codex\b").unwrap());
+static CLONE_CODEX_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*#{1,6}\s*Codex desktop context\b").unwrap());
+static CLONE_LIGHTAI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^\s*You are\s+LightAI(?:\s+Agent)?\b|(?i)\bYou are\s+LightAI\s+Agent\b")
+        .unwrap()
+});
+static CLONE_GEMINI_CLI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^\s*You are (?:a |an )?Gemini CLI(?:\s+agent)?\b|(?i)\bYou are (?:a |an )?Gemini CLI\s+agent\b",
+    )
+    .unwrap()
+});
+static CLONE_ANTIGRAVITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*You are Antigravity\b").unwrap());
+static CLONE_SILLYTAVERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*(?:You are\s+SillyTavern\b|\[SillyTavern\b)").unwrap());
 static CLONE_CLINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*You are (?:Cline|Roo|Kilo Code)\b").unwrap());
 static CLONE_DEEPSEEK: LazyLock<Regex> =
@@ -124,7 +148,7 @@ static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
 
 // Blocked clients regexes
 static T3_CODE_MARKER_1: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
+    Regex::new(r"(?i)<runtime_info>\s*In case you['’]re asked:\s*you are running in T3 Code through the Claude Code harness\.").unwrap()
 });
 static T3_CODE_MARKER_2: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^## T3 Code orchestration\s*$").unwrap());
@@ -136,9 +160,9 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     }
     let s: &str = &text;
 
-    let mut mask: u32 = 0;
+    let mut mask: u64 = 0;
     for m in AC_CLONE_PREFILTER.find_iter(s) {
-        mask |= 1u32 << m.pattern().as_usize();
+        mask |= 1u64 << m.pattern().as_usize();
     }
 
     // Check case-sensitive ROLE/PROJECT headings only when both uppercase words appear.
@@ -180,10 +204,26 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     {
         return Some("hermes");
     }
-    if ((mask & (1 << 14)) != 0 && CLONE_CODEX_1.is_match(s))
+    if ((mask & (1 << 14)) != 0 && (CLONE_CODEX_1.is_match(s) || CLONE_CODEX_3.is_match(s)))
         || ((mask & (1 << 15)) != 0 && CLONE_CODEX_2.is_match(s))
+        || ((mask & (1 << 24)) != 0 && CLONE_CODEX_4.is_match(s))
     {
         return Some("codex");
+    }
+    if (mask & (1 << 25)) != 0 && CLONE_LIGHTAI.is_match(s) {
+        return Some("lightai");
+    }
+    if (mask & (1 << 26)) != 0 && CLONE_GEMINI_CLI.is_match(s) {
+        return Some("gemini_cli");
+    }
+    if (mask & (1 << 27)) != 0 && CLONE_ANTIGRAVITY.is_match(s) {
+        return Some("antigravity");
+    }
+    if (mask & (1 << 28)) != 0 && (T3_CODE_MARKER_1.is_match(s) || T3_CODE_MARKER_2.is_match(s)) {
+        return Some("t3_code");
+    }
+    if (mask & (1 << 29)) != 0 && CLONE_SILLYTAVERN.is_match(s) {
+        return Some("sillytavern");
     }
     if (mask & ((1 << 16) | (1 << 17) | (1 << 18))) != 0 && CLONE_CLINE.is_match(s) {
         return Some("cline");
@@ -192,6 +232,100 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
         return Some("deepseek_harness");
     }
     if (mask & (1 << 20)) != 0 && (CLONE_KELI_1.is_match(s) || CLONE_KELI_2.is_match(s)) {
+        return Some("keli_agent");
+    }
+    if (mask & (1 << 21)) != 0 && CLONE_TOONFLOW.is_match(s) {
+        return Some("toonflow");
+    }
+    if (mask & ((1 << 22) | (1 << 23))) != 0
+        && (CLONE_CODEBUDDY_1.is_match(s)
+            || CLONE_CODEBUDDY_2.is_match(s)
+            || CLONE_CODEBUDDY_3.is_match(s))
+    {
+        return Some("codebuddy");
+    }
+    None
+}
+
+/// Strict anchored matcher for third-party coding agent **system headers** (used by opt-in
+/// WAF-style third-party system-prompt scrubbing). Unlike [`text_matches_clone_signature`], this
+/// excludes loose documentation/reference stems (`Nous Research`, `oh my pi`, `RFC 2119 keywords`,
+/// `docs.openclaw.ai`, bare `Keli Agent`) so ordinary workspace `CLAUDE.md`/`AGENTS.md` docs and
+/// PR discussions never false-trigger system-prompt scrubbing or `zero_inject -> official` upgrade.
+pub fn text_matches_third_party_agent_system_header(raw_text: &str) -> Option<&'static str> {
+    let text = strip_invisible_unicode_cow(raw_text);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let s: &str = &text;
+
+    let mut mask: u64 = 0;
+    for m in AC_CLONE_PREFILTER.find_iter(s) {
+        mask |= 1u64 << m.pattern().as_usize();
+    }
+
+    let has_role_project = memchr::memmem::find(s.as_bytes(), b"ROLE").is_some()
+        && memchr::memmem::find(s.as_bytes(), b"PROJECT").is_some();
+
+    if mask == 0 && !has_role_project {
+        return None;
+    }
+
+    if ((mask & (1 << 0)) != 0 && CLONE_OMP_1.is_match(s))
+        || ((mask & ((1 << 2) | (1 << 4))) == ((1 << 2) | (1 << 4)) && CLONE_OMP_3.is_match(s))
+        || (mask & ((1 << 3) | (1 << 4))) == ((1 << 3) | (1 << 4))
+        || (has_role_project && CLONE_OMP_4.is_match(s) && CLONE_OMP_5.is_match(s))
+    {
+        return Some("omp");
+    }
+    if ((mask & (1 << 8)) != 0 && CLONE_PI_1.is_match(s))
+        || ((mask & (1 << 9)) != 0 && s.contains("__pi_deferred_placeholder__"))
+    {
+        return Some("pi");
+    }
+    if (mask & (1 << 10)) != 0 && CLONE_OPENCODE.is_match(s) {
+        return Some("opencode");
+    }
+    if (mask & (1 << 11)) != 0
+        && (CLONE_OPENCLAW_1.is_match(s)
+            || CLONE_OPENCLAW_2.is_match(s)
+            || CLONE_OPENCLAW_3.is_match(s))
+    {
+        return Some("openclaw");
+    }
+    if ((mask & (1 << 12)) != 0 && CLONE_HERMES_1.is_match(s))
+        || ((mask & (1 << 13)) != 0 && CLONE_HERMES_2.is_match(s))
+    {
+        return Some("hermes");
+    }
+    if ((mask & (1 << 14)) != 0 && (CLONE_CODEX_1.is_match(s) || CLONE_CODEX_3.is_match(s)))
+        || ((mask & (1 << 15)) != 0 && CLONE_CODEX_2.is_match(s))
+        || ((mask & (1 << 24)) != 0 && CLONE_CODEX_4.is_match(s))
+    {
+        return Some("codex");
+    }
+    if (mask & (1 << 25)) != 0 && CLONE_LIGHTAI.is_match(s) {
+        return Some("lightai");
+    }
+    if (mask & (1 << 26)) != 0 && CLONE_GEMINI_CLI.is_match(s) {
+        return Some("gemini_cli");
+    }
+    if (mask & (1 << 27)) != 0 && CLONE_ANTIGRAVITY.is_match(s) {
+        return Some("antigravity");
+    }
+    if (mask & (1 << 28)) != 0 && (T3_CODE_MARKER_1.is_match(s) || T3_CODE_MARKER_2.is_match(s)) {
+        return Some("t3_code");
+    }
+    if (mask & (1 << 29)) != 0 && CLONE_SILLYTAVERN.is_match(s) {
+        return Some("sillytavern");
+    }
+    if (mask & ((1 << 16) | (1 << 17) | (1 << 18))) != 0 && CLONE_CLINE.is_match(s) {
+        return Some("cline");
+    }
+    if (mask & (1 << 19)) != 0 && CLONE_DEEPSEEK.is_match(s) {
+        return Some("deepseek_harness");
+    }
+    if (mask & (1 << 20)) != 0 && CLONE_KELI_1.is_match(s) {
         return Some("keli_agent");
     }
     if (mask & (1 << 21)) != 0 && CLONE_TOONFLOW.is_match(s) {
