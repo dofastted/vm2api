@@ -2214,6 +2214,7 @@ mod tests {
     fn auth_push_protects_active_crag_slots_and_names_the_missing_arch() {
         let wrap = json!({ "inference": { "dataplane": "wrap" } });
         let crag = json!({ "inference": { "dataplane": "crag" } });
+        let unset = json!({});
         let missing = |arch| AuthCragPush::PackageMissing { arch };
         for (vm, routing, want) in [
             (
@@ -2223,15 +2224,27 @@ mod tests {
             ),
             // Nothing on the record: the slot runs CRAG through the global routing.
             (json!({}), &crag, AuthCragPush::ActiveCrag),
+            // No dataplane anywhere: the last kernel install decides.
             (
-                json!({ "dataplane": "wrap", "kernel_installation": { "kernel": "crag" } }),
-                &wrap,
+                json!({ "kernel_installation": { "kernel": "crag" } }),
+                &unset,
                 AuthCragPush::ActiveCrag,
             ),
+            // CRAG once installed, then switched back to `wrap`, by the slot or globally.
             (
-                json!({ "dataplane": "wrap", "runtime": { "runtime_variant": "crag-v2" } }),
+                json!({ "dataplane": "wrap", "kernel_installation": { "kernel": "crag" } }),
+                &crag,
+                missing("amd64"),
+            ),
+            (
+                json!({ "dataplane": "cli-node", "runtime": { "runtime_variant": "crag-v2" } }),
                 &wrap,
-                AuthCragPush::ActiveCrag,
+                missing("amd64"),
+            ),
+            (
+                json!({ "kernel_installation": { "kernel": "crag" } }),
+                &wrap,
+                missing("amd64"),
             ),
             (json!({ "dataplane": "wrap" }), &crag, missing("amd64")),
             (

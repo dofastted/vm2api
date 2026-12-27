@@ -169,6 +169,7 @@ fn push_error(e: &ClusterError) -> ClaudeCheckError {
             &format!("控制面的 CRAG 包已损坏或未通过校验（{code}），请在 /wrap 重新拉取后重试"),
         ),
         "remote_dir_generation_mismatch" => slot_changed(),
+        "remote_exec_failed" if is_marker_refusal(&e.message) => slot_changed(),
         "slot_record_read_failed" => {
             cli_missing(None, "控制面读取虚拟机记录失败，本次没有推送，请稍后重试")
         }
@@ -179,10 +180,19 @@ fn push_error(e: &ClusterError) -> ClaudeCheckError {
     }
 }
 
+/// The node refused the push: its directory belongs to another generation of the slot, or to one
+/// already retired there (`prepare_remote_dir_script` prints the token on stderr).
+fn is_marker_refusal(message: &str) -> bool {
+    message.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("MARKER_MISMATCH") || line.starts_with("MARKER_RETIRED")
+    })
+}
+
 fn slot_changed() -> ClaudeCheckError {
     cli_missing(
         Some(ClaudeCheckReason::SlotChanged),
-        "虚拟机已迁移或重建，本次没有推送，请刷新页面后重试",
+        "虚拟机已迁移、重建或删除，请刷新页面后重试",
     )
 }
 
@@ -412,6 +422,21 @@ impl DockerSlotConsole {
                     "auth CLI push timed out",
                 ))
             });
+        if let Err(e) = &pushed {
+            tracing::error!(
+                vm = %id,
+                node = slot.0.as_deref().unwrap_or(""),
+                code = %e.code,
+                error = %vm2_cluster::migration::redact_secrets(&e.message),
+                "[slot-shell] remote CRAG auth CLI push failed"
+            );
+        }
+        // A push can take minutes: its result says nothing about a slot that moved meanwhile.
+        let current = self.slot.get(id);
+        if current.is_none_or(|vm| slot_identity(&vm) != slot) {
+            tracing::warn!(vm = %id, "[slot-shell] slot moved or rebuilt during the auth CLI push");
+            return Err(slot_changed());
+        }
         let error = match pushed {
             Ok(AuthCragPush::Pushed) => {
                 if self.probe_auth_cli(&docker, &vm, container, &bin).await {
@@ -431,19 +456,10 @@ impl DockerSlotConsole {
             ),
             Ok(AuthCragPush::ActiveCrag) => cli_missing(
                 Some(ClaudeCheckReason::ActiveCragSlotProtected),
-                "该虚拟机正用 CRAG 处理请求，登录不会改动它的内核文件，请先同步或重装内核",
+                "该虚拟机正用 CRAG 处理请求，登录不会改动它的内核文件，请在实例页重装 kernel",
             ),
             Ok(AuthCragPush::Unsupported) => cli_missing(None, "请先同步客户端"),
-            Err(e) => {
-                tracing::error!(
-                    vm = %id,
-                    node = slot.0.as_deref().unwrap_or(""),
-                    code = %e.code,
-                    error = %vm2_cluster::migration::redact_secrets(&e.message),
-                    "[slot-shell] remote CRAG auth CLI push failed"
-                );
-                push_error(&e)
-            }
+            Err(e) => push_error(&e),
         };
         tracing::warn!(
             vm = %id,
@@ -1000,16 +1016,19 @@ mod tests {
         push_result: ClusterResult<AuthCragPush>,
         reveal_on_push: bool,
         delay: Duration,
-        /// The record from the second read on (the slot moved while the login waited).
-        moved: Option<Value>,
+        /// The record (`None`: deleted) once this many reads were answered. A login reads on
+        /// arrival, once it holds the push gate, and after the push.
+        moved: Option<(usize, Option<Value>)>,
         reads: std::sync::atomic::AtomicUsize,
     }
 
     impl ConsoleSlot for RemotePushSlot {
         fn get(&self, _id: &str) -> Option<Value> {
-            let first = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-            let moved = self.moved.as_ref().filter(|_| !first);
-            Some(moved.unwrap_or(&self.vm).clone())
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.moved {
+                Some((after, record)) if read >= *after => record.clone(),
+                _ => Some(self.vm.clone()),
+            }
         }
         fn exec_user(&self, vm: &Value) -> String {
             crate::slothost::exec_user(vm, &self.env)
@@ -1143,8 +1162,14 @@ mod tests {
             ".vm2api",
             "hunter2",
             "sk-ant",
+            "MARKER",
+            "gen-2",
         ];
         let err = |code: &str| Err(ClusterError::new(502, code, raw));
+        let refused = |token: &str| {
+            let stderr = format!("{raw}\n{token}");
+            Err(ClusterError::new(502, "remote_exec_failed", stderr))
+        };
         let vm = json!({
             "id": "vm-remote-fail",
             "node_id": "node-1",
@@ -1189,12 +1214,27 @@ mod tests {
                 "刷新",
                 1,
             ),
+            (
+                refused("MARKER_MISMATCH:gen-2"),
+                None,
+                "slot_changed",
+                "刷新",
+                1,
+            ),
+            (refused("MARKER_RETIRED"), None, "slot_changed", "刷新", 1),
+            (
+                err("remote_exec_failed"),
+                None,
+                "remote_push_failed",
+                "SSH",
+                1,
+            ),
             (missing, None, "crag_package_missing_for_arch", "arm64", 1),
             (
                 Ok(AuthCragPush::ActiveCrag),
                 None,
                 "active_crag_slot_protected",
-                "CRAG",
+                "请在实例页重装 kernel",
                 1,
             ),
             (
@@ -1206,17 +1246,39 @@ mod tests {
             ),
             (
                 Ok(AuthCragPush::Pushed),
-                other("node_id", "node-2"),
+                Some((1, other("node_id", "node-2"))),
                 "slot_changed",
                 "刷新",
                 0,
             ),
             (
                 Ok(AuthCragPush::Pushed),
-                other("created_at", "later"),
+                Some((1, other("created_at", "later"))),
                 "slot_changed",
                 "刷新",
                 0,
+            ),
+            // Moved, rebuilt or deleted while the push ran.
+            (
+                Ok(AuthCragPush::Pushed),
+                Some((2, other("node_id", "node-2"))),
+                "slot_changed",
+                "刷新",
+                1,
+            ),
+            (
+                err("sftp_timeout"),
+                Some((2, other("created_at", "later"))),
+                "slot_changed",
+                "刷新",
+                1,
+            ),
+            (
+                Ok(AuthCragPush::Pushed),
+                Some((2, None)),
+                "slot_changed",
+                "刷新",
+                1,
             ),
         ] {
             let dir = std::env::temp_dir().join(format!(
