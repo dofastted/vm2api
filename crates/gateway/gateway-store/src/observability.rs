@@ -13,6 +13,7 @@ use crate::crypto::sha256_hex;
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::models::UsageLogRow;
+use crate::traits::FleetSnapshotStore;
 use async_trait::async_trait;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -23,8 +24,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -240,6 +241,11 @@ pub struct ObservabilityStats {
 pub trait SidebandObservabilitySink: Send + Sync {
     fn record_lifecycle_delta(&self, delta: CredentialLifecycleDelta);
     fn record_evidence_capture(&self, input: EvidenceCaptureInput);
+    /// Whether ordinary successful requests leave a `session_snapshot`
+    /// (`routing.evidence.snapshot_enabled`). Refusals and auth events do not ask.
+    fn captures_session_snapshots(&self) -> bool {
+        false
+    }
     async fn flush(&self) -> Result<usize, StoreError>;
 }
 
@@ -293,6 +299,7 @@ pub struct GatewayObservabilityStore {
     pending: Mutex<PendingObservability>,
     flush_lock: AsyncMutex<()>,
     counters: ObservabilityCounters,
+    routing: OnceLock<Arc<dyn FleetSnapshotStore>>,
 }
 
 impl GatewayObservabilityStore {
@@ -312,7 +319,13 @@ impl GatewayObservabilityStore {
             pending: Mutex::new(PendingObservability::default()),
             flush_lock: AsyncMutex::new(()),
             counters: ObservabilityCounters::default(),
+            routing: OnceLock::new(),
         })
+    }
+
+    /// Attach the hot-reloaded `routing.json` view that holds `evidence.snapshot_enabled`.
+    pub fn attach_routing(&self, routing: Arc<dyn FleetSnapshotStore>) {
+        let _ = self.routing.set(routing);
     }
 
     pub fn db(&self) -> &StoreDatabase {
@@ -517,6 +530,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         }
         p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
         p.evidence_captures.push_back((input, entry_bytes));
+    }
+
+    fn captures_session_snapshots(&self) -> bool {
+        self.routing.get().is_some_and(|routing| {
+            routing.routing().raw.pointer("/evidence/snapshot_enabled") == Some(&Value::Bool(true))
+        })
     }
 
     async fn flush(&self) -> Result<usize, StoreError> {
@@ -3012,6 +3031,41 @@ mod tests {
             derive_fallback_credential_key(&by_slot_vm["vm-09"]),
             "openai:slot:vm-09"
         );
+    }
+
+    #[tokio::test]
+    async fn session_snapshots_stay_off_until_routing_json_enables_them() {
+        use crate::runtime_view::{RuntimeViewConfig, RuntimeViewStore};
+        let db = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2)
+                .expect("build lazy pg pool"),
+        );
+        let dir = temp_test_dir("obs_snapshot_switch");
+        let routing_file = dir.join("routing.json");
+        std::fs::write(&routing_file, r#"{"evidence":{"enabled":true}}"#).unwrap();
+        let view = RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: dir.clone(),
+                routing_file: routing_file.clone(),
+                mtime_fallback_interval: std::time::Duration::ZERO,
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let store = GatewayObservabilityStore::new(db, None, dir.clone());
+        assert!(!store.captures_session_snapshots(), "no routing attached");
+        store.attach_routing(view.clone());
+        assert!(!store.captures_session_snapshots(), "key omitted");
+
+        for (value, want) in [("true", true), ("false", false), ("\"true\"", false)] {
+            let doc = format!(r#"{{"evidence":{{"snapshot_enabled":{value}}}}}"#);
+            std::fs::write(&routing_file, doc).unwrap();
+            view.reload_routing_now();
+            assert_eq!(store.captures_session_snapshots(), want, "{value}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
