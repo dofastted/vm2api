@@ -48,14 +48,17 @@ pub(super) fn successful(status: Option<u16>) -> bool {
 
 fn clean_url(raw: Option<&str>) -> Option<(&str, &str, &str)> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains(char::is_whitespace) {
-        return None;
-    }
-    if trimmed.contains('#') {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '\\' | '<' | '>' | '"' | '\'')
+        })
+    {
         return None;
     }
     let rest = trimmed.strip_prefix("https://")?;
-    let (authority, path_and_query) = match rest.find('/') {
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -63,6 +66,78 @@ fn clean_url(raw: Option<&str>) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((trimmed, authority, path_and_query))
+}
+
+pub(crate) fn contains_anthropic_portal_host(text_lower: &str) -> bool {
+    const HOST: &str = "portal.anthropic.com";
+    let bytes = text_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = text_lower[offset..].find(HOST) {
+        let start = offset + rel;
+        let end = start + HOST.len();
+        let valid_before = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'
+            );
+        let valid_after = match bytes.get(end).copied() {
+            None => true,
+            Some(
+                b'/' | b'\\' | b'?' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>' | b';',
+            ) => true,
+            Some(b) if b.is_ascii_whitespace() => true,
+            Some(b'.') => bytes.get(end + 1).is_none_or(|&next| {
+                next.is_ascii_whitespace()
+                    || matches!(next, b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'>')
+            }),
+            _ => false,
+        };
+        if valid_before && valid_after {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+pub(crate) fn sanitize_anthropic_validation_url(raw: Option<&str>) -> Option<String> {
+    let (full, authority, _) = clean_url(raw)?;
+    if authority.eq_ignore_ascii_case("portal.anthropic.com") {
+        Some(full.to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_anthropic_validation_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if let Some(direct) = sanitize_anthropic_validation_url(Some(raw)) {
+        return Some(direct);
+    }
+    let normalized = raw
+        .replace(r"\/", "/")
+        .replace(r"\u0026", "&")
+        .replace(r"\U0026", "&")
+        .replace(r"\u003d", "=")
+        .replace(r"\u003D", "=")
+        .replace(r"\U003d", "=")
+        .replace(r"\U003D", "=");
+    let mut rest = normalized.as_str();
+    while let Some(idx) = rest.find("https://") {
+        let candidate_slice = &rest[idx..];
+        let end = candidate_slice
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>' | '<' | ';')
+            })
+            .unwrap_or(candidate_slice.len());
+        let candidate = candidate_slice[..end].trim_end_matches('.');
+        if let Some(valid) = sanitize_anthropic_validation_url(Some(candidate)) {
+            return Some(valid);
+        }
+        rest = &candidate_slice[end.max("https://".len())..];
+    }
+    None
 }
 
 pub(super) fn sanitize_google_validation_url(raw: Option<&str>) -> Option<String> {

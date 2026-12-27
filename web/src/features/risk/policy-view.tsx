@@ -198,7 +198,7 @@ function Tier1Section({
     riskAudit.session_block_minutes
   )
   const similarity = data.similarity ?? 90
-  const autoBackfillOn = riskAudit.auto_backfill_enabled !== false
+  const autoBackfillOn = riskAudit.auto_backfill_enabled === true
 
   const patchRiskAudit = (patch: Partial<RiskAuditPolicy>) =>
     save.mutate({ risk_audit: { ...riskAudit, ...patch } })

@@ -1,9 +1,55 @@
 //! Codex slot identity resolution and envelope option injection.
 
+use compact_str::CompactString;
+use dashmap::DashMap;
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelope, DEFAULT_CODEX_ORIGINATOR, inject_codex_client_metadata,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+const MAX_CODEX_IDENTITY_CACHE_ENTRIES: usize = 4096;
+
+#[cfg(unix)]
+type FileStamp = (u64, u64, u64, i64, i64);
+
+#[cfg(not(unix))]
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdentityFilesFingerprint {
+    installation_id: Option<FileStamp>,
+    profile: Option<FileStamp>,
+    vm_record: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCodexSlotIdentity {
+    fingerprint: IdentityFilesFingerprint,
+    identity: Option<ResolvedCodexSlotIdentity>,
+}
+
+static CODEX_IDENTITY_CACHE: LazyLock<DashMap<(PathBuf, CompactString), CachedCodexSlotIdentity>> =
+    LazyLock::new(DashMap::new);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.len(), meta.modified().ok()))
+    }
+}
 
 /// Resolved Codex slot identity derived from `<project_root>/data/computers/<account_ref>/computer-profile.json`
 /// (1:1 with `codex-kernel-supervisor.mjs:resolveCodexIdentity` & `codex-kernel-client.mjs:prepareCodexEnvelope`).
@@ -245,13 +291,55 @@ pub fn resolve_codex_slot_identity(
     {
         return None;
     }
-    let existing_id = read_slot_installation_id_file(project_root, slot_id);
+    let install_path = project_root
+        .join("vms")
+        .join(slot_id)
+        .join("run")
+        .join("codex-installation-id");
     let profile_path = project_root
         .join("data")
         .join("computers")
         .join(slot_id)
         .join("computer-profile.json");
-    if let Ok(raw) = std::fs::read_to_string(&profile_path) {
+    let vm_path = project_root.join("vms").join(format!("{slot_id}.json"));
+    let fingerprint = IdentityFilesFingerprint {
+        installation_id: file_stamp(&install_path),
+        profile: file_stamp(&profile_path),
+        vm_record: file_stamp(&vm_path),
+    };
+    let cache_key = (project_root.to_path_buf(), CompactString::from(slot_id));
+    if let Some(hit) = CODEX_IDENTITY_CACHE.get(&cache_key)
+        && hit.fingerprint == fingerprint
+    {
+        return hit.identity.clone();
+    }
+
+    let resolved = resolve_codex_slot_identity_uncached(
+        project_root,
+        slot_id,
+        &profile_path,
+    );
+    if CODEX_IDENTITY_CACHE.len() < MAX_CODEX_IDENTITY_CACHE_ENTRIES
+        || CODEX_IDENTITY_CACHE.contains_key(&cache_key)
+    {
+        CODEX_IDENTITY_CACHE.insert(
+            cache_key,
+            CachedCodexSlotIdentity {
+                fingerprint,
+                identity: resolved.clone(),
+            },
+        );
+    }
+    resolved
+}
+
+fn resolve_codex_slot_identity_uncached(
+    project_root: &Path,
+    slot_id: &str,
+    profile_path: &Path,
+) -> Option<ResolvedCodexSlotIdentity> {
+    let existing_id = read_slot_installation_id_file(project_root, slot_id);
+    if let Ok(raw) = std::fs::read_to_string(profile_path) {
         if let Ok(profile) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(mut resolved) =
                 derive_identity_from_computer_profile(&profile, existing_id.as_deref())
@@ -342,5 +430,53 @@ pub fn inject_codex_identity_options(
     }
     if !opts.is_empty() {
         envelope.options = Some(opts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_identity_cache_hits_and_invalidates_on_atomic_replace() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "vm2api-slot-id-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        let slot = "codex-cache-test";
+        let install_dir = root.join("vms").join(slot).join("run");
+        let profile_dir = root.join("data").join("computers").join(slot);
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&profile_dir).unwrap();
+
+        let id1 = "11111111-1111-4111-8111-111111111111";
+        let id2 = "22222222-2222-4222-8222-222222222222";
+        let install_path = install_dir.join("codex-installation-id");
+        let profile_path = profile_dir.join("computer-profile.json");
+        std::fs::write(&install_path, id1).unwrap();
+        std::fs::write(
+            &profile_path,
+            r#"{"device":{"os_release":{"id":"ubuntu","version_id":"24.04"},"arch":"x86_64"}}"#,
+        )
+        .unwrap();
+
+        let first = resolve_codex_slot_identity(&root, slot).unwrap();
+        assert_eq!(first.device_id.as_deref(), Some(id1));
+        let second = resolve_codex_slot_identity(&root, slot).unwrap();
+        assert_eq!(second, first);
+
+        // Atomic replace changes inode and must invalidate cached identity immediately.
+        let tmp_install = install_dir.join("codex-installation-id.tmp");
+        std::fs::write(&tmp_install, id2).unwrap();
+        std::fs::rename(&tmp_install, &install_path).unwrap();
+
+        let refreshed = resolve_codex_slot_identity(&root, slot).unwrap();
+        assert_eq!(refreshed.device_id.as_deref(), Some(id2));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

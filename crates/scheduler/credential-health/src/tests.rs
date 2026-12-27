@@ -535,14 +535,14 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     assert_eq!(v402.credential, CredentialState::Banned);
     assert_eq!(v402.findings[0].http_status, Some(402));
 
-    // 2. 401 token_invalidated -> CredentialRevoked; generic 401 -> AuthRejected 10m
-    for code in ["token_invalidated", "unauthorized_detail"] {
+    // 2. 401 token_invalidated -> CredentialRevoked; unauthorized_detail -> BanSuspected; generic 401 -> AuthRejected 10m
+    {
         let obs = codex::observe(
             origin(1_000),
             &codex::Evidence {
                 http: adapters::HttpEvidence {
                     http_status: Some(401),
-                    error_code: Some(code.into()),
+                    error_code: Some("token_invalidated".into()),
                     ..Default::default()
                 },
                 health: None,
@@ -554,7 +554,35 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
             &apply(HealthState::new(Channel::CodexKernel), obs, 1_000).state,
             1_000,
         );
-        assert_eq!(v.credential, CredentialState::Revoked, "{code}");
+        assert_eq!(v.credential, CredentialState::Revoked, "token_invalidated");
+    }
+    {
+        let obs = codex::observe(
+            origin(1_000),
+            &codex::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(401),
+                    error_code: Some("unauthorized_detail".into()),
+                    ..Default::default()
+                },
+                health: None,
+                codex_limited_until_ms: None,
+                grant_dead: false,
+            },
+        );
+        let v = verdict(
+            &apply(HealthState::new(Channel::CodexKernel), obs, 1_000).state,
+            1_000,
+        );
+        assert_eq!(
+            v.credential,
+            CredentialState::SuspectedBan {
+                until_ms: 1_000 + BAN_SUSPECT_QUARANTINE_MS,
+                confirm_deadline_ms: 1_000 + BAN_SUSPECT_QUARANTINE_MS + BAN_SUSPECT_CONFIRM_WINDOW_MS,
+            },
+            "unauthorized_detail must enter BanSuspected buffer instead of instant Revoked"
+        );
+        assert_eq!(v.findings[0].code, BanSuspected);
     }
 
     let plain_401 = codex::observe(
@@ -1736,4 +1764,243 @@ fn claude_account_on_hold_maps_to_banned_and_403_forbidden_uses_three_strikes() 
             );
         }
     }
+}
+
+#[test]
+fn codex_unauthorized_detail_enters_ban_suspected_escalates_on_confirm_and_self_heals_on_200() {
+    let origin = |ms| Origin {
+        channel: Channel::CodexKernel,
+        source: Source::Inference,
+        observed_at_ms: ms,
+    };
+    let mk_unauth = |ms, wording_only: bool, code: &str| {
+        codex::observe(
+            origin(ms),
+            &codex::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(401),
+                    error_code: Some(code.into()),
+                    wording_only_ban: wording_only,
+                    message: Some(r#"{"detail":"Unauthorized"}"#.into()),
+                    ..Default::default()
+                },
+                health: None,
+                codex_limited_until_ms: None,
+                grant_dead: false,
+            },
+        )
+    };
+    let mk_ok = |ms| {
+        codex::observe(
+            origin(ms),
+            &codex::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(200),
+                    ..Default::default()
+                },
+                health: None,
+                codex_limited_until_ms: None,
+                grant_dead: false,
+            },
+        )
+    };
+
+    // Test both direct `error_code = "unauthorized_detail"` and scheduler-bridged `wording_only_ban = true`
+    for (wording_only, code) in [(false, "unauthorized_detail"), (true, "ban_suspected")] {
+        // 1. First hit -> BanSuspected (5m quarantine + 30m confirm window), NOT Revoked/Banned
+        let t1 = 10_000;
+        let s1 = apply(
+            HealthState::new(Channel::CodexKernel),
+            mk_unauth(t1, wording_only, code),
+            t1,
+        )
+        .state;
+        let v1 = verdict(&s1, t1);
+        let until_ms = t1 + BAN_SUSPECT_QUARANTINE_MS;
+        let confirm_deadline_ms = until_ms + BAN_SUSPECT_CONFIRM_WINDOW_MS;
+        assert_eq!(
+            v1.credential,
+            CredentialState::SuspectedBan {
+                until_ms,
+                confirm_deadline_ms,
+            },
+            "first hit ({code}, wording_only={wording_only})"
+        );
+        assert_eq!(v1.findings[0].code, BanSuspected);
+        assert_recovery_contract(&v1);
+
+        // 2a. Second hit within 30m confirmation window after 5m quarantine -> escalates to terminal Banned
+        let t_confirm = until_ms + 5_000;
+        let s_banned = apply(
+            s1.clone(),
+            mk_unauth(t_confirm, wording_only, code),
+            t_confirm,
+        )
+        .state;
+        let v_banned = verdict(&s_banned, t_confirm);
+        assert_eq!(v_banned.credential, CredentialState::Banned);
+        assert_eq!(v_banned.findings[0].code, AccountBanned);
+        assert_eq!(v_banned.findings[0].recovery, Recovery::Manual);
+        assert_recovery_contract(&v_banned);
+
+        // 2b. Single 200 success after 5m quarantine -> self-heals to Valid & Eligible
+        let t_heal = until_ms + 1_000;
+        let s_healed = apply(s1, mk_ok(t_heal), t_heal).state;
+        let v_healed = verdict(&s_healed, t_heal);
+        assert_eq!(v_healed.credential, CredentialState::Valid);
+        assert!(!v_healed.quarantined);
+        assert_eq!(v_healed.schedulability, Schedulability::Eligible);
+        assert_recovery_contract(&v_healed);
+
+        // After self-heal, a later hit starts a fresh BanSuspected buffer instead of instant Banned
+        let t_next = t_heal + 10_000;
+        let s_next = apply(s_healed, mk_unauth(t_next, wording_only, code), t_next).state;
+        let v_next = verdict(&s_next, t_next);
+        assert!(matches!(
+            v_next.credential,
+            CredentialState::SuspectedBan { .. }
+        ));
+    }
+}
+
+#[test]
+fn claude_portal_verification_maps_to_verify_account_and_filters_malicious_urls() {
+    let origin = |ms| Origin {
+        channel: Channel::ClaudeNode,
+        source: Source::Inference,
+        observed_at_ms: ms,
+    };
+
+    // 1. Claude 403 carrying https://portal.anthropic.com/verify?org=xxx immediately enters VerifyAccount
+    //    (even when error_code is generic permission_error/upstream_403) and extracts whitelisted action_url.
+    for (status, error_code) in [
+        (403u16, Some("permission_error")),
+        (403, Some("upstream_403")),
+        (403, Some("verification_required")),
+        (400, None),
+    ] {
+        let obs = claude::observe(
+            origin(1_000),
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(status),
+                    error_code: error_code.map(str::to_owned),
+                    message: Some(
+                        "Identity check needed. Visit https://portal.anthropic.com/verify?org=xxx to continue."
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        let st = apply(HealthState::new(Channel::ClaudeNode), obs, 1_000).state;
+        let v = verdict(&st, 1_000);
+        assert!(v.quarantined, "status={status} code={error_code:?}");
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::VerifyAccount
+            },
+            "status={status} code={error_code:?}"
+        );
+        assert_eq!(v.findings[0].code, VerifyAccount);
+        assert_eq!(
+            v.findings[0].action_url.as_deref(),
+            Some("https://portal.anthropic.com/verify?org=xxx")
+        );
+        assert_recovery_contract(&v);
+
+        // Persisted slot roundtrip keeps VerifyAccount and action_url intact
+        let slots = export_long_lived_slots(&st, 1_000);
+        let hydrated = hydrate_from_persisted(Channel::ClaudeNode, &slots, 2_000);
+        let vh = verdict(&hydrated, 2_000);
+        assert_eq!(
+            vh.findings[0].action_url.as_deref(),
+            Some("https://portal.anthropic.com/verify?org=xxx")
+        );
+    }
+
+    // 2. Malicious / non-whitelisted URLs are stripped (action_url == None) even when VerifyAccount matches
+    for bad_msg in [
+        "Identity verification is required at https://evil.example/verify?org=xxx",
+        "Verify your account at http://portal.anthropic.com/verify?org=xxx",
+        "Verify your account at https://portal.anthropic.com.evil.example/verify?org=xxx",
+        "Verify your account at https://portal.anthropic.com@evil.example/verify?org=xxx",
+        "Verify your account at https://portal.anthropic.com:8443/verify?org=xxx",
+        "Verify your account at https://portal.anthropic.com/verify#frag",
+        "Verify your account at https://portal.anthropic.com/verify\x00evil",
+        "Verify your account at https://evil.example/redirect?next=https://portal.anthropic.com/verify",
+    ] {
+        let obs = claude::observe(
+            origin(2_000),
+            &claude::Evidence {
+                http: adapters::HttpEvidence {
+                    http_status: Some(403),
+                    error_code: Some("verification_required".into()),
+                    message: Some(bad_msg.into()),
+                    ..Default::default()
+                },
+                quota_headers: vec![],
+            },
+        );
+        let st = apply(HealthState::new(Channel::ClaudeNode), obs, 2_000).state;
+        let v = verdict(&st, 2_000);
+        assert_eq!(
+            v.credential,
+            CredentialState::NeedsUserAction {
+                action: UserAction::VerifyAccount
+            }
+        );
+        assert_eq!(
+            v.findings[0].action_url, None,
+            "malicious URL must be filtered out: {bad_msg:?}"
+        );
+    }
+
+    // 3. Direct sanitizer rejects control characters / CRLF / non-https / foreign hosts
+    assert_eq!(
+        adapters::sanitize_anthropic_validation_url(Some(
+            "https://portal.anthropic.com/verify?org=xxx"
+        ))
+        .as_deref(),
+        Some("https://portal.anthropic.com/verify?org=xxx")
+    );
+    for bad_url in [
+        "http://portal.anthropic.com/verify?org=xxx",
+        "https://evil.example/verify",
+        "https://portal.anthropic.com.evil.example/verify",
+        "https://portal.anthropic.com/verify\r\nInjected: 1",
+        "https://portal.anthropic.com/verify\x00",
+        "https://portal.anthropic.com/verify#frag",
+    ] {
+        assert_eq!(
+            adapters::sanitize_anthropic_validation_url(Some(bad_url)),
+            None,
+            "sanitizer must reject {bad_url:?}"
+        );
+    }
+
+    // 4. Spoofed host in generic 403 permission_error must NOT falsely trigger VerifyAccount
+    let obs_spoof = claude::observe(
+        origin(3_000),
+        &claude::Evidence {
+            http: adapters::HttpEvidence {
+                http_status: Some(403),
+                error_code: Some("permission_error".into()),
+                message: Some("Visit https://portal.anthropic.com.evil.example/verify".into()),
+                ..Default::default()
+            },
+            quota_headers: vec![],
+        },
+    );
+    let st_spoof = apply(HealthState::new(Channel::ClaudeNode), obs_spoof, 3_000).state;
+    let v_spoof = verdict(&st_spoof, 3_000);
+    assert!(!v_spoof.quarantined);
+    assert_ne!(
+        v_spoof.credential,
+        CredentialState::NeedsUserAction {
+            action: UserAction::VerifyAccount
+        }
+    );
 }

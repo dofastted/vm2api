@@ -1785,9 +1785,11 @@ impl FailoverRunner {
         let openai_flat_ir = if matches!(
             inbound_proto,
             WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-        ) && self
-            .pre_dispatch()
-            .needs_openai_flat(inbound_body_json, ctx.raw_body.len())
+        ) && self.pre_dispatch().applicability(pre_input, panel_diagnostics)
+            == super::RiskApplicability::InScope
+            && self
+                .pre_dispatch()
+                .needs_openai_flat(inbound_body_json, ctx.raw_body.len())
         {
             parsed_inbound.normalized(&ctx.headers).ok()
         } else {

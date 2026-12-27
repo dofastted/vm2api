@@ -128,18 +128,16 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     } else if raw.grant_dead
         || matches!(
             http.error_code.as_deref(),
-            Some(
-                "oauth_revoked"
-                    | "token_revoked"
-                    | "invalid_grant"
-                    | "token_invalidated"
-                    | "unauthorized_detail"
-            )
+            Some("oauth_revoked" | "token_revoked" | "invalid_grant" | "token_invalidated")
         )
     {
         vec![http.decorate(Signal::account(CredentialRevoked))]
     } else if matches!(http.http_status, Some(401 | 403))
-        && (http.wording_only_ban || http.error_code.as_deref() == Some("ban_suspected"))
+        && (http.wording_only_ban
+            || matches!(
+                http.error_code.as_deref(),
+                Some("ban_suspected" | "unauthorized_detail")
+            ))
     {
         vec![http.decorate(Signal::account(BanSuspected))]
     } else if matches!(http.http_status, Some(401..=403))

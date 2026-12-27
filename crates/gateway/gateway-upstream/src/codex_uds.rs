@@ -539,7 +539,7 @@ impl CodexFileOwnershipRegistry {
 }
 
 /// Ownership and routing binding for an active Codex Realtime `call_id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexRealtimeCallBinding {
     pub grant: scheduler_proto::CodexGrant,
     pub api_key_id: CompactString,
@@ -568,14 +568,27 @@ struct StoredRealtimeCall {
 pub const DEFAULT_REALTIME_CALL_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_REALTIME_CALL_MAX_ENTRIES: usize = 4_096;
 
-/// Bounded 1-hour TTL in-memory registry mapping
+/// Bounded 1-hour TTL registry mapping
 /// `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`.
-#[derive(Debug)]
+///
+/// Uses state Redis when configured so active call bindings survive restarts, blue-green
+/// cutovers, and multi-instance deployments. Falls back to the bounded in-memory table otherwise.
 pub struct CodexRealtimeCallRegistry {
     ttl: Duration,
     max_entries: usize,
     seq: AtomicU64,
     entries: Mutex<HashMap<String, StoredRealtimeCall>>,
+    cache: Option<Arc<GatewayCache>>,
+}
+
+impl std::fmt::Debug for CodexRealtimeCallRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexRealtimeCallRegistry")
+            .field("ttl", &self.ttl)
+            .field("max_entries", &self.max_entries)
+            .field("redis_enabled", &self.shared().is_some())
+            .finish()
+    }
 }
 
 impl Default for CodexRealtimeCallRegistry {
@@ -591,11 +604,32 @@ impl CodexRealtimeCallRegistry {
             max_entries: max_entries.max(1),
             seq: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
+            cache: None,
         }
     }
 
+    pub fn with_cache(mut self, cache: Arc<GatewayCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn shared(&self) -> Option<&Arc<GatewayCache>> {
+        self.cache
+            .as_ref()
+            .filter(|cache| cache.is_state_redis_configured())
+    }
+
+    fn next_registration_seq(&self) -> u64 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let counter = self.seq.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+        ((now_ms & 0xFFFF_FFFF_FFFF) << 16) | counter
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn register(
+    pub async fn register(
         &self,
         call_id: &str,
         api_key_id: CompactString,
@@ -610,44 +644,73 @@ impl CodexRealtimeCallRegistry {
             return None;
         }
         let now = Instant::now();
-        let registration_seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        if map.len() >= self.max_entries && !map.contains_key(call_id) {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
+        let registration_seq = self.next_registration_seq();
+        let binding = CodexRealtimeCallBinding {
+            grant,
+            api_key_id,
+            node_key,
+            node_id,
+            account_ref,
+            env_generation,
+            binding_generation,
+            registration_seq,
+        };
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| v.expires_at > now);
+            if map.len() >= self.max_entries && !map.contains_key(call_id) {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(
+                call_id.to_owned(),
+                StoredRealtimeCall {
+                    binding: binding.clone(),
+                    expires_at: now + self.ttl,
+                },
+            );
+        }
+        if let Some(cache) = self.shared() {
+            if let Ok(value) = serde_json::to_string(&binding) {
+                let _ = cache.codex_realtime_put(call_id, &value, self.ttl).await;
             }
         }
-        map.insert(
-            call_id.to_owned(),
-            StoredRealtimeCall {
-                binding: CodexRealtimeCallBinding {
-                    grant,
-                    api_key_id,
-                    node_key,
-                    node_id,
-                    account_ref,
-                    env_generation,
-                    binding_generation,
-                    registration_seq,
-                },
-                expires_at: now + self.ttl,
-            },
-        );
         Some(registration_seq)
     }
 
-    pub fn lookup_checked(
+    pub async fn lookup_checked(
         &self,
         call_id: &str,
         caller_api_key_id: &str,
     ) -> CodexRealtimeLookupResult {
         if !is_valid_realtime_call_id(call_id) {
             return CodexRealtimeLookupResult::NotFound;
+        }
+        if let Some(cache) = self.shared() {
+            if let Some(maybe_raw) = cache.codex_realtime_get(call_id).await {
+                let Some(raw) = maybe_raw else {
+                    return CodexRealtimeLookupResult::NotFound;
+                };
+                if let Ok(binding) = serde_json::from_str::<CodexRealtimeCallBinding>(&raw) {
+                    if binding.api_key_id.as_str() != caller_api_key_id {
+                        return CodexRealtimeLookupResult::ForbiddenOwner;
+                    }
+                    let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    map.insert(
+                        call_id.to_owned(),
+                        StoredRealtimeCall {
+                            binding: binding.clone(),
+                            expires_at: Instant::now() + self.ttl,
+                        },
+                    );
+                    return CodexRealtimeLookupResult::Owned(binding);
+                }
+            }
         }
         let now = Instant::now();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -666,24 +729,61 @@ impl CodexRealtimeCallRegistry {
 
     /// Removes the call entry only if its `registration_seq` matches, preventing a stale
     /// hangup or sideband 404/410 from clearing a newly registered call with the same ID.
-    pub fn remove_if_seq(&self, call_id: &str, expected_seq: u64) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(call_id)
-            .is_some_and(|e| e.binding.registration_seq == expected_seq)
+    pub async fn remove_if_seq(&self, call_id: &str, expected_seq: u64) -> bool {
+        let mut removed_local = false;
         {
-            map.remove(call_id);
-            return true;
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(call_id)
+                .is_some_and(|e| e.binding.registration_seq == expected_seq)
+            {
+                map.remove(call_id);
+                removed_local = true;
+            }
         }
-        false
+        if let Some(cache) = self.shared() {
+            if let Some(Some(raw)) = cache.codex_realtime_get(call_id).await {
+                if let Ok(binding) = serde_json::from_str::<CodexRealtimeCallBinding>(&raw) {
+                    if binding.registration_seq == expected_seq {
+                        let _ = cache.codex_realtime_del(call_id).await;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        removed_local
+    }
+
+    /// Atomically claims a usage-report idempotency key in state Redis if configured.
+    /// Returns `None` when Redis is unconfigured or unavailable so callers fall back locally.
+    pub async fn claim_usage_idempotency(
+        &self,
+        composite_key: &str,
+        ttl: Duration,
+    ) -> Option<bool> {
+        self.shared()?
+            .claim_skydive_usage_idempotency(composite_key, ttl)
+            .await
     }
 
     /// Refreshes the TTL for an active call when a sideband disconnects cleanly (reconnection support).
-    pub fn touch_if_seq(&self, call_id: &str, expected_seq: u64) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(call_id) {
-            if entry.binding.registration_seq == expected_seq {
-                entry.expires_at = Instant::now() + self.ttl;
+    pub async fn touch_if_seq(&self, call_id: &str, expected_seq: u64) {
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(call_id) {
+                if entry.binding.registration_seq == expected_seq {
+                    entry.expires_at = Instant::now() + self.ttl;
+                }
+            }
+        }
+        if let Some(cache) = self.shared() {
+            if let Some(Some(raw)) = cache.codex_realtime_get(call_id).await {
+                if let Ok(binding) = serde_json::from_str::<CodexRealtimeCallBinding>(&raw) {
+                    if binding.registration_seq == expected_seq {
+                        let _ = cache.codex_realtime_touch(call_id, self.ttl).await;
+                    }
+                }
             }
         }
     }

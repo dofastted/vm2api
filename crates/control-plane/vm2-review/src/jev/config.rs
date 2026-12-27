@@ -44,6 +44,8 @@ const RULE_MAX: usize = 60;
 pub(crate) const SCOPE_LIST_MAX: usize = 200;
 const KEY_MAX: usize = 999;
 const QUESTION_MAX: usize = 24;
+/// Maximum UTF-16 code units for a single question's `instructions` or `safety_instruction`.
+pub const QUESTION_INSTRUCTIONS_MAX: usize = 2_000;
 
 /// `POLICY_PROVIDERS` (id, label, default_model, default_base_url).
 pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 3] = [
@@ -113,7 +115,7 @@ fn get<'a>(o: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// `storedSafetyInstruction(value)`: empty while the panel is still on the builtin sentence.
 pub fn stored_safety_instruction(b: &JevBuiltins, value: Option<&Value>) -> JsString {
-    let text = slice_head(trim(&string_or_empty(value)), 500).to_vec();
+    let text = slice_head(trim(&string_or_empty(value)), QUESTION_INSTRUCTIONS_MAX).to_vec();
     if text.is_empty() || text == b.safety_instruction || b.legacy_safety().contains(&text) {
         return Vec::new();
     }
@@ -173,8 +175,11 @@ pub fn clean_questions(b: &JevBuiltins, list: Option<&Value>) -> Option<Vec<Ques
         if !QUESTION_ID.test(&id) || eq_str(&id, "custom") || seen.contains(&id) {
             continue;
         }
-        let instructions =
-            slice_head(trim(&string_or_empty(item.get("instructions"))), 500).to_vec();
+        let instructions = slice_head(
+            trim(&string_or_empty(item.get("instructions"))),
+            QUESTION_INSTRUCTIONS_MAX,
+        )
+        .to_vec();
         if instructions.is_empty() {
             continue;
         }
@@ -1173,10 +1178,16 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
             _ => problems.push(fmt(format!("{key} 必须是字符串数组"))),
         }
     }
-    if has(o, "safety_instruction")
-        && !matches!(o.get("safety_instruction"), Some(Value::String(_)))
-    {
-        problems.push(w("safety_instruction 必须是字符串"));
+    if has(o, "safety_instruction") {
+        match o.get("safety_instruction") {
+            Some(Value::String(s)) if trim(s).len() > QUESTION_INSTRUCTIONS_MAX => {
+                problems.push(fmt(format!(
+                    "safety_instruction 最多 {QUESTION_INSTRUCTIONS_MAX} 字"
+                )));
+            }
+            Some(Value::String(_)) => {}
+            _ => problems.push(w("safety_instruction 必须是字符串")),
+        }
     }
     if has(o, "api_keys") {
         match o.get("api_keys") {
@@ -1194,7 +1205,16 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
                 problems.push(fmt(format!("questions 最多 {QUESTION_MAX} 条")))
             }
             Some(q @ Value::Array(list)) => {
-                if clean_questions(b, Some(q)).map_or(0, |v| v.len()) != list.len() {
+                if list.iter().any(|item| {
+                    item.as_object()
+                        .and_then(|m| m.get("instructions"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| trim(s).len() > QUESTION_INSTRUCTIONS_MAX)
+                }) {
+                    problems.push(fmt(format!(
+                        "单题 instructions 最多 {QUESTION_INSTRUCTIONS_MAX} 字"
+                    )));
+                } else if clean_questions(b, Some(q)).map_or(0, |v| v.len()) != list.len() {
                     problems.push(w("每题需要英文 id、问句，且不能重复"));
                 }
             }
@@ -1500,5 +1520,33 @@ pub fn apply_jev_patch(
         public: public_jev_config(b, Some(&next)),
         api_keys_changed,
         stored: next,
+    }
+}
+
+#[cfg(test)]
+mod instruction_limit_tests {
+    use super::*;
+    use vm2_jscompat::json::parse as js_parse;
+
+    #[test]
+    fn question_instructions_preserve_over_500_and_reject_over_max() {
+        let b = JevBuiltins::fallback_graceful();
+        let ok_text = "测".repeat(650);
+        let ok_patch = js_parse(&format!(
+            r#"{{"questions":[{{"id":"abuse","label":"a","summary":"s","instructions":"{ok_text}","enabled":true}}]}}"#
+        ))
+        .unwrap();
+        assert!(validate_jev_patch(&b, &ok_patch).is_empty());
+        let cleaned = clean_questions(&b, ok_patch.get("questions")).unwrap();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].instructions.len(), 650);
+
+        let too_long = "测".repeat(QUESTION_INSTRUCTIONS_MAX + 1);
+        let bad_patch = js_parse(&format!(
+            r#"{{"questions":[{{"id":"abuse","label":"a","summary":"s","instructions":"{too_long}","enabled":true}}]}}"#
+        ))
+        .unwrap();
+        let problems = validate_jev_patch(&b, &bad_patch);
+        assert!(!problems.is_empty(), "over-limit instructions must be rejected explicitly");
     }
 }

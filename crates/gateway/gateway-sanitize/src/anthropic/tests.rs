@@ -5321,3 +5321,180 @@ fn thinking_signature_open_tool_loop_mixed_redacted_and_multistep_pool_behavior(
     assert_eq!(direct_sigs.len(), 1);
     assert!(pool_sigs.contains(&direct_sigs[0]));
 }
+
+#[test]
+fn thinking_signature_pool_compat_mode_and_zero_inject_only_scoping() {
+    let pool_sigs = [
+        "POOL_COMPAT_SIG_1".to_owned(),
+        "POOL_COMPAT_SIG_2".to_owned(),
+    ];
+    let cfg = AnthropicSanitizerConfig {
+        thinking_signature_pool: AnthropicThinkingSignaturePool::new(true, &pool_sigs)
+            .with_mode(ThinkingSignaturePoolMode::Compat)
+            .with_zero_inject_only(true),
+        ..Default::default()
+    };
+
+    // 1. Non-zero-inject slot (`official_full`) is untouched when `zero_inject_only = true`.
+    let mut ctx_official = SlotContext::new(TargetChannel::CcNativeCrag, "slot-official");
+    ctx_official.account_id = CompactString::const_new("acct-B");
+    ctx_official.persona_preset = Some(CompactString::const_new("official_full"));
+    ctx_official.slot_switched = true;
+    assert!(!cfg.should_replace_thinking_signatures(&ctx_official));
+
+    // 2. Zero-inject slot (`persona_preset = "zero"`), normal unswitched turn:
+    //    - signature owned by `acct-B` stays 100% genuine;
+    //    - unowned signature (`None`) on unswitched turn also stays untouched on Pass 0;
+    //    - signature explicitly owned by `acct-A` (`!= acct-B`) IS proactively replaced;
+    //    - signature tagged `__foreign__` in the global registry IS proactively replaced.
+    let foreign_tagged_sig = "Unowned_Rejected_Once_Sig_CompatTest_001";
+    gateway_proto::wire::anthropic::record_foreign_anthropic_signature_if_unknown(
+        foreign_tagged_sig,
+    );
+
+    let mut ctx_zero_normal = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero-b");
+    ctx_zero_normal.account_id = CompactString::const_new("acct-B");
+    ctx_zero_normal.persona_preset = Some(CompactString::const_new("zero"));
+
+    let mk_asst = |turn: u32, block: FlatBlock| FlatItem {
+        block,
+        readonly_protected: true,
+        ..FlatItem::assistant_text(turn, "")
+    };
+
+    let mk_req = || {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items = vec![
+            FlatItem::user_text(0, "t1"),
+            mk_asst(
+                1,
+                FlatBlock::Thinking {
+                    text: Some("acct-A old thought".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        Some(CompactString::const_new("acct-A")),
+                        "GENUINE_SIG_ACCT_A",
+                    )),
+                    sealed: None,
+                },
+            ),
+            mk_asst(
+                1,
+                FlatBlock::Text {
+                    text: "a1".into(),
+                    phase: None,
+                    signature: None,
+                },
+            ),
+            FlatItem::user_text(2, "t2"),
+            mk_asst(
+                3,
+                FlatBlock::Thinking {
+                    text: Some("acct-B own thought".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        Some(CompactString::const_new("acct-B")),
+                        "GENUINE_SIG_ACCT_B",
+                    )),
+                    sealed: None,
+                },
+            ),
+            mk_asst(
+                3,
+                FlatBlock::Thinking {
+                    text: Some("unrecorded post-restart thought".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        None,
+                        "UNRECORDED_POST_RESTART_SIG",
+                    )),
+                    sealed: None,
+                },
+            ),
+            mk_asst(
+                3,
+                FlatBlock::Thinking {
+                    text: Some("previously 400-tagged foreign thought".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        None,
+                        foreign_tagged_sig,
+                    )),
+                    sealed: None,
+                },
+            ),
+            mk_asst(
+                3,
+                FlatBlock::Text {
+                    text: "a2".into(),
+                    phase: None,
+                    signature: None,
+                },
+            ),
+            FlatItem::user_text(4, "t3"),
+        ];
+        req.after_parse();
+        req
+    };
+
+    let mut draft_normal = AttemptDraft::from_shared(Arc::new(mk_req()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_normal, &ctx_zero_normal, &cfg)
+        .unwrap();
+    let sigs_normal: Vec<String> = draft_normal
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sigs_normal.len(), 4);
+    assert!(
+        pool_sigs.contains(&sigs_normal[0]),
+        "known foreign-account signature must be proactively replaced"
+    );
+    assert_eq!(
+        sigs_normal[1], "GENUINE_SIG_ACCT_B",
+        "target account's own genuine signature must never be modified"
+    );
+    assert_eq!(
+        sigs_normal[2], "UNRECORDED_POST_RESTART_SIG",
+        "unrecorded signature on unswitched turn must stay untouched on Pass 0"
+    );
+    assert!(
+        pool_sigs.contains(&sigs_normal[3]),
+        "previously 400-rejected foreign signature must be proactively replaced"
+    );
+
+    // 3. Post-switch purified follow-up (`session_purified = true` on `acct-B`):
+    //    unrecorded pre-switch signatures ARE replaced, while `acct-B`'s own Turn 3 signature
+    //    still remains 100% genuine untouched!
+    let mut ctx_zero_purified = ctx_zero_normal.clone();
+    ctx_zero_purified.session_purified = true;
+    let mut draft_purified = AttemptDraft::from_shared(Arc::new(mk_req()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_purified, &ctx_zero_purified, &cfg)
+        .unwrap();
+    let sigs_purified: Vec<String> = draft_purified
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sigs_purified.len(), 4);
+    assert!(pool_sigs.contains(&sigs_purified[0]));
+    assert_eq!(sigs_purified[1], "GENUINE_SIG_ACCT_B");
+    assert!(pool_sigs.contains(&sigs_purified[2]));
+    assert!(pool_sigs.contains(&sigs_purified[3]));
+}

@@ -257,7 +257,7 @@ function PipelineStrip({
       label: '400 自动回填',
       tone: ruleTone(
         refusal.data
-          ? refusal.data.risk_audit?.auto_backfill_enabled !== false
+          ? refusal.data.risk_audit?.auto_backfill_enabled === true
           : undefined,
         refusal.isError
       ),

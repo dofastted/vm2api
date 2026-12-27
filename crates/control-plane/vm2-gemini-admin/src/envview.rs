@@ -83,6 +83,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_env_with_remediation_reason_pref_never_falls_back_to_manual_off() {
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        opts.slot_pref = Some(json!({
+            "schedulable": false,
+            "remediation_reason": "account_banned"
+        }));
+        let env = json!({"id":"env-ban", "auth_state":"disabled", "proxy_id":null});
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(view["schedulable"], false);
+        assert_eq!(view["unschedulable_reason"], "permanent_ban");
+        assert_eq!(view["google_account_status"], "banned");
+        assert_eq!(view["recommended_action"], "replace_banned");
+
+        opts.slot_pref = Some(json!({
+            "schedulable": false,
+            "remediation_reason": "location_unsupported"
+        }));
+        let env_loc = json!({"id":"env-loc", "auth_state":"authorized", "proxy_id":"px-1"});
+        let view_loc = environment_view(&env_loc, &opts).unwrap();
+        assert_eq!(view_loc["unschedulable_reason"], "location_unsupported");
+        assert_eq!(view_loc["google_account_status"], "location_unsupported");
+        assert_eq!(view_loc["recommended_action"], "rebind_proxy");
+    }
+
+    #[test]
     fn lifetime_usage_prefers_current_lifecycle_then_archive_then_retained_logs() {
         let env = json!({"id": "env-01", "proxy_id": "proxy-01", "auth_state": "authorized"});
         let archive = [
@@ -1372,7 +1397,10 @@ fn resolve_unschedulable_reason(
         push_reason_list(value.get(key), &mut candidates);
     }
 
-    // 4. Auth state and proxy readiness.
+    // 4. Auth state, persisted remediation lock reason, and proxy readiness.
+    if let Some(pref) = o.slot_pref.as_ref() {
+        push_reason_list(f(pref, "remediation_reason"), &mut candidates);
+    }
     if auth_state == "reauth_required" {
         candidates.push("reauth_required".to_owned());
     }
@@ -1791,6 +1819,8 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                 "account_ineligible" => "account_ineligible",
                 "verification_required" => "verification_required",
                 "reauth_required" => "reauth_required",
+                "location_unsupported" => "location_unsupported",
+                "client_unsupported" => "client_unsupported",
                 _ => raw_google_status,
             },
             _ => raw_google_status,

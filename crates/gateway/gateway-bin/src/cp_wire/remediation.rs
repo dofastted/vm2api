@@ -25,7 +25,7 @@ use vm2_panel::handlers::remediation::RemediationRecoveryHook;
 use vm2_panel::notify::NotifyService;
 use vm2_store::Store as Vm2Store;
 use vm2_store::repos::remediation::{
-    NewRemediationAction, RemediationActionRow, classify_severity,
+    NewRemediationAction, PoolWatermark, RemediationActionRow, classify_severity,
 };
 
 pub const AFO_WEBHOOK_SETTING_KEY: &str = "afo_remediation_webhook";
@@ -466,6 +466,9 @@ pub struct RemediationRuntime {
     pub on_resync: ResyncCallback,
     pub public_base_url: String,
     pub http: reqwest::Client,
+    pub slots: std::sync::OnceLock<Arc<crate::cp_wire::slots::SlotPlane>>,
+    pub usage: std::sync::OnceLock<Arc<crate::cp_wire::usage::Usage>>,
+    pub p6r: std::sync::OnceLock<Arc<crate::cp_wire::p6r::P6Runtime>>,
 }
 
 impl RemediationRuntime {
@@ -492,7 +495,182 @@ impl RemediationRuntime {
             on_resync,
             public_base_url: public_base_url.unwrap_or_default(),
             http,
+            slots: std::sync::OnceLock::new(),
+            usage: std::sync::OnceLock::new(),
+            p6r: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn attach_vm_planes(
+        &self,
+        slots: Arc<crate::cp_wire::slots::SlotPlane>,
+        usage: Arc<crate::cp_wire::usage::Usage>,
+        p6r: Arc<crate::cp_wire::p6r::P6Runtime>,
+    ) {
+        let _ = self.slots.set(slots);
+        let _ = self.usage.set(usage);
+        let _ = self.p6r.set(p6r);
+    }
+
+    /// Read current `unschedulable.reason` from disk `vms/<vm_id>/vm.json`, if any.
+    fn read_disk_vm_unschedulable(&self, vm_id: &str) -> (bool, Option<String>) {
+        let Some(slots) = self.slots.get() else {
+            return (false, None);
+        };
+        let Some(mut rec) = slots.vm_store.read(vm_id).ok().flatten() else {
+            return (false, None);
+        };
+        vm2_slot::schedule_state::migrate_schedule_record(&mut rec);
+        let sched_off = rec
+            .get("schedule_off")
+            .and_then(vm2_slot::jscompat_local::json::JsValue::as_bool)
+            .unwrap_or(false);
+        let reason = rec
+            .get("unschedulable")
+            .and_then(|u| u.get("reason"))
+            .and_then(vm2_slot::jscompat_local::json::JsValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        (sched_off, reason)
+    }
+
+    /// Clear credential/remediation `unschedulable` markers on disk `vms/<vm_id>/vm.json`
+    /// without overriding an explicit operator `schedule_off: true`.
+    async fn clear_disk_vm_unschedulable(&self, vm_id: &str, force_unban: bool) -> bool {
+        use vm2_slot::jscompat_local::json::JsValue;
+        let Some(slots) = self.slots.get() else {
+            return false;
+        };
+        let now = vm2_jscompat::time::now_millis() as i64;
+        slots
+            .lifecycle
+            .patch_record(vm_id, move |vm| {
+                vm2_slot::schedule_state::migrate_schedule_record(vm);
+                let mut mutated = false;
+                if force_unban {
+                    let quarantined = vm
+                        .get("lifecycle")
+                        .and_then(|l| l.get("state"))
+                        .and_then(JsValue::as_str)
+                        == Some("quarantined");
+                    if quarantined {
+                        vm.remove("lifecycle");
+                        mutated = true;
+                    }
+                    if vm.get("auto_stop").is_some_and(JsValue::truthy) {
+                        vm.remove("auto_stop");
+                        mutated = true;
+                    }
+                }
+                if vm.get("refresh_error").is_some_and(JsValue::truthy) {
+                    vm.remove("refresh_error");
+                    mutated = true;
+                }
+                if let Some(JsValue::Object(claude)) = vm.get_mut("claude") {
+                    if claude.get("refresh_error").is_some_and(JsValue::truthy) {
+                        claude.remove("refresh_error");
+                        mutated = true;
+                    }
+                }
+                if vm.get("unschedulable").is_some_and(JsValue::truthy)
+                    && vm2_slot::schedule_state::apply_clear_unschedulable(
+                        vm,
+                        "recover_ok",
+                        now,
+                    )
+                    .is_ok()
+                {
+                    mutated = true;
+                }
+                if mutated {
+                    vm2_slot::vm_file::Patch::Mutated
+                } else {
+                    vm2_slot::vm_file::Patch::Skip
+                }
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Restore an `unschedulable` lock on disk `vms/<vm_id>/vm.json` when a live recheck fails.
+    async fn restore_disk_vm_unschedulable(&self, vm_id: &str, reason: &str) {
+        let Some(slots) = self.slots.get() else {
+            return;
+        };
+        let reason_owned = reason.to_owned();
+        let now = vm2_jscompat::time::now_millis() as i64;
+        let _ = slots
+            .lifecycle
+            .patch_record(vm_id, move |vm| {
+                vm2_slot::schedule_state::migrate_schedule_record(vm);
+                if vm2_slot::schedule_state::apply_unschedulable(vm, &reason_owned, None, now)
+                    .is_ok()
+                {
+                    vm2_slot::vm_file::Patch::Mutated
+                } else {
+                    vm2_slot::vm_file::Patch::Skip
+                }
+            })
+            .await;
+    }
+
+    /// Execute a live credential/quota probe on a Claude or Codex VM before allowing `trigger_recheck`
+    /// recovery to succeed. Returns `Err((StatusCode::CONFLICT, ...))` if the account is still broken.
+    async fn verify_vm_probe_before_unlock(
+        &self,
+        vm_id: &str,
+        is_codex: bool,
+    ) -> Result<bool, (StatusCode, &'static str, String)> {
+        let Some(usage) = self.usage.get() else {
+            return Ok(false);
+        };
+        let err_code = if is_codex {
+            "codex_recheck_failed"
+        } else {
+            "claude_recheck_failed"
+        };
+        let res = usage.probe_one(vm_id, true, true).await;
+        if let Some(st) = res.get("status").and_then(Value::as_u64) {
+            if st == 429 {
+                // Rate-limited on `/usage`; defer final verdict to inference test-chat if available.
+                return Ok(true);
+            }
+            if st >= 400 {
+                let msg = res
+                    .pointer("/body/error/message")
+                    .or_else(|| res.pointer("/error/message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("live credential probe failed");
+                return Err((
+                    StatusCode::CONFLICT,
+                    err_code,
+                    format!("Recheck probe did not pass (status={st}): {msg}"),
+                ));
+            }
+        }
+        let body_or_top = res.get("body").unwrap_or(&res);
+        if body_or_top.get("ok") == Some(&Value::Bool(false))
+            || body_or_top.pointer("/data/ok") == Some(&Value::Bool(false))
+        {
+            let sub_code = body_or_top
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sub_code == "usage_rate_limited" {
+                return Ok(true);
+            }
+            let msg = body_or_top
+                .pointer("/error/message")
+                .or_else(|| body_or_top.pointer("/data/error"))
+                .and_then(Value::as_str)
+                .unwrap_or("live credential probe reported failure");
+            return Err((
+                StatusCode::CONFLICT,
+                err_code,
+                format!("Recheck probe did not pass: {msg}"),
+            ));
+        }
+        Ok(false)
     }
 
     async fn read_webhook_config(&self) -> AfoWebhookConfig {
@@ -740,8 +918,28 @@ impl RemediationRuntime {
                         .get("auth_state")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let current_sched =
-                        self.gemini_plane.prefs.resolved(&cand.node_id)["schedulable"] != false;
+                    let resolved_pref = self.gemini_plane.prefs.resolved(&cand.node_id);
+                    let current_sched = resolved_pref["schedulable"] != false;
+                    let current_rem_reason = resolved_pref
+                        .get("remediation_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+
+                    // Backfill `remediation_reason` onto already-paused Gemini environments so
+                    // `envview` and `gemini_envs` never misreport a banned/verify/reauth slot as `manual_off`.
+                    if !current_sched && current_rem_reason != cand.code {
+                        let _ = self.gemini_plane.prefs.patch(
+                            &cand.node_id,
+                            &Map::from_iter([
+                                ("schedulable".to_owned(), Value::Bool(false)),
+                                (
+                                    "remediation_reason".to_owned(),
+                                    Value::String(cand.code.clone()),
+                                ),
+                            ]),
+                        );
+                        mutated_topology = true;
+                    }
 
                     let needs_action = if sev == "A" {
                         current_auth != "disabled" || current_sched
@@ -775,7 +973,13 @@ impl RemediationRuntime {
                     if current_sched {
                         let _ = self.gemini_plane.prefs.patch(
                             &cand.node_id,
-                            &Map::from_iter([("schedulable".to_owned(), Value::Bool(false))]),
+                            &Map::from_iter([
+                                ("schedulable".to_owned(), Value::Bool(false)),
+                                (
+                                    "remediation_reason".to_owned(),
+                                    Value::String(cand.code.clone()),
+                                ),
+                            ]),
                         );
                         actions_taken.push("schedulable=0".into());
                         mutated_topology = true;
@@ -1023,6 +1227,182 @@ impl RemediationRuntime {
 
         if mutated_topology {
             (self.on_resync)("account_remediation");
+        }
+
+        // 2c. Reconcile out-of-band recoveries (e.g. credential re-import, Gemini panel recover,
+        //     or background `check_models` auto-heal) so `account_remediation_actions` never stays
+        //     stale-open and AFO receives `account.recovered`.
+        if let Ok(open_rows) = self.store.remediation().list_all_open_actions().await {
+            if !open_rows.is_empty() {
+                if let Ok(terminal_keys) =
+                    self.store.remediation().list_terminal_health_keys().await
+                {
+                    let gemini_list = self.gemini_plane.host.call("list", json!({})).await.ok();
+                    let gemini_envs = gemini_list
+                        .as_ref()
+                        .and_then(|v| v.get("environments"))
+                        .and_then(Value::as_array);
+                    let gemini_watermark = gemini_envs
+                        .map(|arr| self.gemini_pool_watermark(arr))
+                        .unwrap_or((0, 0));
+
+                    for open in open_rows {
+                        if terminal_keys.contains(&(open.node_type.clone(), open.node_id.clone())) {
+                            continue;
+                        }
+                        let mut recovered_vm_id: Option<String> = None;
+                        let is_healthy_now = match open.node_type.as_str() {
+                            "gemini_env" => {
+                                let Some(arr) = gemini_envs else {
+                                    // Host temporarily unreachable: never false-recover.
+                                    continue;
+                                };
+                                let Some(ev) = arr.iter().find(|e| {
+                                    e.get("id").and_then(Value::as_str)
+                                        == Some(open.node_id.as_str())
+                                }) else {
+                                    continue;
+                                };
+                                let auth_ok = ev.get("auth_state").and_then(Value::as_str)
+                                    == Some("authorized");
+                                let pref = self.gemini_plane.prefs.resolved(&open.node_id);
+                                let sched_ok = pref["schedulable"] != false;
+                                let onboarding_failed = ev
+                                    .pointer("/onboarding/state")
+                                    .and_then(Value::as_str)
+                                    == Some("failed");
+                                auth_ok && sched_ok && !onboarding_failed
+                            }
+                            "codex_vm" => {
+                                recovered_vm_id = Some(open.node_id.clone());
+                                let db_ok = self
+                                    .store
+                                    .remediation()
+                                    .codex_vm_live_schedulable(&open.node_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(false);
+                                let (sched_off, disk_unsched) =
+                                    self.read_disk_vm_unschedulable(&open.node_id);
+                                db_ok && !sched_off && disk_unsched.is_none()
+                            }
+                            "account" | "claude_vm" => {
+                                let Some((acc_id, vm_id_opt, db_ok)) = self
+                                    .store
+                                    .remediation()
+                                    .claude_account_live_schedulable(&open.node_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                else {
+                                    continue;
+                                };
+                                if terminal_keys.contains(&("account".to_owned(), acc_id.clone())) {
+                                    continue;
+                                }
+                                if let Some(ref vid) = vm_id_opt {
+                                    if !vid.is_empty()
+                                        && (terminal_keys
+                                            .contains(&("claude_vm".to_owned(), vid.clone()))
+                                            || terminal_keys
+                                                .contains(&("account".to_owned(), vid.clone())))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                recovered_vm_id = vm_id_opt.filter(|s| !s.is_empty());
+                                let disk_ok = match recovered_vm_id.as_deref() {
+                                    Some(vid) => {
+                                        let (sched_off, disk_unsched) =
+                                            self.read_disk_vm_unschedulable(vid);
+                                        !sched_off && disk_unsched.is_none()
+                                    }
+                                    None => true,
+                                };
+                                db_ok && disk_ok
+                            }
+                            _ => false,
+                        };
+
+                        if !is_healthy_now {
+                            continue;
+                        }
+                        if !self
+                            .store
+                            .remediation()
+                            .resolve_action_by_id(open.id)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        if open.node_type == "gemini_env" {
+                            let _ = self.gemini_plane.prefs.patch(
+                                &open.node_id,
+                                &Map::from_iter([(
+                                    "remediation_reason".to_owned(),
+                                    Value::Null,
+                                )]),
+                            );
+                        }
+                        let (pool_active, pool_total) = match open.node_type.as_str() {
+                            "gemini_env" => gemini_watermark,
+                            "codex_vm" => {
+                                let wm = self
+                                    .store
+                                    .remediation()
+                                    .codex_pool_watermark(&open.pool)
+                                    .await
+                                    .unwrap_or(PoolWatermark {
+                                        active: 0,
+                                        total: 0,
+                                    });
+                                (wm.active, wm.total)
+                            }
+                            _ => {
+                                let wm = self
+                                    .store
+                                    .remediation()
+                                    .claude_pool_watermark(&open.pool)
+                                    .await
+                                    .unwrap_or(PoolWatermark {
+                                        active: 0,
+                                        total: 0,
+                                    });
+                                (wm.active, wm.total)
+                            }
+                        };
+                        let ts = now_unix_secs();
+                        let event_id =
+                            format!("rec_auto_{}_{}_{}", open.platform, open.id, ts);
+                        let actions = vec!["auto_reconciled_healthy".to_owned()];
+                        let payload = build_recovered_event_payload(
+                            &event_id,
+                            &open.platform,
+                            &open.pool,
+                            &open.node_type,
+                            &open.node_id,
+                            recovered_vm_id.as_deref(),
+                            open.supplier_id.as_deref(),
+                            open.supplier_name.as_deref(),
+                            "auto_reconciled_recovery",
+                            &actions,
+                            pool_active,
+                            pool_total,
+                            1,
+                            0,
+                            false,
+                            ts,
+                        );
+                        let _ = self
+                            .store
+                            .remediation()
+                            .enqueue_outbox(&event_id, "account.recovered", &payload)
+                            .await;
+                    }
+                }
+            }
         }
 
         // 3. Dispatch Telegram notifications if enabled.
@@ -1448,10 +1828,13 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // 4. Only now restore schedulable flag and resolve open remediation actions.
+            // 4. Only now restore schedulable flag (clearing `remediation_reason`) and resolve open remediation actions.
             let _ = self.gemini_plane.prefs.patch(
                 node_id,
-                &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
+                &Map::from_iter([
+                    ("schedulable".to_owned(), Value::Bool(true)),
+                    ("remediation_reason".to_owned(), Value::Null),
+                ]),
             );
             resolved_actions = self
                 .store
@@ -1488,6 +1871,14 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_total = total;
         } else if is_codex {
             // Codex VM recovery (`codex_vm:<vm_id>`).
+            let (_, prev_disk_unsched) = self.read_disk_vm_unschedulable(&canonical_node_id);
+            let mut defer_test_chat = false;
+            if trigger_recheck {
+                defer_test_chat = self
+                    .verify_vm_probe_before_unlock(&canonical_node_id, true)
+                    .await?;
+            }
+
             let committed = self
                 .store
                 .remediation()
@@ -1496,6 +1887,9 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
             reenabled = *committed.value();
             committed.publish(self.store.cache().as_ref());
+            let _ = self
+                .clear_disk_vm_unschedulable(&canonical_node_id, force_unban)
+                .await;
 
             cleared_health = self
                 .store
@@ -1519,13 +1913,83 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 model_scope: None,
             });
 
+            let needs_inference_verify = trigger_recheck
+                && (defer_test_chat
+                    || open_actions.iter().any(|a| {
+                        matches!(
+                            a.reason_code.as_str(),
+                            "verify_account"
+                                | "location_unsupported"
+                                | "client_unsupported"
+                                | "account_ineligible"
+                        )
+                    }));
+            if needs_inference_verify {
+                (self.on_resync)("remediation_recheck");
+                if let Some(tc) = self.p6r.get().and_then(|p| p.test_chat.get()) {
+                    let chat = tc
+                        .panel_test_chat(
+                            &canonical_node_id,
+                            &json!({ "max_tokens": 16, "timeout_ms": 20000 }),
+                        )
+                        .await;
+                    let chat_ok = chat.get("ok") == Some(&Value::Bool(true))
+                        || chat.get("status").and_then(Value::as_u64) == Some(429);
+                    if !chat_ok {
+                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A")
+                        {
+                            "A"
+                        } else {
+                            "B"
+                        };
+                        if let Ok(rb) = self
+                            .store
+                            .remediation()
+                            .apply_codex_vm_remediation(&canonical_node_id, rollback_sev)
+                            .await
+                        {
+                            if *rb.value() {
+                                rb.publish(self.store.cache().as_ref());
+                            }
+                        }
+                        if let Some(prev) = prev_disk_unsched.as_deref() {
+                            self.restore_disk_vm_unschedulable(&canonical_node_id, prev)
+                                .await;
+                        }
+                        (self.on_resync)("remediation_recheck_rollback");
+                        let msg = chat
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("live test-chat failed");
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "codex_recheck_failed",
+                            format!("Codex recheck did not pass: {msg}"),
+                        ));
+                    }
+                }
+            }
+
             resolved_actions = self
                 .store
                 .remediation()
                 .resolve_open_for_node("codex_vm", &canonical_node_id)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            actions_taken = vec!["status=running".into(), "schedulable=1".into()];
+            actions_taken = if trigger_recheck {
+                vec![
+                    "status=running".into(),
+                    "schedulable=1".into(),
+                    "vm_disk_unschedulable_cleared".into(),
+                    "recheck_passed".into(),
+                ]
+            } else {
+                vec![
+                    "status=running".into(),
+                    "schedulable=1".into(),
+                    "vm_disk_unschedulable_cleared".into(),
+                ]
+            };
 
             let wm = self
                 .store
@@ -1540,6 +2004,24 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_total = wm.total;
         } else {
             // Claude dual-key recovery (`account_id` + optional `vm_id`).
+            let target_vm_id = resolved_vm_id
+                .clone()
+                .or_else(|| {
+                    self.slots
+                        .get()
+                        .and_then(|s| s.vm_store.read(&canonical_node_id).ok().flatten())
+                        .map(|_| canonical_node_id.clone())
+                });
+            let prev_disk_unsched = target_vm_id
+                .as_deref()
+                .and_then(|vid| self.read_disk_vm_unschedulable(vid).1);
+            let mut defer_test_chat = false;
+            if trigger_recheck {
+                if let Some(vid) = target_vm_id.as_deref() {
+                    defer_test_chat = self.verify_vm_probe_before_unlock(vid, false).await?;
+                }
+            }
+
             let committed = self
                 .store
                 .remediation()
@@ -1549,6 +2031,9 @@ impl RemediationRecoveryHook for RemediationRuntime {
             let outcome = *committed.value();
             reenabled = outcome.any_changed();
             committed.publish(self.store.cache().as_ref());
+            if let Some(vid) = target_vm_id.as_deref() {
+                let _ = self.clear_disk_vm_unschedulable(vid, force_unban).await;
+            }
 
             // Clear `scheduler_credential_health_states` for all related Claude ids across both node_types.
             for id in &related_claude_ids {
@@ -1586,6 +2071,66 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
+            let needs_inference_verify = trigger_recheck
+                && (defer_test_chat
+                    || open_actions.iter().any(|a| {
+                        matches!(
+                            a.reason_code.as_str(),
+                            "verify_account"
+                                | "location_unsupported"
+                                | "client_unsupported"
+                                | "account_ineligible"
+                        )
+                    }));
+            if needs_inference_verify {
+                if let (Some(vid), Some(tc)) = (
+                    target_vm_id.as_deref(),
+                    self.p6r.get().and_then(|p| p.test_chat.get()),
+                ) {
+                    (self.on_resync)("remediation_recheck");
+                    let chat = tc
+                        .panel_test_chat(vid, &json!({ "max_tokens": 16, "timeout_ms": 20000 }))
+                        .await;
+                    let chat_ok = chat.get("ok") == Some(&Value::Bool(true))
+                        || chat.get("status").and_then(Value::as_u64) == Some(429);
+                    if !chat_ok {
+                        let rollback_sev = if open_actions.iter().any(|a| a.severity_class == "A")
+                        {
+                            "A"
+                        } else {
+                            "B"
+                        };
+                        if let Ok(rb) = self
+                            .store
+                            .remediation()
+                            .apply_claude_account_remediation(
+                                &canonical_node_id,
+                                Some(vid),
+                                rollback_sev,
+                            )
+                            .await
+                        {
+                            if rb.value().any_changed() {
+                                rb.publish(self.store.cache().as_ref());
+                            }
+                        }
+                        if let Some(prev) = prev_disk_unsched.as_deref() {
+                            self.restore_disk_vm_unschedulable(vid, prev).await;
+                        }
+                        (self.on_resync)("remediation_recheck_rollback");
+                        let msg = chat
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("live test-chat failed");
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "claude_recheck_failed",
+                            format!("Claude recheck did not pass: {msg}"),
+                        ));
+                    }
+                }
+            }
+
             // Resolve open actions for all related Claude ids.
             let mut total_resolved: u64 = 0;
             for id in &related_claude_ids {
@@ -1602,13 +2147,25 @@ impl RemediationRecoveryHook for RemediationRuntime {
             }
             resolved_actions = total_resolved;
             actions_taken = if outcome.vm_changed {
-                vec![
+                let mut v = vec![
                     "status=active".into(),
                     "schedulable=1".into(),
                     "vm_schedulable=1".into(),
-                ]
+                    "vm_disk_unschedulable_cleared".into(),
+                ];
+                if trigger_recheck {
+                    v.push("recheck_passed".into());
+                }
+                v
             } else {
-                vec!["status=active".into(), "schedulable=1".into()]
+                let mut v = vec!["status=active".into(), "schedulable=1".into()];
+                if target_vm_id.is_some() {
+                    v.push("vm_disk_unschedulable_cleared".into());
+                }
+                if trigger_recheck {
+                    v.push("recheck_passed".into());
+                }
+                v
             };
 
             let wm = self

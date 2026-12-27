@@ -283,13 +283,12 @@ impl PendingAttemptFailure {
         let is_perm_ban = crate::quota_headers::is_permanent_ban_text(&combined)
             || deactivated_ws
             || unauthorized_detail;
-        let wording_only_ban = is_perm_ban
-            && !unauthorized_detail
-            && crate::quota_headers::is_wording_only_ban_text(&combined);
+        let wording_only_ban = unauthorized_detail
+            || (is_perm_ban && crate::quota_headers::is_wording_only_ban_text(&combined));
         let upstream_reason = crate::quota_headers::extract_structured_upstream_reason(&combined);
         let html_or_edge_403 =
             canonical.status == 403 && crate::quota_headers::is_proxy_edge_403(&combined);
-        let action_url = crate::quota_headers::extract_google_action_url(&canonical.message);
+        let action_url = crate::quota_headers::extract_action_url(&canonical.message);
         // Keep these in step with `classify_upstream_http_response`, which sorts the same upstream
         // failures when they arrive as a plain HTTP error instead of a pre-first-frame SSE error.
         let lower_msg = canonical.message.to_ascii_lowercase();
@@ -1802,10 +1801,12 @@ pub(super) fn pending_from_pre_commit_sse_error(
     } else {
         sse_err.error_class
     };
+    let unauthorized_detail =
+        crate::quota_headers::is_openai_unauthorized_detail(&sse_err.message);
     let wording_only_ban = error_class == ErrorClass::PermanentBan
-        && !crate::quota_headers::is_openai_unauthorized_detail(&sse_err.message)
-        && crate::quota_headers::is_wording_only_ban_text(&combined);
+        && (unauthorized_detail || crate::quota_headers::is_wording_only_ban_text(&combined));
     let upstream_reason = crate::quota_headers::extract_structured_upstream_reason(&combined);
+    let action_url = crate::quota_headers::extract_action_url(&sse_err.message);
     let auth_dead = matches!(
         error_class,
         ErrorClass::AuthError | ErrorClass::PermanentBan
@@ -1848,7 +1849,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
             ),
         wording_only_ban,
         upstream_reason,
-        action_url: None,
+        action_url,
         html_or_edge_403: false,
         quota_exhausted_confirmed: single_model_capacity.then_some(false),
         auth_dead,

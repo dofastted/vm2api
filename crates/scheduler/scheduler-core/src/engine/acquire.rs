@@ -224,6 +224,13 @@ impl SchedulerEngine {
                     && snap.get_node(key).is_some_and(|node| {
                         pool.members.iter().any(|member| {
                             member.node_key == *key
+                                && snap
+                                    .excluded_from_virtual_by_exclusive_pool(
+                                        &pool.id,
+                                        &node.node_key,
+                                        req,
+                                    )
+                                    .is_none()
                                 && admission::request_matches_static_node(pool, member, node, req)
                         })
                     })
@@ -1025,7 +1032,13 @@ impl SchedulerEngine {
             let has_other_member = cur_pool.members.iter().any(|m| {
                 m.node_key != holder_node_key
                     && snap.get_node(&m.node_key).is_some_and(|node| {
-                        admission::request_matches_static_node(cur_pool, m, node, req)
+                        snap.excluded_from_virtual_by_exclusive_pool(
+                            &cur_pool.id,
+                            &node.node_key,
+                            req,
+                        )
+                        .is_none()
+                            && admission::request_matches_static_node(cur_pool, m, node, req)
                     })
             });
             if has_other_member {
@@ -2253,6 +2266,65 @@ impl SchedulerEngine {
                                         explain.note(AffinityWhy::SessionSpillBusy, &cand.node_key);
                                     }
                                     SessionOverflowPolicy::WaitThenSpill => {
+                                        // Reuse an already-assigned healthy stand-in node immediately
+                                        // instead of blocking on the busy pinned home slot for `wait_ms`.
+                                        if let Some(stand_cand) = stick
+                                            .stand_in_node
+                                            .as_ref()
+                                            .filter(|sn| **sn != cand.node_key)
+                                            .and_then(|sn| {
+                                                admitted.iter().find(|c| c.node_key == *sn)
+                                            })
+                                        {
+                                            if let Some(slot) = self
+                                                .try_reserve_candidate(
+                                                    probe_budget,
+                                                    &mut explain,
+                                                    snap,
+                                                    cur_pool,
+                                                    stand_cand,
+                                                    req,
+                                                    &s_key,
+                                                    true,
+                                                    true,
+                                                    true,
+                                                    dry_run,
+                                                    now,
+                                                )
+                                                .await?
+                                            {
+                                                explain.note(
+                                                    AffinityWhy::SessionSpillBusy,
+                                                    &cand.node_key,
+                                                );
+                                                explain.set_affinity(
+                                                    AffinityWhy::SessionStandInHit,
+                                                    &stand_cand.node_key,
+                                                );
+                                                if !dry_run {
+                                                    tier_rank::compensate_swrr_for_sticky(
+                                                        cur_pool,
+                                                        stand_cand,
+                                                        &admitted,
+                                                        &self.swrr_states,
+                                                    );
+                                                }
+                                                return Ok(self.finalize_reserved_slot(
+                                                    slot,
+                                                    stand_cand.node_cfg,
+                                                    snap,
+                                                    cur_pool,
+                                                    req,
+                                                    true,
+                                                    gate_guard,
+                                                    gate_wait_ms,
+                                                    explain,
+                                                    dry_run,
+                                                    t_total,
+                                                    event_kind,
+                                                ));
+                                            }
+                                        }
                                         if wait_ms > 0 && !dry_run && !probe_budget.spill_waited {
                                             if let Some(slot) = self
                                                 .wait_single_node_queue(

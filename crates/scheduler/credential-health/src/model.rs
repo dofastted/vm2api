@@ -180,9 +180,12 @@ impl ReasonCode {
                 "invalid_grant",
                 "token_revoked",
                 "token_invalidated",
+            ],
+            BanSuspected => &[
+                "ban_suspected",
+                "node_cooldown:ban_suspected",
                 "unauthorized_detail",
             ],
-            BanSuspected => &["ban_suspected", "node_cooldown:ban_suspected"],
             AccountBanned => &[
                 "permanent_ban",
                 "account_banned",

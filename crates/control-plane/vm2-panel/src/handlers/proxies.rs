@@ -1204,7 +1204,8 @@ async fn update(
         }
     }
     let vms = facts_vms(&c.deps).await;
-    let touches_endpoint = patch.contains_key("host") || patch.contains_key("port");
+    let touches_endpoint =
+        patch.contains_key("host") || patch.contains_key("port") || patch.contains_key("username");
     let pools = if touches_endpoint {
         c.deps
             .store

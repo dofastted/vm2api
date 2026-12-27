@@ -5,20 +5,26 @@
 //! (probe mode, adding a node) the key is accepted and reported so the operator can pin it.
 //! Keepalive 10 s × 6, ready timeout 20 s, auth through [`AuthPlan`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use russh::client::{self, AuthResult, DisconnectReason, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelOpenFailure};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 use crate::error::{ClusterError, ClusterResult, SshError};
 use crate::ssh::auth::{AuthMethod, AuthPlan, Credentials};
-use crate::ssh::backoff::{KEEPALIVE_COUNT_MAX, KEEPALIVE_INTERVAL_MS, READY_TIMEOUT_MS};
+use crate::ssh::backoff::{
+    CHANNEL_OPEN_TIMEOUT_MS, DISCONNECT_GRACE_MS, KEEPALIVE_COUNT_MAX, KEEPALIVE_INTERVAL_MS,
+    READY_TIMEOUT_MS,
+};
 use crate::ssh::hostkey::{host_key_algorithm, host_key_digest};
 use crate::ssh::session::{BoxFut, BoxIo, ExecChannel, SshSession};
 use crate::ssh::sftp::{Sftp, SftpClient};
@@ -107,12 +113,158 @@ impl client::Handler for Verifier {
 
 static CONN_IDS: AtomicU64 = AtomicU64::new(1);
 
+/// Transport wrapper that lets [`RusshSession::close`] or a channel-open timeout tear down the
+/// underlying TCP / jump stream deterministically even when russh's internal session loop is
+/// wedged (for example during an unanswered rekey or stalled channel table).
+struct KillableIo<S> {
+    inner: S,
+    kill_rx: watch::Receiver<bool>,
+    read_kill: Pin<Box<dyn Future<Output = ()> + Send>>,
+    write_kill: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+async fn wait_killed(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn killed_io_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ssh session closed")
+}
+
+impl<S> KillableIo<S> {
+    fn new(inner: S, kill_rx: watch::Receiver<bool>) -> Self {
+        let read_kill = Box::pin(wait_killed(kill_rx.clone()));
+        let write_kill = Box::pin(wait_killed(kill_rx.clone()));
+        Self {
+            inner,
+            kill_rx,
+            read_kill,
+            write_kill,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for KillableIo<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if *this.kill_rx.borrow() {
+            return Poll::Ready(Err(killed_io_error()));
+        }
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(r) => Poll::Ready(r),
+            Poll::Pending => {
+                if this.read_kill.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(killed_io_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for KillableIo<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if *this.kill_rx.borrow() {
+            return Poll::Ready(Err(killed_io_error()));
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(r) => Poll::Ready(r),
+            Poll::Pending => {
+                if this.write_kill.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(killed_io_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if *this.kill_rx.borrow() {
+            return Poll::Ready(Err(killed_io_error()));
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(r) => Poll::Ready(r),
+            Poll::Pending => {
+                if this.write_kill.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(killed_io_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if *this.kill_rx.borrow() {
+            return Poll::Ready(Err(killed_io_error()));
+        }
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(r) => Poll::Ready(r),
+            Poll::Pending => {
+                if this.write_kill.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(killed_io_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
 /// One live russh connection.
 pub struct RusshSession {
-    handle: Handle<Verifier>,
+    handle: Arc<Handle<Verifier>>,
     id: u64,
+    closed_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
+    kill_tx: watch::Sender<bool>,
     sftp: tokio::sync::Mutex<Option<Arc<SftpClient>>>,
+}
+
+impl RusshSession {
+    fn force_kill(&self) {
+        let _ = self.kill_tx.send(true);
+        let _ = self.closed_tx.send(true);
+    }
+
+    async fn with_open_timeout<T>(
+        &self,
+        op: &'static str,
+        fut: impl Future<Output = Result<T, russh::Error>>,
+    ) -> Result<T, SshError> {
+        match tokio::time::timeout(Duration::from_millis(CHANNEL_OPEN_TIMEOUT_MS), fut).await {
+            Ok(res) => res.map_err(open_error),
+            Err(_) => {
+                tracing::warn!(
+                    conn_id = self.id,
+                    op = op,
+                    timeout_ms = CHANNEL_OPEN_TIMEOUT_MS,
+                    "ssh channel open timed out; force-closing wedged session"
+                );
+                self.force_kill();
+                Err(SshError::new(format!(
+                    "{op} timed out after {CHANNEL_OPEN_TIMEOUT_MS}ms"
+                )))
+            }
+        }
+    }
 }
 
 fn connect_failed(msg: impl std::fmt::Display) -> ClusterError {
@@ -145,11 +297,12 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
     let seen = Arc::new(Mutex::new(None));
     let mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (closed_tx, closed_rx) = watch::channel(false);
+    let (kill_tx, kill_rx) = watch::channel(false);
     let handler = Verifier {
         expected: target.expected_sha256.clone(),
         seen: seen.clone(),
         mismatch: mismatch.clone(),
-        closed: closed_tx,
+        closed: closed_tx.clone(),
     };
     let mismatch_err = |seen: &Arc<Mutex<Option<HostKey>>>| {
         let actual = seen
@@ -166,10 +319,17 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
             ),
         )
     };
-    let connected = match target.sock {
-        Some(sock) => client::connect_stream(config, sock, handler).await,
-        None => client::connect(config, (target.host.as_str(), target.port), handler).await,
+    let stream: BoxIo = match target.sock {
+        Some(sock) => sock,
+        None => {
+            let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
+                .await
+                .map_err(connect_failed)?;
+            let _ = tcp.set_nodelay(true);
+            Box::new(tcp)
+        }
     };
+    let connected = client::connect_stream(config, KillableIo::new(stream, kill_rx), handler).await;
     let mut handle = match connected {
         Ok(h) => h,
         Err(e) => {
@@ -239,9 +399,11 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
     });
     Ok((
         Arc::new(RusshSession {
-            handle,
+            handle: Arc::new(handle),
             id: CONN_IDS.fetch_add(1, Ordering::Relaxed),
+            closed_tx,
             closed_rx,
+            kill_tx,
             sftp: tokio::sync::Mutex::new(None),
         }),
         hk,
@@ -367,13 +529,10 @@ impl SshSession for RusshSession {
         let command = command.to_string();
         Box::pin(async move {
             let ch = self
-                .handle
-                .channel_open_session()
-                .await
-                .map_err(open_error)?;
-            ch.exec(true, command.into_bytes())
-                .await
-                .map_err(open_error)?;
+                .with_open_timeout("channel_open_session", self.handle.channel_open_session())
+                .await?;
+            self.with_open_timeout("exec", ch.exec(true, command.into_bytes()))
+                .await?;
             Ok(pump_exec(ch))
         })
     }
@@ -382,10 +541,11 @@ impl SshSession for RusshSession {
         let p = socket_path.to_string();
         Box::pin(async move {
             let ch = self
-                .handle
-                .channel_open_direct_streamlocal(p)
-                .await
-                .map_err(open_error)?;
+                .with_open_timeout(
+                    "channel_open_direct_streamlocal",
+                    self.handle.channel_open_direct_streamlocal(p),
+                )
+                .await?;
             Ok(Box::new(ch.into_stream()) as BoxIo)
         })
     }
@@ -394,10 +554,12 @@ impl SshSession for RusshSession {
         let h = host.to_string();
         Box::pin(async move {
             let ch = self
-                .handle
-                .channel_open_direct_tcpip(h, port as u32, "127.0.0.1", 0)
-                .await
-                .map_err(open_error)?;
+                .with_open_timeout(
+                    "channel_open_direct_tcpip",
+                    self.handle
+                        .channel_open_direct_tcpip(h, port as u32, "127.0.0.1", 0),
+                )
+                .await?;
             Ok(Box::new(ch.into_stream()) as BoxIo)
         })
     }
@@ -409,13 +571,10 @@ impl SshSession for RusshSession {
                 return Ok(s.clone() as Arc<dyn Sftp>);
             }
             let ch = self
-                .handle
-                .channel_open_session()
-                .await
-                .map_err(open_error)?;
-            ch.request_subsystem(true, "sftp")
-                .await
-                .map_err(open_error)?;
+                .with_open_timeout("channel_open_session", self.handle.channel_open_session())
+                .await?;
+            self.with_open_timeout("request_subsystem_sftp", ch.request_subsystem(true, "sftp"))
+                .await?;
             let client = Arc::new(SftpClient::start(Box::new(ch.into_stream())).await?);
             *g = Some(client.clone());
             Ok(client as Arc<dyn Sftp>)
@@ -438,10 +597,21 @@ impl SshSession for RusshSession {
     }
 
     fn close(&self) {
-        let h = &self.handle;
-        let fut = h.disconnect(russh::Disconnect::ByApplication, "", "en");
-        // Fire and forget: `client.end()`.
-        let _ = futures_now(fut);
+        let _ = self.closed_tx.send(true);
+        let h = self.handle.clone();
+        let kill_tx = self.kill_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(DISCONNECT_GRACE_MS),
+                    h.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+                let _ = kill_tx.send(true);
+            });
+        } else {
+            let _ = kill_tx.send(true);
+        }
     }
 
     fn shell(
@@ -452,14 +622,15 @@ impl SshSession for RusshSession {
         Box::pin(async move {
             use crate::ssh::session::{ShellChannel, ShellIn, ShellOut};
             let ch = self
-                .handle
-                .channel_open_session()
-                .await
-                .map_err(open_error)?;
-            ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
-                .await
-                .map_err(open_error)?;
-            ch.request_shell(true).await.map_err(open_error)?;
+                .with_open_timeout("channel_open_session", self.handle.channel_open_session())
+                .await?;
+            self.with_open_timeout(
+                "request_pty",
+                ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[]),
+            )
+            .await?;
+            self.with_open_timeout("request_shell", ch.request_shell(true))
+                .await?;
             let (mut rd, wr) = ch.split();
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<ShellOut>(64);
             let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<ShellIn>(256);
@@ -501,13 +672,59 @@ impl SshSession for RusshSession {
     }
 }
 
-/// Poll a future once (used for `disconnect`, which only queues a message).
-fn futures_now<F: std::future::Future>(f: F) -> Option<F::Output> {
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    let mut f = std::pin::pin!(f);
-    match f.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(v) => Some(v),
-        std::task::Poll::Pending => None,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn killable_io_wakes_blocked_read_and_write_on_kill() {
+        let (a, _peer) = tokio::io::duplex(4);
+        let (kill_tx, kill_rx) = watch::channel(false);
+        let io = KillableIo::new(a, kill_rx);
+        let (mut rd, mut wr) = tokio::io::split(io);
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            rd.read(&mut buf).await
+        });
+        let writer = tokio::spawn(async move {
+            // Fill the 4-byte duplex buffer so write blocks on Pending.
+            wr.write_all(&[1u8; 32]).await
+        });
+
+        tokio::task::yield_now().await;
+        kill_tx.send(true).unwrap();
+
+        let r_err = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("reader woke")
+            .unwrap()
+            .expect_err("read fails once killed");
+        assert_eq!(r_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let w_err = tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer woke")
+            .unwrap()
+            .expect_err("write fails once killed");
+        assert_eq!(w_err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn killable_io_passes_data_until_killed_and_ignores_dropped_sender() {
+        let (a, mut peer) = tokio::io::duplex(64);
+        let (kill_tx, kill_rx) = watch::channel(false);
+        let mut io = KillableIo::new(a, kill_rx);
+        drop(kill_tx);
+
+        peer.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        io.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+
+        io.write_all(b"pong").await.unwrap();
+        let mut back = [0u8; 4];
+        peer.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"pong");
     }
 }

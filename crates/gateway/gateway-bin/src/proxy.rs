@@ -667,6 +667,10 @@ async fn handle_gateway_request(
             return crate::cp_routes::codex_video::handle_codex_video(&state, route, req, inflight)
                 .await;
         }
+        if crate::cp_routes::codex_skydive::is_codex_skydive_path(&path) {
+            return crate::cp_routes::codex_skydive::handle_codex_skydive(&state, req, inflight)
+                .await;
+        }
         if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_realtime_create(
                 &state, req, inflight,

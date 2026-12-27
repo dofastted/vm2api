@@ -67,6 +67,10 @@ pub const DEFAULT_PASSIVE_DETECT_ENABLED: bool = true;
 pub const DEFAULT_RESTRICT_ON_DEGRADED: bool = true;
 pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 pub const DEFAULT_CONCURRENCY: usize = 11;
+pub const DEFAULT_REQUIRE_QUESTION_ON_RECOVERY: bool = false;
+pub const DEFAULT_PASSIVE_WINDOW_SIZE: u32 = 10;
+pub const DEFAULT_PASSIVE_WINDOW_DEGRADED_THRESHOLD: u32 = 3;
+pub const DEFAULT_NORMAL_AUDIO_RECHECK_SEC: u64 = 21_600;
 /// Digits spoken in the built-in digits clip.
 const PROBE_ANSWER: &str = "742";
 /// Sessions with this prefix are graded on the final answer only; the gateway also keeps them out
@@ -78,6 +82,18 @@ pub const RESTRICT_REASON_OPENAI_DEGRADED: &str = "openai_degraded";
 
 const MAX_TRIED_PROXIES: usize = 30;
 const MAX_SWITCH_HISTORY: usize = 20;
+
+fn default_passive_window_size() -> u32 {
+    DEFAULT_PASSIVE_WINDOW_SIZE
+}
+
+fn default_passive_window_degraded_threshold() -> u32 {
+    DEFAULT_PASSIVE_WINDOW_DEGRADED_THRESHOLD
+}
+
+fn default_normal_audio_recheck_sec() -> u64 {
+    DEFAULT_NORMAL_AUDIO_RECHECK_SEC
+}
 
 /// Configuration for the `openai-degraded` plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +107,14 @@ pub struct OpenAiDegradedConfig {
     pub restrict_on_degraded: bool,
     #[serde(default)]
     pub test_question_on_normal: bool,
+    #[serde(default)]
+    pub require_question_on_recovery: bool,
+    #[serde(default = "default_passive_window_size")]
+    pub passive_window_size: u32,
+    #[serde(default = "default_passive_window_degraded_threshold")]
+    pub passive_window_degraded_threshold: u32,
+    #[serde(default = "default_normal_audio_recheck_sec")]
+    pub normal_audio_recheck_sec: u64,
     #[serde(default)]
     pub custom_question: Option<CustomQuestion>,
     pub timeout_ms: u64,
@@ -110,6 +134,10 @@ impl Default for OpenAiDegradedConfig {
             passive_detect_enabled: DEFAULT_PASSIVE_DETECT_ENABLED,
             restrict_on_degraded: DEFAULT_RESTRICT_ON_DEGRADED,
             test_question_on_normal: false,
+            require_question_on_recovery: DEFAULT_REQUIRE_QUESTION_ON_RECOVERY,
+            passive_window_size: DEFAULT_PASSIVE_WINDOW_SIZE,
+            passive_window_degraded_threshold: DEFAULT_PASSIVE_WINDOW_DEGRADED_THRESHOLD,
+            normal_audio_recheck_sec: DEFAULT_NORMAL_AUDIO_RECHECK_SEC,
             custom_question: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             concurrency: DEFAULT_CONCURRENCY,
@@ -158,6 +186,24 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("test_question_on_normal").and_then(Value::as_bool) {
             cfg.test_question_on_normal = v;
+        }
+        if let Some(v) = obj
+            .get("require_question_on_recovery")
+            .and_then(Value::as_bool)
+        {
+            cfg.require_question_on_recovery = v;
+        }
+        if let Some(v) = obj.get("passive_window_size").and_then(Value::as_u64) {
+            cfg.passive_window_size = (v as u32).clamp(0, 50);
+        }
+        if let Some(v) = obj
+            .get("passive_window_degraded_threshold")
+            .and_then(Value::as_u64)
+        {
+            cfg.passive_window_degraded_threshold = (v as u32).clamp(1, 50);
+        }
+        if let Some(v) = obj.get("normal_audio_recheck_sec").and_then(Value::as_u64) {
+            cfg.normal_audio_recheck_sec = v.min(7 * 86_400);
         }
         if let Some(v) = obj.get("custom_question") {
             match CustomQuestion::parse(v) {
@@ -244,6 +290,36 @@ impl OpenAiDegradedConfig {
         if let Some(v) = obj.get("test_question_on_normal") {
             next.test_question_on_normal = v.as_bool().ok_or("普通探测加测开关须为布尔值")?;
         }
+        if let Some(v) = obj.get("require_question_on_recovery") {
+            next.require_question_on_recovery = v.as_bool().ok_or("恢复答题复核开关须为布尔值")?;
+        }
+        if let Some(v) = obj.get("passive_window_size") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "passive_window_size must be an integer".to_owned())?;
+            if n > 50 {
+                return Err("passive_window_size must be between 0 and 50".into());
+            }
+            next.passive_window_size = n as u32;
+        }
+        if let Some(v) = obj.get("passive_window_degraded_threshold") {
+            let n = v.as_u64().ok_or_else(|| {
+                "passive_window_degraded_threshold must be an integer".to_owned()
+            })?;
+            if !(1..=50).contains(&n) {
+                return Err("passive_window_degraded_threshold must be between 1 and 50".into());
+            }
+            next.passive_window_degraded_threshold = n as u32;
+        }
+        if let Some(v) = obj.get("normal_audio_recheck_sec") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "normal_audio_recheck_sec must be an integer".to_owned())?;
+            if n > 7 * 86_400 {
+                return Err("normal_audio_recheck_sec must be between 0 and 604800".into());
+            }
+            next.normal_audio_recheck_sec = n;
+        }
         if let Some(v) = obj.get("custom_question") {
             next.custom_question = CustomQuestion::parse(v)?;
         }
@@ -292,9 +368,84 @@ pub struct OpenAiSlotInfo {
     pub plan_type: Option<String>,
 }
 
+fn last_audio_normal_at(st: &PluginSlotStateRecord) -> Option<&str> {
+    st.last_signals
+        .as_ref()?
+        .get("last_audio_normal_at")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
+fn push_passive_window(
+    prev_signals: Option<&Value>,
+    degraded: bool,
+    window_size: u32,
+) -> (String, u32, u32) {
+    if window_size == 0 {
+        return (String::new(), 0, 0);
+    }
+    let cap = window_size as usize;
+    let mut seq: Vec<u8> = prev_signals
+        .and_then(|v| v.get("passive_window"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.bytes()
+                .filter(|b| *b == b'0' || *b == b'1')
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    seq.push(if degraded { b'1' } else { b'0' });
+    if seq.len() > cap {
+        let drop_n = seq.len() - cap;
+        seq.drain(..drop_n);
+    }
+    let degraded_cnt = seq.iter().filter(|b| **b == b'1').count() as u32;
+    let total = seq.len() as u32;
+    let encoded = String::from_utf8(seq).unwrap_or_default();
+    (encoded, degraded_cnt, total)
+}
+
 /// Whether a slot belongs in a batch audio-probe round (scheduled or manual "run all"): running,
-/// and either restricted, degraded, or never conclusively probed (`unknown` / no state row).
-/// Healthy slots are probed only when picked one by one.
+/// and either restricted, degraded, never conclusively probed (`unknown` / no state row),
+/// marked `normal` solely by passive traffic without an audio probe yet, or overdue for
+/// low-frequency audio re-verification (`normal_audio_recheck_sec`).
+pub fn scheduled_eligible_with_config(
+    vm_status: &str,
+    st: Option<&PluginSlotStateRecord>,
+    cfg: &OpenAiDegradedConfig,
+    now_ms: i64,
+) -> bool {
+    if vm_status != "running" {
+        return false;
+    }
+    let Some(rec) = st else {
+        return true;
+    };
+    if is_manual_pelican_hold(rec) {
+        return false;
+    }
+    if rec.restricted || rec.status != "normal" {
+        return true;
+    }
+    let audio_ok_at = last_audio_normal_at(rec);
+    if rec.detection_source.as_deref() == Some("passive") && audio_ok_at.is_none() {
+        return true;
+    }
+    if cfg.normal_audio_recheck_sec > 0
+        && now_ms > 0
+        && let Some(ts) = audio_ok_at
+        && let Some(ms) = crate::js::date_parse(ts)
+        && ms.is_finite()
+    {
+        let age_ms = now_ms.saturating_sub(ms as i64);
+        if age_ms >= (cfg.normal_audio_recheck_sec as i64).saturating_mul(1000) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Legacy signature preserved for callers without a [`ScheduleContext`].
 pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -> bool {
     vm_status == "running"
         && st.is_none_or(|r| !is_manual_pelican_hold(r) && (r.restricted || r.status != "normal"))
@@ -343,6 +494,7 @@ pub struct ScheduleContext {
     pub enabled: bool,
     pub cfg: OpenAiDegradedConfig,
     pub next_run_ms: Option<i64>,
+    pub now_ms: i64,
 }
 
 impl ScheduleContext {
@@ -359,6 +511,7 @@ impl ScheduleContext {
             enabled,
             cfg,
             next_run_ms,
+            now_ms,
         }
     }
 
@@ -369,7 +522,7 @@ impl ScheduleContext {
     /// Schedule fields appended to a slot view: whether the next scheduled round probes it, when,
     /// the signal threshold, and whether dedicated image keys still reach it while restricted.
     pub fn slot_fields(&self, vm_status: &str, st: Option<&PluginSlotStateRecord>) -> Value {
-        let eligible = scheduled_eligible(vm_status, st);
+        let eligible = scheduled_eligible_with_config(vm_status, st, &self.cfg, self.now_ms);
         json!({
             "scheduled_eligible": eligible,
             "next_scheduled_probe_at": if eligible { self.next_run_at() } else { None },
@@ -483,6 +636,9 @@ pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
         .take()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    signals.remove("passive_window");
+    signals.remove("passive_window_degraded");
+    signals.remove("passive_window_size");
     signals.insert(
         "decision_id".into(),
         json!(uuid::Uuid::new_v4().to_string()),
@@ -903,7 +1059,9 @@ impl OpenAiDegradedMonitor {
         let sched = ScheduleContext::from_record(rec.as_ref(), self.now_ms());
         let scheduled_target_count = slots
             .iter()
-            .filter(|s| scheduled_eligible(&s.status, states.get(&s.id)))
+            .filter(|s| {
+                scheduled_eligible_with_config(&s.status, states.get(&s.id), &sched.cfg, sched.now_ms)
+            })
             .count();
         for s in &slots {
             match states.get(&s.id) {
@@ -1242,7 +1400,14 @@ impl OpenAiDegradedMonitor {
         let was_restricted = st_rec.restricted;
         st_rec.detection_source = Some("passive".to_owned());
         // A passive normal resets the streak and replaces the signal payload. Carry forward
-        // the previous decision so a degradation followed by normal still invalidates a probe.
+        // the previous decision and audio verification timestamp, plus maintain the sliding
+        // passive observation window so intermittent degradation cannot hide behind single normals.
+        let (win_seq, win_degraded, win_total) = push_passive_window(
+            st_rec.last_signals.as_ref(),
+            input.degraded,
+            cfg.passive_window_size,
+        );
+        let prev_audio_ok = last_audio_normal_at(&st_rec).map(str::to_owned);
         let mut signals = input.signals.as_object().cloned().unwrap_or_default();
         if input.degraded {
             signals.insert(
@@ -1251,6 +1416,14 @@ impl OpenAiDegradedMonitor {
             );
         } else if let Some(id) = st_rec.decision_id() {
             signals.insert("decision_id".into(), json!(id));
+        }
+        if let Some(audio_ts) = prev_audio_ok {
+            signals.insert("last_audio_normal_at".into(), json!(audio_ts));
+        }
+        if cfg.passive_window_size > 0 {
+            signals.insert("passive_window".into(), json!(win_seq));
+            signals.insert("passive_window_degraded".into(), json!(win_degraded));
+            signals.insert("passive_window_size".into(), json!(win_total));
         }
         st_rec.last_signals = Some(Value::Object(signals));
         st_rec.last_probe_at = Some(ts.clone());
@@ -1263,13 +1436,20 @@ impl OpenAiDegradedMonitor {
         if input.degraded {
             let reached_threshold = record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
             st_rec.last_probe_detail = Some(input.detail);
-            if reached_threshold && cfg.restrict_on_degraded {
+            let streak_hit = reached_threshold || st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold;
+            let window_hit = cfg.passive_window_size > 0
+                && win_degraded >= cfg.passive_window_degraded_threshold;
+            if (streak_hit || window_hit) && cfg.restrict_on_degraded {
                 st_rec.restricted = true;
                 if st_rec.restricted_at.is_none() {
                     st_rec.restricted_at = Some(ts.clone());
                 }
                 st_rec.restricted_reason = Some(RESTRICT_REASON_OPENAI_DEGRADED.to_owned());
-                st_rec.last_action = Some("RESTRICTED (passive)".to_owned());
+                st_rec.last_action = Some(if !streak_hit && window_hit {
+                    format!("RESTRICTED (passive-window {win_degraded}/{win_total})")
+                } else {
+                    "RESTRICTED (passive)".to_owned()
+                });
                 if !was_restricted {
                     restrict_changed_to_true = true;
                 }
@@ -1284,7 +1464,11 @@ impl OpenAiDegradedMonitor {
             st_rec.last_probe_result = Some("normal".to_owned());
             st_rec.last_probe_detail = Some(input.detail);
             if needs_recovery(&st_rec) {
-                st_rec.last_action = Some("PASSIVE_OK (等待音频和答题双测)".to_owned());
+                st_rec.last_action = Some(if cfg.require_question_on_recovery {
+                    "PASSIVE_OK (等待音频和答题双测)".to_owned()
+                } else {
+                    "PASSIVE_OK (等待音频探针复核)".to_owned()
+                });
             } else {
                 st_rec.status = "normal".to_owned();
                 st_rec.last_action = Some("PASSIVE_OK".to_owned());
@@ -1522,7 +1706,8 @@ impl OpenAiDegradedMonitor {
         if !self.world.binding_matches(slot) {
             return Err("探测期间槽位账号已变更".into());
         }
-        let ask = cfg.test_question_on_normal || before.as_ref().is_some_and(needs_recovery);
+        let ask = cfg.test_question_on_normal
+            || (cfg.require_question_on_recovery && before.as_ref().is_some_and(needs_recovery));
         let passed = match &audio {
             ProbeOutcome::Normal { detail } if ask => detail.clone(),
             _ => {
@@ -1603,9 +1788,12 @@ impl OpenAiDegradedMonitor {
                     .load_slot_states()
                     .await
                     .map_err(PluginRunError::internal)?;
+                let now_ms = self.now_ms();
                 all_slots
                     .into_iter()
-                    .filter(|s| scheduled_eligible(&s.status, states.get(&s.id)))
+                    .filter(|s| {
+                        scheduled_eligible_with_config(&s.status, states.get(&s.id), &cfg, now_ms)
+                    })
                     .collect()
             }
         };
@@ -1853,15 +2041,28 @@ impl OpenAiDegradedMonitor {
                 }
             };
 
+            let preserved_audio_ok = if result_label == "error" {
+                last_audio_normal_at(&st_rec).map(str::to_owned)
+            } else {
+                None
+            };
             st_rec.detection_source = Some(source.to_owned());
             st_rec.last_probe_detail = Some(detail_str.clone());
-            st_rec.last_signals = Some(json!({
-                "decision_id": uuid::Uuid::new_v4().to_string(),
-                "source": source,
-                "audio": cfg.probe_audio,
-                "degraded": (result_label != "error").then_some(result_label == "degraded"),
-                "detail": detail_str,
-            }));
+            let mut sig_obj = serde_json::Map::new();
+            sig_obj.insert("decision_id".into(), json!(uuid::Uuid::new_v4().to_string()));
+            sig_obj.insert("source".into(), json!(source));
+            sig_obj.insert("audio".into(), json!(cfg.probe_audio));
+            sig_obj.insert(
+                "degraded".into(),
+                json!((result_label != "error").then_some(result_label == "degraded")),
+            );
+            sig_obj.insert("detail".into(), json!(detail_str));
+            if result_label == "normal" {
+                sig_obj.insert("last_audio_normal_at".into(), json!(ts));
+            } else if let Some(prev_ts) = preserved_audio_ok {
+                sig_obj.insert("last_audio_normal_at".into(), json!(prev_ts));
+            }
+            st_rec.last_signals = Some(Value::Object(sig_obj));
             st_rec.last_probe_at = Some(ts.clone());
             st_rec.last_model = Some(cfg.model.clone());
             st_rec.last_action = Some(action_str.clone());
@@ -2576,6 +2777,10 @@ mod tests {
                 transport: Duration::ZERO,
             },
         );
+        let _ = mon
+            .update(&json!({ "config": { "require_question_on_recovery": true } }))
+            .await
+            .unwrap();
 
         // Run 1: Normal -> status=normal, streak=0, manual schedule_level 5 untouched
         let r1 = mon.run_now(Some("vm-03")).await.unwrap();
@@ -2685,6 +2890,10 @@ mod tests {
                 transport: Duration::ZERO,
             },
         );
+        let _ = mon
+            .update(&json!({ "config": { "require_question_on_recovery": true } }))
+            .await
+            .unwrap();
 
         // Disabled by default -> skipped.
         assert!(mon.maybe_run_scheduled().await.is_none());
@@ -2727,6 +2936,10 @@ mod tests {
                 transport: Duration::ZERO,
             },
         );
+        let _ = mon
+            .update(&json!({ "config": { "require_question_on_recovery": true } }))
+            .await
+            .unwrap();
 
         let mk_obs = |degraded: bool| PassiveDegradationInput {
             vm_id: "vm-pass".into(),
@@ -2745,13 +2958,16 @@ mod tests {
         };
 
         // Passive detection requires the plugin master switch `enabled = true`.
+        // Disable sliding window here to test pure consecutive-streak threshold behavior.
         assert!(
             mon.record_passive_observation(mk_obs(true))
                 .await
                 .unwrap()
                 .is_none()
         );
-        mon.update(&json!({ "enabled": true })).await.unwrap();
+        mon.update(&json!({ "enabled": true, "config": { "passive_window_size": 0 } }))
+            .await
+            .unwrap();
 
         for initial_status in ["unknown", "normal"] {
             for count in 1..=2 {
@@ -3003,7 +3219,7 @@ mod tests {
         let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock_ms);
         let _ = mon
-            .update(&json!({ "enabled": true, "config": { "interval_sec": 300 } }))
+            .update(&json!({ "enabled": true, "config": { "interval_sec": 300, "require_question_on_recovery": true } }))
             .await
             .unwrap();
 
@@ -3087,7 +3303,7 @@ mod tests {
         let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock_ms);
         let _ = mon
-            .update(&json!({ "enabled": true, "config": { "interval_sec": 300 } }))
+            .update(&json!({ "enabled": true, "config": { "interval_sec": 300, "require_question_on_recovery": true } }))
             .await
             .unwrap();
 
@@ -3160,6 +3376,7 @@ mod tests {
         let saved = mon
             .update(&json!({"config":{
                 "custom_question":question,"test_question_on_normal":true,
+                "require_question_on_recovery":true,
                 "model":"gpt-6.1-sol","timeout_ms":31000,"degraded_threshold":3,
                 "auto_switch_proxy":false,
             }}))
@@ -3232,6 +3449,9 @@ mod tests {
         });
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({"config":{"require_question_on_recovery":true}}))
+            .await
+            .unwrap();
         for reply in [
             json!({"status":0,"error":{"code":"aborted"}}),
             json!({"status":429}),
@@ -3318,6 +3538,9 @@ mod tests {
         });
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({"config":{"require_question_on_recovery":true}}))
+            .await
+            .unwrap();
         let run = mon.run_now(None);
         tokio::pin!(run);
         tokio::select! {
@@ -3369,6 +3592,9 @@ mod tests {
             });
             let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
             let mon = zero_delay_monitor(world.clone(), &clock);
+            mon.update(&json!({"config":{"require_question_on_recovery":true}}))
+                .await
+                .unwrap();
             let run = mon.run_now(Some("vm"));
             tokio::pin!(run);
             tokio::select! {
@@ -3426,6 +3652,9 @@ mod tests {
         });
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({"config":{"require_question_on_recovery":true}}))
+            .await
+            .unwrap();
         let res = mon.run_now(Some("vm-r")).await.unwrap();
         assert_eq!(res.run.degraded_count, 1);
         let st = world.st.lock();
@@ -3658,7 +3887,7 @@ mod tests {
         });
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let mon = zero_delay_monitor(world.clone(), &clock);
-        mon.update(&json!({"enabled":true,"config":{"probe_audio":"minimal"}}))
+        mon.update(&json!({"enabled":true,"config":{"probe_audio":"minimal","require_question_on_recovery":true}}))
             .await
             .unwrap();
 
@@ -3674,6 +3903,139 @@ mod tests {
         assert!(!st.slot_states["vm"].restricted);
         let detail = st.slot_states["vm"].last_probe_detail.clone().unwrap();
         assert!(detail.contains("最简音频 · 回复「OK」"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn default_recovery_uses_audio_probe_without_question() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-hard", "running")],
+            slot_states: HashMap::from([("vm-hard".into(), state("vm-hard", "degraded", true, 3))]),
+            probe_replies: HashMap::from([(
+                "vm-hard".into(),
+                VecDeque::from([json!({"ok":true,"status":200,"text":"742","usage":{"input_tokens":88}})]),
+            )]),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({ "enabled": true })).await.unwrap();
+
+        let res = mon.run_now(Some("vm-hard")).await.unwrap();
+        assert_eq!(res.run.normal_count, 1);
+        assert_eq!(res.results[0]["action"], "AUTO_RECOVER");
+        let st = world.st.lock();
+        assert!(st.questions.is_empty(), "default recovery must not ask candy question");
+        assert_eq!(st.seen_sessions.len(), 1);
+        let rec = &st.slot_states["vm-hard"];
+        assert_eq!(rec.status, "normal");
+        assert!(!rec.restricted);
+        assert!(last_audio_normal_at(rec).is_some());
+    }
+
+    #[tokio::test]
+    async fn passive_sliding_window_catches_intermittent_degradation_and_clears_on_recover() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-win", "running")],
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({ "enabled": true })).await.unwrap();
+
+        let mk = |degraded: bool| PassiveDegradationInput {
+            vm_id: "vm-win".into(),
+            degraded,
+            model: DEFAULT_MODEL.into(),
+            detail: if degraded { "top_p=0.98" } else { "top_p=1.00" }.into(),
+            signals: json!({"degraded": degraded, "observed_top_p": if degraded { 0.98 } else { 1.0 }}),
+        };
+
+        // Intermittent: D, N, D, N -> streak never exceeds 1, not yet restricted (2/4 < 3).
+        for deg in [true, false, true, false] {
+            let rec = mon.record_passive_observation(mk(deg)).await.unwrap().unwrap();
+            assert!(!rec.restricted, "should not restrict before 3 degraded in window");
+        }
+        // 5th observation is degraded -> 3 degraded in last 5 (<=10) triggers window restriction.
+        let rec = mon.record_passive_observation(mk(true)).await.unwrap().unwrap();
+        assert!(rec.restricted, "intermittent 3/5 in sliding window must restrict");
+        assert_eq!(rec.consecutive_degraded, 1);
+        assert!(
+            rec.last_action
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("RESTRICTED (passive-window 3/5)"),
+            "{:?}",
+            rec.last_action
+        );
+
+        // Manual recovery clears the sliding window so the next single degraded does not re-restrict.
+        let _ = mon.recover_slot("vm-win").await.unwrap();
+        let after = mon.record_passive_observation(mk(true)).await.unwrap().unwrap();
+        assert!(!after.restricted);
+    }
+
+    #[tokio::test]
+    async fn passive_only_normal_slot_is_eligible_for_audio_verification_and_recheck() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-po", "running")],
+            probe_replies: HashMap::from([(
+                "vm-po".into(),
+                VecDeque::from([
+                    json!({"ok":true,"status":200,"text":"742","usage":{"input_tokens":88}}),
+                    json!({"ok":true,"status":200,"text":"742","usage":{"input_tokens":88}}),
+                ]),
+            )]),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({"enabled":true,"config":{"interval_sec":300,"normal_audio_recheck_sec":3600}}))
+            .await
+            .unwrap();
+
+        // Passive normal alone makes the slot `normal` but without audio proof -> eligible!
+        let rec = mon
+            .record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm-po".into(),
+                degraded: false,
+                model: DEFAULT_MODEL.into(),
+                detail: "top_p=1.00".into(),
+                signals: json!({"degraded": false, "observed_top_p": 1.0}),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.status, "normal");
+        assert!(scheduled_eligible_with_config(
+            "running",
+            Some(&rec),
+            &OpenAiDegradedConfig::default(),
+            clock.load(Ordering::SeqCst),
+        ));
+
+        // Scheduled round picks it up and runs audio probe -> now certified normal.
+        let first = mon.maybe_run_scheduled().await.unwrap();
+        assert_eq!(first.run.normal_count, 1);
+
+        // 5 minutes later (within 3600s recheck window): skipped even after passive traffic overwrites detection_source.
+        clock.fetch_add(300_000, Ordering::SeqCst);
+        let _ = mon
+            .record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm-po".into(),
+                degraded: false,
+                model: DEFAULT_MODEL.into(),
+                detail: "top_p=1.00".into(),
+                signals: json!({"degraded": false, "observed_top_p": 1.0}),
+            })
+            .await
+            .unwrap();
+        let skipped = mon.maybe_run_scheduled().await.unwrap();
+        assert_eq!(skipped.run.total, 0);
+
+        // After 3600s elapses: becomes eligible again for periodic audio re-verification.
+        clock.fetch_add(3_600_000, Ordering::SeqCst);
+        let rechecked = mon.maybe_run_scheduled().await.unwrap();
+        assert_eq!(rechecked.run.normal_count, 1);
     }
 
     #[tokio::test]

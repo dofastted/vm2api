@@ -2197,6 +2197,10 @@ pub struct P6Runtime {
     /// Shared billing stats cache: invalidated on credential/account switches so slot → account
     /// folding never serves stale account bindings.
     pub billing: OnceLock<Arc<vm2_panel::billing_stats::BillingStats>>,
+    /// Shared Claude `/24` subnet cascade hook invoked by both inference `auth_dead` failover and
+    /// background OAuth `refresh_revoked` / `organization_disabled` transitions.
+    pub claude_auth_dead_hook:
+        OnceLock<Arc<dyn Fn(&scheduler_proto::NodeKey, &str) + Send + Sync>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -2340,6 +2344,7 @@ impl P6Runtime {
             monitors: OnceLock::new(),
             quota_feed: OnceLock::new(),
             billing: OnceLock::new(),
+            claude_auth_dead_hook: OnceLock::new(),
         })
     }
 

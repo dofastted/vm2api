@@ -41,6 +41,7 @@ impl Listener for GatewayListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (tcp, peer) = Listener::accept(&mut self.0).await;
+        let _ = tcp.set_nodelay(true);
         let connection = GatewayConnection {
             peer,
             writes: Default::default(),

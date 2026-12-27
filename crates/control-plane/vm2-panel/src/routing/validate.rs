@@ -1090,12 +1090,33 @@ pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
         return Err(bad(code, format!("{p} 必须是对象")));
     };
     for k in keys(o) {
-        if !matches!(k.as_str(), "enabled" | "signatures" | "account_ids") {
+        if !matches!(
+            k.as_str(),
+            "enabled" | "mode" | "zero_inject_only" | "signatures" | "account_ids"
+        ) {
             return Err(bad(code, format!("{p}.{k} 不受支持")));
         }
     }
     if o.contains_key("enabled") && !is_bool(o.get("enabled")) {
         return Err(bad(code, format!("{p}.enabled 必须是布尔值")));
+    }
+    if let Some(mode_val) = o.get("mode") {
+        let Some(mode_str) = mode_val.as_str() else {
+            return Err(bad(
+                code,
+                format!("{p}.mode 必须是 \"always\" 或 \"compat\""),
+            ));
+        };
+        let normalized_mode = mode_str.trim().to_ascii_lowercase();
+        if !matches!(normalized_mode.as_str(), "always" | "compat") {
+            return Err(bad(
+                code,
+                format!("{p}.mode 必须是 \"always\" 或 \"compat\""),
+            ));
+        }
+    }
+    if o.contains_key("zero_inject_only") && !is_bool(o.get("zero_inject_only")) {
+        return Err(bad(code, format!("{p}.zero_inject_only 必须是布尔值")));
     }
     if let Some(sigs_val) = o.get("signatures") {
         let Some(items) = sigs_val.as_array() else {
