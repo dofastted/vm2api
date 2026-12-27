@@ -1912,6 +1912,33 @@ pub(super) fn cc_native_third_party_scrubbed_flag_upgrades_zero_and_custom_to_of
         let sys = fixed_out.payload.system.as_ref().expect("fixed official system");
         assert!(sys.iter().any(|b| b["text"] == CC_CLI_IDENTITY));
     }
+
+    // 3. Non-Anthropic models (`gpt-5`, `gemini-2.5-pro`) must NEVER upgrade `zero` -> `official`
+    //    even if `third_party_agent_system_scrubbed` is present on extra_fields.
+    for non_anth_model in ["gpt-5", "gemini-2.5-pro", "ag-claude-sonnet-4-6"] {
+        let mut non_anth_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            non_anth_model,
+            true,
+        ));
+        non_anth_req
+            .directives
+            .push(SystemDirective::custom_leading("Keep prompt untouched."));
+        non_anth_req
+            .passthrough
+            .extra_fields
+            .insert("third_party_agent_system_scrubbed".to_owned(), json!(true));
+        non_anth_req.items.push(FlatItem::user_text(0, "hi"));
+        non_anth_req.after_parse();
+        let non_anth_out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(non_anth_req)), &zero_ctx)
+            .unwrap();
+        let env = non_anth_out.transport_envelope.as_ref().unwrap();
+        assert_eq!(
+            env["crag_prompt_spec"]["mode"], "zero",
+            "non-Anthropic model `{non_anth_model}` must never upgrade zero -> official"
+        );
+    }
 }
 
 pub(super) fn cc_native_repairs_orphan_tool_use_and_avoids_interposed_system_turn_between_tool_pair()
