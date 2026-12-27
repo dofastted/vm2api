@@ -3230,7 +3230,7 @@ pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool 
     node.node_type == NodeType::CodexVm && used_pct >= 100.0
 }
 
-fn quota_soft_exhausted_with_state(
+pub(crate) fn quota_soft_exhausted_with_state(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,

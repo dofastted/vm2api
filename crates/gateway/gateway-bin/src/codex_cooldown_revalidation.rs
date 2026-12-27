@@ -1287,9 +1287,17 @@ impl CodexCooldownRevalidator {
             }));
         }
 
-        self.credits
-            .lock()
-            .retain(|_, check| check.retry_at.is_none_or(|at| at > Instant::now()));
+        {
+            // A tick can run less often than the credit TTL. Rotate through the fleet
+            // instead of spending every tick on the same first few expired balances.
+            let mut checks = self.credits.lock();
+            stale.sort_by_key(|(id, _)| checks.get(id.as_str()).and_then(|c| c.retry_at));
+            let pending: HashSet<_> = stale.iter().map(|(id, _)| id.as_str()).collect();
+            let now = Instant::now();
+            checks.retain(|id, check| {
+                pending.contains(id.as_str()) || check.retry_at.is_none_or(|at| at > now)
+            });
+        }
         if let Some(check) = cp.engine.codex_credit_recheck.get() {
             for (id, grant) in stale {
                 if probed_count >= cfg.max_per_tick {
@@ -1854,9 +1862,8 @@ mod tests {
         clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
         let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
         let monitor = Arc::new(CodexCooldownRevalidator::new(None));
-        let failed = || {
-            monitor.check_credits("vm-test", grant.clone(), async { json!({"ok":false}) })
-        };
+        let failed =
+            || monitor.check_credits("vm-test", grant.clone(), async { json!({"ok":false}) });
         let mut result = failed().unwrap();
         result.changed().await.unwrap();
         assert!(!*result.borrow());

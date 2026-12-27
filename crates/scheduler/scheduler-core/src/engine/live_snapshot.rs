@@ -45,6 +45,13 @@ impl SchedulerEngine {
             && !admission::is_node_state_hard_unavailable(&st, Some(node), now)
             && admission::temp_park_until_live(&st, Some(node), now).is_none()
             && admission::codex_credit_expiry(node, Some(&st)).is_some_and(|exp| exp < now)
+            && admission::quota_soft_exhausted_with_state(
+                node,
+                Some(&st),
+                &st.snapshot_metrics_at(&node.capacity, now),
+                &snap.raw.codex_quota,
+                now,
+            )
     }
 
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
