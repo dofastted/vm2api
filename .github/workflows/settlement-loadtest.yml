@@ -53,12 +53,12 @@ jobs:
       - name: 用仓库自己的 Cargo.lock 编译
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target
         run: |
           mkdir -p kit/bin kit/src
           for side in before after; do
+            # 各用各的 target：共用时 cargo 会把第二份当成已编译，拿到第一份的程序
             (cd "../$side" && cargo build --release --locked -p gateway-store --example settlement_load)
-            cp "$CARGO_TARGET_DIR/release/examples/settlement_load" "kit/bin/$side"
+            cp "../$side/target/release/examples/settlement_load" "kit/bin/$side"
           done
           # 确认没有拿错程序：这句话只有改后的代码里有
           grep -q 'settlement backlog full' kit/bin/after
