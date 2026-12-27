@@ -17,9 +17,9 @@ concurrency:
 
 env:
   BEFORE: '278febbe7c5c666542f8d746705b3bf5e5ab41a6'
-  # #5325 的两个版本：只改清理顺序，和最终提交
-  PRIOR: 'a626b5f16cb7c5dd358e7be278ef6737b5a41083'
-  CHANGE: '6d97f5ec854b5f4085fb156cd1a30be463afa9f4'
+  # #5325 的两个版本：上一版，和让密钥轮流进批的新提交
+  PRIOR: '6d97f5ec854b5f4085fb156cd1a30be463afa9f4'
+  CHANGE: 'd28a22026d64801f5c32f9537f1c04b13438b865'
   # 每档时长写在 matrix 里。
   ROUNDS: '3'
   VERIFY: '0'
@@ -89,10 +89,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 清理顺序单独的效果在提交 8a91d3eca 的运行里。这里验证最终提交
+          # 验证积压时每个密钥都能轮到扣费，以及其他几档有没有变慢
+          - { scenario: flow, rates: '500', secs: '120', keys: '100' }
           - { scenario: flow, rates: '1000', secs: '120', keys: '100' }
           - { scenario: flow, rates: '1000', secs: '120', keys: '1000' }
           - { scenario: flow, rates: '2000', secs: '120', keys: '3000' }
+          - { scenario: uniform, rates: '10000', secs: '30', keys: '100' }
+          - { scenario: hot, rates: '10000', secs: '30', keys: '100' }
     steps:
       - uses: actions/checkout@v7
         with:

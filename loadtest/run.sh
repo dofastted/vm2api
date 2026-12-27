@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在一台机器上把改前、只改清理顺序、最终提交轮换跑完一个场景的所有速率和轮次。
+# 在一台机器上把改前、上一版、新提交轮换跑完一个场景的所有速率和轮次。
 # 用法：run.sh <场景> "<速率...>"
 # 需要：SRC（改前源码里的 migrations 和 docker-compose.yml）、BIN（三个程序）、OUT、
 #       ROUNDS、SECS、KEYS、DRAIN_SECS、VERIFY。每次运行都用全新的数据库和 Redis。

@@ -7,7 +7,7 @@ import statistics
 import sys
 
 NAMES = {"uniform": "A 均匀", "hot": "B 热点", "bad": "C 坏密钥", "flow": "D 完整流程"}
-SIDES = {"before": "改前", "prior": "只改清理顺序", "after": "最终提交"}
+SIDES = {"before": "改前", "prior": "上一版", "after": "新提交"}
 
 
 def calls(run, *kinds, key="window_statements"):
