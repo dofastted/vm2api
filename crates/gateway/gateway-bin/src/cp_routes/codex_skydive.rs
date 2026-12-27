@@ -545,6 +545,7 @@ async fn handle_codex_skydive_inner(
         true,
         action_deadline,
         format!("Codex skydive pre-commit deadline ({deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {

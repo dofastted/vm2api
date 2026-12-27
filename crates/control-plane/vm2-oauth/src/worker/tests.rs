@@ -835,7 +835,7 @@ async fn duplicate_refresh_token_across_slots_refuses_before_network_and_marks_d
     executor.test_addr = fx.executor.test_addr;
     let coord = RefreshCoordinator::new(&fx.root, Arc::new(executor));
 
-    let slot1 = fx.slot();
+    let slot1 = fx.target.clone();
     // Seed vm-1 ownership via import, then attempt vm-2 refresh with the exact same RT.
     coord
         .import_credential(

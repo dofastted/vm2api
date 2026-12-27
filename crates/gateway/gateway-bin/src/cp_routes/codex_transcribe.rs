@@ -444,6 +444,7 @@ pub(crate) async fn handle_codex_transcription(
         true,
         action_deadline,
         format!("Codex transcription pre-commit deadline ({deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
