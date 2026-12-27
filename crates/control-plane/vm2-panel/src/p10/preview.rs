@@ -166,9 +166,9 @@ pub fn preview(input: &Map<String, Value>, saved_routing: &Value) -> Result<Valu
         trimmed.to_owned()
     };
 
-    let saved = saved_routing
-        .get("anthropic")
-        .and_then(|a| a.get("brand_sanitizer"));
+    let normalized_anthropic =
+        vm2_core::routing::normalize::normalize_anthropic_routing(saved_routing.get("anthropic"));
+    let saved = normalized_anthropic.get("brand_sanitizer");
     let effective = match input.get("config") {
         Some(patch) => {
             crate::routing::validate::brand_sanitizer_patch(patch, "config")?;

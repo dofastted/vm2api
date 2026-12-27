@@ -807,9 +807,14 @@ pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
-    let bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
+    let mut bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
     let third_party_system_prompt_scrub = match prop(src, "third_party_system_prompt_scrub") {
-        Some(Value::Bool(b)) => *b,
+        Some(Value::Bool(b)) => {
+            if let Some(obj) = bs.as_object_mut() {
+                obj.insert("scrub_third_party_agent_headers".into(), Value::Bool(*b));
+            }
+            *b
+        }
         _ => bs
             .get("scrub_third_party_agent_headers")
             .and_then(Value::as_bool)
@@ -1448,8 +1453,28 @@ mod tests {
             "max_context_tokens": 0
         })));
         assert_eq!(opt_in["brand_sanitizer"]["enabled"], json!(false));
+        assert_eq!(
+            opt_in["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
         assert_eq!(opt_in["third_party_system_prompt_scrub"], json!(true));
         assert_eq!(opt_in["max_context_tokens"], json!(0));
+
+        let top_override_off = normalize_anthropic_routing(Some(&json!({
+            "third_party_system_prompt_scrub": false,
+            "brand_sanitizer": {
+                "enabled": true,
+                "scrub_third_party_agent_headers": true
+            }
+        })));
+        assert_eq!(
+            top_override_off["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(
+            top_override_off["third_party_system_prompt_scrub"],
+            json!(false)
+        );
 
         let legacy_brand_on = normalize_anthropic_routing(Some(&json!({
             "brand_sanitizer": { "enabled": true }
