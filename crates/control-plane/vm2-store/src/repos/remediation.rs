@@ -32,6 +32,14 @@ const ALL_TERMINAL_CODES: &[&str] = &[
 /// `<prefix><node_type>:<node_id>`. The reconciler only acts on evidence newer than it.
 const MANUAL_ENABLE_KEY: &str = "remediation_manual_enable:";
 
+/// `accounts.id` of the Claude account that slot `v` runs now, NULL when unknown: SQL form of
+/// `vm2_sched_helpers::claude::account_session_key_for_vm`. A slot not observed since accounts
+/// were split by organization may still only have a row under the bare account uuid.
+const SLOT_ACCOUNT_KEY: &str =
+    "CASE WHEN COALESCE(v.account_uuid, '') <> '' AND COALESCE(v.org_uuid, '') <> ''
+     THEN 'claude:' || v.account_uuid || ':' || v.org_uuid
+     ELSE NULLIF(v.account_uuid, '') END";
+
 /// Classify a `scheduler_credential_health_states.code` into severity class `'A'` or `'B'`.
 pub fn classify_severity(code: &str) -> Option<&'static str> {
     if CLASS_A_CODES.contains(&code) {
@@ -308,13 +316,17 @@ impl RemediationRepo {
         let row = c
             .query_opt(
                 // A slot id can match earlier accounts too: the one the slot runs now comes first.
-                "SELECT a.id, a.vm_id
+                &format!(
+                    "SELECT a.id, a.vm_id
                  FROM accounts a
                  LEFT JOIN vms v ON v.id = a.vm_id
                  WHERE (a.id = $1 OR a.vm_id = $1)
                    AND a.deleted_at IS NULL
-                 ORDER BY (a.id = $1) DESC, (a.id = COALESCE(v.account_uuid, '')) DESC
-                 LIMIT 1",
+                 ORDER BY (a.id = $1) DESC,
+                          COALESCE(a.id = {SLOT_ACCOUNT_KEY}, FALSE) DESC,
+                          (a.id = COALESCE(v.account_uuid, '')) DESC
+                 LIMIT 1"
+                ),
                 &[&id_or_vm_id],
             )
             .await?;
@@ -354,8 +366,8 @@ impl RemediationRepo {
     }
 
     /// A person enabled this node: stamp it, undo what the reconciler wrote and resolve its
-    /// actions. `account_id` names the Claude account when the slot mirror may still show the
-    /// previous one. Returns whether the reconciler had stopped the node.
+    /// actions. `account_id` is the `accounts.id` of the Claude account when the slot mirror may
+    /// still show the previous one. Returns whether the reconciler had stopped the node.
     pub async fn finish_manual_enable(
         &self,
         node_type: &str,
@@ -366,15 +378,20 @@ impl RemediationRepo {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
         let now = self.store.now_iso();
-        // Only the account the slot runs now: an earlier account of the slot stays stopped.
+        // Only the account the slot runs now, with its row from before accounts were split by
+        // organization: an earlier account of the slot stays stopped.
         let accounts: Vec<String> = if node_type == "claude_vm" {
             tx.query(
-                "WITH cur AS (
-                     SELECT COALESCE($2::text, (SELECT NULLIF(account_uuid, '') FROM vms WHERE id = $1)) AS id
+                &format!(
+                    "WITH cur AS (
+                     SELECT COALESCE($2::text, (SELECT {SLOT_ACCOUNT_KEY} FROM vms v WHERE v.id = $1)) AS id
                  )
                  SELECT a.id FROM accounts a, cur
                  WHERE a.deleted_at IS NULL
-                   AND (a.id = cur.id OR (cur.id IS NULL AND (a.vm_id = $1 OR a.id = $1)))",
+                   AND (a.id = cur.id
+                        OR (cur.id LIKE 'claude:%' AND a.vm_id = $1 AND a.id = split_part(cur.id, ':', 2))
+                        OR (cur.id IS NULL AND (a.vm_id = $1 OR a.id = $1)))"
+                ),
                 &[&node_id, &account_id],
             )
             .await?
@@ -539,7 +556,8 @@ impl RemediationRepo {
         let c = self.store.db().hot().await?;
         let rows = c
             .query(
-                "SELECT DISTINCT ON (a.id)
+                &format!(
+                    "SELECT DISTINCT ON (a.id)
                         a.id AS account_id,
                         a.vm_id,
                         a.email,
@@ -573,7 +591,10 @@ impl RemediationRepo {
                    AND h.code = ANY($1)
                    -- Evidence is kept per slot. It only speaks for the account the slot runs now,
                    -- and only since that account and that slot exist.
-                   AND COALESCE(NULLIF(v.account_uuid, ''), a.id) = a.id
+                   AND (COALESCE({SLOT_ACCOUNT_KEY}, a.id) = a.id
+                        OR (a.id = v.account_uuid AND NOT EXISTS (
+                            SELECT 1 FROM accounts s
+                            WHERE s.id = {SLOT_ACCOUNT_KEY} AND s.deleted_at IS NULL)))
                    AND h.observed_at_ms > GREATEST(
                        COALESCE(m.value::bigint, 0),
                        CASE WHEN pg_input_is_valid(a.created_at, 'timestamptz')
@@ -588,7 +609,8 @@ impl RemediationRepo {
                    )
                  ORDER BY a.id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,
-                          h.observed_at_ms DESC",
+                          h.observed_at_ms DESC"
+                ),
                 &[
                     &ALL_TERMINAL_CODES,
                     &CLASS_A_CODES,

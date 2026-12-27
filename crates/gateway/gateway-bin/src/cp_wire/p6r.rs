@@ -2799,14 +2799,15 @@ impl P6Runtime {
         self.engine_unrest_with(vm_id, false)
     }
 
-    /// Undoes an automatic stop of this slot. `account_uuid` is the account just imported.
-    async fn undo_auto_stop(&self, vm_id: &str, account_uuid: Option<&str>) {
+    /// Undoes an automatic stop of this slot. `account_key` is the `accounts.id` of the account just
+    /// imported.
+    async fn undo_auto_stop(&self, vm_id: &str, account_key: Option<&str>) {
         let key = self.node_key(vm_id);
         let node_type = key.split(':').next().unwrap_or_default();
         let done = self
             .store
             .remediation()
-            .finish_manual_enable(node_type, vm_id, account_uuid)
+            .finish_manual_enable(node_type, vm_id, account_key)
             .await;
         match done {
             Ok(c) => {
@@ -5130,7 +5131,7 @@ impl SlotCredRuntime for P6Runtime {
         self.engine_unrest(vm_id);
     }
 
-    async fn credential_imported(&self, vm_id: &str, account_uuid: Option<&str>) {
+    async fn credential_imported(&self, vm_id: &str, account_key: Option<&str>) {
         self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(self.node_key(vm_id)),
             model_scope: None,
@@ -5138,7 +5139,7 @@ impl SlotCredRuntime for P6Runtime {
             clear_ban: true,
             credential_replaced: true,
         });
-        self.undo_auto_stop(vm_id, account_uuid).await;
+        self.undo_auto_stop(vm_id, account_key).await;
     }
 
     fn account_repo_clear_email(&self, vm_id: &str) {

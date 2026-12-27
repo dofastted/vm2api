@@ -281,9 +281,9 @@ pub trait SlotCredRuntime: Send + Sync {
     /// `schedulerRuntime.unrestNode('claude_vm:<id>')` (or `poolScheduler.unrestVmNode`).
     async fn unrest_node(&self, vm_id: &str);
     /// An operator put a credential into this slot: verdicts and automatic stops of the previous
-    /// credential no longer apply to it.
-    async fn credential_imported(&self, vm_id: &str, account_uuid: Option<&str>) {
-        let _ = (vm_id, account_uuid);
+    /// credential no longer apply to it. `account_key` is the `accounts.id` of the new account.
+    async fn credential_imported(&self, vm_id: &str, account_key: Option<&str>) {
+        let _ = (vm_id, account_key);
     }
     /// `accountQuota.repo.get(id)` → `repo.save({ ...row, email: null, name: id })`.
     fn account_repo_clear_email(&self, vm_id: &str);

@@ -2390,16 +2390,22 @@ mod tests {
             owners: Default::default(),
         };
 
-        // `reused` ran `gone` until `fresh` was imported a moment ago.
+        // `reused` ran `gone` until `fresh` was imported a moment ago. `c2` and `c3` know their
+        // organization, but `c3` still has only the row from before accounts were split by it.
         let now = store.now_ms();
         let conn = pool.get().await.expect("conn");
         conn.batch_execute(&format!(
-            "INSERT INTO vms (id, vm_json, status, account_uuid, created_at) VALUES
-                ('c1', '{{}}', 'running', 'acc1', '2026-01-01T00:00:00.000Z'),
-                ('reused', '{{}}', 'running', 'fresh', '2026-01-01T00:00:00.000Z'),
-                ('x1', '{{}}', 'running', NULL, '2026-01-01T00:00:00.000Z');
+            "INSERT INTO vms (id, vm_json, status, account_uuid, org_uuid, created_at) VALUES
+                ('c1', '{{}}', 'running', 'acc1', NULL, '2026-01-01T00:00:00.000Z'),
+                ('c2', '{{}}', 'running', 'acc2', 'org2', '2026-01-01T00:00:00.000Z'),
+                ('c3', '{{}}', 'running', 'acc3', 'org3', '2026-01-01T00:00:00.000Z'),
+                ('reused', '{{}}', 'running', 'fresh', NULL, '2026-01-01T00:00:00.000Z'),
+                ('x1', '{{}}', 'running', NULL, NULL, '2026-01-01T00:00:00.000Z');
              INSERT INTO accounts (id, vm_id, created_at) VALUES
                 ('acc1', 'c1', '2026-01-01T00:00:00.000Z'),
+                ('claude:acc2:org1', 'c2', '2026-01-01T00:00:00.000Z'),
+                ('claude:acc2:org2', 'c2', '2026-01-01T00:00:00.000Z'),
+                ('acc3', 'c3', '2026-01-01T00:00:00.000Z'),
                 ('gone', 'reused', '2026-01-01T00:00:00.000Z'),
                 ('fresh', 'reused', '{}');",
             store.now_iso()
@@ -2425,7 +2431,10 @@ mod tests {
         conn.batch_execute(&format!(
             "INSERT INTO scheduler_credential_health_states
                 (node_type, node_id, axis, channel, code, source, observed_at_ms, updated_at)
-             VALUES ('claude_vm', 'reused', 'credential', 'test', 'account_banned', 'inference', {}, '')",
+             SELECT t, n, 'credential', c, k, 'inference', {}, ''
+             FROM (VALUES ('claude_vm', 'reused', 'test', 'account_banned'),
+                          ('claude_vm', 'c2', 'test', 'account_banned'),
+                          ('claude_vm', 'c3', 'test', 'account_banned')) x(t, n, c, k)",
             now - 60_000
         ))
         .await
@@ -2451,7 +2460,37 @@ mod tests {
             }
         };
 
+        // (`c2` in its current organization, in an earlier one, `c3`) still enabled.
+        let by_org = || {
+            let conn = &conn;
+            async move {
+                let row = conn
+                    .query_one(
+                        "SELECT bool_and(status = 'active') FILTER (WHERE id = 'claude:acc2:org2'),
+                                bool_and(status = 'active') FILTER (WHERE id = 'claude:acc2:org1'),
+                                bool_and(status = 'active') FILTER (WHERE id = 'acc3')
+                         FROM accounts",
+                        &[],
+                    )
+                    .await
+                    .expect("organization rows");
+                (
+                    row.get::<_, bool>(0),
+                    row.get::<_, bool>(1),
+                    row.get::<_, bool>(2),
+                )
+            }
+        };
+
         reconciler.run_reconciler_once().await.expect("first pass");
+        assert_eq!(by_org().await, (false, true, false));
+        let resolved = store
+            .remediation()
+            .resolve_claude_account_ids("c2")
+            .await
+            .expect("slot account")
+            .expect("slot account row");
+        assert_eq!(resolved.0, "claude:acc2:org2");
         assert_eq!(
             enabled().await,
             (false, false, false),
@@ -2464,14 +2503,19 @@ mod tests {
             .get(0);
         assert_eq!(fresh, "active", "evidence of the slot's previous account");
 
-        for (node_type, id) in [("claude_vm", "c1"), ("codex_vm", "x1")] {
+        for (node_type, id, account) in [
+            ("claude_vm", "c1", None),
+            ("claude_vm", "c2", Some("claude:acc2:org2")),
+            ("claude_vm", "c3", None),
+            ("codex_vm", "x1", None),
+        ] {
             let undone = store
                 .remediation()
-                .finish_manual_enable(node_type, id, None)
+                .finish_manual_enable(node_type, id, account)
                 .await
                 .expect("manual enable")
                 .publish(store.cache().as_ref());
-            assert!(undone, "{node_type}");
+            assert!(undone, "{id}");
         }
         host.call("enable", json!({ "id": "g1" })).await.unwrap();
         gemini_sync.manual_enabled("g1").await;
@@ -2489,6 +2533,7 @@ mod tests {
             (true, true, true),
             "old evidence must not undo a manual enable"
         );
+        assert_eq!(by_org().await, (true, true, true));
 
         ban(store.now_ms() + 1_000).await;
         reconciler.run_reconciler_once().await.expect("third pass");

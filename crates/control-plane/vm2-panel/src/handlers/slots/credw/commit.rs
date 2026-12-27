@@ -603,8 +603,9 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         }
         None => assign(existing, &refreshed),
     }
-    let account_uuid = opt_str(path(Some(existing), &["claude", "account_uuid"]));
-    rt.credential_imported(vm_id, account_uuid.as_deref()).await;
+    let account_key = truthy(path(Some(existing), &["claude", "account_uuid"]))
+        .then(|| vm2_schedcfg::claude::resolve_account_session_key(existing));
+    rt.credential_imported(vm_id, account_key.as_deref()).await;
     // Slot registry + lifecycle.
     let email = opt_str(path(Some(existing), &["claude", "email"]))
         .or_else(|| opt_str(imported.get("email")));
