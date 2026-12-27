@@ -30,6 +30,11 @@ impl Drop for SharedDepth {
     }
 }
 
+fn should_wait_for_credit_check(req: &AcquireRequest, explain: &DecisionExplain) -> bool {
+    // Image-only grants cannot be replanned across a topology sync caused by the read.
+    !req.no_queue && req.api_key_scope.image_model_ids.is_none() && !explain.admitted_before_rank
+}
+
 impl SchedulerEngine {
     fn prioritize_session_account(
         &self,
@@ -1364,18 +1369,18 @@ impl SchedulerEngine {
             if let Some(mut check) = probes.credit_check.take() {
                 allow_credit_check = false;
                 if let Err(ScheduleError::PoolExhausted { explain, .. }) = &result
-                    && !explain.admitted_before_rank
+                    && should_wait_for_credit_check(req, explain)
                 {
+                    let budget = queue_deadline.or(req_deadline);
                     let end = tokio::time::Instant::now() + Duration::from_secs(3);
-                    let deadline = queue_deadline.or(req_deadline).map_or(end, |d| d.min(end));
-                    let joined = tokio::time::timeout_at(deadline, check.changed()).await;
-                    if matches!(joined, Ok(Ok(())))
-                        && *check.borrow()
-                        && tokio::time::Instant::now() < deadline
-                    {
-                        // Keep the session gate and re-run all admission checks once.
-                        continue;
+                    let deadline = budget.map_or(end, |d| d.min(end));
+                    // Even a negative, closed or timed-out read must restore the recovery
+                    // queue skipped on the first pass. Admission checks the live balance.
+                    let _ = tokio::time::timeout_at(deadline, check.changed()).await;
+                    if budget.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return result;
                     }
+                    continue;
                 }
             }
             if probes.deferred_seats > 0 {
@@ -2990,7 +2995,7 @@ impl SchedulerEngine {
             // Return to the caller to join the credit check before the recovery queue
             // spends the request budget waiting for a distant plan reset.
             let checking_credits =
-                !explain.admitted_before_rank && probe_budget.credit_check.is_some();
+                probe_budget.credit_check.is_some() && should_wait_for_credit_check(req, &explain);
             if !waitable_pools.is_empty() && !image_limited && !checking_credits {
                 let queue_started = Instant::now();
                 let (queue_kind, won) = self

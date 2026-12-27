@@ -1903,8 +1903,7 @@ mod tests {
         assert!(stale.is_empty() && gate_reached(&engine));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stale_credit_check_never_delays_a_peer_and_obeys_the_request_deadline() {
+    fn stale_credit_pool_with_peer() -> (SchedulerEngine, Arc<scheduler_core::ManualClock>) {
         let (engine, clock) = boot_codex_engine_with_clock();
         let mut boot = codex_bootstrap_request();
         let mut peer = boot.config_snapshot.nodes[0].clone();
@@ -1922,6 +1921,12 @@ mod tests {
         engine.bootstrap(boot);
         weekly_reading(&engine, true);
         clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        (engine, clock)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_credit_check_never_delays_a_peer_and_obeys_the_request_deadline() {
+        let (engine, _) = stale_credit_pool_with_peer();
         let monitor = Arc::new(CodexCooldownRevalidator::new(None));
         let checks = monitor.clone();
         engine.codex_credit_recheck.get_or_init(|| {
@@ -1937,6 +1942,76 @@ mod tests {
         req.max_wait_ms = Some(50);
         assert!(engine.acquire(req).await.is_err());
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    async fn assert_credit_check_recovery(timeout: bool) {
+        use scheduler_proto::QueueKind;
+
+        let (engine, clock) = stale_credit_pool_with_peer();
+        let key = "codex_vm:peer";
+        let penalty = scheduler_proto::NodePenaltyDto {
+            codex_grant: engine.config_snapshot().codex_grant(key).unwrap(),
+            node_key: key.into(),
+            node_type: NodeType::CodexVm,
+            node_id: "peer".into(),
+            model_scope: "*".into(),
+            reason: "rate_limit_429".into(),
+            cooldown_until_ms: engine.now_ms() + 5_000,
+            ladder_step: 1,
+            permanent: false,
+            updated_at_ms: engine.now_ms(),
+        };
+        engine.hydrate_persisted_state(&[], std::slice::from_ref(&penalty), &[]);
+        let (tx, rx) = watch::channel(false);
+        let calls = Arc::new(AtomicI64::new(0));
+        let count = calls.clone();
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, _| {
+                assert_eq!(id, "vm-test");
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(rx.clone())
+            })
+        });
+        if !timeout {
+            let mut fast = credit_request("no-queue");
+            fast.no_queue = true;
+            fast.exclude_nodes.push(key.into());
+            let start = Instant::now();
+            assert!(engine.acquire(fast).await.is_err());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            tx.send(false).unwrap();
+        }
+
+        let mut req = credit_request("recover");
+        req.max_wait_ms = Some(8_000);
+        let acquire = engine.acquire(req);
+        tokio::pin!(acquire);
+        if timeout {
+            let before = tokio::time::timeout(Duration::from_millis(2_900), &mut acquire).await;
+            assert!(before.is_err());
+            assert_eq!(engine.live_snapshot().global_queue_depth, 0);
+            clock.advance_ms(3_000);
+        }
+        let queued = tokio::time::timeout(Duration::from_millis(200), &mut acquire).await;
+        assert!(queued.is_err());
+        assert_eq!(engine.live_snapshot().global_queue_depth, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        clock.set(penalty.cooldown_until_ms + 1);
+        engine.process_due_cooldown_wakeups();
+        let lease = acquire.await.unwrap();
+        assert_eq!(lease.selected_node.node_key, key);
+        assert_eq!(lease.explain.queue_kind, Some(QueueKind::Recovery));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_credit_check_preserves_peer_recovery_and_no_queue() {
+        assert_credit_check_recovery(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_credit_check_preserves_peer_recovery() {
+        assert_credit_check_recovery(true).await;
     }
 
     /// vm.json knows the ChatGPT account but the runtime row does not (the data plane's
