@@ -185,8 +185,8 @@ export function ProxyList({
                 onQuery('')
               }
             }}
-            placeholder='筛选可用节点：地址、名称、槽位、国家或时区'
-            aria-label='筛选可用节点'
+            placeholder='按 IP / 出口 IP、地址、名称、槽位、国家或时区搜索'
+            aria-label='按 IP 或关键词搜索代理节点'
             className='h-8 ps-8 pe-8 text-sm'
           />
           <kbd className='pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border bg-muted px-1 font-mono text-[10px] text-muted-foreground sm:block'>
@@ -386,9 +386,7 @@ export function ProxyList({
         <div className='flex flex-col items-center gap-3 px-6 py-16 text-center'>
           <p className='text-sm text-muted-foreground'>
             {all.length
-              ? query
-                ? '没有匹配的可用节点（已满、禁用或失效的不参与筛选）。'
-                : '没有符合条件的代理。'
+              ? '没有符合条件的代理。'
               : '还没有代理。点右上角「添加代理」粘贴 SOCKS5 行导入，或添加本地代理。'}
           </p>
           {all.length && narrowed ? (

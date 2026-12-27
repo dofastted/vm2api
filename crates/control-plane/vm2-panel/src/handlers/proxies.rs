@@ -36,7 +36,8 @@ use vm2_slot::exit_control::{ControlError, EgressAction, ExitAudit, ExitControll
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, obj_from_serde, obj_to_serde, to_serde};
 use vm2_slot::naming::{LOCAL_EGRESS_ID, is_local_egress_proxy, network_name};
-use vm2_slot::proxy_pool::{Pool, PoolError, proxy_scheme};
+use vm2_slot::proxy_pool::{Pool, PoolError, parse_socks5_line, proxy_scheme};
+use vm2_slot::socks::socks_endpoint;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -651,6 +652,113 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
+fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
+    let q = raw.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let authority = q
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains(':'))
+        .map_or(q.as_str(), |(_, rest)| {
+            rest.split(['/', '?', '#']).next().unwrap_or("")
+        });
+    let candidate = authority.rsplit('@').next().unwrap_or("");
+    // Only the endpoint may become a search term, never the original import line.
+    if let Some(proxy) = parse_socks5_line(candidate, "socks5") {
+        return vec![socks_endpoint(&proxy.host, &JsValue::from(proxy.port))];
+    }
+    if let Some((host, tail)) = candidate.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        if tail.is_empty() {
+            return vec![host.to_string()];
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            return vec![format!("[{host}]:{}", port.split(':').next().unwrap_or(""))];
+        }
+    }
+    vec![candidate.to_string()]
+}
+
+fn proxy_host_endpoint(row: &Value) -> Option<String> {
+    let host = row.get("host").and_then(Value::as_str)?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let formatted = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match row.get("port") {
+        Some(Value::Number(n)) => Some(format!("{formatted}:{n}")),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(format!("{formatted}:{}", s.trim())),
+        _ => Some(formatted),
+    }
+}
+
+fn value_matches_any_term(haystack: &[Option<String>], terms: &[String]) -> bool {
+    haystack.iter().flatten().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        terms.iter().any(|term| {
+            if term.starts_with('[') && term.contains("]:") {
+                return lower == *term;
+            }
+            lower.contains(term)
+        })
+    })
+}
+
+fn proxy_matches_ip_filter(row: &Value, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let str_field = |v: Option<&Value>| v.and_then(Value::as_str).map(ToString::to_string);
+    let hay = [
+        str_field(row.get("host")),
+        proxy_host_endpoint(row),
+        str_field(row.get("geo").and_then(|g| g.get("ip"))),
+        str_field(row.get("geo_v6").and_then(|g| g.get("ip"))),
+    ];
+    value_matches_any_term(&hay, terms)
+}
+
+fn proxy_matches_query_filter(row: &Value, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let str_field = |v: Option<&Value>| v.and_then(Value::as_str).map(ToString::to_string);
+    let mut hay = vec![
+        str_field(row.get("id")),
+        str_field(row.get("host")),
+        proxy_host_endpoint(row),
+        str_field(row.get("label")),
+        str_field(row.get("node_name")),
+        str_field(row.get("node_id")),
+        str_field(row.get("bound_vm_id")),
+    ];
+    if let Some(ids) = row.get("bound_vm_ids").and_then(Value::as_array) {
+        for id in ids {
+            hay.push(str_field(Some(id)));
+        }
+    }
+    for geo_key in ["geo", "geo_v6"] {
+        if let Some(geo) = row.get(geo_key) {
+            for field in [
+                "ip",
+                "country",
+                "country_code",
+                "city",
+                "region",
+                "timezone",
+                "isp",
+            ] {
+                hay.push(str_field(geo.get(field)));
+            }
+        }
+    }
+    value_matches_any_term(&hay, terms)
+}
+
 /// Config keys only an administrator sees.
 fn hide_admin_config(cfg: &mut Map<String, Value>) {
     cfg.remove("dns_primary");
@@ -679,6 +787,19 @@ fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.to_string())
     };
+    let ip_terms = get("ip")
+        .map(|v| normalize_proxy_query_terms(&v))
+        .unwrap_or_default();
+    let q_terms = get("q")
+        .map(|v| normalize_proxy_query_terms(&v))
+        .unwrap_or_default();
+    if !ip_terms.is_empty() || !q_terms.is_empty() {
+        if let Some(Value::Array(rows)) = snap.get_mut("proxies") {
+            rows.retain(|row| {
+                proxy_matches_ip_filter(row, &ip_terms) && proxy_matches_query_filter(row, &q_terms)
+            });
+        }
+    }
     let raw_limit = get("limit");
     let raw_offset = get("offset");
     let has_limit = raw_limit.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -828,6 +949,89 @@ fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
     assert_eq!(admin["pagination"]["total"], 3);
     assert_eq!(admin["pagination"]["limit"], 1000);
     assert_eq!(admin["proxies"], json!([]));
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_search_keeps_the_port_and_discards_import_credentials() {
+    let row = json!({"host": "2001:db8::1", "port": 10808});
+    for query in [
+        "[2001:db8::1]:9999",
+        "[2001:db8::1]:1080",
+        "socks5://user:pass@[2001:db8::1]:9999",
+    ] {
+        let terms = normalize_proxy_query_terms(query);
+        assert!(!proxy_matches_ip_filter(&row, &terms));
+        assert!(!proxy_matches_query_filter(&row, &terms));
+    }
+    for (query, endpoint) in [
+        ("[2001:db8::1]:10808:user:pass", "[2001:db8::1]:10808"),
+        ("user:pass@[2001:db8::1]:10808", "[2001:db8::1]:10808"),
+        ("user:pass@198.51.100.22:1080", "198.51.100.22:1080"),
+        ("user:pass:198.51.100.22:1080", "198.51.100.22:1080"),
+    ] {
+        assert_eq!(normalize_proxy_query_terms(query), [endpoint]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p1_proxy_list_filters_by_ip_and_q_before_pagination() {
+    let mut snap = Map::new();
+    snap.insert(
+        "proxies".into(),
+        json!([
+            {
+                "id": "px-1",
+                "host": "198.51.100.11",
+                "port": 1080,
+                "label": "Tokyo-A",
+                "status": "dead",
+                "enabled": false,
+                "geo": { "ip": "203.0.113.11", "country": "Japan" },
+                "geo_v6": { "ip": "2001:db8:1::11" }
+            },
+            {
+                "id": "px-2",
+                "host": "2001:db8::22",
+                "port": 10808,
+                "label": "Osaka-B",
+                "status": "ok",
+                "enabled": true,
+                "geo": { "ip": "203.0.113.22", "country": "Japan" }
+            }
+        ]),
+    );
+
+    let mut by_host = snap.clone();
+    shape_proxy_list(&mut by_host, "admin", "?ip=198.51.100.11");
+    assert_eq!(by_host["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_host["proxies"][0]["id"], "px-1");
+
+    let mut by_exit_v4 = snap.clone();
+    shape_proxy_list(&mut by_exit_v4, "admin", "?ip=203.0.113.22");
+    assert_eq!(by_exit_v4["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_exit_v4["proxies"][0]["id"], "px-2");
+
+    let mut by_exit_v6 = snap.clone();
+    shape_proxy_list(&mut by_exit_v6, "admin", "?ip=2001%3Adb8%3A1%3A%3A11");
+    assert_eq!(by_exit_v6["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_exit_v6["proxies"][0]["id"], "px-1");
+
+    let mut by_uri = snap.clone();
+    shape_proxy_list(
+        &mut by_uri,
+        "admin",
+        "?ip=socks5%3A%2F%2Fu%3Ap%40198.51.100.11%3A1080",
+    );
+    assert_eq!(by_uri["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_uri["proxies"][0]["id"], "px-1");
+
+    let mut by_q_paged = snap.clone();
+    shape_proxy_list(&mut by_q_paged, "admin", "?q=japan&limit=1&offset=1");
+    assert_eq!(by_q_paged["pagination"]["total"], 2);
+    assert_eq!(by_q_paged["pagination"]["has_more"], false);
+    assert_eq!(by_q_paged["proxies"][0]["id"], "px-2");
 }
 
 /// `POST /api/panel/proxies/local`: `ensureLocal()` + `syncLocalNodes(nodes)`.

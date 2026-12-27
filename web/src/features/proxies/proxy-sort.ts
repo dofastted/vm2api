@@ -336,31 +336,83 @@ export function proxyInFilter(
 }
 
 /**
- * 搜索命中：地址、代理名称、绑定槽位名、出口地理。账密不在列表响应里，天然搜不到。
- * `query` 需已 trim + 小写。
+ * 从搜索词里提取可能的代理地址/IP，兼容直接粘贴 `socks5://user:pass@1.2.3.4:1080`、
+ * `1.2.3.4:1080:user:pass` 或 `[2001:db8::1]`；不会保留或透出账密。
+ */
+export function normalizeProxySearchTerms(rawQuery: string): string[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return []
+  const scheme = q.match(/^[a-z][a-z0-9+.-]*:\/\/(.*)$/)
+  const authority = scheme ? scheme[1].split(/[/?#]/, 1)[0] : q
+  const candidate = authority.slice(authority.lastIndexOf('@') + 1)
+  const validPort = (s: string) => /^\d+$/.test(s) && +s >= 1 && +s <= 65535
+  const bracket = candidate.match(/^\[([^\]]+)\](?::(\d+)(?::.*)?)?$/)
+  if (bracket) {
+    const [, host, port] = bracket
+    if (!port) return [host]
+    if (validPort(port)) return [`[${host}]:${Number(port)}`]
+    return [`[${host}]:${port}`]
+  }
+
+  // 与 parse_socks5_line 一致，先排除裸 IPv6，再优先识别地址在前的导入行。
+  const parts = candidate.split(':')
+  const n = parts.length
+  if (n >= 3 && !URL.canParse(`http://[${candidate}]/`)) {
+    const isHost = (s: string) => !!s && !/^\d+$/.test(s)
+    if (isHost(parts[0]) && validPort(parts[1])) {
+      return [`${parts[0]}:${Number(parts[1])}`]
+    }
+    if (n >= 4 && isHost(parts[n - 2]) && validPort(parts[n - 1])) {
+      return [`${parts[n - 2]}:${Number(parts[n - 1])}`]
+    }
+  }
+  return [candidate]
+}
+
+/**
+ * 搜索命中：代理 ID、配置 IP/地址、出口 IP（IPv4/IPv6）、代理名称、绑定槽位、节点与出口地理。
+ * 账密不在列表响应里，天然搜不到。
  */
 export function proxyMatchesQuery(
   prx: VmProxySnap,
   query: string,
   vmName: (id: string) => string
 ): boolean {
-  if (!query) return true
+  const terms = normalizeProxySearchTerms(query)
+  if (!terms.length) return true
   const hay = [
+    prx.id,
+    prx.host,
     proxyHostText(prx),
     prx.label,
     ...proxyBoundIds(prx).flatMap((id) => [id, vmName(id)]),
     prx.node_name,
     prx.node_id,
     proxyIsLocal(prx) ? proxyHostText(prx) : null,
+    prx.geo?.ip,
     prx.geo?.country,
     prx.geo?.country_code,
     prx.geo?.city,
     prx.geo?.region,
     prx.geo?.timezone,
-    prx.geo?.ip,
     prx.geo?.isp,
+    prx.geo_v6?.ip,
+    prx.geo_v6?.country,
+    prx.geo_v6?.country_code,
+    prx.geo_v6?.city,
+    prx.geo_v6?.region,
+    prx.geo_v6?.timezone,
+    prx.geo_v6?.isp,
   ]
-  return hay.some((s) => !!s && s.toLowerCase().includes(query))
+  return hay.some((s) => {
+    if (!s) return false
+    const lower = s.toLowerCase()
+    return terms.some((term) =>
+      term.startsWith('[') && term.includes(']:')
+        ? lower === term
+        : lower.includes(term)
+    )
+  })
 }
 
 export function readPositive(

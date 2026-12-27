@@ -57,10 +57,10 @@ export function proxyInGeminiFilter(
 }
 
 /**
- * Rows of the Gemini table, in the main list's order. Region and health filters
- * apply as in the main table; 「有空位 / 已满」 and a search (which, as above,
- * keeps only rows with room) use Gemini seats. A search also matches the names
- * of the Gemini environments on a row. `query` must be trimmed and lower-case.
+ * Rows of the Gemini table, in the main list's order. Region, health and seat
+ * filters apply as selected; a search respects the active filter instead of
+ * hiding full, disabled or dead proxies, and also matches the names of the
+ * Gemini environments on a row. `query` must be trimmed and lower-case.
  */
 export function proxyGeminiRows(
   sorted: VmProxySnap[],
@@ -81,7 +81,6 @@ export function proxyGeminiRows(
     if (!proxyTakesGemini(prx) || !inRegion(prx)) return false
     if (!proxyInGeminiFilter(prx, filter, seats)) return false
     if (!query) return true
-    if (!proxyInGeminiFilter(prx, 'open', seats)) return false
     return (
       proxyMatchesQuery(prx, query, vmName) ||
       geminiSeatsOf(prx.id || '', seats).ids.some((id) =>
