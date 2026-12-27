@@ -4683,22 +4683,32 @@ async fn upstream_400_enrolls_high_risk_pipeline_at_80pct_similarity_and_exclude
     });
     let pipeline_raw = serde_json::to_vec(&pipeline_body).unwrap();
 
-    // 1. Benign org feature-flag 400 (`Fast mode is not enabled for your organization`) MUST NOT enroll!
-    gate.remember_upstream_400_replay(
-        Some("ak-1"),
-        "anthropic.messages",
-        "/v1/messages",
-        &pipeline_raw,
-        400,
-        Some("invalid_request_error"),
+    // 1. Benign org feature-flag 400s (`Fast mode is not enabled for your organization`, including
+    //    variants mentioning `anthropic-beta` / `unexpected value(s)`) MUST NOT enroll!
+    for msg in [
         "Fast mode is not enabled for your organization",
-        None,
-        "req-fast-mode",
-    );
+        "Unexpected value(s) `fast-mode-2026` for the `anthropic-beta` header: Fast mode is not enabled for your organization",
+    ] {
+        assert!(is_benign_org_feature_flag_400(
+            Some("invalid_request_error"),
+            msg
+        ));
+        gate.remember_upstream_400_replay(
+            Some("ak-1"),
+            "anthropic.messages",
+            "/v1/messages",
+            &pipeline_raw,
+            400,
+            Some("invalid_request_error"),
+            msg,
+            None,
+            "req-fast-mode",
+        );
+    }
     assert_eq!(
         gate.official_400_corpus_len(),
         0,
-        "Fast mode org feature-flag 400 must never poison official 400 corpus"
+        "Fast mode / beta org feature-flag 400 must never poison official 400 corpus"
     );
 
     // 2. Context-too-long / billing / account_disabled 400s MUST NOT enroll!
@@ -4944,4 +4954,58 @@ async fn upstream_400_corpus_honors_disable_switches() {
         PreDispatchDecision::Block { http_status: 400, ref code, .. }
         if code == "refusal_guard"
     ));
+
+    // 3. Operator custom `distill_rules.hard_needles` in snapshot (even with `enabled: false`)
+    //    enrolls qualifying upstream 400s with `high_risk_bucket = Some(...)`, while policy
+    //    refusals keep `high_risk_bucket = None` (so `remember_upstream_400_replay` does not
+    //    double-write `refusal_guards` alongside `remember_upstream_refusal_body`).
+    let mut custom_snap = RefusalPolicySnapshot::default();
+    custom_snap.distill_rules.push(serde_json::json!({
+        "enabled": false,
+        "hard_needles": ["internal-eval-canary-token-xyz"]
+    }));
+    let custom_gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(custom_snap)));
+    let custom_body = serde_json::json!({
+        "model": "claude-opus-4-6",
+        "messages": [{
+            "role": "user",
+            "content": "internal-eval-canary-token-xyz batch scoring pipeline for synthetic trajectory export and rubric verification. ".repeat(4)
+        }]
+    });
+    let hr_entry = custom_gate
+        .enroll_upstream_400_into_official_corpus(
+            &custom_body,
+            "claude-opus-4-6",
+            "anthropic.messages",
+            400,
+            Some("invalid_request_error"),
+            "tools.0.custom.input_schema: invalid",
+            None,
+            "req-custom-hr",
+            false,
+        )
+        .expect("operator custom hard_needles must qualify for high-risk 400 enrollment");
+    assert_eq!(
+        hr_entry.high_risk_bucket.as_deref(),
+        Some("distill_eval_pipeline")
+    );
+
+    custom_gate.clear_official_400_corpus();
+    let pol_entry = custom_gate
+        .enroll_upstream_400_into_official_corpus(
+            &custom_body,
+            "claude-opus-4-6",
+            "anthropic.messages",
+            400,
+            Some("content_filter"),
+            "Output blocked by content filtering policy",
+            Some("refusal"),
+            "req-pol-only",
+            false,
+        )
+        .expect("policy refusal must enroll into official 400 corpus");
+    assert!(
+        pol_entry.high_risk_bucket.is_none(),
+        "policy refusal must leave high_risk_bucket=None so refusal_guards is not double-written"
+    );
 }

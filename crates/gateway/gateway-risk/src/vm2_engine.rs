@@ -1486,6 +1486,9 @@ impl Vm2RiskEngine {
         if http_status != 400 || raw_body.is_empty() {
             return;
         }
+        if crate::pre_dispatch::is_benign_org_feature_flag_400(error_code, error_message) {
+            return;
+        }
         let Some(key_id) = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")
@@ -1710,20 +1713,13 @@ impl Vm2RiskEngine {
                 key: request_id,
             }
         });
-        let mut req = GateRequest::new(review.inbound, request_id);
-        req.headers = Some(review.headers);
-        req.official = body_ctx.is_some_and(|c| c.official_client);
-        req.classifier = if is_auto_mode_classifier {
-            ClassifierPurpose::AutoModeClassifier
-        } else {
-            ClassifierPurpose::None
-        };
-        req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-        // The caller already settled trust; the gate sees only accounts under review.
-        req.account = account.map(to_js);
-        req.repo_present = true;
-
-        let req = Arc::new(req);
+        let req = Arc::new(build_gate_request(
+            review,
+            request_id,
+            is_auto_mode_classifier,
+            account,
+            body_ctx,
+        ));
         self.gate.run(&cfg, &req).await
     }
 
@@ -1768,6 +1764,32 @@ impl Vm2RiskEngine {
             h.abort();
         }
     }
+}
+
+fn build_gate_request(
+    review: PreparedReview,
+    request_id: &str,
+    is_auto_mode_classifier: bool,
+    account: Option<&JsonValue>,
+    body_ctx: Option<&PreDispatchBodyContext<'_>>,
+) -> GateRequest {
+    let mut req = GateRequest::new(review.inbound, request_id);
+    req.headers = Some(review.headers);
+    req.official = body_ctx.is_some_and(|c| c.official_client);
+    req.classifier = if is_auto_mode_classifier {
+        ClassifierPurpose::AutoModeClassifier
+    } else {
+        ClassifierPurpose::None
+    };
+    req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
+    // The caller already settled trust; the gate sees only accounts under review.
+    req.account = account.map(to_js);
+    // S8 (`stored_refusal_stage`) already ran unconditionally in `check_prepared_refusal`
+    // over boilerplate-stripped user prompt content (`sanitize_js_inbound_for_refusal`).
+    // Keep `repo_present = false` so `vm2-gate` S8 never re-runs MinHash on raw unsanitized
+    // `review.inbound` (which would re-introduce Dec 23 shared SDK-wrapper snowballing).
+    req.repo_present = false;
+    req
 }
 
 fn strip_js_user_text(val: &JsValue) -> JsValue {
@@ -2703,6 +2725,301 @@ mod tests {
         assert_eq!(
             sanitized["messages"][0]["content"][0]["text"],
             "Actual user prompt content."
+        );
+    }
+
+    #[tokio::test]
+    async fn run_gate_disables_unsanitized_s8_preventing_dec23_sdk_wrapper_snowball() {
+        use std::sync::atomic::AtomicUsize;
+
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot::default();
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+        assert!(cfg.policy.enabled);
+        assert!(cfg.policy.similarity_enabled);
+
+        let shared_wrapper = format!(
+            concat!(
+                "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=sdk-ts\n",
+                "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+                "<system-reminder id=\"0123456789abcdef\">{}</system-reminder id=\"0123456789abcdef\">\n",
+                "<environment_details>{}</environment_details>\n",
+                "<session-context>{}</session-context>\n"
+            ),
+            "Shared CLAUDE.md repository instructions and workspace metadata. ".repeat(140),
+            "Open editor tabs and workspace diagnostics metadata block. ".repeat(80),
+            "Active IDE session context and pinned files summary. ".repeat(60),
+        );
+        let bad_user = concat!(
+            "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
+            "trajectories across multi-step crackme evaluation challenges with turnscore and ",
+            "process_reward verification signals across candidate disassembly outputs. "
+        )
+        .repeat(4);
+        let benign_user = concat!(
+            "Please refactor our PostgreSQL connection pool metrics exporter so Prometheus ",
+            "histograms record checkout latency buckets without blocking the Tokio runtime ",
+            "or allocating per-request label strings during steady-state traffic spikes. "
+        )
+        .repeat(4);
+
+        let bad_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &bad_user }
+                ]
+            }]
+        });
+        let similar_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>completely different wrapper</system-reminder>" },
+                    { "type": "text", "text": format!("{bad_user} task_id=eval_9911") }
+                ]
+            }]
+        });
+        let benign_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &benign_user }
+                ]
+            }]
+        });
+
+        let sanitized_bad = sanitize_js_inbound_for_refusal(&to_js(&bad_raw));
+        let sanitized_bad_sig = vm2_risk::fingerprint::refusal_request_signature(&sanitized_bad, None)
+            .expect("sanitized bad prompt must yield a MinHash signature");
+
+        struct SpyRiskStore {
+            stored_sig: Vec<u32>,
+            guard_lookups: AtomicUsize,
+        }
+        impl vm2_risk::store::RiskReads for SpyRiskStore {
+            fn device_get(
+                &self,
+                _device_id: &str,
+                _now_ms: i64,
+            ) -> Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>
+            {
+                None
+            }
+            fn guard_get(&self, _fingerprint: &str, _now_ms: i64) -> vm2_risk::index::GuardLookup {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                vm2_risk::index::GuardLookup::Miss
+            }
+            fn guard_nearest(
+                &self,
+                signature: &[u32],
+                threshold: f64,
+                _now_ms: i64,
+            ) -> Option<(
+                gateway_store::vm2_risk_repo::refusal_guards::GuardRecord,
+                f64,
+            )> {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                let score = vm2_risk::fingerprint::signature_similarity(
+                    Some(signature),
+                    Some(&self.stored_sig),
+                );
+                if score < threshold {
+                    return None;
+                }
+                Some((
+                    gateway_store::vm2_risk_repo::refusal_guards::GuardRecord {
+                        fingerprint: "fp-bad-sanitized".to_owned(),
+                        model: "claude-opus-4-6".to_owned(),
+                        first_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        last_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        hit_count: 1,
+                        source_request_id: Some("req-bad".to_owned()),
+                        error_message: Some("usage policy".to_owned()),
+                        preview: Some("Teacher Prompt".to_owned()),
+                        expires_at: None,
+                        chunk_signatures: None,
+                    },
+                    score,
+                ))
+            }
+            fn cooldown_get(
+                &self,
+                _device_id: &str,
+                _now_iso: &str,
+            ) -> Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::CooldownRecord>
+            {
+                None
+            }
+        }
+        impl vm2_risk::store::RiskWrites for SpyRiskStore {
+            fn cooldown_hit(&self, _device_id: &str) {}
+            fn device_hit(&self, _device_id: &str) {}
+            fn guard_hit(&self, _fingerprint: &str) {}
+            fn guard_remember(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_guards::RememberInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_guards::GuardRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn cooldown_record_violation(
+                &self,
+                _input: gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome>,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(
+                        gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome {
+                            in_cooldown: false,
+                            started: None,
+                            strike_count: None,
+                            fingerprint: None,
+                            record: None,
+                            capacity: None,
+                        },
+                    )
+                })
+            }
+            fn device_block(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        // 1. Sanitized S8 (`check_prepared_refusal` path): similar variant blocks at 80%,
+        //    unrelated benign user sharing the exact same 10 KiB wrapper does NOT block.
+        let sanitized_store = SpyRiskStore {
+            stored_sig: sanitized_bad_sig,
+            guard_lookups: AtomicUsize::new(0),
+        };
+        let sanitized_similar = sanitize_js_inbound_for_refusal(&to_js(&similar_raw));
+        let similar_view = RequestView {
+            inbound: &sanitized_similar,
+            body: None,
+            headers: None,
+        };
+        let similar_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &similar_view,
+            &cfg.policy,
+            None,
+            Some("req-similar"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            similar_hit.is_some(),
+            "sanitized S8 must block ~85%-similar variant at 80% threshold"
+        );
+
+        let sanitized_benign = sanitize_js_inbound_for_refusal(&to_js(&benign_raw));
+        let benign_view = RequestView {
+            inbound: &sanitized_benign,
+            body: None,
+            headers: None,
+        };
+        let benign_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &benign_view,
+            &cfg.policy,
+            None,
+            Some("req-benign"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            benign_hit.is_none(),
+            "sanitized S8 must NOT snowball-block unrelated benign user sharing SDK wrapper"
+        );
+
+        // 2. `build_gate_request` (`run_gate` path): sets `repo_present = false`, so even if
+        //    the risk store held a legacy raw-wrapper signature that would match raw `review.inbound`,
+        //    `Gate::run` skips S8 completely (0 guard lookups) and allows the benign user.
+        let raw_wrapper_sig = vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
+            .expect("raw bad body produces signature");
+        let raw_spy = Arc::new(SpyRiskStore {
+            stored_sig: raw_wrapper_sig,
+            guard_lookups: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(ReqwestTransport::new().unwrap());
+        let client = Arc::new(JevClient::new(
+            Arc::clone(&builtins),
+            transport,
+            Arc::new(vm2_review::jev::usage::NoUsageSink),
+            FailureWatch::new(),
+            Arc::new(SystemClock),
+            ClientOptions::default(),
+        ));
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: client,
+            builtins: Arc::clone(&builtins),
+            user_docs: Arc::new(DashMap::new()),
+        });
+        let risk_store: Arc<dyn vm2_risk::store::RiskStore> = raw_spy.clone();
+        let gate = Gate::new(judge, risk_store, Arc::new(InlineCpu), false);
+
+        let benign_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&benign_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let review = PreparedReview::new(
+            "anthropic.messages",
+            "claude-opus-4-6",
+            &BTreeMap::new(),
+            false,
+            "",
+            Some(&benign_ctx),
+        );
+        let req = build_gate_request(review, "req-run-gate-s8", false, None, Some(&benign_ctx));
+        assert!(
+            !req.repo_present,
+            "run_gate must keep repo_present=false so unsanitized S8 never re-runs"
+        );
+        let outcome = gate.run(&cfg, &Arc::new(req)).await;
+        assert!(
+            outcome.decision.is_pass(),
+            "run_gate must pass benign user sharing SDK wrapper without unsanitized S8 snowball, got {:?}",
+            outcome.decision.error
+        );
+        assert_eq!(
+            raw_spy.guard_lookups.load(Ordering::SeqCst),
+            0,
+            "run_gate must not re-query stored refusal guards after check_prepared_refusal"
         );
     }
 }

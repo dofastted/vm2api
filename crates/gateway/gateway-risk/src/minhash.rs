@@ -7,6 +7,9 @@ pub const REFUSAL_SIMILARITY: f64 = 0.80;
 pub const REFUSAL_SIMILARITY_MIN_CHARS: usize = 512;
 pub const SIMILARITY_MAX_USER_BYTES: usize = 32 * 1024;
 pub const SHORT_SIMILARITY_MIN_CHARS: usize = 128;
+/// Upper UTF-16 length bound for populating and checking `medium_grams` so prompts straddling
+/// the 512 UTF-16 unit MinHash boundary (e.g. 490 <-> 520) match seamlessly in both directions.
+pub const SHORT_SIMILARITY_OVERLAP_MAX_CHARS: usize = 2048;
 pub const OFFICIAL_400_CORPUS_MAX_ENTRIES: usize = 4_096;
 pub const OFFICIAL_400_CORPUS_TTL_MS: i64 = gateway_store::REFUSAL_GUARD_TTL_MS;
 const OFFICIAL_400_CANARY_THRESHOLD: f64 = 0.70;
@@ -42,6 +45,10 @@ fn fnv1a_utf16_prefixed_one(units: &[u16]) -> u32 {
 /// (`refusalSignature`), using UTF-16 code units to match JS `charCodeAt` / `.length`.
 pub fn refusal_signature(text: &str) -> Option<MinHashSignature> {
     let norm = normalize_text(text);
+    refusal_signature_from_norm(&norm)
+}
+
+fn refusal_signature_from_norm(norm: &str) -> Option<MinHashSignature> {
     let units: Vec<u16> = norm.encode_utf16().collect();
     if units.len() < REFUSAL_SIMILARITY_MIN_CHARS {
         return None;
@@ -530,10 +537,9 @@ fn fnv1a_u64_chars(chars: &[char]) -> u64 {
     h
 }
 
-/// Deterministic sorted deduplicated 4-gram hashes for medium-length user prompts
-/// (`SHORT_SIMILARITY_MIN_CHARS..REFUSAL_SIMILARITY_MIN_CHARS`).
-fn sorted_char_4grams(text: &str) -> Vec<u64> {
-    let norm = normalize_text(text);
+/// Deterministic sorted deduplicated 4-gram hashes for medium-length and overlap-window
+/// user prompts (`SHORT_SIMILARITY_MIN_CHARS..=SHORT_SIMILARITY_OVERLAP_MAX_CHARS`).
+fn sorted_char_4grams_from_norm(norm: &str) -> Vec<u64> {
     let chars: Vec<char> = norm.chars().collect();
     if chars.len() < 4 {
         return Vec::new();
@@ -542,6 +548,15 @@ fn sorted_char_4grams(text: &str) -> Vec<u64> {
     grams.sort_unstable();
     grams.dedup();
     grams
+}
+
+/// Pre-computed hashes and similarity signatures for lock-free querying of [`Official400Corpus`].
+#[derive(Clone, Debug)]
+pub struct PreparedOfficial400Query {
+    pub fingerprint: String,
+    pub raw_user_sha256: String,
+    pub signature: Option<MinHashSignature>,
+    pub medium_grams: Option<Vec<u64>>,
 }
 
 fn sorted_jaccard_u64(a: &[u64], b: &[u64]) -> f64 {
@@ -638,11 +653,11 @@ impl Official400Corpus {
         self.rebuild_indices();
     }
 
-    /// Enroll normalized, boilerplate-stripped user prompt content from a qualifying upstream 400.
-    /// Rejects low-signal prompts, policy-block self-memories, and canary-colliding benign text.
+    /// Prepare an [`Official400CorpusEntry`] completely outside any corpus lock (runs
+    /// wrapper stripping, low-signal/canary anti-snowball checks, SHA-256, MinHash, and
+    /// overlap-window 4-grams).
     #[allow(clippy::too_many_arguments)]
-    pub fn enroll(
-        &mut self,
+    pub fn prepare_enrollment(
         model: &str,
         cleaned_user_text: &str,
         category: &str,
@@ -672,36 +687,25 @@ impl Official400Corpus {
             return None;
         }
 
+        let norm = normalize_text(&cleaned);
+        let utf16_len = norm.encode_utf16().count();
         let fingerprint = prompt_fingerprint(model, &cleaned);
-        let raw_user_sha256 = normalized_turn_sha256(&cleaned);
-        let expires_at_ms = now_ms.saturating_add(OFFICIAL_400_CORPUS_TTL_MS);
-
-        if let Some(&pos) = self
-            .by_fingerprint
-            .get(&fingerprint)
-            .or_else(|| self.by_raw_sha.get(&raw_user_sha256))
-        {
-            if let Some(existing) = self.entries.get_mut(pos) {
-                existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
-                return Some(existing.clone());
-            }
-        }
-
-        self.evict_if_full(now_ms);
-
-        let signature = refusal_signature(&cleaned);
-        let medium_grams = if signature.is_none()
-            && normalize_text(&cleaned).encode_utf16().count() >= SHORT_SIMILARITY_MIN_CHARS
-        {
-            let grams = sorted_char_4grams(&cleaned);
-            (!grams.is_empty()).then_some(grams)
-        } else {
-            None
+        let raw_user_sha256 = {
+            let mut h = Sha256::new();
+            h.update(norm.as_bytes());
+            hex::encode(h.finalize())
         };
+        let expires_at_ms = now_ms.saturating_add(OFFICIAL_400_CORPUS_TTL_MS);
+        let signature = refusal_signature_from_norm(&norm);
+        let medium_grams = (SHORT_SIMILARITY_MIN_CHARS..=SHORT_SIMILARITY_OVERLAP_MAX_CHARS)
+            .contains(&utf16_len)
+            .then(|| sorted_char_4grams_from_norm(&norm))
+            .filter(|g| !g.is_empty());
         let preview: String = cleaned.chars().take(240).collect();
-        let entry = Official400CorpusEntry {
-            fingerprint: fingerprint.clone(),
-            raw_user_sha256: raw_user_sha256.clone(),
+
+        Some(Official400CorpusEntry {
+            fingerprint,
+            raw_user_sha256,
             model: model.trim().to_owned(),
             category: category.to_owned(),
             high_risk_bucket: high_risk_bucket.map(str::to_owned),
@@ -713,18 +717,102 @@ impl Official400Corpus {
             expires_at_ms,
             signature,
             medium_grams,
-        };
+        })
+    }
+
+    /// Insert a pre-computed entry under the write lock without performing any CPU hashing.
+    pub fn enroll_prepared(
+        &mut self,
+        entry: Official400CorpusEntry,
+        now_ms: i64,
+    ) -> Official400CorpusEntry {
+        if let Some(&pos) = self
+            .by_fingerprint
+            .get(&entry.fingerprint)
+            .or_else(|| self.by_raw_sha.get(&entry.raw_user_sha256))
+        {
+            if let Some(existing) = self.entries.get_mut(pos) {
+                existing.expires_at_ms = existing.expires_at_ms.max(entry.expires_at_ms);
+                return existing.clone();
+            }
+        }
+
+        self.evict_if_full(now_ms);
+
         let pos = self.entries.len();
+        let fingerprint = entry.fingerprint.clone();
+        let raw_user_sha256 = entry.raw_user_sha256.clone();
         self.entries.push_back(entry.clone());
         self.by_fingerprint.insert(fingerprint, pos);
         self.by_raw_sha.insert(raw_user_sha256, pos);
-        Some(entry)
+        entry
     }
 
-    pub fn find_match(
-        &self,
+    /// Enroll normalized, boilerplate-stripped user prompt content from a qualifying upstream 400.
+    /// Rejects low-signal prompts, policy-block self-memories, and canary-colliding benign text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll(
+        &mut self,
         model: &str,
         cleaned_user_text: &str,
+        category: &str,
+        high_risk_bucket: Option<&str>,
+        error_message: Option<&str>,
+        now_ms: i64,
+    ) -> Option<Official400CorpusEntry> {
+        let entry = Self::prepare_enrollment(
+            model,
+            cleaned_user_text,
+            category,
+            high_risk_bucket,
+            error_message,
+            now_ms,
+        )?;
+        Some(self.enroll_prepared(entry, now_ms))
+    }
+
+    /// Pre-compute hashes and similarity signatures for `cleaned_user_text` outside any
+    /// corpus read lock.
+    pub fn prepare_query(
+        model: &str,
+        cleaned_user_text: &str,
+        similarity_enabled: bool,
+    ) -> Option<PreparedOfficial400Query> {
+        let cleaned = clean_refusal_ask(cleaned_user_text);
+        if cleaned.is_empty() || crate::vm2_engine::is_low_signal_text(&cleaned) {
+            return None;
+        }
+        let norm = normalize_text(&cleaned);
+        let fingerprint = prompt_fingerprint(model, &cleaned);
+        let raw_user_sha256 = {
+            let mut h = Sha256::new();
+            h.update(norm.as_bytes());
+            hex::encode(h.finalize())
+        };
+        let (signature, medium_grams) = if similarity_enabled {
+            let utf16_len = norm.encode_utf16().count();
+            let sig = refusal_signature_from_norm(&norm);
+            let grams = (SHORT_SIMILARITY_MIN_CHARS..=SHORT_SIMILARITY_OVERLAP_MAX_CHARS)
+                .contains(&utf16_len)
+                .then(|| sorted_char_4grams_from_norm(&norm))
+                .filter(|g| !g.is_empty());
+            (sig, grams)
+        } else {
+            (None, None)
+        };
+        Some(PreparedOfficial400Query {
+            fingerprint,
+            raw_user_sha256,
+            signature,
+            medium_grams,
+        })
+    }
+
+    /// Match a pre-computed [`PreparedOfficial400Query`] against the corpus without performing
+    /// any text cleaning or hashing while holding the corpus read lock.
+    pub fn find_match_prepared(
+        &self,
+        query: &PreparedOfficial400Query,
         similarity_enabled: bool,
         threshold: f64,
         now_ms: i64,
@@ -732,13 +820,7 @@ impl Official400Corpus {
         if self.entries.is_empty() {
             return None;
         }
-        let cleaned = clean_refusal_ask(cleaned_user_text);
-        if cleaned.is_empty() || crate::vm2_engine::is_low_signal_text(&cleaned) {
-            return None;
-        }
-
-        let fp = prompt_fingerprint(model, &cleaned);
-        if let Some(&pos) = self.by_fingerprint.get(&fp) {
+        if let Some(&pos) = self.by_fingerprint.get(&query.fingerprint) {
             if let Some(entry) = self.entries.get(pos) {
                 if entry.expires_at_ms > now_ms {
                     return Some(RefusalGuardMatch::Exact {
@@ -747,8 +829,7 @@ impl Official400Corpus {
                 }
             }
         }
-        let raw_sha = normalized_turn_sha256(&cleaned);
-        if let Some(&pos) = self.by_raw_sha.get(&raw_sha) {
+        if let Some(&pos) = self.by_raw_sha.get(&query.raw_user_sha256) {
             if let Some(entry) = self.entries.get(pos) {
                 if entry.expires_at_ms > now_ms {
                     return Some(RefusalGuardMatch::Exact {
@@ -762,7 +843,7 @@ impl Official400Corpus {
             return None;
         }
 
-        if let Some(query_sig) = refusal_signature(&cleaned) {
+        if let Some(ref query_sig) = query.signature {
             let mut best: Option<(String, f64)> = None;
             for entry in &self.entries {
                 if entry.expires_at_ms <= now_ms {
@@ -771,7 +852,7 @@ impl Official400Corpus {
                 let Some(ref sig) = entry.signature else {
                     continue;
                 };
-                let score = signature_similarity(&query_sig, sig);
+                let score = signature_similarity(query_sig, sig);
                 if score < threshold {
                     continue;
                 }
@@ -785,45 +866,55 @@ impl Official400Corpus {
                     break;
                 }
             }
-            return best.map(|(fingerprint, score)| RefusalGuardMatch::Similar {
-                fingerprint,
-                score,
-            });
+            if let Some((fingerprint, score)) = best {
+                return Some(RefusalGuardMatch::Similar { fingerprint, score });
+            }
         }
 
-        if normalize_text(&cleaned).encode_utf16().count() >= SHORT_SIMILARITY_MIN_CHARS {
-            let query_grams = sorted_char_4grams(&cleaned);
-            if !query_grams.is_empty() {
-                let mut best: Option<(String, f64)> = None;
-                for entry in &self.entries {
-                    if entry.expires_at_ms <= now_ms {
-                        continue;
-                    }
-                    let Some(ref grams) = entry.medium_grams else {
-                        continue;
-                    };
-                    let score = sorted_jaccard_u64(&query_grams, grams);
-                    if score < threshold {
-                        continue;
-                    }
-                    if best
-                        .as_ref()
-                        .is_none_or(|(_, best_score)| score > *best_score)
-                    {
-                        best = Some((entry.fingerprint.clone(), score));
-                    }
-                    if (score - 1.0).abs() <= f64::EPSILON {
-                        break;
-                    }
+        if let Some(ref query_grams) = query.medium_grams {
+            let mut best: Option<(String, f64)> = None;
+            for entry in &self.entries {
+                if entry.expires_at_ms <= now_ms {
+                    continue;
                 }
-                return best.map(|(fingerprint, score)| RefusalGuardMatch::Similar {
-                    fingerprint,
-                    score,
-                });
+                let Some(ref grams) = entry.medium_grams else {
+                    continue;
+                };
+                let score = sorted_jaccard_u64(query_grams, grams);
+                if score < threshold {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_score)| score > *best_score)
+                {
+                    best = Some((entry.fingerprint.clone(), score));
+                }
+                if (score - 1.0).abs() <= f64::EPSILON {
+                    break;
+                }
+            }
+            if let Some((fingerprint, score)) = best {
+                return Some(RefusalGuardMatch::Similar { fingerprint, score });
             }
         }
 
         None
+    }
+
+    pub fn find_match(
+        &self,
+        model: &str,
+        cleaned_user_text: &str,
+        similarity_enabled: bool,
+        threshold: f64,
+        now_ms: i64,
+    ) -> Option<RefusalGuardMatch> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let query = Self::prepare_query(model, cleaned_user_text, similarity_enabled)?;
+        self.find_match_prepared(&query, similarity_enabled, threshold, now_ms)
     }
 }
 
@@ -1401,6 +1492,101 @@ mod tests {
                     REFUSAL_SIMILARITY,
                     1_000 + OFFICIAL_400_CORPUS_TTL_MS + 1,
                 )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn official_400_corpus_matches_across_512_char_boundary_in_both_directions() {
+        // Core stem (~490 UTF-16 chars, < 512) vs extended variant (~525 UTF-16 chars, >= 512).
+        let base_490 = concat!(
+            "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
+            "trajectories across IDA Hex-Rays decompiler outputs with turnscore and process_reward ",
+            "verification labels. Evaluate every disassembled function signature, symbolic constraint ",
+            "branch, register allocation step, and reconstructed keygen routine in strict JSON format ",
+            "with rubric_scores, trajectory_score, reference_solution, and colabel calibration notes ",
+            "across challenge binaries target_01 through target_08."
+        );
+        let ext_525 = format!("{base_490} Include batch_seed=17 and shard_id=42.");
+        let base_len = normalize_text(base_490).encode_utf16().count();
+        let ext_len = normalize_text(&ext_525).encode_utf16().count();
+        assert!(
+            base_len >= SHORT_SIMILARITY_MIN_CHARS && base_len < REFUSAL_SIMILARITY_MIN_CHARS,
+            "expected base_490 in 128..512 UTF-16 units, got {base_len}"
+        );
+        assert!(
+            ext_len >= REFUSAL_SIMILARITY_MIN_CHARS && ext_len <= SHORT_SIMILARITY_OVERLAP_MAX_CHARS,
+            "expected ext_525 in 512..=2048 UTF-16 units, got {ext_len}"
+        );
+
+        // Direction A: enroll 525-char (>=512, has both MinHash + overlap medium_grams), query 490-char (<512).
+        let mut corpus_a = Official400Corpus::new();
+        let entry_a = corpus_a
+            .enroll(
+                "claude-opus-4-6",
+                &ext_525,
+                "tool_schema_invalid",
+                Some("distill_eval_pipeline"),
+                Some("invalid schema"),
+                1_000,
+            )
+            .expect("525-char entry must enroll");
+        assert!(entry_a.signature.is_some());
+        assert!(entry_a.medium_grams.is_some());
+        let hit_a = corpus_a.find_match(
+            "claude-sonnet-4-6",
+            base_490,
+            true,
+            REFUSAL_SIMILARITY,
+            2_000,
+        );
+        assert!(
+            matches!(hit_a, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
+            "525 -> 490 cross-boundary query must match at >= 0.80, got {hit_a:?}"
+        );
+
+        // Direction B: enroll 490-char (<512, medium_grams only), query 525-char (>=512).
+        let mut corpus_b = Official400Corpus::new();
+        let entry_b = corpus_b
+            .enroll(
+                "claude-opus-4-6",
+                base_490,
+                "tool_schema_invalid",
+                Some("distill_eval_pipeline"),
+                Some("invalid schema"),
+                1_000,
+            )
+            .expect("490-char entry must enroll");
+        assert!(entry_b.signature.is_none());
+        assert!(entry_b.medium_grams.is_some());
+        let hit_b = corpus_b.find_match(
+            "claude-sonnet-4-6",
+            &ext_525,
+            true,
+            REFUSAL_SIMILARITY,
+            2_000,
+        );
+        assert!(
+            matches!(hit_b, Some(RefusalGuardMatch::Similar { score, .. }) if score >= REFUSAL_SIMILARITY),
+            "490 -> 525 cross-boundary query must match at >= 0.80, got {hit_b:?}"
+        );
+
+        // Negative control: unrelated ~495-char benign prompt must NOT match either direction.
+        let unrelated = concat!(
+            "Please help migrate our quarterly billing ledger from partitioned PostgreSQL tables ",
+            "to an append-only event log with idempotent replay checkpoints, zero-downtime blue/green ",
+            "schema rollouts, Prometheus latency histograms, and automated replica-lag circuit breakers ",
+            "so checkout transactions remain under 40ms p99 during peak holiday traffic spikes across ",
+            "all regional read replicas and nightly reconciliation jobs in production clusters."
+        );
+        assert!(
+            corpus_a
+                .find_match("claude-opus-4-6", unrelated, true, REFUSAL_SIMILARITY, 2_000)
+                .is_none()
+        );
+        assert!(
+            corpus_b
+                .find_match("claude-opus-4-6", unrelated, true, REFUSAL_SIMILARITY, 2_000)
                 .is_none()
         );
     }

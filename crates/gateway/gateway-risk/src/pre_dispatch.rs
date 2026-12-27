@@ -660,6 +660,8 @@ pub fn classify_upstream_400_corpus_enrollment(
     stop_reason: Option<&str>,
     official_client: bool,
     extra_high_risk_patterns: &[String],
+    snapshot_distill: Option<&DistillRulesConfig>,
+    jev_config: &serde_json::Value,
     regex_cache: &CompiledRegexCache,
 ) -> Upstream400CorpusEligibility {
     if http_status != 400 {
@@ -721,23 +723,27 @@ pub fn classify_upstream_400_corpus_enrollment(
         };
     }
 
-    // High-precision distill markers (hard_needles, patterns, fingerprints, thinking-leak rules;
-    // omit soft generic needles like `<answer>` so normal client config errors are never enrolled).
-    let mut distill_probe = DistillRulesConfig::default();
+    // High-precision distill markers honoring operator snapshot rules (`hard_needles`,
+    // `patterns`, `fingerprints`, and builtin distill/thinking-leak hard rules; clear soft
+    // generic `needles` like `<answer>` so normal client config errors are never enrolled).
+    let mut distill_probe = snapshot_distill.cloned().unwrap_or_default();
     distill_probe.enabled = true;
     distill_probe.needles.clear();
-    if match_distill_rules(
+    if let Some(hit) = match_distill_rules(
         model,
         &scan_text,
         &distill_probe,
-        &serde_json::Value::Null,
+        jev_config,
         regex_cache,
-    )
-    .is_some()
-    {
+    ) {
+        let bucket = match hit.rule {
+            "distill_hard_policy" => "distill_hard_policy",
+            "distill:thinking_leak" => "distill_thinking_leak",
+            _ => "distill_eval_pipeline",
+        };
         return Upstream400CorpusEligibility::EnrollHighRiskPipeline400 {
             category: verdict.category,
-            bucket: "distill_eval_pipeline",
+            bucket,
         };
     }
 
@@ -1444,6 +1450,8 @@ impl UnifiedPreDispatchGate {
             .filter(|s| !s.is_empty())
             .unwrap_or(model_hint);
 
+        let distill_cfg =
+            DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
         let eligibility = classify_upstream_400_corpus_enrollment(
             model,
             protocol,
@@ -1454,6 +1462,8 @@ impl UnifiedPreDispatchGate {
             stop_reason,
             official_client,
             &hard_policy.high_risk_rpm_patterns,
+            Some(&distill_cfg),
+            &snapshot.jev_config,
             &self.regex_cache,
         );
         let (category, bucket) = match eligibility {
@@ -1470,16 +1480,20 @@ impl UnifiedPreDispatchGate {
 
         let cleaned_user = extract_cleaned_refusal_user_text(inbound_json)?;
         let now_ms = Utc::now().timestamp_millis();
-        let enrolled = self.official_400_corpus.write().ok().and_then(|mut corpus| {
-            corpus.enroll(
-                model,
-                &cleaned_user,
-                category,
-                bucket,
-                Some(error_message),
-                now_ms,
-            )
-        })?;
+        // Prepare hashes, canary anti-snowball checks, and similarity signatures outside the lock.
+        let prepared = Official400Corpus::prepare_enrollment(
+            model,
+            &cleaned_user,
+            category,
+            bucket,
+            Some(error_message),
+            now_ms,
+        )?;
+        let enrolled = self
+            .official_400_corpus
+            .write()
+            .ok()
+            .map(|mut corpus| corpus.enroll_prepared(prepared, now_ms))?;
         tracing::warn!(
             target: "gateway_risk::official_400_enrolled",
             request_id = %request_id,
@@ -3584,9 +3598,26 @@ impl UnifiedPreDispatchGate {
             };
 
             if let Some(ref cleaned) = cleaned_user {
-                let official_hit = self.official_400_corpus.read().ok().and_then(|corpus| {
-                    corpus.find_match(&input.model, cleaned, similarity_enabled, threshold, now_ms)
-                });
+                let corpus_non_empty = self
+                    .official_400_corpus
+                    .read()
+                    .is_ok_and(|corpus| !corpus.is_empty());
+                let official_hit = if corpus_non_empty {
+                    // Compute SHA-256, MinHash, and overlap 4-grams outside the sync `RwLock`.
+                    Official400Corpus::prepare_query(&input.model, cleaned, similarity_enabled)
+                        .and_then(|prepared| {
+                            self.official_400_corpus.read().ok().and_then(|corpus| {
+                                corpus.find_match_prepared(
+                                    &prepared,
+                                    similarity_enabled,
+                                    threshold,
+                                    now_ms,
+                                )
+                            })
+                        })
+                } else {
+                    None
+                };
                 if let Some(matched) = official_hit {
                     let message = match &matched {
                         RefusalGuardMatch::Exact { fingerprint } => {
@@ -4532,8 +4563,10 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
     ) {
         let snapshot = self.store.refusal_policy_snapshot();
         let upstream_400_on = setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
+        let benign_org_flag =
+            http_status == 400 && is_benign_org_feature_flag_400(error_code, error_message);
         if let Some(vm2) = self.vm2_engine.as_ref() {
-            if upstream_400_on {
+            if upstream_400_on && !benign_org_flag {
                 vm2.remember_upstream_400_replay(
                     api_key_id,
                     protocol,
@@ -4549,7 +4582,11 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         }
 
         const MAX_ENROLL_PARSE_BYTES: usize = 2 * 1024 * 1024;
-        if http_status == 400 && !raw_body.is_empty() && raw_body.len() <= MAX_ENROLL_PARSE_BYTES {
+        if http_status == 400
+            && !benign_org_flag
+            && !raw_body.is_empty()
+            && raw_body.len() <= MAX_ENROLL_PARSE_BYTES
+        {
             if let Ok(inbound_json) = serde_json::from_slice::<serde_json::Value>(raw_body) {
                 let model = inbound_json
                     .get("model")
@@ -4566,22 +4603,28 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                     request_id,
                     false,
                 ) {
-                    if let Some(vm2) = self.vm2_engine.as_ref() {
-                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                            let vm2 = Arc::clone(vm2);
-                            let req_id = request_id.to_owned();
-                            let sig_encoded = entry.signature.as_ref().map(encode_signature);
-                            rt.spawn(async move {
-                                vm2.remember_official_400_guard(
-                                    entry.fingerprint,
-                                    entry.model,
-                                    req_id,
-                                    entry.error_message,
-                                    entry.preview,
-                                    sig_encoded,
-                                )
-                                .await;
-                            });
+                    // Policy refusals (`high_risk_bucket == None`) are already persisted into
+                    // `refusal_guards` by `remember_upstream_refusal_body` ->
+                    // `vm2.remember_upstream_refusal(...)`; only persist non-policy high-risk
+                    // pipeline 400s here so policy refusals never write duplicate guard rows.
+                    if entry.high_risk_bucket.is_some() {
+                        if let Some(vm2) = self.vm2_engine.as_ref() {
+                            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                let vm2 = Arc::clone(vm2);
+                                let req_id = request_id.to_owned();
+                                let sig_encoded = entry.signature.as_ref().map(encode_signature);
+                                rt.spawn(async move {
+                                    vm2.remember_official_400_guard(
+                                        entry.fingerprint,
+                                        entry.model,
+                                        req_id,
+                                        entry.error_message,
+                                        entry.preview,
+                                        sig_encoded,
+                                    )
+                                    .await;
+                                });
+                            }
                         }
                     }
                 }
