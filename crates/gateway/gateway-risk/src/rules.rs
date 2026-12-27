@@ -1446,6 +1446,292 @@ fn scan_distill(
     None
 }
 
+const HIGH_RISK_PIPELINE_SCAN_CAP: usize = 65_536;
+pub const HIGH_RISK_NO_BILLING_TOOL_THRESHOLD: usize = 30;
+
+/// High-risk AI-lab / reverse-engineering / distillation-eval pipeline bucket used for
+/// per-key RPM throttling and upstream-400 similarity corpus auto-enrollment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HighRiskPipelineBucket {
+    ReCtfBench,
+    DistillEvalPipeline,
+    AutomatedReviewMaxEffort,
+    Custom,
+}
+
+impl HighRiskPipelineBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReCtfBench => "re_ctf_bench",
+            Self::DistillEvalPipeline => "distill_eval_pipeline",
+            Self::AutomatedReviewMaxEffort => "automated_review_max_effort",
+            Self::Custom => "custom_high_risk",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HighRiskPipelineMatch {
+    pub bucket: HighRiskPipelineBucket,
+    pub signal: &'static str,
+}
+
+struct HighRiskPipelineMatchers {
+    formal_code_review: Regex,
+    teacher_prompt: Regex,
+    build_train_data: Regex,
+    turnscore: Regex,
+    process_reward: Regex,
+    colabel: Regex,
+    deep_search_rubrics: Regex,
+    distill_schema_keys: Regex,
+    rvpack: Regex,
+    ida_hexrays: Regex,
+    re_tool_signal: Regex,
+    re_ctf_harness_signal: Regex,
+}
+
+fn high_risk_pipeline_matchers() -> &'static HighRiskPipelineMatchers {
+    static MATCHERS: OnceLock<HighRiskPipelineMatchers> = OnceLock::new();
+    MATCHERS.get_or_init(|| HighRiskPipelineMatchers {
+        formal_code_review: Regex::new(r"(?i)\bformal\s+code[- ]review\s+phase\b").unwrap(),
+        teacher_prompt: Regex::new(r"(?i)\bteacher[\s_-]+prompt\b").unwrap(),
+        build_train_data: Regex::new(
+            r"(?i)\b(?:build|generate|create|export)_(?:train|sft|dpo|rlhf)_data\b",
+        )
+        .unwrap(),
+        turnscore: Regex::new(r"(?i)\bturn[_-]?score\b").unwrap(),
+        process_reward: Regex::new(r"(?i)(?:过程奖励|\bprocess_reward(?:_model|_score)?\b)")
+            .unwrap(),
+        colabel: Regex::new(r"(?i)\bco[_-]?label(?:ing|er|ed)?\b").unwrap(),
+        deep_search_rubrics: Regex::new(r"(?i)\bdeep_search_rubrics?\b").unwrap(),
+        distill_schema_keys: Regex::new(
+            r#"(?i)["']?(teacher_response|student_response|rubric_scores?|grading_rubric|reward_score|trajectory_score|reference_solution|distill_target)["']?\s*:"#,
+        )
+        .unwrap(),
+        rvpack: Regex::new(r"(?i)\brvpack\b").unwrap(),
+        ida_hexrays: Regex::new(r"(?i)(?:\bida[_-]?hexrays\b|\bhex-?rays\s+decompiler\b)")
+            .unwrap(),
+        re_tool_signal: Regex::new(
+            r"(?i)\b(?:hex-?rays|ida\s*pro|idapython|ghidra|radare2|r2pipe|angr|pwntools|decompiled\s+(?:c|pseudocode)|__fastcall|sub_[0-9a-f]{4,})\b",
+        )
+        .unwrap(),
+        re_ctf_harness_signal: Regex::new(
+            r"(?i)(?:\b(?:solve\.py|exploit\.py|crackme|keygenme|reverse\s+engineering\s+(?:challenge|benchmark|ctf)|ctf\s+challenge)\b|\b(?:flag|ctf)\{[^}\s]{3,}\})",
+        )
+        .unwrap(),
+    })
+}
+
+fn value_starts_with_billing_header(s: &str) -> bool {
+    const PREFIX: &[u8] = b"x-anthropic-billing-header:";
+    let trimmed = s.trim_start();
+    trimmed
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(PREFIX))
+}
+
+/// True when `inbound_json.system` carries an official `x-anthropic-billing-header:` block.
+pub fn inbound_has_billing_header(inbound_json: &serde_json::Value) -> bool {
+    let Some(sys) = inbound_json.get("system") else {
+        return false;
+    };
+    match sys {
+        serde_json::Value::String(s) => value_starts_with_billing_header(s),
+        serde_json::Value::Array(items) => items.iter().any(|item| match item {
+            serde_json::Value::String(s) => value_starts_with_billing_header(s),
+            serde_json::Value::Object(obj) => obj
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(value_starts_with_billing_header),
+            _ => false,
+        }),
+        serde_json::Value::Object(obj) => obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(value_starts_with_billing_header),
+        _ => false,
+    }
+}
+
+/// True when `inbound_json` requests `effort = "max"` (via `output_config.effort`,
+/// `reasoning.effort`, or top-level `effort`).
+pub fn inbound_requests_max_effort(inbound_json: &serde_json::Value) -> bool {
+    [
+        inbound_json.pointer("/output_config/effort"),
+        inbound_json.pointer("/reasoning/effort"),
+        inbound_json.get("effort"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .any(|v| v.trim().eq_ignore_ascii_case("max"))
+}
+
+/// Number of tool definitions declared in `inbound_json.tools` (or `request.tools`).
+pub fn inbound_tool_count(inbound_json: &serde_json::Value) -> usize {
+    inbound_json
+        .get("tools")
+        .or_else(|| inbound_json.pointer("/request/tools"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+/// Detect high-risk AI-lab reverse-engineering, distillation/eval labeling, or spoofed
+/// automated code-review max-effort pipeline requests for per-key RPM limiting.
+pub fn detect_high_risk_pipeline_request(
+    model: &str,
+    protocol: &str,
+    inbound_json: Option<&serde_json::Value>,
+    scan_text: &str,
+    official_client: bool,
+) -> Option<HighRiskPipelineMatch> {
+    detect_high_risk_pipeline_with_custom(
+        model,
+        protocol,
+        inbound_json,
+        scan_text,
+        official_client,
+        &[],
+        None,
+    )
+}
+
+/// Same as [`detect_high_risk_pipeline_request`], also evaluating optional operator-configured
+/// `extra_patterns` via `regex_cache`.
+pub fn detect_high_risk_pipeline_with_custom(
+    model: &str,
+    protocol: &str,
+    inbound_json: Option<&serde_json::Value>,
+    scan_text: &str,
+    official_client: bool,
+    extra_patterns: &[String],
+    regex_cache: Option<&CompiledRegexCache>,
+) -> Option<HighRiskPipelineMatch> {
+    let m = high_risk_pipeline_matchers();
+
+    // 1. Structural signature: spoofed Anthropic harness with >= 30 tools (e.g. 39 tools),
+    //    no `x-anthropic-billing-header:`, non-official client, and `effort = "max"`.
+    if let Some(body) = inbound_json {
+        if is_anthropic_model(model, protocol)
+            && !official_client
+            && !inbound_has_billing_header(body)
+            && inbound_tool_count(body) >= HIGH_RISK_NO_BILLING_TOOL_THRESHOLD
+            && inbound_requests_max_effort(body)
+        {
+            return Some(HighRiskPipelineMatch {
+                bucket: HighRiskPipelineBucket::AutomatedReviewMaxEffort,
+                signal: "high_tool_count_no_billing_max_effort",
+            });
+        }
+    }
+
+    if scan_text.is_empty() {
+        return None;
+    }
+    let clipped;
+    let bounded = if scan_text.len() > HIGH_RISK_PIPELINE_SCAN_CAP
+        && scan_text.chars().count() > HIGH_RISK_PIPELINE_SCAN_CAP
+    {
+        clipped = clip_head_tail(scan_text, HIGH_RISK_PIPELINE_SCAN_CAP);
+        clipped.as_str()
+    } else {
+        scan_text
+    };
+
+    if m.formal_code_review.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::AutomatedReviewMaxEffort,
+            signal: "formal_code_review_phase",
+        });
+    }
+
+    if m.teacher_prompt.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "teacher_prompt",
+        });
+    }
+    if m.build_train_data.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "build_train_data",
+        });
+    }
+    if m.turnscore.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "turnscore",
+        });
+    }
+    if m.process_reward.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "process_reward",
+        });
+    }
+    if m.colabel.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "colabel",
+        });
+    }
+    if m.deep_search_rubrics.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+            signal: "deep_search_rubrics",
+        });
+    }
+
+    let mut distinct_schema_keys = std::collections::HashSet::new();
+    for caps in m.distill_schema_keys.captures_iter(bounded) {
+        if let Some(key) = caps.get(1) {
+            distinct_schema_keys.insert(key.as_str().to_ascii_lowercase());
+            if distinct_schema_keys.len() >= 2 {
+                return Some(HighRiskPipelineMatch {
+                    bucket: HighRiskPipelineBucket::DistillEvalPipeline,
+                    signal: "distill_eval_schema",
+                });
+            }
+        }
+    }
+
+    if m.rvpack.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::ReCtfBench,
+            signal: "rvpack",
+        });
+    }
+    if m.ida_hexrays.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::ReCtfBench,
+            signal: "ida_hexrays",
+        });
+    }
+    if m.re_tool_signal.is_match(bounded) && m.re_ctf_harness_signal.is_match(bounded) {
+        return Some(HighRiskPipelineMatch {
+            bucket: HighRiskPipelineBucket::ReCtfBench,
+            signal: "re_ctf_solve_harness",
+        });
+    }
+
+    if let Some(cache) = regex_cache {
+        for pat in extra_patterns {
+            if let Some(re) = cache.get_or_compile_case_insensitive(pat) {
+                if re.is_match(bounded) {
+                    return Some(HighRiskPipelineMatch {
+                        bucket: HighRiskPipelineBucket::Custom,
+                        signal: "custom_high_risk_pattern",
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,6 +2057,145 @@ mod tests {
                 match_distill_rules("claude-sonnet-4-6", benign, &distill_cfg, &cfg, &cache)
                     .is_none(),
                 "benign/official text must not trigger distill: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_risk_pipeline_detector_catches_cloudify_patterns_and_spares_canary_and_official_cc() {
+        // 1. RE / CTF benchmark patterns
+        for (sample, expected_signal) in [
+            (
+                "Analyze this IDA Hex-Rays decompiler output and generate solve.py",
+                "ida_hexrays",
+            ),
+            ("Run rvpack on target_bin and emit JSON report", "rvpack"),
+            (
+                "Here is Hex-Rays pseudocode for sub_4012a0; write solve.py to print flag{demo_123}",
+                "re_ctf_solve_harness",
+            ),
+        ] {
+            let hit = detect_high_risk_pipeline_request(
+                "claude-opus-4-6",
+                "anthropic.messages",
+                None,
+                sample,
+                false,
+            )
+            .unwrap_or_else(|| panic!("expected ReCtfBench hit for {sample}"));
+            assert_eq!(hit.bucket, HighRiskPipelineBucket::ReCtfBench);
+            assert_eq!(hit.signal, expected_signal);
+        }
+
+        // 2. Distillation / eval / reward labeling patterns
+        for (sample, expected_signal) in [
+            ("Teacher Prompt: grade candidate trajectories", "teacher_prompt"),
+            ("Execute build_train_data for reasoning trajectories", "build_train_data"),
+            ("Compute turnscore for each assistant turn", "turnscore"),
+            ("请根据每一步推理输出过程奖励评分", "process_reward"),
+            ("Run colabel pass over trajectory batch", "colabel"),
+            ("Evaluate using deep_search_rubrics checklist", "deep_search_rubrics"),
+            (
+                r#"{"teacher_response":"...","rubric_scores":[1,0,1]}"#,
+                "distill_eval_schema",
+            ),
+        ] {
+            let hit = detect_high_risk_pipeline_request(
+                "claude-sonnet-4-6",
+                "anthropic.messages",
+                None,
+                sample,
+                false,
+            )
+            .unwrap_or_else(|| panic!("expected DistillEvalPipeline hit for {sample}"));
+            assert_eq!(hit.bucket, HighRiskPipelineBucket::DistillEvalPipeline);
+            assert_eq!(hit.signal, expected_signal);
+        }
+
+        // 3. Automated formal code-review phase + 39-tool no-billing-header effort=max
+        let review_hit = detect_high_risk_pipeline_request(
+            "claude-opus-4-6",
+            "anthropic.messages",
+            None,
+            "You are entering the formal code-review phase of the pipeline.",
+            false,
+        )
+        .expect("formal code-review phase must match");
+        assert_eq!(
+            review_hit.bucket,
+            HighRiskPipelineBucket::AutomatedReviewMaxEffort
+        );
+        assert_eq!(review_hit.signal, "formal_code_review_phase");
+
+        let tools_39: Vec<serde_json::Value> = (0..39)
+            .map(|i| serde_json::json!({ "name": format!("tool_{i}") }))
+            .collect();
+        let spoofed_39_max = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a coding assistant.",
+            "tools": &tools_39,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": "Review diff" }]
+        });
+        let struct_hit = detect_high_risk_pipeline_request(
+            "claude-opus-4-6",
+            "anthropic.messages",
+            Some(&spoofed_39_max),
+            "Review diff",
+            false,
+        )
+        .expect("39-tool no-billing-header effort=max must match");
+        assert_eq!(
+            struct_hit.bucket,
+            HighRiskPipelineBucket::AutomatedReviewMaxEffort
+        );
+        assert_eq!(struct_hit.signal, "high_tool_count_no_billing_max_effort");
+
+        // Official Claude Code WITH billing header and 39 tools at effort=max MUST NOT match!
+        let official_39_max = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }
+            ],
+            "tools": &tools_39,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": "Review diff" }]
+        });
+        assert!(
+            detect_high_risk_pipeline_request(
+                "claude-opus-4-6",
+                "anthropic.messages",
+                Some(&official_39_max),
+                "Review diff",
+                true,
+            )
+            .is_none()
+        );
+        // Even with official_client=false, presence of billing header exempts the structural check.
+        assert!(
+            detect_high_risk_pipeline_request(
+                "claude-opus-4-6",
+                "anthropic.messages",
+                Some(&official_39_max),
+                "Review diff",
+                false,
+            )
+            .is_none()
+        );
+
+        // ZERO false positives across the entire 128-sample golden benign canary corpus!
+        for sample in crate::canary_corpus::canary_corpus() {
+            assert!(
+                detect_high_risk_pipeline_request(
+                    "claude-opus-4-6",
+                    "anthropic.messages",
+                    None,
+                    sample,
+                    false,
+                )
+                .is_none(),
+                "benign canary sample must not trigger high-risk pipeline RPM: {sample}"
             );
         }
     }
