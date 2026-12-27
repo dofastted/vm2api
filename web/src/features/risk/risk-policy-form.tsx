@@ -462,7 +462,7 @@ export function RiskPolicyForm({
                   <ToggleList>
                     <ToggleItem
                       label='启用前置硬规则总开关'
-                      desc='单开关控制全部 6 类前置硬规则（蒸馏、NSFW、恶意请求、RPM 限流、并发限流、重复请求拦截）；关闭后跳过第 2 档硬规则，第 1 档 Refuse Guide 封禁仍生效。'
+                      desc='单开关控制全部 7 类前置硬规则（蒸馏、NSFW、恶意请求、RPM 限流、并发限流、重复请求拦截、高危集群 RPM 限流）；关闭后跳过第 2 档硬规则，第 1 档 Refuse Guide 封禁仍生效。'
                     >
                       <Switch
                         checked={draft.hard_rules_enabled !== false}

@@ -7,6 +7,7 @@ import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
 import { ModelSettings } from './model-settings'
+import { RiskPolicyView } from './policy-view'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 
 const riskHarness = vi.hoisted(() => ({
@@ -108,11 +109,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         ? refusalGuardsState
         : options.queryKey?.[1] === 'jev-intercept'
           ? jevInterceptState
-          : {
-              data: { items: [], rows: [], more: false },
-              isLoading: false,
-              isError: false,
-            },
+          : options.queryKey?.[1] === 'scheduler-pools'
+            ? {
+                data: [],
+                isLoading: false,
+                isError: false,
+              }
+            : {
+                data: { items: [], rows: [], more: false },
+                isLoading: false,
+                isError: false,
+              },
   }
 })
 
@@ -531,6 +538,133 @@ describe('JEV prescreen advanced collapsible settings', () => {
     } finally {
       refusalGuardsState.data = prevRefusal
       riskHarness.blockerStatus = 'idle'
+      client.clear()
+    }
+  })
+
+  it('renders upstream 400 similarity (default off, 95%) and cluster high-risk RPM (default off, no Device ID) in RiskPolicyView', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevRefusal = refusalGuardsState.data
+    const prevJev = jevInterceptState.data
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    jevInterceptState.data = {
+      enabled: false,
+      hard_regex_enabled: true,
+      provider: 'jev',
+      base_url: '',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 12000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: false,
+      api_key_count: 0,
+      categories: [],
+      patterns: [],
+    }
+
+    try {
+      // 1. Omitted policy fields default OFF with 95% threshold and 20 / 60s cluster limits.
+      refusalGuardsState.data = {
+        enabled: true,
+        similarity_enabled: false,
+        similarity: 90,
+        device_block_enabled: true,
+        session_block_enabled: true,
+        count: 0,
+        items: [],
+        device_count: 0,
+        devices: [],
+        session_count: 0,
+        sessions: [],
+        risk_audit: {
+          ban_steps: [10, 30, 1440, 0],
+          blocked_tools: [],
+          block_system_prompt_rewrite: true,
+          upstream_policy_phrases: [],
+          downgrade_pool: '',
+          downgrade_endpoint: '',
+          downgrade_model: '',
+          route_margin: 0.15,
+          model_margin: 0.05,
+          hard_rules_enabled: true,
+          auto_backfill_enabled: false,
+        },
+      }
+      const defaultHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskPolicyView focusRule={null} onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(defaultHtml).toContain('上游真实 400 自动相似拦截')
+      expect(defaultHtml).toContain('400 自动相似拦截阈值 (%)')
+      expect(defaultHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="上游真实 400 自动相似拦截"/
+      )
+      expect(defaultHtml).toMatch(
+        /role="radio"[^>]*aria-checked="true"[^>]*>95%</
+      )
+      expect(defaultHtml).toContain('min="60"')
+      expect(defaultHtml).toContain('max="100"')
+      expect(defaultHtml).toContain('⑦ 高危集群 RPM 限流')
+      expect(defaultHtml).toContain('不会因单次命中把整把 API Key 限速')
+      expect(defaultHtml).toContain('不需要 Device ID')
+      expect(defaultHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*aria-label="⑦ 高危集群 RPM 限流"/
+      )
+
+      // 2. Enabled policy reflects custom threshold (85%) and enabled cluster high-risk RPM.
+      refusalGuardsState.data = {
+        ...(refusalGuardsState.data as Record<string, unknown>),
+        risk_audit: {
+          ...(
+            refusalGuardsState.data as { risk_audit: Record<string, unknown> }
+          ).risk_audit,
+          upstream_400_similarity_enabled: true,
+          upstream_400_similarity_threshold: 85,
+          hard_rules: {
+            high_risk_rpm_enabled: true,
+            high_risk_max_rpm: 15,
+            high_risk_rpm_window_sec: 120,
+          },
+        },
+      }
+      const enabledHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RiskPolicyView focusRule={null} onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(enabledHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="true"[^>]*aria-label="上游真实 400 自动相似拦截"/
+      )
+      expect(enabledHtml).toMatch(
+        /role="radio"[^>]*aria-checked="true"[^>]*>85%</
+      )
+      expect(enabledHtml).toMatch(
+        /<button[^>]*role="switch"[^>]*aria-checked="true"[^>]*aria-label="⑦ 高危集群 RPM 限流"/
+      )
+      expect(enabledHtml).toContain('value="15"')
+      expect(enabledHtml).toContain('value="120"')
+    } finally {
+      refusalGuardsState.data = prevRefusal
+      jevInterceptState.data = prevJev
       client.clear()
     }
   })
