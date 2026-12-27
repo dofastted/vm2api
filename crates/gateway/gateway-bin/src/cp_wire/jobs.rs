@@ -948,9 +948,16 @@ pub fn register_codex_credential_keepalive(
                     return Ok(JobOutcome::Skipped("not_due".into()));
                 }
                 let (refreshed, failed) = codex_cred
-                    .codex_credential_keepalive(vm2_jscompat::time::now_millis() as i64, should_stop)
+                    .codex_credential_keepalive(
+                        vm2_jscompat::time::now_millis() as i64,
+                        should_stop,
+                    )
                     .await;
-                tracing::info!(refreshed, failed, "Codex credential keep-alive pass finished");
+                tracing::info!(
+                    refreshed,
+                    failed,
+                    "Codex credential keep-alive pass finished"
+                );
                 Ok(JobOutcome::Done)
             }
         }),

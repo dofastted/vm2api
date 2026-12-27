@@ -2905,8 +2905,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
         let _new_account = self.claim_new_account(vm_id, &tokens, body).await?;
-        self.commit_codex_import(vm_id, &tokens, load_source)
-            .await
+        self.commit_codex_import(vm_id, &tokens, load_source).await
     }
 
     async fn codex_edit_credential(
@@ -2925,8 +2924,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
         }
         self.siwc().refuse_codex(vm_id)?;
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_import(vm_id, &tokens, "codex-edit")
-            .await
+        self.commit_codex_import(vm_id, &tokens, "codex-edit").await
     }
 
     async fn codex_refresh_credential(&self, vm: &Value) -> Result<Value, CodexCredError> {

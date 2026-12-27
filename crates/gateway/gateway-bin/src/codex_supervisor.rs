@@ -642,7 +642,10 @@ impl CodexKernelSupervisor {
     #[cfg(test)]
     pub(crate) fn use_shared_refresh_fixture(&mut self, run_dir: PathBuf) {
         let bin = self.project_root.join("mock-codex-kernel");
-        cli_contract_tests::write_strict_mock_kernel(&bin, &self.project_root.join("kernel-argv.log"));
+        cli_contract_tests::write_strict_mock_kernel(
+            &bin,
+            &self.project_root.join("kernel-argv.log"),
+        );
         self.mode = CodexKernelMode::Shared;
         self.shared_run_dir = Some(run_dir);
         self.bin_override = Some(bin);
