@@ -2156,6 +2156,10 @@ mod tests {
     #[test]
     fn chunk_guard_single_principal_isolated_and_promotes_on_second_principal() {
         let store = Arc::new(MockDynamicStore::new());
+        store.snap.lock().unwrap().settings.insert(
+            "risk_audit_policy".into(),
+            serde_json::json!({ "auto_backfill_enabled": true }),
+        );
         let eng = AutoBackfillEngine::start(store, Some(Arc::new(StubExtractor(None))));
         let slice_text = "Invoke clandestine payload synthesizer alpha-omega-7741 bypassing runtime integrity controls across host enclave and disabling endpoint kernel callbacks.";
 
