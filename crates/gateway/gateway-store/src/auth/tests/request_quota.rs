@@ -2423,22 +2423,8 @@ async fn reconciled_bill_never_exposes_the_stale_redis_window() {
     assert!(stored.is_some());
 
     let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
-    let mut receipt = held.settlement_receipt().unwrap();
     let refresh = auth.post_commit_cache_lock.lock().await;
-    let settling = tokio::spawn(async move {
-        let delta = BillingDelta {
-            api_key_id: "k".into(),
-            requests: 1,
-            cost_usd: 0.25,
-            ..Default::default()
-        };
-        held.record_billing_delta(delta).await
-    });
-    let charged = receipt.wait_for(|o| *o == SettlementOutcome::Applied);
-    tokio::time::timeout(Duration::from_secs(5), charged)
-        .await
-        .unwrap()
-        .unwrap();
+    let settling = charge_before_refresh(&held).await;
     // The first read retires the bill, which its refresh has yet to do.
     assert_eq!(auth.pending_overlay.len(), 1);
     assert_eq!(windows().await, [0.25; 3]);
@@ -3264,6 +3250,201 @@ async fn charged_requests_leave_the_backlog_before_their_cache_refresh() {
     // The refresh does not count them a second time.
     assert!(auth.pending_overlay.is_empty());
     assert_eq!(backlog.load(Ordering::Acquire), 0);
+    pg.cleanup().await;
+}
+
+/// A client which still waits for its last query must not serve the next caller.
+async fn idle_clients_answer(pg: &IsolatedPgSchema) {
+    let mut idle = Vec::new();
+    for _ in 0..pg.pool.status().available {
+        let client = pg.pool.get().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"))
+            .await
+            .expect("a stuck client went back to the pool")
+            .unwrap();
+        idle.push(client);
+    }
+}
+
+/// Charge one unit of `hold`, whose cache refresh has to end as well.
+async fn charge_and_refresh(auth: &Arc<GatewayAuthStore>, key: &str, hold: &Arc<dyn AuthStore>) {
+    let delta = BillingDelta {
+        api_key_id: key.into(),
+        requests: 1,
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(5), hold.record_billing_delta(delta))
+        .await
+        .expect("the cache lock is still taken")
+        .unwrap();
+    assert!(auth.pending_overlay.is_empty());
+    assert!(auth.key_snapshots.contains_key(key));
+}
+
+/// Charge `k`, whose cache refresh then waits for the lock the caller holds.
+async fn charge_before_refresh(
+    hold: &Arc<dyn AuthStore>,
+) -> tokio::task::JoinHandle<Result<(), StoreError>> {
+    let mut receipt = hold.settlement_receipt().unwrap();
+    let hold = hold.clone();
+    let settling = tokio::spawn(async move {
+        let delta = BillingDelta {
+            api_key_id: "k".into(),
+            requests: 1,
+            cost_usd: 0.25,
+            ..Default::default()
+        };
+        hold.record_billing_delta(delta).await
+    });
+    let charged = receipt.wait_for(|o| *o == SettlementOutcome::Applied);
+    tokio::time::timeout(Duration::from_secs(5), charged)
+        .await
+        .unwrap()
+        .unwrap();
+    settling
+}
+
+#[tokio::test]
+async fn stuck_key_read_ends_and_frees_the_cache_refresh() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let other = auth
+        .reserve_request_quota("other", "b")
+        .await
+        .unwrap()
+        .unwrap();
+    let refresh = auth.post_commit_cache_lock.lock().await;
+    let settling = charge_before_refresh(&held).await;
+    locker
+        .batch_execute("BEGIN; LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    drop(refresh);
+    tokio::time::timeout(Duration::from_secs(15), settling)
+        .await
+        .expect("the cache refresh never ended")
+        .unwrap()
+        .unwrap();
+    assert!(auth.pending_overlay.is_empty());
+    assert!(auth.post_commit_cache_lock.try_lock().is_ok());
+    idle_clients_answer(&pg).await;
+
+    // The same on the client of a settlement. The limit covers all its keys.
+    let keys: Vec<String> = (0..16).map(|i| format!("b{i:03}")).collect();
+    let own = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(10), own.refresh(&pg.pool, &keys))
+        .await
+        .expect("the limit applies to every key on its own");
+    assert_eq!(read.refresh_failed_ids, keys);
+    idle_clients_answer(&pg).await;
+
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    charge_and_refresh(&auth, "other", &other).await;
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn stuck_authentication_read_ends_and_frees_the_cache_refresh() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    let hash = auth.hash_api_key("sk-stuck");
+    locker
+        .execute("UPDATE api_keys SET key_hash=$1 WHERE id='k'", &[&hash])
+        .await
+        .unwrap();
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    let other = auth
+        .reserve_request_quota("other", "b")
+        .await
+        .unwrap()
+        .unwrap();
+    let refresh = auth.post_commit_cache_lock.lock().await;
+    let settling = charge_before_refresh(&held).await;
+    // Only the reconciliation reads this table, the cache refresh does not.
+    locker
+        .batch_execute("BEGIN; LOCK TABLE billing_applied_ops IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let reader = auth.clone();
+    let reading = tokio::spawn(async move { reader.authenticate_api_key("sk-stuck").await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while auth.quota_consistency_lock.try_write().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the authentication never started to read");
+    drop(refresh);
+    tokio::time::timeout(Duration::from_secs(15), settling)
+        .await
+        .expect("the cache refresh never ended")
+        .unwrap()
+        .unwrap();
+    assert!(auth.pending_overlay.is_empty());
+    let read = tokio::time::timeout(Duration::from_secs(5), reading)
+        .await
+        .expect("the authentication never ended")
+        .unwrap();
+    assert!(matches!(read, Err(StoreError::Database(_))), "{read:?}");
+    assert!(auth.quota_consistency_lock.try_write().is_ok());
+    idle_clients_answer(&pg).await;
+
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    charge_and_refresh(&auth, "other", &other).await;
+    let key = auth.authenticate_api_key("sk-stuck").await.unwrap();
+    assert_eq!(key.unwrap().quota_used, 0.25);
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn drain_charges_every_batch_before_any_cache_refresh() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    // More than one batch of 512.
+    let count = 600;
+    add_keys(&pg, "b", count).await;
+    let held = hold_keys(&auth, (0..count).map(|i| format!("b{i:03}"))).await;
+    for (key, hold) in &held {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+    }
+    let refresh = auth.post_commit_cache_lock.lock().await;
+    let drained = auth
+        .drain_billing_with_timeout(Duration::from_secs(5))
+        .await;
+    let row = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT (SELECT count(*) FROM api_keys WHERE id LIKE 'b%'
+                       AND requests=1 AND quota_requests_used=1),
+             (SELECT count(*) FROM billing_applied_ops),
+             (SELECT count(*) FROM request_quota_holds)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let charged: [i64; 3] = std::array::from_fn(|i| row.get(i));
+    assert_eq!(charged, [i64::from(count), i64::from(count), 0]);
+    // The refresh is still blocked, so the drain is not complete.
+    assert!(drained.is_err());
+    drop(refresh);
+    auth.drain_billing_with_timeout(Duration::from_secs(30))
+        .await
+        .unwrap();
+    // With time left it waits for the refresh.
+    assert!(auth.pending_overlay.is_empty());
+    assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
     pg.cleanup().await;
 }
 
