@@ -4311,7 +4311,11 @@ mod non_resumable_tool_continuation_tests {
             })
         );
         assert_eq!(
-            store.check_blocked("key1", Some("key1:sess_other"), &["toolu_spam_1".to_owned()]),
+            store.check_blocked(
+                "key1",
+                Some("key1:sess_other"),
+                &["toolu_spam_1".to_owned()]
+            ),
             None,
             "reactive short tool_use_id must not leak across sessions on the same shared API key"
         );

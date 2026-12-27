@@ -2045,7 +2045,9 @@ mod tests {
                 { "role": "user", "parts": [{ "functionResponse": { "name": "read", "response": {} } }] }
             ]
         });
-        assert!(trailing_user_turn_is_tool_output_or_low_signal(&gemini_tool));
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(
+            &gemini_tool
+        ));
 
         // Multi-turn degenerate `"continue"` must also be skipped, whereas a substantive new user turn passes.
         let continue_turn = json!({
@@ -2055,7 +2057,9 @@ mod tests {
                 { "role": "user", "content": "continue" }
             ]
         });
-        assert!(trailing_user_turn_is_tool_output_or_low_signal(&continue_turn));
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(
+            &continue_turn
+        ));
 
         let new_substantive_turn = json!({
             "messages": [
@@ -2064,6 +2068,8 @@ mod tests {
                 { "role": "user", "content": "Now analyze this complete Rust lifetime error across three trait bounds." }
             ]
         });
-        assert!(!trailing_user_turn_is_tool_output_or_low_signal(&new_substantive_turn));
+        assert!(!trailing_user_turn_is_tool_output_or_low_signal(
+            &new_substantive_turn
+        ));
     }
 }

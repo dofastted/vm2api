@@ -1751,9 +1751,7 @@ fn is_workspace_doc_reminder_inner(text: &str) -> bool {
     }
     let head = &trimmed[..head_end];
     head.contains("Contents of ")
-        && (head.contains("CLAUDE.md")
-            || head.contains("AGENTS.md")
-            || head.contains("MEMORY.md"))
+        && (head.contains("CLAUDE.md") || head.contains("AGENTS.md") || head.contains("MEMORY.md"))
 }
 
 /// Returns `true` for Claude Code workspace instruction reminders (`<system-reminder>Contents of
