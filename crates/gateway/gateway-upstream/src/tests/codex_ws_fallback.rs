@@ -242,6 +242,76 @@ async fn finish(outcome: UnifiedExecutionOutcome, engine: &SchedulerEngine) -> O
 }
 
 #[tokio::test]
+async fn codex_stream_logs_terminal_usage_without_kernel_eof() {
+    const FAILED: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"failed\"}}}\n\n";
+    for ws in [false, true] {
+        let kernel = Kernel::spawn(vec![
+            Turn::Stall(&[CREATED, TEXT, COMPLETED]),
+            Turn::Stall(&[CREATED, COMPLETED]),
+            Turn::Stall(&[CREATED, TEXT, FAILED]),
+        ]);
+        let (runner, engine, _, logs) =
+            codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-ws-log", 180_000);
+        for (index, id) in ["text", "no_delta", "failed"].into_iter().enumerate() {
+            let mut req = responses_sse_request(id);
+            if ws {
+                req.endpoint_kind = InboundEndpointKind::OpenAiResponsesWs;
+                req.method = "WS".to_owned();
+            }
+            let text = tokio::time::timeout(Duration::from_secs(2), async {
+                let outcome = runner.execute_unified(req).await.unwrap();
+                finish(outcome, &engine).await.expect("stream")
+            })
+            .await
+            .unwrap_or_else(|_| panic!("ws={ws} {id} waited for kernel EOF"));
+            let rows = logs.usage.lock().unwrap();
+            assert_eq!(rows.len(), index + 1);
+            let row = &rows[index];
+            assert_eq!(row.request_id, id);
+            if id == "failed" {
+                assert!(text.contains("response.failed"), "{text}");
+                assert_eq!(row.error_code.as_deref(), Some("upstream_stream_error"));
+            } else {
+                assert!(text.contains("response.completed"), "{text}");
+                assert_eq!(row.status, Some(200));
+                assert_eq!(row.output_tokens, 1);
+                assert!(row.first_token_ms.is_some());
+            }
+        }
+        assert_eq!(kernel.transports().len(), 3);
+        assert_eq!(kernel.cancels.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn codex_nonstream_post_collects_terminal_usage_without_kernel_eof() {
+    let kernel = Kernel::spawn(vec![Turn::Stall(&[CREATED, TEXT, COMPLETED])]);
+    let (runner, engine, _, logs) = codex_uds_runner_for_slot(
+        &kernel.root,
+        &kernel.sock,
+        json!({}),
+        "cvm-post-log",
+        180_000,
+    );
+    let mut req = responses_sse_request("post-json");
+    req.raw_body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":false}"#);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), runner.execute_unified(req))
+        .await
+        .expect("non-streaming POST waited for kernel EOF")
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(response) = outcome else {
+        panic!("expected JSON response");
+    };
+    assert_eq!(response.status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["usage"]["output_tokens"], 1);
+    wait_until_zero_leases(&engine, 3000).await;
+    let rows = logs.usage.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output_tokens, 1);
+}
+
+#[tokio::test]
 async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() {
     for (first, cancels) in [
         (Turn::WsBroken, 0),
@@ -249,10 +319,17 @@ async fn ws_failure_before_output_is_resent_once_over_http_and_cools_the_slot() 
         (Turn::Reset(&[CREATED, RATE_LIMITS, METADATA]), 1),
         (Turn::Trailer(&[CREATED], "ws_reset"), 1),
     ] {
-        let kernel = Kernel::spawn(vec![first, Turn::Complete, Turn::Complete]);
+        let kernel = Kernel::spawn(vec![
+            first,
+            Turn::Stall(&[CREATED, TEXT, COMPLETED]),
+            Turn::Complete,
+        ]);
         let (runner, engine, _, _) =
             codex_uds_runner_for_slot(&kernel.root, &kernel.sock, json!({}), "cvm-ws-1", 180_000);
-        let text = run(&runner, &engine, "ws-1").await.expect("stream");
+        let text = tokio::time::timeout(Duration::from_secs(2), run(&runner, &engine, "ws-1"))
+            .await
+            .expect("HTTP resend waited for kernel EOF")
+            .expect("stream");
         assert_eq!(text.matches("\"delta\":\"hello\"").count(), 1, "{text}");
         assert!(text.contains("response.completed"), "{text}");
         assert_eq!(kernel.transports(), ["prefer_websocket", "http"]);
