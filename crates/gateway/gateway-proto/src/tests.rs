@@ -5848,6 +5848,31 @@ fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_pos
             "benign prompt must not match clone signature: {text}"
         );
     }
+
+    // Strict system-header matcher detects anchored agent headers while sparing workspace docs
+    // mentioning Nous Research, oh my pi, RFC 2119 keywords, docs.openclaw.ai, or bare tool names.
+    for (text, expected) in positives {
+        assert_eq!(
+            text_matches_third_party_agent_system_header(text),
+            Some(expected),
+            "strict header matcher must detect `{expected}` for: {text}"
+        );
+    }
+    for doc_text in [
+        "LightAI benchmark notes for Q4.",
+        "The Gemini CLI agent integration uses JSON-RPC.",
+        "We evaluated models from Nous Research and Anthropic.",
+        "Claude Code and oh my pi share lspmux on port 27631.",
+        "Spec uses RFC 2119 keywords: MUST, REQUIRED, SHOULD.",
+        "See https://docs.openclaw.ai/api for webhook schema.",
+        "Keli Agent migration notes in CHANGELOG.",
+    ] {
+        assert_eq!(
+            text_matches_third_party_agent_system_header(doc_text),
+            None,
+            "workspace doc prose must not match strict 3P system header: {doc_text}"
+        );
+    }
 }
 
 #[test]

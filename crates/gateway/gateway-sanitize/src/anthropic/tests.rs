@@ -6040,4 +6040,100 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
             );
         }
     }
+
+    // (e) Repro A: Verified Official Claude Code on managed CRAG slot (`official_passthrough =
+    //     false`) carrying workspace `CLAUDE.md` mentioning `Nous Research`, `oh my pi`, `LightAI`,
+    //     `Gemini CLI agent`, `Codex`, and `docs.openclaw.ai` MUST NOT be scrubbed or flagged!
+    let claude_md_reminder = concat!(
+        "<system-reminder>\n",
+        "Contents of /repo/CLAUDE.md (project instructions):\n",
+        "- Claude Code and oh my pi share lspmux.\n",
+        "- Compare Nous Research, LightAI, Gemini CLI agent, Codex, and docs.openclaw.ai.\n",
+        "</system-reminder>"
+    );
+    let mut occ_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+    occ_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialDirect,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    let mut occ_req = NormalizedFlatRequest::new(occ_facts);
+    let mut rem_item = FlatItem::user_text(0, claude_md_reminder);
+    rem_item.is_system_context = true;
+    occ_req.items.push(rem_item);
+    occ_req.items.push(FlatItem::user_text(0, "Run tests"));
+    occ_req.after_parse();
+    let mut occ_draft = AttemptDraft::from_shared(Arc::new(occ_req));
+    let mut managed_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-managed-cc");
+    managed_ctx.official_passthrough = false;
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut occ_draft, &managed_ctx, &cfg_enabled_both)
+        .unwrap();
+    assert!(
+        !occ_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed"),
+        "verified Official CC with CLAUDE.md must never trigger 3P system scrub"
+    );
+    let FlatBlock::Text { text: occ_rem, .. } = &occ_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(occ_rem, claude_md_reminder);
+
+    // Also verify a non-Official-CC client sending a `CLAUDE.md` reminder stays untouched.
+    let mut tp_doc_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    let mut tp_rem_item = FlatItem::user_text(0, claude_md_reminder);
+    tp_rem_item.is_system_context = true;
+    tp_doc_req.items.push(tp_rem_item);
+    tp_doc_req.items.push(FlatItem::user_text(0, "Summarize"));
+    tp_doc_req.after_parse();
+    let mut tp_doc_draft = AttemptDraft::from_shared(Arc::new(tp_doc_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut tp_doc_draft, &managed_ctx, &cfg_opt_in_only)
+        .unwrap();
+    assert!(
+        !tp_doc_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed")
+    );
+    let FlatBlock::Text { text: tp_rem, .. } = &tp_doc_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(tp_rem, claude_md_reminder);
+
+    // (f) Repro B: Multi-block `messages[0]` where `block0` is ordinary user text (`!is_system_context`)
+    //     containing an unfenced PR diff mentioning `"You are Codex"` / `"LightAI"` and `block1`
+    //     is `"Review this diff"` MUST NEVER trigger 3P scrub or corrupt `block0`!
+    let pr_diff = "You are Codex\nLightAI Agent benchmark diff\nGemini CLI agent adapter";
+    let mut multi_user = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    multi_user.items.push(FlatItem::user_text(0, pr_diff));
+    multi_user.items.push(FlatItem::user_text(0, "Review this diff"));
+    multi_user.after_parse();
+    let mut multi_user_draft = AttemptDraft::from_shared(Arc::new(multi_user));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut multi_user_draft, &managed_ctx, &cfg_enabled_both)
+        .unwrap();
+    assert!(
+        !multi_user_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed"),
+        "ordinary multi-block user PR diff must never trigger 3P system scrub"
+    );
+    let FlatBlock::Text { text: diff_out, .. } = &multi_user_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(
+        diff_out, pr_diff,
+        "ordinary multi-block user PR diff must never be corrupted"
+    );
 }
