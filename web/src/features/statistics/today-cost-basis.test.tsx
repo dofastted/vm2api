@@ -15,7 +15,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         return {
           isLoading: false,
           error: null,
-          data: { todayCost: 12.5, yesterdayCost: 10 },
+          data: { todayCost: 12.5, todayActualCost: 18.75, yesterdayCost: 10 },
         }
       }
       return { isLoading: false, error: null, data: { role: 'admin' } }
@@ -46,10 +46,9 @@ vi.mock('./statistics-chart-card', () => ({ StatisticsChartCard: () => null }))
 vi.mock('./tenant-usage', () => ({ TenantUsage: () => null }))
 
 describe('statistics today cost basis', () => {
-  it('names the official-price field instead of the shared spend label', () => {
+  it('shows what was charged even when the base price differs', () => {
     const html = renderToStaticMarkup(<StatisticsPage />)
-    expect(html).toContain('今日消费 · 官方价:12.5')
-    expect(html).not.toContain('今日消费 · 官方价:0')
-    expect(html).not.toContain('>今日消费<')
+    expect(html).toContain('今日实扣:18.75')
+    expect(html).not.toContain('12.5')
   })
 })

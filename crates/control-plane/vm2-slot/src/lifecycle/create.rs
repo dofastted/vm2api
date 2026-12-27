@@ -24,8 +24,7 @@ use crate::identity::custom_spec::{
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{VmKind, is_crag_debian13_kernel, normalize_vm_kind, stamp_vm_kind};
 use crate::machine_spec::{
-    DEFAULT_COMPUTER_OS, MachineRandom, computer_os_of_family, normalize_computer_os,
-    normalize_vm_config, resolve_machine_spec,
+    MachineRandom, normalize_computer_os, normalize_vm_config, resolve_machine_spec,
 };
 use crate::naming::{is_local_egress_id, is_local_egress_proxy, normalize_os_kernel, os_spec};
 use crate::owner::{next_numeric_index, pad_vm};
@@ -252,7 +251,7 @@ pub fn kernel_for_index(i: u64) -> &'static str {
     pool[n]
 }
 
-const INVALID_COMPUTER_OS: &str = "computer_os 必须是 macos、linux、windows 或 auto";
+const INVALID_COMPUTER_OS: &str = "computer_os 仅支持 linux";
 const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
 
 fn spec_error(e: SpecError) -> StepError {
@@ -308,24 +307,6 @@ impl Drop for PinGuard {
             s.unpin_slot(&self.id);
         }
     }
-}
-
-/// The concrete system of an `auto` slot: the 3-OS draw of its account-less
-/// machine profile (`fallbackSeed = id`), so the computer and the profile agree.
-pub fn auto_computer_os(id: &str) -> &'static str {
-    let profile = crate::machine_profile::derive_slot_machine_profile(
-        &crate::machine_profile::ProfileInput {
-            fallback_seed: id.to_string(),
-            three_os: true,
-            ..Default::default()
-        },
-    );
-    computer_os_of_family(
-        profile
-            .get("os_family")
-            .and_then(JsValue::as_str)
-            .unwrap_or("linux"),
-    )
 }
 
 /// `SLOT_LOCALES`.
@@ -502,19 +483,21 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
-        // `computer_os` (`macos` / `linux` / `windows` / `auto`): the system the slot's
-        // computer is built as. Claude slots only; Codex slots keep the Linux computer.
-        let computer_os_choice = match body.get("computer_os") {
-            None | Some(JsValue::Null) => None,
-            Some(JsValue::String(s)) if js_trim(s).is_empty() => None,
-            Some(JsValue::String(s)) => Some(
-                normalize_computer_os(Some(s))
-                    .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?,
-            ),
-            Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
-        };
+        // `computer_os`: 3-OS emulation is retired; only `linux` (or omitted) is accepted
+        // on Claude slots (Codex slots ignore `computer_os`).
+        if !codex_create {
+            match body.get("computer_os") {
+                None | Some(JsValue::Null) => {}
+                Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
+                Some(JsValue::String(s)) => {
+                    normalize_computer_os(Some(s))
+                        .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?;
+                }
+                Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
+            }
+        }
         // `computer_source`: builtin (default, unchanged behaviour) or a user spec / database the
-        // caller may see. Resolved before the system so a spec's own `os` decides it.
+        // caller may see.
         let source_req = parse_source_request(body)?;
         let custom = source_req.source != ComputerSource::Builtin;
         let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
@@ -536,36 +519,21 @@ impl BodyFactory<'_> {
             let doc = store.resolve(&source_req).map_err(spec_error)?;
             source_doc = Some((store, doc));
         }
-        let spec_os: Option<&'static str> = source_doc
-            .as_ref()
-            .filter(|_| source_req.source == ComputerSource::CustomSpec)
-            .and_then(|(_, d)| {
+        if source_req.source == ComputerSource::CustomSpec {
+            let spec_os = source_doc.as_ref().and_then(|(_, d)| {
                 normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
             });
-        if let (Some(chosen), Some(spec)) = (computer_os_choice, spec_os) {
-            if chosen != "auto" && chosen != spec {
+            if spec_os != Some("linux") {
                 return Err(bad(
                     400,
-                    "computer_os_mismatch",
-                    "模拟计算机系统与所选自定义规格的系统不一致",
+                    "invalid_computer_os",
+                    "仅支持 Linux 自定义规格，已停止支持 macOS / Windows 模拟计算机",
                 ));
             }
         }
-        let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
-            if let Some(os) = spec_os {
-                return (os, os);
-            }
-            let mode = computer_os_choice
-                .or_else(|| normalize_computer_os(Some(&vm_cfg.default_computer_os)))
-                .unwrap_or(DEFAULT_COMPUTER_OS);
-            let target = if mode == "auto" {
-                auto_computer_os(id)
-            } else {
-                mode
-            };
-            (mode, target)
-        });
-        // `user_db` needs templates for the system; `merged_prefer_user` falls back to the
+        let computer_os: Option<(&'static str, &'static str)> =
+            (!codex_create).then_some(("linux", "linux"));
+        // `user_db` needs templates for Linux; `merged_prefer_user` falls back to the
         // bundled pool and records that (`computer_spec_snapshot.entries = 0`).
         if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
             if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
@@ -965,19 +933,7 @@ impl BodyFactory<'_> {
         vm.set("policy", policy);
         vm.set("claude", JsObject::new());
         if !codex_create {
-            let explicit_3os = body
-                .get("machine_profile_mode")
-                .and_then(JsValue::as_str)
-                .is_some_and(|m| js_trim(m).eq_ignore_ascii_case("3os"))
-                || body.get("enable_3os") == Some(&JsValue::Bool(true))
-                || body.get("enable3Os") == Some(&JsValue::Bool(true))
-                || body.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
-            if explicit_3os {
-                vm.set("machine_profile_opt_in", true);
-                vm.set("machine_profile_mode", "3os");
-            } else {
-                vm.set("machine_profile_mode", "linux");
-            }
+            vm.set("machine_profile_mode", "linux");
         }
         if let Some(ref g) = generated {
             vm.set(
@@ -2323,22 +2279,30 @@ pub(crate) mod codex_lifecycle_tests {
             .unwrap();
         assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
 
-        // Default (`routing.vm.default_computer_os` unset) is macOS.
+        // Default (`routing.vm.default_computer_os` unset) is Linux.
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("macos")
+            Some("linux")
+        );
+        assert_eq!(
+            s(&built.record, "machine_profile_mode").as_deref(),
+            Some("linux")
         );
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("linux"));
 
-        // The routing default applies when the body names none; the body wins over it.
+        // Legacy persisted routing defaults (`win32`, `macos`, `auto`) coerce transparently to Linux.
         let routing = JsValue::Object(
             JsObject::new().with("vm", JsObject::new().with("default_computer_os", "win32")),
         );
         let built = build(JsObject::new(), routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("windows"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("linux")
+        );
         let body = JsObject::new().with("computer_os", "Linux");
         let built = build(body, routing).await.unwrap();
         assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
@@ -2347,17 +2311,14 @@ pub(crate) mod codex_lifecycle_tests {
             Some("linux")
         );
 
-        // `auto` keeps the choice and pins the 3-OS draw of this slot id.
-        let body = JsObject::new().with("computer_os", "auto");
-        let built = build(body, no_routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("auto"));
-        let target = s(&built.record, "target_computer_os").unwrap();
-        assert_eq!(target, auto_computer_os("vm-a-07"));
-        assert!(["macos", "linux", "windows"].contains(&target.as_str()));
-        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(s(&probe, "target_computer_os"), Some(target));
-
-        for bad in [JsValue::from("solaris"), JsValue::Number(1.0)] {
+        // Non-linux explicit computer_os values are rejected on new VM creation.
+        for bad in [
+            JsValue::from("macos"),
+            JsValue::from("windows"),
+            JsValue::from("auto"),
+            JsValue::from("solaris"),
+            JsValue::Number(1.0),
+        ] {
             let body = JsObject::new().with("computer_os", bad);
             let err = build(body, no_routing.clone()).await.unwrap_err();
             assert_eq!(
@@ -3092,13 +3053,11 @@ pub(crate) mod codex_lifecycle_tests {
         let now = "2026-01-01T00:00:00.000Z";
         let pc: &str =
             include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
-        let mac: &str =
-            include_str!("../../tests/fixtures/computer-corpus/macos_machine_profiles.sample.json");
-        // User A fills in a spec; nothing is in the shared database yet.
+        // User A fills in a Linux spec; nothing is in the shared database yet.
         let (spec, _) = store
             .create_spec(
                 Some("u-a"),
-                &serde_json::json!({ "name": "Dell", "os": "windows", "hardware": {
+                &serde_json::json!({ "name": "Dell", "os": "linux", "hardware": {
                     "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
                     "cpu_model": "i5-13500", "ram_gb": 16 } }),
                 now,
@@ -3161,15 +3120,12 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(0.0));
         assert!(snap.get("file").is_some_and(JsValue::is_null));
 
-        // A imports PC templates and B (another account) imports Mac templates: one database.
+        // A imports PC templates into the shared database.
         store
             .import_database(Some("u-a"), &serde_json::json!({ "content": pc }), now)
             .unwrap();
-        store
-            .import_database(Some("u-b"), &serde_json::json!({ "content": mac }), now)
-            .unwrap();
 
-        // custom_spec: B builds from A's spec; the spec's own system wins over the default.
+        // custom_spec: B builds from A's Linux spec.
         let built = build_as(
             &env,
             "user",
@@ -3187,7 +3143,7 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(s(&built.record, "computer_spec_id"), Some(id(&spec)));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("windows")
+            Some("linux")
         );
         let snap = built.record.get("computer_spec_snapshot").unwrap();
         assert_eq!(
@@ -3197,7 +3153,7 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(root.join("slots/vm-a-07/spec.json").exists());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert_eq!(s(&probe, "computer_source").as_deref(), Some("custom_spec"));
-        // A conflicting explicit system is refused.
+        // A non-linux explicit system is refused.
         let e = build_as(
             &env,
             "user",
@@ -3209,7 +3165,7 @@ pub(crate) mod codex_lifecycle_tests {
         )
         .await
         .unwrap_err();
-        assert_eq!((e.status, e.code.as_str()), (400, "computer_os_mismatch"));
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_computer_os"));
 
         // user_db (and its shared_db alias) / merged_prefer_user against the shared database,
         // with or without `computer_db_id: "shared"`.
@@ -3219,7 +3175,7 @@ pub(crate) mod codex_lifecycle_tests {
             Some("u-a"),
             JsObject::new()
                 .with("computer_source", "shared_db")
-                .with("computer_os", "macos"),
+                .with("computer_os", "linux"),
         )
         .await
         .unwrap();
@@ -3238,7 +3194,7 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(
             snap.get("file").and_then(JsValue::as_str),
-            Some("macos-corpus.json")
+            Some("pc-corpus.json")
         );
         assert!(
             !root.join("slots/vm-a-07/spec.json").exists(),

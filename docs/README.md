@@ -18,6 +18,7 @@
 
 - [API.md](API.md) — `/v1` 对外协议接口（Messages / Chat / Responses / Images / Models / Key 自助查询）
 - [Codex 本地视频 MCP](codex-video-mcp.md) — 让本机 Codex 看 MP4 / WebM：版本要求、安装、使用与排障
+- [Codex Sound 声音生成](codex-sound-mcp.md) — 用付费 ChatGPT 账号生成和续写音频：开启、调用、费用与排障
 - [PANEL_API.md](PANEL_API.md) — 管理台 API（`/api/panel/*`、RBAC、四态调度、槽位与集群）
 - [INTEGRATION_API.md](INTEGRATION_API.md) — 通用外部集成 API（`/api/integration/v1`，独立令牌、细粒度权限与回环/SSH 安全接入）
 - [PROTOCOL.md](PROTOCOL.md) — 出站协议行为、CRAG 整流、thinking / max_tokens 与 Gemini 预准入边界

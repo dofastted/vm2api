@@ -8,7 +8,6 @@ use deadpool_postgres::Pool;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -226,6 +225,7 @@ impl MemoryUsers {
         self.touches.lock().clone()
     }
 
+    #[cfg(test)]
     pub fn get_by_username_sync(&self, username: &str) -> Option<PanelUserRecord> {
         let lower = username.to_lowercase();
         self.rows
@@ -518,20 +518,6 @@ impl MemorySessions {
         self.rows.lock().clone()
     }
 
-    /// Seed a row as another process (e.g. Node) wrote it.
-    pub fn insert_row(&self, token_hash: &str, row: SessionRow) {
-        self.rows.lock().insert(token_hash.to_owned(), row);
-    }
-
-    pub fn take_ops(&self) -> Vec<SessionOp> {
-        std::mem::take(&mut *self.ops.lock())
-    }
-
-    /// Make every call fail (simulates PG being down).
-    pub fn set_failing(&self, failing: bool) {
-        *self.fail.lock() = failing;
-    }
-
     fn check(&self) -> Result<(), StoreError> {
         if *self.fail.lock() {
             Err(StoreError::Unavailable("simulated outage".to_owned()))
@@ -762,13 +748,4 @@ impl SessionBackend for PgSessions {
             .map_err(pg_err)?;
         Ok(n)
     }
-}
-
-/// Bundle of PG-backed stores sharing one pool.
-pub fn pg_stores(pool: Pool) -> (Arc<PgSettings>, Arc<PgUsers>, Arc<PgSessions>) {
-    (
-        Arc::new(PgSettings::new(pool.clone())),
-        Arc::new(PgUsers::new(pool.clone())),
-        Arc::new(PgSessions::new(pool)),
-    )
 }

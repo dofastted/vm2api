@@ -312,7 +312,11 @@ function KpiSummaryStrip({
         <KpiCard
           testId='cost'
           title='累计请求与费用'
-          value={summary ? fmtUsd(totals?.total_cost ?? 0, 2) : dash}
+          value={
+            summary
+              ? fmtUsd(totals?.actual_cost ?? totals?.total_cost ?? 0, 2)
+              : dash
+          }
           sub={
             summary
               ? `${fmtNum(totals?.requests ?? 0)} 请求 (${successRatePct(totals?.requests ?? 0, totals?.success_requests ?? 0)}) · ${fmtNum(totals?.total_tokens ?? 0)} tok`
@@ -688,7 +692,7 @@ function LedgerTable({
                       data-label='费用'
                       className='px-3 py-2.5 text-right font-mono font-semibold whitespace-nowrap text-foreground tabular-nums'
                     >
-                      {fmtUsd(item.total_cost, 2)}
+                      {fmtUsd(item.actual_cost ?? item.total_cost, 2)}
                     </td>
                     <td
                       data-m='more'

@@ -120,31 +120,6 @@ impl<F: Fn(&str) -> Option<String>> PoolPolicySource for F {
     }
 }
 
-/// An in-memory snapshot of `vm_pools (id, claude_client_policy)`, filled by the store layer (one row per pool,
-/// `None` for NULL) and swapped atomically on change. Lookups never touch the database.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PoolPolicySnapshot {
-    rows: std::collections::HashMap<String, Option<String>>,
-}
-
-impl PoolPolicySnapshot {
-    pub fn from_rows<I, K>(rows: I) -> Self
-    where
-        I: IntoIterator<Item = (K, Option<String>)>,
-        K: Into<String>,
-    {
-        Self {
-            rows: rows.into_iter().map(|(k, v)| (k.into(), v)).collect(),
-        }
-    }
-}
-
-impl PoolPolicySource for PoolPolicySnapshot {
-    fn pool_claude_client_policy(&self, pool_id: &str) -> Option<String> {
-        self.rows.get(pool_id).cloned().flatten()
-    }
-}
-
 /// `poolIdOf(value)` (key-scope.mjs:96): a well-formed `pool_xxxxxxxx` id or `None`.
 pub fn pool_id_of(value: Option<&str>) -> Option<&str> {
     let id = js::trim(value.unwrap_or(""));

@@ -247,17 +247,17 @@ function assemblePrice(d: Draft): OverridePrice | ValidationFailure {
     )
     // All blank: the server keeps the builtin image band for this model.
     if (filled) {
-      const input = parseReq(d.image.input, '图像 input')
+      const input = parseReq(d.image.input, '图像输入')
       if (typeof input === 'object') {
         return { ...input, fieldId: 'image-input' }
       }
-      const cache_read = parseReq(d.image.cache_read, '图像 cached input')
-      if (typeof cache_read === 'object') {
-        return { ...cache_read, fieldId: 'image-cache_read' }
-      }
-      const output = parseReq(d.image.output, '图像 output')
+      const output = parseReq(d.image.output, '图像输出')
       if (typeof output === 'object') {
         return { ...output, fieldId: 'image-output' }
+      }
+      const cache_read = parseReq(d.image.cache_read, '图像缓存读')
+      if (typeof cache_read === 'object') {
+        return { ...cache_read, fieldId: 'image-cache_read' }
       }
       base.image = { input, output, cache_read }
     }
@@ -292,23 +292,23 @@ function FieldGrid({
   }
   const fields = openai
     ? ([
-        ['input', 'input', true],
-        ['cache_read', 'cached input', true],
-        ['output', 'output', true],
-        ['cache_5m', 'cache write', false],
+        ['input', '输入', true],
+        ['output', '输出', true],
+        ['cache_read', '缓存读', true],
+        ['cache_5m', '缓存写入', false],
       ] as const)
     : google
       ? ([
-          ['input', 'input', true],
-          ['output', 'output', true],
-          ['cache_read', 'cache read', true],
+          ['input', '输入', true],
+          ['output', '输出', true],
+          ['cache_read', '缓存读', true],
         ] as const)
       : ([
-          ['input', 'input', true],
-          ['output', 'output', true],
-          ['cache_read', 'cache read', true],
-          ['cache_5m', '5m write', false],
-          ['cache_1h', '1h write', false],
+          ['input', '输入', true],
+          ['output', '输出', true],
+          ['cache_read', '缓存读', true],
+          ['cache_5m', '5m 写入', false],
+          ['cache_1h', '1h 写入', false],
         ] as const)
   return (
     <div
@@ -460,10 +460,10 @@ export function PriceOverrideDialog({
             <DialogTitle>覆盖价格 · {entry.id}</DialogTitle>
             <DialogDescription>
               {platform === 'openai'
-                ? 'input / cached input / output 必填（USD / 1M），cache write 可空。'
+                ? '输入 / 输出 / 缓存读 必填（USD / 1M），缓存写入可空。'
                 : platform === 'google'
-                  ? 'input / output / cache_read 必填（USD / 1M），可按需配置长上下文档位。'
-                  : 'input / output / cache_read 必填（USD / 1M），cache_5m / cache_1h 可空，按平台补全。'}{' '}
+                  ? '输入 / 输出 / 缓存读 必填（USD / 1M），可按需配置长上下文档位。'
+                  : '输入 / 输出 / 缓存读 必填（USD / 1M），5m / 1h 写入可空，按平台补全。'}{' '}
               key {key}
             </DialogDescription>
           </DialogHeader>
@@ -717,9 +717,9 @@ export function PriceOverrideDialog({
                 <div className='grid gap-2 sm:grid-cols-3'>
                   {(
                     [
-                      ['input', 'input'],
-                      ['cache_read', 'cached input'],
-                      ['output', 'output'],
+                      ['input', '输入'],
+                      ['output', '输出'],
+                      ['cache_read', '缓存读'],
                     ] as const
                   ).map(([field, label]) => {
                     const fieldId = `image-${field}`

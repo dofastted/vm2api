@@ -639,6 +639,18 @@ impl CodexKernelSupervisor {
         self.mode = CodexKernelMode::PerSlot;
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_shared_refresh_fixture(&mut self, run_dir: PathBuf) {
+        let bin = self.project_root.join("mock-codex-kernel");
+        cli_contract_tests::write_strict_mock_kernel(
+            &bin,
+            &self.project_root.join("kernel-argv.log"),
+        );
+        self.mode = CodexKernelMode::Shared;
+        self.shared_run_dir = Some(run_dir);
+        self.bin_override = Some(bin);
+    }
+
     pub(crate) fn for_gateway(cfg: &crate::config::GatewayConfig) -> Self {
         let mut supervisor = Self::new(cfg.project_root.clone());
         supervisor.shared_run_dir = cfg.codex_run_dir();

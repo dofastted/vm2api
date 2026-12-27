@@ -20,9 +20,9 @@ export type PackageFacts = {
   email: string
   fingerprint: string
   hasFingerprint: boolean
-  /** 包里 `vm.target_computer_os`，否则 `vm.computer_os`（未写为 null）。 */
+  /** 包里 `vm.target_computer_os`，否则 `vm.computer_os`（3-OS 已下线，仅识别 `linux`，其余归一为 null）。 */
   computerOs: ComputerOsOption | null
-  /** `vm.computer_spec.os`：包带固定规格时系统由规格决定。 */
+  /** `vm.computer_spec.os`（仅识别 `linux`）。 */
   specOs: ComputerOsOption | null
   /** 与后端 `imported_identity` 同口径：带指纹 / 机器档案 / 计算机文件时保留原身份，不新建计算机。 */
   keepsIdentity: boolean
@@ -280,7 +280,7 @@ export function readPackageFacts(text: string): PackageRead | null {
     computerOs:
       normalizeComputerOs(vm.target_computer_os) ??
       normalizeComputerOs(vm.computer_os),
-    specOs: specOs === 'auto' ? null : specOs,
+    specOs,
     keepsIdentity: !!(
       record(environment?.fingerprint) ||
       record(environment?.machine_profile) ||

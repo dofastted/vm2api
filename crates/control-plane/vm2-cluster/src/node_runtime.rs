@@ -203,24 +203,24 @@ impl NodeSlotRuntime {
     }
 
     /// Zero-restart push of the verified CRAG v2 auth CLI tree onto a running remote slot's
-    /// `slot-bin` (`/opt/kin-live`) bind mount.
-    pub async fn push_auth_crag_slot(&self, vm: &JsObject) -> Result<bool, String> {
-        let ns = self
-            .session(vm)
-            .await
-            .map_err(|r| r.error.unwrap_or_default())?;
+    /// `slot-bin` (`/opt/kin-live`) bind mount. The control-plane half is settled before the node
+    /// is contacted, so its errors never read as SSH ones.
+    pub async fn push_auth_crag_slot(
+        &self,
+        vm: &JsObject,
+    ) -> crate::error::ClusterResult<crate::node_boot::AuthCragPush> {
+        let v = JsValue::Object(vm.clone());
+        let payload = match crate::node_boot::auth_crag_payload(&*self.env, &v)? {
+            Ok(payload) => payload,
+            Err(outcome) => return Ok(outcome),
+        };
+        let ns = NodeSession::open(&self.mgr, &Self::node_of(vm).unwrap_or_default()).await?;
         let bs = BootSession {
             ns: &ns,
             rng: &*self.rng,
         };
-        crate::node_boot::push_auth_crag_slot(
-            &bs,
-            &self.state,
-            &*self.env,
-            &JsValue::Object(vm.clone()),
-        )
-        .await
-        .map_err(|e| e.message)
+        crate::node_boot::push_auth_crag_slot(&bs, &self.state, &*self.env, &v, payload).await?;
+        Ok(crate::node_boot::AuthCragPush::Pushed)
     }
 
     /// Push sanitized credentials to a **remote custom-erofs KVM** slot: first projects `0400`

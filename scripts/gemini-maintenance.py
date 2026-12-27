@@ -28,6 +28,39 @@ import threading
 import time
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def run_configured_bundle():
+    """Continue as the daemon of the bundle the configuration names.
+
+    Updating the installed copy next to bundles/ takes several file replacements; the
+    configuration is one. Running the bundle's own code makes that single replacement the
+    switch between releases, so a power cut leaves the old or the new one, never a mix.
+    Runs before the helper imports below, which could already be from another release.
+    """
+    if len(sys.argv) < 3 or sys.argv[1] != "--config":
+        return
+    config = Path(sys.argv[2])
+    bundle = Path(json.loads(config.read_bytes())["bundle_dir"])
+    if bundle.parent != _SCRIPT_DIR.parent / "bundles" or ".." in bundle.parts:
+        return
+    script = bundle / "scripts" / Path(__file__).name
+    for leaf in (config, script):
+        for path in (leaf, *leaf.parents):
+            info = path.lstat()
+            expected = stat.S_ISREG if path == leaf else stat.S_ISDIR
+            if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("untrusted maintenance bundle")
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(script), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    try:
+        run_configured_bundle()
+    except (OSError, ValueError, KeyError, TypeError):
+        print("Gemini maintenance setup failed", file=sys.stderr)
+        sys.exit(1)
+
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
@@ -65,6 +98,24 @@ ACTIONS = {
 }
 RELEASE_ACTIONS = {"install", "repair", "update_cli", "update_native"}
 FORCE_ACTIONS = ACTIONS - {"diagnose"}
+# Not in ACTIONS: it takes a version instead of a release and can never be forced.
+SYNC_ACTION = "sync_host"
+SYNC_VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+# The only source of code this daemon may install as root. Never read from a request, a
+# configuration file or the environment.
+SYNC_REPOSITORY = "dofastted/vm2api"
+SYNC_INSTALLER = "https://raw.githubusercontent.com/{}/v{}/deploy/install.sh"
+SYNC_COMMAND = "sync-gemini-maintenance"
+SYNC_UNIT = "vm2api-gemini-host-sync.service"
+SYNC_TIMEOUT_SECONDS = 1200
+MAINTENANCE_ROOT = Path("/usr/local/lib/vm2api-gemini-maintenance")
+# Exit codes of `install.sh sync-gemini-maintenance`.
+SYNC_EXIT_CODES = {
+    10: "sync_download_failed",
+    11: "busy",
+    12: "sync_apply_failed",
+    13: "sync_restore_failed",
+}
 FORCE_DRAIN_GRACE_SECONDS = 8.0
 FORCE_DRAIN_POLL_SECONDS = 0.2
 FORCE_INTERRUPT_SETTLE_SECONDS = 3.0
@@ -463,6 +514,8 @@ class SystemService:
                 "DropInPaths",
                 "-p",
                 "AppArmorProfile",
+                "-p",
+                "ExecMainStartTimestampMonotonic",
                 SYSTEMD_UNIT,
             ],
             1,
@@ -500,6 +553,53 @@ class SystemService:
             if "=" in line
         )
         return info.get("LoadState", "").strip()
+
+    def start_host_sync(self, installer, version, install_dir):
+        """Update this daemon from a unit of its own: the update restarts this one."""
+        # A failed run stays loaded so that its exit code can be read; clear it first.
+        command(
+            ["/usr/bin/systemctl", "reset-failed", SYNC_UNIT],
+            15,
+            "sync_start_failed",
+            success=(0, 1, 5),
+        )
+        command(
+            [
+                "/usr/bin/systemd-run",
+                "--quiet",
+                "--no-ask-password",
+                "--unit=" + SYNC_UNIT,
+                "--description=vm2api Gemini host component sync",
+                f"--property=RuntimeMaxSec={SYNC_TIMEOUT_SECONDS}",
+                "/usr/bin/bash",
+                str(installer),
+                SYNC_COMMAND,
+                "--version",
+                "v" + version,
+                "--dir",
+                str(install_dir),
+            ],
+            30,
+            "sync_start_failed",
+        )
+
+    def host_sync_state(self):
+        """(still running, exit code or None when it did not exit by itself)."""
+        raw = command(
+            ["/usr/bin/systemctl", "show", "--no-pager"]
+            + ["--property=ActiveState,Result,ExecMainCode,ExecMainStatus", SYNC_UNIT],
+            5,
+            "systemd_unavailable",
+            capture=True,
+            success=(0, 1, 4),
+        )
+        info = dict(
+            line.split("=", 1) for line in raw.decode("utf-8").splitlines() if "=" in line
+        )
+        if info.get("ActiveState") not in {"inactive", "failed"}:
+            return True, None
+        exited = info.get("Result") == "exit-code" and info.get("ExecMainCode") == "1"
+        return False, int(info["ExecMainStatus"]) if exited else None
 
     def _require_runtime_socket(self):
         try:
@@ -912,6 +1012,7 @@ class Maintenance:
         self.lockfile = self.state / "maintenance.lock"
         self.stage_lockfile = self.state / "maintenance-stage.lock"
         self.pending = self.state / "maintenance.pending"
+        self.sync_record_file = self.state / "host-sync.json"
         self.activation = self.state / "release-activation.json"
         self.public_key = self.trust / "gemini-ed25519.pub"
         self.manual_release = self.trust / "gemini-release.json"
@@ -1080,6 +1181,312 @@ class Maintenance:
         finally:
             os.close(fd)
 
+    def running_version(self):
+        """The release whose code this process runs, or None when that is not certain."""
+        if _SCRIPT_DIR != self.bundle / "scripts":
+            try:
+                for name in (
+                    "gemini-maintenance.py",
+                    "gemini_host_apparmor.py",
+                    "gemini_agy_patch.py",
+                ):
+                    if (_SCRIPT_DIR / name).read_bytes() != read_root(
+                        self.bundle / "scripts" / name, 1 << 22
+                    ):
+                        return None
+            except (OSError, ValueError):
+                return None
+        return self.bundle_version()
+
+    def runtime_state(self, service_info):
+        """Whether vm2api-gemini.service runs the host scripts of this bundle."""
+        scripts = [name for name in RUNTIME_FILES if name != "bin/kin-egress"]
+        try:
+            options = self.unit_args(self.unit_bytes())
+            if not options or not exists(self.runtime / "scripts/gemini-host.py"):
+                return "not_installed"
+            changed_at = 0.0
+            for name in scripts:
+                path = self.runtime / name
+                if read_root(path, 1 << 22) != read_root(self.bundle / name, 1 << 22):
+                    return "pending"
+                changed_at = max(changed_at, path.lstat().st_ctime)
+            egress = self.runtime / "bin/kin-egress"
+            if options["--egress"] == str(egress) and not self.egress_matches(egress):
+                return "pending"
+            # Files replaced without a restart: the process still runs the previous ones.
+            started = int(service_info.get("ExecMainStartTimestampMonotonic") or 0) / 1e6
+            if service_info.get("ActiveState") == "active" and started:
+                if changed_at > time.time() - (time.monotonic() - started):
+                    return "pending"
+        except FileNotFoundError:
+            return "pending"
+        except (Failure, OSError, ValueError):
+            return "unknown"
+        return "current"
+
+    def sync_blocked(self):
+        """Hosts whose files do not come from the official repository stay manual."""
+        if exists(self.install / ".git"):
+            return "gemini_maintenance_sync_source_install"
+        try:
+            raw = read_optional(self.bundle / "REPOSITORY", 256)
+        except (OSError, ValueError):
+            raw = b""
+        # install.sh of older releases leaves no record.
+        if raw is not None and raw.decode("utf-8", "replace").strip() != SYNC_REPOSITORY:
+            return "gemini_maintenance_sync_fork_install"
+        return None
+
+    def read_sync_record(self):
+        try:
+            raw = read_optional(self.sync_record_file, 1024)
+            value = parse_json(raw) if raw is not None else None
+        except (OSError, ValueError, RecursionError):
+            return None
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"version", "stage", "status", "error_code", "attempts", "at"}
+            or not isinstance(value["version"], str)
+            or not SYNC_VERSION.fullmatch(value["version"])
+            or value["stage"] not in {"maintenance", "runtime"}
+            or value["status"] not in {"running", "completed", "failed"}
+            or type(value["attempts"]) is not int
+            or type(value["at"]) is not int
+        ):
+            return None
+        return value
+
+    def write_sync_record(self, record):
+        atomic_file(self.sync_record_file, json.dumps(record).encode())
+
+    def settle_sync_record(self):
+        """The record, with a run nobody follows any more judged by what really happened.
+
+        The update restarts this daemon, and a kill or power cut ends it anywhere. What
+        counts is the code this process runs, not what the record hoped for.
+        """
+        record = self.read_sync_record()
+        if record is None or record["status"] != "running":
+            return record
+        with self.guard:
+            if self.job and self.job["status"] == "running":
+                return record
+        exit_code = None
+        if record["stage"] == "maintenance":
+            running, exit_code = self.service.host_sync_state()
+            if running:
+                return record
+            done = self.running_version() == record["version"]
+        elif exists(self.pending):
+            # recover_interrupted_sync() is putting the host back.
+            return record
+        else:
+            done = self.runtime_state(self.service.info()) == "current"
+        return self.finish_sync_record(
+            record, None if done else SYNC_EXIT_CODES.get(exit_code, "sync_interrupted")
+        )
+
+    def finish_sync_record(self, record, code):
+        if code is not None and not code.startswith("gemini_"):
+            code = "gemini_maintenance_" + code
+        record = {
+            **record,
+            "status": "failed" if code else "completed",
+            "error_code": code,
+            "at": int(time.time()),
+        }
+        self.write_sync_record(record)
+        return record
+
+    def recover_interrupted_sync(self):
+        """Finish or undo a host script swap that was cut off.
+
+        Its journal blocks every request until somebody recovers it, and nobody is
+        watching a job that no person started.
+        """
+        record = self.read_sync_record()
+        if (
+            record is None
+            or (record["stage"], record["status"]) != ("runtime", "running")
+            or not exists(self.pending)
+        ):
+            return
+        try:
+            with self.maintenance_lock(exclusive=True):
+                self.finish_transaction()
+        except Exception:
+            self.finish_sync_record(record, "sync_interrupted")
+
+    def sync_view(self, service_info):
+        """What the control plane needs to decide on a sync. Kept out of `job`: control
+        planes before this action reject a snapshot whose job has an unknown name."""
+        try:
+            record = self.settle_sync_record()
+        except (Failure, OSError, ValueError):
+            record = self.read_sync_record()
+        with self.guard:
+            job = self.job.copy() if self.job else {}
+        phase = job.get("phase") if job.get("action") == SYNC_ACTION else None
+        view = {
+            "blocked": self.sync_blocked(),
+            "runtime": self.runtime_state(service_info),
+            "last": None,
+        }
+        if record is not None:
+            view["last"] = {
+                **{k: record[k] for k in ("version", "stage", "status", "error_code", "attempts")},
+                "phase": phase if record["status"] == "running" else None,
+                "age_seconds": max(0, int(time.time()) - record["at"]),
+            }
+        return view
+
+    def start_sync(self, version):
+        blocked = self.sync_blocked()
+        if blocked:
+            raise Failure(409, blocked)
+        current = self.running_version()
+        if current is None:
+            raise fail("sync_version_unknown", 409)
+        if version_order(version) < version_order(current):
+            raise fail("sync_downgrade_blocked", 409)
+        if exists(self.pending):
+            raise fail("incomplete", 409)
+        info = self.service.info()
+        if version_order(version) > version_order(current):
+            stage = "maintenance"
+        elif self.runtime_state(info) == "pending":
+            stage = "runtime"
+            # Waiting for an idle host is not an attempt: refuse before recording one.
+            if info.get("ActiveState") == "active" and self.service._probe_runtime_busy():
+                raise fail("busy", 409)
+        else:
+            return self.snapshot()
+        previous = self.settle_sync_record()
+        if previous is not None and previous["status"] == "running":
+            raise fail("busy", 409)
+        failed_before = (
+            previous is not None
+            and (previous["version"], previous["stage"], previous["status"])
+            == (version, stage, "failed")
+        )
+        with self.guard:
+            if self.job and self.job["status"] == "running":
+                raise fail("busy", 409)
+            record = {
+                "version": version,
+                "stage": stage,
+                "status": "running",
+                "error_code": None,
+                "attempts": previous["attempts"] + 1 if failed_before else 1,
+                "at": int(time.time()),
+            }
+            self.write_sync_record(record)
+            self.job = {
+                "id": secrets.token_hex(16),
+                "action": SYNC_ACTION,
+                "status": "running",
+                "phase": "checking",
+                "error_code": None,
+                "started_at": timestamp(),
+                "finished_at": None,
+            }
+            threading.Thread(
+                target=self.run_sync, args=(record, previous), daemon=True
+            ).start()
+        return self.snapshot()
+
+    def run_sync(self, record, previous):
+        code = "gemini_maintenance_operation_failed"
+        try:
+            if record["stage"] == "maintenance":
+                self.sync_maintenance(record["version"])
+            else:
+                with self.stage_lock():
+                    self.operate_force(SYNC_ACTION, None, interrupt=False)
+            code = None
+        except Failure as error:
+            code = error.code
+        except Exception:
+            pass
+        finally:
+            try:
+                if record["stage"] == "runtime" and code == "gemini_maintenance_busy":
+                    # Still waiting for an idle moment, not a failed attempt.
+                    atomic_file(
+                        self.sync_record_file,
+                        json.dumps(previous).encode() if previous else None,
+                    )
+                else:
+                    self.finish_sync_record(record, code)
+            except (OSError, ValueError):
+                pass
+            with self.guard:
+                self.last_inspection = 0.0
+                self.sandbox_status = None
+                self.sandbox_checked_at = 0.0
+                self.job.update(
+                    status="failed" if code else "completed",
+                    phase="failed" if code else "completed",
+                    error_code=code,
+                    finished_at=timestamp(),
+                )
+
+    def sync_maintenance(self, version):
+        """Fetch the installer of an official release and let it replace this daemon.
+
+        No maintenance lock here: requests must keep flowing while the network is slow.
+        """
+        self.phase("fetching")
+        work = MAINTENANCE_ROOT / "host-sync"
+        root_dir(work, 0o700)
+        installer = work / "install.sh"
+        candidate = work / "install.sh.new"
+        candidate.unlink(missing_ok=True)
+        command(
+            [
+                "/usr/bin/curl",
+                "--fail",
+                "--silent",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                str(1 << 20),
+                "--output",
+                str(candidate),
+                SYNC_INSTALLER.format(SYNC_REPOSITORY, version),
+            ],
+            70,
+            "sync_download_failed",
+        )
+        try:
+            content = read_root(candidate, 1 << 20)
+        except (OSError, ValueError):
+            raise fail("sync_download_failed") from None
+        if SYNC_COMMAND.encode() not in content:
+            raise fail("sync_download_failed")
+        command(["/usr/bin/bash", "-n", str(candidate)], 15, "sync_download_failed")
+        os.replace(candidate, installer)
+        fsync_dir(work)
+        self.phase("installing")
+        self.service.start_host_sync(installer, version, self.install)
+        # A successful update ends this process before the loop does; the next daemon
+        # settles the record.
+        deadline = time.monotonic() + SYNC_TIMEOUT_SECONDS + 60
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                running, exit_code = self.service.host_sync_state()
+            except Failure:
+                continue
+            if not running:
+                raise fail(SYNC_EXIT_CODES.get(exit_code, "sync_interrupted"))
+        raise fail("sync_interrupted")
+
     def start_job(self, action, release_id, force=False):
         if action not in ACTIONS or (
             release_id is not None and action not in RELEASE_ACTIONS
@@ -1109,7 +1516,7 @@ class Maintenance:
             )
             worker.start()
         snapshot = self.snapshot()
-        if snapshot["job"]["id"] != admitted["id"]:
+        if snapshot["job"] is None or snapshot["job"]["id"] != admitted["id"]:
             snapshot["job"] = admitted
         return snapshot
 
@@ -1253,7 +1660,7 @@ class Maintenance:
             "fail" if pending else "pass",
             "gemini_maintenance_incomplete" if pending else None,
         )
-        host_bundle_ver = self.bundle_version()
+        host_bundle_ver = self.running_version()
         control_ver = self.control_plane_version()
         if host_bundle_ver is not None and control_ver is not None:
             bundle_outdated = version_order(host_bundle_ver) < version_order(
@@ -1285,6 +1692,8 @@ class Maintenance:
             egress_ok = self.egress_ok
             agy_patch = self.agy_patch_status
             job = self.job.copy() if self.job else None
+        if job is not None and job["action"] == SYNC_ACTION:
+            job = None
         if agy_patch is None:
             agy_patch = (
                 ("warning", "gemini_payload_not_installed")
@@ -1392,6 +1801,7 @@ class Maintenance:
             **({"supports_remote_releases": True} if self.crag_bundle else {}),
             **({"host_bundle_version": host_bundle_ver} if host_bundle_ver else {}),
             **({"control_plane_version": control_ver} if control_ver else {}),
+            "host_sync": self.sync_view(info),
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
@@ -2931,6 +3341,14 @@ class Maintenance:
             new_activation = None
             preserve_runtime = False
             verifier_root = self.bundle
+        elif action == SYNC_ACTION:
+            # Only the host scripts change, and only if they accept the installed payload.
+            if current is None:
+                raise fail("update_requires_valid_payload", 409)
+            self.verify(self.current, current["key"], self.bundle)
+            use_apparmor = self.prepare_apparmor(service_info, before)
+            preserve_runtime = False
+            verifier_root = self.bundle
         elif current is None:
             source = options.get("--payload-source")
             materialized = False
@@ -3107,8 +3525,11 @@ class Maintenance:
             if not exists(self.pending) and exists(self.transaction):
                 shutil.rmtree(self.transaction)
 
-    def operate_force(self, action, release_id):
-        """Zero-interruption staging followed by critical-section drain, interrupt, swap, and health verification."""
+    def operate_force(self, action, release_id, *, interrupt=True):
+        """Zero-interruption staging followed by critical-section drain, interrupt, swap, and health verification.
+
+        With interrupt=False a busy host fails with "busy" instead of being drained.
+        """
         try:
             initial_info = self.service.info()
             staged = self._stage_operation(action, release_id, initial_info)
@@ -3118,7 +3539,11 @@ class Maintenance:
                 live_info = self.service.info()
                 drain_entered = False
                 try:
-                    drain_state = self._drain_for_force(live_info)
+                    drain_state = (
+                        self._drain_for_force(live_info)
+                        if interrupt
+                        else self.service.ensure_idle(live_info)
+                    )
                     drain_entered = bool(
                         isinstance(drain_state, dict) and drain_state.get("draining")
                     )
@@ -3375,6 +3800,15 @@ class ControlHandler(socketserver.BaseRequestHandler):
             if data:
                 raise fail("invalid_request", 400)
             return 200, self.server.maintenance.snapshot()
+        if data.get("action") == SYNC_ACTION:
+            version = data.get("version")
+            if (
+                set(data) != {"action", "version"}
+                or not isinstance(version, str)
+                or not SYNC_VERSION.fullmatch(version)
+            ):
+                raise fail("invalid_request", 400)
+            return 202, self.server.maintenance.start_sync(version)
         if "action" not in data or not set(data) <= {"action", "release_id", "force"}:
             raise fail("invalid_request", 400)
         action = data["action"]
@@ -3501,6 +3935,7 @@ def serve(daemon, socket_path, gid, *, stop=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--check", action="store_true", help="load the bundle and exit")
     args = parser.parse_args()
     os.umask(0o077)
     stop = threading.Event()
@@ -3508,6 +3943,9 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     try:
         maintenance = Maintenance.from_config(canonical(args.config))
+        if args.check:
+            return 0
+        threading.Thread(target=maintenance.recover_interrupted_sync, daemon=True).start()
         serve(maintenance, SOCKET, grp.getgrnam("vm2api").gr_gid, stop=stop)
     except (Failure, OSError, ValueError, KeyError, RecursionError):
         print("Gemini maintenance setup failed", file=sys.stderr)

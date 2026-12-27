@@ -177,19 +177,6 @@ impl ShopRepo {
         Self { pool }
     }
 
-    /// Borrow the shared PostgreSQL pool from `vm2-store::Store` (which reuses
-    /// `gateway_store::GatewayStore`'s single `deadpool_postgres::Pool`).
-    pub fn from_store(store: &vm2_store::Store) -> Self {
-        Self::from_db(store.db())
-    }
-
-    /// Borrow the shared PostgreSQL pool from `vm2-store::pool::Db`.
-    pub fn from_db(db: &vm2_store::pool::Db) -> Self {
-        Self {
-            pool: db.pool(vm2_store::pool::PoolRole::Write).clone(),
-        }
-    }
-
     async fn conn(&self) -> RepoResult<deadpool_postgres::Object> {
         self.pool
             .get()

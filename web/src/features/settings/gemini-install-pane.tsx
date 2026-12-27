@@ -52,9 +52,12 @@ import {
   GEMINI_LOCAL_PREPARE_COMMAND,
   geminiCheckLabels,
   geminiHostBundleState,
+  geminiHostSyncBusy,
+  geminiHostSyncText,
   geminiMaintenanceCodeLabel,
   geminiPayloadLabels,
   geminiPhaseLabels,
+  type MaintenanceJobRequest,
   type MaintenanceRelease,
   type MaintenanceRequest,
   type MaintenanceSnapshot,
@@ -83,7 +86,7 @@ const restartCopy =
   'Google 账号会短暂不可用。还有任务在运行时不会执行，也不会中断它们。'
 
 type Confirmation = {
-  request: MaintenanceRequest
+  request: MaintenanceJobRequest
   target: string | null
   force?: boolean
 }
@@ -181,13 +184,19 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
   )
 }
 
-function HostBundleDriftNotice({
+function HostBundleNotice({
   snapshot,
-  blocking,
+  syncDisabled,
+  onSync,
 }: {
   snapshot: MaintenanceSnapshot
-  blocking: boolean
+  syncDisabled: boolean
+  onSync: () => void
 }) {
+  const bundle = geminiHostBundleState(snapshot)
+  const blocking = bundle === 'outdated'
+  const drifted = blocking || bundle === 'update_available'
+  const sync = geminiHostSyncText(snapshot)
   const [copied, setCopied] = useState<'ok' | 'failed' | null>(null)
   const upgradeCmd = buildGeminiHostUpgradeCommand(
     snapshot.control_plane_version,
@@ -211,36 +220,69 @@ function HostBundleDriftNotice({
     setCopied(ok ? 'ok' : 'failed')
   }
 
+  if (!drifted && !sync) return null
+  const showCommand = sync ? sync.showCommand : true
+  const canUpdateBySync = sync?.automatic || sync?.canSync
+
   return (
     <div className='space-y-2'>
       <Alert>
         <AlertTitle>
-          {blocking ? '宿主组件需要更新' : '宿主脚本有更新'}
+          {sync?.title ?? (blocking ? '宿主组件需要更新' : '宿主脚本有更新')}
         </AlertTitle>
         <AlertDescription className='space-y-1'>
-          <p>
-            宿主组件是 <code>{hostVerLabel}</code>，vm2api 是{' '}
-            <code>{controlVerLabel}</code>。
-            {blocking
-              ? '宿主组件低于可用的最低版本，更新前不能安装、修复或更新 CRAGGemini。'
-              : '不影响使用，可在方便时更新。'}
-          </p>
-          <p>在宿主机运行下面的命令，只更新 Google 宿主，不影响其他厂牌。</p>
+          {sync ? (
+            <p role='status'>
+              {sync.detail}
+              {sync.code ? <Code value={sync.code} /> : null}
+            </p>
+          ) : null}
+          {drifted ? (
+            <p>
+              宿主组件是 <code>{hostVerLabel}</code>，vm2api 是{' '}
+              <code>{controlVerLabel}</code>。
+              {!blocking
+                ? '不影响使用，可在方便时更新。'
+                : canUpdateBySync
+                  ? '宿主组件低于可用的最低版本，同步前不能安装或修复 CRAGGemini；更新 CRAGGemini 时会先同步。'
+                  : '宿主组件低于可用的最低版本，更新前不能安装、修复或更新 CRAGGemini。'}
+            </p>
+          ) : null}
+          {showCommand ? (
+            <p>
+              {canUpdateBySync ? '也可以' : null}
+              在宿主机运行下面的命令，只更新 Google 宿主，不影响其他厂牌。
+            </p>
+          ) : null}
         </AlertDescription>
       </Alert>
-      <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
-        {upgradeCmd}
-      </pre>
+      {showCommand ? (
+        <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
+          {upgradeCmd}
+        </pre>
+      ) : null}
       <div className='flex flex-wrap items-center gap-2'>
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          onClick={() => void copyCmd()}
-        >
-          {copied === 'ok' ? <Check /> : <Copy />}
-          复制宿主单升命令
-        </Button>
+        {sync?.canSync ? (
+          <Button
+            type='button'
+            size='sm'
+            disabled={syncDisabled}
+            onClick={onSync}
+          >
+            立即同步
+          </Button>
+        ) : null}
+        {showCommand ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={() => void copyCmd()}
+          >
+            {copied === 'ok' ? <Check /> : <Copy />}
+            复制宿主单升命令
+          </Button>
+        ) : null}
         <span role='status' className='text-sm text-muted-foreground'>
           {copied === 'ok' ? '已复制。' : null}
           {copied === 'failed' ? '无法访问剪贴板，请手动复制命令。' : null}
@@ -250,7 +292,15 @@ function HostBundleDriftNotice({
   )
 }
 
-function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
+function HostStatus({
+  snapshot,
+  syncDisabled,
+  onSync,
+}: {
+  snapshot: MaintenanceSnapshot
+  syncDisabled: boolean
+  onSync: () => void
+}) {
   const { service, payload } = snapshot
   const bundleState = geminiHostBundleState(snapshot)
   const showBundleRow =
@@ -314,16 +364,18 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
               {bundleState === 'update_available' ? (
                 <Badge variant='outline'>有更新</Badge>
               ) : null}
+              {snapshot.host_sync?.state === 'current' ? (
+                <Badge variant='secondary'>已同步</Badge>
+              ) : null}
             </dd>
           </div>
         ) : null}
       </dl>
-      {bundleState === 'outdated' || bundleState === 'update_available' ? (
-        <HostBundleDriftNotice
-          snapshot={snapshot}
-          blocking={bundleState === 'outdated'}
-        />
-      ) : null}
+      <HostBundleNotice
+        snapshot={snapshot}
+        syncDisabled={syncDisabled}
+        onSync={onSync}
+      />
       {payload.activation_required ? (
         <Alert>
           <AlertTitle>当前版本需要兑换</AlertTitle>
@@ -636,7 +688,7 @@ export function GeminiInstallPane() {
     }
   }, [client, jobId, jobStatus])
 
-  const running = jobStatus === 'running'
+  const running = jobStatus === 'running' || geminiHostSyncBusy(snapshot)
   const maintenanceBusy = running || submit.isPending
   const blocked = status.isError || maintenanceBusy || geminiBusy
   const releases = snapshot?.releases ?? []
@@ -668,7 +720,7 @@ export function GeminiInstallPane() {
   }
 
   function confirmAction(
-    request: MaintenanceRequest,
+    request: MaintenanceJobRequest,
     target: string | null = null
   ) {
     return (event: MouseEvent<HTMLButtonElement>) => {
@@ -779,7 +831,14 @@ export function GeminiInstallPane() {
         </p>
       ) : null}
       {!status.isError && unavailable ? (
-        unavailable.bootstrap_required ? (
+        unavailable.host_syncing ? (
+          <Alert>
+            <AlertTitle>正在同步宿主组件</AlertTitle>
+            <AlertDescription>
+              宿主维护服务正在切换到新版本，稍等片刻会自动恢复。
+            </AlertDescription>
+          </Alert>
+        ) : unavailable.bootstrap_required ? (
           <BootstrapNotice
             endpointMissing={
               unavailable.code === 'maintenance_endpoint_missing'
@@ -803,7 +862,11 @@ export function GeminiInstallPane() {
             </CardTitle>
           </CardHeader>
           <CardContent className='min-w-0 space-y-4 px-4 sm:px-6'>
-            <HostStatus snapshot={snapshot} />
+            <HostStatus
+              snapshot={snapshot}
+              syncDisabled={blocked}
+              onSync={() => start({ action: 'sync_host' })}
+            />
             <div className='flex flex-wrap gap-2'>
               <Button
                 type='button'

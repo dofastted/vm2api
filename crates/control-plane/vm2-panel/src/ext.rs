@@ -107,6 +107,8 @@ pub trait PanelExtension: Send + Sync {
     ) -> Result<Option<Arc<dyn KeyWriteHook>>, KeyError> {
         Ok(None)
     }
+    /// Refresh extension-owned key metadata cache after a concurrent-edit conflict before retry.
+    async fn refresh_key_meta(&self) {}
     /// Applied to a request-local copy after the shared list cache. Return false to hide a row.
     fn key_view(&self, _auth: &AuthContext, _meta: &RequestMeta) -> Option<KeyView> {
         None

@@ -433,15 +433,6 @@ pub fn list_official_models(
         .collect()
 }
 
-/// `gatewayModelCatalog({ groupType })` for a Claude-capable group: `{ object, data, source }`.
-pub fn gateway_model_catalog(policy: &ModelPolicy, worker_ids: &[String], source: &str) -> Value {
-    json!({
-        "object": "list",
-        "data": list_official_models(policy, worker_ids, source),
-        "source": source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

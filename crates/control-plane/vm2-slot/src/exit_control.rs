@@ -213,7 +213,7 @@ impl<S: SlotRecords> ExitController<S> {
     pub fn write_vm(
         &mut self,
         id: &str,
-        new: JsObject,
+        mut new: JsObject,
         change: ExitChange,
     ) -> Result<(), ExitError> {
         let old = self
@@ -224,6 +224,14 @@ impl<S: SlotRecords> ExitController<S> {
         if let Err(e) = assert_exit_change_allowed(&old, &JsValue::Object(new.clone()), change) {
             self.violations.push(e.clone());
             return Err(e);
+        }
+        // Once detached, this slot will never receive the old proxy's recovery cascade.
+        if change == ExitChange::Explicit
+            && let Some(previous) = old.get("proxy").and_then(|p| p.get("id"))
+            && !previous.is_null()
+            && new.get("proxy").and_then(|p| p.get("id")) != Some(previous)
+        {
+            apply_clear_hold(&mut new, HOLD_PROXY, Some(previous), self.now());
         }
         self.slots.put(id, new);
         Ok(())
@@ -667,8 +675,8 @@ impl<S: SlotRecords> ExitController<S> {
         bind_vm_id: Option<&str>,
         actor: &str,
     ) -> Result<(ImportResult, Option<ExplicitOutcome>), ControlError> {
-        let result = self.pool.import_lines(text, extra);
-        let bound = match (bind_vm_id, result.added.first()) {
+        let mut result = self.pool.import_lines(text, extra);
+        let bound = match (bind_vm_id, result.added.first_mut()) {
             (Some(vm), Some(first)) if self.slots.get(vm).is_some() => {
                 let id = str_or_empty(first.get("id"));
                 let plat = self.slots.get(vm).map(|v| slot_bind_platform(&v));
@@ -686,6 +694,7 @@ impl<S: SlotRecords> ExitController<S> {
                             actor,
                         )?;
                         a.detail = id.clone();
+                        *first = row.clone();
                         Some(ExplicitOutcome {
                             exit_changed: a.exit_changed,
                             audits: vec![a],
@@ -706,18 +715,28 @@ impl<S: SlotRecords> ExitController<S> {
 
     /// `POST /proxies/:id/enable|disable`: row state + holds only.
     pub fn set_enabled(&mut self, proxy_id: &str, on: bool) -> Result<JsObject, ControlError> {
-        let (row, cascades) = self.pool.set_enabled(proxy_id, on)?;
-        self.apply_cascades(&cascades);
-        if on {
-            let now = self.now();
-            for v in bound_vm_ids_of(&row) {
-                if let Some(mut vm) = self.slots.get(&v) {
-                    let before = vm.clone();
-                    apply_clear_hold(&mut vm, HOLD_PROXY, Some(&JsValue::from(proxy_id)), now);
-                    if vm != before {
-                        let _ = self.write_vm(&v, vm, ExitChange::Forbidden);
-                    }
+        let row = self.pool.set_enabled(proxy_id, on)?;
+        let now = self.now();
+        let unavailable = format!("{BOUND_UNAVAILABLE_PREFIX}{proxy_id}");
+        for id in self.slots_naming(proxy_id) {
+            let Some(mut vm) = self.slots.get(&id) else {
+                continue;
+            };
+            let before = vm.clone();
+            if on {
+                apply_clear_hold(&mut vm, HOLD_PROXY, Some(&JsValue::from(proxy_id)), now);
+                // A boot attempted while disabled also set the persistent refusal.
+                if vm.get("unschedulable").is_some_and(|u| {
+                    str_or_empty(u.get("reason")) == "proxy_required"
+                        && str_or_empty(u.get("detail")) == unavailable
+                }) {
+                    let _ = apply_clear_unschedulable(&mut vm, "proxy_rebind", now);
                 }
+            } else {
+                reconcile_proxy_hold(&mut vm, proxy_id, Some("proxy_manually_disabled"), now);
+            }
+            if vm != before {
+                self.write_vm(&id, vm, ExitChange::Forbidden)?;
             }
         }
         Ok(row)
@@ -902,9 +921,17 @@ pub fn reconcile_proxy_hold(
         return false;
     }
     let manual = message == "proxy_manually_disabled";
+    // Older gateways could leave the previous exit's manual hold on a rebound slot.
+    let previous_exit = tag
+        .as_ref()
+        .and_then(JsValue::as_str)
+        .is_some_and(|id| !id.is_empty() && id != proxy_id);
+    if manual && !previous_exit {
+        return false;
+    }
     match failure {
         Some(f) => {
-            if manual || (tag == Some(JsValue::from(proxy_id)) && message == f) {
+            if tag == Some(JsValue::from(proxy_id)) && message == f {
                 return false;
             }
             let mut d = JsObject::new();
@@ -913,10 +940,10 @@ pub fn reconcile_proxy_hold(
             apply_hold(vm, HOLD_PROXY, Some(JsValue::Object(d)), now_ms).is_ok()
         }
         None => {
-            if hold.is_none() || manual {
+            if hold.is_none() {
                 return false;
             }
-            if tag != Some(JsValue::from(proxy_id)) && !automatic_proxy_hold(&message) {
+            if tag != Some(JsValue::from(proxy_id)) && !manual && !automatic_proxy_hold(&message) {
                 return false;
             }
             apply_clear_hold(vm, HOLD_PROXY, tag.as_ref(), now_ms);
@@ -948,6 +975,191 @@ mod check_boot_tests {
     fn row(enabled: bool, bound: &[&str]) -> Value {
         json!({ "id": "px-1", "scheme": "socks5", "host": "10.0.0.1", "port": 1080,
                 "enabled": enabled, "status": "ok", "bound_vm_ids": bound })
+    }
+
+    #[test]
+    fn proxy_import_reports_the_binding_in_both_views() {
+        let mut c = controller(Value::Null, vec![]);
+        let (result, bound) = c
+            .import("127.0.0.1:1080", &JsObject::new(), Some("vm-a-01"), "admin")
+            .unwrap();
+        let bound = bound.unwrap().row.unwrap();
+        assert_eq!(bound_vm_ids_of(&bound), ["vm-a-01"]);
+        assert_eq!(bound_vm_ids_of(&result.added[0]), bound_vm_ids_of(&bound));
+    }
+
+    fn listed(c: &ExitController<MemSlots>) -> Vec<String> {
+        crate::proxy_pool::degraded_pool_ids_of(&c.pool.config)
+    }
+
+    #[test]
+    fn proxy_import_lists_new_and_matched_rows_by_credentials() {
+        let mut known = row(true, &[]);
+        known["host"] = json!("192.0.2.1");
+        known["username"] = json!("user-a");
+        known["password"] = json!("pass-a");
+        let mut c = controller(Value::Null, vec![known]);
+        let text = "user-b:pass-b@192.0.2.1:1080\nuser-b:pass-b@192.0.2.1:1080\n[2001:db8::1]:1080";
+        c.import(text, &JsObject::new(), None, "admin").unwrap();
+        assert!(listed(&c).is_empty());
+
+        // Same host:port, other credentials: only the row that has them is listed.
+        let extra = object(json!({ "degradedPool": true }));
+        let text = "user-b:pass-b@192.0.2.1:1080\n[2001:db8::1]:1080\n192.0.2.9:1080";
+        let (result, _) = c.import(text, &extra, None, "admin").unwrap();
+        assert_eq!((result.added.len(), result.degraded_pool_added), (1, 3));
+        let hosts: Vec<String> = listed(&c)
+            .iter()
+            .map(|id| str_or_empty(c.pool.pool.row(id).unwrap().get("host")))
+            .collect();
+        assert_eq!(hosts, ["192.0.2.9", "192.0.2.1", "2001:db8::1"]);
+        assert!(!listed(&c).contains(&"px-1".to_owned()));
+
+        let (again, _) = c.import(text, &extra, None, "admin").unwrap();
+        assert_eq!(again.degraded_pool_added, 0);
+    }
+
+    #[test]
+    fn proxy_config_checks_the_degraded_pool_list() {
+        let local =
+            json!({ "id": "px-local", "scheme": "local", "host": "local", "kind": "local" });
+        let mut c = controller(Value::Null, vec![row(true, &[]), local]);
+        let patch = |ids: Value| object(json!({ "degraded_pool_ids": ids }));
+        c.pool
+            .update_config(&patch(json!([" px-1 ", "", "px-1"])))
+            .unwrap();
+        assert_eq!(listed(&c), ["px-1"]);
+        // The check a degraded switch repeats under the lock that binds.
+        assert!(c.pool.allows_degraded_switch("px-1"));
+        assert!(!c.pool.allows_degraded_switch("px-2"));
+        for (ids, code) in [
+            (json!("px-1"), "invalid_degraded_pool_ids"),
+            (json!(["px-gone"]), "degraded_pool_proxy_not_found"),
+            (json!(["px-local"]), "degraded_pool_local_unsupported"),
+        ] {
+            let err = c.pool.update_config(&patch(ids)).unwrap_err();
+            assert_eq!(err.code_str(), code);
+        }
+        // A deleted row stays listed and may be saved again; `[]` clears the list.
+        c.pool.remove("px-1").unwrap();
+        c.pool.update_config(&patch(json!(["px-1"]))).unwrap();
+        assert_eq!(listed(&c), ["px-1"]);
+        c.pool.update_config(&patch(json!([]))).unwrap();
+        assert!(listed(&c).is_empty());
+        assert!(c.pool.allows_degraded_switch("px-2"));
+    }
+
+    #[test]
+    fn proxy_boot_keeps_the_egress_policy_of_the_edited_row() {
+        let vm = "vm-a-01";
+        let mut c = controller(Value::Null, vec![row(true, &[])]);
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        let policy = object(json!({"domain_forward":true, "dns_disable_svcb_https":true}));
+        let edit = c.explicit_update_proxy("px-1", &policy, "admin").unwrap();
+        assert_eq!(edit.egress, [EgressAction::Ensure("px-1".into())]);
+        c.boot(vm, BootKind::Restart, None, false).unwrap();
+        let proxy = c.slots.0[vm].get("proxy").unwrap();
+        assert_eq!(proxy.get("domain_forward"), Some(&JsValue::Bool(true)));
+        assert_eq!(
+            crate::egress::config::proxy_dns_empty_types(Some(proxy)),
+            [64., 65.]
+        );
+    }
+
+    #[test]
+    fn proxy_rebind_releases_only_the_previous_exit_hold() {
+        let mut other = row(true, &[]);
+        other["id"] = json!("px-2");
+        other["host"] = json!("10.0.0.2");
+        let mut c = controller(Value::Null, vec![row(true, &[]), other]);
+        let vm = "vm-a-01";
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        c.set_enabled("px-1", false).unwrap();
+        c.explicit_bind("px-2", vm, "admin").unwrap();
+        assert!(c.slots.0[vm].get("schedule_hold").is_none());
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+        c.set_enabled("px-2", false).unwrap();
+        c.set_enabled("px-1", true).unwrap();
+        assert_eq!(
+            c.slots.0[vm].get("schedulable"),
+            Some(&JsValue::Bool(false))
+        );
+        c.explicit_unbind("px-2", Some(vm), "admin").unwrap();
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+    }
+
+    #[test]
+    fn proxy_probe_recovers_an_old_binding_hold_but_never_a_current_manual_disable() {
+        use crate::proxy_pool::ProbeScope;
+        let vm = "vm-a-01";
+        let mut c = controller(Value::Null, vec![row(true, &[])]);
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        // A record saved by an older gateway after switching from a disabled exit.
+        let detail = object(json!({"tag":"px-old", "message":"proxy_manually_disabled"}));
+        apply_hold(
+            c.slots.0.get_mut(vm).unwrap(),
+            HOLD_PROXY,
+            Some(JsValue::Object(detail)),
+            1,
+        )
+        .unwrap();
+        let ok = ProbeResult::ok(ProbeScope::Socks);
+        let opts = ApplyOpts::default();
+        c.probe_result("px-1", &ok, &opts);
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+        let failure = ProbeResult::fail(ProbeScope::Socks, "proxy_connect_failed");
+        for _ in 0..2 {
+            c.probe_result("px-1", &failure, &opts);
+        }
+        assert_eq!(
+            c.slots.0[vm].get("schedulable"),
+            Some(&JsValue::Bool(false))
+        );
+        c.probe_result("px-1", &ok, &opts);
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+        c.set_enabled("px-1", false).unwrap();
+        c.probe_result("px-1", &ok, &opts);
+        assert_eq!(
+            c.slots.0[vm].get("schedulable"),
+            Some(&JsValue::Bool(false))
+        );
+    }
+
+    #[test]
+    fn proxy_enable_and_disable_follow_the_slot_even_when_the_row_lost_it() {
+        let vm = "vm-a-01";
+        let mut c = controller(
+            json!({"id":"px-1","host":"10.0.0.1","port":1080}),
+            vec![row(true, &[])],
+        );
+        c.set_enabled("px-1", false).unwrap();
+        assert_eq!(
+            c.slots.0[vm].get("schedulable"),
+            Some(&JsValue::Bool(false))
+        );
+        assert!(c.boot(vm, BootKind::Start, None, false).is_err());
+        c.set_enabled("px-1", true).unwrap();
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+    }
+
+    #[test]
+    fn proxy_enable_unblocks_a_boot_refused_by_that_disable_only() {
+        let vm = "vm-a-01";
+        let mut c = controller(Value::Null, vec![row(true, &[])]);
+        c.explicit_bind("px-1", vm, "admin").unwrap();
+        c.set_enabled("px-1", false).unwrap();
+        assert!(c.boot(vm, BootKind::Start, None, false).is_err());
+        c.set_enabled("px-1", true).unwrap();
+        assert!(c.slots.0[vm].get("unschedulable").is_none());
+        assert_eq!(c.slots.0[vm].get("schedulable"), Some(&JsValue::Bool(true)));
+        c.set_enabled("px-1", false).unwrap();
+        apply_unschedulable(c.slots.0.get_mut(vm).unwrap(), "no_credential", None, 1).unwrap();
+        c.set_enabled("px-1", true).unwrap();
+        assert_eq!(
+            c.slots.0[vm].get("schedulable"),
+            Some(&JsValue::Bool(false))
+        );
     }
 
     #[test]

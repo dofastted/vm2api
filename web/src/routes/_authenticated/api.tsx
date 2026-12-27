@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { AnthropicConsolePage } from '@/features/anthropic'
+import { ApiChannelsPage } from '@/features/api-endpoints'
 
 export const Route = createFileRoute('/_authenticated/api')({
-  component: AnthropicConsolePage,
+  component: ApiChannelsPage,
 })

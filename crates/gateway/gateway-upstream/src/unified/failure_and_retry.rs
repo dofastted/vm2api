@@ -123,6 +123,9 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 /// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
 pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
 
+/// Every key of the channel is bound to a proxy that was deleted, disabled or has no address.
+pub(super) const KEY_PROXY_UNAVAILABLE: &str = "api_key_proxy_unavailable";
+
 /// Cooldown expiry can be days away; clients must not sleep that long.
 const BUSY_RETRY_AFTER_MAX_SEC: u64 = 60;
 
@@ -1887,7 +1890,10 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
-        || pending.canonical.code.as_str() == "model_not_found"
+        || matches!(
+            pending.canonical.code.as_str(),
+            "model_not_found" | KEY_PROXY_UNAVAILABLE
+        )
         || pending.scheduler_signature.as_deref()
             == Some(scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
         || account_model_unsupported;
@@ -2450,9 +2456,9 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
-    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
-    // conversation opens with the same sentence and is not this fault.
-    let lower = body_text.to_ascii_lowercase().replace('`', "");
+    // Anthropic may quote `signature` and `thinking` with backticks or single quotes. A thinking
+    // block bound to a different conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace(['`', '\''], "");
     status == StatusCode::BAD_REQUEST
         && lower.contains("invalid signature in thinking")
         && !lower.contains("bound to a different conversation")
@@ -2461,6 +2467,33 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
 #[cfg(test)]
 mod diagnostic_enrichment_tests {
     use super::*;
+
+    #[test]
+    fn invalid_thinking_signature_400_matches_backticks_single_quotes_and_plain() {
+        for msg in [
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            "messages.1.content.0: Invalid 'signature' in 'thinking' block",
+            "messages.1.content.0: Invalid signature in thinking block",
+        ] {
+            assert!(
+                is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, msg),
+                "expected match for {msg}"
+            );
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                "non-400 must not match {msg}"
+            );
+        }
+        for excluded in [
+            "Invalid `signature` in `thinking` block: bound to a different conversation",
+            "Invalid 'signature' in 'thinking' block: bound to a different conversation",
+        ] {
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, excluded),
+                "different-conversation fault must not match {excluded}"
+            );
+        }
+    }
 
     fn verification_pending() -> PendingAttemptFailure {
         PendingAttemptFailure {

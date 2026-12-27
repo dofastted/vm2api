@@ -204,7 +204,38 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
   return items
 }
 
-function RiskAuditCard({ row }: { row: UsageLogRow }) {
+// 观察放行会在原裁决上追加原因。投递前拦截则只写错误码和终态。
+function foreignSessionVerdict(row: UsageLogRow) {
+  const codes = [row.errorCode, row.finalState]
+  if (codes.includes('session_verification_unavailable')) {
+    return { label: '验证服务不可用 · 可重试', blocked: true }
+  }
+  if (codes.includes('foreign_session_rejected')) {
+    return { label: '历史未验证 · 已拒绝', blocked: true }
+  }
+  if (
+    row.intercept?.kind === 'block' &&
+    row.intercept.by === 'foreign_session'
+  ) {
+    return { label: '验证未通过 · 已拦截', blocked: true }
+  }
+  switch (row.intercept?.foreign_session) {
+    case 'unknown_history':
+      return { label: '历史未验证 · 观察放行', blocked: false }
+    case 'lookup_failed':
+      return { label: '会话查询失败 · 观察放行', blocked: false }
+    default:
+      return null
+  }
+}
+
+function RiskAuditCard({
+  row,
+  foreignSession,
+}: {
+  row: UsageLogRow
+  foreignSession: ReturnType<typeof foreignSessionVerdict>
+}) {
   const details = row.errorDetails || {}
   const clientSession = clientSessionLabel(row)
   const jevScores = extractJevScores(details)
@@ -229,7 +260,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const hasRisk =
     riskVia ||
     !!row.jevState ||
-    !!row.intercept?.foreign_session ||
+    !!foreignSession ||
     row.intercept?.kind === 'block' ||
     gateMiss ||
     !!riskBucket ||
@@ -272,12 +303,8 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
               终态 {row.finalState}
             </Badge>
           ) : null}
-          {row.intercept?.foreign_session ? (
-            <Badge variant='outline'>
-              {row.intercept.foreign_session === 'lookup_failed'
-                ? '会话查询失败 · 观察放行'
-                : '外来历史会话 · 观察放行'}
-            </Badge>
+          {foreignSession ? (
+            <Badge variant='outline'>外来会话 · {foreignSession.label}</Badge>
           ) : null}
           {gateMiss ? (
             <span className='rounded-md bg-[var(--status-bad-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-bad)]'>
@@ -392,6 +419,7 @@ export function SummaryTab({
 }) {
   const [cacheTipOpen, setCacheTipOpen] = useState(false)
   const [mismatchTipOpen, setMismatchTipOpen] = useState(false)
+  const foreignSession = foreignSessionVerdict(row)
   const audit = resolveModelAuditDisplay(row)
   const inFlight = isInFlightLog(row)
   const live = inFlight ? resolveLiveMeta(row) : null
@@ -430,7 +458,7 @@ export function SummaryTab({
     breakdown?.groupMultiplier ?? row.groupCostMultiplier
   )
   const cacheRate = actualCacheRate(row)
-  const totalCost = row.actualCostUsd ?? row.costUsd
+  const totalCost = row.actualCostUsd
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
@@ -608,7 +636,7 @@ export function SummaryTab({
         </div>
       </div>
 
-      {row.costUsd != null ||
+      {row.actualCostUsd != null ||
       totalTokens > 0 ||
       row.durationMs != null ||
       rate != null ? (
@@ -709,6 +737,7 @@ export function SummaryTab({
       row.inboundDeviceId ||
       row.reasoningEffort ||
       row.actualReasoningEffort ||
+      foreignSession ||
       row.requestId ? (
         <div className='space-y-2'>
           <h4 className='text-sm font-semibold'>会话信息</h4>
@@ -780,6 +809,23 @@ export function SummaryTab({
                   actualEffort={row.actualReasoningEffort}
                   actualResponseModel={row.actualResponseModel}
                 />
+              </div>
+            ) : null}
+            {foreignSession ? (
+              <div className='flex flex-wrap items-center gap-2 p-3 sm:p-4'>
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  外来会话
+                </span>
+                <Badge
+                  variant='outline'
+                  className={
+                    foreignSession.blocked
+                      ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]'
+                      : 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]'
+                  }
+                >
+                  {foreignSession.label}
+                </Badge>
               </div>
             ) : null}
           </div>
@@ -879,7 +925,7 @@ export function SummaryTab({
             </BillingRow>
           </div>
         </div>
-      ) : row.costUsd != null ? (
+      ) : row.actualCostUsd != null ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -976,7 +1022,7 @@ export function SummaryTab({
             <div className='flex items-center justify-between border-t pt-3'>
               <span className='font-medium'>总费用</span>
               <span className='font-mono text-lg font-semibold text-emerald-600'>
-                {formatCurrency(totalCost, 6)}
+                {formatCurrency(totalCost, 8)}
               </span>
             </div>
           </div>
@@ -1205,7 +1251,7 @@ export function SummaryTab({
           </div>
         </div>
       ) : null}
-      <RiskAuditCard row={row} />
+      <RiskAuditCard row={row} foreignSession={foreignSession} />
       {row.jevState ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-amber-600'>

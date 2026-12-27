@@ -19,7 +19,7 @@
 |queue_keepalive_delay_ms|全部|50000|0–90000|gateway-proto 排队保活|
 |stream_keepalive_ms|全部|15000|0–3600000，0 关闭|gateway-upstream 流保活|
 |cancel_drain_timeout_ms|全部|5000|0–5000|gateway-upstream 取消排空|
-|signature_repair|A|false|开关，任一思考签名保留开启时生效|failure_and_retry|
+|signature_repair|A|true|开关，任一思考签名保留开启时生效|failure_and_retry|
 |max_primary_sessions|全部|null|null 或 1–20|vm2-schedcfg 节点，null 使用套餐规则|
 |max_subagents_per_session|O G|null|null 或 0–20|vm2-schedcfg 节点|
 |credential_health|全部|enforce|off / shadow / enforce|scheduler-core 凭据健康策略|
@@ -119,12 +119,14 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 
 证据文件保留设置三家共用，在 `evidence` 下：`refusal_retain_days`（拒绝和认证事件，默认 30，1–365 天）、`snapshot_retain_days`（会话快照，默认 7，1–30 天；发生过拒绝的会话按前一项保留）、`max_total_mb`（总量，默认 10240，64–1048576 MiB）。超过后从最旧的开始删，已固定的不删，下一次清理生效。PUT 只写这三项且只接受范围内的整数，`evidence` 下其他键保持原值。
 
+`evidence.snapshot_enabled`（布尔，默认 false）决定普通成功请求是否新增会话快照，只有写成 `true` 才开启，保存后不用重启。它不影响拒绝和认证事件留证。关闭时，这些事件之前的正常请求不会留下会话快照，只有事件当次的请求会留证。已有快照仍按上面的规则清理。面板没有这个开关，PUT 也不写它，要直接改 `config/routing.json`。面板保存设置时会用它启动时读到的内容写回，长期开启请改完后重启一次，否则下次保存会把这个键恢复成改动前的样子。
+
 GET 和 PUT 回执按运行时读取规则补齐省略的设置，缺省值仅用于返回。
 
 - `quota.exhaustion_guard` 默认 false，`quota.exhaustion_guard_new_session` 默认 0.85，取值不超过 `quota.exhaustion_guard_stop`（默认 0.95）。`inference.prewarm_enabled` 默认 false。
 - `codex.quota.daily_session_limit`、`codex.quota.daily_image_limit` 和 `codex.quota.new_session_ratio` 默认 0。`gemini.default_google_search` 默认 true。`failover.max_request_mib` 默认 32 MiB，受进程 `KIN_MAX_BODY` 字节上限约束。
 - `compatibility` 下 `detect_proxied_official_cc` 默认 true，`cc_entrypoint` 默认 `cli`，`official_cc_passthrough`、`blocked_clients.openclaw`、`blocked_clients.t3_code`、`claude_code_only` 默认 false。全局 `claude_client_policy` 有效且非 `off` 或 `claude_code_only` 开启时，回执显示 `claude_code_only=true`。单独保存开关时清除全局旧策略，分组池仍可覆盖。
 
-以下沿用原路径、字段、范围、单位和安装默认。A 使用 `tiers`、`quota`、`inference.prewarm_enabled`、`inference.mode_b_*`、`inference.session_idle_ttl_seconds`、`anthropic.brand_sanitizer`、`anthropic.thinking_signature_pool`（默认 `{"enabled":false,"signatures":[],"account_ids":[]}`，支持局部 PUT，最多 2048 条非空无空白指纹与最多 512 个可选生效账号白名单 ID；`account_ids` 留空时对全部 Anthropic 账号生效）、`compatibility.preserve_thinking_signatures`（默认 true）、`compatibility.preserve_thinking_signatures_on_switch`（默认 false）。签名修复移至 `vendors.anthropic.scheduler.signature_repair`，默认 false，failure_and_retry 在本次请求保留签名时读取。O 使用 `codex.quota` 其余字段及 `codex.upstream_transport`。G 使用 `gemini.pool` 其余宿主参数、`gemini.shm`、`gemini.waf_sanitizer`、`compatibility.craggemini_preserve_thought_signatures`。`ABV_TEXT_DATA_URL_MODE` 仅曾参与面板展示，实际以 `gemini.waf_sanitizer.text_data_url_mode` 为准。套餐表和单账号覆盖沿用原接口。
+以下沿用原路径、字段、范围、单位和安装默认。A 使用 `tiers`、`quota`、`inference.prewarm_enabled`、`inference.mode_b_*`、`inference.session_idle_ttl_seconds`、`anthropic.brand_sanitizer`、`anthropic.thinking_signature_pool`（默认 `{"enabled":false,"signatures":[],"account_ids":[]}`，支持局部 PUT，最多 2048 条非空无空白指纹与最多 512 个可选生效账号白名单 ID；`account_ids` 留空时对全部 Anthropic 账号生效）、`compatibility.preserve_thinking_signatures`（默认 false）、`compatibility.preserve_thinking_signatures_on_switch`（默认 false）。签名修复移至 `vendors.anthropic.scheduler.signature_repair`，默认 true，failure_and_retry 在本次请求保留签名时读取。O 使用 `codex.quota` 其余字段及 `codex.upstream_transport`。G 使用 `gemini.pool` 其余宿主参数、`gemini.shm`、`gemini.waf_sanitizer`、`compatibility.craggemini_preserve_thought_signatures`。`ABV_TEXT_DATA_URL_MODE` 仅曾参与面板展示，实际以 `gemini.waf_sanitizer.text_data_url_mode` 为准。套餐表和单账号覆盖沿用原接口。
 
 PUT 请省略旧 `pool` 中已移动键、`failover` 中已移动键、`sticky`、`redaction`、`credential_health`、`websocket`、`codex.pool`、`codex.websocket`、`codex.skip_session_gate`、`codex.gate_derived_sessions`、`codex.quota.account_max_concurrency`、`gemini.sticky`、`gemini.failover`、`gemini.pool.{strategy,max_queue,queue_timeout_ms,first_byte_timeout_ms,idle_timeout_ms}` 及已移动的 Google 侧请求和策略字段。`oauth_401_cooldown_ms` 和 `quota_cooldown_ms` 退役。

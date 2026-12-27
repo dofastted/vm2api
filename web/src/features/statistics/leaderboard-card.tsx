@@ -37,7 +37,7 @@ const RANKS = [
   },
 ]
 
-// 后端按 totalCost 降序返回，第 1 名即满格参照，前 3 条就够。
+// 后端按 totalActualCost 降序返回，第 1 名即满格参照，前 3 条就够。
 const MAX_ITEMS = 3
 
 function RankBadge({ rank }: { rank: number }) {
@@ -109,7 +109,7 @@ export function LeaderboardCard({
   })
   const entries = board.data?.entries ?? []
   const err = Boolean(board.error && !board.data)
-  const maxCost = Math.max(0, ...entries.map((e) => e.totalCost))
+  const maxCost = Math.max(0, ...entries.map((e) => e.totalActualCost))
 
   return (
     <BentoCard className={cn('min-h-[280px]', className)}>
@@ -154,7 +154,8 @@ export function LeaderboardCard({
           </div>
         ) : (
           entries.slice(0, MAX_ITEMS).map((entry, idx) => {
-            const pct = maxCost > 0 ? (entry.totalCost / maxCost) * 100 : 0
+            const pct =
+              maxCost > 0 ? (entry.totalActualCost / maxCost) * 100 : 0
             return (
               <div
                 key={entry.id}
@@ -169,7 +170,7 @@ export function LeaderboardCard({
                       className='text-sm font-medium'
                     />
                     <span className='ml-2 text-sm font-semibold tabular-nums'>
-                      {formatCurrency(entry.totalCost)}
+                      {formatCurrency(entry.totalActualCost)}
                     </span>
                   </div>
                   <div className='h-1.5 w-full overflow-hidden rounded-full bg-muted/40 dark:bg-white/10'>

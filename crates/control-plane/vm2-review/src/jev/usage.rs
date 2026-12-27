@@ -1,7 +1,7 @@
 //! Judge usage telemetry (jev-usage.mjs): one row per HTTP attempt, no body, key, URL or provider
 //! error text. [`normalize_jev_usage`] builds the `jev_usage_events` row exactly like
-//! `normalizeJevUsage`; [`JevUsageSink`] is where rows go (the store layer persists them, see
-//! [`super::usage_pg`]); [`MemoryUsageSink`] keeps rows and Node's totals in memory for tests.
+//! `normalizeJevUsage`. The gateway persists rows through `vm2_gate::usage_sink::StoreUsageSink`.
+//! [`MemoryUsageSink`] keeps rows and totals in memory for tests.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,6 +270,11 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
 /// like a throwing Node recorder (`jevUsageStorageErrors`).
 pub trait JevUsageSink: Send + Sync {
     fn record(&self, event: JevUsageEvent) -> Result<(), String>;
+
+    /// Rows `record` accepted that could not be stored later.
+    fn failed(&self) -> u64 {
+        0
+    }
 }
 
 /// A sink that drops everything (Node with no recorder installed).
@@ -410,9 +415,9 @@ impl UsageRecorder {
         }
     }
 
-    /// `jevUsageStorageErrors()`.
+    /// `jevUsageStorageErrors()`: rows the sink refused plus rows it failed to store later.
     pub fn storage_errors(&self) -> u64 {
-        self.storage_errors.load(Ordering::Relaxed)
+        self.storage_errors.load(Ordering::Relaxed) + self.sink.failed()
     }
 
     pub fn alerts(&self) -> &Arc<super::alert::FailureWatch> {

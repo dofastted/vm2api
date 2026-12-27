@@ -385,11 +385,19 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
     fn resolve(&self, id: &str) -> Option<Value> {
         let now = vm2_jscompat::time::now_millis() as i64;
         let r = self.prices.resolve_panel_price(id, now)?;
+        let oauth_multiplier = gateway_upstream::pricing::channel_billing_multiplier(
+            &r.id,
+            &PricingChannelContext {
+                auth_method: Some("oauth".into()),
+                via: None,
+            },
+        );
         Some(json!({
             "id": r.id,
             "platform": r.platform.as_str(),
             "source": r.source,
             "version": r.version,
+            "oauth_multiplier": oauth_multiplier,
             "price": serde_json::to_value(&r.price).unwrap_or(Value::Null),
         }))
     }
@@ -884,26 +892,47 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
     vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
-/// Per-slot active lifecycle summaries for `/api/panel/vms`.
+/// Per-slot active lifecycle summaries for `/api/panel/vms`, and the slots whose billing restarted
+/// with a change of tenant. A lifecycle that still names another owner is not shown as the slot's.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
-) -> Option<std::collections::HashMap<String, Value>> {
+) -> Option<(
+    std::collections::HashMap<String, Value>,
+    std::collections::HashSet<String>,
+)> {
+    use vm2_panel::handlers::slots::js::date_parse;
     let mut ids: Vec<String> = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for r in records {
         if let Some(id) = clean(r.get("id")) {
             if !ids.contains(&id) {
+                slots.insert(id.clone(), r);
                 ids.push(id);
             }
         }
     }
-    let found = store
-        .credential_lifecycles()
-        .list_active_by_slots(&ids)
-        .await
-        .ok()?;
+    let repo = store.credential_lifecycles();
+    let mut found = repo.list_active_by_slots(&ids).await.ok()?;
+    let changes = repo.owner_changes_by_slot(&ids).await.ok()?;
+    let mut restarted = std::collections::HashSet::new();
+    for (id, slot) in slots {
+        let owner = clean(slot.get("owner_user_id"));
+        let foreign = found.get(&id).is_some_and(|l| {
+            super::owner_change::owned_by_another(l.owner_user_id.as_deref(), owner.as_deref())
+        });
+        if foreign {
+            found.remove(&id);
+        }
+        // Slot ids are reused: a change from before this slot was created is not about it.
+        let created = clean(slot.get("created_at")).and_then(|at| date_parse(&at));
+        let changed = changes.get(&id).is_some_and(|at| date_parse(at) >= created);
+        if foreign || changed {
+            restarted.insert(id);
+        }
+    }
     let now = vm2_jscompat::time::now_millis();
-    Some(
+    Some((
         ids.into_iter()
             .map(|id| {
                 let v = found
@@ -918,7 +947,8 @@ pub async fn slot_lifecycles(
                 (id, v)
             })
             .collect(),
-    )
+        restarted,
+    ))
 }
 
 /// Slot drawer lifecycle detail (`credential_lifecycle` / `credential_aggregate` / `credential_history`).
@@ -1112,6 +1142,9 @@ mod tests {
     #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
+            let carbon = panel.resolve("gemini-4-carbon-high").unwrap();
+            assert_eq!(carbon["oauth_multiplier"], 3.0);
+            assert_eq!(panel.resolve("gpt-5.4").unwrap()["oauth_multiplier"], 1.0);
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
             for key in ["fake-model", "openai/FAKE", "*/*"] {
                 assert!(panel.set_override(key, &price).is_err(), "{key}");

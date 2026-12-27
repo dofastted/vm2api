@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use vm2_sched_helpers::claude::account_session_key_for_vm;
 
 use crate::js::{self, truthy};
 use crate::mode::{can_official_usage, normalize_mode_value};
@@ -261,7 +262,7 @@ fn has_claude_credential(vm: &Value) -> bool {
 
 /// `current` is still the slot and account `result` was read for with `original`. An identity field
 /// that was empty may have been filled in meanwhile; a known one may not change.
-fn same_probe_record(current: &Value, original: &Value, result: &Value) -> bool {
+pub fn same_probe_record(current: &Value, original: &Value, result: &Value) -> bool {
     current["created_at"] == original["created_at"]
         && ["account_uuid", "org_uuid"].iter().all(|key| {
             let stored = &current["claude"][*key];
@@ -293,13 +294,12 @@ fn settled_account(
     id: &str,
     original: &Value,
     result: &Value,
-    account_id: &str,
 ) -> Option<String> {
     let current = host.vm(id)?;
     if host.is_codex_vm(&current) || !same_probe_record(&current, original, result) {
         return None;
     }
-    Some(s(js::get(current.get("claude"), "account_uuid")).unwrap_or_else(|| account_id.to_owned()))
+    Some(account_session_key_for_vm(&current))
 }
 
 async fn mark_org_disabled(
@@ -619,9 +619,9 @@ pub async fn build_probe_one(
     let hop = hop && can_official_usage(mode);
     let exec = host.exec(&vm);
     let claude = vm.get("claude");
-    let account_id = s(js::get(claude, "account_uuid")).unwrap_or_else(|| id.to_owned());
-    if let Some(uuid) = s(js::get(claude, "account_uuid")) {
-        host.rebind_to_vm(&uuid, id, s(js::get(claude, "email")).as_deref());
+    let account_id = account_session_key_for_vm(&vm);
+    if truthy(js::get(claude, "account_uuid")) {
+        host.rebind_to_vm(&account_id, id, s(js::get(claude, "email")).as_deref());
     }
     let email = s(vm.get("email"))
         .or_else(|| s(js::get(vm.get("codex"), "email")))
@@ -678,7 +678,7 @@ pub async fn build_probe_one(
         Value::Null
     };
     let run_probe = |forced: bool, exec: ProbeExec| {
-        let acct = account_id.clone();
+        let acct = account_session_key_for_vm(&exec.vm);
         async move {
             cache
                 .load(
@@ -726,7 +726,8 @@ pub async fn build_probe_one(
     // The record whose credential produced `fetched`.
     let mut read_with = vm.clone();
     let reprobe = |fresh_vm: &Value| {
-        cache.clear(Some(&account_id));
+        let key = account_session_key_for_vm(fresh_vm);
+        cache.clear(Some(&key));
         run_probe(true, host.exec(fresh_vm))
     };
     // A cached or joined failure can belong to the credential this one replaced.
@@ -796,7 +797,7 @@ pub async fn build_probe_one(
     let account_id = if skip_hop {
         account_id
     } else {
-        let Some(settled) = settled_account(host, id, &vm, &result, &account_id) else {
+        let Some(settled) = settled_account(host, id, &vm, &result) else {
             return changed();
         };
         if settled != account_id {
@@ -898,8 +899,8 @@ pub async fn build_probe_one(
             .or_else(|| s(js::get(claude, "account_uuid")))
             .or_else(|| s(result.get("account_uuid")));
         if let Some(email) = discovered {
-            if let Some(uuid) = &resolved {
-                host.rebind_to_vm(uuid, id, Some(&email));
+            if let Some(current) = updated.as_ref().filter(|_| resolved.is_some()) {
+                host.rebind_to_vm(&account_session_key_for_vm(current), id, Some(&email));
             }
             host.sync_slot_metadata(id, &email);
             if let Some(lc) = host.lifecycle_summary(id) {
@@ -1230,7 +1231,7 @@ impl ActiveUsageQuery {
             );
         }
         let id = js::str_or_empty(vm.get("id"));
-        let account_id = s(js::get(vm.get("claude"), "account_uuid")).unwrap_or_else(|| id.clone());
+        let account_id = account_session_key_for_vm(vm);
         let key = format!(
             "{project_key}:{id}:{account_id}{}",
             if force_reconcile { ":force" } else { "" }
@@ -1324,7 +1325,7 @@ async fn run_active(
     let gens = host.reset_generations(account_id);
     let mut result = crate::usage_probe::probe_vm_usage(ports, &exec, false, 30_000, None).await;
     let changed = || answer(409, "account_changed", "账号或组织已变更，请重新查询");
-    let Some(settled) = settled_account(host, id, vm, &result, account_id) else {
+    let Some(settled) = settled_account(host, id, vm, &result) else {
         return changed();
     };
     let gens = if settled == account_id {
@@ -1386,67 +1387,6 @@ async fn run_active(
         data.insert(k.into(), cal.get(k).cloned().unwrap_or(Value::Null));
     }
     json!({ "status": 200, "body": { "ok": true, "data": Value::Object(data) } })
-}
-
-/// `resolveUsageWindows({ accountQuota, accountId, vmId, exec, vm, usageCache, probe })` → `(listed, source)`.
-/// `listed_of` is the panel's `listQuotaFromHeaders(unified)`; `windows_empty` its `usageWindowsEmpty`.
-pub async fn resolve_usage_windows(
-    host: &dyn ProbeHost,
-    ports: &dyn UsagePorts,
-    cache: &UsageCache,
-    vm: &Value,
-    account_id: &str,
-    listed_of: &(dyn Fn(Option<&Value>) -> Value + Send + Sync),
-    windows_empty: &(dyn Fn(&Value) -> bool + Send + Sync),
-) -> (Value, String) {
-    let id = js::str_or_empty(vm.get("id"));
-    let acc = match host.account(account_id) {
-        Some(a) => Some(a),
-        None => {
-            host.ensure_account(account_id, &id, None, None, &json!(0));
-            host.account(account_id)
-        }
-    };
-    let unified = js::get(acc.as_ref(), "unified")
-        .cloned()
-        .unwrap_or(json!({}));
-    let listed = listed_of(Some(&unified));
-    if !windows_empty(&listed) {
-        return (listed, "extra".into());
-    }
-    if !should_hop_official_usage(Some(&unified), host.now_ms() as f64, true, false) {
-        return (listed, "extra".into());
-    }
-    let exec = host.exec(vm);
-    let mut fetched = cache
-        .load(
-            account_id,
-            || async {
-                let started = host.now_ms();
-                let gens = host.reset_generations(account_id);
-                let probed = probe_account(ports, &exec, false, None, None).await;
-                Fetched {
-                    result: probed,
-                    meta: Some(FetchMeta {
-                        started_at: Some(started),
-                        reset_generations: Some(gens),
-                    }),
-                }
-            },
-            false,
-            false,
-        )
-        .await;
-    if !fetched.result.is_object() || is_official_usage_rate_limited(&fetched.result) {
-        return (listed, "extra".into());
-    }
-    adopt_verified_plan(host, &id, &mut fetched.result);
-    host.ingest_oauth_usage(account_id, &fetched.result, fetched.meta.as_ref());
-    let next = host.account(account_id).or(acc);
-    (
-        listed_of(js::get(next.as_ref(), "unified")),
-        "oauth-usage".into(),
-    )
 }
 
 #[cfg(test)]

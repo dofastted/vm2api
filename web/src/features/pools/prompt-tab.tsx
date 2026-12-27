@@ -6,6 +6,7 @@ import type {
   SchedulerPool,
   SystemPromptMode,
   SystemPromptPreset,
+  ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 import {
   Info,
@@ -44,10 +45,12 @@ import {
   normalizePoolAllowedModelsList,
   normalizePoolPromptPreset,
   normalizePromptMaskMode,
+  normalizeThinkingSignatureReplaceMode,
   PROVIDER_SCOPE_LABELS,
   shouldResetPoolDraft,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
+  THINKING_SIGNATURE_REPLACE_MODE_LABELS,
   utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
@@ -59,6 +62,7 @@ type PromptSnapshot = {
   text: string
   clientPolicy: ClientSystemPolicy
   promptMaskMode: PromptMaskMode
+  thinkingSignatureReplaceMode: ThinkingSignatureReplaceMode
   allowedModels: string[]
 }
 
@@ -66,14 +70,21 @@ function promptSnapshotFromPool(
   pool: SchedulerPool,
   locked: boolean
 ): PromptSnapshot {
+  const mode = locked ? 'passthrough' : pool.system_prompt_mode
   return {
-    mode: locked ? 'passthrough' : pool.system_prompt_mode,
+    mode,
     preset: normalizePoolPromptPreset(pool.system_prompt_preset),
     text: locked ? '' : pool.system_prompt_text || '',
     clientPolicy: pool.client_system_policy || 'prepend_pool',
     promptMaskMode: locked
       ? 'off'
       : normalizePromptMaskMode(pool.prompt_mask_mode),
+    thinkingSignatureReplaceMode:
+      locked || mode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            pool.thinking_signature_replace_mode
+          ),
     allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
@@ -154,6 +165,10 @@ export function PoolPromptTab({
   const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(
     () => baseline.promptMaskMode
   )
+  const [thinkingSignatureReplaceMode, setThinkingSignatureReplaceMode] =
+    useState<ThinkingSignatureReplaceMode>(
+      () => baseline.thinkingSignatureReplaceMode
+    )
   const [allowedModels, setAllowedModels] = useState<string[]>(
     () => baseline.allowedModels
   )
@@ -162,12 +177,16 @@ export function PoolPromptTab({
   const allowedModelsDirty =
     allowedModels.join('\0') !== baseline.allowedModels.join('\0')
 
+  const effectiveThinkingSigMode: ThinkingSignatureReplaceMode =
+    mode === 'zero_inject' ? thinkingSignatureReplaceMode : 'inherit'
+
   const dirty = locked
     ? allowedModelsDirty
     : allowedModelsDirty ||
       mode !== baseline.mode ||
       preset !== baseline.preset ||
       promptMaskMode !== baseline.promptMaskMode ||
+      effectiveThinkingSigMode !== baseline.thinkingSignatureReplaceMode ||
       (mode === 'override' || mode === 'append'
         ? text !== baseline.text
         : false) ||
@@ -192,6 +211,7 @@ export function PoolPromptTab({
     setText(next.text)
     setClientPolicy(next.clientPolicy)
     setPromptMaskMode(next.promptMaskMode)
+    setThinkingSignatureReplaceMode(next.thinkingSignatureReplaceMode)
     setAllowedModels(next.allowedModels)
   }, [pool, locked, dirty])
 
@@ -229,6 +249,10 @@ export function PoolPromptTab({
                   : '',
               client_system_policy: submitted.clientPolicy,
               prompt_mask_mode: submitted.promptMaskMode,
+              thinking_signature_replace_mode:
+                submitted.mode === 'zero_inject'
+                  ? submitted.thinkingSignatureReplaceMode
+                  : 'inherit',
             }),
       }),
     onSuccess: async (savedPool, submitted) => {
@@ -264,6 +288,10 @@ export function PoolPromptTab({
     text: locked ? '' : mode === 'override' || mode === 'append' ? text : '',
     clientPolicy,
     promptMaskMode: locked ? 'off' : promptMaskMode,
+    thinkingSignatureReplaceMode:
+      locked || mode !== 'zero_inject'
+        ? 'inherit'
+        : thinkingSignatureReplaceMode,
     allowedModels: [...allowedModels],
   })
 
@@ -421,7 +449,45 @@ export function PoolPromptTab({
       </fieldset>
 
       {/* 模式专属参数 */}
-      {mode === 'zero_inject' ? <ZeroInjectNotice /> : null}
+      {mode === 'zero_inject' ? (
+        <div className='space-y-3'>
+          <ZeroInjectNotice />
+          <section className='space-y-3 rounded-xl border bg-card p-4'>
+            <div className='space-y-1'>
+              <Label htmlFor='pool-zero-inject-thinking-sig-select'>
+                0 注入思考签名替换（thinking_signature_replace_mode）
+              </Label>
+              <p className='text-xs text-muted-foreground'>
+                仅在 0 注入模式下生效，复用「设置 → Anthropic →
+                思考指纹库」中的指纹。选「本池开启」时即使全局开关关闭也会随机替换入站思考签名；选「本池关闭」时强制不替换；默认「跟随全局」。
+              </p>
+            </div>
+            <Select
+              value={thinkingSignatureReplaceMode}
+              disabled={saveMut.isPending}
+              onValueChange={(v) =>
+                setThinkingSignatureReplaceMode(
+                  v as ThinkingSignatureReplaceMode
+                )
+              }
+            >
+              <SelectTrigger
+                id='pool-zero-inject-thinking-sig-select'
+                className='max-w-md'
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {(['inherit', 'on', 'off'] as const).map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {THINKING_SIGNATURE_REPLACE_MODE_LABELS[m]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </section>
+        </div>
+      ) : null}
 
       {mode === 'official' ? (
         <section className='space-y-2 rounded-xl border bg-card p-4'>

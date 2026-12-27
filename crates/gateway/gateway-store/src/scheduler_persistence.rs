@@ -1973,6 +1973,7 @@ impl SchedulerPersistenceStore {
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
             let raw_idle_first: Option<i32> = r.try_get::<_, Option<i32>>(30).ok().flatten();
+            let raw_thinking_sig_mode: Option<String> = r.try_get(32).ok().flatten();
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
@@ -2054,6 +2055,9 @@ impl SchedulerPersistenceStore {
                     .map(CompactString::from)
                     .collect(),
                 prompt_mask_mode: parse_prompt_mask_mode(&raw_prompt_mask_mode),
+                thinking_signature_replace_mode: parse_thinking_signature_replace_mode(
+                    raw_thinking_sig_mode.as_deref(),
+                ),
                 members,
             });
         }
@@ -2198,7 +2202,8 @@ async fn query_scheduler_pool_rows(
                         session_overflow_policy, system_prompt_mode, system_prompt_preset,
                         system_prompt_text, client_system_policy, jev_profile,
                         {caps_col}, {models_col}, {mask_col}, {idle_col},
-                        to_jsonb(scheduler_pools)->>'reject_foreign_session'
+                        to_jsonb(scheduler_pools)->>'reject_foreign_session',
+                        to_jsonb(scheduler_pools)->>'thinking_signature_replace_mode'
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC"
             );
@@ -2432,6 +2437,16 @@ fn parse_prompt_mask_mode(raw: &str) -> PromptMaskMode {
     }
 }
 
+fn parse_thinking_signature_replace_mode(
+    raw: Option<&str>,
+) -> scheduler_proto::ThinkingSignatureReplaceMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on") => scheduler_proto::ThinkingSignatureReplaceMode::On,
+        Some("off") => scheduler_proto::ThinkingSignatureReplaceMode::Off,
+        _ => scheduler_proto::ThinkingSignatureReplaceMode::Inherit,
+    }
+}
+
 fn parse_prompt_mask_override(raw: Option<&str>) -> Option<PromptMaskMode> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "on" => Some(PromptMaskMode::On),
@@ -2626,7 +2641,11 @@ fn merge_reset_watermarks(
     merged
 }
 
-fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+pub(crate) fn is_local_direct_proxy(
+    proxy_id: &str,
+    protocol: Option<&str>,
+    host: Option<&str>,
+) -> bool {
     let pid = proxy_id.trim();
     if pid.eq_ignore_ascii_case("px-local")
         || pid
@@ -2645,7 +2664,7 @@ fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&s
         .is_some_and(|h| h.eq_ignore_ascii_case("local"))
 }
 
-fn assemble_proxy_url(
+pub(crate) fn assemble_proxy_url(
     protocol: Option<String>,
     host: Option<String>,
     port: Option<i32>,

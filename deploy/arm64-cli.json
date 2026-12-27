@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "cli_sha256": "984e8b099c646660986dd7ffdc29bfacfd7eacb1b40a54b7d5dfce6c6145215f",
-  "source_sha256": "7b22a7034b06d64fdd76ec0f65a9ad5f13f313ff33bb682c46b983e54e5ae230",
+  "cli_sha256": "154a85160799543204061f93a601dadcc1b6fb382b238ab5bc5909a8c5092ecb",
+  "source_sha256": "bec5e5ca48e8b6874d200672bb0903d752c83011120dd25037a143151c44e3aa",
   "bun_version": "1.3.14",
   "bun": {
     "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-aarch64.zip",

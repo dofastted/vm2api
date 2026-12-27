@@ -336,32 +336,6 @@ pub fn claude_schedule_level_at(
     )
 }
 
-/// Legacy entry point (kept for drift.rs): `unified` is the caller's
-/// `acct.unified || vm.unified || (vm.reset_7d ? { '7d': { resets_at } } : {})`; resolved like
-/// v2.0.203 without a live reset (`resolveVmWeeklyResetAt` reads `unified['7d'].resets_at` and
-/// `vm.reset_7d` itself, so the synthetic `7d` window gives the same answer).
-pub fn claude_schedule_level(
-    vm: &Value,
-    unified: &Value,
-    now: f64,
-    reset_priority: bool,
-) -> (f64, bool) {
-    let v = Some(vm);
-    let manual = coalesce(&[
-        path(v, &["policy", "priority"]),
-        prop(v, "schedule_level_manual"),
-    ]);
-    let reset_at = crate::credential_weight::resolve_vm_weekly_reset_at(vm, unified, None, now);
-    crate::credential_weight::resolve_credential_schedule_level(
-        vm,
-        manual,
-        Some(unified),
-        Some(&reset_at),
-        now,
-        reset_priority,
-    )
-}
-
 // ------------------------------------------------------------------------------------- Gemini
 
 static GROUP_WINDOW_RE: LazyLock<regex::Regex> =

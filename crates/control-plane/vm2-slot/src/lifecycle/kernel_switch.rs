@@ -200,10 +200,6 @@ pub struct ReleaseOutcome {
     pub reclaim_pending: bool,
 }
 
-/// One `kernelSwitchJobs` entry.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SwitchJob(pub JsObject);
-
 /// The switch jobs of a control plane (`kernelSwitchJobs`).
 #[derive(Default)]
 pub struct SwitchJobs(Mutex<BTreeMap<String, JsObject>>);

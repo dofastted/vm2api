@@ -20,6 +20,7 @@ use std::sync::Arc;
 use vm2_oauth::lifecycle::{CredentialEnded, LifecycleSink, TrackerCall};
 use vm2_oauth::mode::{is_api_key_mode, is_official_setup_token_mode, is_setup_token_mode};
 use vm2_oauth::refresh::{EnsureOptions, RefreshVmHooks, SlotRecordWriter, SlotRef, VmUpdate};
+use vm2_schedcfg::claude::resolve_account_session_key;
 use vm2_slot::json_bridge::from_serde;
 
 /// vm.json transforms of the refresh path, applied on the slot queue through the vm2-slot store.
@@ -181,10 +182,8 @@ pub async fn refresh_slot_for_admin(cx: &CommitCtx, id: &str, vm: &Value) -> Val
     let ok_ = truthy(data.get("ok"));
     if ok_ {
         rt.invalidate_live_credentials();
-        let account = path(Some(vm), &["claude", "account_uuid"])
-            .filter(|v| truthy(Some(v)))
-            .map(|v| string_or_empty(Some(v)))
-            .unwrap_or_else(|| id.to_owned());
+        let latest = read_existing(cx, id);
+        let account = resolve_account_session_key(latest.as_ref().unwrap_or(vm));
         rt.clear_auth_cooldowns(id, &account);
     } else if data.get("refresh_class") != Some(&json!("retryable")) {
         rt.invalidate_live_credentials();
@@ -320,10 +319,8 @@ pub async fn refresh(
     let ok_ = truthy(data.get("ok"));
     if ok_ {
         rt.invalidate_live_credentials();
-        let account = path(Some(&vm), &["claude", "account_uuid"])
-            .filter(|v| truthy(Some(v)))
-            .map(|v| string_or_empty(Some(v)))
-            .unwrap_or_else(|| id.clone());
+        let latest = read_existing(&cx, &id);
+        let account = resolve_account_session_key(latest.as_ref().unwrap_or(&vm));
         rt.clear_auth_cooldowns(&id, &account);
     } else if data.get("refresh_class") != Some(&json!("retryable")) {
         rt.invalidate_live_credentials();

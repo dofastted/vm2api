@@ -634,7 +634,6 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
         vsock_device: false,
         lxcfs_files: false,
         sys_dmi_id: false,
-        worker_bin: false,
         kernel_bin: false,
         oauth_helper: false,
     };

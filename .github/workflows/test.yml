@@ -170,6 +170,7 @@ jobs:
           sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_unified_token.py -v
           # So do the maintenance restore checks: the broker only trusts root-owned paths.
           sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_maintenance_restore.py -v
+          sudo python3 -B -m unittest discover -s test/deploy -p test_gemini_host_sync.py -v
       - name: Codex local video MCP
         if: needs.changes.outputs.local_video == 'true'
         run: pipx run uv run --no-project --python 3.13 --with-requirements scripts/codex-video-mcp.py python -m unittest discover -s test/unit -p test_codex_video_mcp.py -v

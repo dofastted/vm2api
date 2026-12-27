@@ -57,28 +57,14 @@ pub fn can_official_usage(raw: &str) -> bool {
     let m = normalize_credential_mode(raw);
     m == CREDENTIAL_OAUTH || m == CREDENTIAL_SETUP_TOKEN
 }
-pub fn can_count_tokens(raw: &str) -> bool {
-    is_any_setup_token_mode(raw) || is_api_key_mode(raw)
-}
-
 static CONSOLE_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^sk-ant-api03-").expect("regex"));
-static SESSION_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^sk-ant-sid").expect("regex"));
-static OAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^sk-ant-oat01-").expect("regex"));
 static FULL_SCOPE_HINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"user:profile|user:sessions:claude_code").expect("regex"));
 
 pub fn looks_like_console_api_key(v: Option<&Value>) -> bool {
     CONSOLE_KEY.is_match(js::str_or_empty(v).trim())
 }
-pub fn looks_like_session_key(v: Option<&Value>) -> bool {
-    SESSION_KEY.is_match(js::str_or_empty(v).trim())
-}
-pub fn looks_like_oauth_access_token(v: Option<&Value>) -> bool {
-    OAT.is_match(js::str_or_empty(v).trim())
-}
-
 fn scope_text(oauth: &Value) -> String {
     if let Some(Value::Array(scopes)) = oauth.get("scopes")
         && !scopes.is_empty()

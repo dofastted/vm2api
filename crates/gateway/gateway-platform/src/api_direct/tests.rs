@@ -1370,6 +1370,106 @@ fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures
         sw_keep_json.contains("sig_owned_ant_direct_switch_1234"),
         "slot_switched with preserve_thinking_signatures=true must preserve signature: {sw_keep_json}"
     );
+
+    // 2c) Even with `preserve_thinking_signatures == true`, blocks explicitly owned by a foreign
+    //     account must be rejected while unknown-owner and same-account blocks survive.
+    let mut foreign_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    foreign_req.items.push(FlatItem::user_text(0, "Hi"));
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("foreign thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-foreign")),
+                "sig_foreign_account_reject_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_foreign_account_reject_1234".to_owned(),
+                origin_account_id: Some(CompactString::const_new("acct-foreign")),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("same thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("ep-ant-2")),
+                "sig_same_account_keep_1234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_unknown_keep_1234".to_owned(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    foreign_req.items.push(FlatItem::assistant_text(1, "reply"));
+    foreign_req.after_parse();
+    let mut foreign_draft = AttemptDraft::from_shared(Arc::new(foreign_req));
+    foreign_draft.preserve_thinking_signatures = true;
+    let foreign_json = serde_json::to_string(
+        &AnthropicApiDirectBuilder::default()
+            .fill(&foreign_draft, &ant_sw_ctx)
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        !foreign_json.contains("sig_foreign_account_reject_1234")
+            && !foreign_json.contains("redacted_foreign_account_reject_1234"),
+        "foreign-owned thinking/redacted_thinking must be rejected even with preserve_thinking_signatures=true: {foreign_json}"
+    );
+    assert!(
+        foreign_json.contains("sig_same_account_keep_1234")
+            && foreign_json.contains("redacted_unknown_keep_1234"),
+        "same-account and unknown-owner blocks must survive preserve_thinking_signatures=true: {foreign_json}"
+    );
 }
 
 #[test]

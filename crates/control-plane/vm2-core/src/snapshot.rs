@@ -79,13 +79,6 @@ impl Snapshots {
         }
     }
 
-    /// Publish a new routing block under a fresh generation; returns it.
-    pub fn replace_routing(&self, routing: RoutingSnapshot) -> u64 {
-        let g = self.generations.next();
-        self.routing.store(routing, g);
-        g
-    }
-
     /// One generation for a multi-block swap (backup restore): store every rebuilt block with it.
     pub fn begin_generation(&self) -> u64 {
         self.generations.next()

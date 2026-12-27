@@ -418,6 +418,21 @@ pub enum JevProfile {
     BypassTrusted,
 }
 
+/// Pool-level override for Anthropic thinking-signature pool replacement on `zero_inject` pools.
+///
+/// - `Inherit` (default): follow global `routing.anthropic.thinking_signature_pool` settings.
+/// - `On`: force replacement on for Anthropic requests served by this `zero_inject` pool
+///   whenever the global signature library is non-empty (even if global `enabled` is false).
+/// - `Off`: force replacement off for this `zero_inject` pool (even if global `enabled` is true).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingSignatureReplaceMode {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolBindingMode {

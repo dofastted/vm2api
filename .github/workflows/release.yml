@@ -105,6 +105,8 @@ jobs:
           platforms: linux/amd64
           provenance: false
           push: true
+          build-args: |
+            OFFICIAL_RELEASE=${{ github.ref_type == 'tag' && format('{0}@{1}', github.repository, github.ref_name) || '' }}
           tags: ${{ steps.meta.outputs.image }}
           cache-from: type=gha,scope=vm2api
           cache-to: type=gha,scope=vm2api,mode=max,ignore-error=true

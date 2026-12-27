@@ -332,6 +332,16 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             _ => "inherit",
         }),
     );
+    // 068: `thinking_signature_replace_mode: on | off | inherit` (effective on `zero_inject` pools).
+    m.insert(
+        "thinking_signature_replace_mode".into(),
+        s(
+            match prop(pv, "thinking_signature_replace_mode").and_then(Value::as_str) {
+                Some(mode @ ("on" | "off")) => mode,
+                _ => "inherit",
+            },
+        ),
+    );
     m.insert("members".into(), Value::Array(members));
     Value::Object(m)
 }

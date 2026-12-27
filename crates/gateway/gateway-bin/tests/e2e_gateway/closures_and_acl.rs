@@ -505,9 +505,9 @@ async fn pool_patch_checks_replacement_members_before_writing() {
     let app = vm2_panel::app::panel_app(state);
     let a = json!({"node_type":"claude_vm","node_id":"vm-a"});
     let b = json!({"node_type":"claude_vm","node_id":"vm-b"});
-    for (members, expected, saved) in [
-        (json!([a, b]), StatusCode::CONFLICT, "old"),
-        (json!([a]), StatusCode::OK, "vm-a"),
+    for (members, expected_len, expect_warning, first_saved) in [
+        (json!([a, b]), 2, true, "vm-a"),
+        (json!([a]), 1, false, "vm-a"),
     ] {
         let req = Request::patch("/api/panel/pools/p")
             .header("authorization", "Bearer sk-pool-patch")
@@ -515,13 +515,20 @@ async fn pool_patch_checks_replacement_members_before_writing() {
             .body(Body::from(json!({"members":members}).to_string()))
             .unwrap();
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
-        assert_eq!(status, expected, "{body}");
-        if status == StatusCode::CONFLICT {
-            assert_eq!(body["error"]["code"], "proxy_subnet_conflict");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if expect_warning {
+            assert_eq!(body["data"]["warnings"][0]["code"], "proxy_subnet_conflict");
+        } else {
+            assert!(
+                body["data"]["warnings"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+                "{body}"
+            );
         }
         let pool = store.scheduler_pools().get("p").await.unwrap().unwrap();
-        assert_eq!(pool.members.len(), 1);
-        assert_eq!(pool.members[0].node_id, saved);
+        assert_eq!(pool.members.len(), expected_len);
+        assert_eq!(pool.members[0].node_id, first_saved);
     }
     pg.cleanup().await;
 }
@@ -1792,7 +1799,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false}"#,
+        r#"{"claude_code_only":false,"evidence":{"snapshot_enabled":true}}"#,
     )
     .unwrap();
 

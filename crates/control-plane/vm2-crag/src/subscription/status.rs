@@ -4,7 +4,7 @@
 
 use super::rights::{Confirmed, LocalRights, available_seats, projection};
 use super::{HostSubscription, ReadyOpts, SnapshotArgs, vm_id};
-use crate::error::{CragError, CragResult};
+use crate::error::CragResult;
 use crate::fsx;
 use crate::js;
 use serde_json::{Map, Value};
@@ -457,6 +457,3 @@ pub(crate) async fn count_enabled(
     }
     Ok(enabled)
 }
-
-#[allow(dead_code)]
-fn _unused(_: CragError) {}

@@ -1620,7 +1620,10 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
         ep
     };
     let fleet = Arc::new(QaTestFleetStore {
-        routing: json!({ "failover": { "max_account_switches": 2 } }),
+        routing: json!({
+            "compatibility": { "preserve_thinking_signatures": true },
+            "failover": { "max_account_switches": 2 }
+        }),
         endpoints: vec![
             make_ep("ant-a", "anthropic", "sk-ant-a"),
             make_ep("ant-b", "anthropic", "sk-ant-b"),
@@ -1761,7 +1764,7 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
         );
         assert!(
             log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-            "Anthropic default policy (inbound=true, on_switch=false) must preserve ant-b's own verified signature on post-switch Turn 3 while stripping residual unknown signatures: {}",
+            "Anthropic explicit (inbound=true, on_switch=false) must preserve ant-b's own verified signature on post-switch Turn 3 while stripping residual unknown signatures: {}",
             log[2].1
         );
     }

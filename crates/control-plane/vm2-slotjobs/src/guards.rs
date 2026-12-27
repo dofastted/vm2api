@@ -15,8 +15,6 @@ use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_cmd};
 
 use crate::common::{ActionLog, KernelFaults, hard_down, migrating, status_of, vm_id};
 use crate::world::{BoxFut, SchedulerHooks, SlotRecords};
-
-pub const CLI_NODE_GUARD_INTERVAL_MS: u64 = 15_000;
 pub const NODE_SETUP_INTERVAL_MS: i64 = 60_000;
 
 /// `GUARD_SCRIPT` (cli-node-guard.mjs:44).
@@ -38,8 +36,6 @@ pub const GUARD_SCRIPT: &str = concat!(
     "  if [ -n \"$panel\" ]; then\n    for token in \"$@\"; do\n      [ \"$token\" = \"$panel\" ] && continue 2\n    done\n  fi\n",
     "  kill -KILL \"$pid\" 2>/dev/null || true\ndone\nexit 0\n",
 );
-
-pub const ZOMBIE_SCAN_MARKER: &str = "kin-zombie-scan";
 
 /// `ZOMBIE_SCAN_SCRIPT` (crag-zombie-guard.mjs:57).
 pub const ZOMBIE_SCAN_SCRIPT: &str = concat!(

@@ -793,6 +793,40 @@ pub fn validate_pool_input(
             .unwrap_or("inherit")
             .to_owned()
     };
+    let parsed_thinking_sig_mode = if has("thinking_signature_replace_mode") {
+        let v = &raw["thinking_signature_replace_mode"];
+        let s_raw = if v.is_null() {
+            String::new()
+        } else {
+            js_trim(&js_str(v)).to_ascii_lowercase()
+        };
+        match s_raw.as_str() {
+            "" | "inherit" => "inherit".to_owned(),
+            "on" => "on".to_owned(),
+            "off" => "off".to_owned(),
+            other => {
+                return Err(bad(
+                    "invalid_thinking_signature_replace_mode",
+                    format!("不支持的 thinking_signature_replace_mode: {other}"),
+                ));
+            }
+        }
+    } else {
+        ex("thinking_signature_replace_mode")
+            .and_then(Value::as_str)
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "on" => "on",
+                "off" => "off",
+                _ => "inherit",
+            })
+            .unwrap_or("inherit")
+            .to_owned()
+    };
+    let thinking_signature_replace_mode = if locked || system_prompt_mode != "zero_inject" {
+        "inherit".to_owned()
+    } else {
+        parsed_thinking_sig_mode
+    };
     let claude_client_policy = if has("claude_client_policy") {
         let v = &raw["claude_client_policy"];
         if v.is_null() {
@@ -818,6 +852,10 @@ pub fn validate_pool_input(
     out.insert("required_runtime_capabilities".into(), caps);
     out.insert("allowed_models".into(), allowed_models);
     out.insert("prompt_mask_mode".into(), json!(prompt_mask_mode));
+    out.insert(
+        "thinking_signature_replace_mode".into(),
+        json!(thinking_signature_replace_mode),
+    );
     out.insert("claude_client_policy".into(), claude_client_policy);
     let foreign = raw
         .get("reject_foreign_session")
@@ -1686,6 +1724,10 @@ pub fn find_account_in<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
 
 fn find_account<'a>(snap: &'a Value, vm: &Value) -> Option<&'a Value> {
     let accounts = snap.get("accounts").and_then(Value::as_array)?;
+    let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+    if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+        return crate::handlers::slots::view::find_account(accounts, vm);
+    }
     let uuid = first_truthy(&[
         vm.get("account_uuid"),
         at(Some(vm), &["claude", "account_uuid"]),
@@ -3819,6 +3861,94 @@ mod saturation_attribute_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn zero_inject_thinking_signature_replace_mode_validates_and_normalizes() {
+        use super::validate_pool_input;
+
+        // Default is inherit.
+        let created = validate_pool_input(
+            &json!({"name": "ZeroPool", "provider_scope": "anthropic", "system_prompt_mode": "zero_inject"}),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(created["thinking_signature_replace_mode"], "inherit");
+
+        // On / Off / Inherit accepted and preserved on partial updates while in zero_inject mode.
+        for mode in ["on", "off", "inherit"] {
+            let out = validate_pool_input(
+                &json!({
+                    "name": "ZeroPool",
+                    "provider_scope": "anthropic",
+                    "system_prompt_mode": "zero_inject",
+                    "thinking_signature_replace_mode": mode
+                }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(out["thinking_signature_replace_mode"], mode);
+        }
+
+        let existing_zero = json!({
+            "name": "ZeroPool",
+            "slug": "zero-pool",
+            "provider_scope": "anthropic",
+            "system_prompt_mode": "zero_inject",
+            "thinking_signature_replace_mode": "on"
+        });
+        let renamed = validate_pool_input(
+            &json!({"name": "ZeroPool2"}),
+            Some(&existing_zero),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(renamed["thinking_signature_replace_mode"], "on");
+
+        // Switching away from zero_inject normalizes back to inherit so no stale override sticks.
+        let switched_official = validate_pool_input(
+            &json!({"system_prompt_mode": "official"}),
+            Some(&existing_zero),
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            switched_official["thinking_signature_replace_mode"],
+            "inherit"
+        );
+
+        // Non-zero_inject pool forces inherit even if caller passes "on".
+        let official_with_on = validate_pool_input(
+            &json!({
+                "name": "OfficialPool",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "official",
+                "thinking_signature_replace_mode": "on"
+            }),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            official_with_on["thinking_signature_replace_mode"],
+            "inherit"
+        );
+
+        // Invalid values are rejected fail-closed regardless of mode.
+        let err = validate_pool_input(
+            &json!({
+                "name": "ZeroPool",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "zero_inject",
+                "thinking_signature_replace_mode": "bogus"
+            }),
+            None,
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_thinking_signature_replace_mode");
     }
 
     #[test]

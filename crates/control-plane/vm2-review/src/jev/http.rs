@@ -148,10 +148,6 @@ impl ReqwestTransport {
             .build()?;
         Ok(Self { client })
     }
-
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
-    }
 }
 
 impl JudgeTransport for ReqwestTransport {

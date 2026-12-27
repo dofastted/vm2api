@@ -89,10 +89,10 @@ fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in
     req.items.push(FlatItem::user_text(2, "next"));
     req.after_parse();
     let shared = Arc::new(req);
-    // Default config has `preserve_thinking_signatures == true` and
+    // Default config has `preserve_thinking_signatures == false` and
     // `preserve_thinking_signatures_on_switch == false`: neither default nor explicit `false`
     // strips advisor blobs.
-    assert!(AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
     assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures_on_switch);
 
     for channel in [
@@ -313,15 +313,16 @@ fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blob
         draft.tools()[0].description.as_deref(),
         Some("Powered by DeepSeek-R1.")
     );
-    // Foreign Gemini signature and OpenAI Responses encrypted blob are stripped.
+    // Foreign Gemini signature, OpenAI Responses encrypted blob, and default-stripped
+    // inbound thinking block are sanitized without leaking signatures or sealed blobs.
     match &draft.items()[1].block {
-        FlatBlock::Thinking {
-            signature, sealed, ..
+        FlatBlock::Text {
+            text, signature, ..
         } => {
+            assert_eq!(text, "reasoning");
             assert!(signature.is_none());
-            assert!(sealed.is_none());
         }
-        other => panic!("expected Thinking block, got {other:?}"),
+        other => panic!("expected degraded Text block, got {other:?}"),
     }
 }
 
@@ -1463,10 +1464,30 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     ctx_t3.slot_switched = false;
     ctx_t3.session_purified = true;
     ctx_t3.needs_signature_strip = true;
-    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
+
+    // Default (`inbound=false, on_switch=false`) strips even verified target-account signatures on Turn N+1.
+    let mut draft_t3_default = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
     AnthropicPreSanitizer
-        .sanitize(&mut draft_t3, &ctx_t3)
+        .sanitize(&mut draft_t3_default, &ctx_t3)
         .unwrap();
+    assert!(
+        !draft_t3_default
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "default (inbound=false, on_switch=false) must strip even verified target-account signatures on Turn N+1"
+    );
+
+    // Explicit `inbound=true, on_switch=false` strips residual unknown-owner signatures while
+    // preserving verified target-account signatures on Turn N+1.
+    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+        preserve_thinking_signatures: true,
+        preserve_thinking_signatures_on_switch: false,
+        ..Default::default()
+    })
+    .sanitize(&mut draft_t3, &ctx_t3)
+    .unwrap();
     let remaining_sigs: Vec<&str> = draft_t3
         .items()
         .iter()
@@ -1480,24 +1501,7 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     assert_eq!(
         remaining_sigs,
         vec!["sig_verified_acct_b_owner_12345678"],
-        "default (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
-    );
-
-    // Explicit inbound=false, on_switch=false strips even verified target-account signatures on Turn N+1.
-    let mut draft_t3_strip = AttemptDraft::from_shared(Arc::new(req_t3));
-    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
-        preserve_thinking_signatures: false,
-        preserve_thinking_signatures_on_switch: false,
-        ..Default::default()
-    })
-    .sanitize(&mut draft_t3_strip, &ctx_t3)
-    .unwrap();
-    assert!(
-        !draft_t3_strip
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "inbound=false + on_switch=false must strip even verified target-account signatures on Turn N+1"
+        "explicit (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
     );
 }
 
@@ -1645,13 +1649,13 @@ fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
 
 #[test]
 fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
-    // Verify config defaults from omitted JSON (`inbound = true`, `on_switch = false`).
+    // Verify config defaults from omitted JSON (`inbound = false`, `on_switch = false`).
     let default_cfg = AnthropicSanitizerConfig::from_routing_json(&json!({}));
-    assert!(default_cfg.preserve_thinking_signatures);
+    assert!(!default_cfg.preserve_thinking_signatures);
     assert!(!default_cfg.preserve_thinking_signatures_on_switch);
 
     // Build a request with:
-    // - Turn 1: old/foreign thinking (`acct-a`) + unknown-owner `redacted_thinking`
+    // - Turn 1: foreign thinking (`acct-a`) + foreign `redacted_thinking` (`acct-a`) + unknown-owner `redacted_thinking`
     // - Turn 3: target-slot thinking (`acct-b`) + target-slot `redacted_thinking` (`acct-b`)
     // - Turn 3: foreign-vendor (`Gemini`) thinking signature (must ALWAYS be stripped)
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -1671,6 +1675,20 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
                     "sig_acct_a",
                 )),
                 sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_acct_a".to_owned(),
+                    origin_account_id: Some("acct-a".into()),
+                }),
             },
             turn_index: 1,
             readonly_protected: true,
@@ -1784,14 +1802,10 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             assert!(!normal_sigs.contains(&"sig_foreign_gemini".to_owned()));
             assert_eq!(draft_normal.preserve_thinking_signatures, inbound);
             if inbound {
+                // Even under PreserveAll, foreign-owned signatures/redacted blocks (`acct-a`) are rejected.
                 assert_eq!(
                     normal_sigs,
-                    vec![
-                        "sig_acct_a",
-                        "redacted_unknown",
-                        "sig_acct_b",
-                        "redacted_acct_b"
-                    ],
+                    vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     "channel={channel:?} inbound={inbound} on_switch={on_switch}"
                 );
             } else {
@@ -1817,12 +1831,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             if on_switch {
                 assert_eq!(
                     switch_sigs,
-                    vec![
-                        "sig_acct_a",
-                        "redacted_unknown",
-                        "sig_acct_b",
-                        "redacted_acct_b"
-                    ],
+                    vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     "channel={channel:?} inbound={inbound} on_switch={on_switch}"
                 );
             } else {
@@ -1833,7 +1842,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             }
 
             // 3. Post-switch purified turn (`slot_switched = false, session_purified = true`):
-            //    - on_switch=true  -> PreserveAll
+            //    - on_switch=true  -> PreserveAll (rejecting known foreign owners)
             //    - on_switch=false, inbound=true -> PreserveTargetAccountOnly (only `acct-b` survives)
             //    - on_switch=false, inbound=false -> StripAll
             let mut ctx_post = SlotContext::new(channel, "slot-b");
@@ -1852,12 +1861,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
                     assert!(draft_post.preserve_thinking_signatures);
                     assert_eq!(
                         post_sigs,
-                        vec![
-                            "sig_acct_a",
-                            "redacted_unknown",
-                            "sig_acct_b",
-                            "redacted_acct_b"
-                        ],
+                        vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     );
                 }
                 (true, false) => {
@@ -3867,6 +3871,9 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
                     "EswECosBCBAYAipA_POOL_SIG_GAMMA_0003"
                 ]
             }
+        },
+        "compatibility": {
+            "preserve_thinking_signatures": true
         }
     });
     let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_on);
@@ -4158,9 +4165,10 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
         } if data == "opaque_redacted_blob_xyz"
     )));
 
-    // 6. Disabled or empty pool leaves inbound signature untouched (normal preserve policy).
+    // 6. Disabled or empty pool falls back to preserve policy (untouched when preserve=true).
     for inactive_routing in [
         json!({
+            "compatibility": { "preserve_thinking_signatures": true },
             "anthropic": {
                 "thinking_signature_pool": {
                     "enabled": false,
@@ -4169,6 +4177,7 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
             }
         }),
         json!({
+            "compatibility": { "preserve_thinking_signatures": true },
             "anthropic": {
                 "thinking_signature_pool": {
                     "enabled": true,
@@ -4369,6 +4378,9 @@ fn thinking_signature_pool_account_ids_allowlist_scopes_replacement_and_preserve
                     "bad id with space"
                 ]
             }
+        },
+        "compatibility": {
+            "preserve_thinking_signatures": true
         }
     });
     let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_scoped);
@@ -4601,10 +4613,12 @@ fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
             .into_iter()
             .map(|(_, s)| s)
             .collect();
+        // Scheme 1: Preserve (`inbound = true, pool = off`) retains same-account and unknown-owner
+        // format families while rejecting blocks explicitly owned by a foreign account (`acct-old`).
         assert_eq!(
             kept_sigs,
-            vec![SIG_V0, SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
-            "{channel:?}: preserve scheme must retain all 4 format families"
+            vec![SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
+            "{channel:?}: preserve scheme must retain non-foreign format families and reject foreign acct-old"
         );
         assert!(matches!(
             d_preserve.params().thinking,
@@ -5497,4 +5511,185 @@ fn thinking_signature_pool_compat_mode_and_zero_inject_only_scoping() {
     assert_eq!(sigs_purified[1], "GENUINE_SIG_ACCT_B");
     assert!(pool_sigs.contains(&sigs_purified[2]));
     assert!(pool_sigs.contains(&sigs_purified[3]));
+}
+
+#[test]
+fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_inherit() {
+    let pool_sigs = vec!["ZERO_POOL_SIG_A".to_owned(), "ZERO_POOL_SIG_B".to_owned()];
+
+    // Global disabled, but signature library populated:
+    // - override = Some(true) -> active (replaces thinking signatures)
+    // - override = None       -> inactive
+    // - override = Some(false)-> inactive
+    let cfg_global_off = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": false,
+                "signatures": pool_sigs,
+                "account_ids": ["other-slot"]
+            }
+        }
+    }));
+    let mut ctx_on = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+    ctx_on.account_id = CompactString::const_new("acct-zero");
+    ctx_on.thinking_signature_replace_override = Some(true);
+    assert!(cfg_global_off.should_replace_thinking_signatures(&ctx_on));
+
+    let mut ctx_inherit = ctx_on.clone();
+    ctx_inherit.thinking_signature_replace_override = None;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_inherit));
+
+    let mut ctx_off = ctx_on.clone();
+    ctx_off.thinking_signature_replace_override = Some(false);
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_off));
+
+    // Empty fingerprint library must stay inactive even when pool override is Some(true).
+    let cfg_empty = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": { "enabled": false, "signatures": [] }
+        }
+    }));
+    assert!(!cfg_empty.should_replace_thinking_signatures(&ctx_on));
+
+    // Forced-strip retry still takes precedence over pool override = Some(true).
+    let mut ctx_forced_strip = ctx_on.clone();
+    ctx_forced_strip.needs_signature_strip = true;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_forced_strip));
+
+    // Global enabled for all accounts:
+    // - override = Some(false) -> force disabled for this zero-inject pool!
+    // - override = None        -> inherits global enabled = true
+    let cfg_global_on = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs,
+                "account_ids": []
+            }
+        }
+    }));
+    assert!(!cfg_global_on.should_replace_thinking_signatures(&ctx_off));
+    assert!(cfg_global_on.should_replace_thinking_signatures(&ctx_inherit));
+
+    // End-to-end sanitizer check under the default `preserve_thinking_signatures = false` policy:
+    // - override=Some(true) replaces inbound signature (even foreign-owned) and rebinds
+    //   `origin_account_id` to the target account while stripping unreplaceable `redacted_thinking`
+    //   and arming `draft.preserve_thinking_signatures = true` for `signature_repair`.
+    assert!(!cfg_global_off.preserve_thinking_signatures);
+    let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-5-5",
+        false,
+    ));
+    flat.items = vec![
+        FlatItem::user_text(0, "turn 1"),
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some(CompactString::const_new("acct-foreign")),
+                    "ORIGINAL_ZERO_SIG",
+                )),
+                sealed: None,
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "foreign_redacted_blob".to_owned(),
+                    origin_account_id: Some(CompactString::const_new("acct-foreign")),
+                }),
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem::user_text(2, "turn 2"),
+    ];
+    flat.after_parse();
+    let mut draft_on = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_on, &ctx_on, &cfg_global_off)
+        .unwrap();
+    let (replaced_sig, rebound_owner) = match &draft_on.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => (s.raw_signature.as_str(), s.origin_account_id.as_deref()),
+        other => panic!("expected replaced thinking block, got {other:?}"),
+    };
+    assert!(
+        pool_sigs.iter().any(|s| s == replaced_sig),
+        "zero-inject pool override=On must replace from global signature library, got {replaced_sig}"
+    );
+    assert_ne!(replaced_sig, "ORIGINAL_ZERO_SIG");
+    assert_eq!(
+        rebound_owner,
+        Some("acct-zero"),
+        "replaced signature must rebind origin_account_id to target account so api_direct foreign-owner guard accepts it"
+    );
+    assert!(
+        !draft_on.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                ..
+            }
+        )),
+        "default StripAll must still strip foreign redacted_thinking under override=On"
+    );
+    assert!(
+        draft_on.preserve_thinking_signatures,
+        "override=On with replaced thinking signatures must keep signature_repair armed"
+    );
+
+    // End-to-end sanitizer check under default `preserve_thinking_signatures = false`:
+    // override=Some(false) suppresses global pool and strips inbound thinking signatures cleanly.
+    assert!(!cfg_global_on.preserve_thinking_signatures);
+    let mut draft_off_default = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off_default, &ctx_off, &cfg_global_on)
+        .unwrap();
+    assert!(
+        !draft_off_default.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                signature: Some(_),
+                ..
+            }
+        )),
+        "override=Off under default preserve=false must strip inbound thinking signatures"
+    );
+    assert!(!draft_off_default.preserve_thinking_signatures);
+
+    // End-to-end sanitizer check with explicit `preserve_thinking_signatures = true`:
+    // override=Some(false) keeps unknown-owner/same-account signature even when global enabled=true.
+    let mut flat_unknown_owner = flat;
+    flat_unknown_owner.items[1].block = FlatBlock::Thinking {
+        text: Some("reasoning".to_owned()),
+        signature: Some(VendorSignature::new(
+            VendorProto::Anthropic,
+            None,
+            "ORIGINAL_ZERO_SIG",
+        )),
+        sealed: None,
+    };
+    let mut cfg_preserve = cfg_global_on.clone();
+    cfg_preserve.preserve_thinking_signatures = true;
+    let mut draft_off = AttemptDraft::from_shared(Arc::new(flat_unknown_owner));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off, &ctx_off, &cfg_preserve)
+        .unwrap();
+    let preserved_sig = match &draft_off.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => s.raw_signature.as_str(),
+        other => panic!("expected preserved thinking block, got {other:?}"),
+    };
+    assert_eq!(preserved_sig, "ORIGINAL_ZERO_SIG");
 }

@@ -11,11 +11,10 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
-  Search,
   Trash2,
   type LucideIcon,
 } from 'lucide-react'
-import { fmtNum, fmtUsd } from '@/lib/format'
+import { fmtNum } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -23,57 +22,28 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Main } from '@/components/layout/main'
-import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import {
-  SCOPE_FILTERS,
+  KEYS_DESCRIPTION,
+  KeyQuota,
+  KeyResults,
   ScopeTags,
   type KeyActions,
   type KeysView,
-  type ScopeFilter,
 } from '@/features/keys'
 import {
   keyExpiryText,
   keyModelsText,
   keyQuotaLabel,
-  keyQuotaPct,
+  keyIsDead,
   keyStatusTone,
   maskApiKeyItem,
 } from '@/features/keys/key-format'
-import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { quotaLevel } from '@/features/vm/vm-brief-model'
-import { LeftTrack } from '@/features/vm/vm-brief-parts'
 import { BottomSheet } from './bottom-sheet'
 import { HeaderActions } from './header-slot'
 
 const nameOf = (item: ApiKeyItem) => item.name || 'default'
-
-function expiry(item: ApiKeyItem): string {
-  if (!item.expires_at) return '永久有效'
-  const { text, expired } = keyExpiryText(item)
-  return expired ? text : `${text}到期`
-}
-
-/** 次数和金额两种额度各剩多少；都没设返回 null。 */
-function leftText(item: ApiKeyItem): string | null {
-  const requests = Number(item.quota_requests || 0)
-  const usd = Number(item.quota_usd || 0)
-  const parts = [
-    usd ? fmtUsd(Math.max(0, usd - Number(item.quota_usd_used || 0)), 2) : null,
-    requests
-      ? `${fmtNum(Math.max(0, requests - Number(item.quota_used || 0)))} 次`
-      : null,
-  ].filter(Boolean)
-  return parts.length ? `剩 ${parts.join('、')}` : null
-}
 
 function KeyRow({
   item,
@@ -84,13 +54,13 @@ function KeyRow({
   isAdmin: boolean
   onOpen: () => void
 }) {
-  const used = keyQuotaPct(item)
-  const left = used == null ? null : 100 - used
+  const expiry = keyExpiryText(item)
   return (
     <li>
       <button
         type='button'
         className='m-key'
+        data-inactive={keyIsDead(item) || undefined}
         data-key-open={item.id}
         onClick={onOpen}
       >
@@ -100,18 +70,17 @@ function KeyRow({
         </span>
         <span className='l2'>
           <ScopeTags item={item} isAdmin={isAdmin} />
-          <span className='flex-none'>{expiry(item)}</span>
+          <span
+            className={
+              expiry.expired
+                ? 'shrink-0 text-destructive'
+                : 'shrink-0 text-muted-foreground'
+            }
+          >
+            {expiry.text}
+          </span>
         </span>
-        <span className='l3'>
-          {left == null ? (
-            `已用 ${fmtUsd(item.quota_usd_used || 0, 2)}，不限额`
-          ) : (
-            <>
-              <LeftTrack left={left} />
-              <b data-level={quotaLevel(left)}>{leftText(item)}</b>
-            </>
-          )}
-        </span>
+        <KeyQuota item={item} />
       </button>
     </li>
   )
@@ -165,7 +134,7 @@ function KeySheet({
     ],
     ['并发', shown.max_concurrency ? String(shown.max_concurrency) : '不限'],
     ['RPM', shown.rpm ? String(shown.rpm) : '不限'],
-    ['有效期', expiry(shown)],
+    ['有效期', keyExpiryText(shown).text],
   ]
   return (
     <BottomSheet
@@ -242,20 +211,8 @@ function KeySheet({
 }
 
 /** 手机版密钥。数据、操作和确认弹窗都在 `KeysPage`，这里只管排版。 */
-export function MobileKeys({
-  loading,
-  error,
-  onRetry,
-  isAdmin,
-  total,
-  shown,
-  search,
-  onSearch,
-  filter,
-  onFilter,
-  onCreate,
-  actionsFor,
-}: KeysView) {
+export function MobileKeys(view: KeysView) {
+  const { isAdmin, shown, onCreate, actionsFor } = view
   const [openId, setOpenId] = useState<string | null>(null)
   const opened = shown.find((item) => item.id === openId) ?? null
   useEffect(() => {
@@ -265,10 +222,10 @@ export function MobileKeys({
     <Main fluid className='vm-ed ve-page m-page m-keys grow'>
       <h1 className='sr-only'>密钥</h1>
       <HeaderActions>
-        <button type='button' className='m-act main' onClick={() => onCreate()}>
+        <Button type='button' className='h-11' onClick={() => onCreate()}>
           <Plus aria-hidden />
           创建密钥
-        </button>
+        </Button>
         {isAdmin ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -288,87 +245,27 @@ export function MobileKeys({
           </DropdownMenu>
         ) : null}
       </HeaderActions>
-      <QueryGate
-        loading={loading}
-        error={error}
-        onRetry={onRetry}
-        skeleton={<VmListSkeleton />}
-      >
-        {total ? (
-          <search aria-label='筛选密钥' className='m-stick'>
-            <div className='flex gap-2'>
-              <label className='m-find'>
-                <Search aria-hidden />
-                <input
-                  type='search'
-                  value={search}
-                  autoComplete='off'
-                  aria-label='搜索密钥'
-                  placeholder='搜索名称'
-                  onChange={(e) => onSearch(e.target.value)}
-                />
-              </label>
-              <Select
-                value={filter}
-                onValueChange={(next) => onFilter(next as ScopeFilter)}
-              >
-                <SelectTrigger aria-label='按可用范围筛选'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SCOPE_FILTERS.map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </search>
-        ) : null}
-        {shown.length ? (
-          <ul>
-            {shown.map((item) => (
-              <KeyRow
-                key={item.id}
-                item={item}
-                isAdmin={isAdmin}
-                onOpen={() => setOpenId(item.id)}
-              />
-            ))}
-          </ul>
-        ) : (
-          <div className='m-empty'>
-            <p>
-              {total
-                ? '没有符合条件的密钥。'
-                : '还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'}
-            </p>
-            {total ? (
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => {
-                  onSearch('')
-                  onFilter('any')
-                }}
-              >
-                清除筛选条件
-              </Button>
-            ) : (
-              <Button type='button' onClick={() => onCreate()}>
-                创建密钥
-              </Button>
-            )}
-          </div>
-        )}
+      <p className='px-4 py-2 text-sm text-muted-foreground'>
+        {KEYS_DESCRIPTION}
+      </p>
+      <KeyResults view={view} mobile>
+        <ul aria-label='API 密钥列表'>
+          {shown.map((item) => (
+            <KeyRow
+              key={item.id}
+              item={item}
+              isAdmin={isAdmin}
+              onOpen={() => setOpenId(item.id)}
+            />
+          ))}
+        </ul>
         <KeySheet
           item={opened}
           isAdmin={isAdmin}
           actions={opened ? actionsFor(opened) : null}
           onClose={() => setOpenId(null)}
         />
-      </QueryGate>
+      </KeyResults>
     </Main>
   )
 }

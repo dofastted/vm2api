@@ -1,7 +1,7 @@
 //! Slot exits on the host: networks, bridges, iptables chains and the
 //! kin-proxy helper of each exit (S5) — ports of `vm/egress.mjs`,
 //! `vm/shared-egress.mjs`, `vm/subnet-pool.mjs`, `vm/egress-residue.mjs`,
-//! `vm/egress-reprovision.mjs` and `vm/egress-maintenance.mjs`.
+//! and `vm/egress-maintenance.mjs`.
 //!
 //! | Node | here |
 //! |---|---|
@@ -13,7 +13,6 @@
 //! | `ensureEgressNetwork`, `startProxyEgress`, `stopProxyEgress`, `runExclusiveProxyEgress`, claim at startup | [`ops`] |
 //! | shared bridge (`shared-egress.mjs`, shared claims) | [`shared`] |
 //! | residue scan / cleanup plan, maintenance gates | [`residue`] |
-//! | reprovision plan, topology fingerprint | [`reprovision`] |
 //!
 //! **Execution is behind traits** so every command sequence can be recorded
 //! and compared with Node: Docker goes through slotdrv's
@@ -30,7 +29,6 @@ pub mod config;
 pub mod helper;
 pub mod iptables;
 pub mod ops;
-pub mod reprovision;
 pub mod residue;
 pub mod shared;
 pub mod subnet;
@@ -78,7 +76,7 @@ pub trait HostNet: Send + Sync {
 }
 
 /// `docker network create` request (`ensureEgressNetwork`, `ensureLocalProxyEgress`,
-/// `ensureSharedEgressNetwork`, reprovision `createNetworkArgs`).
+/// `ensureSharedEgressNetwork`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkCreate {
     pub name: String,
@@ -88,7 +86,7 @@ pub struct NetworkCreate {
     /// `com.docker.network.bridge.name`.
     pub bridge: Option<String>,
     pub masquerade: bool,
-    /// `kin.egress.vm` label (reprovision only).
+    /// Optional `kin.egress.vm` label.
     pub vm_label: Option<String>,
 }
 
@@ -244,16 +242,12 @@ pub trait HostProcs: Send + Sync {
     fn signal(&self, pid: u32, signal: &str) -> bool;
 }
 
-/// Serialises egress work: one sequence per exit key at a time (Node
-/// `runExclusiveProxyEgress`), plus one global lane for host network
-/// mutations, which Node got for free from its single thread (two exits'
-/// `iptables -C`/`-I` pairs never interleaved).
+/// Serialises work for each exit key (`runExclusiveProxyEgress`).
 #[derive(Default)]
 pub struct NetOps {
     keys: tokio::sync::Mutex<
         std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
     >,
-    host: tokio::sync::Mutex<()>,
 }
 
 impl NetOps {
@@ -269,10 +263,5 @@ impl NetOps {
         };
         let _guard = lane.lock().await;
         f.await
-    }
-
-    /// The global host-network lane (iptables / network create / remove).
-    pub async fn host_lane(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.host.lock().await
     }
 }

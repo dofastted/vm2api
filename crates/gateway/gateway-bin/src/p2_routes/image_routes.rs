@@ -1,5 +1,5 @@
 //! Static eligibility shared by the image catalog, key validation and inference planning.
-use super::codex_vm_is_free_plan;
+use super::codex_free_plan;
 use crate::proxy::GatewayDataPlane;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
@@ -10,8 +10,7 @@ use gateway_ir::{
 };
 use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, ImageBilling, KeyMode};
 use scheduler_core::admission::{
-    PLATFORM_OWNER_SENTINEL, image_free_plan, image_member_matches, image_pool_supports_family,
-    image_rules_match,
+    PLATFORM_OWNER_SENTINEL, image_member_matches, image_pool_supports_family, image_rules_match,
 };
 use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{ModelFamily, NodeKey, NodeType, PoolId, ProviderScope};
@@ -216,24 +215,15 @@ impl ImageSnapshot {
                     None => continue,
                 };
                 if let (NodeType::CodexVm, Some(vm)) = (node.node_type, &vm) {
-                    facts.free =
-                        image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm);
-                    if !facts.free
-                        && ![node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
-                    {
+                    let Some(free) = codex_free_plan(&config, node, vm) else {
                         continue;
-                    }
+                    };
+                    facts.free = free;
                 }
                 if let Some(runtime) = config.get_node_rt(&node.node_key) {
                     let live = runtime.inner.lock();
                     if live.model_allowlist_live_authoritative {
                         facts.live_models.clone_from(&live.model_allowlist_live);
-                    }
-                    if node.node_type == NodeType::CodexVm && live.plan_tier_live_authoritative {
-                        facts.free |= image_free_plan(live.plan_tier_override.as_deref());
                     }
                     facts.capabilities.clone_from(&live.runtime_capabilities);
                     if let Some(supported) = facts.capabilities.get("image_usage_v1") {

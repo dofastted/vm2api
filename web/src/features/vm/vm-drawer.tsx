@@ -982,7 +982,7 @@ function CostSection({ vm }: { vm: Vm }) {
     rows.splice(1, 1)
   const perReq = week.req > 0 && week.cost > 0 ? week.cost / week.req : null
   return (
-    <Section title='成本' note='官方价估算 · 网关外用量不计'>
+    <Section title='成本' note='实扣 · 网关外用量不计'>
       <table className='ve-ct'>
         <thead>
           <tr>

@@ -4,7 +4,6 @@
 use crate::Store;
 use crate::cache::{GROUP_RATE_PREFIX, Invalidation};
 use crate::error::Result;
-use crate::jscompat_local::js_trim;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
@@ -92,21 +91,6 @@ impl GroupsRepo {
             )
             .await?;
         Ok(row.as_ref().map(GroupRecord::from_row))
-    }
-
-    pub async fn get_by_name(&self, name: &str) -> Result<Option<GroupRecord>> {
-        let c = self.store.db().hot().await?;
-        let row = c
-            .query_opt(
-                "SELECT * FROM groups WHERE name = $1 AND deleted_at IS NULL",
-                &[&js_trim(name)],
-            )
-            .await?;
-        Ok(row.as_ref().map(GroupRecord::from_row))
-    }
-
-    pub async fn get_default(&self) -> Result<Option<GroupRecord>> {
-        self.get_by_id(DEFAULT_GROUP_ID).await
     }
 
     /// Effective billing multiplier (missing group → 1; explicit 0 kept). Cached 30 s.

@@ -3626,6 +3626,17 @@ mod tests {
                 let mode=vm2_hostports::stores::AfoBackendModeStore::new(None,Arc::new(|k|(k=="VM2API_BACKEND_MODE").then(||"afo".to_string())),Arc::new(now_ms));
                 let tags=vm2_hostports::stores::SupplierTagStore::new(None,None,Arc::new(now_ms));
                 let plugin=vm2_afo::Plugin::new(st.clone(),Arc::new(mode),Arc::new(tags),std::sync::Weak::new(),context.clone(),|_,_|{});
+                struct OkSchedulerHooks;
+                #[async_trait]
+                impl vm2_panel::p7::SchedulerHooks for OkSchedulerHooks {
+                    fn config_changed(&self, _reason: &str) {}
+                    async fn delete_sticky(
+                        &self,
+                        _: scheduler_proto::StickyQuery,
+                    ) -> Result<usize, &'static str> {
+                        Ok(0)
+                    }
+                }
                 let ps = vm2_panel::state::PanelStateBuilder::new(
                     panel_cfg,
                     settings_store,
@@ -3641,7 +3652,7 @@ mod tests {
                     store: st.clone(),
                     slots: Arc::new(vm2_panel::p7::NoSlotViews),
                     gemini: Arc::new(vm2_panel::p7::NoGemini),
-                    scheduler: Arc::new(vm2_panel::p7::NoSchedulerHooks),
+                    scheduler: Arc::new(OkSchedulerHooks),
                     routing: Arc::new(vm2_panel::p7::DefaultRouting),
                     proxies: None,
                     cluster: None,

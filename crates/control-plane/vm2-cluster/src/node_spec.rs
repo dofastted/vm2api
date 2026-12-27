@@ -36,7 +36,6 @@ use crate::ssh::session::shell_quote;
 
 pub const SLOT_LAYOUT: &str = "3";
 pub const LIVE_BIN: &str = "/opt/kin-live";
-pub const LIVE_BIN_GUEST: &str = "/opt/kin-guest/opt/kin-live";
 pub const REMOTE_KERNEL_ENTRY: &str = "/opt/kin-live/kin-kernel";
 pub const REMOTE_CRAG_ENTRY: &str = "/opt/kin-live/crag-kernel";
 pub const CODEX_SLOT_ROLE: &str = "codex";

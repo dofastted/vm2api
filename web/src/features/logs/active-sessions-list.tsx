@@ -194,7 +194,7 @@ function SessionListItem({
             ) : null}
             {(session.totalCost ?? 0) > 0 ? (
               <span className='font-medium'>
-                {formatCurrency(session.totalCost, 4)}
+                {formatCurrency(session.totalCost)}
               </span>
             ) : null}
           </div>

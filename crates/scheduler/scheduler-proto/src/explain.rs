@@ -102,6 +102,8 @@ pub struct ResolvedPromptPolicy {
     pub client_system_policy: Option<ClientSystemPolicy>,
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
+    #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     pub source: PromptPolicySource,
 }
 
@@ -113,6 +115,7 @@ impl Default for ResolvedPromptPolicy {
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source: PromptPolicySource::ProviderExempt,
         }
     }

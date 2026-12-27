@@ -254,61 +254,6 @@ fn merge_object_schema_into(
     }
 }
 
-/// Ensures every tool name exceeding 59 chars or containing `[^A-Za-z0-9_-]` is deterministically
-/// registered in `draft.id_map` via saltless short-hash compaction for lossless bidirectional mapping.
-pub fn ensure_canonical_wire_tool_names(draft: &mut gateway_ir::AttemptDraft) {
-    let needs_any = draft.tools().iter().any(|t| {
-        t.server_tool_type.is_none()
-            && !t.name.trim().is_empty()
-            && draft.id_map.to_upstream_tool_name(t.name.trim()) == t.name.trim()
-            && !gateway_proto::is_valid_canonical_wire_tool_name(
-                t.name.trim(),
-                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
-            )
-    });
-    if !needs_any {
-        return;
-    }
-    let mut used: std::collections::HashSet<String> = draft
-        .tools()
-        .iter()
-        .filter(|t| t.server_tool_type.is_none())
-        .map(|t| draft.id_map.to_upstream_tool_name(t.name.trim()).to_owned())
-        .filter(|n| {
-            gateway_proto::is_valid_canonical_wire_tool_name(
-                n,
-                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
-            )
-        })
-        .collect();
-    let pairs: Vec<(String, String)> = draft
-        .tools()
-        .iter()
-        .filter(|t| t.server_tool_type.is_none())
-        .filter_map(|t| {
-            let name = t.name.trim();
-            if name.is_empty()
-                || draft.id_map.to_upstream_tool_name(name) != name
-                || gateway_proto::is_valid_canonical_wire_tool_name(
-                    name,
-                    gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
-                )
-            {
-                return None;
-            }
-            let mapped = gateway_proto::map_long_or_invalid_tool_name(
-                name,
-                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
-                Some(&mut used),
-            );
-            (mapped != name).then(|| (name.to_owned(), mapped))
-        })
-        .collect();
-    for (orig, mapped) in pairs {
-        draft.id_map.record_tool_name(orig, mapped);
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum BuildError {
     #[error("invalid draft for target platform: {0}")]

@@ -289,6 +289,11 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
         None
     }
+    /// Raw model ids the last probe of a Google account returned (`gemini_env:*`). `None` when it
+    /// has not been probed or the operator switched the account off.
+    fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
+        None
+    }
 }
 
 #[async_trait]

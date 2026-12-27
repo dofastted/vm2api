@@ -306,6 +306,9 @@ impl PanelExtension for Plugin {
     ) -> Result<Option<Arc<dyn vm2_store::repos::api_keys::KeyWriteHook>>, KeyError> {
         self.keys.prepare(ctx, body)
     }
+    async fn refresh_key_meta(&self) {
+        self.keys.refresh().await;
+    }
     fn key_view(&self, auth: &AuthContext, meta: &RequestMeta) -> Option<KeyView> {
         if auth.identity().role != PanelRole::Admin {
             return None;

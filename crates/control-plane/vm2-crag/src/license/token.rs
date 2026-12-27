@@ -514,11 +514,6 @@ impl HostClaims {
     pub fn roster(&self) -> &[RosterEntry] {
         self.roster.as_deref().unwrap_or(&[])
     }
-    /// JS view (BigInts as strings is how Node `publicInteger` shows them; claims themselves
-    /// never cross JSON).
-    pub fn slot_limit_json(&self) -> Value {
-        self.slot_limit.to_json()
-    }
     pub fn revision_is_safe(&self) -> bool {
         self.revision <= MAX_SAFE
     }

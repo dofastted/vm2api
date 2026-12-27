@@ -44,7 +44,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   risk: '风险审计',
   system: 'system提示词',
   keys: '密钥',
-  api: 'API',
+  api: 'API 渠道',
   anthropic: 'Anthropic',
   logs: '日志',
   statistics: '统计',

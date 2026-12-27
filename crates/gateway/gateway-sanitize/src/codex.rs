@@ -217,6 +217,7 @@ impl CodexPreSanitizer {
         pt.anthropic_diagnostics = None;
     }
 
+    #[cfg(test)]
     /// Explicitly applies Codex `rebuild` session normalization using `outbound_session_id`:
     /// sets `passthrough.prompt_cache_key = Some(outbound_session_id)` and strips
     /// `conversation_id` / `session_id` from `passthrough.extra_fields`.

@@ -55,7 +55,6 @@ import {
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
-  VM_COMPUTER_OS_OPTIONS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
@@ -187,9 +186,8 @@ export interface CreateVmDraft {
   setRegion: (next: string) => void
   locale: string
   setLocale: (next: string) => void
-  /** 模拟计算机系统（仅 Claude 槽提交）。 */
+  /** 槽位计算机系统（3-OS 模拟已下线，固定为 linux）。 */
   computerOs: ComputerOsOption
-  setComputerOs: (next: ComputerOsOption) => void
   /** 规格来源（仅 Claude 槽提交；builtin 时不发任何新字段）。 */
   computerSource: ComputerSource
   setComputerSource: (next: ComputerSource) => void
@@ -269,10 +267,7 @@ export function resolveCreateVmDefaults(input: {
       : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
   const locale = input.localeOverride ?? input.vmCfg.default_locale
-  const computerOs =
-    input.computerOsOverride ??
-    input.vmCfg.default_computer_os ??
-    DEFAULT_COMPUTER_OS
+  const computerOs: ComputerOsOption = DEFAULT_COMPUTER_OS
   return {
     platform,
     kernel,
@@ -338,8 +333,6 @@ export function useCreateVmDraft({
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
   const [regionOverride, setRegionOverride] = useState<string | null>(null)
   const [localeOverride, setLocaleOverride] = useState<string | null>(null)
-  const [computerOsOverride, setComputerOsOverride] =
-    useState<ComputerOsOption | null>(null)
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
@@ -383,7 +376,6 @@ export function useCreateVmDraft({
     kernelOverride,
     regionOverride,
     localeOverride,
-    computerOsOverride,
     cragDisabledReason: disabledReason,
   })
   const {
@@ -445,14 +437,10 @@ export function useCreateVmDraft({
     !placement.nodeId &&
     kvmAvail.status === 'loading'
   const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
-  const customSpecs = createOptions.data?.custom_specs ?? []
+  const customSpecs = (createOptions.data?.custom_specs ?? []).filter(
+    (s) => s.os === 'linux'
+  )
   const computerDatabase = createOptions.data?.computer_database ?? null
-  const pickedSpec =
-    computerSource === 'custom_spec'
-      ? customSpecs.find((s) => s.id === computerSpecId)
-      : undefined
-  // 指定自定义规格时，规格自己的系统说了算。
-  const submitComputerOs: ComputerOsOption = pickedSpec?.os ?? computerOs
   const computerSourceBlocked =
     platform !== 'anthropic' || computerSource === 'builtin'
       ? null
@@ -605,8 +593,7 @@ export function useCreateVmDraft({
     setRegion: (next: string) => setRegionOverride(next),
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
-    computerOs: submitComputerOs,
-    setComputerOs: (next: ComputerOsOption) => setComputerOsOverride(next),
+    computerOs,
     computerSource,
     setComputerSource,
     computerSpecId,
@@ -742,9 +729,6 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
         : kernelProfile(d.kernel)?.name || d.kernel,
     },
-    ...(d.platform === 'anthropic'
-      ? [{ label: '模拟计算机', value: computerOsLabel(d.computerOs) }]
-      : []),
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -1070,29 +1054,6 @@ export function CreateVmForm({
             ) : null}
           </Section>
 
-          {d.platform === 'anthropic' ? (
-            <Section
-              title='模拟计算机系统'
-              hint='槽位的机器以哪种真机身份出现，创建后固定；自动按槽位均衡落到三种系统之一。'
-            >
-              <Segmented
-                label='模拟计算机系统'
-                value={d.computerOs}
-                onChange={d.setComputerOs}
-                options={VM_COMPUTER_OS_OPTIONS.map(([value, label]) => ({
-                  value,
-                  label,
-                }))}
-              />
-              {d.computerSource === 'custom_spec' && d.computerSpecId ? (
-                <p className='text-xs text-muted-foreground'>
-                  已指定自定义规格，系统按规格固定为{' '}
-                  {computerOsLabel(d.computerOs)}。
-                </p>
-              ) : null}
-            </Section>
-          ) : null}
-
           {d.platform === 'anthropic' ? <ComputerSourceSection d={d} /> : null}
 
           <Section
@@ -1324,8 +1285,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
     d.computerSource === 'user_db' || d.computerSource === 'merged_prefer_user'
   const dbCount = databaseCountForOs(d.computerDatabase, d.computerOs)
   const dbLine = d.computerDatabase
-    ? `共享真机数据库：macOS ${d.computerDatabase.distribution.macos} 条 · PC ${d.computerDatabase.distribution.pc} 条` +
-      (d.computerOs === 'auto' ? '' : `（当前系统可用 ${dbCount} 条）`)
+    ? `共享真机数据库：PC（Linux）${dbCount} 条`
     : '本机未启用共享真机数据库'
   return (
     <Section

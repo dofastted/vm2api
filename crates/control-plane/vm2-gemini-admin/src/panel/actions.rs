@@ -345,10 +345,7 @@ impl GeminiPanel {
                     return Ok(Some(fail(404, "user_not_found", "user not found")));
                 }
                 if let Some(o) = self.deps.owners.as_ref() {
-                    match &next {
-                        Some(n) => o.set_owner(id, Some(n)),
-                        None => o.remove(id),
-                    }
+                    o.change_owner(id, next.as_deref());
                 }
                 sched.sync_config_now("gemini_owner").await;
                 return Ok(Some(ok(obj([
@@ -817,10 +814,7 @@ impl GeminiPanel {
             }
         }
         if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
-            match o {
-                Some(n) => owners.set_owner(id, Some(n)),
-                None => owners.remove(id),
-            }
+            owners.change_owner(id, o.as_deref());
         }
         let view = self.to_env_view(
             &existing,
@@ -890,12 +884,12 @@ impl GeminiPanel {
         allowed: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let models = self.deps.catalog.project_models(env);
-        let visible = models
-            .call_visible
-            .as_ref()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(&models.visible);
-        let mut candidates: Vec<&String> = visible
+        let pool = if models.testable.is_empty() {
+            &models.visible
+        } else {
+            &models.testable
+        };
+        let mut candidates: Vec<&String> = pool
             .iter()
             .filter(|model| {
                 !model.starts_with("tab_")

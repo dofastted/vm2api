@@ -2053,3 +2053,80 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+/// `evidence.snapshot_enabled` only gates what an ordinary success leaves behind.
+#[test]
+fn successful_requests_leave_a_snapshot_only_when_enabled() {
+    use gateway_store::{
+        CredentialLifecycleDelta, EvidenceCaptureInput, SidebandObservabilitySink,
+    };
+    use serde_json::json;
+
+    struct Sink {
+        snapshots: bool,
+        captured: Mutex<Vec<EvidenceCaptureInput>>,
+    }
+    #[async_trait]
+    impl SidebandObservabilitySink for Sink {
+        fn record_lifecycle_delta(&self, _: CredentialLifecycleDelta) {}
+        fn record_evidence_capture(&self, input: EvidenceCaptureInput) {
+            self.captured.lock().unwrap().push(input);
+        }
+        fn captures_session_snapshots(&self) -> bool {
+            self.snapshots
+        }
+        async fn flush(&self) -> Result<usize, StoreError> {
+            Ok(0)
+        }
+    }
+
+    let row = |id: &str, status: i32| UsageLogRow {
+        request_id: id.to_owned(),
+        session_id: Some("sess-1".to_owned()),
+        account_id: Some("acc-1".to_owned()),
+        status: Some(status),
+        ..Default::default()
+    };
+    let rows = [
+        row("ok", 200),
+        UsageLogRow {
+            final_state: Some("refusal".to_owned()),
+            ..row("refused", 200)
+        },
+        UsageLogRow {
+            error_code: Some("oauth_revoked".to_owned()),
+            ..row("revoked", 401)
+        },
+    ];
+    let body = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+    for (snapshots, want) in [
+        (false, vec!["refused:refusal", "revoked:auth_event"]),
+        (
+            true,
+            vec![
+                "ok:session_snapshot",
+                "refused:refusal",
+                "revoked:auth_event",
+            ],
+        ),
+    ] {
+        let sink = Arc::new(Sink {
+            snapshots,
+            captured: Mutex::default(),
+        });
+        let obs: Arc<dyn SidebandObservabilitySink> = sink.clone();
+        for row in &rows {
+            crate::failover::emit_sideband_observability(&obs, row, 0, Some(&body));
+        }
+        let captured = sink.captured.lock().unwrap();
+        let got: Vec<String> = captured
+            .iter()
+            .map(|c| format!("{}:{}", c.request_id, c.kind))
+            .collect();
+        assert_eq!(got, want, "snapshot_enabled={snapshots}");
+        for (c, row) in captured.iter().rev().zip(rows.iter().rev()) {
+            assert_eq!(c.inbound_body_json, body);
+            assert_eq!(c.summary_json, serde_json::to_value(row).unwrap());
+        }
+    }
+}

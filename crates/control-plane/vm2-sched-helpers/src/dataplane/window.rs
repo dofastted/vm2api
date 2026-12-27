@@ -106,21 +106,6 @@ pub fn parse_timestamp_ms(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `parseUsedAtMs(value)`.
-pub fn parse_used_at_ms(v: Option<f64>) -> f64 {
-    match v {
-        None => 0.0,
-        Some(x) if x.is_finite() => {
-            if x < 10_000_000_000.0 {
-                x * 1000.0
-            } else {
-                x
-            }
-        }
-        Some(_) => 0.0,
-    }
-}
-
 /// `windowHasData(window)`.
 pub fn window_has_data(w: Option<&Value>) -> bool {
     let Some(Value::Object(m)) = w else {
@@ -260,35 +245,6 @@ pub fn is_official_window_limited(w: &Value, now: f64) -> bool {
     }
     let reset_ms = parse_reset_ms(w.get("reset"));
     !(reset_ms.is_finite() && reset_ms <= now)
-}
-
-/// `effectiveRateWindow(window, opts).stale`.
-pub fn effective_rate_window_stale(
-    w: &Value,
-    now: f64,
-    last_used: Option<f64>,
-    source: &str,
-    duration: f64,
-) -> bool {
-    let utilization = nn(w.get("utilization")).map(|v| to_number(Some(v)));
-    let reset_ms = parse_reset_ms(w.get("reset"));
-    if reset_ms.is_finite() && reset_ms <= now {
-        return true;
-    }
-    let util_v = utilization.map(num);
-    if !is_limited(w.get("status"), util_v.as_ref()) {
-        return false;
-    }
-    if !OFFICIAL_SOURCES.contains(&source) {
-        return false;
-    }
-    let used_at = parse_used_at_ms(last_used);
-    let start = if reset_ms.is_finite() {
-        reset_ms - duration
-    } else {
-        f64::NAN
-    };
-    start.is_finite() && used_at != 0.0 && used_at < start
 }
 
 /// `toPercentUsed(value)`.

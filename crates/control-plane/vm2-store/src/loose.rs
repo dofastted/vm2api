@@ -36,34 +36,6 @@ pub fn opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::
     })
 }
 
-pub fn opt_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Ok(match Option::<Value>::deserialize(d)? {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v),
-    })
-}
-
-pub fn patch_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<bool>, D::Error> {
-    Ok(Some(match Value::deserialize(d)? {
-        Value::Null => None,
-        v => Some(truthy(&v)),
-    }))
-}
-
-pub fn patch_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<f64>, D::Error> {
-    Ok(Some(match Value::deserialize(d)? {
-        Value::Null => None,
-        v => Some(to_number(&v)),
-    }))
-}
-
-pub fn patch_string<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<String>, D::Error> {
-    Ok(Some(match Value::deserialize(d)? {
-        Value::Null => None,
-        v => Some(to_js_string(&v)),
-    }))
-}
-
 pub fn patch_value<'de, D: Deserializer<'de>>(d: D) -> Result<Patch<Value>, D::Error> {
     Ok(Some(match Value::deserialize(d)? {
         Value::Null => None,
@@ -90,10 +62,6 @@ impl<'a> Js<'a> {
     /// `input.k ?? …`: `None` when missing or null.
     pub fn nn(&self, k: &str) -> Option<&'a Value> {
         self.0.get(k).filter(|v| !v.is_null())
-    }
-    /// `input.k ?? input.k2` (first non-nullish).
-    pub fn nn2(&self, k: &str, k2: &str) -> Option<&'a Value> {
-        self.nn(k).or_else(|| self.nn(k2))
     }
     /// `input.k ?? null` as a string column value (`String(v)` like PG's text cast).
     pub fn str_nn(&self, k: &str) -> Option<String> {

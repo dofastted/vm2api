@@ -210,12 +210,11 @@ export function ProxiesPage() {
     for (const p of list) for (const id of proxyBoundIds(p)) out.set(id, p)
     return out
   }, [list])
-  // 输入即「挑可用节点」：有关键词时只留可绑且有空位的，空关键词仍看全集。
   // 地区之外的全部筛选；地区栏的计数也按它算，所以单独留一个谓词。
+  // 搜索严格遵循当前选中的筛选档（全部 / 有空位 / 已满 / 健康状态），不再强行藏掉已满、禁用或失效代理。
   const matchesOthers = useCallback(
     (p: VmProxySnap) =>
       proxyInFilter(p, filter, bindLimit) &&
-      (!deferredQuery || proxyInFilter(p, 'open', bindLimit)) &&
       proxyMatchesQuery(p, deferredQuery, (id) => vmById.get(id)?.name || ''),
     [filter, bindLimit, deferredQuery, vmById]
   )
@@ -556,7 +555,7 @@ export function ProxiesPage() {
     <PageHeader
       title={VIEW_TITLES.proxies}
       extra={
-        <div className='flex flex-wrap items-center gap-2'>
+        <div className='grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap'>
           {canManage ? (
             <>
               <ProxyBulkActions empty={!list.length} />
@@ -583,6 +582,7 @@ export function ProxiesPage() {
       <QueryGate
         loading={px.isLoading}
         error={px.error || (px.data?.error ? new Error(px.data.error) : null)}
+        onRetry={() => void px.refetch()}
         skeleton={
           <div className='space-y-4'>
             <SectionSkeleton

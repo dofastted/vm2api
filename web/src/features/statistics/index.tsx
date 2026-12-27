@@ -3,7 +3,11 @@ import { useQuery } from '@tanstack/react-query'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
 import type { LeaderboardScope, StatsDimension } from '@/types/panel-statistics'
 import { Activity, Clock, DollarSign, TrendingUp } from 'lucide-react'
-import { formatCurrency, formatDuration } from '@/lib/usage-format'
+import {
+  BILLING_TIME_ZONE,
+  formatCurrency,
+  formatDuration,
+} from '@/lib/usage-format'
 import { Card, CardContent } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { PageHeader } from '@/components/page-header'
@@ -22,7 +26,7 @@ import { LiveSessionsPanel } from './live-sessions-panel'
 import { BentoMetricCard } from './metric-card'
 import { LEADERBOARD_DEFAULT_LIMIT, usageOverviewQueryOptions } from './queries'
 import { StatisticsChartCard } from './statistics-chart-card'
-import { browserTimeZone, percentChange } from './stats-format'
+import { percentChange } from './stats-format'
 import { TenantUsage } from './tenant-usage'
 
 const ADMIN_DIMENSIONS: StatsDimension[] = ['user', 'key', 'model', 'vm']
@@ -78,7 +82,7 @@ function StatisticsDashboard({
   meLoading: boolean
   isUser: boolean
 }) {
-  const [tz] = useState(browserTimeZone)
+  const tz = BILLING_TIME_ZONE
   const dimensions = isUser ? USER_DIMENSIONS : ADMIN_DIMENSIONS
   const cards = isUser ? USER_CARDS : ADMIN_CARDS
   const boardScopes = cards.map((card) => card.scope)
@@ -141,14 +145,14 @@ function StatisticsDashboard({
               )}
             />
             <BentoMetricCard
-              title='今日消费 · 官方价'
-              value={overview ? overview.todayCost : null}
+              title='今日实扣'
+              value={overview ? overview.todayActualCost : null}
               formatter={(v) => formatCurrency(v)}
               icon={DollarSign}
               accentColor='amber'
               className='min-h-[120px]'
               comparisons={vsYesterday(
-                overview?.todayCost,
+                overview?.todayActualCost,
                 overview?.yesterdayCost
               )}
             />

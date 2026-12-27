@@ -3465,6 +3465,113 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
     pg.cleanup().await;
 }
 
+/// A key's exit comes from its own `proxy_id` as the proxy page has it now, then its own
+/// `proxy_url`, then direct. Lookup errors keep the last good view and are retried.
+#[tokio::test]
+async fn api_endpoint_key_exit_follows_the_bound_proxy() {
+    use gateway_store::ProxyUnavailable::{Deleted, Disabled};
+    let Some(pg) = TestPg::open("ep_key_exit").await else {
+        return;
+    };
+    let dir = TempDir::new("ep-key-exit");
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE api_endpoint_keys ADD COLUMN proxy_id TEXT NOT NULL DEFAULT '';
+             CREATE TABLE proxies (
+                 id TEXT PRIMARY KEY, protocol TEXT, host TEXT, port INTEGER, username TEXT,
+                 password TEXT, raw TEXT, status TEXT, enabled INTEGER DEFAULT 1, last_error TEXT,
+                 deleted_at TEXT);
+             INSERT INTO proxies (id, protocol, host, port, status, enabled, last_error) VALUES
+                 ('px-probed-out', 'http', '10.0.0.5', 8005, 'dead', 0, 'proxy_connect_failed'),
+                 ('px-off-dead', 'http', '10.0.0.6', 8006, 'dead', 0, NULL);
+             INSERT INTO proxies (id, protocol, host, port, username, password, status, enabled, deleted_at) VALUES
+                 ('px-a', 'http', '10.0.0.1', 8001, 'u', 'p@ss', 'healthy', 1, NULL),
+                 ('px-dead', 'socks5', '10.0.0.2', 1080, NULL, NULL, 'dead', 1, NULL),
+                 ('px-off', 'http', '10.0.0.3', 8003, NULL, NULL, 'healthy', 0, NULL),
+                 ('px-soft', 'http', '10.0.0.4', 8004, NULL, NULL, 'healthy', 1, '2026-12-01T00:00:00Z'),
+                 ('px-local', 'local', 'local', 0, NULL, NULL, 'healthy', 1, NULL);
+             INSERT INTO api_endpoints (id, name, disabled, base_url, protocol)
+             VALUES ('ep1', 'ep', 0, 'https://api.example.com', 'anthropic');
+             INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, proxy_id, created_at) VALUES
+                 ('gone', 'ep1', 'sk-00', 'http://9.9.9.9:1', 'px-gone', '00'),
+                 ('bound', 'ep1', 'sk-01', 'http://9.9.9.9:1', 'px-a', '01'),
+                 ('dead', 'ep1', 'sk-02', '', 'px-dead', '02'),
+                 ('off', 'ep1', 'sk-03', '', 'px-off', '03'),
+                 ('probed-out', 'ep1', 'sk-08', '', 'px-probed-out', '08'),
+                 ('off-dead', 'ep1', 'sk-09', '', 'px-off-dead', '09'),
+                 ('soft', 'ep1', 'sk-04', '', 'px-soft', '04'),
+                 ('local', 'ep1', 'sk-05', '', 'px-local', '05'),
+                 ('custom', 'ep1', 'sk-06', 'http://10.0.0.9:9', '', '06'),
+                 ('direct', 'ep1', 'sk-07', '', '', '07');",
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+    view.refresh_api_endpoints_from_db().await.unwrap();
+    let exit = |id: &str| {
+        let ep = view.get_api_endpoint("ep1").unwrap();
+        let key = ep.api_key_entries.iter().find(|k| k.id == id).unwrap();
+        (key.proxy_url.clone(), key.proxy_unavailable)
+    };
+    let via = |url: &str| (Some(url.to_owned()), None);
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    assert_eq!(exit("dead"), via("socks5h://10.0.0.2:1080"));
+    assert_eq!(exit("gone"), (None, Some(Deleted)));
+    assert_eq!(exit("soft"), (None, Some(Deleted)));
+    assert_eq!(exit("off"), (None, Some(Disabled)));
+    // Failed probes also clear `enabled`, but only an operator's disable takes the proxy away.
+    assert_eq!(exit("probed-out"), via("http://10.0.0.5:8005/"));
+    assert_eq!(exit("off-dead"), (None, Some(Disabled)));
+    assert_eq!(exit("local"), (None, None));
+    assert_eq!(exit("custom"), via("http://10.0.0.9:9"));
+    assert_eq!(exit("direct"), (None, None));
+    // The endpoint-level pair never comes from a key that cannot be used.
+    assert_eq!(view.get_api_endpoint("ep1").unwrap().api_key, "sk-01");
+
+    // A failed lookup is an error, not "no proxy", and the worker retries it by itself.
+    let moved = "http://u:p%40ss@10.0.0.1:8009/";
+    client
+        .batch_execute(
+            "UPDATE proxies SET port = 8009 WHERE id = 'px-a';
+             ALTER TABLE proxies RENAME TO proxies_away;",
+        )
+        .await
+        .unwrap();
+    assert!(view.refresh_api_endpoints_from_db().await.is_err());
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    cache
+        .invalidate_prefixes_async(&["sched:".to_owned()], None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .batch_execute("ALTER TABLE proxies_away RENAME TO proxies")
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if exit("bound") == via(moved) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(exit("bound"), via(moved));
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
     let dir = TempDir::new("vm-denials-gemini");

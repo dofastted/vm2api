@@ -33,10 +33,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vm2_slot::exit_control::{ControlError, EgressAction, ExitAudit, ExitController, SlotRecords};
-use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue, is_js_whitespace, js_trim};
 use vm2_slot::json_bridge::{from_serde, obj_from_serde, obj_to_serde, to_serde};
 use vm2_slot::naming::{LOCAL_EGRESS_ID, is_local_egress_proxy, network_name};
-use vm2_slot::proxy_pool::{Pool, PoolError, proxy_scheme};
+use vm2_slot::proxy_pool::{Pool, PoolError, parse_socks5_line, proxy_scheme};
+use vm2_slot::socks::{ip_family, normalize_socks_host, socks_endpoint};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -200,6 +201,20 @@ fn vm_status(ctl: &ExitController<SharedSlots>, vm_id: &str) -> Option<String> {
             .and_then(JsValue::as_str)
             .map(str::to_owned)
     })
+}
+
+fn edit_workers(
+    ctl: &ExitController<SharedSlots>,
+    out: &vm2_slot::exit_control::ExplicitOutcome,
+) -> Vec<(String, Option<String>)> {
+    // The controller rewrites every record naming the exit, even if the row's list drifted.
+    out.egress
+        .iter()
+        .filter_map(|action| match action {
+            EgressAction::ReloadSlot(id) => Some((id.clone(), vm_status(ctl, id))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Network checks through a proxy (probe, geo, api.anthropic.com). The production implementation
@@ -642,10 +657,166 @@ async fn list(
     json(StatusCode::OK, &ok(Value::Object(snap)))
 }
 
+/// Search terms of a query, by the same rules as `normalizeProxySearchTerms` (web). A recognized
+/// proxy URI, import line or IP (also as `user:pass@IP`) is reduced to its address, and only then
+/// are credentials dropped; anything else stays one keyword, whatever it contains.
+fn normalize_proxy_query_terms(raw: &str) -> Vec<String> {
+    let q = js_trim(raw).to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let text = q.trim_matches(|c: char| matches!(c, '\'' | '"') || is_js_whitespace(c));
+    let uri_host = text
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        })
+        .map(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+        });
+    // An empty term would match every row.
+    if uri_host == Some("") {
+        return vec![q];
+    }
+    let candidate = uri_host.unwrap_or(text);
+
+    // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
+    let host = candidate.rsplit_once('@').map_or(candidate, |(_, h)| h);
+    if ip_family(host) == 4 {
+        return vec![host.to_string()];
+    }
+    // Without a port, IPv6 searches by address, as typed or as stored; with one, the endpoint has
+    // to match. After `@` it needs brackets, or its port would be ambiguous.
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(candidate);
+    if ip_family(bare) == 6 {
+        let mut terms = vec![bare.to_string(), normalize_socks_host(bare)];
+        terms.dedup();
+        return terms;
+    }
+    let term = import_line_endpoint(candidate).or_else(|| uri_host.map(str::to_string));
+    vec![term.unwrap_or(q)]
+}
+
+/// `host:port` of a line the importer accepts ([`parse_socks5_line`]).
+fn import_line_endpoint(line: &str) -> Option<String> {
+    // A partly typed IPv6 (`2001:db8:cafe:1234`) also reads as `user:pass:host:port`.
+    if line
+        .split(':')
+        .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let parsed = parse_socks5_line(line, "socks5")?;
+    let endpoint = socks_endpoint(&parsed.host, &JsValue::from(parsed.port));
+    // A proxy named `jp:01` would be missed as `jp:1`; only IPs and domains get the port rewritten.
+    (parsed.host.contains([':', '.']) || line.contains(&endpoint)).then_some(endpoint)
+}
+
+fn proxy_host_endpoint(row: &Value) -> Option<String> {
+    let host = row.get("host").and_then(Value::as_str)?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let formatted = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match row.get("port") {
+        Some(Value::Number(n)) => Some(format!("{formatted}:{n}")),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(format!("{formatted}:{}", s.trim())),
+        _ => Some(formatted),
+    }
+}
+
+fn value_matches_any_term(haystack: &[Option<String>], terms: &[String]) -> bool {
+    haystack.iter().flatten().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        terms.iter().any(|term| {
+            if term.starts_with('[') && term.contains("]:") {
+                return lower == *term;
+            }
+            lower.contains(term)
+        })
+    })
+}
+
+fn proxy_matches_ip_filter(row: &Value, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let str_field = |v: Option<&Value>| v.and_then(Value::as_str).map(ToString::to_string);
+    let hay = [
+        str_field(row.get("host")),
+        proxy_host_endpoint(row),
+        str_field(row.get("geo").and_then(|g| g.get("ip"))),
+        str_field(row.get("geo_v6").and_then(|g| g.get("ip"))),
+    ];
+    value_matches_any_term(&hay, terms)
+}
+
+fn proxy_matches_query_filter(row: &Value, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let str_field = |v: Option<&Value>| v.and_then(Value::as_str).map(ToString::to_string);
+    let mut hay = vec![
+        str_field(row.get("id")),
+        str_field(row.get("host")),
+        proxy_host_endpoint(row),
+        str_field(row.get("label")),
+        str_field(row.get("node_name")),
+        str_field(row.get("node_id")),
+        str_field(row.get("bound_vm_id")),
+    ];
+    if let Some(ids) = row.get("bound_vm_ids").and_then(Value::as_array) {
+        for id in ids {
+            hay.push(str_field(Some(id)));
+        }
+    }
+    for geo_key in ["geo", "geo_v6"] {
+        if let Some(geo) = row.get(geo_key) {
+            for field in [
+                "ip",
+                "country",
+                "country_code",
+                "city",
+                "region",
+                "timezone",
+                "isp",
+            ] {
+                hay.push(str_field(geo.get(field)));
+            }
+        }
+    }
+    value_matches_any_term(&hay, terms)
+}
+
+/// Config keys only an administrator sees.
+fn hide_admin_config(cfg: &mut Map<String, Value>) {
+    cfg.remove("dns_primary");
+    cfg.remove("degraded_pool_ids");
+}
+
+fn config_view(config: &JsObject, role: &str) -> Map<String, Value> {
+    let mut cfg = public_config(config, false);
+    if role != "admin" {
+        hide_admin_config(&mut cfg);
+    }
+    cfg
+}
+
 fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
     if role != "admin" {
         if let Some(Value::Object(cfg)) = snap.get_mut("config") {
-            cfg.remove("dns_primary");
+            hide_admin_config(cfg);
         }
     }
     let params =
@@ -656,6 +827,19 @@ fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.to_string())
     };
+    let ip_terms = get("ip")
+        .map(|v| normalize_proxy_query_terms(&v))
+        .unwrap_or_default();
+    let q_terms = get("q")
+        .map(|v| normalize_proxy_query_terms(&v))
+        .unwrap_or_default();
+    if !ip_terms.is_empty() || !q_terms.is_empty() {
+        if let Some(Value::Array(rows)) = snap.get_mut("proxies") {
+            rows.retain(|row| {
+                proxy_matches_ip_filter(row, &ip_terms) && proxy_matches_query_filter(row, &q_terms)
+            });
+        }
+    }
     let raw_limit = get("limit");
     let raw_offset = get("offset");
     let has_limit = raw_limit.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -706,6 +890,74 @@ fn shape_proxy_list(snap: &mut Map<String, Value>, role: &str, search: &str) {
 
 #[cfg(test)]
 #[test]
+fn proxy_edit_reloads_the_workers_whose_exit_was_rewritten() {
+    let mut slots = vm2_slot::exit_control::MemSlots::default();
+    for (vm, proxy) in [("vm-a", "px-1"), ("vm-b", "px-2")] {
+        slots.put(
+            vm,
+            obj_from_serde(
+                json!({"id":vm,"status":"running","proxy":{"id":proxy}})
+                    .as_object()
+                    .unwrap(),
+            ),
+        );
+    }
+    let row = JsObject::new()
+        .with("id", "px-1")
+        .with("host", "10.0.0.1")
+        .with("port", 1080.)
+        .with("enabled", true)
+        .with("bound_vm_id", "vm-b");
+    let mut ctl = ExitController::new(
+        Pool::load(&[row], None, 0),
+        SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+    );
+    let out = ctl
+        .explicit_update_proxy("px-1", &JsObject::new().with("host", "10.0.0.2"), "admin")
+        .unwrap();
+    assert_eq!(
+        edit_workers(&ctl, &out),
+        [("vm-a".into(), Some("running".into()))]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_totals_follow_the_same_slot_limit_as_binding() {
+    let row = JsObject::new().with("id", "px-1").with("enabled", true);
+    let config = JsObject::new().with("bind_limit", 2.0);
+    let mut pool = Pool::load(&[row], Some(&config), 0);
+    pool.pool.bind("px-1", "vm-a", false).unwrap();
+    pool.pool.bind("px-1", "vm-b", false).unwrap();
+    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
+    let vms = [
+        json!({"id":"vm-a"}),
+        json!({"id":"vm-b","platform":"codex"}),
+    ];
+    let snap = panel_snapshot(
+        &SnapshotInput {
+            rows: pool.rows(),
+            config: &pool.config,
+            facts: SlotFacts {
+                vms: &vms,
+                nodes: &[],
+            },
+            probing: false,
+            anthropic: &|_| None,
+        },
+        "admin",
+        None,
+    );
+    assert_eq!(snap["totals"]["codex_slots_used"], 1);
+    assert_eq!(
+        snap["totals"]["slots_used"],
+        snap["proxies"][0]["bound_count"]
+    );
+    assert_eq!(snap["totals"]["open"], 0);
+}
+
+#[cfg(test)]
+#[test]
 fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
     let row = |id: &str, owner: &str| {
         let value = json!({"id": id, "owner_user_id": owner, "host": "example.test", "port": 8080});
@@ -723,17 +975,269 @@ fn p1_proxy_page_counts_only_visible_rows_and_hides_dns() {
         anthropic: &|_| None,
     };
     let mut snap = panel_snapshot(&input, "user", Some("a"));
-    snap.insert("config".into(), json!({"dns_primary": "private"}));
+    snap.insert(
+        "config".into(),
+        json!({"dns_primary": "private", "degraded_pool_ids": ["first"]}),
+    );
     shape_proxy_list(&mut snap, "user", "?limit=1&offset=1");
     assert_eq!(snap["pagination"]["total"], 2);
     assert_eq!(snap["pagination"]["has_more"], false);
     assert_eq!(snap["proxies"][0]["id"], "second");
-    assert!(snap["config"].get("dns_primary").is_none());
+    assert_eq!(snap["config"], json!({}));
     let mut admin = panel_snapshot(&input, "admin", None);
     shape_proxy_list(&mut admin, "admin", "?limit=9999&offset=50");
     assert_eq!(admin["pagination"]["total"], 3);
     assert_eq!(admin["pagination"]["limit"], 1000);
     assert_eq!(admin["proxies"], json!([]));
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_search_keeps_the_port_and_discards_import_credentials() {
+    let row = json!({"host": "2001:db8::1", "port": 10808});
+    for query in [
+        "[2001:db8::1]:9999",
+        "[2001:db8::1]:1080",
+        "socks5://user:pass@[2001:db8::1]:9999",
+    ] {
+        let terms = normalize_proxy_query_terms(query);
+        assert!(!proxy_matches_ip_filter(&row, &terms));
+        assert!(!proxy_matches_query_filter(&row, &terms));
+    }
+    for (query, endpoint) in [
+        ("[2001:db8::1]:10808:user:pass", "[2001:db8::1]:10808"),
+        ("user:pass@[2001:db8::1]:10808", "[2001:db8::1]:10808"),
+        ("user:pass@198.51.100.22:1080", "198.51.100.22:1080"),
+        ("user:pass:198.51.100.22:1080", "198.51.100.22:1080"),
+    ] {
+        assert_eq!(normalize_proxy_query_terms(query), [endpoint]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_query_terms_follow_the_importer() {
+    // Same cases as the `reads %s as %j` table in `proxy-sort.test.ts` (web).
+    let cases: &[(&str, &[&str])] = &[
+        // An IPv6 address without a port searches by host, also in the stored spelling.
+        ("[2001:db8::1]", &["2001:db8::1"]),
+        ("socks5://alice:secret@[2001:db8::1]", &["2001:db8::1"]),
+        ("2001:0db8::1", &["2001:0db8::1", "2001:db8::1"]),
+        ("[2001:0db8::1]", &["2001:0db8::1", "2001:db8::1"]),
+        (
+            "socks5://alice:secret@[2001:0db8::1]",
+            &["2001:0db8::1", "2001:db8::1"],
+        ),
+        // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
+        ("alice:secret@198.51.100.11", &["198.51.100.11"]),
+        (
+            "alice:secret@[2001:0db8::1]",
+            &["2001:0db8::1", "2001:db8::1"],
+        ),
+        ("\"198.51.100.11\"", &["198.51.100.11"]),
+        // With a port only the endpoint matches.
+        ("[2001:db8::1]:10808", &["[2001:db8::1]:10808"]),
+        ("[2001:0db8::1]:10808", &["[2001:db8::1]:10808"]),
+        (
+            "socks5://alice:secret@[2001:db8::1]:9999",
+            &["[2001:db8::1]:9999"],
+        ),
+        (
+            "socks5://alice:secret@[2001:0db8::1]:10808",
+            &["[2001:db8::1]:10808"],
+        ),
+        // Import lines.
+        ("[2001:db8::1]:10808:alice:secret", &["[2001:db8::1]:10808"]),
+        (
+            "[2001:0DB8:0::1]:10808:alice:secret",
+            &["[2001:db8::1]:10808"],
+        ),
+        ("alice:secret@[2001:db8::1]:10808", &["[2001:db8::1]:10808"]),
+        (
+            "alice:secret@[2001:0db8::1]:10808",
+            &["[2001:db8::1]:10808"],
+        ),
+        ("alice:secret@198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("alice:se@cr:et@proxy.example:1080", &["proxy.example:1080"]),
+        ("alice:secret:198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("alice:se:cret:198.51.100.11:1080", &["198.51.100.11:1080"]),
+        ("198.51.100.11:1080:alice:secret", &["198.51.100.11:1080"]),
+        ("198.51.100.11:01080:alice:secret", &["198.51.100.11:1080"]),
+        ("'198.51.100.11:1080:alice:secret'", &["198.51.100.11:1080"]),
+        (
+            "\"alice:secret@198.51.100.11:1080\"",
+            &["198.51.100.11:1080"],
+        ),
+        (
+            "\"[2001:0db8::1]:10808:alice:secret\"",
+            &["[2001:db8::1]:10808"],
+        ),
+        // `host:port:user:pass` wins when both ends fit, as in the importer.
+        ("198.51.100.11:1080:relay:9999", &["198.51.100.11:1080"]),
+        ("alice:1234:198.51.100.11:1080", &["alice:1234"]),
+        // Not importable: stays a keyword.
+        (
+            "[2001:db8::1]:0:alice:secret",
+            &["[2001:db8::1]:0:alice:secret"],
+        ),
+        (
+            "alice:secret@198.51.100.11:65536",
+            &["alice:secret@198.51.100.11:65536"],
+        ),
+        (
+            "alice:secret:198.51.100.11:0",
+            &["alice:secret:198.51.100.11:0"],
+        ),
+        ("alice:secret@2001:db8::1", &["alice:secret@2001:db8::1"]),
+        (
+            "alice:secret@198.51.100.256",
+            &["alice:secret@198.51.100.256"],
+        ),
+        (
+            "alice:secret:[2001:db8::1]:10808",
+            &["alice:secret:[2001:db8::1]:10808"],
+        ),
+        (
+            "2001:db8:1:2:3:4:5:cafe:1080",
+            &["2001:db8:1:2:3:4:5:cafe:1080"],
+        ),
+        ("2001:db8:cafe:1234", &["2001:db8:cafe:1234"]),
+        ("jp:01", &["jp:01"]),
+        ("jp:01:a:b", &["jp:01:a:b"]),
+        ("[jp] tokyo", &["[jp] tokyo"]),
+        ("ops@tokyo", &["ops@tokyo"]),
+        ("tom@example.com", &["tom@example.com"]),
+        // No address left: the input itself, never an empty term that matches every row.
+        ("alice:secret@", &["alice:secret@"]),
+        ("socks5://", &["socks5://"]),
+        ("socks5://alice:secret@", &["socks5://alice:secret@"]),
+        ("ftp:///a@proxy.example:80", &["ftp:///a@proxy.example:80"]),
+        ("\"\"", &["\"\""]),
+        ("  ", &[]),
+    ];
+    for (query, terms) in cases {
+        assert_eq!(normalize_proxy_query_terms(query), *terms, "{query}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_list_search_finds_the_pasted_proxy() {
+    let mut snap = Map::new();
+    snap.insert(
+        "proxies".into(),
+        json!([
+            { "id": "px-1", "host": "198.51.100.11", "port": 1080, "label": "tom@example.com" },
+            { "id": "px-2", "host": "2001:db8::1", "port": 10808, "label": "Osaka" },
+            { "id": "px-3", "host": "203.0.113.33", "port": 3128, "label": "bob@example.com" }
+        ]),
+    );
+    let ids = |key: &str, query: &str| {
+        let search = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(key, query)
+            .finish();
+        let mut out = snap.clone();
+        shape_proxy_list(&mut out, "admin", &format!("?{search}"));
+        let rows = out["proxies"].as_array().unwrap();
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // Same cases as the `search %s finds %s` table in `proxy-sort.test.ts` (web).
+    let cases: &[(&str, Option<&str>)] = &[
+        ("2001:0db8::1", Some("px-2")),
+        ("[2001:db8::1]", Some("px-2")),
+        ("[2001:0db8::1]", Some("px-2")),
+        ("[2001:db8::1]:10808", Some("px-2")),
+        ("[2001:db8::1]:1080", None),
+        ("[2001:db8::1]:9999", None),
+        ("[2001:0db8::1]:1080", None),
+        ("socks5://alice:secret@[2001:0db8::1]:10808", Some("px-2")),
+        ("socks5://alice:secret@[2001:0db8::1]:9999", None),
+        ("[2001:0db8::1]:10808:alice:secret", Some("px-2")),
+        ("[2001:0db8::1]:1080:alice:secret", None),
+        ("alice:secret@[2001:0db8::1]:10808", Some("px-2")),
+        ("alice:secret@[2001:0db8::1]:9999", None),
+        ("alice:secret@198.51.100.11:1080", Some("px-1")),
+        ("alice:secret@198.51.100.11:9999", None),
+        ("alice:secret:198.51.100.11:1080", Some("px-1")),
+        ("alice:secret:198.51.100.11:9999", None),
+        ("'198.51.100.11:1080:alice:secret'", Some("px-1")),
+        ("\"alice:secret@198.51.100.11:1080\"", Some("px-1")),
+        ("alice:secret@", None),
+        ("socks5://", None),
+        ("ftp:///a@proxy.example:80", None),
+        ("tom@example.com", Some("px-1")),
+        ("bob@example.com", Some("px-3")),
+    ];
+    for (query, id) in cases {
+        let found: Vec<&str> = id.iter().copied().collect();
+        assert_eq!(ids("q", query), found, "q={query}");
+        // `ip` does not search names.
+        if !query.ends_with("@example.com") {
+            assert_eq!(ids("ip", query), found, "ip={query}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p1_proxy_list_filters_by_ip_and_q_before_pagination() {
+    let mut snap = Map::new();
+    snap.insert(
+        "proxies".into(),
+        json!([
+            {
+                "id": "px-1",
+                "host": "198.51.100.11",
+                "port": 1080,
+                "label": "Tokyo-A",
+                "status": "dead",
+                "enabled": false,
+                "geo": { "ip": "203.0.113.11", "country": "Japan" },
+                "geo_v6": { "ip": "2001:db8:1::11" }
+            },
+            {
+                "id": "px-2",
+                "host": "2001:db8::22",
+                "port": 10808,
+                "label": "Osaka-B",
+                "status": "ok",
+                "enabled": true,
+                "geo": { "ip": "203.0.113.22", "country": "Japan" }
+            }
+        ]),
+    );
+
+    let mut by_host = snap.clone();
+    shape_proxy_list(&mut by_host, "admin", "?ip=198.51.100.11");
+    assert_eq!(by_host["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_host["proxies"][0]["id"], "px-1");
+
+    let mut by_exit_v4 = snap.clone();
+    shape_proxy_list(&mut by_exit_v4, "admin", "?ip=203.0.113.22");
+    assert_eq!(by_exit_v4["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_exit_v4["proxies"][0]["id"], "px-2");
+
+    let mut by_exit_v6 = snap.clone();
+    shape_proxy_list(&mut by_exit_v6, "admin", "?ip=2001%3Adb8%3A1%3A%3A11");
+    assert_eq!(by_exit_v6["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_exit_v6["proxies"][0]["id"], "px-1");
+
+    let mut by_uri = snap.clone();
+    shape_proxy_list(
+        &mut by_uri,
+        "admin",
+        "?ip=socks5%3A%2F%2Fu%3Ap%40198.51.100.11%3A1080",
+    );
+    assert_eq!(by_uri["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(by_uri["proxies"][0]["id"], "px-1");
+
+    let mut by_q_paged = snap.clone();
+    shape_proxy_list(&mut by_q_paged, "admin", "?q=japan&limit=1&offset=1");
+    assert_eq!(by_q_paged["pagination"]["total"], 2);
+    assert_eq!(by_q_paged["pagination"]["has_more"], false);
+    assert_eq!(by_q_paged["proxies"][0]["id"], "px-2");
 }
 
 /// `POST /api/panel/proxies/local`: `ensureLocal()` + `syncLocalNodes(nodes)`.
@@ -792,6 +1296,68 @@ fn sync_local_nodes(ctl: &mut ExitController<SharedSlots>, nodes: &[Value]) {
             || wanted.contains(&id)
             || !vm2_slot::exit::bound_vm_ids_of(p).is_empty()
     });
+}
+
+/// Only a panel administrator edits the list; an integration token's `proxies:write` does not.
+fn wants_degraded_pool(auth: &AuthContext, body: &Value) -> bool {
+    role_of(auth) == "admin"
+        && auth.kind != crate::auth::AuthKind::Integration
+        && body.get("degraded_pool") == Some(&Value::Bool(true))
+}
+
+fn public_skip_details(skipped: &[JsObject]) -> Vec<Value> {
+    skipped
+        .iter()
+        .map(|o| {
+            let mut o = obj_to_serde(o);
+            // The line of an unparsable record is the raw input, credentials included.
+            if o.get("reason") == Some(&json!("parse_failed")) {
+                o.remove("line");
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn degraded_pool_stays_with_administrators_and_raw_lines_stay_out() {
+    let body = json!({ "degraded_pool": true });
+    let tenant = AuthContext {
+        kind: crate::auth::AuthKind::Session,
+        role: Some("user".to_owned()),
+        ..AuthContext::master()
+    };
+    assert!(wants_degraded_pool(&AuthContext::master(), &body));
+    assert!(!wants_degraded_pool(&AuthContext::integration(), &body));
+    assert!(!wants_degraded_pool(&tenant, &body));
+    assert!(!wants_degraded_pool(&AuthContext::master(), &json!({})));
+
+    let config = JsObject::new()
+        .with("dns_primary", "private")
+        .with("degraded_pool_ids", vec![JsValue::from("px-a")]);
+    let admin = config_view(&config, "admin");
+    assert_eq!(admin["degraded_pool_ids"], json!(["px-a"]));
+    let user = config_view(&config, &role_of(&tenant));
+    assert!(!user.contains_key("degraded_pool_ids"));
+    assert!(!user.contains_key("dns_primary"));
+    assert!(user.contains_key("bind_limit"));
+
+    let skipped = [
+        JsObject::new()
+            .with("line", "bad-line-with-secret")
+            .with("reason", "parse_failed"),
+        JsObject::new()
+            .with("line", "192.0.2.1:1080")
+            .with("reason", "duplicate"),
+    ];
+    assert_eq!(
+        public_skip_details(&skipped),
+        [
+            json!({ "reason": "parse_failed" }),
+            json!({ "line": "192.0.2.1:1080", "reason": "duplicate" }),
+        ]
+    );
 }
 
 /// `POST /api/panel/proxies/import`.
@@ -902,6 +1468,8 @@ async fn import(
         }
     };
     extra.set("ownerUserId", from_serde(&owner));
+    let degraded_pool = wants_degraded_pool(&auth, &body);
+    extra.set("degradedPool", degraded_pool);
     let vms = facts_vms(&c.deps).await;
     let pools = c
         .deps
@@ -966,21 +1534,20 @@ async fn import(
         .iter()
         .map(|r| public_row(&c.svc, &ctl, r, &vms, &nodes))
         .collect();
-    let skip_details: Vec<Value> = result
-        .skip_details()
-        .iter()
-        .map(|o| Value::Object(obj_to_serde(o)))
-        .collect();
     let mut data = json!({
         "added": result.added.len(),
         "skipped": result.skipped.len(),
         "items": items,
-        "skip_details": skip_details,
+        "skip_details": public_skip_details(result.skip_details()),
+        "degraded_pool_added": result.degraded_pool_added,
         "bound": Value::Null,
         "worker": Value::Null,
         "timezone": Value::Null,
         "risk_warnings": risk_warnings,
     });
+    if degraded_pool {
+        data["matched_ids"] = json!(result.matched_ids);
+    }
     let mut reload_vm: Option<Option<String>> = None;
     if let Some(out) = bound.as_ref() {
         if let Some(row) = out.row.as_ref() {
@@ -1060,11 +1627,8 @@ async fn get_config(
         Err(r) => return *r,
     };
     let ctl = c.svc.ctl.lock().await;
-    let mut cfg = public_config(&ctl.pool.config, false);
+    let cfg = config_view(&ctl.pool.config, &role_of(&auth));
     drop(ctl);
-    if role_of(&auth) != "admin" {
-        cfg.remove("dns_primary");
-    }
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }
 
@@ -1256,25 +1820,14 @@ async fn update(
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
     let proxy = public_row(&c.svc, &ctl, &row, &vms, &nodes);
-    // Node lists the slots the row names (`result.proxy.bound_vm_ids`); the controller rewrote
-    // every slot whose record names the row (D16) and audited each.
-    let listed = vm2_slot::exit::bound_vm_ids_of(&row);
-    let connection_changed = !out.audits.is_empty()
-        || out
-            .egress
-            .iter()
-            .any(|a| matches!(a, EgressAction::ReloadSlot(_)));
-    let statuses: Vec<(String, Option<String>)> = listed
-        .iter()
-        .map(|v| (v.clone(), vm_status(&ctl, v)))
-        .collect();
+    let statuses = edit_workers(&ctl, &out);
     if c.svc.save(&ctl).await.is_err() {
         return crate::response::internal_error();
     }
     drop(ctl);
     let live = c.svc.egress.live();
     let mut egress = Value::Null;
-    if live && !listed.is_empty() {
+    if live {
         if let Some(EgressAction::Ensure(pid)) = out
             .egress
             .iter()
@@ -1285,15 +1838,13 @@ async fn update(
         }
     }
     let mut workers = Vec::new();
-    if connection_changed {
-        for (vm_id, status) in statuses {
-            match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
-                Some(r) => {
-                    let ok_flag = r.get("ok") == Some(&Value::Bool(true));
-                    workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
-                }
-                None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
+    for (vm_id, status) in statuses {
+        match reload_if_running(&c.svc, status, &vm_id, "proxy_edit_worker_reload").await {
+            Some(r) => {
+                let ok_flag = r.get("ok") == Some(&Value::Bool(true));
+                workers.push(json!({ "vm_id": vm_id, "ok": ok_flag, "error": if ok_flag { Value::Null } else { r.get("error").cloned().unwrap_or(Value::Null) } }));
             }
+            None => workers.push(json!({ "vm_id": vm_id, "ok": true, "error": Value::Null })),
         }
     }
     state.pool_stream.notify_proxy_change();
@@ -2330,6 +2881,7 @@ mod proxy_risk_guard_tests {
             allowed_models: Vec::new(),
             allowed_models_json: "[]".into(),
             prompt_mask_mode: "inherit".into(),
+            thinking_signature_replace_mode: "inherit".into(),
             claude_client_policy: None,
             reject_foreign_session: None,
             config_version: 1,

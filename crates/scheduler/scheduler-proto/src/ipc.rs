@@ -351,20 +351,6 @@ pub struct TelemetryBatchResponse {
     pub updated: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CacheInvalidateRequest {
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheInvalidateResponse {
-    pub ok: bool,
-    pub invalidated: usize,
-}
-
 /// Persistent daily session creation row mirroring `vm_daily_session_creations`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailySessionCreationDto {
@@ -374,21 +360,6 @@ pub struct DailySessionCreationDto {
     pub session_id: CompactString,
     pub vm_id: CompactString,
     pub created_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesQuery {
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub platform: Option<CompactString>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesResponse {
-    pub ok: bool,
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

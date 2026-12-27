@@ -44,7 +44,10 @@ function RowQuota({ vm, now }: { vm: Vm; now: number }) {
     <span className='m-pair'>
       {items.map(({ key, label, left, note, reset }) => (
         <span key={key} className='m-q'>
-          <span className='ve-ell'>{label}</span>
+          <span className='ve-ell'>
+            {label}
+            {left != null ? ' 剩余' : ''}
+          </span>
           {left == null ? (
             <span className='ve-ell'>{note}</span>
           ) : (

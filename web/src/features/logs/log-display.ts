@@ -857,6 +857,7 @@ const VIA_LABELS: Record<string, string> = {
   'codex-search': 'Codex 搜索 (codex-search)',
   'codex-images': 'Codex 图像 (codex-images)',
   'codex-video': 'Codex 视频 (codex-video)',
+  'codex-sound': 'Codex 声音 (codex-sound)',
   'codex-files': 'Codex 文件 (codex-files)',
   'codex-live': 'Codex 语音通话 (codex-live)',
   jev: '风控审核 (jev)',

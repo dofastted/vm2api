@@ -2240,7 +2240,8 @@ fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> 
 
 /// `true` when an upstream error body/code describes a single-model capacity or turn-rate
 /// restriction (such as OpenAI/Codex `turn_rate_limit_exceeded` / `"Codex is at capacity"`),
-/// as opposed to account-wide 5h/7d quota exhaustion (`usage_limit_reached`).
+/// as opposed to account-wide 5h/7d quota exhaustion. Codex may stamp `usage_limit_reached` on
+/// capacity rejections too, so that code alone does not tell the two apart.
 pub fn is_single_model_capacity_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("turn_rate_limit_exceeded")
