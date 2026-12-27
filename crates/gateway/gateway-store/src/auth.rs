@@ -37,6 +37,7 @@ mod panel_session;
 mod pg;
 mod quota;
 mod request_quota;
+pub use request_quota::SettlementOutcome;
 mod self_usage;
 mod slot_lease;
 
@@ -276,6 +277,7 @@ pub struct GatewayAuthStore {
     billing_ops_table_ready: Arc<AtomicBool>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
     post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
+    settlements: Arc<billing::Settlements>,
 }
 
 impl GatewayAuthStore {
@@ -326,6 +328,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
             post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
+            settlements: Arc::default(),
         });
 
         // Wire cache invalidation listener so `apikey:` or `billing:` prefix invalidations
@@ -431,6 +434,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
             post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
+            settlements: Arc::clone(&self.settlements),
         }
     }
 
@@ -799,6 +803,12 @@ impl AuthStore for GatewayAuthStore {
         key.key_mode == crate::KeyMode::Standard && !is_synthetic_auth_key_id(&key.id)
     }
 
+    fn settlement_receipt(&self) -> Option<tokio::sync::watch::Receiver<SettlementOutcome>> {
+        self.request_hold
+            .as_ref()
+            .map(|hold| hold.outcome.subscribe())
+    }
+
     fn has_request_reservation(&self) -> bool {
         self.request_hold.is_some()
     }
@@ -810,6 +820,8 @@ impl AuthStore for GatewayAuthStore {
         scheduler_id: &str,
         hint_clear: bool,
     ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        // Finished work is never dropped, so new work has to wait instead.
+        self.admit(key_id)?;
         let Some((store, db)) = self
             .prepare_dispatch(key_id, request_id, hint_clear, scheduler_id)
             .await?

@@ -50,6 +50,25 @@ impl ReservationLanes {
     }
 }
 
+/// What is known about the bill of one reserved request. Later states win.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SettlementOutcome {
+    #[default]
+    Pending,
+    /// The terminal evidence is durable. Any gateway can finish the charge.
+    Journaled,
+    /// The hold is missing or conflicts, and the ledger has no such charge.
+    Unresolved,
+    /// Charged now, or proven to be a repeat of an earlier charge.
+    Applied,
+}
+
+impl SettlementOutcome {
+    pub(super) fn is_final(self) -> bool {
+        self > Self::Journaled
+    }
+}
+
 pub(super) struct RequestHold {
     pub(super) op_id: String,
     owner: String,
@@ -57,12 +76,16 @@ pub(super) struct RequestHold {
     pool: PgPool,
     cache: Arc<GatewayCache>,
     claimed: AtomicBool,
-    pub(super) flushed: tokio::sync::watch::Sender<bool>,
+    pub(super) outcome: tokio::sync::watch::Sender<SettlementOutcome>,
 }
 
 impl RequestHold {
     pub(super) fn claim(&self, key_id: &str, requests: u64) -> bool {
         self.key_id == key_id && requests == 1 && !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
     }
 }
 
@@ -565,7 +588,7 @@ impl GatewayAuthStore {
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
                 claimed: AtomicBool::new(false),
-                flushed: tokio::sync::watch::channel(false).0,
+                outcome: tokio::sync::watch::channel(SettlementOutcome::Pending).0,
             })
             .collect();
         let admitted = !holds.is_empty();
