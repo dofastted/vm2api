@@ -1498,6 +1498,52 @@ fn owner_of(vm: &Value) -> String {
     }
 }
 
+/// Resolve session seats and the optional primary override before applying pool defaults.
+pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
+    let v = Some(vm);
+    let policy = prop(v, "policy");
+    // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
+    let policy_sess_pinned = coalesce(&[
+        prop(policy, "sessionsOverride"),
+        prop(v, "max_sessions_override"),
+    ]) != Some(&Value::Bool(false));
+    let explicit_max_sessions = if policy_sess_pinned {
+        coalesce(&[
+            prop(policy, "session_slots"),
+            prop(policy, "sessionSlots"),
+            prop(policy, "max_sessions"),
+            prop(policy, "maxSessions"),
+            prop(v, "session_slots"),
+            prop(v, "max_sessions"),
+        ])
+    } else {
+        None
+    };
+    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
+    let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
+    let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
+        0.0
+    } else {
+        positive_int_or_null(session_limit)
+            .unwrap_or(max_conc)
+            .min(256.0)
+    };
+    let primary_ov_off = coalesce(&[
+        prop(policy, "maxPrimarySessionsOverride"),
+        prop(v, "max_primary_sessions_override"),
+    ]) == Some(&Value::Bool(false));
+    let max_primary = if primary_ov_off {
+        None
+    } else {
+        optional_positive_int(coalesce(&[
+            prop(policy, "max_primary_sessions"),
+            prop(policy, "maxPrimarySessions"),
+            prop(v, "max_primary_sessions"),
+        ]))
+    };
+    (max_sessions, max_primary)
+}
+
 /// The loop body of `buildConfigSnapshot` for one Codex slot (scheduler-runtime.mjs:3243-3394,
 /// `codex === true` branches): `vm = runtime ? mergeCodexRuntimeIntoVm(rawVm, runtime) : rawVm`,
 /// then a `codex_vm` node (provider / protocol `openai`, `codexScheduleLevel`, plan tier from the
@@ -1571,46 +1617,8 @@ pub fn build_codex_node(
         .max_concurrency()
         .as_f64()
         .expect("validated concurrency");
-    // Codex: `(vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false`.
-    let policy_sess_pinned = coalesce(&[
-        prop(policy, "sessionsOverride"),
-        prop(v, "max_sessions_override"),
-    ]) != Some(&Value::Bool(false));
-    let explicit_max_sessions = if policy_sess_pinned {
-        coalesce(&[
-            prop(policy, "session_slots"),
-            prop(policy, "sessionSlots"),
-            prop(policy, "max_sessions"),
-            prop(policy, "maxSessions"),
-            prop(v, "session_slots"),
-            prop(v, "max_sessions"),
-        ])
-    } else {
-        None
-    };
-    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
-    let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
-    let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
-        0.0
-    } else {
-        positive_int_or_null(session_limit)
-            .unwrap_or(max_conc)
-            .min(256.0)
-    };
-    let primary_ov_off = coalesce(&[
-        prop(policy, "maxPrimarySessionsOverride"),
-        prop(v, "max_primary_sessions_override"),
-    ]) == Some(&Value::Bool(false));
-    let max_primary = if primary_ov_off {
-        None
-    } else {
-        optional_positive_int(coalesce(&[
-            prop(policy, "max_primary_sessions"),
-            prop(policy, "maxPrimarySessions"),
-            prop(v, "max_primary_sessions"),
-        ]))
-    }
-    .or(ctx.default_primary_sessions);
+    let (max_sessions, primary) = codex_session_limits(vm, max_conc);
+    let max_primary = primary.or(ctx.default_primary_sessions);
     let sub_ov_off = coalesce(&[
         prop(policy, "maxSubagentsPerSessionOverride"),
         prop(v, "max_subagents_per_session_override"),

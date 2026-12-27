@@ -365,7 +365,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
     let machine = sticky["machine_enabled"].as_bool().unwrap_or(enabled);
     let session_ttl = number(&sticky["session_ttl_seconds"])
         .or_else(|| number(&sticky["ttl_seconds"]))
-        .unwrap_or(86400)
+        .unwrap_or(if vendor == "openai" { 3600 } else { 86400 })
         .clamp(60, 604800);
     let positive = |key: &str, default| number(&fail[key]).filter(|&n| n > 0).unwrap_or(default);
     let deadline = positive("total_retry_deadline_ms", 120000);
@@ -521,6 +521,14 @@ pub fn migrate(doc: &mut Value) -> Result<bool, String> {
     if doc.get("vendors").is_some() {
         // Earlier previews copied this pool setting into each policy.
         let mut changed = false;
+        if let Some(session) = doc
+            .pointer_mut("/vendors/openai/session")
+            .and_then(Value::as_object_mut)
+            && !session.contains_key("session_ttl_seconds")
+        {
+            session.insert("session_ttl_seconds".into(), json!(3600));
+            changed = true;
+        }
         for path in [
             "/vendors/anthropic/scheduler",
             "/vendors/openai/scheduler",

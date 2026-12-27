@@ -128,7 +128,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     compatibility.min_max_tokens.value`),
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
-    codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport
+    codex.quota.daily_image_limit codex.quota.new_session_ratio codex.upstream_transport codex.ws_limits.warm_target
     codex.session_isolation_by_key codex.convert.completions_to_codex
     codex.convert.chat_to_codex
     codex.media.video codex.media.live codex.media.sound codex.workspace_privacy.enabled
@@ -508,6 +508,71 @@ describe('settings requests', () => {
       oauth: { captcha_solver: { base_url: '', clear_client_key: true } },
     })
   })
+})
+
+it.each([0, 10, 50])(
+  'saves OpenAI warm target %i without replacing sibling limits',
+  (target) => {
+    const docs = docsOf({
+      codex: { ws_limits: { warm_target: 5, proxy_connections: 8 } },
+    })
+    const draft = edit(docs, 'openai', {
+      'codex.ws_limits.warm_target': target,
+    })
+    expect(buildRequests(docs, draft, 'openai')).toEqual({
+      routing: { codex: { ws_limits: { warm_target: target } } },
+      capacity: null,
+      own: {},
+    })
+  }
+)
+
+it('requires a separate kernel acknowledgement for OpenAI warm settings', () => {
+  const submitted = { 'codex.ws_limits.warm_target': 50 }
+  const saved = { applied: true, codex: { ws_limits: { warm_target: 50 } } }
+  for (const status of [
+    'unsupported',
+    'not_running',
+    'failed',
+    'applied',
+  ] as const) {
+    const result = saveOutcome('openai', [
+      { submitted, receipt: { ...saved, ws_warm_reload: { status } } },
+    ])
+    expect(result.kind).toBe('partial')
+    expect(result.notes.length).toBe(1)
+  }
+  expect(saveOutcome('openai', [{ submitted, receipt: saved }]).kind).toBe(
+    'partial'
+  )
+  const effective = {
+    warm_target: 50,
+    sticky_ttl_ms: 3600000,
+    warm_account_limit: 0,
+  }
+  expect(
+    saveOutcome('openai', [
+      {
+        submitted,
+        receipt: { ...saved, ws_warm_reload: { status: 'applied', effective } },
+      },
+    ]).kind
+  ).toBe('applied')
+})
+
+it('does not report a mixed routing and account update as fully applied', () => {
+  const capacity_stats = {
+    updated: 1,
+    skipped: 0,
+    failed: 0,
+    ws_warm_status: 'failed' as const,
+  }
+  const outcome = saveOutcome('openai', [
+    { submitted: {}, receipt: { applied: true } },
+    { submitted: {}, receipt: { applied: true, capacity_stats } },
+  ])
+  expect(outcome.kind).toBe('partial')
+  expect(applySummary('openai', capacity_stats).ok).toBe(false)
 })
 
 describe('plan capacity', () => {

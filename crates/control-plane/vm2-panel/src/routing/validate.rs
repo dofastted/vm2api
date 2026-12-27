@@ -417,6 +417,12 @@ pub fn websocket(body: &Value) -> VResult {
             if !allowed.contains(&k.as_str()) {
                 return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
             }
+            if k == "warm_target" && !matches!(v.as_u64(), Some(0..=128)) {
+                return Err(bad(
+                    code,
+                    "codex.ws_limits.warm_target 必须是 0 到 128 的整数",
+                ));
+            }
             if !v.is_u64() {
                 return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
             }
@@ -427,6 +433,7 @@ pub fn websocket(body: &Value) -> VResult {
         "ws_limits",
         "invalid_codex_ws_limits",
         &[
+            "warm_target",
             "global_connecting",
             "proxy_connecting",
             "proxy_retries_per_second",

@@ -552,6 +552,64 @@ pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
+fn shared_ws_limits(routing: &Value) -> Value {
+    let mut ws = default_codex_ws_limits_json(Some(routing));
+    ws.as_object_mut().unwrap().extend(warm_settings(routing));
+    ws
+}
+
+pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
+    let mut ws = Map::new();
+    let legacy;
+    let policy = if routing["vendors"].is_object() {
+        &routing["vendors"]["openai"]
+    } else {
+        legacy = vm2_core::routing::vendors::legacy_policy(routing, "openai");
+        &legacy
+    };
+    let session = &policy["session"];
+    let scheduler = &policy["scheduler"];
+    let quota = &routing["codex"]["quota"];
+    let number = |v: &Value| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as u64);
+    let target = routing["codex"]["ws_limits"]["warm_target"]
+        .as_u64()
+        .unwrap_or(10)
+        .min(128);
+    ws.insert(
+        "warm_target".into(),
+        json!(if codex_upstream_transport(routing) == "http" {
+            0
+        } else {
+            target
+        }),
+    );
+    ws.insert(
+        "sticky_ttl_ms".into(),
+        json!(if session["enabled"] == false {
+            0
+        } else {
+            number(&session["session_ttl_seconds"])
+                .unwrap_or(3600)
+                .min(604_800)
+                * 1000
+        }),
+    );
+
+    let global = [
+        &quota["max_sessions"],
+        &scheduler["max_primary_sessions"],
+        &scheduler["account_max_concurrency"],
+    ];
+    let cap = global
+        .into_iter()
+        .filter_map(number)
+        .filter(|&n| n > 0)
+        .min()
+        .unwrap_or(0);
+    ws.insert("warm_account_limit".into(), json!(cap.min(u32::MAX as u64)));
+    ws
+}
+
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
 pub fn build_shared_kernel_config_doc_with_routing(
@@ -567,7 +625,7 @@ pub fn build_shared_kernel_config_doc_with_routing(
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
-        "ws_limits": default_codex_ws_limits_json(routing),
+        "ws_limits": routing.map_or_else(|| default_codex_ws_limits_json(None), shared_ws_limits),
         "ingress_limits": default_codex_ingress_limits_json(routing),
         "test_endpoints": test_endpoints,
     });

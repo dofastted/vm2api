@@ -615,6 +615,18 @@ function scheduler(v: VendorId): SettingPage {
               ],
               { needs: p('websocket_enabled') }
             ),
+          o &&
+            N(
+              'WebSocket 预热目标',
+              'codex.ws_limits.warm_target',
+              '路',
+              0,
+              128,
+              {
+                needs: p('websocket_enabled'),
+                hint: '保存后同步到运行中的共享内核，随请求逐步预连，受账号和代理上限约束，不增加请求并发。填 0 仍可按需复用。',
+              }
+            ),
           a && S('工具参数边生成边下发', p('eager_tool_streaming')),
           a &&
             C('输出方式', p('delivery_mode'), [
@@ -715,6 +727,10 @@ function session(v: VendorId): SettingPage {
         S('同一会话回到原账号', p('enabled')),
         D('保持时长', p('session_ttl_seconds'), g ? 0 : 60, 604800, {
           needs: p('enabled'),
+          hint:
+            v === 'openai'
+              ? '每次实际请求重新计时，心跳和预热不续期。保存后同步热连接保留时长，关闭会话保持后不再延长。'
+              : undefined,
         }),
         C('原账号忙时', p('session_overflow_policy'), [
           ['wait_then_spill', '等一会再换'],

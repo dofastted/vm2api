@@ -87,7 +87,7 @@ registry_rev = 1
 accounts = {{}}
 tombstones = {{}}
 ENV_KEYS = ('ref', 'env_generation', 'enabled', 'credential_path', 'device_id', 'telemetry_runtime',
-            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency')
+            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency', 'ws_warm_limit')
 
 def same_content(a, b):
     return all(a.get(k) == b.get(k) for k in ENV_KEYS)
@@ -193,6 +193,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/ws/warm-settings':
+            if os.path.exists(ARGV_LOG + '.fail'):
+                self.send_json(403, {{'error': token}})
+            else:
+                self.send_json(200, cfg['ws_limits'])
+            return
         if path == '/test-stream':
             self.send_response(200)
             self.send_header('Content-Length', '10')
@@ -231,7 +237,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'abi': 2,
                     'kernel': 'kin-codex-kernel',
                     'kernel_version': '0.5.9',
-                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops'],
+                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops'] + (['ws_warm_reload'] if os.path.exists(ARGV_LOG + '.warm') else []),
                 }})
             else:
                 self.send_json(200, {{
@@ -246,6 +252,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # Idle tombstones are not listed (`versioned_list` + `draining(gate)?`).
                 rows = [
                     {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready',
+                      'ws_warm_limit': v.get('ws_warm_limit'),
                       'max_request_bytes': v.get('max_request_bytes')}}
                     for k, v in accounts.items()
                 ]
@@ -347,6 +354,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/ws/warm-settings':
+            body = self.read_json_body()
+            if sorted(body) != ['sticky_ttl_ms','warm_account_limit','warm_target']:
+                return self.send_err(400, 'invalid_request')
+            with open(ARGV_LOG + '.puts', 'a') as f:
+                f.write(str(body['warm_target']) + '\n')
+            if not os.path.exists(ARGV_LOG + '.stale'):
+                cfg['ws_limits'].update(body)
+            return self.send_json(200, body)
         if path.startswith('/internal/v1/accounts/') and mode == 'shared':
             ref, sub = self.account_route(path)
             body = self.read_json_body()
@@ -616,7 +632,7 @@ async fn shared_start_writes_routing_limits_over_the_defaults() {
     supervisor
         .ensure_shared_codex_kernel(&json!({
             "codex": {
-                "ws_limits": {"read_idle_ms": 900_000},
+                "ws_limits": {"read_idle_ms": 900_000, "warm_target": 50, "proxy_connections": 7},
                 "ingress_limits": {"requests": 256}
             }
         }))
@@ -626,6 +642,16 @@ async fn shared_start_writes_routing_limits_over_the_defaults() {
     let cfg: Value =
         serde_json::from_str(&fs::read_to_string(supervisor.shared_paths().cfg_path).unwrap())
             .unwrap();
+    assert_eq!(cfg["ws_limits"]["warm_target"], 50);
+    assert_eq!(cfg["ws_limits"]["proxy_connections"], 7);
+    assert_eq!(cfg["ws_limits"]["sticky_ttl_ms"], 3_600_000);
+    supervisor
+        .ensure_shared_codex_kernel(&json!({"codex":{"ws_limits":{"warm_target":0}}}))
+        .await
+        .unwrap();
+    let adopted: Value =
+        serde_json::from_slice(&fs::read(supervisor.shared_paths().cfg_path).unwrap()).unwrap();
+    assert_eq!(adopted["ws_limits"]["warm_target"], 50);
     assert_eq!(cfg["ws_limits"]["read_idle_ms"], 900_000);
     assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
     assert_eq!(cfg["ingress_limits"]["requests"], 256);
@@ -1088,6 +1114,161 @@ async fn upsert_on_empty_registry_keeps_other_local_codex_slots() {
     supervisor.stop_shared_codex_kernel().await;
 }
 
+struct WarmHooks(std::sync::Arc<CodexKernelSupervisor>);
+
+#[async_trait::async_trait]
+impl vm2_panel::routing::RoutingHooks for WarmHooks {
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        self.0.reload_shared_warm_settings(routing).await
+    }
+}
+
+fn warm_panel(sup: std::sync::Arc<CodexKernelSupervisor>) -> vm2_panel::routing::RoutingRuntime {
+    let path = sup.project_root.join("routing.json");
+    fs::write(&path, "{}").unwrap();
+    vm2_panel::routing::RoutingRuntime::load(path, std::sync::Arc::new(WarmHooks(sup))).unwrap()
+}
+
+async fn warm_sequence(panel: &vm2_panel::routing::RoutingRuntime) {
+    for target in [10, 50, 50, 10, 0] {
+        let saved = panel
+            .put(json!({"codex":{"ws_limits":{"warm_target":target}}}))
+            .await
+            .unwrap();
+        let ack = &saved["ws_warm_reload"];
+        assert_eq!(ack["status"], "applied", "{ack}");
+        assert_eq!(ack["effective"]["warm_target"], target);
+        println!("{ack}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated, already running mock-upstream ABI2 daemon"]
+async fn warm_reload_external_daemon() {
+    let root = short_test_root("external");
+    let mut sup = CodexKernelSupervisor::new(root.0.clone());
+    sup.mode = CodexKernelMode::Shared;
+    let dir = PathBuf::from(std::env::var_os("KIN_WARM_TEST_RUN_DIR").unwrap());
+    assert!(dir.is_absolute() && dir.join(".warm-test-only").is_file());
+    sup.shared_run_dir = Some(dir);
+    warm_sequence(&warm_panel(std::sync::Arc::new(sup))).await;
+}
+
+#[tokio::test]
+async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _gate = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("warm");
+    let mut supervisor = CodexKernelSupervisor::new(root.0.clone());
+    supervisor.use_shared_refresh_fixture(root.0.join("run"));
+    supervisor.routing_file = Some(root.0.join("routing.json"));
+    let sup = std::sync::Arc::new(supervisor);
+    let panel = warm_panel(sup.clone());
+    let patch = |n| json!({"codex":{"ws_limits":{"warm_target":n}}});
+    assert_eq!(
+        panel.put(patch(10)).await.unwrap()["ws_warm_reload"]["status"],
+        "not_running"
+    );
+    assert!(!sup.shared_paths().sock_path.exists());
+    let active = sup.ensure_shared_codex_kernel(&patch(10)).await.unwrap();
+    assert_eq!(
+        panel.put(patch(10)).await.unwrap()["ws_warm_reload"]["status"],
+        "unsupported"
+    );
+    let flag = |name| root.0.join(format!("kernel-argv.log.{name}"));
+    fs::write(flag("warm"), "").unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /test-stream HTTP/1.1\r\nHost: local\r\nX-Kin-Internal-Token: {}\r\n\r\n",
+                active.token.unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"first") {
+        response.push(stream.read_u8().await.unwrap());
+        assert!(response.len() < 1024);
+    }
+    warm_sequence(&panel).await;
+    assert_eq!(fs::read_to_string(flag("puts")).unwrap(), "50\n10\n0\n");
+    stream.write_all(b"+").await.unwrap();
+    let mut tail = [0; 5];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"final");
+    for fault in ["fail", "stale"] {
+        fs::write(flag(fault), "").unwrap();
+        let saved = panel.put(patch(50)).await.unwrap();
+        assert_eq!(saved["ws_warm_reload"]["status"], "failed");
+        assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 50);
+        fs::remove_file(flag(fault)).unwrap();
+    }
+    let (first, last) = tokio::join!(biased; panel.put(patch(10)), panel.put(patch(50)));
+    assert_eq!(
+        first.unwrap()["ws_warm_reload"]["effective"]["warm_target"],
+        10
+    );
+    assert_eq!(
+        last.unwrap()["ws_warm_reload"]["effective"]["warm_target"],
+        50
+    );
+    // Simulate a delayed callback and adoption by a fresh gateway with a stale snapshot.
+    let before = fs::read(flag("puts")).unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["effective"]["warm_target"],
+        50
+    );
+    let mut peer = CodexKernelSupervisor::new(root.0.clone());
+    peer.mode = CodexKernelMode::Shared;
+    peer.shared_run_dir = sup.shared_run_dir.clone();
+    peer.routing_file = sup.routing_file.clone();
+    peer.bin_override = sup.bin_override.clone();
+    assert_eq!(
+        peer.ensure_shared_codex_kernel(&patch(10))
+            .await
+            .unwrap()
+            .pid,
+        active.pid
+    );
+    assert_eq!(fs::read(flag("puts")).unwrap(), before);
+    let sync = panel.put(json!({"ws_warm_sync":true})).await.unwrap();
+    assert_eq!(sync["ws_warm_reload"]["effective"]["warm_target"], 50);
+    for enabled in [false, true] {
+        let saved = panel.put(json!({"vendors":{"openai":{"session":{"enabled":enabled,"session_ttl_seconds":7200}}}})).await.unwrap();
+        let live = &saved["ws_warm_reload"]["effective"];
+        assert_eq!(live["sticky_ttl_ms"], if enabled { 7_200_000 } else { 0 });
+        assert_eq!(live["warm_target"], 50);
+    }
+    let cap = panel
+        .put(json!({"codex":{"quota":{"max_sessions":3}}}))
+        .await
+        .unwrap();
+    assert_eq!(cap["ws_warm_reload"]["effective"]["warm_account_limit"], 3);
+    for enabled in [false, true] {
+        let saved = panel
+            .put(json!({"vendors":{"openai":{"scheduler":{"websocket_enabled":enabled}}}}))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved["ws_warm_reload"]["effective"]["warm_target"],
+            if enabled { 50 } else { 0 }
+        );
+    }
+    let http = panel
+        .put(json!({"codex":{"upstream_transport":"http"}}))
+        .await
+        .unwrap();
+    assert_eq!(http["ws_warm_reload"]["effective"]["warm_target"], 0);
+    assert_eq!(http["codex"]["ws_limits"]["warm_target"], 50);
+    assert_eq!(sup.stats.reconcile_runs.load(Ordering::Relaxed), 0);
+    sup.stop_shared_codex_kernel().await;
+}
+
 #[tokio::test]
 async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
     let _guard = TEST_FORK_LISTENER_GATE.read().await;
@@ -1101,8 +1282,10 @@ async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
     let dir = root.join("vms");
     fs::create_dir_all(&dir).unwrap();
     let vm = |id: &str| json!({"id": id, "status":"running", "platform":"openai", "codex":{}});
-    let live = vm("vm-a");
+    let mut live = vm("vm-a");
+    live["policy"] = json!({"maxSessions":1,"sessionsOverride":true});
     let mut down = vm("vm-b");
+    down["codex"]["plan_type"] = json!("pro");
     down["status"] = json!("stopped");
     let mut remote = vm("vm-c");
     remote["node_id"] = json!("remote");
@@ -1119,6 +1302,15 @@ async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
             .await
             .ok
     );
+    let registered = sup.list_shared_accounts().await.unwrap();
+    let limit =
+        |id: &str| registered.iter().find(|a| a["ref"] == id).unwrap()["ws_warm_limit"].clone();
+    assert_eq!(limit("vm-a"), 1);
+    assert_eq!(limit("vm-b"), 30);
+    let mut updated = initial[0].clone();
+    updated["policy"] =
+        json!({"sessionsOverride":false,"maxSessions":1,"maxConcurrency":5,"maxPrimarySessions":2});
+    fs::write(dir.join("vm-a.json"), updated.to_string()).unwrap();
     for mib in [64, 16] {
         sup.reload_shared_request_limit(&routing(mib)).await;
         let accounts = sup.list_shared_accounts().await.unwrap();
@@ -1127,6 +1319,11 @@ async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
             let id = account["ref"].as_str().unwrap();
             assert_ne!(id, "vm-new");
             let expected = if id == "vm-a" { mib } else { 32 };
+            if id == "vm-a" {
+                assert_eq!(account["ws_warm_limit"], 2);
+            } else if id == "vm-b" {
+                assert_eq!(account["ws_warm_limit"], 30);
+            }
             assert_eq!(
                 account["max_request_bytes"],
                 json!(expected * 1024 * 1024),
@@ -2077,6 +2274,42 @@ async fn shared_spec_and_per_slot_config_resolve_client_environment_from_compute
 }
 
 #[test]
+fn shared_warm_limits_follow_openai_policy() {
+    let limits = |r: &Value| {
+        build_shared_kernel_config_doc_with_routing(
+            Path::new("test.sock"),
+            "test",
+            None,
+            Some(r),
+        )["ws_limits"]
+            .clone()
+    };
+    let defaults = limits(&json!({}));
+    assert_eq!(defaults["warm_target"], 10);
+    assert_eq!(defaults["warm_account_limit"], 0);
+    assert_eq!(defaults["sticky_ttl_ms"], 3_600_000);
+    let mut r = json!({
+        "codex":{"quota":{"max_sessions":8.0,"daily_session_limit":1},"ws_limits":{"warm_target":0}},
+        "vendors":{"openai":{"scheduler":{"max_primary_sessions":6,"account_max_concurrency":4},
+            "session":{"enabled":true,"session_ttl_seconds":86400}}}
+    });
+    let ws = limits(&r);
+    assert_eq!(ws["sticky_ttl_ms"], 86_400_000);
+    assert_eq!(ws["warm_target"], 0);
+    assert_eq!(ws["warm_account_limit"], 4);
+    r["vendors"]["openai"]["scheduler"]["account_max_concurrency"] = Value::Null;
+    assert_eq!(limits(&r)["warm_account_limit"], 6);
+    r["vendors"]["openai"]["scheduler"]["max_primary_sessions"] = Value::Null;
+    assert_eq!(limits(&r)["warm_account_limit"], 8);
+    r["vendors"]["openai"]["session"]["enabled"] = json!(false);
+    r["codex"]["ws_limits"]["warm_target"] = json!(50);
+    r["codex"]["upstream_transport"] = json!("http");
+    let ws = limits(&r);
+    assert_eq!(ws["sticky_ttl_ms"], 0);
+    assert_eq!(ws["warm_target"], 0);
+}
+
+#[test]
 fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
     let cfg = build_shared_kernel_config_doc_with_routing(
         Path::new("/tmp/codex.sock"),
@@ -2084,6 +2317,7 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
         None,
         None,
     );
+    assert!(cfg["ws_limits"].get("warm_target").is_none()); // ABI probe
     assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
     assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
     assert_eq!(cfg["ws_limits"]["read_idle_ms"], 1_200_000);

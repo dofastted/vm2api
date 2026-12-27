@@ -494,6 +494,7 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     let ws_limits = norm_limits(
         g("ws_limits"),
         &[
+            "warm_target",
             "global_connecting",
             "proxy_connecting",
             "proxy_retries_per_second",
@@ -553,9 +554,9 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     out.insert("pool".into(), json!({ "strategy": strategy }));
     out.insert("quota".into(), quota);
     out.insert("model_mappings".into(), model_mappings);
-    if let Some(ws) = ws_limits {
-        out.insert("ws_limits".into(), Value::Object(ws));
-    }
+    let mut ws = ws_limits.unwrap_or_default();
+    ws.entry("warm_target").or_insert(json!(10));
+    out.insert("ws_limits".into(), Value::Object(ws));
     if let Some(ing) = ingress_limits {
         out.insert("ingress_limits".into(), Value::Object(ing));
     }

@@ -51,7 +51,7 @@
 |字段|厂牌|默认|范围|读取方|
 |---|---|---|---|---|
 |enabled、machine_enabled|全部|true|开关|vm2-schedcfg 默认池|
-|session_ttl_seconds|全部|86400，G 3600|60–604800，G 可为 0 关闭|默认池|
+|session_ttl_seconds|全部|A 86400，O、G 3600（保留显式旧值）|60–604800，G 可为 0 关闭|默认池|
 |machine_ttl_seconds|全部|604800|60–2592000|默认池|
 |session_queue_max|全部|16|1–128|scheduler-core 会话队列|
 |session_busy_wait_ms|全部|5000|0–30000|scheduler-core acquire|
@@ -116,6 +116,15 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|仅 Anthropic 付费 API 直连。订阅请求沿用官方输出基线。思考预算不足时始终补到预算加 4096，随后仅在开启且为 floor 时应用 value 下限。preserve 和关闭均保留原有自动补足。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 |codex.session_isolation_by_key|O|false，布尔|发往 Codex 账号前，把客户端自带的会话标识按 API Key 隔离|
+|codex.ws_limits.warm_target|O|10，整数 0–128|每个共享内核的 WebSocket 预热总目标。0 只关闭主动预连，仍可按需复用。禁用 WebSocket 或只用 HTTP 时下发 0，不改保存值。|
+
+保存预热目标、OpenAI 会话设置、传输方式或相关上限时，网关在保存队列内用已有令牌访问共享内核。首次接管已有进程时也同步。仅支持 ABI 2 且声明 `ws_warm_reload` 的共享内核可以热更新。先 GET，与目标不同才 PUT 三个整数，再 GET 核对。不启动、不重启、不全量重建账号。预热随请求逐步补充，目标不是当前连接数。其他启动参数不在此接口内。
+
+PUT 回执的 `applied` 表示网关状态；另查 `ws_warm_reload.status`：applied 表示已核对 effective 内的 warm_target、sticky_ttl_ms、warm_account_limit；not_running 表示没有运行中的共享内核；unsupported 需使用支持热更新的共享内核；failed 表示无法确认，可能部分生效。重新同步向同一受保护的面板 PUT 提交 {"ws_warm_sync":true}，不重放旧值。套餐保存或应用另查 capacity_stats.ws_warm_status，重试可加 accounts:true，仅更新已注册的本地运行账号。
+
+`sticky_ttl_ms` 由 OpenAI 会话保持时长换算，关闭会话保持时为 0；只有实际请求续期，心跳和预热不续期。
+
+`warm_account_limit` 仅取 `codex.quota.max_sessions`、OpenAI 调度的 `max_primary_sessions`、`account_max_concurrency` 中最小的正数。账号注册或更新时，`AccountEnv.ws_warm_limit` 单独取该账号的有效并发（套餐或单独覆盖）、会话位、主会话位中最小的正数，不含溢出或收尾余量。两级上限均以 0 表示不附加限制，由内核按账号取严，不计每日额度，不替代代理、入口限制或真实请求准入。派生字段均不可直接写入。
 
 证据文件保留设置三家共用，在 `evidence` 下：`refusal_retain_days`（拒绝和认证事件，默认 30，1–365 天）、`snapshot_retain_days`（会话快照，默认 7，1–30 天；发生过拒绝的会话按前一项保留）、`max_total_mb`（总量，默认 10240，64–1048576 MiB）。超过后从最旧的开始删，已固定的不删，下一次清理生效。PUT 只写这三项且只接受范围内的整数，`evidence` 下其他键保持原值。
 

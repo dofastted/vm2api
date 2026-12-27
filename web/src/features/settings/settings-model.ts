@@ -629,6 +629,7 @@ type GeminiSync = {
   code?: string
 }
 export type CapacityStats = {
+  ws_warm_status?: 'applied' | 'failed' | 'unsupported' | 'not_running'
   updated: number
   skipped: number
   failed: number
@@ -638,6 +639,14 @@ export type CapacityStats = {
 /** PUT 的回执。gemini_sync、kernel_persona、telemetry_sync 在 GET 里没有。 */
 export type RoutingReceipt = Obj & {
   applied?: boolean
+  ws_warm_reload?: {
+    status: 'applied' | 'unsupported' | 'not_running' | 'failed'
+    effective?: {
+      warm_target: number
+      sticky_ttl_ms: number
+      warm_account_limit: number
+    }
+  }
   routing_version?: number | null
   gemini_sync?: GeminiSync | null
   kernel_persona?: { updated?: number; skipped?: number } | null
@@ -679,6 +688,61 @@ export function saveOutcome(
     const failed = receipt.telemetry_sync?.failed ?? []
     if (failed.length) {
       notes.push(`${failed.length} 个实例的遥测没有更新：${failed.join('、')}`)
+    }
+    if (
+      scope === 'openai' &&
+      receipt.capacity_stats?.ws_warm_status &&
+      receipt.capacity_stats.ws_warm_status !== 'applied'
+    ) {
+      partial ??= { kind: 'partial', notes }
+      const status = receipt.capacity_stats.ws_warm_status
+      notes.push(
+        status === 'unsupported'
+          ? '请升级共享内核后重新同步账号预热上限。'
+          : status === 'not_running'
+            ? '共享内核未运行，账号预热上限将在注册时读取。'
+            : '账号预热上限未确认，请重新同步。'
+      )
+    }
+    const warm = receipt.ws_warm_reload
+    if (
+      scope === 'openai' &&
+      (warm ||
+        Object.keys(submitted).some(
+          (path) =>
+            path.startsWith('vendors.openai.session.') ||
+            [
+              'codex.ws_limits.warm_target',
+              'codex.upstream_transport',
+              'codex.quota.max_sessions',
+              'vendors.openai.scheduler.websocket_enabled',
+              'vendors.openai.scheduler.max_primary_sessions',
+              'vendors.openai.scheduler.account_max_concurrency',
+            ].includes(path)
+        ))
+    ) {
+      if (warm?.status !== 'applied' || !warm.effective) {
+        partial ??= { kind: 'partial', notes }
+        if (warm?.status === 'unsupported')
+          notes.push(
+            '当前内核不支持热更新。请使用支持此功能的共享内核，再重新同步。'
+          )
+        else if (warm?.status === 'not_running')
+          notes.push('共享内核未运行。下次启动会读取已保存的设置。')
+        else notes.push('未确认共享内核已更新。请检查内核状态后重新同步。')
+      } else if (
+        warm.effective.warm_target === 0 &&
+        receipt.codex &&
+        serverValue(
+          { routing: receipt },
+          scope,
+          'codex.ws_limits.warm_target'
+        ) !== 0
+      ) {
+        notes.push(
+          '当前使用 HTTP，内核预热目标为 0。已保留 WebSocket 预热目标。'
+        )
+      }
     }
     const sync = receipt.gemini_sync
     if (

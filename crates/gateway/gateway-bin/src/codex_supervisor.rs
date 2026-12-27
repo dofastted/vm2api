@@ -549,6 +549,8 @@ pub struct CodexKernelSupervisor {
     // A registered-only routing refresh must not PUT an account after DELETE.
     // Independent removals may still run concurrently.
     limit_refresh: tokio::sync::RwLock<()>,
+    // Adoption and delayed startup tasks may hold stale or projected routing snapshots.
+    routing_file: Option<PathBuf>,
     per_slot: Mutex<HashMap<String, ManagedChild>>,
     /// Slots inside the recovery's start; `true` once that start met a socket it must not replace.
     recovering: Mutex<HashMap<String, bool>>,
@@ -587,6 +589,7 @@ impl CodexKernelSupervisor {
             shared: Mutex::new(SharedDaemonState::default()),
             shared_lock: tokio::sync::Mutex::new(()),
             limit_refresh: tokio::sync::RwLock::new(()),
+            routing_file: None,
             per_slot: Mutex::new(HashMap::new()),
             recovering: Mutex::new(HashMap::new()),
             digest_cache: Mutex::new(HashMap::new()),
@@ -653,6 +656,7 @@ impl CodexKernelSupervisor {
     pub(crate) fn for_gateway(cfg: &crate::config::GatewayConfig) -> Self {
         let mut supervisor = Self::new(cfg.project_root.clone());
         supervisor.shared_run_dir = cfg.codex_run_dir();
+        supervisor.routing_file = Some(cfg.routing_file.clone());
         supervisor
     }
 
@@ -1519,8 +1523,7 @@ impl CodexKernelSupervisor {
 
     /// Ensure the shared ABI 2 `kin-codex-kernel --shared` daemon is up and healthy.
     ///
-    /// The kernel reads `codex.ws_limits` / `codex.ingress_limits` from `routing` only at spawn.
-    /// An already-running daemon is adopted with the limits it started with.
+    /// Adoption refreshes only the three hot WS limits, not other startup settings.
     pub async fn ensure_shared_codex_kernel(
         &self,
         routing: &Value,
@@ -1568,6 +1571,12 @@ impl CodexKernelSupervisor {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty());
                     let sock_key = socket_stat_key(&paths.sock_path).or(Some(pre_stat_key));
+                    if self.shared.lock().child.as_ref().and_then(|c| c.socket_key) != sock_key {
+                        let result = self.sync_warm_settings(routing, Some(&desc)).await;
+                        if result["status"] != "applied" {
+                            warn!(status = ?result["status"], "shared Codex warm settings not confirmed on adoption");
+                        }
+                    }
                     let mut st = self.shared.lock();
                     if st.child.is_none() {
                         self.stats.shared_adopts.fetch_add(1, Ordering::Relaxed);
@@ -1849,10 +1858,16 @@ impl CodexKernelSupervisor {
         // scheduler may admit. The default leaves room for requests outside it, such as a
         // cancelled turn that has given its slot back and still waits for its final usage.
         let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
-        let max_concurrency = limits
-            .max_concurrency()
-            .as_f64()
-            .map_or(0, |n| n as u32)
+        let concurrency = limits.max_concurrency().as_f64().unwrap_or(0.0);
+        let (sessions, primary) = vm2_schedcfg::codex::codex_session_limits(vm, concurrency);
+        // Overflow and cancellation headroom are for requests, not prewarming.
+        let ws_warm_limit = [concurrency, sessions, primary.unwrap_or(0.0)]
+            .into_iter()
+            .map(|n| n as u32)
+            .filter(|&n| n > 0)
+            .min()
+            .unwrap_or(0);
+        let max_concurrency = (concurrency as u32)
             .saturating_add(limits.sticky_overflow())
             .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
 
@@ -1880,6 +1895,7 @@ impl CodexKernelSupervisor {
         spec.insert("proxy_required".into(), json!(proxy_required));
         spec.insert("max_request_bytes".into(), json!(max_request_bytes));
         spec.insert("max_concurrency".into(), json!(max_concurrency));
+        spec.insert("ws_warm_limit".into(), json!(ws_warm_limit));
         Ok(Value::Object(spec))
     }
 
@@ -1928,31 +1944,140 @@ impl CodexKernelSupervisor {
         Some((revision, state, gens))
     }
 
+    /// Called under the panel's persist queue with the complete, merged routing document.
+    /// Never call ensure here: the socket and token must already exist.
+    pub(crate) async fn reload_shared_warm_settings(&self, routing: &Value) -> Value {
+        let _guard = self.shared_lock.lock().await;
+        self.sync_warm_settings(routing, None).await
+    }
+
+    async fn sync_warm_settings(
+        &self,
+        routing: &Value,
+        adopting: Option<&CodexProbeResult>,
+    ) -> Value {
+        if self.mode != CodexKernelMode::Shared {
+            return json!({"status":"unsupported"});
+        }
+        // Read after acquiring shared_lock. A late older task must not undo a newer save.
+        let saved = match &self.routing_file {
+            Some(path) => match tokio::fs::read(path)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            {
+                Some(doc) if doc.is_object() => Some(doc),
+                _ => return json!({"status":"failed"}),
+            },
+            None => None,
+        };
+        let desired = &Value::Object(config::warm_settings(saved.as_ref().unwrap_or(routing)));
+        let paths = self.shared_paths();
+        let sock = &paths.sock_path;
+        let failed = || json!({"status":"failed"});
+        if self.shutting_down.load(Ordering::Acquire) {
+            return failed();
+        }
+        if matches!(sock.try_exists(), Ok(false)) {
+            return json!({"status":"not_running"});
+        }
+        let Some(key) = socket_stat_key(sock) else {
+            return failed();
+        };
+        let Some(token) = read_codex_token_file(&paths.token_path) else {
+            return failed();
+        };
+        let probe;
+        let desc = match adopting {
+            Some(desc) => desc,
+            None => {
+                probe = self
+                    .describe_socket(sock, Some(&token), HEALTH_TIMEOUT_MS)
+                    .await;
+                &probe
+            }
+        };
+        if !desc.ok {
+            return failed();
+        }
+        if !desc.shared_abi2 || !desc.capabilities.iter().any(|c| c == "ws_warm_reload") {
+            return json!({"status":"unsupported"});
+        }
+        // Never forward a kernel response, error string or transport details to the panel.
+        let token = token.as_str();
+        let request = |method, body| async move {
+            let resp = codex_uds_json_request(
+                sock,
+                method,
+                "/internal/v1/ws/warm-settings",
+                Some(token),
+                body,
+                Duration::from_millis(HEALTH_TIMEOUT_MS),
+            )
+            .await;
+            if resp.status != 200 || socket_stat_key(sock) != Some(key) {
+                return None;
+            }
+            let v = resp.json?;
+            let target = v["warm_target"].as_u64()?;
+            let ttl = v["sticky_ttl_ms"].as_u64()?;
+            let limit = v["warm_account_limit"].as_u64()?;
+            (target <= 128 && ttl <= 604_800_000 && limit <= u32::MAX as u64).then(
+                || json!({"warm_target":target,"sticky_ttl_ms":ttl,"warm_account_limit":limit}),
+            )
+        };
+        let Some(mut live) = request(Method::GET, None).await else {
+            return failed();
+        };
+        if &live != desired {
+            if request(Method::PUT, Some(desired)).await.as_ref() != Some(desired) {
+                return failed();
+            }
+            let Some(readback) = request(Method::GET, None).await else {
+                return failed();
+            };
+            live = readback;
+        }
+        let status = if &live == desired {
+            "applied"
+        } else {
+            "failed"
+        };
+        json!({"status":status,"effective":live})
+    }
+
     /// Refresh live ABI 2 registrations on a request-size or capacity change. A save must
     /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
-    pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) {
+    pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) -> &'static str {
         use futures_util::{StreamExt, stream};
 
-        if self.mode != CodexKernelMode::Shared || self.shutting_down.load(Ordering::Acquire) {
-            return;
+        if self.mode != CodexKernelMode::Shared {
+            return "unsupported";
+        }
+        if self.shutting_down.load(Ordering::Acquire) {
+            return "failed";
         }
         let paths = self.shared_paths();
-        if !paths.sock_path.exists() {
-            return;
+        if matches!(paths.sock_path.try_exists(), Ok(false)) {
+            return "not_running";
         }
         let refresh = async {
             let _guard = self.limit_refresh.write().await;
             let token = read_codex_token_file(&paths.token_path);
+            if token.is_none() {
+                return "failed";
+            }
             let Some((_, _, gens)) = self
                 .fetch_shared_registry_snapshot(&paths.sock_path, token.as_deref())
                 .await
             else {
                 warn!("could not read shared Codex registry for request limit reload");
-                return;
+                return "failed";
             };
             if gens.is_empty() {
-                return;
+                return "no_accounts";
             }
+            let failed = &AtomicBool::new(false);
             let records = local_codex_vm_records(&self.project_root, false);
             let gens = &gens;
             let paths = &paths;
@@ -1969,11 +2094,13 @@ impl CodexKernelSupervisor {
                         return;
                     }
                     let Some(next) = generation.checked_add(1) else {
+                        failed.store(true, Ordering::Relaxed);
                         return;
                     };
                     let mut spec = match self.build_shared_account_spec(&vm, routing) {
                         Ok(spec) => spec,
                         Err(code) => {
+                            failed.store(true, Ordering::Relaxed);
                             warn!(vm_id = %id, code, "shared Codex request limit reload failed");
                             return;
                         }
@@ -1992,6 +2119,7 @@ impl CodexKernelSupervisor {
                     )
                     .await;
                     if !reply.ok {
+                        failed.store(true, Ordering::Relaxed);
                         warn!(
                             vm_id = id,
                             status = reply.status,
@@ -2006,13 +2134,18 @@ impl CodexKernelSupervisor {
                     }
                 })
                 .await;
+            if failed.load(Ordering::Relaxed) {
+                "failed"
+            } else {
+                "updated"
+            }
         };
-        if tokio::time::timeout(Duration::from_millis(ADMIN_TIMEOUT_MS), refresh)
+        tokio::time::timeout(Duration::from_millis(ADMIN_TIMEOUT_MS), refresh)
             .await
-            .is_err()
-        {
-            warn!("shared Codex request limit reload timed out");
-        }
+            .unwrap_or_else(|_| {
+                warn!("shared Codex request limit reload timed out");
+                "failed"
+            })
     }
 
     /// Upsert one Codex slot into the shared ABI 2 host daemon (`upsertSharedCodexAccount`).
@@ -3397,7 +3530,18 @@ pub fn spawn_startup_shared_reconcile(
     if std::env::var("KIN_CRS_MOCK").ok().as_deref() == Some("1") {
         return;
     }
-    if supervisor.mode() != CodexKernelMode::Shared || codex_vms.is_empty() {
+    if supervisor.mode() != CodexKernelMode::Shared {
+        return;
+    }
+    if codex_vms.is_empty() {
+        if supervisor.shared_paths().sock_path.exists() {
+            tokio::spawn(async move {
+                let result = supervisor.reload_shared_warm_settings(&routing).await;
+                if result["status"] != "applied" {
+                    warn!(status = ?result["status"], "shared Codex warm settings not confirmed at startup");
+                }
+            });
+        }
         return;
     }
     // Mark incomplete BEFORE spawning so an early SIGHUP arriving while startup reconcile is
