@@ -778,3 +778,354 @@ pub(super) async fn count_tokens_returns_200_locally_even_when_no_accounts_are_a
         assert_eq!(engine.health().active_leases, 0);
     }
 }
+
+pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes()
+ {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                                    br#"{"id":"msg_unexpected","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                                                )))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore {
+        routing_raw: serde_json::json!({
+            "compatibility": { "count_tokens": true }
+        }),
+        ..MockFleetStore::default()
+    };
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_ctx_guard"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+
+    let huge_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": "x".repeat(4_200_000) }]
+        }))
+        .unwrap(),
+    );
+
+    // 1. `/v1/messages` exceeding 1,000,000 tokens is rejected locally with HTTP 400.
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_over_1m"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: huge_body.clone(),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected local 400 rejection for >1M prompt");
+    };
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.headers
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let err_body = String::from_utf8_lossy(&resp.body);
+    assert!(
+        err_body.contains("prompt is too long"),
+        "expected prompt is too long message: {err_body}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "must never hit upstream");
+    assert_eq!(engine.health().active_leases, 0);
+    {
+        let usage_logs = logs.usage.lock().unwrap();
+        assert_eq!(
+            usage_logs.last().and_then(|r| r.final_state.as_deref()),
+            Some("context_length_exceeded")
+        );
+    }
+
+    // 2. `/v1/messages/count_tokens` is exempt from the >1M block and returns HTTP 200 locally.
+    let ct_outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_over_1m_ct"),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: huge_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(ct_resp) = ct_outcome else {
+        panic!("expected immediate local count_tokens 200");
+    };
+    assert_eq!(ct_resp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+pub(super) async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
+ {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let b = req.into_body().collect().await.unwrap().to_bytes();
+                                let idx = hits.fetch_add(1, Ordering::SeqCst);
+                                let body_str = String::from_utf8_lossy(&b);
+                                let (status, resp_bytes) = if idx == 0
+                                    || body_str.contains("\"tool_result\"")
+                                {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        Bytes::from_static(
+                                            br#"{"type":"error","error":{"type":"invalid_request_error","message":"provider stop did not authorize tool continuation"}}"#,
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        StatusCode::OK,
+                                        Bytes::from_static(
+                                            br#"{"id":"msg_fresh_ok","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Fresh turn succeeded"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":4}}"#,
+                                        ),
+                                    )
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(resp_bytes))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_cont_breaker"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("x-session-id", HeaderValue::from_static("sess_cont_loop"));
+
+    let cont_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "tools": [{ "name": "Bash", "input_schema": { "type": "object" } }],
+            "messages": [
+                { "role": "user", "content": "run ls" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_denied_1", "name": "Bash", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_denied_1", "content": "ok" }] }
+            ]
+        }))
+        .unwrap(),
+    );
+
+    // 1. First attempt hits upstream and receives CRAG `"provider stop did not authorize tool continuation"` 400.
+    let first = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cont_1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: hdrs.clone(),
+            raw_body: cont_body.clone(),
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(first_resp) = first else {
+        panic!("expected 400 from first unauthorized continuation");
+    };
+    assert_eq!(first_resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        first_resp
+            .headers
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Client retries the exact same tool_result -> blocked LOCALLY without hitting upstream!
+    let second = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cont_2"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: hdrs.clone(),
+            raw_body: cont_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(second_resp) = second else {
+        panic!("expected local 400 circuit-breaker rejection");
+    };
+    assert_eq!(second_resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        second_resp
+            .headers
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "retry must be blocked locally before reaching upstream"
+    );
+    {
+        let usage_logs = logs.usage.lock().unwrap();
+        assert_eq!(
+            usage_logs.last().and_then(|r| r.final_state.as_deref()),
+            Some("tool_continuation_blocked")
+        );
+    }
+
+    // 3. A fresh normal user turn (no trailing `tool_result`) in the SAME session still succeeds!
+    let fresh_body = Bytes::from_static(
+        br#"{"model":"claude-sonnet-5-5","max_tokens":1024,"messages":[{"role":"user","content":"Never mind, just explain the error."}]}"#,
+    );
+    let fresh = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cont_fresh"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: hdrs,
+            raw_body: fresh_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(fresh_resp) = fresh else {
+        panic!("expected 200 on fresh non-tool user turn");
+    };
+    assert_eq!(fresh_resp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    srv.abort();
+}

@@ -26,6 +26,7 @@ pub use auto_mode_classifier::{
 };
 pub use clone_classifier::{
     blocked_client_for, detect_clone_harness, text_matches_clone_signature,
+    text_matches_third_party_agent_system_header,
 };
 pub use system_classifier::{
     has_foreign_official_system, is_cli_naming_block, is_foreign_official_system_block,

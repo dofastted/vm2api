@@ -8,13 +8,13 @@ use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
     ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
     CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
-    FlatBlock, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry, GeminiTurnLogAction,
-    HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant, MAX_UPSTREAM_JSON_BYTES,
-    NormalizedFlatRequest, ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig,
-    ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog, SlotContext, SseCollectionDeadline,
-    SseEventData, StatusCode, TargetChannel, ToolContinuationRecord, UnifiedRawStream,
-    UnifiedRequestContext, UnifiedUsageLogMeta, Value, WireProtocol,
-    advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
+    MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
+    PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
+    SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
+    ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_id_map,
     build_client_response_renderer, collect_response_custom_call_ids,
     collect_response_namespaced_tools, finalize_gemini_tool_continuation,
@@ -22,7 +22,7 @@ use super::{
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
     observe_sse_billing_frame, record_session_last_message_id, response_history_directives,
-    session_id_for_log,
+    session_id_for_log, stop_reason_denies_tool_continuation, tool_continuation_session_scope,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -338,6 +338,37 @@ impl FailoverRunner {
                 );
             }
         }
+        // Proactively record any `tool_use` IDs emitted under a stop reason that does not
+        // authorize tool continuation (e.g. `refusal`, `end_turn`, `max_tokens`).
+        let native_stop_str = flat_stop_reason_to_log(&native.stop_reason);
+        if stop_reason_denies_tool_continuation(
+            native_stop_str.as_deref(),
+            matches!(native.stop_reason, FlatStopReason::Refusal),
+        ) && native.body_bytes.windows(10).any(|w| w == b"\"tool_use\"")
+            && let Ok(val) = serde_json::from_slice::<Value>(&native.body_bytes)
+            && let Some(content) = val.get("content").and_then(Value::as_array)
+        {
+            let ids: Vec<&str> = content
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|b| b.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ids.is_empty() {
+                let cont_scope = tool_continuation_session_scope(
+                    ctx.api_key.id.as_str(),
+                    effective_pre_session_id.as_deref(),
+                    facts.session_key.as_deref(),
+                );
+                self.non_resumable_tool_continuations()
+                    .record_non_resumable_tool_ids(
+                        ctx.api_key.id.as_str(),
+                        cont_scope.as_deref(),
+                        ids,
+                    );
+            }
+        }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
         // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
         let _ = (
@@ -567,6 +598,45 @@ impl FailoverRunner {
                 response_metadata,
                 shared_flat.passthrough.previous_response_id.is_none(),
             );
+        }
+
+        // Proactively record Claude `tool_use` IDs emitted under a non-resumable stop reason.
+        if matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        ) {
+            let decoded_stop_str = flat_stop_reason_to_log(&collected.stop_reason);
+            if stop_reason_denies_tool_continuation(
+                decoded_stop_str.as_deref(),
+                matches!(collected.stop_reason, FlatStopReason::Refusal),
+            ) {
+                let ids: Vec<&str> = collected
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        FlatBlock::ToolCall { call_id, .. } => {
+                            let trimmed = call_id.trim();
+                            (!trimmed.is_empty()).then_some(trimmed)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    let cont_scope = tool_continuation_session_scope(
+                        ctx.api_key.id.as_str(),
+                        effective_pre_session_id.as_deref(),
+                        facts.session_key.as_deref(),
+                    );
+                    self.non_resumable_tool_continuations()
+                        .record_non_resumable_tool_ids(
+                            ctx.api_key.id.as_str(),
+                            cont_scope.as_deref(),
+                            ids,
+                        );
+                }
+            }
         }
 
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or

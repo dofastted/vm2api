@@ -222,6 +222,11 @@ pub(super) fn advisor_decode_records_owner_and_rejected_beta_strips_history_pair
     req.items.push(FlatItem::user_text(4, "last"));
     let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
     adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "claude-opus-4-6"
+    }));
     req.tools.push(adv);
     req.after_parse();
     let draft = AttemptDraft::from_shared(Arc::new(req));
