@@ -818,10 +818,11 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
 // ------------------------------------------------------------------------------ outbound profile
 
 /// P7's `RoutingView` = `buildOutboundProfile(ctx.routingConfig)` backed by `gateway-proto`'s
-/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency).
+/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency), plus cached client release views.
 pub struct OutboundProfile {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
 }
 
 const SAMPLE_MODEL: &str = "claude-opus-5-5";
@@ -831,6 +832,7 @@ fn is_legacy_haiku(model: &str) -> bool {
     lower.contains("haiku-3") || lower.contains("3-5-haiku") || lower.contains("3-haiku")
 }
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::RoutingView for OutboundProfile {
     fn outbound_profile(&self) -> Value {
         let routing = (self.routing)();
@@ -863,6 +865,37 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
             "anthropic_beta": betas,
             "beta_sample_model": SAMPLE_MODEL,
         })
+    }
+
+    async fn client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => tracker.panel_payload(&routing),
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
+    }
+
+    async fn refresh_client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => {
+                let snap = tracker.refresh().await;
+                gateway_risk::client_release_guard::build_client_releases_payload(
+                    Some(&snap),
+                    &routing,
+                    vm2_jscompat::time::now_millis() as i64,
+                )
+            }
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
     }
 }
 

@@ -2255,6 +2255,10 @@ pub fn persona(body: &Value) -> Vec<String> {
             }
         }
     }
+    let cvg = c.get("client_version_gate");
+    if !is_nullish(cvg) {
+        p.extend(vm2_admission::validate_client_version_gate_config(cvg));
+    }
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");

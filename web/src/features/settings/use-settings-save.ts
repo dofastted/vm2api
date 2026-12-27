@@ -9,6 +9,7 @@ import {
   GEMINI_CONFIG_KEY,
   GOOGLE_AI_PLAN_STATUS_KEY,
   backupConfigQueryOptions,
+  clientReleasesQueryOptions,
   geminiDaemonStatusQueryOptions,
   healthProbeQueryOptions,
   notifyQueryOptions,
@@ -143,7 +144,12 @@ export function useSettingsSave({
       routingQueryOptions().queryKey,
       dashboardQueryOptions().queryKey,
     ]
-    if (has('compatibility.')) keys.push(outboundProfileQueryOptions().queryKey)
+    if (has('compatibility.')) {
+      keys.push(
+        outboundProfileQueryOptions().queryKey,
+        clientReleasesQueryOptions().queryKey
+      )
+    }
     if (has('notify.')) keys.push(notifyQueryOptions().queryKey)
     if (has('health_probe.')) keys.push(healthProbeQueryOptions().queryKey)
     if (has('gemini.') || has('vendors.google.')) {

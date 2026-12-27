@@ -1114,6 +1114,7 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     for client in &vm2_admission::blocked::BLOCKABLE_CLIENTS {
         compat["blocked_clients"][client.id] = json!(admission.blocked_clients.contains(&client));
     }
+    compat["client_version_gate"] = vm2_admission::client_version_gate_from_routing(Some(routing));
 }
 
 pub fn min_max_tokens(raw: Option<&Value>) -> Value {

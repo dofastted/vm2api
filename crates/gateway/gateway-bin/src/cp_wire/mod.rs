@@ -56,6 +56,7 @@
 
 pub mod boot;
 pub mod catalog;
+pub mod client_releases;
 pub mod console;
 pub mod diagnose;
 pub mod egress;

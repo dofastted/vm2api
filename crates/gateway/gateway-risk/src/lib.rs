@@ -23,6 +23,7 @@ pub use rules::*;
 pub use text_prepare::*;
 pub use traffic_guard::*;
 pub use vm2_admission::classify::ClientClass;
+pub use vm2_admission::client_release_guard;
 pub use vm2_engine::*;
 
 #[cfg(test)]

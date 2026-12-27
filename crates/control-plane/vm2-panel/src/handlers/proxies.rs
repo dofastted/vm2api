@@ -46,6 +46,16 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/outbound-profile",
             get(outbound_profile),
         ),
+        (
+            Method::Get,
+            "/api/panel/client-releases",
+            get(client_releases),
+        ),
+        (
+            Method::Post,
+            "/api/panel/client-releases/refresh",
+            post(refresh_client_releases),
+        ),
         (Method::Get, "/api/panel/proxies", get(list)),
         (Method::Post, "/api/panel/proxies/local", post(ensure_local)),
         (Method::Post, "/api/panel/proxies/import", post(import)),
@@ -619,6 +629,25 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
     json(
         StatusCode::OK,
         &ok(json!({ "profile": deps.routing.outbound_profile() })),
+    )
+}
+
+/// `GET /api/panel/client-releases` — cached official Claude CLI & Desktop latest releases + gate config.
+async fn client_releases(State(state): State<PanelState>) -> Response {
+    let Some(deps) = deps_or_500(&state) else {
+        return crate::p7::missing();
+    };
+    json(StatusCode::OK, &ok(deps.routing.client_releases().await))
+}
+
+/// `POST /api/panel/client-releases/refresh` — trigger an immediate upstream release check.
+async fn refresh_client_releases(State(state): State<PanelState>) -> Response {
+    let Some(deps) = deps_or_500(&state) else {
+        return crate::p7::missing();
+    };
+    json(
+        StatusCode::OK,
+        &ok(deps.routing.refresh_client_releases().await),
     )
 }
 

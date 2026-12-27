@@ -48,6 +48,7 @@ export type SlotId =
   | 'usage-accounts'
   | 'quota-accounts'
   | 'outbound-profile'
+  | 'client-releases'
   | 'telemetry-instances'
   | 'forward-accounts'
   | 'forward-endpoints'
@@ -1038,6 +1039,15 @@ function redaction(v: VendorId): SettingPage {
 /* ---------- 接入 ---------- */
 
 const c = (key: string) => `compatibility.${key}`
+const vg = (key: string) => `compatibility.client_version_gate.${key}`
+
+function semverProblem(text: string): string | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  return /^v?\d+\.\d+\.\d+(?:[-+][^\s]*)?$/i.test(trimmed)
+    ? null
+    : '请输入合法语义版本号（例如 2.1.357）'
+}
 
 const ACCESS_ANTHROPIC: SettingPage = {
   id: 'access',
@@ -1071,6 +1081,102 @@ const ACCESS_ANTHROPIC: SettingPage = {
       S('拦截 OpenClaw', c('blocked_clients.openclaw')),
       S('拦截 T3 Code', c('blocked_clients.t3_code')),
       S('开放 token 计数接口', c('count_tokens')),
+    ]),
+    G('客户端版本门禁', [
+      X('官方最新 Release 状态', '@client_releases', 'client-releases', {
+        action: '查看',
+      }),
+      S('启用客户端最新 Release 检测', vg('enabled'), {
+        hint: '开启后按官方最新 release 检查 Claude CLI / Claude Desktop 版本，不依赖「只允许 Claude Code」。',
+      }),
+      C(
+        '执行模式',
+        vg('mode'),
+        [
+          ['shadow', 'Shadow 观测'],
+          ['enforce', '强制拒答 (403)'],
+        ],
+        {
+          needs: vg('enabled'),
+          hint: '建议先开 Shadow 观测确认最新版本号拉取与命中范围，再切换强制拒答（403）。',
+        }
+      ),
+      N('新版本发布宽限期', vg('grace_minutes'), '分钟', 0, 1440, {
+        needs: vg('enabled'),
+        hint: '官方刚发新版时，宽限期内继续放行上一版本；设为 0 则立刻要求最新版。',
+      }),
+      S('检测 Claude CLI 家族', vg('claude_cli.enabled'), {
+        needs: vg('enabled'),
+        hint: '覆盖独立 CLI 及 IDE/外挂内嵌 CLI，并交叉校验账单头版本号以防改 UA 绕过。',
+      }),
+      N(
+        'IDE/外挂内嵌 CLI 允许落后 Patch 数',
+        vg('claude_cli.max_embedded_patch_lag'),
+        'patch',
+        0,
+        500,
+        {
+          needs: vg('claude_cli.enabled'),
+          hint: '适用于 claude-vscode、t3-code、orca、sdk 等内嵌客户端（设为 0 则与独立 CLI 一样严格最新）。',
+        }
+      ),
+      T('Claude CLI 兜底/最低版本', vg('claude_cli.min_version'), {
+        needs: vg('claude_cli.enabled'),
+        placeholder: '例如 2.1.357',
+        check: semverProblem,
+        hint: '上游拉取失败时的静态兜底语义版本号；留空则拉取失败时 fail-open 放行。',
+      }),
+      S('检测 Claude Desktop', vg('claude_desktop.enabled'), {
+        needs: vg('enabled'),
+        hint: '带版本号或 Electron UA 的请求校验 Desktop 最新版；无头 claude-desktop-3p / local-agent 按下方内嵌 CLI 策略校验。',
+      }),
+      C(
+        '无头 Desktop 内嵌 CLI 策略',
+        vg('claude_desktop.embedded_cli_policy'),
+        [
+          ['lag', '允许落后 N 个 patch'],
+          ['latest', '严格等于最新 CLI'],
+          ['min_version', '手动最低版本'],
+          ['off', '跳过无头 Desktop'],
+        ],
+        {
+          needs: vg('claude_desktop.enabled'),
+          hint: '无头 Claude Desktop 推理请求只携带内嵌 claude-cli 版本且常滞后独立 CLI 若干小版本。',
+        }
+      ),
+      N(
+        '无头 Desktop 允许落后 CLI Patch 数',
+        vg('claude_desktop.max_cli_patch_lag'),
+        'patch',
+        0,
+        500,
+        {
+          needs: vg('claude_desktop.enabled'),
+          hint: '仅在「允许落后 N 个 patch」策略下生效。',
+        }
+      ),
+      T(
+        '无头 Desktop 最低内嵌 CLI 版本',
+        vg('claude_desktop.min_embedded_cli'),
+        {
+          needs: vg('claude_desktop.enabled'),
+          placeholder: '例如 2.1.355',
+          check: semverProblem,
+          hint: '仅在「手动最低版本」策略下生效。',
+        }
+      ),
+      S(
+        'Desktop 登录连接探针同时校验版本',
+        vg('claude_desktop.gate_connection_probe'),
+        {
+          needs: vg('claude_desktop.enabled'),
+          hint: '开启后，版本过旧的 Claude Desktop 连接探针也会直接 403 提示升级。',
+        }
+      ),
+      S('拒绝无法识别版本号的客户端', vg('reject_unknown_version'), {
+        needs: vg('enabled'),
+        hint: '默认关闭：仅拦截识别为 Claude CLI / Desktop 的过旧请求；开启后未带版本号的第三方客户端也会被拒答。',
+      }),
     ]),
     G('请求', [
       S('保留 Claude Code 自带提示词', c('official_cc_passthrough')),
