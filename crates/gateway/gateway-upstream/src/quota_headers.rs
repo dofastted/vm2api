@@ -1499,10 +1499,10 @@ pub(crate) fn is_plan_limit_text(text_lower: &str) -> bool {
         || is_codex_usage_limit_text(text_lower)
 }
 
-/// Codex also stamps `usage_limit_reached` on capacity rejections, so its usage-limit signal
-/// does not veto explicit capacity wording.
+/// Codex also stamps the `usage_limit_reached` code on capacity rejections, so that code alone
+/// does not veto explicit capacity wording. Usage-limit wording still does.
 pub(crate) fn is_single_model_capacity_body(text_lower: &str) -> bool {
-    (is_codex_usage_limit_text(text_lower) || !is_plan_limit_text(text_lower))
+    !is_plan_limit_text(&text_lower.replace("usage_limit_reached", ""))
         && scheduler_core::health::is_single_model_capacity_rate_limit_text(text_lower)
 }
 
@@ -4497,6 +4497,13 @@ mod tests {
         }
         // Stream errors reach model scoping through this predicate.
         assert!(is_single_model_capacity_body(&body.to_ascii_lowercase()));
+        // Only the structured code is ignored; usage-limit wording still means the account.
+        for genuine in [
+            "usage_limit_reached: you've hit your weekly limit; codex is at capacity",
+            "the usage limit has been reached; codex is at capacity",
+        ] {
+            assert!(!is_single_model_capacity_body(genuine), "{genuine}");
+        }
     }
 
     #[test]
