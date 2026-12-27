@@ -1538,7 +1538,7 @@ pub fn derive_recommended_action(
     }
     if matches!(
         reason_lower.as_str(),
-        "gemini_proxy_unavailable" | "location_unsupported"
+        "gemini_proxy_unavailable" | "location_unsupported" | "unsupported_region"
     ) || status_lower == "location_unsupported"
     {
         return "rebind_proxy";

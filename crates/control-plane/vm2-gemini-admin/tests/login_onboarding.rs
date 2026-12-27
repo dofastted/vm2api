@@ -1850,6 +1850,99 @@ async fn background_skips_quarantined_disabled_and_unschedulable_envs() {
     }
 }
 
+/// Google can lift a pending verification or an unsupported region, client or tier, so these
+/// accounts are tested again when due. A ban or a stopped slot is not.
+#[tokio::test]
+async fn retested_rejections_are_probed_when_due_but_bans_and_stopped_slots_are_not() {
+    use credential_health::{
+        Channel, HealthState, Source,
+        adapters::{Origin, gemini},
+        apply, verdict,
+    };
+    use vm2_gemini_admin::background::{Background, PanelProbeBackend};
+    use vm2_gemini_admin::usage_probe::ProbeBackend;
+
+    const HOUR: i64 = 3_600_000;
+    for (reason, stopped, tested) in [
+        ("VALIDATION_REQUIRED", false, true),
+        ("UNSUPPORTED_REGION", false, true),
+        ("UNSUPPORTED_CLIENT", false, true),
+        ("gemini_account_ineligible", false, true),
+        ("TOS_VIOLATION", false, false),
+        ("VALIDATION_REQUIRED", true, false),
+    ] {
+        let mut env = base_env("authorized");
+        env["models_discovered"] = json!(true);
+        env["models"] = json!(["gemini-3-flash"]);
+        env["credential_generation"] = json!("old");
+        let host = FakeHost::new(env.clone());
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched.clone();
+        if stopped {
+            let _ = deps.prefs.patch(
+                ENV,
+                &serde_json::Map::from_iter([("schedulable".to_owned(), json!(false))]),
+            );
+        }
+        let bg = Background {
+            panel: Arc::new(GeminiPanel::new(deps)),
+        };
+        // The health a model test that failed `ago` milliseconds back leaves behind.
+        let failed = |ago: i64| {
+            let at = (bg.panel.now() - ago) as u64;
+            let origin = Origin {
+                channel: Channel::GeminiHost,
+                source: Source::ModelTest,
+                observed_at_ms: at,
+            };
+            let raw =
+                json!({"http_status": 403, "upstream_reason": reason, "model": "gemini-3-flash"});
+            let observation = gemini::observe(origin, &serde_json::from_value(raw).unwrap());
+            let state = apply(HealthState::new(Channel::GeminiHost), observation, at).state;
+            json!(verdict(&state, at).gemini.unwrap())
+        };
+
+        *sched.health.lock() = failed(HOUR - 60_000);
+        bg.check_models().await.unwrap();
+        assert!(sched.results.lock().is_empty(), "{reason} before the hour");
+
+        *sched.health.lock() = failed(HOUR);
+        bg.check_models().await.unwrap();
+        assert_eq!(
+            sched.results.lock().len(),
+            usize::from(tested),
+            "{reason} stopped={stopped} due"
+        );
+        assert_eq!(*sched.passed.lock(), tested, "{reason} stopped={stopped}");
+
+        // A new credential is tested at once.
+        *sched.passed.lock() = false;
+        sched.results.lock().clear();
+        *sched.health.lock() = failed(0);
+        let mut after = env.clone();
+        after["token_refreshed"] = json!(true);
+        after["credential_generation"] = json!("new");
+        *host.refreshed.lock() = Some(after);
+        PanelProbeBackend { bg }
+            .probe_one(&env, 30_000, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            sched.results.lock().len(),
+            usize::from(tested),
+            "{reason} stopped={stopped} new credential"
+        );
+    }
+}
+
 #[tokio::test]
 async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
     use vm2_gemini_admin::background::Background;

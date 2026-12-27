@@ -662,6 +662,11 @@ impl RemediationRepo {
                  LEFT JOIN settings m ON m.key = $2::text || 'gemini_env:' || h.node_id
                  WHERE h.node_type = 'gemini_env'
                    AND h.code = ANY($1)
+                   -- Host accounts in these states are tested again every hour. Such a row can
+                   -- only be left over from an earlier build.
+                   AND NOT (h.channel = 'gemini_host'
+                            AND h.code IN ('verify_account', 'location_unsupported',
+                                           'client_unsupported', 'account_ineligible'))
                    AND h.observed_at_ms > COALESCE(m.value::bigint, 0)
                  ORDER BY h.node_id,
                           CASE WHEN h.code IN ('account_banned', 'credential_revoked') THEN 0 ELSE 1 END,

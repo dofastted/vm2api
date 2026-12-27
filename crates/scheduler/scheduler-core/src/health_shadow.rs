@@ -1858,14 +1858,7 @@ mod tests {
             }
         }
 
-        // Deterministic A/B business failure on GeminiHost IS accepted; generic 500 is not.
-        let req_500 = HealthObserveRequest {
-            node_key: "gemini_env:g1".into(),
-            source: "inference".into(),
-            http_status: Some(500),
-            ..Default::default()
-        };
-        assert_eq!(engine.observe_health(req_500).accepted, 0);
+        // A business failure is not a model-test observation.
         let req = HealthObserveRequest {
             node_key: "gemini_env:g1".into(),
             source: "inference".into(),
@@ -1873,7 +1866,7 @@ mod tests {
             upstream_reason: Some("VALIDATION_REQUIRED".into()),
             ..Default::default()
         };
-        assert_eq!(engine.observe_health(req).accepted, 1);
+        assert_eq!(engine.observe_health(req).accepted, 0);
 
         // 4. Claude Fable 7d_oi 429 records scoped capacity cooldown
         let cl_acq = engine.acquire(acq_req("cl-fable")).await.unwrap();
@@ -2113,7 +2106,7 @@ mod tests {
         assert!(!node.schedulable);
         assert_eq!(
             node.unschedulable_reason.as_deref(),
-            Some("verification_required")
+            Some("VALIDATION_REQUIRED")
         );
 
         let mut acq = acq_req("verify-lock");
@@ -2157,7 +2150,7 @@ mod tests {
         assert!(!node2.schedulable);
         assert_eq!(
             node2.unschedulable_reason.as_deref(),
-            Some("verification_required")
+            Some("VALIDATION_REQUIRED")
         );
         assert!(engine2.acquire(acq).await.is_err());
     }

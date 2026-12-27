@@ -2225,13 +2225,13 @@ pub(super) async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_
     }
     clock.advance_ms(100);
 
-    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine via Reauth/Verify/Ban)
+    // Trip Gemini FleetBreaker (> 5 distinct nodes entering quarantine via Reauth/Ban)
     for id in ["n1", "n2", "n3", "n4", "n5", "n6"] {
         let resp = eng.observe_health(HealthObserveRequest {
             node_key: format!("gemini_env:{id}").into(),
             source: "model_test".into(),
             http_status: Some(403),
-            upstream_reason: Some("VALIDATION_REQUIRED".into()),
+            upstream_reason: Some("oauth_reauth_required".into()),
             raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
             ..Default::default()
         });
@@ -2702,7 +2702,7 @@ pub(super) async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_
             node_key: format!("gemini_env:{id}").into(),
             source: "model_test".into(),
             http_status: Some(403),
-            upstream_reason: Some("VALIDATION_REQUIRED".into()),
+            upstream_reason: Some("oauth_reauth_required".into()),
             raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
             ..Default::default()
         });

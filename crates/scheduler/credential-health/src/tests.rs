@@ -962,24 +962,13 @@ fn gemini_scoped_limit_and_verification_retain_upstream_facts() {
         4,
         json!({"http_status":403,"upstream_reason":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/check"}),
     );
-    let v_verify = verdict(&state, 4);
     assert_eq!(
-        v_verify.credential,
-        CredentialState::NeedsUserAction {
-            action: UserAction::VerifyAccount
-        }
-    );
-    assert!(v_verify.quarantined);
-    assert_eq!(
-        v_verify.findings[0].action_url.as_deref(),
+        verdict(&state, 4).findings[0].action_url.as_deref(),
         Some("https://accounts.google.com/check")
     );
-    let gh = verdict(&state, 457).gemini.unwrap();
-    assert_eq!(gh.status, "verification_required");
-    assert_eq!(gh.next_probe_at_ms, None);
     assert_eq!(
-        gh.action_url.as_deref(),
-        Some("https://accounts.google.com/check")
+        verdict(&state, 457).gemini.unwrap().next_probe_at_ms,
+        Some(3_600_004)
     );
     let state = test(state, 5, json!({"http_status":200}));
     assert!(matches!(
@@ -1130,51 +1119,61 @@ fn gemini_host_classifies_ab_errors_on_model_test_and_inference_and_persists() {
         );
     }
 
-    // 3. B-class: VALIDATION_REQUIRED, UNSUPPORTED_REGION, gemini_account_ineligible
-    let cases = [
+    // 3. Google can lift these without a new login: a failed model test is repeated an hour
+    //    later, a business request changes nothing, and nothing quarantines the account.
+    for (raw, reason, code) in [
         (
-            json!({"http_status": 403, "upstream_reason": "VALIDATION_REQUIRED", "validation_url": "https://accounts.google.com/v"}),
-            UserAction::VerifyAccount,
+            json!({"http_status": 403, "error_code": "permission_denied", "upstream_reason": "VALIDATION_REQUIRED"}),
+            "VALIDATION_REQUIRED",
             VerifyAccount,
-            "verification_required",
         ),
         (
             json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_REGION"}),
-            UserAction::ChangeLocation,
+            "UNSUPPORTED_REGION",
             LocationUnsupported,
-            "location_unsupported",
+        ),
+        (
+            json!({"http_status": 403, "upstream_reason": "UNSUPPORTED_CLIENT"}),
+            "UNSUPPORTED_CLIENT",
+            ClientUnsupported,
         ),
         (
             json!({"http_status": 403, "error_code": "gemini_account_ineligible"}),
-            UserAction::CheckEligibility,
+            "gemini_account_ineligible",
             AccountIneligible,
-            "account_ineligible",
         ),
-    ];
-    for (raw, expected_action, expected_code, expected_status) in cases {
-        for source in [Source::ModelTest, Source::Inference] {
-            let st = run(valid.clone(), source, 2_000, raw.clone());
-            let v = verdict(&st, 2_000);
-            assert_eq!(
-                v.credential,
-                CredentialState::NeedsUserAction {
-                    action: expected_action
-                }
-            );
-            assert!(v.quarantined);
-            let gh = v.gemini.unwrap();
-            assert_eq!(gh.status, expected_status);
-            assert_eq!(gh.next_probe_at_ms, None);
-            let slots = export_long_lived_slots(&st, 2_000);
-            assert!(slots.iter().any(|s| s.code == expected_code));
-            let restored = hydrate_from_persisted(channel, &slots, 3_000);
-            assert_eq!(
-                verdict(&restored, 3_000).credential,
-                CredentialState::NeedsUserAction {
-                    action: expected_action
-                }
-            );
+    ] {
+        // More failures than the 403 strike limit.
+        let mut st = valid.clone();
+        for at in 2_000..2_004 {
+            st = run(st, Source::Inference, at, raw.clone());
         }
+        assert_eq!(st, valid, "{reason}");
+
+        for at in 2_000..2_004 {
+            st = run(st, Source::ModelTest, at, raw.clone());
+        }
+        let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&st, 2_003), 3_000);
+        for st in [st, restored] {
+            let v = verdict(&st, 3_000);
+            assert!(!v.quarantined, "{reason}");
+            assert_eq!(v.credential, CredentialState::Valid, "{reason}");
+            assert_eq!(v.schedulability, Schedulability::Blocked, "{reason}");
+            let gh = v.gemini.unwrap();
+            assert_eq!(gh.status, "restricted");
+            assert_eq!(gh.reason.as_deref(), Some(reason));
+            assert_eq!(gh.next_probe_at_ms, Some(2_003 + 3_600_000), "{reason}");
+            let ok = run(st, Source::ModelTest, 9_000, json!({"http_status": 200}));
+            assert_eq!(verdict(&ok, 9_000).gemini.unwrap().status, "available");
+        }
+
+        // A quarantine an earlier build saved is dropped: the account is tested again.
+        let mut old = export_long_lived_slots(&valid, 1_000);
+        old[0].code = code;
+        let g = verdict(&hydrate_from_persisted(channel, &old, 3_000), 3_000)
+            .gemini
+            .unwrap();
+        assert_eq!((g.status, g.next_probe_at_ms), ("initializing", None));
     }
 }
 
@@ -1439,7 +1438,7 @@ fn gemini_host_manual_unban_and_clear_recoverable_unquarantine() {
 }
 
 #[test]
-fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strikes() {
+fn gemini_host_accepts_ban_suspected_and_model_test_403_strikes() {
     let channel = Channel::GeminiHost;
     let valid = apply(
         HealthState::new(channel),
@@ -1483,29 +1482,27 @@ fn gemini_host_accepts_ban_suspected_client_unsupported_and_model_test_403_strik
     assert_eq!(g_susp.status, "ban_suspected");
     assert_eq!(g_susp.next_probe_at_ms, Some(until_ms));
 
-    // 2. ClientUnsupported accepted on GeminiHost Inference
-    let client_unsup = apply(
-        valid.clone(),
+    // 2. A recovery test Google rejects for a pending verification waits an hour, not one tick.
+    let verify = apply(
+        suspected,
         gemini::observe(
             Origin {
                 channel,
-                source: Source::Inference,
-                observed_at_ms: 1_000,
+                source: Source::ModelTest,
+                observed_at_ms: until_ms,
             },
             &serde_json::from_value(json!({
                 "http_status": 403,
-                "upstream_reason": "UNSUPPORTED_CLIENT"
+                "upstream_reason": "VALIDATION_REQUIRED"
             }))
             .unwrap(),
         ),
-        1_000,
+        until_ms,
     )
     .state;
     assert_eq!(
-        verdict(&client_unsup, 1_000).credential,
-        CredentialState::NeedsUserAction {
-            action: UserAction::ChangeClient
-        }
+        verdict(&verify, until_ms).gemini.unwrap().next_probe_at_ms,
+        Some(until_ms + 3_600_000)
     );
 
     // 3. ModelTest non-edge 403 accumulates 3 strikes -> Reauth (not Overloaded on strike 1)

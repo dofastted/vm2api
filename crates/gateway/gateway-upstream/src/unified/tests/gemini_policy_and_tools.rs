@@ -5811,7 +5811,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
             None,
         );
     };
-    let check_not_banned = || {
+    let check = || {
         let view = engine
             .live_snapshot()
             .nodes
@@ -5825,28 +5825,17 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
                 .unavailable_reasons
                 .contains(&UnavailableReason::BanSuspected)
         );
-        view
+        assert!(view.schedulable);
+        assert_eq!(view.unschedulable_reason, None);
+        assert!(engine.gemini_recheck_model(&terms_key).is_some());
     };
     reject(first, &sse);
-    // At the exact same ms as the authoritative `model_test` 200, inference cannot supersede
-    // `ModelTest` on equal timestamp, so it queues a recheck without marking a ban.
-    let first_view = check_not_banned();
-    assert!(first_view.schedulable, "{first_view:?}");
-    assert_eq!(first_view.unschedulable_reason, None);
-    assert!(engine.gemini_recheck_model(&terms_key).is_some());
-    // Once the clock advances past the prior `model_test` timestamp, deterministic
-    // `ClientUnsupported` on GeminiHost inference immediately quarantines the account as
-    // `client_unsupported` without a permanent ban or `ban_suspected`.
+    check();
+    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
-    let second_view = check_not_banned();
-    assert!(!second_view.schedulable, "{second_view:?}");
-    assert_eq!(
-        second_view.unschedulable_reason.as_deref(),
-        Some("client_unsupported")
-    );
-    assert!(engine.gemini_recheck_model(&terms_key).is_none());
-    assert!(!engine.is_node_effectively_schedulable(&terms_key));
+    check();
+    assert!(engine.is_node_effectively_schedulable(&terms_key));
 }
 
 #[test]

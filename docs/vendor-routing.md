@@ -125,7 +125,7 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 
 |路径|打开后的行为|读取方|
 |---|---|---|
-|failover.account_auto_stop|每 30 秒检查一次账号健康记录，把已封号、凭据吊销、需验证或需重新登录的 Claude、Codex、Google 账号停用，并写处置记录和通知。所属厂牌的 `credential_health` 不是 `enforce`，或该厂牌批量熔断时，本轮跳过。手动启用、解封或重新导入凭据后，只有之后的新记录才会再次停用。关闭时不停用、不写处置记录|gateway-bin 账号处置任务|
+|failover.account_auto_stop|每 30 秒检查一次账号健康记录，把已封号、凭据吊销、需验证或需重新登录的 Claude、Codex、Google 账号停用，并写处置记录和通知。跑在 Google 宿主上的账号除外：需验证、地区不支持、客户端不支持、资格不符时不停用，每小时自动复测。所属厂牌的 `credential_health` 不是 `enforce`，或该厂牌批量熔断时，本轮跳过。手动启用、解封或重新导入凭据后，只有之后的新记录才会再次停用。关闭时不停用、不写处置记录|gateway-bin 账号处置任务|
 |failover.refusal_account_cooldown|同一账号 10 分钟内收到 2 次内容拒答，整个账号冷却 20 分钟，1 小时内再犯冷却 30 分钟|gateway-upstream unified|
 |concurrency.small_pool_key_cap|Key 绑定的 Claude 池可用账号少于 4 个，或在途请求达到可用账号数的 3 倍时，把该 Key 的并发压到可用账号数的 3 倍。没绑池的 Key 不受影响|gateway-bin Key 并发检查|
 |health_probe.anthropic.block.enabled、health_probe.openai.block.enabled、health_probe.google.block.enabled|按厂牌拦截探测请求，直接返回 403，不占用账号：`1+1=` 这类算术探测，以及 `max_tokens` 不超过 8 的单轮短请求。Claude Desktop 的连接测试不受影响，仍在本地返回 200|gateway-upstream unified|

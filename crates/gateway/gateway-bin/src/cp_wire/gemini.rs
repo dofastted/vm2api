@@ -2434,11 +2434,20 @@ mod tests {
              SELECT t, n, 'credential', c, k, 'inference', {}, ''
              FROM (VALUES ('claude_vm', 'reused', 'test', 'account_banned'),
                           ('claude_vm', 'c2', 'test', 'account_banned'),
-                          ('claude_vm', 'c3', 'test', 'account_banned')) x(t, n, c, k)",
+                          ('claude_vm', 'c3', 'test', 'account_banned'),
+                          ('gemini_env', 'g-old', 'gemini_host', 'client_unsupported')) x(t, n, c, k)",
             now - 60_000
         ))
         .await
         .expect("old slot evidence");
+        // An earlier build could save `g-old`; that state is retested hourly, never stopped.
+        let google = store
+            .remediation()
+            .list_gemini_terminal_candidates()
+            .await
+            .expect("google candidates");
+        assert_eq!(google.len(), 1);
+        assert_eq!(google[0].node_id, "g1");
 
         // (Claude, Codex, Gemini) still enabled.
         let enabled = || {

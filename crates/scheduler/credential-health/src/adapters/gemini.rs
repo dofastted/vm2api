@@ -62,28 +62,31 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
     {
         return origin.observation(vec![Signal::account(PathRestored)]);
     }
-    let host_action_url = |code: ReasonCode| match code {
-        VerifyAccount => super::sanitize_google_validation_url(raw.validation_url.as_deref()),
-        AccountBanned | AccountIneligible | LocationUnsupported => {
-            super::sanitize_google_appeal_url(
-                raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
-            )
-        }
-        _ => None,
+    let appeal_url = || {
+        super::sanitize_google_appeal_url(
+            raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
+        )
     };
-    let deterministic_ab = || {
-        [
-            raw.upstream_reason.as_deref(),
-            http.error_code.as_deref(),
-            raw.eligibility.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        // During model_test, `gemini_auth_failed` labels any 401 (including an expired access token);
-        // definitive OAuth reauth is handled by `revoked_cause` above.
-        .filter(|&code| !(origin.source == Source::ModelTest && code == "gemini_auth_failed"))
-        .find_map(eligibility)
-    };
+    let rejection = [
+        raw.upstream_reason.as_deref(),
+        http.error_code.as_deref(),
+        raw.eligibility.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    // During model_test, `gemini_auth_failed` labels any 401 (including an expired access token);
+    // definitive OAuth reauth is handled by `revoked_cause` above.
+    .filter(|&code| !(origin.source == Source::ModelTest && code == "gemini_auth_failed"))
+    .find_map(eligibility);
+    // Google can lift these without a new login, so they never quarantine the account: a failed
+    // model test is repeated an hour later and a business request only asks for one.
+    let retested = rejection.is_some_and(is_retested_rejection);
+    let quarantine = rejection.filter(|_| !retested).map(|code| {
+        http.decorate(
+            Signal::account(code)
+                .with_action_url((code == AccountBanned).then(appeal_url).flatten()),
+        )
+    });
     if origin.source == Source::Inference {
         if http.path_failure().is_some() {
             return origin.observation(vec![]);
@@ -93,8 +96,10 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 http.decorate(Signal::account(Reauth).with_message(Some(cause.into()))),
             ]);
         }
-        if let Some(code) = deterministic_ab() {
-            let sig = http.decorate(Signal::account(code).with_action_url(host_action_url(code)));
+        if retested {
+            return origin.observation(vec![]);
+        }
+        if let Some(sig) = quarantine {
             return origin.observation(vec![sig]);
         }
         if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
@@ -138,15 +143,13 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
             Signal::account(Reauth).with_message(Some(cause.into())),
         )]);
     }
-    if let Some(code) = deterministic_ab() {
-        let sig =
-            tested(http.decorate(Signal::account(code).with_action_url(host_action_url(code))));
-        return origin.observation(vec![Signal::account(PathRestored), sig]);
+    if let Some(sig) = quarantine {
+        return origin.observation(vec![Signal::account(PathRestored), tested(sig)]);
     }
     if let Some(path) = http.path_failure() {
         return origin.observation(vec![path]);
     }
-    if is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
+    if !retested && is_non_edge_upstream_403(http, raw.upstream_reason.as_deref()) {
         let sig = tested(http.decorate(Signal::account(AuthRejected).with_strikes(
             CONSECUTIVE_403_STRIKE_THRESHOLD,
             CONSECUTIVE_403_STRIKE_WINDOW_MS,
@@ -167,11 +170,8 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .retry_at_ms
         .filter(|&t| t > at && status == 429)
         .unwrap_or_else(|| at.saturating_add(delay));
-    let url = super::sanitize_google_validation_url(raw.validation_url.as_deref()).or_else(|| {
-        super::sanitize_google_appeal_url(
-            raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
-        )
-    });
+    let url =
+        super::sanitize_google_validation_url(raw.validation_url.as_deref()).or_else(appeal_url);
     let (code, scope) = if status == 429 {
         (RateLimited, scope)
     } else {
@@ -186,6 +186,14 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .with_message(Some(reason))
         .with_action_url(url);
     origin.observation(vec![Signal::account(PathRestored), tested(failure)])
+}
+
+/// A pending verification, or an unsupported region, client or account tier.
+pub(crate) fn is_retested_rejection(code: ReasonCode) -> bool {
+    matches!(
+        code,
+        VerifyAccount | LocationUnsupported | ClientUnsupported | AccountIneligible
+    )
 }
 
 // Auth failure markers emitted when OAuth refresh or credential verification
