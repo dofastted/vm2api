@@ -391,9 +391,11 @@ impl UsagePorts for ProbePorts {
                 Some(&format!("unsupported oauth operation: {op}")),
             );
         };
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, &exec.vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            &exec.vm,
+            &self.rt.slots.proxies,
+        ) else {
             return vm2_oauth::worker::failure("proxy_required", Some("slot has no exit"));
         };
         self.rt
@@ -754,9 +756,11 @@ impl ProbeHost for ProbeHostImpl {
     }
 
     async fn force_refresh(&self, vm: &Value) -> Value {
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            vm,
+            &self.rt.slots.proxies,
+        ) else {
             return vm2_oauth::worker::failure("proxy_required", Some("slot has no exit"));
         };
         self.rt
@@ -1501,9 +1505,11 @@ impl vm2_oauth::reset_redeem::ResetTransport for ResetPorts {
         let vm =
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(vm));
         let op = vm2_oauth::worker::WorkerOp::parse(op).ok_or(())?;
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, &vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            &vm,
+            &self.rt.slots.proxies,
+        ) else {
             return Ok(vm2_oauth::worker::failure("proxy_required", None));
         };
         let call = vm2_oauth::worker::WorkerCall {

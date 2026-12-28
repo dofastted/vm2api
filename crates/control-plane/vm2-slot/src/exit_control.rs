@@ -1054,6 +1054,61 @@ mod check_boot_tests {
     }
 
     #[test]
+    fn proxy_config_keeps_degraded_pool_changes_of_two_administrators() {
+        let rows = ["px-1", "px-2", "px-3"].map(|id| {
+            let mut r = row(true, &[]);
+            r["id"] = json!(id);
+            r
+        });
+        let local =
+            json!({ "id": "px-local", "scheme": "local", "host": "local", "kind": "local" });
+        let mut c = controller(Value::Null, [rows.to_vec(), vec![local]].concat());
+        let mut save = |patch: Value| {
+            let saved = c.pool.update_config(&object(patch));
+            (saved.map_err(|e| e.code_str().to_owned()).err(), listed(&c))
+        };
+        save(json!({ "degraded_pool_ids": ["px-1"] }));
+        // Both opened the page while the list was `px-1`.
+        save(json!({ "degraded_pool_add": [" px-2 ", "px-2"], "degraded_pool_remove": [] }));
+        let (error, ids) =
+            save(json!({ "degraded_pool_add": ["px-3"], "degraded_pool_remove": ["px-1"] }));
+        assert_eq!(error, None);
+        assert_eq!(ids, ["px-2", "px-3"]);
+
+        // A refused patch changes nothing; an unknown id to remove and `null` are no change.
+        for (patch, code) in [
+            (
+                json!({ "degraded_pool_add": "px-1" }),
+                Some("invalid_degraded_pool_ids"),
+            ),
+            (
+                json!({ "degraded_pool_remove": [1] }),
+                Some("invalid_degraded_pool_ids"),
+            ),
+            (
+                json!({ "degraded_pool_add": ["px-gone"], "degraded_pool_remove": ["px-2"] }),
+                Some("degraded_pool_proxy_not_found"),
+            ),
+            (
+                json!({ "degraded_pool_add": ["px-local"] }),
+                Some("degraded_pool_local_unsupported"),
+            ),
+            (
+                json!({ "degraded_pool_add": null, "degraded_pool_remove": ["px-gone"] }),
+                None,
+            ),
+        ] {
+            let (error, ids) = save(patch.clone());
+            assert_eq!(error.as_deref(), code, "{patch}");
+            assert_eq!(ids, ["px-2", "px-3"], "{patch}");
+        }
+        // Sent together, the edits apply on top of the replacement.
+        let (_, ids) = save(json!({ "degraded_pool_ids": ["px-1", "px-2"],
+            "degraded_pool_remove": ["px-2"], "degraded_pool_add": ["px-3"] }));
+        assert_eq!(ids, ["px-1", "px-3"]);
+    }
+
+    #[test]
     fn proxy_boot_keeps_the_egress_policy_of_the_edited_row() {
         let vm = "vm-a-01";
         let mut c = controller(Value::Null, vec![row(true, &[])]);

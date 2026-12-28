@@ -210,7 +210,7 @@ fn request(client: &reqwest::Client, url: &str, id: &str) -> reqwest::RequestBui
 
 #[tokio::test]
 async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
-    let Some(pg) = TestPg::open("stream_refund").await else {
+    let Some(pg) = TestPg::open_own_database("stream_refund").await else {
         return;
     };
     let hits = Arc::new(AtomicUsize::new(0));
@@ -285,7 +285,7 @@ async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
 /// once, and the next request still pays for itself.
 #[tokio::test]
 async fn local_refusal_after_registered_dispatch_refunds_exactly_once() {
-    let Some(pg) = TestPg::open("local_refusal").await else {
+    let Some(pg) = TestPg::open_own_database("local_refusal").await else {
         return;
     };
     let hits = Arc::new(AtomicUsize::new(0));
@@ -408,7 +408,7 @@ async fn killed_stream_owner_blocks_ambiguous_retry() {
 }
 
 async fn stream_quota_scenario(crash: bool) {
-    let Some(pg) = TestPg::open("stream_quota").await else {
+    let Some(pg) = TestPg::open_own_database("stream_quota").await else {
         return;
     };
     let (release, rx) = tokio::sync::watch::channel(false);

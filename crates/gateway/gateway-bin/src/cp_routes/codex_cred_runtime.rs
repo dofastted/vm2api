@@ -4686,7 +4686,7 @@ pub(crate) mod tests {
             "codex": {"refresh_token": Uuid::new_v4().to_string()}
         });
         seed_codex_vm(&rt, id, vm.clone());
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         let egress = vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).unwrap();
         assert_eq!(egress.egress_mode, "socks");
         assert!(egress.proxy_required);
@@ -4724,7 +4724,7 @@ pub(crate) mod tests {
         seed_codex_vm(&rt, id, vm.clone());
         let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
         assert_eq!(error.code, "node_egress_unavailable");
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         assert!(vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).is_err());
         assert!(matches!(rt.egress_view(&vm), EgressView::Local(Err(_))));
         assert!(
