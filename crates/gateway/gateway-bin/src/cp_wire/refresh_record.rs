@@ -94,8 +94,16 @@ pub fn write_whole_record(vm: &mut JsObject, f: impl FnOnce(&mut Value)) -> Patc
 /// `proxy_pool_config.ipv6_enabled === true` of the live exit controller (`false` when the pool
 /// is gone, stays busy for five seconds or cannot be read from this thread).
 pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
-    svc.and_then(crate::cp_wire::gemini::exit_ctl)
-        .is_some_and(|ctl| crate::cp_wire::egress::ipv6_enabled(Some(&ctl.pool.config)))
+    let Some(svc) = svc else {
+        return false;
+    };
+    let Some(ctl) = crate::cp_wire::gemini::exit_ctl(svc) else {
+        tracing::warn!(
+            "[proxy] the proxy pool is busy: the IPv6 switch could not be read and counts as off for this call, whatever it is set to"
+        );
+        return false;
+    };
+    crate::cp_wire::egress::ipv6_enabled(Some(&ctl.pool.config))
 }
 
 /// `normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)`.

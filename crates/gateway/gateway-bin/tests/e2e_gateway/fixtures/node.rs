@@ -11,7 +11,7 @@ use gateway_bin::{GatewayConfig, WiredGatewayRuntime};
 use parking_lot::Mutex;
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,8 +23,36 @@ use vm2_cluster::SshError;
 use vm2_cluster::ssh::session::{BoxFut, BoxIo, ExecChannel, SshSession};
 use vm2_cluster::ssh::sftp::{FileAttrs, Handle, Sftp, SftpError};
 use vm2_slot::jscompat_local::json::JsObject;
+use vm2_slot::vm_file::{VmWriteHook, set_process_write_hook};
 
 pub(crate) const GENERATION: &str = "gen-1";
+
+/// Created containers: name to the create body.
+type Containers = Mutex<BTreeMap<String, Value>>;
+
+/// The process-wide record write hook as it was before a rig installed its own. One rig at a
+/// time: rigs that overlap would put back each other's.
+struct WriteHook {
+    previous: Option<Arc<dyn VmWriteHook>>,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl WriteHook {
+    async fn take() -> Self {
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let turn = TURN.lock().await;
+        Self {
+            previous: set_process_write_hook(None),
+            _turn: turn,
+        }
+    }
+}
+
+impl Drop for WriteHook {
+    fn drop(&mut self) {
+        set_process_write_hook(self.previous.take());
+    }
+}
 
 /// SFTP that accepts every write.
 struct FakeSftp;
@@ -76,7 +104,7 @@ impl Sftp for FakeSftp {
 
 pub(crate) struct FakeNode {
     conn_id: u64,
-    containers: Arc<Mutex<BTreeSet<String>>>,
+    containers: Arc<Containers>,
     /// Awaited while a slot start prepares its directory: after the start took its exit from the
     /// pool, before it reads the IPv6 switch.
     pub(crate) during_prepare: Mutex<Option<BoxFut<'static, ()>>>,
@@ -162,7 +190,7 @@ impl SshSession for FakeNode {
 }
 
 /// One Docker API request per connection.
-async fn serve_docker(mut io: DuplexStream, containers: Arc<Mutex<BTreeSet<String>>>) {
+async fn serve_docker(mut io: DuplexStream, containers: Arc<Containers>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut wanted: Option<usize> = None;
@@ -185,7 +213,9 @@ async fn serve_docker(mut io: DuplexStream, containers: Arc<Mutex<BTreeSet<Strin
     let text = String::from_utf8_lossy(&request);
     let mut line = text.lines().next().unwrap_or("").split(' ');
     let (method, target) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
-    let (status, body) = docker_answer(method, target, &containers);
+    let sent = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let sent = serde_json::from_str(sent).unwrap_or(Value::Null);
+    let (status, body) = docker_answer(method, target, sent, &containers);
     let body = if body.is_null() {
         String::new()
     } else {
@@ -202,7 +232,7 @@ async fn serve_docker(mut io: DuplexStream, containers: Arc<Mutex<BTreeSet<Strin
         .await;
 }
 
-fn docker_answer(method: &str, target: &str, containers: &Mutex<BTreeSet<String>>) -> (u16, Value) {
+fn docker_answer(method: &str, target: &str, sent: Value, containers: &Containers) -> (u16, Value) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
@@ -219,25 +249,33 @@ fn docker_answer(method: &str, target: &str, containers: &Mutex<BTreeSet<String>
                 "IPAM": { "Config": [{ "Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1" }] },
             }),
         ),
-        ("GET", ["containers", name, "json"]) if containers.lock().contains(*name) => (
-            200,
-            json!({
-                "Id": name, "Name": format!("/{name}"),
-                "State": { "Running": true, "Status": "running" },
-                "Config": { "Labels": {} }, "HostConfig": {},
-                "NetworkSettings": { "Networks": {} },
-            }),
-        ),
-        ("GET", ["containers", name, "json"]) => (
-            404,
-            json!({ "message": format!("No such container: {name}") }),
-        ),
+        ("GET", ["containers", name, "json"]) => match containers.lock().get(*name) {
+            Some(created) => (
+                200,
+                json!({
+                    "Id": name, "Name": format!("/{name}"),
+                    "State": { "Running": true, "Status": "running" },
+                    "Config": created, "HostConfig": created["HostConfig"],
+                    "NetworkSettings": { "Networks": {} },
+                }),
+            ),
+            None => (
+                404,
+                json!({ "message": format!("No such container: {name}") }),
+            ),
+        },
         ("POST", ["containers", "create"]) => {
             let name = query.split('&').find_map(|q| q.strip_prefix("name="));
-            containers.lock().insert(name.unwrap_or("").to_owned());
+            containers
+                .lock()
+                .insert(name.unwrap_or("").to_owned(), sent);
             (201, json!({ "Id": name }))
         }
-        ("POST", ["containers", _, "start"]) => (204, Value::Null),
+        ("POST", ["containers", _, "start" | "restart"]) => (204, Value::Null),
+        ("DELETE", ["containers", name]) => {
+            containers.lock().remove(*name);
+            (204, Value::Null)
+        }
         _ => (
             500,
             json!({ "message": format!("unexpected {method} {target}") }),
@@ -255,6 +293,7 @@ pub(crate) struct NodeRig {
     _host: Arc<HostPlane>,
     wired: WiredGatewayRuntime,
     pg: TestPg,
+    _write_hook: WriteHook,
     _dirs: [TempDir; 2],
 }
 
@@ -263,6 +302,7 @@ impl NodeRig {
     pub(crate) async fn open(tag: &str, id: &str, slot: Value) -> Option<Self> {
         use vm2_store::migrations::{LockScope, MigrateOptions, MigrationSource, apply_migrations};
 
+        let write_hook = WriteHook::take().await;
         let pg = TestPg::open(tag).await?;
         let tmp = TempDir::new(tag);
         // Unix socket paths are short; the default temp directory may not be.
@@ -409,6 +449,7 @@ impl NodeRig {
             _host: host,
             wired,
             pg,
+            _write_hook: write_hook,
             _dirs: [tmp, sockets],
         })
     }
@@ -439,7 +480,6 @@ impl NodeRig {
     }
 
     pub(crate) async fn close(mut self) {
-        vm2_slot::vm_file::set_process_write_hook(None);
         self.wired.stop_background_jobs();
         drop(self.wired);
         self.pg.cleanup().await;

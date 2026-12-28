@@ -596,7 +596,7 @@ pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
 }
 
 /// A node slot behind an IPv6 proxy starts exactly when the pool's IPv6 switch is on, without a
-/// restart of the control plane in between.
+/// restart of the control plane in between; the running slot then reloads.
 #[cfg(unix)]
 pub(crate) async fn node_slot_start_follows_the_ipv6_switch() {
     use super::fixtures::node::NodeRig;
@@ -613,6 +613,9 @@ pub(crate) async fn node_slot_start_follows_the_ipv6_switch() {
         assert_eq!(boot.code.as_deref(), code, "ipv6 {on}: {boot:?}");
         assert_eq!(boot.ok, on, "ipv6 {on}: {boot:?}");
     }
+    let reload = node.reload_node(&rig.record("vm-1")).await;
+    assert!(reload.ok, "{reload:?}");
+    assert_eq!(reload.action, "reloaded", "{reload:?}");
     rig.close().await;
 }
 
