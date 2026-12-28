@@ -1796,6 +1796,18 @@ impl ControlPlaneRuntime {
         outcome.to_handover_value()
     }
 
+    /// Writes what the flushers still hold. Costs next to nothing when that is nothing.
+    async fn save_state(&self) {
+        let _ = self.quota_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
+        self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
+    }
+
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
@@ -1807,22 +1819,20 @@ impl ControlPlaneRuntime {
         if let Some(handle) = self.event_bridge.lock().take() {
             handle.abort();
         }
-        let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        match self.handover.role() {
-            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
-            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
-                self.codex_supervisor.shutdown_after_handover().await;
+        // The caller may end this at any time. Jobs and kernels can take all of it, so the state
+        // is saved meanwhile, and a blocked write does not hold them up either.
+        tokio::join!(self.save_state(), async {
+            let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+            match self.handover.role() {
+                GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+                GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                    self.codex_supervisor.shutdown_after_handover().await;
+                }
+                _ => self.codex_supervisor.stop_all_codex_kernels().await,
             }
-            _ => self.codex_supervisor.stop_all_codex_kernels().await,
-        }
-        let _ = self.quota_flusher.flush().await;
-        let _ = crate::cp_wire::slots::flush_lifecycles(
-            &self.slots.tracker,
-            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
-        )
-        .await;
-        self.host.flush_stores().await;
-        self.gemini_plane.flush_stores().await;
+        });
+        // The last jobs, and requests which outlived the drain, can still have changed it.
+        self.save_state().await;
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }

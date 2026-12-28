@@ -2844,10 +2844,14 @@ impl CodexKernelSupervisor {
 
     async fn stop_owned_per_slot_kernels(&self) {
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
-        for id in vm_ids {
-            // Shutdown guard: never stop detached per-slot processes we do not own.
-            let _ = self.stop_per_slot_codex_kernel_inner(&id, false).await;
-        }
+        // Together: one that ignores SIGTERM takes seconds, and the whole stop has only a few.
+        // Shutdown guard: never stop detached per-slot processes we do not own.
+        futures_util::future::join_all(
+            vm_ids
+                .iter()
+                .map(|id| self.stop_per_slot_codex_kernel_inner(id, false)),
+        )
+        .await;
     }
 
     /// Only a private color socket is safe to stop after our own requests drain.

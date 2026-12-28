@@ -31,7 +31,7 @@
 #   BG_SERVICE          compose 服务名（默认 vm2api）
 #   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
 #   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
-#   BG_RESTART_GRACE    --restart 时等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
+#   BG_RESTART_GRACE    --restart 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
 #                       最后 20 秒发第二次，让网关结束剩余请求并结算。不认第二次信号的旧版网关没有这层保护：
 #                       首次从旧版 --restart 时，到时没跑完的请求仍会被强杀。小于 12 秒不够结算，会打警告
 #   BG_ADDITIVE_MIGRATIONS   1（默认）= PostgreSQL 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
@@ -231,8 +231,10 @@ cutover() { # cutover <old> <new>
 stop_for_restart() { # stop_for_restart <color>
   local c i last=$SETTLE_GRACE
   c=$(cname "$1")
+  ((BG_RESTART_GRACE >= MIN_SETTLE)) ||
+    log "WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is below ${MIN_SETTLE}s; unfinished requests may be killed before they are settled" || true
   ((BG_RESTART_GRACE >= last)) || last=$BG_RESTART_GRACE
-  # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 按 compose 恢复策略
+  # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 或 start_again 恢复策略
   docker update --restart=no "$c" >/dev/null 2>&1 || true
   docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
   for ((i = BG_RESTART_GRACE - last; i > 0; i--)); do
@@ -241,6 +243,20 @@ stop_for_restart() { # stop_for_restart <color>
   done
   alive "$1" || return 0
   docker stop -t "$last" "$c" >/dev/null 2>&1 || true
+}
+
+# stop_for_restart 之后重新启动原容器。策略恢复不了也要启动。
+start_again() { # start_again <color>
+  docker update --restart=unless-stopped "$(cname "$1")" >/dev/null ||
+    log "FAILED: could not restore the restart policy of $(cname "$1")" || true
+  docker start "$(cname "$1")" >/dev/null
+}
+
+# 部署失败后让旧实例重新做 leader。中途按 Ctrl-C 或断开 SSH 也要做完，否则旧实例停着没人启动。
+restart_as_leader() { # restart_as_leader <color>
+  trap '' INT TERM HUP
+  stop_for_restart "$1"
+  start_again "$1" || log "FAILED: $(cname "$1") does not start; the service is down"
 }
 
 active=$(cat "$BG_STATE_DIR/active" 2>/dev/null || echo none)
@@ -268,15 +284,13 @@ case "$mode" in
   alive "$other_c" && { echo "$(cname "$other_c") is still running (drain not finished); wait for it first" >&2; exit 1; }
   dc "$active" config -q || { echo "compose config for $active does not render" >&2; exit 1; }
   log "restart: $active in place (haproxy holds requests until it is back)"
-  ((BG_RESTART_GRACE >= MIN_SETTLE)) ||
-    log "WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is below ${MIN_SETTLE}s; unfinished requests may be killed before they are settled"
   dc "$active" pull -q "$BG_SERVICE" || true
   node_preflight "$active"
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
   stop_for_restart "$active"
   dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE" || {
     # 停之前关掉了重启策略。原容器还在就恢复策略并重新启动，不留着停机状态退出
-    if docker update --restart=unless-stopped "$(cname "$active")" >/dev/null && docker start "$(cname "$active")" >/dev/null; then
+    if start_again "$active"; then
       log "FAILED: could not recreate $active; started $(cname "$active") again, check --status"
     else
       log "FAILED: could not recreate $active and $(cname "$active") does not start; the service is down"
@@ -432,7 +446,7 @@ if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true'
   if [[ $(role "$old") == draining ]] || log_has "$(cname "$old")" "$since" '"event":"handover-(jobs-stopped|released)"'; then
     log "FAILED: $old did not release the lock cleanly; removing $new and restarting $old as leader"
     dc "$new" down --timeout 5 || true
-    docker restart -t 100 "$(cname "$old")"
+    restart_as_leader "$old"
     exit 1
   fi
   abort "$old did not react to SIGUSR1"
@@ -447,7 +461,7 @@ if ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
   rm -f "data/run/bg-active-$new"
   dc "$new" down --timeout 5 || true
   log "FAILED: $new did not activate; restarting $old as leader"
-  docker restart -t 100 "$(cname "$old")"
+  restart_as_leader "$old"
   exit 1
 fi
 log "$new is leader"

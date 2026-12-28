@@ -324,12 +324,31 @@ resolve_host_pg_module() {
   fi
 }
 
+# 蓝绿默认等请求最长 1 小时。第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，
+# 60 秒内不退出才强杀（与 bg-deploy.sh 的 stop_for_restart 相同）。
+stop_bluegreen() {
+  local c="$1" i rc=0
+  # 自己退出的容器不能被重启策略拉起来
+  docker update --restart=no "$c" >/dev/null 2>&1 || true
+  docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
+  for ((i = 0; i < 40; i++)); do
+    [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || break
+    sleep 1
+  done
+  docker stop -t 20 "$c" >/dev/null 2>&1 || rc=$?
+  # 已停的容器不会因此启动；之后无论谁启动它，策略都在
+  docker update --restart=unless-stopped "$c" >/dev/null 2>&1 || true
+  # 停不掉时回滚中止、配置不变，而第一次信号已经发出：保证它继续服务
+  [ "$rc" = 0 ] || docker start "$c" >/dev/null 2>&1 || true
+  return "$rc"
+}
+
 stop_control_plane() {
   local mode="$1" bg_active="$2"
   if [ "$mode" = "systemd" ]; then
     systemctl stop "$SYSTEMD_UNIT"
   elif [ -n "$bg_active" ]; then
-    docker stop -t 60 "${SERVICE_NAME}-${bg_active}" 2>/dev/null
+    stop_bluegreen "${SERVICE_NAME}-${bg_active}"
   else
     compose_cmd stop "$SERVICE_NAME" 2>/dev/null || docker stop "$SERVICE_NAME" 2>/dev/null
   fi
