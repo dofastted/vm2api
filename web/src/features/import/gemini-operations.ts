@@ -700,7 +700,8 @@ export async function ensureGeminiOAuthImport({
 
 export const PAYLOAD_ISSUES = {
   gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_payload_source_missing:
+    '尚未安装 CRAGGemini 内核，订阅后请到「设置 › Google › 宿主」下载安装。',
   gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
   gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
   gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',

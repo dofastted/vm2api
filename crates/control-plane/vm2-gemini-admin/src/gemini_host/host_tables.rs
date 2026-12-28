@@ -280,7 +280,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_payload_source_missing",
         503,
-        "缺少 Gemini 签名载荷，请配置已解包的安装源",
+        "尚未安装 CRAGGemini 内核，订阅后请前往「设置 → Gemini 维护」下载安装",
     ),
     (
         "gemini_payload_incomplete",
@@ -480,7 +480,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_subscription_package_unready",
         409,
-        "宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。",
+        "CRAGGemini 加密载荷或发行公钥未通过校验，请前往「设置 → Gemini 维护」修复后再试。",
     ),
     (
         "gemini_subscription_busy",

@@ -1195,14 +1195,14 @@ function GeminiHostTool({
               [
                 '授权',
                 !status.configured
-                  ? '内核文件未就绪'
+                  ? '发行公钥校验失败'
                   : status.sync_pending
                     ? '同步待确认'
                     : status.active
                       ? '订阅有效'
                       : '没有有效订阅',
               ],
-              ['内核文件', status.configured ? '已就绪' : '未安装或校验失败'],
+              ['发行公钥', status.configured ? '已校验' : '校验失败'],
               ['下次额度到期', expiryFact(status.expires_at)],
               [
                 '槽位总数 / 在用 / 空闲',
