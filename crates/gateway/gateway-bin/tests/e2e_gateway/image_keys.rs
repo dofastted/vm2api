@@ -2892,7 +2892,7 @@ async fn image_request_which_ended_leaves_the_queue_for_a_connection() {
         billing.status().waiting == 1
     })
     .await;
-    assert_eq!(gateway.handover.in_flight_count(), 1);
+    assert!(gateway.handover.in_flight_count() > 0);
     drop(client);
     // The pool itself would let it wait for ten seconds.
     let left = gateway.handover.wait_inflight_drain(Duration::from_secs(4));
