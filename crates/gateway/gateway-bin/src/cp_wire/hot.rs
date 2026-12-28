@@ -67,6 +67,7 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
+    pub client_releases: OnceLock<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
 }
 
@@ -96,6 +97,7 @@ impl ProcessRoutingHooks {
             deps: OnceLock::new(),
             monitors: OnceLock::new(),
             usage_plane: OnceLock::new(),
+            client_releases: OnceLock::new(),
             last_reset_priority: parking_lot::Mutex::new(None),
         }
     }
@@ -288,6 +290,12 @@ impl RoutingHooks for ProcessRoutingHooks {
     fn warmup(&self, cfg: &Value) {
         if let Some(m) = self.monitors.get() {
             RoutingHooks::warmup(m.as_ref(), cfg);
+        }
+    }
+
+    fn client_version_gate(&self, cfg: &Value) {
+        if let Some(tracker) = self.client_releases.get() {
+            tracker.on_config_saved(cfg);
         }
     }
 

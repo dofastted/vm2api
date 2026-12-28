@@ -369,6 +369,20 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/compatibility/detect_proxied_official_cc", json!(true)),
         ("/compatibility/blocked_clients/openclaw", json!(false)),
         ("/compatibility/blocked_clients/t3_code", json!(false)),
+        ("/compatibility/client_version_gate/enabled", json!(false)),
+        ("/compatibility/client_version_gate/mode", json!("shadow")),
+        (
+            "/compatibility/client_version_gate/grace_minutes",
+            json!(60),
+        ),
+        (
+            "/compatibility/client_version_gate/claude_cli/max_embedded_patch_lag",
+            json!(5),
+        ),
+        (
+            "/compatibility/client_version_gate/claude_desktop/embedded_cli_policy",
+            json!("lag"),
+        ),
         ("/compatibility/official_cc_passthrough", json!(false)),
         ("/compatibility/cc_entrypoint", json!("cli")),
     ] {
@@ -909,5 +923,79 @@ async fn protective_switches_are_off_until_turned_on_and_reach_the_live_gateway(
             }
         }
     }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn client_version_gate_validates_deep_merges_and_notifies_hook() {
+    let (rt, _gateway) = routing_fixture("client-version-gate", json!({}));
+    let saved = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": {
+                    "enabled": true,
+                    "mode": "enforce",
+                    "grace_minutes": 45,
+                    "claude_cli": { "min_version": "2.1.350", "max_embedded_patch_lag": 3 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["enabled"],
+        true
+    );
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["mode"],
+        "enforce"
+    );
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["claude_cli"]["min_version"],
+        "2.1.350"
+    );
+
+    // Partial patch preserves untouched sibling fields inside claude_cli.
+    let patched = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": {
+                    "claude_cli": { "max_embedded_patch_lag": 8 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["mode"],
+        "enforce"
+    );
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["claude_cli"]["min_version"],
+        "2.1.350"
+    );
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["claude_cli"]["max_embedded_patch_lag"],
+        8
+    );
+
+    assert!(
+        rt.apply_log()
+            .iter()
+            .any(|row| row["subsystem"] == "client_version_gate"),
+        "expected hot_apply to record client_version_gate hook"
+    );
+
+    // Invalid mode or semver is rejected with 400.
+    let err = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": { "mode": "bogus", "claude_cli": { "min_version": "nope" } }
+            }
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

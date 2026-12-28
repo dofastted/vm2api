@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 pub const PERMISSION_ERROR: &str = "permission_error";
 pub const CLAUDE_CODE_ONLY: &str = "claude_code_only";
 pub const CLIENT_BLOCKED: &str = "client_blocked";
+pub const CLIENT_VERSION_OUTDATED: &str = "client_version_outdated";
 
 pub const MESSAGE_OFFICIAL_ONLY: &str = "当前仅允许官方 Claude Code 或 Claude Desktop 客户端调用 Claude 模型。请使用 Claude 官方客户端。";
 pub const MESSAGE_OFFICIAL_OR_OMP: &str = "当前仅允许 Claude Code、Claude Desktop 或 OMP 客户端调用 Claude 模型。请使用 Claude 官方客户端或 OMP。";

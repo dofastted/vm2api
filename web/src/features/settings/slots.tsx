@@ -40,6 +40,11 @@ const OutboundReference = lazy(() =>
     default: m.OutboundReference,
   }))
 )
+const ClientReleasesReference = lazy(() =>
+  import('./client-releases-reference').then((m) => ({
+    default: m.ClientReleasesReference,
+  }))
+)
 const TelemetryInstances = lazy(() =>
   import('./telemetry-instances').then((m) => ({
     default: m.TelemetryInstances,
@@ -89,6 +94,8 @@ function SlotContent({ row, disabled }: { row: SlotRow; disabled: boolean }) {
       return <QuotaAccounts />
     case 'outbound-profile':
       return <OutboundReference />
+    case 'client-releases':
+      return <ClientReleasesReference />
     case 'telemetry-instances':
       return <TelemetryInstances />
     case 'forward-accounts':

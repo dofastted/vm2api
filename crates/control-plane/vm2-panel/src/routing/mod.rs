@@ -69,6 +69,8 @@ pub trait RoutingHooks: Send + Sync {
     fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
+    /// `clientReleaseTracker.start(cfg.refresh_minutes)` when `compatibility.client_version_gate` is saved.
+    fn client_version_gate(&self, _cfg: &Value) {}
     /// `configureSlotCapacity(slot_capacity)`.
     fn slot_capacity(&self, _cfg: &Value) {}
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
@@ -777,6 +779,13 @@ impl RoutingRuntime {
                     set(&mut nc, key, Value::Object(merge2(base, Some(patch))));
                 }
             }
+            if cpm.contains_key("client_version_gate") {
+                let merged_gate = vm2_admission::merge_client_version_gate_patch(
+                    prop(prev_c.as_ref(), "client_version_gate"),
+                    cpm.get("client_version_gate"),
+                );
+                set(&mut nc, "client_version_gate", merged_gate);
+            }
             nc.shift_remove("persona_rules");
             nc.shift_remove("persona_leak_append");
             if cpm.contains_key("persona_preset") && !cpm.contains_key("crag_persona_preset") {
@@ -1107,6 +1116,13 @@ impl RoutingRuntime {
         if present("warmup") {
             h.warmup(&r["warmup"]);
             self.record("warmup", r["warmup"].clone());
+        }
+        if plain_object(prop(b, "compatibility"))
+            .is_some_and(|m| m.contains_key("client_version_gate"))
+        {
+            let gate_cfg = vm2_admission::client_version_gate_from_routing(Some(r));
+            h.client_version_gate(&gate_cfg);
+            self.record("client_version_gate", gate_cfg);
         }
         if present("notify") {
             if let Some(n) = &self.notify {

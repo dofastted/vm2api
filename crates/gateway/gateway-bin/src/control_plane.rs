@@ -1007,6 +1007,14 @@ impl ControlPlaneRuntime {
             },
         );
 
+        let client_release_tracker =
+            Arc::new(crate::cp_wire::client_releases::ClientReleaseTracker::new(
+                wired.vm2_risk_engine().client_releases(),
+            ));
+        let _ = routing_hooks
+            .client_releases
+            .set(Arc::clone(&client_release_tracker));
+
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
@@ -1040,6 +1048,7 @@ impl ControlPlaneRuntime {
             credentials: Arc::clone(&credentials),
             price_catalog: Arc::clone(&wired.price_catalog),
             spec_registry: Arc::clone(&wired.spec_registry),
+            client_releases: Some(Arc::clone(&client_release_tracker)),
             host_memory: Arc::clone(&host_memory),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
             distill_factory: Some(wired.vm2_risk_engine().distill_factory().clone()),
@@ -1377,6 +1386,25 @@ impl ControlPlaneRuntime {
 
         // Built-in panel plugins (`plugin-openai-degraded`).
         crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
+
+        // Client release tracker (`routing.compatibility.client_version_gate`):
+        // polls official Claude CLI & Desktop latest releases off the request hot path.
+        let cr_tracker = Arc::clone(&client_release_tracker);
+        let cr_routing = Arc::clone(&routing);
+        jobs.register(
+            JobSpec::leader("client-release-tracker", Duration::from_secs(30))
+                .initial_delay(Duration::from_secs(2))
+                .timeout(Duration::from_secs(30)),
+            job(move |_ctx| {
+                let tracker = Arc::clone(&cr_tracker);
+                let rt = Arc::clone(&cr_routing);
+                async move {
+                    let doc = rt.current();
+                    let _ = tracker.maybe_refresh(&doc).await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
 
         // Account remediation reconciler (30s), AFO sync outbox dispatcher (5s),
         // and safe resource reaper (hourly) — all Leader-only.
