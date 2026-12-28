@@ -3389,9 +3389,13 @@ async fn settled_requests_leave_the_backlog_before_their_cache_refresh() {
 
 /// A client which still waits for its last query must not serve the next caller.
 async fn idle_clients_answer(pg: &IsolatedPgSchema) {
+    pool_answers(&pg.pool).await;
+}
+
+async fn pool_answers(pool: &crate::PgPool) {
     let mut idle = Vec::new();
-    for _ in 0..pg.pool.status().available {
-        let client = pg.pool.get().await.unwrap();
+    for _ in 0..pool.status().available {
+        let client = pool.get().await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"))
             .await
             .expect("a stuck client went back to the pool")
@@ -3438,6 +3442,210 @@ async fn charge_before_refresh(
     settling
 }
 
+/// A closed client frees its place in the pool. If PG kept the query, every
+/// retry would add one more backend.
+async fn nobody_waits_for_a_lock_on(pg: &IsolatedPgSchema, table: &str) {
+    let db = pg.pool.get().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = db
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE relation=to_regclass($1::text) AND NOT granted",
+                    &[&table],
+                )
+                .await
+                .unwrap();
+            if row.get::<_, i64>(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("PG still runs the query nobody waits for");
+}
+
+/// A gateway with one connection, whose backend PG lists under this name.
+fn single_client_gateway(pg: &IsolatedPgSchema, name: &str) -> Arc<GatewayAuthStore> {
+    let options = crate::PgPoolOptions {
+        max_size: 2,
+        application_name: name.to_owned(),
+        ..Default::default()
+    };
+    GatewayAuthStore::new(
+        StoreDatabase::Postgres(crate::build_pg_pool_with_options(&pg.url, &options).unwrap()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    )
+}
+
+#[tokio::test]
+async fn authentication_which_pg_ends_keeps_a_clean_connection() {
+    let Some(pg) = fixture().await else { return };
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    let auth = single_client_gateway(&pg, "vm2api-test-clean");
+    locker
+        .batch_execute("BEGIN; LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let read = auth.authenticate_with_mvcc_reconcile("settled", "settled", 1);
+    let read = tokio::time::timeout(Duration::from_secs(6), read)
+        .await
+        .expect("the authentication never ended");
+    assert!(matches!(read, Err(StoreError::Database(_))), "{read:?}");
+    // PG has answered, so there is no reason to close the connection.
+    assert_eq!(auth.db.pool().status().size, 1);
+    pool_answers(auth.db.pool()).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    let client = auth.db.pool().get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT current_setting('statement_timeout'), current_setting('lock_timeout')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get(0), row.get(1)), ("0", "0"));
+    // PG accepts it only inside a transaction, which must be over.
+    assert!(client.batch_execute("SAVEPOINT open").await.is_err());
+    drop(client);
+    let key = auth
+        .authenticate_with_mvcc_reconcile("settled", "settled", 1)
+        .await
+        .unwrap();
+    assert_eq!(key.unwrap().id.as_str(), "k");
+    assert_eq!(auth.db.pool().status().size, 1);
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn lookup_keeps_a_stale_mark_which_came_in_while_it_read() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    let hash = auth.hash_api_key("sk-mark");
+    locker
+        .execute("UPDATE api_keys SET key_hash=$1 WHERE id='k'", &[&hash])
+        .await
+        .unwrap();
+    let old = Instant::now() + Duration::from_secs(60);
+    let new = old + Duration::from_secs(1);
+    for newer in [true, false] {
+        auth.l2_stale_until.insert(hash.clone(), old);
+        locker
+            .batch_execute("BEGIN; LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let reader = auth.clone();
+        let reading = tokio::spawn(async move { reader.authenticate_api_key("sk-mark").await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let row = locker
+                    .query_one(
+                        "SELECT count(*) FROM pg_locks
+                         WHERE relation='api_keys'::regclass AND NOT granted",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                if row.get::<_, i64>(0) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the lookup never started to read");
+        if newer {
+            auth.l2_stale_until.insert(hash.clone(), new);
+        }
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        let key = reading.await.unwrap().unwrap();
+        assert_eq!(key.unwrap().id.as_str(), "k");
+        let left = auth.l2_stale_until.get(&hash).map(|until| *until);
+        assert_eq!(left, newer.then_some(new));
+    }
+    drop(locker);
+    pg.cleanup().await;
+}
+
+/// PG takes one global lock per COMMIT with a NOTIFY and keeps it until the WAL
+/// is flushed. Slow flushes of many sessions make a queue of about 5 seconds.
+#[tokio::test]
+#[ignore = "needs 50 connections at the same time and a superuser"]
+async fn notify_behind_a_long_commit_queue_ends_in_pg_as_well() {
+    let pg = fixture().await.expect("isolated PG required");
+    let auth = single_client_gateway(&pg, "vm2api-test-notify");
+    let crowd = crate::build_pg_pool(&pg.url, 50).unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..50 {
+        let client = crowd.get().await.unwrap();
+        client
+            .batch_execute("SET commit_delay=100000; SET commit_siblings=0")
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("CREATE TABLE noise(i int)").await.unwrap();
+    let mut commits = tokio::task::JoinSet::new();
+    for client in clients {
+        commits.spawn(async move {
+            client
+                .batch_execute("BEGIN; INSERT INTO noise VALUES (1); NOTIFY vm2api_test; COMMIT")
+                .await
+                .unwrap();
+        });
+    }
+    let queued = async || {
+        db.query_one(
+            "SELECT count(*) FROM pg_locks WHERE locktype='object' AND database=0
+             AND classid='pg_database'::regclass AND objid=0 AND NOT granted",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while queued().await < 40 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commits never queued");
+    let keys = ["apikey:auth:x".to_owned()];
+    auth.cache
+        .publish_invalidation_payload(&keys, &[], &[], false, &[], Some(&auth.db))
+        .await;
+    assert!(
+        queued().await > 0,
+        "the queue was too short to prove anything"
+    );
+    let running: i64 = db
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE application_name='vm2api-test-notify' AND state<>'idle'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(running, 0, "PG still runs the query nobody waits for");
+    assert_eq!(auth.db.pool().status().size, 1);
+    pool_answers(auth.db.pool()).await;
+    while let Some(done) = commits.join_next().await {
+        done.unwrap();
+    }
+    drop(db);
+    crowd.close();
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn stuck_key_read_ends_and_frees_the_cache_refresh() {
     let Some(pg) = fixture().await else { return };
@@ -3465,6 +3673,7 @@ async fn stuck_key_read_ends_and_frees_the_cache_refresh() {
     assert!(auth.pending_overlay.is_empty());
     assert!(auth.post_commit_cache_lock.try_lock().is_ok());
     idle_clients_answer(&pg).await;
+    nobody_waits_for_a_lock_on(&pg, "api_keys").await;
 
     // The same on the client of a settlement. The limit covers all its keys.
     let keys: Vec<String> = (0..16).map(|i| format!("b{i:03}")).collect();
@@ -3530,28 +3739,7 @@ async fn stuck_authentication_read_ends_and_frees_the_cache_refresh() {
     assert!(matches!(read, Err(StoreError::Database(_))), "{read:?}");
     assert!(auth.quota_consistency_lock.try_write().is_ok());
     idle_clients_answer(&pg).await;
-    // A closed client frees its place in the pool. If PG kept the query, every
-    // retry would add one more backend.
-    let db = pg.pool.get().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let row = db
-                .query_one(
-                    "SELECT count(*) FROM pg_locks
-                     WHERE relation='billing_applied_ops'::regclass AND NOT granted",
-                    &[],
-                )
-                .await
-                .unwrap();
-            if row.get::<_, i64>(0) == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("PG still runs the query nobody waits for");
-    drop(db);
+    nobody_waits_for_a_lock_on(&pg, "billing_applied_ops").await;
 
     locker.batch_execute("ROLLBACK").await.unwrap();
     charge_and_refresh(&auth, "other", &other).await;
@@ -3585,8 +3773,9 @@ async fn slow_key_read_keeps_the_keys_it_already_has() {
         .unwrap();
     let read = own.refresh(&pg.pool, &keys).await;
     let refreshed: Vec<&str> = read.refreshed.iter().map(|key| key.id.as_str()).collect();
-    assert_eq!(refreshed, ["b000", "b001"]);
-    assert_eq!(read.refresh_failed_ids, ["b002", "b003"]);
+    // PG gives up on b002 shortly before the limit, so b003 still gets its turn.
+    assert_eq!(refreshed, ["b000", "b001", "b003"]);
+    assert_eq!(read.refresh_failed_ids, ["b002"]);
     idle_clients_answer(&pg).await;
     pg.cleanup().await;
 }
@@ -3750,5 +3939,52 @@ async fn full_settlement_backlog_refuses_new_requests_but_keeps_finished_ones() 
             .unwrap()
             .is_some()
     );
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn blocked_stop_refund_ends_in_time_and_closes_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    // Its own pool, so that the counts below are only about the refund.
+    let pool = crate::build_pg_pool(&pg.url, 2).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .execute(
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id)
+             VALUES ('req:unbilled','k','a',$1)",
+            &[&auth.instance_id],
+        )
+        .await
+        .unwrap();
+    // One open connection, which the refund has to take.
+    drop(pool.get().await.unwrap());
+    assert_eq!((pool.status().size, pool.status().available), (1, 1));
+    locker
+        .batch_execute("BEGIN; LOCK TABLE request_quota_holds IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let refund = auth.refund_unbilled_holds(Duration::from_secs(1));
+    let refunded = tokio::time::timeout(Duration::from_secs(3), refund)
+        .await
+        .expect("the refund has no limit of its own");
+    assert!(
+        matches!(refunded, Err(StoreError::Database(_))),
+        "{refunded:?}"
+    );
+    assert_eq!(pool.status().size, 0, "a busy connection went back");
+
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Given up means given up: the first statement does not refund later.
+    assert!(live_op(&pg).await.is_some());
+    let refund = auth.refund_unbilled_holds(Duration::from_secs(3));
+    assert_eq!(refund.await.unwrap(), 1);
+    assert!(live_op(&pg).await.is_none());
+    assert_eq!((pool.status().size, pool.status().available), (1, 1));
+    drop(locker);
     pg.cleanup().await;
 }

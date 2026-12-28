@@ -1,3 +1,4 @@
+use gateway_bin::shutdown::{RUNTIME_STOP, StopSignals, graceful_shutdown};
 use gateway_bin::{
     ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
     GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
@@ -71,7 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .thread_name("kin-gw-worker")
         .build()?;
 
-    runtime.block_on(run_gateway(cfg, route_ownership))
+    let result = runtime.block_on(run_gateway(cfg, route_ownership));
+    // A plain drop waits for every blocking task, however long it takes.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    result
 }
 
 /// `applyPgMigrations` on boot for both roles, like Node's `openDatabaseAsync`: a leader and a
@@ -314,13 +318,12 @@ async fn run_gateway(
         }
     });
 
+    let mut stop = StopSignals::listen()?;
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
         let mut sigusr1 = signal(SignalKind::user_defined1())?;
         let mut sighup = signal(SignalKind::hangup())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
 
         loop {
             tokio::select! {
@@ -446,90 +449,24 @@ async fn run_gateway(
                         )
                         .await;
                 }
-                _ = sigterm.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
-                _ = sigint.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
+                () = stop.recv() => break,
             }
         }
-        lease_reaper.abort();
     }
-
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = http_shutdown_tx.send(());
-        handover.set_shutting_down(true);
-        let _ = handover
-            .wait_inflight_drain(handover.shutdown_drain_timeout())
-            .await;
-        if let Some(w) = wired.as_mut() {
-            w.stop_background_jobs_graceful(Duration::from_secs(3))
-                .await;
-        }
-        handover
-            .finalize_sigterm_with_persistence(
-                log_sink.as_ref(),
-                billing_auth.as_ref(),
-                Some(&engine),
-                scheduler_store.as_ref(),
-                observability.as_ref(),
-            )
-            .await;
-    }
+    stop.recv().await;
 
-    let _ = server_handle.await;
+    graceful_shutdown(
+        &handover,
+        &engine,
+        control_plane.as_ref(),
+        wired.as_mut(),
+        http_shutdown_tx,
+        server_handle,
+        &mut stop,
+    )
+    .await;
+    #[cfg(unix)]
+    lease_reaper.abort();
     Ok(())
 }
