@@ -3949,6 +3949,143 @@ async fn block_commits(locker: &deadpool_postgres::Client, event: &str) {
         .unwrap();
 }
 
+// Simulate a slow accounting COMMIT. Only the test's deferred trigger may
+// wait longer than the normal lock timeout, after the hold has been consumed.
+async fn block_accounting(locker: &deadpool_postgres::Client) {
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    locker
+        .batch_execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN SET LOCAL lock_timeout=0; RETURN OLD; END $$;
+             CREATE TRIGGER slow_commit AFTER DELETE ON request_quota_holds
+             FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+        )
+        .await
+        .unwrap();
+    block_commits(locker, "DELETE").await;
+}
+
+#[tokio::test]
+async fn settlement_owner_isolated_flush_wakes_the_exact_waiter() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let held = hold_keys(&auth, ["b000".into()]).await;
+    let (key, hold) = &held[0];
+    assert!(hold.stage_billing_overlay(&usage_of(key)));
+    auth.settlements
+        .isolated
+        .lock()
+        .insert(key.clone(), (0, std::time::Instant::now()));
+    let locker = pg.pool.get().await.unwrap();
+    block_accounting(&locker).await;
+    let worker = auth.clone();
+    let flush = tokio::spawn(async move { worker.flush_pending_billing(32).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while lock_waiters(&locker, "gate").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A second DELETE of this hold would hit lock_timeout before the COMMIT.
+    let mut waiter = hold.record_billing_delta_with_stage(usage_of(key), true);
+    let early = tokio::time::timeout(Duration::from_millis(1500), &mut waiter).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    flush.await.unwrap().unwrap();
+    assert!(early.is_err(), "waiter returned before commit: {early:?}");
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome(hold), SettlementOutcome::Applied);
+    assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settlement_owner_keeps_split_batch_out_of_recovery() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 3).await;
+    let held = hold_keys(&auth, ["b000".into(), "b001".into(), "b002".into()]).await;
+    for (key, hold) in &held[..2] {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+    }
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    locker
+        .batch_execute("BEGIN; SELECT 1 FROM api_keys WHERE id='b000' FOR UPDATE")
+        .await
+        .unwrap();
+    let worker = auth.clone();
+    let flush = tokio::spawn(async move { worker.flush_pending_billing(32).await });
+    // The shared batch timed out and is retrying b000 alone. The other half
+    // has a durable journal but owns no PG lock while it awaits its turn.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !auth.settlements.isolated.lock().contains_key("b001") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let db = pg.pool.get().await.unwrap();
+    let due = db
+        .execute(
+            "UPDATE request_quota_holds SET recover_after=now()
+             WHERE api_key_id='b001' AND terminal_delta IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(due, 1);
+    let recovered = auth.recover_requests().await.unwrap();
+    held[2]
+        .1
+        .record_billing_delta(usage_of("b002"))
+        .await
+        .unwrap();
+    assert!(!flush.is_finished());
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    flush.await.unwrap().unwrap();
+    assert_eq!(recovered, 0, "recovery took the pending half of a split");
+    for (key, hold) in &held {
+        assert_eq!(outcome(hold), SettlementOutcome::Applied);
+        assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    }
+    drop((db, locker));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settlement_owner_timeout_cancels_the_blocked_backend() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let held = hold_keys(&auth, ["b000".into()]).await;
+    let (key, hold) = &held[0];
+    let locker = pg.pool.get().await.unwrap();
+    block_accounting(&locker).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        hold.record_billing_delta(usage_of(key)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(StoreError::Timeout(_))), "{result:?}");
+    let left = left_behind(&locker, "gate", &pg.pool).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(left, (0, 0), "settlement left a blocked backend");
+    assert_eq!(outcome(hold), SettlementOutcome::Journaled);
+    hold.record_billing_delta_with_stage(usage_of(key), true)
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    drop(locker);
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn dispatch_intent_whose_caller_leaves_ends_in_pg_and_closes_its_connection() {
     let Some(pg) = fixture().await else { return };
@@ -4192,9 +4329,10 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
     for i in 0..20 {
         queue(&format!("b{i:03}"), 0);
     }
+    let take = |limit| auth.take_local_ops(None, None, true, limit, &mut auth.settlements.keys());
     let mut seen = std::collections::BTreeSet::new();
     for round in 1..=6 {
-        let ops = auth.take_local_ops(None, None, true, 4);
+        let ops = take(4);
         assert_eq!(ops.len(), 4);
         for (_, delta) in ops {
             queue(&delta.key_id, round);
@@ -4204,14 +4342,14 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
     assert_eq!(seen.len(), 20);
     // A batch with room takes everything, also what came in meanwhile, although
     // it starts in the middle of a pass.
-    assert_eq!(auth.take_local_ops(None, None, true, 100).len(), 20);
+    assert_eq!(take(100).len(), 20);
     assert!(auth.local_dirty_queue.is_empty());
     // A key which fills a batch alone keeps the rest for the next one.
     for round in 0..6 {
         queue("b000", round);
     }
-    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 4);
-    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 2);
+    assert_eq!(take(4).len(), 4);
+    assert_eq!(take(4).len(), 2);
     assert!(auth.local_dirty_queue.is_empty());
     pg.cleanup().await;
 }

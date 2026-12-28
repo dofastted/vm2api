@@ -153,9 +153,48 @@ type OpsByKey = BTreeMap<String, BillingOps>;
 type RedisClaim = (BillingOps, Vec<(String, String)>);
 type Turn<'a> = tokio::sync::MutexGuard<'a, Option<tokio::time::Instant>>;
 
+pub(super) enum BillingCommit {
+    Local { strong: bool },
+    Recovery,
+}
+
+/// A batch can outlive its turn while PG errors are isolated. Keep ownership
+/// through every split and the restoration of failed operations. Unlike the
+/// admission lanes, this covers every key, including overflow beyond 256.
+pub(super) struct SettlementKeys<'a> {
+    settlements: &'a Settlements,
+    keys: Vec<String>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl SettlementKeys<'_> {
+    pub(super) fn claim(&mut self, key: &str) -> Result<(), tokio::sync::futures::OwnedNotified> {
+        let mut active = self.settlements.active.lock();
+        if let Some(owner) = active.get(key) {
+            // Subscribe under the same lock as removal, before a possible wakeup.
+            return Err(owner.clone().notified_owned());
+        }
+        active.insert(key.to_owned(), self.released.clone());
+        self.keys.push(key.to_owned());
+        Ok(())
+    }
+}
+
+impl Drop for SettlementKeys<'_> {
+    fn drop(&mut self) {
+        let mut active = self.settlements.active.lock();
+        for key in &self.keys {
+            active.remove(key);
+        }
+        drop(active);
+        self.released.notify_waiters();
+    }
+}
+
 /// Shared by every settlement path of one gateway process.
 #[derive(Default)]
 pub(super) struct Settlements {
+    active: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Start of the last batch. Its owner alone may take operations of other
     /// keys. Never wait for it while holding a PG client.
     pub(super) turn: tokio::sync::Mutex<Option<tokio::time::Instant>>,
@@ -209,6 +248,14 @@ impl Settled {
 }
 
 impl Settlements {
+    pub(super) fn keys(&self) -> SettlementKeys<'_> {
+        SettlementKeys {
+            settlements: self,
+            keys: Vec::new(),
+            released: Arc::default(),
+        }
+    }
+
     fn is_isolated(&self, key: &str) -> bool {
         self.isolated.lock().contains_key(key)
     }
@@ -1120,7 +1167,14 @@ impl GatewayAuthStore {
     ) -> Result<Vec<String>, StoreError> {
         let mut checkout = BillingCheckout::get(self.db.pool(), None).await?;
         let committed = self
-            .commit_billing_with_checkout(ops, now_iso_str, strong_commit, &mut checkout)
+            .commit_billing_with_checkout(
+                ops,
+                now_iso_str,
+                BillingCommit::Local {
+                    strong: strong_commit,
+                },
+                &mut checkout,
+            )
             .await?;
         Ok(committed.keys)
     }
@@ -1129,7 +1183,7 @@ impl GatewayAuthStore {
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
-        strong_commit: bool,
+        mode: BillingCommit,
         checkout: &mut BillingCheckout,
     ) -> Result<Committed, CommitError> {
         if ops.is_empty() {
@@ -1138,12 +1192,20 @@ impl GatewayAuthStore {
         // Snapshot exact local waiters before PG. Pubsub can retire the
         // overlay before the committing task gets scheduled again.
         let receipts = self.receipts(ops);
-        let journaled = journal_billing_ops_pg(ops, checkout).await?;
-        for (op, receipt) in &receipts {
-            if journaled.contains(op) {
-                advance(receipt, SettlementOutcome::Journaled);
+        let strong_commit = match mode {
+            BillingCommit::Local { strong } => {
+                let journaled = journal_billing_ops_pg(ops, checkout).await?;
+                for (op, receipt) in &receipts {
+                    if journaled.contains(op) {
+                        advance(receipt, SettlementOutcome::Journaled);
+                    }
+                }
+                strong
             }
-        }
+            // Recovery reads the already committed terminal evidence. Accounting
+            // still consumes and validates the exact hold under its row lock.
+            BillingCommit::Recovery => true,
+        };
         let committed = commit_billing_ops_pg(
             self.db.pool(),
             ops,
@@ -1432,7 +1494,8 @@ impl GatewayAuthStore {
             let turn = self.settlements.turn.lock().await;
             pace(&turn).await;
             let room = MAX_BATCH_OPS.saturating_sub(redis_ops.len());
-            let locals = self.take_local_ops(None, None, true, room);
+            let mut keys = self.settlements.keys();
+            let locals = self.take_local_ops(None, None, true, room, &mut keys);
             if !redis_ops.is_empty() || !locals.is_empty() {
                 let settled = self
                     .settle_claimed(
@@ -1444,6 +1507,7 @@ impl GatewayAuthStore {
                         &mut None,
                     )
                     .await;
+                drop(keys);
                 self.finish_flush(settled, urgent, &mut flushed, &mut error)
                     .await;
             }
@@ -1451,7 +1515,11 @@ impl GatewayAuthStore {
         // Keys which spoiled a batch are retried on their own, without a turn.
         let mut retries = if urgent { usize::MAX } else { ISOLATED_RETRIES };
         for key in self.settlements.isolated_keys(urgent) {
-            let locals = self.take_local_ops(Some(&key), None, false, MAX_BATCH_OPS);
+            let mut keys = self.settlements.keys();
+            if keys.claim(&key).is_err() {
+                continue;
+            }
+            let locals = self.take_local_ops(Some(&key), None, false, MAX_BATCH_OPS, &mut keys);
             if locals.is_empty() {
                 continue;
             }
@@ -1465,6 +1533,7 @@ impl GatewayAuthStore {
                     &mut None,
                 )
                 .await;
+            drop(keys);
             self.finish_flush(settled, urgent, &mut flushed, &mut error)
                 .await;
             retries -= 1;
@@ -1506,18 +1575,22 @@ impl GatewayAuthStore {
         }
     }
 
-    /// Take queued operations, those of `key` first. Another key joins only a
-    /// `shared` batch, and never while it is isolated.
+    /// The caller already owns `key`. Claim other keys only when taking
+    /// their queued work, since a pass can still list keys flushed meanwhile.
     pub(super) fn take_local_ops(
         &self,
         key: Option<&str>,
         own_op: Option<&str>,
         shared: bool,
         limit: usize,
+        keys: &mut SettlementKeys<'_>,
     ) -> Vec<(String, AccumulatedBillingDelta)> {
         let mut ops = Vec::new();
-        let mut take = |key: &str, first: Option<&str>| {
-            self.local_dirty_queue.remove_if_mut(key, |_, queued| {
+        let mut take = |id: &str, first: Option<&str>| {
+            self.local_dirty_queue.remove_if_mut(id, |_, queued| {
+                if Some(id) != key && keys.claim(id).is_err() {
+                    return false;
+                }
                 if let Some(op) = first
                     && let Some(delta) = queued.remove(op)
                 {
@@ -1624,7 +1697,14 @@ impl GatewayAuthStore {
             attempts += 1;
             tracing::debug!(target:"gateway_dispatch::settlement_batch", size=part.len(), attempts);
             let result = self
-                .commit_part(&part, &now_iso_str, strong_commit, checkout)
+                .commit_part(
+                    &part,
+                    &now_iso_str,
+                    BillingCommit::Local {
+                        strong: strong_commit,
+                    },
+                    checkout,
+                )
                 .await;
             if let Err(CommitError::Reported(code, err)) = &result {
                 turn = None;
@@ -1693,7 +1773,7 @@ impl GatewayAuthStore {
         &self,
         part: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
-        strong_commit: bool,
+        mode: BillingCommit,
         slot: &mut Option<BillingCheckout>,
     ) -> Result<Committed, CommitError> {
         let checkout = match slot {
@@ -1704,7 +1784,7 @@ impl GatewayAuthStore {
                     .map_err(CommitError::Retry)?,
             ),
         };
-        let commit = self.commit_billing_with_checkout(part, now_iso_str, strong_commit, checkout);
+        let commit = self.commit_billing_with_checkout(part, now_iso_str, mode, checkout);
         // One dead connection must not stop every key.
         let finished = tokio::time::timeout(SETTLE_TIMEOUT, commit).await;
         match finished {
@@ -1938,7 +2018,7 @@ impl GatewayAuthStore {
         let lane = self.reservation_lanes.lane(key_id);
         let ready = async {
             // Serialize same-key synchronous flushers before the turn, so one
-            // hot key queues for it once. Lock order: lane, turn, PG client.
+            // hot key queues for it once. Only try to claim keys under the turn.
             let settlement = match &lane {
                 Some(lane) => Some(lane.settlement.lock().await),
                 None => None,
@@ -1950,20 +2030,31 @@ impl GatewayAuthStore {
             } else {
                 None
             };
-            let mut turn = None;
-            if !self.settlements.is_isolated(key_id) {
-                // Whoever has the turn takes everything queued by any key, and
-                // keeps it until that is committed.
-                let guard = self.settlements.turn.lock().await;
-                let work = own.is_some()
-                    || redis_claim.is_some()
-                    || self.local_dirty_queue.contains_key(key_id);
-                // The batch before may have been refused because of this key.
-                if work && !self.settlements.is_isolated(key_id) {
-                    pace(&guard).await;
-                    turn = Some(guard);
+            let mut keys = self.settlements.keys();
+            let turn = loop {
+                let mut turn = None;
+                if !self.settlements.is_isolated(key_id) {
+                    let guard = self.settlements.turn.lock().await;
+                    let work = own.is_some()
+                        || redis_claim.is_some()
+                        || self.local_dirty_queue.contains_key(key_id);
+                    // The batch before may have been refused because of this key.
+                    if work && !self.settlements.is_isolated(key_id) {
+                        pace(&guard).await;
+                        turn = Some(guard);
+                    }
                 }
-            }
+                // A split may still own our operation. Wait without the turn
+                // or a client. A rollback restores the queue before waking us,
+                // and a final receipt wins even if other keys are still busy.
+                match keys.claim(key_id) {
+                    Ok(()) => break turn,
+                    Err(released) => {
+                        drop(turn);
+                        released.await;
+                    }
+                }
+            };
             // Keep the journal open while the sole flusher waits for PG. Other
             // completions can join this commit.
             let checkout = if own.is_some() {
@@ -1971,9 +2062,9 @@ impl GatewayAuthStore {
             } else {
                 None
             };
-            Ok::<_, StoreError>((settlement, redis_claim, turn, checkout))
+            Ok::<_, StoreError>((settlement, redis_claim, turn, checkout, keys))
         };
-        let (settlement, redis_claim, turn, mut checkout) = match &own {
+        let (settlement, redis_claim, turn, mut checkout, mut keys) = match &own {
             Some((_, receipt)) => {
                 let mut signal = receipt.subscribe();
                 let settled = async { signal.wait_for(|o| o.is_final()).await.map(|o| *o) };
@@ -1997,28 +2088,13 @@ impl GatewayAuthStore {
             tracing::debug!(target:"gateway_dispatch::settlement_joined", wait_us=wait_started.elapsed().as_micros() as u64);
             return outcome_result(outcome, None);
         }
-        let mut claimed: RedisClaim = match redis_claim {
+        let claimed: RedisClaim = match redis_claim {
             Some((ops, lease_gen)) => (ops, vec![(key_id.to_string(), lease_gen)]),
             None => Default::default(),
         };
-        // A refused batch may still own this exact op while it is being split.
-        // Keep its original payload and id for PG arbitration instead of
-        // accepting an empty claim.
         let own_op = own.as_ref().map(|(op, _)| op.as_str());
-        if let Some(op) = own_op
-            && !self
-                .local_dirty_queue
-                .get(key_id)
-                .is_some_and(|queued| queued.contains_key(op))
-            && let Some(delta) = self
-                .pending_overlay
-                .get(key_id)
-                .and_then(|m| m.get(op).map(|r| r.delta.clone()))
-        {
-            claimed.0.push((op.to_owned(), delta));
-        }
         let room = MAX_BATCH_OPS.saturating_sub(claimed.0.len());
-        let locals = self.take_local_ops(Some(key_id), own_op, turn.is_some(), room);
+        let locals = self.take_local_ops(Some(key_id), own_op, turn.is_some(), room, &mut keys);
         let settled = if claimed.0.is_empty() && locals.is_empty() {
             drop(turn);
             Settled::default()
@@ -2028,6 +2104,7 @@ impl GatewayAuthStore {
                 .await
         };
 
+        drop(keys);
         // Keys which only shared the batch must not delay this response. A
         // settlement keeps its client for its own key's refresh only.
         let (own_ops, others): (Vec<_>, Vec<_>) = settled
@@ -2187,11 +2264,17 @@ impl GatewayAuthStore {
     async fn handoff_local_ops_to_redis_inner(&self, key_id: &str) {
         let _inflight_guard =
             InFlightFlushGuard::acquire(&self.in_flight_flushes, &self.flush_notify);
-        let Some((_, op_map)) = self.local_dirty_queue.remove(key_id) else {
-            return;
-        };
-        let ops: Vec<(String, AccumulatedBillingDelta)> =
-            op_map.into_iter().filter(|(_, d)| !d.is_empty()).collect();
+        // A legacy bill can share its key with a reserved completion. Only
+        // local settlement may dequeue the latter and signal its receipt.
+        let mut ops = BillingOps::new();
+        self.local_dirty_queue.remove_if_mut(key_id, |_, queued| {
+            ops.extend(
+                queued
+                    .extract_if(.., |op, _| !op.starts_with("req:"))
+                    .filter(|(_, d)| !d.is_empty()),
+            );
+            queued.is_empty()
+        });
         if ops.is_empty() {
             return;
         }
