@@ -277,6 +277,7 @@ const CAPACITY_FIELDS: Record<string, string> = {
   max_sessions: '会话位',
   max_subagents_per_session: '每会话子代理',
   sticky_overflow: '老会话可超出',
+  ws_warm_target: '每账号 WS 预热数',
 }
 const CAPACITY_PLANS: Record<string, string> = {
   anthropic_pro: 'Pro',
@@ -311,6 +312,7 @@ export function capacityRows(table: unknown, v: VendorId): CapacityTable {
 
 /** 与后端 capacity::validate 一致。 */
 function capacityRange(plan: string, field: string): [number, number] {
+  if (field === 'ws_warm_target') return [0, 128]
   if (field === 'sticky_overflow') {
     return [0, sessionLimitMax(plan.startsWith(CAPACITY_PREFIX.openai))]
   }
@@ -614,18 +616,6 @@ function scheduler(v: VendorId): SettingPage {
                 ['http', '只用 HTTP'],
               ],
               { needs: p('websocket_enabled') }
-            ),
-          o &&
-            N(
-              'WebSocket 预热目标',
-              'codex.ws_limits.warm_target',
-              '路',
-              0,
-              128,
-              {
-                needs: p('websocket_enabled'),
-                hint: '保存后同步到运行中的共享内核，随请求逐步预连，受账号和代理上限约束，不增加请求并发。填 0 仍可按需复用。',
-              }
             ),
           a && S('工具参数边生成边下发', p('eager_tool_streaming')),
           a &&

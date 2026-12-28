@@ -116,21 +116,6 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
-    async fn ws_account_sync(&self, routing: &Value) -> Value {
-        let Some(d) = self.deps.get() else {
-            return json!("failed");
-        };
-        match d
-            .host
-            .codex_supervisor
-            .reload_shared_request_limit(routing)
-            .await
-        {
-            "updated" | "no_accounts" => json!("applied"),
-            status => json!(status),
-        }
-    }
-
     async fn ws_warm_reload(&self, routing: &Value) -> Value {
         let Some(d) = self.deps.get() else {
             return json!({"status":"failed"});
@@ -258,9 +243,8 @@ impl RoutingHooks for ProcessRoutingHooks {
         }
         if vendor == "openai" {
             let supervisor = &d.host.codex_supervisor;
-            let accounts = supervisor.reload_shared_request_limit(routing).await;
             let warm = supervisor.reload_shared_warm_settings(routing).await;
-            let status = if accounts == "failed" {
+            let status = if failed != 0 {
                 json!("failed")
             } else {
                 warm["status"].clone()

@@ -499,6 +499,8 @@ pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
 
 pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     let mut map = Map::new();
+    // Even an older daemon must never fall back to its implicit shared target.
+    map.insert("warm_target".into(), json!(0));
     map.insert("global_connecting".into(), json!(0u64));
     map.insert("proxy_connecting".into(), json!(0u64));
     map.insert("proxy_retries_per_second".into(), json!(8u64));
@@ -568,21 +570,8 @@ pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
         &legacy
     };
     let session = &policy["session"];
-    let scheduler = &policy["scheduler"];
-    let quota = &routing["codex"]["quota"];
     let number = |v: &Value| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as u64);
-    let target = routing["codex"]["ws_limits"]["warm_target"]
-        .as_u64()
-        .unwrap_or(10)
-        .min(128);
-    ws.insert(
-        "warm_target".into(),
-        json!(if codex_upstream_transport(routing) == "http" {
-            0
-        } else {
-            target
-        }),
-    );
+    ws.insert("warm_target".into(), json!(0));
     ws.insert(
         "sticky_ttl_ms".into(),
         json!(if session["enabled"] == false {
@@ -595,18 +584,10 @@ pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
         }),
     );
 
-    let global = [
-        &quota["max_sessions"],
-        &scheduler["max_primary_sessions"],
-        &scheduler["account_max_concurrency"],
-    ];
-    let cap = global
-        .into_iter()
-        .filter_map(number)
-        .filter(|&n| n > 0)
-        .min()
-        .unwrap_or(0);
-    ws.insert("warm_account_limit".into(), json!(cap.min(u32::MAX as u64)));
+    ws.insert(
+        "warm_account_limit".into(),
+        json!(vm2_schedcfg::codex::warm_account_limit(routing)),
+    );
     ws
 }
 

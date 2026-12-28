@@ -40,6 +40,9 @@ fn clamp_int(raw: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
 
 /// Loaded-document normalization. `Err` carries the inner message Node would throw.
 pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
+    if let Some(legacy) = doc.pointer_mut("/codex/ws_limits/warm_target") {
+        *legacy = json!(0);
+    }
     if let Some(table) = doc.get_mut("capacity_defaults") {
         super::capacity::upgrade(table);
         super::capacity::validate(table)?;

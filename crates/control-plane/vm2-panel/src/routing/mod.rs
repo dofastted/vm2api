@@ -55,9 +55,6 @@ pub struct TelemetryChange {
 /// "nothing to do" values.
 #[async_trait]
 pub trait RoutingHooks: Send + Sync {
-    async fn ws_account_sync(&self, _routing: &Value) -> Value {
-        json!("failed")
-    }
     async fn ws_warm_reload(&self, _routing: &Value) -> Value {
         json!({"status":"failed"})
     }
@@ -484,9 +481,6 @@ impl RoutingRuntime {
         if retry_accounts || body == json!({"ws_warm_sync":true}) {
             let mut data = config::public_routing_config(&cur);
             data["ws_warm_reload"] = self.hooks.ws_warm_reload(&cur).await;
-            if retry_accounts && data["ws_warm_reload"]["status"] == "applied" {
-                data["ws_warm_reload"]["status"] = self.hooks.ws_account_sync(&cur).await;
-            }
             self.receipt(&mut data, &cur, true).await;
             return Ok(data);
         }

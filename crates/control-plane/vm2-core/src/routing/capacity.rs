@@ -4,8 +4,20 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub static STANDARD: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../../../config/capacity-defaults.json"))
-        .expect("embedded capacity defaults")
+    let mut rows: Value =
+        serde_json::from_str(include_str!("../../../../../config/capacity-defaults.json"))
+            .expect("embedded capacity defaults");
+    // The JSON is also a versioned Gemini host payload. WS policy belongs to the control plane.
+    for (key, target) in [
+        ("openai_plus", 2),
+        ("openai_pro_lite", 5),
+        ("openai_pro", 10),
+        ("openai_pro_ultra", 15),
+        ("openai_business_premium", 0),
+    ] {
+        rows[key]["ws_warm_target"] = json!(target);
+    }
+    rows
 });
 
 /// Premium seats used to share these rows. A saved table keeps their limits.
@@ -15,7 +27,7 @@ const SPLIT_ROWS: [(&str, &str); 3] = [
     ("gemini_teams_premium", "gemini_starter"),
 ];
 
-/// Add the rows and `sticky_overflow` that tables saved by older versions lack.
+/// Add missing rows and per-plan fields. Never distribute an old shared WS target.
 /// Saved numbers never change, so loading twice gives the same table.
 pub fn upgrade(table: &mut Value) {
     let Some(rows) = table.as_object_mut() else {
@@ -27,16 +39,18 @@ pub fn upgrade(table: &mut Value) {
         {
             if let Some(row) = row.as_object_mut() {
                 row.remove("sticky_overflow");
+                row.remove("ws_warm_target");
             }
             rows.insert(added.into(), row);
         }
     }
     for (key, row) in rows {
-        if let Some(row) = row.as_object_mut()
-            && let Some(extra) = STANDARD[key.as_str()].get("sticky_overflow")
-        {
-            row.entry("sticky_overflow")
-                .or_insert_with(|| extra.clone());
+        if let Some(row) = row.as_object_mut() {
+            for field in ["sticky_overflow", "ws_warm_target"] {
+                if let Some(value) = STANDARD[key.as_str()].get(field) {
+                    row.entry(field).or_insert_with(|| value.clone());
+                }
+            }
         }
     }
 }
@@ -48,6 +62,7 @@ pub fn session_limit_max(vendor: &str) -> u64 {
 
 fn bounds(plan: &str, field: &str) -> (u64, u64) {
     match field {
+        "ws_warm_target" => (0, 128),
         "sticky_overflow" if plan.starts_with("openai_") => (0, session_limit_max("openai")),
         "max_subagents_per_session" => (0, 20),
         "sticky_overflow" => (0, 20),
@@ -136,7 +151,12 @@ pub fn table(routing: &Value) -> &Value {
 /// One plan row of `routing`, see [`plan_row`].
 pub fn row<'a>(routing: &'a Value, key: &str) -> Cow<'a, Value> {
     match table(routing).get(key) {
-        Some(row) if row.get("sticky_overflow").is_some() => Cow::Borrowed(row),
+        Some(row)
+            if row.get("sticky_overflow").is_some()
+                && (!key.starts_with("openai_") || row.get("ws_warm_target").is_some()) =>
+        {
+            Cow::Borrowed(row)
+        }
         _ => Cow::Owned(plan_row(routing.get("capacity_defaults"), key)),
     }
 }
@@ -513,6 +533,7 @@ mod tests {
         }
         for row in rows.values_mut() {
             row.as_object_mut().unwrap().remove("sticky_overflow");
+            row.as_object_mut().unwrap().remove("ws_warm_target");
         }
         table["anthropic_pro"]["session_slots"] = json!(5);
         table["openai_plus"]["max_concurrency"] = json!(9);
@@ -538,6 +559,8 @@ mod tests {
         // A split row starts from the numbers its accounts already had.
         assert_eq!(new["anthropic_team_premium"]["session_slots"], 5);
         assert_eq!(new["openai_business_premium"]["max_concurrency"], 9);
+        assert_eq!(new["openai_business_premium"]["ws_warm_target"], 0);
+        assert_eq!(new["openai_plus"]["ws_warm_target"], 2);
         let mut again = doc.clone();
         crate::routing::normalize::normalize_routing(&mut again).unwrap();
         assert_eq!(again, doc);

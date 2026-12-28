@@ -28,6 +28,7 @@ export type Draft = {
   conc: Knob<number>
   rpm: Knob<number>
   sessions: Knob<number>
+  warm: Knob<number>
   /** 'auto' = 按 7D 重置倒计时自动算；数字 = 手动 1–10。 */
   level: 'auto' | number
   /** 同优先级权重（1–100）；own=false 跟随默认 10。 */
@@ -156,6 +157,10 @@ export function draftOf(vm: Vm): Draft {
     })
   ) as Draft['quota']
   return {
+    warm: {
+      own: vm.ws_warm_target_override === true,
+      value: vm.ws_warm_target ?? inherited?.ws_warm_target ?? NaN,
+    },
     seats: {
       own: vm.session_slots_override === true,
       value: Number(
@@ -264,6 +269,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
       | 'max_subagents_per_session'
       | 'max_concurrency'
       | 'max_rpm'
+      | 'ws_warm_target'
       | 'max_sessions',
     next: Knob<number>,
     prev: Knob<number>
@@ -282,6 +288,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
   knob('max_concurrency', draft.conc, before.conc)
   knob('max_rpm', draft.rpm, before.rpm)
   if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)
+  if (isCodexVm(vm)) knob('ws_warm_target', draft.warm, before.warm)
   if (draft.level !== before.level) {
     body.schedule_level = draft.level === 'auto' ? null : draft.level
   }
@@ -347,6 +354,7 @@ export function overrideCount(vm: Vm): number {
     Number(vm.concurrency_override === true) +
     Number(vm.rpm_override === true) +
     Number(vm.max_sessions_override === true) +
+    Number(isCodexVm(vm) && vm.ws_warm_target_override === true) +
     Number(
       typeof vm.weight === 'number' &&
         Number.isInteger(vm.weight) &&

@@ -1498,6 +1498,113 @@ fn owner_of(vm: &Value) -> String {
     }
 }
 
+/// Zero capacity means unlimited. Zero target, including an explicit account override,
+/// means no proactive connections. Never use overflow or cancellation headroom here.
+pub struct AccountWarm {
+    pub plan: u32,
+    pub own: Option<u32>,
+    pub target: u32,
+    pub limit: u32,
+    pub effective: u32,
+    pub reasons: Vec<&'static str>,
+}
+
+fn warm_caps(routing: &Value) -> [(u32, &'static str); 3] {
+    let legacy;
+    let scheduler = if routing["vendors"].is_object() {
+        &routing["vendors"]["openai"]["scheduler"]
+    } else {
+        legacy = vm2_core::routing::vendors::legacy_policy(routing, "openai");
+        &legacy["scheduler"]
+    };
+    let cap = |v: &Value| v.as_f64().filter(|n| n.fract() == 0.).unwrap_or(0.) as u32;
+    [
+        (
+            cap(&routing["codex"]["quota"]["max_sessions"]),
+            "quota_sessions",
+        ),
+        (cap(&scheduler["max_primary_sessions"]), "pool_primary"),
+        (
+            cap(&scheduler["account_max_concurrency"]),
+            "pool_concurrency",
+        ),
+    ]
+}
+
+fn positive_min(caps: &[(u32, &str)]) -> u32 {
+    caps.iter()
+        .map(|c| c.0)
+        .filter(|n| *n > 0)
+        .min()
+        .unwrap_or(0)
+}
+
+pub fn warm_account_limit(routing: &Value) -> u32 {
+    positive_min(&warm_caps(routing))
+}
+
+pub fn account_warm(
+    routing: &Value,
+    vm: &Value,
+    limits: &vm2_core::routing::capacity::Capacity<'_>,
+    http: bool,
+) -> AccountWarm {
+    let concurrency = limits.max_concurrency().as_f64().unwrap_or(0.);
+    let (sessions, primary) = codex_session_limits(vm, concurrency);
+    let local = [
+        (concurrency as u32, "concurrency"),
+        (sessions as u32, "sessions"),
+        (primary.unwrap_or(0.) as u32, "primary"),
+    ];
+    let target_number = |v: &Value| {
+        v.as_f64()
+            .filter(|n| n.fract() == 0. && (0. ..=128.).contains(n))
+            .map(|n| n as u32)
+    };
+    let plan = target_number(&limits.defaults["ws_warm_target"]).unwrap_or(0);
+    let own = target_number(&vm["policy"]["wsWarmTarget"]);
+    let requested = own.unwrap_or(plan);
+    let target = if http { 0 } else { requested };
+    let global = warm_caps(routing);
+    let ws = &routing["codex"]["ws_limits"];
+    let resource_limit = |key: &str| ws[key].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+    let resource = [
+        (resource_limit("idle_limit"), "idle_limit"),
+        (
+            if ["url", "host"].iter().any(|key| {
+                vm["proxy"][*key]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            }) {
+                resource_limit("proxy_connections")
+            } else {
+                0
+            },
+            "proxy_connections",
+        ),
+    ];
+    let caps = local.iter().chain(&global).chain(&resource);
+    let effective = caps
+        .clone()
+        .filter(|c| c.0 > 0)
+        .fold(target, |n, c| n.min(c.0));
+    let reasons = if http && requested > 0 {
+        vec!["http"]
+    } else {
+        caps.filter(|c| c.0 == effective && effective < target)
+            .map(|c| c.1)
+            .collect()
+    };
+    AccountWarm {
+        plan,
+        own,
+        target,
+        limit: positive_min(&local),
+        effective,
+        reasons,
+    }
+}
+
 /// Resolve session seats and the optional primary override before applying pool defaults.
 pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
     let v = Some(vm);

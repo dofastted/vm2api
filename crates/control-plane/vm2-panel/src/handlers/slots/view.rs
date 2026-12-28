@@ -2475,6 +2475,7 @@ pub fn enrich_vm_with(
             if is_codex {
                 json!({
                     "max_concurrency": open_ai_global["max_concurrency"],
+                    "ws_warm_target": v["scheduling_inherited"]["ws_warm_target"],
                     "max_rpm": open_ai_global["max_rpm"],
                     "max_sessions": open_ai_global["max_sessions"],
                     "session_slots": null,
@@ -2502,6 +2503,14 @@ pub fn enrich_vm_with(
         )
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
+        for field in [
+            "ws_warm_target",
+            "ws_warm_target_override",
+            "ws_warm_effective",
+            "ws_warm_reasons",
+        ] {
+            o.set(field, v[field].clone());
+        }
         let mut inherited = json!({
             "limit_5h": open_ai_global["limit_5h"],
             "limit_7d": open_ai_global["limit_7d"],

@@ -87,7 +87,7 @@ registry_rev = 1
 accounts = {{}}
 tombstones = {{}}
 ENV_KEYS = ('ref', 'env_generation', 'enabled', 'credential_path', 'device_id', 'telemetry_runtime',
-            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency', 'ws_warm_limit')
+            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency', 'ws_warm_limit', 'ws_warm_target')
 
 def same_content(a, b):
     return all(a.get(k) == b.get(k) for k in ENV_KEYS)
@@ -95,6 +95,8 @@ def same_content(a, b):
 def validate_account_env(item):
     if not isinstance(item, dict):
         return 'account entry must be object'
+    if ('ws_warm_target' in item) != os.path.exists(ARGV_LOG + '.warm'):
+        return 'target must match negotiated capability'
     for req in ('ref', 'credential_path', 'device_id'):
         val = item.get(req)
         if not isinstance(val, str) or not val.strip():
@@ -237,7 +239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'abi': 2,
                     'kernel': 'kin-codex-kernel',
                     'kernel_version': '0.5.9',
-                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops'] + (['ws_warm_reload'] if os.path.exists(ARGV_LOG + '.warm') else []),
+                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops', 'ws_warm_reload'] + (['ws_account_warm_v1'] if os.path.exists(ARGV_LOG + '.warm') else []),
                 }})
             else:
                 self.send_json(200, {{
@@ -253,6 +255,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 rows = [
                     {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready',
                       'ws_warm_limit': v.get('ws_warm_limit'),
+                      'ws_warm_target': None if os.path.exists(ARGV_LOG + '.drop') else v.get('ws_warm_target'),
+                      'ws_warm_effective': min(v.get('ws_warm_target', 0), v.get('ws_warm_limit') or 128, cfg['ws_limits'].get('warm_account_limit') or 128),
                       'max_request_bytes': v.get('max_request_bytes')}}
                     for k, v in accounts.items()
                 ]
@@ -642,7 +646,7 @@ async fn shared_start_writes_routing_limits_over_the_defaults() {
     let cfg: Value =
         serde_json::from_str(&fs::read_to_string(supervisor.shared_paths().cfg_path).unwrap())
             .unwrap();
-    assert_eq!(cfg["ws_limits"]["warm_target"], 50);
+    assert_eq!(cfg["ws_limits"]["warm_target"], 0);
     assert_eq!(cfg["ws_limits"]["proxy_connections"], 7);
     assert_eq!(cfg["ws_limits"]["sticky_ttl_ms"], 3_600_000);
     supervisor
@@ -651,7 +655,7 @@ async fn shared_start_writes_routing_limits_over_the_defaults() {
         .unwrap();
     let adopted: Value =
         serde_json::from_slice(&fs::read(supervisor.shared_paths().cfg_path).unwrap()).unwrap();
-    assert_eq!(adopted["ws_limits"]["warm_target"], 50);
+    assert_eq!(adopted["ws_limits"]["warm_target"], 0);
     assert_eq!(cfg["ws_limits"]["read_idle_ms"], 900_000);
     assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
     assert_eq!(cfg["ingress_limits"]["requests"], 256);
@@ -1118,6 +1122,11 @@ struct WarmHooks(std::sync::Arc<CodexKernelSupervisor>);
 
 #[async_trait::async_trait]
 impl vm2_panel::routing::RoutingHooks for WarmHooks {
+    async fn capacity_slots(&self, routing: &Value, vendor: &str, _: bool) -> Value {
+        assert_eq!(vendor, "openai");
+        let receipt = self.ws_warm_reload(routing).await;
+        json!({"ws_warm_status":receipt["status"]})
+    }
     async fn ws_warm_reload(&self, routing: &Value) -> Value {
         self.0.reload_shared_warm_settings(routing).await
     }
@@ -1125,33 +1134,100 @@ impl vm2_panel::routing::RoutingHooks for WarmHooks {
 
 fn warm_panel(sup: std::sync::Arc<CodexKernelSupervisor>) -> vm2_panel::routing::RoutingRuntime {
     let path = sup.project_root.join("routing.json");
-    fs::write(&path, "{}").unwrap();
+    fs::write(&path, r#"{"codex":{"ws_limits":{"warm_target":30}}}"#).unwrap();
     vm2_panel::routing::RoutingRuntime::load(path, std::sync::Arc::new(WarmHooks(sup))).unwrap()
+}
+
+#[test]
+fn warm_targets_follow_independent_accounts_even_with_legacy_30() {
+    let root = short_test_root("targets");
+    let sup = CodexKernelSupervisor::new(root.0.clone());
+    let routing = json!({"codex":{"ws_limits":{"warm_target":30}}});
+    let spec = |id: &str, plan: &str, policy: Value, r: &Value| {
+        sup.build_shared_account_spec(
+            &json!({"id":id,"codex":{"plan_type":plan},"policy":policy}),
+            r,
+        )
+        .unwrap()
+    };
+    let mut sum = 0;
+    for (plan, expected) in [("plus", 2), ("prolite", 5), ("pro", 10), ("promax", 15)] {
+        let env = spec(plan, plan, json!({}), &routing);
+        assert_eq!(env["ws_warm_target"], expected);
+        sum += env["ws_warm_target"].as_u64().unwrap();
+    }
+    assert_eq!(sum, 32);
+    let targets = ["a", "b"].map(|id| {
+        spec(id, "plus", json!({}), &routing)["ws_warm_target"]
+            .as_u64()
+            .unwrap()
+    });
+    assert_eq!(targets.iter().sum::<u64>(), 4);
+    for n in [0, 17, 128] {
+        let env = spec(
+            "a",
+            "pro",
+            json!({"wsWarmTarget":n,"maxConcurrency":5}),
+            &routing,
+        );
+        assert_eq!(env["ws_warm_target"], n);
+        assert_eq!(env["ws_warm_limit"], 5);
+    }
+    for r in [
+        json!({"codex":{"upstream_transport":"http"}}),
+        json!({"vendors":{"openai":{"scheduler":{"websocket_enabled":false}}}}),
+    ] {
+        assert_eq!(
+            spec("a", "pro", json!({"wsWarmTarget":17}), &r)["ws_warm_target"],
+            0
+        );
+    }
 }
 
 async fn warm_sequence(panel: &vm2_panel::routing::RoutingRuntime) {
     for target in [10, 50, 50, 10, 0] {
         let saved = panel
-            .put(json!({"codex":{"ws_limits":{"warm_target":target}}}))
+            .put(json!({"codex":{"quota":{"max_sessions":target}}}))
             .await
             .unwrap();
         let ack = &saved["ws_warm_reload"];
         assert_eq!(ack["status"], "applied", "{ack}");
-        assert_eq!(ack["effective"]["warm_target"], target);
+        assert_eq!(ack["effective"]["warm_account_limit"], target);
         println!("{ack}");
+    }
+}
+
+async fn account_sequence(sup: &CodexKernelSupervisor, panel: &vm2_panel::routing::RoutingRuntime) {
+    let mut table = panel.view().await["data"]["capacity_defaults"].clone();
+    for target in [15, 0, 10] {
+        table["openai_pro"]["ws_warm_target"] = json!(target);
+        let saved = panel.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":table})).await.unwrap();
+        assert_eq!(saved["capacity_stats"]["ws_warm_status"], "applied");
+        assert_eq!(saved["capacity_defaults"], table);
+        let rows = sup.list_shared_accounts().await.unwrap();
+        let account = rows.iter().find(|a| a["ref"] == "fixture").unwrap();
+        assert_eq!(account["ws_warm_target"], target);
+        assert_eq!(account["ws_warm_effective"], target.min(5));
+        println!(
+            "account target={} effective={}",
+            target, account["ws_warm_effective"]
+        );
     }
 }
 
 #[tokio::test]
 #[ignore = "requires an isolated, already running mock-upstream ABI2 daemon"]
 async fn warm_reload_external_daemon() {
-    let root = short_test_root("external");
-    let mut sup = CodexKernelSupervisor::new(root.0.clone());
-    sup.mode = CodexKernelMode::Shared;
     let dir = PathBuf::from(std::env::var_os("KIN_WARM_TEST_RUN_DIR").unwrap());
     assert!(dir.is_absolute() && dir.join(".warm-test-only").is_file());
+    let mut sup = CodexKernelSupervisor::new(dir.clone());
+    sup.mode = CodexKernelMode::Shared;
+    sup.routing_file = Some(dir.join("routing.json"));
     sup.shared_run_dir = Some(dir);
-    warm_sequence(&warm_panel(std::sync::Arc::new(sup))).await;
+    let sup = std::sync::Arc::new(sup);
+    let panel = warm_panel(sup.clone());
+    warm_sequence(&panel).await;
+    account_sequence(&sup, &panel).await;
 }
 
 #[tokio::test]
@@ -1164,7 +1240,7 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
     supervisor.routing_file = Some(root.0.join("routing.json"));
     let sup = std::sync::Arc::new(supervisor);
     let panel = warm_panel(sup.clone());
-    let patch = |n| json!({"codex":{"ws_limits":{"warm_target":n}}});
+    let patch = |n| json!({"codex":{"quota":{"max_sessions":n}}});
     assert_eq!(
         panel.put(patch(10)).await.unwrap()["ws_warm_reload"]["status"],
         "not_running"
@@ -1176,6 +1252,16 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
         "unsupported"
     );
     let flag = |name| root.0.join(format!("kernel-argv.log.{name}"));
+    let vm = json!({"id":"fixture","platform":"openai","status":"running","codex":{"plan_type":"pro"},"policy":{"maxConcurrency":5}});
+    fs::create_dir_all(root.0.join("vms")).unwrap();
+    let file = root.0.join("vms/fixture.json");
+    fs::write(&file, vm.to_string()).unwrap();
+    assert!(
+        sup.reconcile_shared_codex_accounts(std::slice::from_ref(&vm), &panel.current())
+            .await
+            .ok
+    );
+    assert!(sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"].is_null());
     fs::write(flag("warm"), "").unwrap();
     let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
         .await
@@ -1196,7 +1282,27 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
         assert!(response.len() < 1024);
     }
     warm_sequence(&panel).await;
-    assert_eq!(fs::read_to_string(flag("puts")).unwrap(), "50\n10\n0\n");
+    account_sequence(&sup, &panel).await;
+    for target in [Some(0), Some(12), None] {
+        let mut edited = vm.clone();
+        edited["policy"]["wsWarmTarget"] = json!(target);
+        fs::write(&file, edited.to_string()).unwrap();
+        assert_eq!(
+            sup.reload_account_warm(&panel.current(), "fixture").await["status"],
+            "applied"
+        );
+        assert_eq!(
+            sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+            target.unwrap_or(10)
+        );
+    }
+    fs::write(flag("drop"), "").unwrap();
+    assert_eq!(
+        panel.put(json!({"ws_warm_sync":true})).await.unwrap()["ws_warm_reload"]["status"],
+        "failed"
+    );
+    fs::remove_file(flag("drop")).unwrap();
+    assert_eq!(fs::read_to_string(flag("puts")).unwrap(), "0\n0\n0\n");
     stream.write_all(b"+").await.unwrap();
     let mut tail = [0; 5];
     stream.read_exact(&mut tail).await.unwrap();
@@ -1205,22 +1311,22 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
         fs::write(flag(fault), "").unwrap();
         let saved = panel.put(patch(50)).await.unwrap();
         assert_eq!(saved["ws_warm_reload"]["status"], "failed");
-        assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 50);
+        assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 0);
         fs::remove_file(flag(fault)).unwrap();
     }
     let (first, last) = tokio::join!(biased; panel.put(patch(10)), panel.put(patch(50)));
     assert_eq!(
-        first.unwrap()["ws_warm_reload"]["effective"]["warm_target"],
+        first.unwrap()["ws_warm_reload"]["effective"]["warm_account_limit"],
         10
     );
     assert_eq!(
-        last.unwrap()["ws_warm_reload"]["effective"]["warm_target"],
+        last.unwrap()["ws_warm_reload"]["effective"]["warm_account_limit"],
         50
     );
     // Simulate a delayed callback and adoption by a fresh gateway with a stale snapshot.
     let before = fs::read(flag("puts")).unwrap();
     assert_eq!(
-        sup.reload_shared_warm_settings(&patch(10)).await["effective"]["warm_target"],
+        sup.reload_shared_warm_settings(&patch(10)).await["effective"]["warm_account_limit"],
         50
     );
     let mut peer = CodexKernelSupervisor::new(root.0.clone());
@@ -1237,12 +1343,15 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
     );
     assert_eq!(fs::read(flag("puts")).unwrap(), before);
     let sync = panel.put(json!({"ws_warm_sync":true})).await.unwrap();
-    assert_eq!(sync["ws_warm_reload"]["effective"]["warm_target"], 50);
+    assert_eq!(
+        sync["ws_warm_reload"]["effective"]["warm_account_limit"],
+        50
+    );
     for enabled in [false, true] {
         let saved = panel.put(json!({"vendors":{"openai":{"session":{"enabled":enabled,"session_ttl_seconds":7200}}}})).await.unwrap();
         let live = &saved["ws_warm_reload"]["effective"];
         assert_eq!(live["sticky_ttl_ms"], if enabled { 7_200_000 } else { 0 });
-        assert_eq!(live["warm_target"], 50);
+        assert_eq!(live["warm_target"], 0);
     }
     let cap = panel
         .put(json!({"codex":{"quota":{"max_sessions":3}}}))
@@ -1254,9 +1363,10 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
             .put(json!({"vendors":{"openai":{"scheduler":{"websocket_enabled":enabled}}}}))
             .await
             .unwrap();
+        assert_eq!(saved["ws_warm_reload"]["status"], "applied");
         assert_eq!(
-            saved["ws_warm_reload"]["effective"]["warm_target"],
-            if enabled { 50 } else { 0 }
+            sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+            if enabled { 10 } else { 0 }
         );
     }
     let http = panel
@@ -1264,8 +1374,45 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
         .await
         .unwrap();
     assert_eq!(http["ws_warm_reload"]["effective"]["warm_target"], 0);
-    assert_eq!(http["codex"]["ws_limits"]["warm_target"], 50);
-    assert_eq!(sup.stats.reconcile_runs.load(Ordering::Relaxed), 0);
+    assert_eq!(http["codex"]["ws_limits"]["warm_target"], 0);
+    assert_eq!(
+        sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+        0
+    );
+    fs::remove_file(flag("warm")).unwrap();
+    assert_eq!(
+        panel.put(json!({"ws_warm_sync":true})).await.unwrap()["ws_warm_reload"]["status"],
+        "unsupported"
+    );
+    assert!(sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"].is_null());
+    assert_eq!(sup.stats.reconcile_runs.load(Ordering::Relaxed), 1);
+    sup.stop_shared_codex_kernel().await;
+    // Restart with an old scan after a plan change. The saved account and routing win.
+    fs::write(flag("warm"), "").unwrap();
+    let mut changed = vm.clone();
+    changed["codex"]["plan_type"] = json!("promax");
+    fs::write(&file, changed.to_string()).unwrap();
+    let off = panel
+        .put(json!({"codex":{"upstream_transport":"prefer_websocket"}}))
+        .await
+        .unwrap();
+    assert_eq!(off["ws_warm_reload"]["status"], "not_running");
+    let stale = json!({"codex":{"upstream_transport":"http"}});
+    assert!(
+        sup.reconcile_shared_codex_accounts(std::slice::from_ref(&vm), &stale)
+            .await
+            .ok
+    );
+    let rows = sup.list_shared_accounts().await.unwrap();
+    assert_eq!(rows[0]["ws_warm_target"], 15);
+    assert_eq!(rows[0]["ws_warm_effective"], 3);
+    changed["policy"]["wsWarmTarget"] = json!(0);
+    fs::write(&file, changed.to_string()).unwrap();
+    sup.upsert_shared_codex_account(&vm, &stale).await.unwrap();
+    assert_eq!(
+        sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+        0
+    );
     sup.stop_shared_codex_kernel().await;
 }
 
@@ -2285,7 +2432,7 @@ fn shared_warm_limits_follow_openai_policy() {
             .clone()
     };
     let defaults = limits(&json!({}));
-    assert_eq!(defaults["warm_target"], 10);
+    assert_eq!(defaults["warm_target"], 0);
     assert_eq!(defaults["warm_account_limit"], 0);
     assert_eq!(defaults["sticky_ttl_ms"], 3_600_000);
     let mut r = json!({
@@ -2317,7 +2464,7 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
         None,
         None,
     );
-    assert!(cfg["ws_limits"].get("warm_target").is_none()); // ABI probe
+    assert_eq!(cfg["ws_limits"]["warm_target"], 0); // No implicit legacy default, even on probe.
     assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
     assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
     assert_eq!(cfg["ws_limits"]["read_idle_ms"], 1_200_000);

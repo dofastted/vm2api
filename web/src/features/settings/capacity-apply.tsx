@@ -31,7 +31,7 @@ export function applySummary(
   const problems = [
     stats.failed > 0 && `${stats.failed} 个没有同步`,
     stats.gemini_synced === false && '本地宿主没有同步',
-    stats.ws_warm_status &&
+    vendor === 'openai' &&
       stats.ws_warm_status !== 'applied' &&
       '共享内核未确认账号预热上限，请检查版本和运行状态后重试',
   ].filter(Boolean)

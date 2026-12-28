@@ -494,7 +494,6 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     let ws_limits = norm_limits(
         g("ws_limits"),
         &[
-            "warm_target",
             "global_connecting",
             "proxy_connecting",
             "proxy_retries_per_second",
@@ -555,7 +554,7 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     out.insert("quota".into(), quota);
     out.insert("model_mappings".into(), model_mappings);
     let mut ws = ws_limits.unwrap_or_default();
-    ws.entry("warm_target").or_insert(json!(10));
+    ws.insert("warm_target".into(), json!(0));
     out.insert("ws_limits".into(), Value::Object(ws));
     if let Some(ing) = ingress_limits {
         out.insert("ingress_limits".into(), Value::Object(ing));
@@ -1245,6 +1244,15 @@ pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;
+    // Persist the compatibility sentinel on upgrade. A later rollback to a reload-only
+    // controller must not restore the retired shared pool or its implicit default.
+    if (doc["codex"].is_null() || doc["codex"].is_object())
+        && (doc["codex"]["ws_limits"].is_null() || doc["codex"]["ws_limits"].is_object())
+        && doc["codex"]["ws_limits"]["warm_target"] != 0
+    {
+        doc["codex"]["ws_limits"]["warm_target"] = json!(0);
+        changed = true;
+    }
     let limits = min_max_tokens(doc.pointer("/compatibility/min_max_tokens"));
     if doc["compatibility"]["min_max_tokens"] != limits {
         if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {

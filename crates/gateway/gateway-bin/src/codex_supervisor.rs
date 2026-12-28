@@ -69,7 +69,38 @@ pub(crate) const DEFAULT_SHARED_MAX_ACCOUNTS: usize = 1024;
 const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
 const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 8;
 const DEFAULT_MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+const ACCOUNT_WARM_CAPABILITY: &str = "ws_account_warm_v1";
 
+struct WarmExpectation {
+    generation: u64,
+    target: u64,
+    effective: u64,
+}
+
+impl WarmExpectation {
+    fn from_spec(spec: &Value, global: u32) -> Option<Self> {
+        let target = spec["ws_warm_target"].as_u64()?;
+        let effective = [
+            spec["ws_warm_limit"].as_u64()?,
+            spec["max_concurrency"].as_u64()?,
+            u64::from(global),
+        ]
+        .into_iter()
+        .filter(|n| *n > 0)
+        .fold(target, u64::min);
+        Some(Self {
+            generation: spec["env_generation"].as_u64()?,
+            target,
+            effective,
+        })
+    }
+
+    fn matches(&self, row: &Value) -> bool {
+        row["env_generation"] == self.generation
+            && row["ws_warm_target"] == self.target
+            && row["ws_warm_effective"] == self.effective
+    }
+}
 pub(crate) const NODE_EGRESS_MESSAGE: &str = "节点 SOCKS5 出口不可用，请检查节点连接";
 
 fn account_upsert_error(error: String) -> CodexKernelOpError {
@@ -1523,7 +1554,7 @@ impl CodexKernelSupervisor {
 
     /// Ensure the shared ABI 2 `kin-codex-kernel --shared` daemon is up and healthy.
     ///
-    /// Adoption refreshes only the three hot WS limits, not other startup settings.
+    /// Adoption clears legacy prewarming and refreshes registered local account limits.
     pub async fn ensure_shared_codex_kernel(
         &self,
         routing: &Value,
@@ -1572,7 +1603,7 @@ impl CodexKernelSupervisor {
                         .filter(|s| !s.is_empty());
                     let sock_key = socket_stat_key(&paths.sock_path).or(Some(pre_stat_key));
                     if self.shared.lock().child.as_ref().and_then(|c| c.socket_key) != sock_key {
-                        let result = self.sync_warm_settings(routing, Some(&desc)).await;
+                        let result = self.sync_warm_settings(routing, Some(&desc), None).await;
                         if result["status"] != "applied" {
                             warn!(status = ?result["status"], "shared Codex warm settings not confirmed on adoption");
                         }
@@ -1679,11 +1710,12 @@ impl CodexKernelSupervisor {
         // 4. Write shared daemon config JSON and spawn detached process.
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create shared run dir failed: {e}"))?;
+        let saved = self.saved_routing().await?;
         let cfg_doc = build_shared_kernel_config_doc_with_routing(
             &paths.sock_path,
             &token,
             self.test_oauth_token_url(),
-            Some(routing),
+            Some(saved.as_ref().unwrap_or(routing)),
         );
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
             .map_err(|e| format!("serialize shared codex config failed: {e}"))?;
@@ -1853,24 +1885,6 @@ impl CodexKernelSupervisor {
         let identity = resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
         let device_id = identity.device_id;
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
-        let max_request_bytes = max_request_bytes_for_routing(routing);
-        // The kernel answers 429 above this number, so it must hold everything the
-        // scheduler may admit. The default leaves room for requests outside it, such as a
-        // cancelled turn that has given its slot back and still waits for its final usage.
-        let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
-        let concurrency = limits.max_concurrency().as_f64().unwrap_or(0.0);
-        let (sessions, primary) = vm2_schedcfg::codex::codex_session_limits(vm, concurrency);
-        // Overflow and cancellation headroom are for requests, not prewarming.
-        let ws_warm_limit = [concurrency, sessions, primary.unwrap_or(0.0)]
-            .into_iter()
-            .map(|n| n as u32)
-            .filter(|&n| n > 0)
-            .min()
-            .unwrap_or(0);
-        let max_concurrency = (concurrency as u32)
-            .saturating_add(limits.sticky_overflow())
-            .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
-
         let env_generation = vm
             .get("slot_epoch")
             .and_then(Value::as_u64)
@@ -1893,10 +1907,71 @@ impl CodexKernelSupervisor {
         }
         spec.insert("proxy_url".into(), json!(proxy_url));
         spec.insert("proxy_required".into(), json!(proxy_required));
-        spec.insert("max_request_bytes".into(), json!(max_request_bytes));
-        spec.insert("max_concurrency".into(), json!(max_concurrency));
-        spec.insert("ws_warm_limit".into(), json!(ws_warm_limit));
+        Self::account_limits(&mut spec, vm, routing, true);
         Ok(Value::Object(spec))
+    }
+
+    fn account_limits(spec: &mut Map<String, Value>, vm: &Value, routing: &Value, capable: bool) {
+        let limits = vm2_core::routing::capacity::Capacity::resolve(routing, vm, None, true);
+        let concurrency = limits.max_concurrency().as_f64().unwrap_or(0.0);
+        let warm = vm2_schedcfg::codex::account_warm(
+            routing,
+            vm,
+            &limits,
+            codex_upstream_transport(routing) == "http",
+        );
+        // Only request admission includes sticky overflow and headroom for cancelled turns.
+        let max_concurrency = (concurrency as u32)
+            .saturating_add(limits.sticky_overflow())
+            .saturating_add(DEFAULT_ACCOUNT_CONCURRENCY);
+        spec.insert(
+            "max_request_bytes".into(),
+            json!(max_request_bytes_for_routing(routing)),
+        );
+        spec.insert("max_concurrency".into(), json!(max_concurrency));
+        spec.insert("ws_warm_limit".into(), json!(warm.limit));
+        if capable {
+            spec.insert("ws_warm_target".into(), json!(warm.target));
+        } else {
+            spec.remove("ws_warm_target");
+        }
+    }
+
+    // An upsert or startup scan can wait behind a panel save. Refresh capacity only,
+    // preserving the identity and proxy chosen by the lifecycle operation.
+    fn registration_limits(
+        &self,
+        spec: &mut Value,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<(), &'static str> {
+        let current = if self.routing_file.is_some()
+            && let Some(id) = spec["ref"]
+                .as_str()
+                .filter(|s| vm2_slot::vm_file::is_valid_vm_id(s))
+        {
+            let store = vm2_slot::vm_file::VmStore::new(
+                self.project_root.to_string_lossy(),
+                Arc::new(vm2_slot::util::SystemClock),
+            );
+            store
+                .read(id)
+                .map_err(|_| "account_policy_unreadable")?
+                .map(|raw| {
+                    vm2_slot::json_bridge::to_serde(
+                        &vm2_slot::jscompat_local::json::JsValue::Object(raw),
+                    )
+                })
+        } else {
+            None
+        };
+        Self::account_limits(
+            spec.as_object_mut().ok_or("invalid_account_spec")?,
+            current.as_ref().unwrap_or(vm),
+            routing,
+            self.supports_account_warm(),
+        );
+        Ok(())
     }
 
     async fn fetch_shared_registry_snapshot(
@@ -1929,49 +2004,67 @@ impl CodexKernelSupervisor {
             .unwrap_or("")
             .to_owned();
         let mut gens = HashMap::new();
-        if let Some(arr) = json.get("accounts").and_then(Value::as_array) {
-            for item in arr {
-                if let (Some(r), Some(g)) = (
-                    item.get("ref").and_then(Value::as_str).map(str::trim),
-                    item.get("env_generation").and_then(Value::as_u64),
-                ) {
-                    if !r.is_empty() && g >= 1 {
-                        gens.insert(r.to_owned(), g);
-                    }
-                }
+        for item in json.get("accounts")?.as_array()? {
+            let id = item["ref"].as_str()?.trim();
+            let generation = item["env_generation"].as_u64()?;
+            if id.is_empty() || generation == 0 || gens.insert(id.to_owned(), generation).is_some()
+            {
+                return None;
             }
         }
         Some((revision, state, gens))
+    }
+
+    async fn saved_routing(&self) -> Result<Option<Value>, &'static str> {
+        let Some(path) = &self.routing_file else {
+            return Ok(None);
+        };
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_| "routing_read_failed")?;
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(Value::is_object)
+            .map(Some)
+            .ok_or("routing_invalid")
+    }
+
+    fn supports_account_warm(&self) -> bool {
+        let state = self.shared.lock();
+        state.abi_version == 2
+            && state
+                .capabilities
+                .iter()
+                .any(|c| c == ACCOUNT_WARM_CAPABILITY)
     }
 
     /// Called under the panel's persist queue with the complete, merged routing document.
     /// Never call ensure here: the socket and token must already exist.
     pub(crate) async fn reload_shared_warm_settings(&self, routing: &Value) -> Value {
         let _guard = self.shared_lock.lock().await;
-        self.sync_warm_settings(routing, None).await
+        self.sync_warm_settings(routing, None, None).await
+    }
+
+    pub(crate) async fn reload_account_warm(&self, routing: &Value, id: &str) -> Value {
+        let _guard = self.shared_lock.lock().await;
+        self.sync_warm_settings(routing, None, Some(id)).await
     }
 
     async fn sync_warm_settings(
         &self,
         routing: &Value,
         adopting: Option<&CodexProbeResult>,
+        account: Option<&str>,
     ) -> Value {
         if self.mode != CodexKernelMode::Shared {
             return json!({"status":"unsupported"});
         }
         // Read after acquiring shared_lock. A late older task must not undo a newer save.
-        let saved = match &self.routing_file {
-            Some(path) => match tokio::fs::read(path)
-                .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            {
-                Some(doc) if doc.is_object() => Some(doc),
-                _ => return json!({"status":"failed"}),
-            },
-            None => None,
+        let Ok(saved) = self.saved_routing().await else {
+            return json!({"status":"failed"});
         };
-        let desired = &Value::Object(config::warm_settings(saved.as_ref().unwrap_or(routing)));
+        let routing = saved.as_ref().unwrap_or(routing);
+        let desired = &Value::Object(config::warm_settings(routing));
         let paths = self.shared_paths();
         let sock = &paths.sock_path;
         let failed = || json!({"status":"failed"});
@@ -2000,7 +2093,18 @@ impl CodexKernelSupervisor {
         if !desc.ok {
             return failed();
         }
-        if !desc.shared_abi2 || !desc.capabilities.iter().any(|c| c == "ws_warm_reload") {
+        if !desc.shared_abi2 {
+            return json!({"status":"unsupported"});
+        }
+        if desc.abi_version != 2 || !desc.capabilities.iter().any(|c| c == "ws_warm_reload") {
+            // Keep the legacy request/concurrency limits current even on old ABI 2 hosts.
+            if self
+                .refresh_registered_limits(routing, false, account)
+                .await
+                == "failed"
+            {
+                return failed();
+            }
             return json!({"status":"unsupported"});
         }
         // Never forward a kernel response, error string or transport details to the panel.
@@ -2038,10 +2142,23 @@ impl CodexKernelSupervisor {
             };
             live = readback;
         }
-        let status = if &live == desired {
-            "applied"
-        } else {
-            "failed"
+        if &live != desired {
+            return failed();
+        }
+        // A reload-only daemon can clear an old pool, but cannot apply per-account policy.
+        let capable = desc
+            .capabilities
+            .iter()
+            .any(|c| c == ACCOUNT_WARM_CAPABILITY);
+        let updated = self
+            .refresh_registered_limits(routing, capable, account)
+            .await;
+        let status = match updated {
+            _ if socket_stat_key(sock) != Some(key) || updated == "failed" => "failed",
+            _ if !capable => "unsupported",
+            "no_accounts" if account.is_some() => "not_running",
+            "updated" | "no_accounts" => "applied",
+            other => other,
         };
         json!({"status":status,"effective":live})
     }
@@ -2049,6 +2166,36 @@ impl CodexKernelSupervisor {
     /// Refresh live ABI 2 registrations on a request-size or capacity change. A save must
     /// neither start a kernel nor reconcile (and potentially remove) unrelated slots.
     pub(crate) async fn reload_shared_request_limit(&self, routing: &Value) -> &'static str {
+        let _guard = self.shared_lock.lock().await;
+        let paths = self.shared_paths();
+        if !paths.sock_path.exists() {
+            return "not_running";
+        }
+        let token = read_codex_token_file(&paths.token_path);
+        let desc = self
+            .describe_socket(&paths.sock_path, token.as_deref(), HEALTH_TIMEOUT_MS)
+            .await;
+        if !desc.shared_abi2 {
+            return "failed";
+        }
+        let capable = desc.abi_version == 2
+            && desc
+                .capabilities
+                .iter()
+                .any(|c| c == ACCOUNT_WARM_CAPABILITY);
+        let Ok(saved) = self.saved_routing().await else {
+            return "failed";
+        };
+        self.refresh_registered_limits(saved.as_ref().unwrap_or(routing), capable, None)
+            .await
+    }
+
+    async fn refresh_registered_limits(
+        &self,
+        routing: &Value,
+        capable: bool,
+        account: Option<&str>,
+    ) -> &'static str {
         use futures_util::{StreamExt, stream};
 
         if self.mode != CodexKernelMode::Shared {
@@ -2078,6 +2225,8 @@ impl CodexKernelSupervisor {
                 return "no_accounts";
             }
             let failed = &AtomicBool::new(false);
+            let expected = &Mutex::new(HashMap::new());
+            let global = vm2_schedcfg::codex::warm_account_limit(routing);
             let records = local_codex_vm_records(&self.project_root, false);
             let gens = &gens;
             let paths = &paths;
@@ -2088,7 +2237,8 @@ impl CodexKernelSupervisor {
                     let Some(&generation) = gens.get(id) else {
                         return;
                     };
-                    if vm["status"] != "running"
+                    if account.is_some_and(|selected| selected != id)
+                        || vm["status"] != "running"
                         || self.slot_owner(id) == Some(CodexKernelMode::PerSlot)
                     {
                         return;
@@ -2107,6 +2257,15 @@ impl CodexKernelSupervisor {
                     };
                     spec["expected_env_generation"] = json!(generation);
                     spec["env_generation"] = json!(next);
+                    if capable {
+                        let Some(warm) = WarmExpectation::from_spec(&spec, global) else {
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        expected.lock().insert(id.to_owned(), warm);
+                    } else {
+                        spec.as_object_mut().unwrap().remove("ws_warm_target");
+                    }
                     // Single CAS only: unlike a start, don't retry past a concurrent
                     // removal, rebind or daemon replacement with a stale VM record.
                     let reply = codex_uds_json_request(
@@ -2135,10 +2294,28 @@ impl CodexKernelSupervisor {
                 })
                 .await;
             if failed.load(Ordering::Relaxed) {
-                "failed"
-            } else {
-                "updated"
+                return "failed";
             }
+            if capable {
+                let mut pending = std::mem::take(&mut *expected.lock());
+                if pending.is_empty() {
+                    return "no_accounts";
+                }
+                let Ok(rows) = self.list_shared_accounts().await else {
+                    return "failed";
+                };
+                for row in rows {
+                    if let Some(warm) = row["ref"].as_str().and_then(|id| pending.remove(id))
+                        && !warm.matches(&row)
+                    {
+                        return "failed";
+                    }
+                }
+                if !pending.is_empty() {
+                    return "failed";
+                }
+            }
+            "updated"
         };
         tokio::time::timeout(Duration::from_millis(ADMIN_TIMEOUT_MS), refresh)
             .await
@@ -2171,9 +2348,9 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
-        let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel(routing).await?;
+        let mut spec = self.build_shared_account_spec(vm, routing)?;
         let floor = self.generation_floors.lock().get(&vm_id).copied();
         if let Some(obj) = spec.as_object_mut() {
             let base = obj
@@ -2192,6 +2369,9 @@ impl CodexKernelSupervisor {
         let path = format!("/internal/v1/accounts/{encoded}");
 
         for attempt in 0..3u32 {
+            let guard = self.limit_refresh.read().await;
+            let saved = self.saved_routing().await?;
+            self.registration_limits(&mut spec, vm, saved.as_ref().unwrap_or(routing))?;
             let resp = codex_uds_json_request(
                 &handle.socket_path,
                 Method::PUT,
@@ -2202,6 +2382,17 @@ impl CodexKernelSupervisor {
             )
             .await;
             if resp.ok {
+                if let Some(warm) = WarmExpectation::from_spec(
+                    &spec,
+                    vm2_schedcfg::codex::warm_account_limit(saved.as_ref().unwrap_or(routing)),
+                ) && !self
+                    .list_shared_accounts()
+                    .await?
+                    .iter()
+                    .any(|row| row["ref"] == vm_id && warm.matches(row))
+                {
+                    return Err("codex_account_limits_not_confirmed".into());
+                }
                 let env_gen = resp
                     .json
                     .as_ref()
@@ -2216,6 +2407,7 @@ impl CodexKernelSupervisor {
                 self.generation_floors.lock().remove(&vm_id);
                 return Ok(env_gen);
             }
+            drop(guard);
             let code = kernel_error_code(&resp).unwrap_or_default();
             if resp.status == 503 && attempt < 2 {
                 // ABI 2 shared daemon starts with `registry_state == "empty"` and requires an
@@ -2372,7 +2564,7 @@ impl CodexKernelSupervisor {
             match self.build_shared_account_spec(vm, routing) {
                 Ok(spec) => {
                     expected_refs.push(id.to_owned());
-                    specs.push(spec);
+                    specs.push((spec, vm));
                 }
                 Err(code) => {
                     blocked_refs.push(id.to_owned());
@@ -2406,6 +2598,38 @@ impl CodexKernelSupervisor {
             }
         };
 
+        let _guard = self.limit_refresh.read().await;
+        let saved = self.saved_routing().await;
+        let specs = saved.and_then(|doc| {
+            let current = doc.as_ref().unwrap_or(routing);
+            let global = vm2_schedcfg::codex::warm_account_limit(current);
+            let specs = specs
+                .into_iter()
+                .map(|(mut spec, vm)| {
+                    self.registration_limits(&mut spec, vm, current)?;
+                    Ok(spec)
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            Ok::<_, &'static str>((specs, global))
+        });
+        let (specs, global) = match specs {
+            Ok(specs) => specs,
+            Err(code) => {
+                self.stats
+                    .reconcile_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                expected_refs.extend(blocked_refs);
+                return ReconcileOutcome {
+                    ok: false,
+                    attempted: total_attempted,
+                    registered: 0,
+                    removed: 0,
+                    missing: expected_refs,
+                    attempts: 1,
+                    error: Some(code.to_owned()),
+                };
+            }
+        };
         let build_reconcile_body =
             |base_specs: &[Value],
              revision: Option<&str>,
@@ -2422,8 +2646,11 @@ impl CodexKernelSupervisor {
                                         .get("env_generation")
                                         .and_then(Value::as_u64)
                                         .unwrap_or(1);
-                                    if cur < kgen {
-                                        obj.insert("env_generation".into(), json!(kgen));
+                                    if cur <= kgen {
+                                        obj.insert(
+                                            "env_generation".into(),
+                                            json!(kgen.saturating_add(1)),
+                                        );
                                     }
                                     obj.insert("expected_env_generation".into(), json!(kgen));
                                 }
@@ -2446,7 +2673,7 @@ impl CodexKernelSupervisor {
             .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
             .await;
         let (rev, state, kgens) = snap.unwrap_or_else(|| (None, String::new(), HashMap::new()));
-        let body = build_reconcile_body(&specs, rev.as_deref(), &state, &kgens);
+        let mut body = build_reconcile_body(&specs, rev.as_deref(), &state, &kgens);
         let mut resp = codex_uds_json_request(
             &handle.socket_path,
             Method::POST,
@@ -2462,13 +2689,13 @@ impl CodexKernelSupervisor {
                 .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
                 .await
             {
-                let body2 = build_reconcile_body(&specs, rev2.as_deref(), &state2, &kgens2);
+                body = build_reconcile_body(&specs, rev2.as_deref(), &state2, &kgens2);
                 resp = codex_uds_json_request(
                     &handle.socket_path,
                     Method::POST,
                     "/internal/v1/accounts/reconcile",
                     handle.token.as_deref(),
-                    Some(&body2),
+                    Some(&body),
                     Duration::from_millis(RECONCILE_TIMEOUT_MS),
                 )
                 .await;
@@ -2504,7 +2731,18 @@ impl CodexKernelSupervisor {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let mut missing = self.missing_shared_account_refs(&expected_refs).await;
+        let expected = body["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|spec| {
+                Some((
+                    spec["ref"].as_str()?,
+                    WarmExpectation::from_spec(spec, global)?,
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut missing = self.unconfirmed_accounts(&expected_refs, &expected).await;
         let registered = expected_refs.len().saturating_sub(missing.len());
         missing.extend(blocked_refs);
         let ok = missing.is_empty();
@@ -2532,6 +2770,14 @@ impl CodexKernelSupervisor {
 
     /// Verify which expected `account_ref`s are absent from `GET /internal/v1/accounts`.
     pub async fn missing_shared_account_refs(&self, expected: &[String]) -> Vec<String> {
+        self.unconfirmed_accounts(expected, &HashMap::new()).await
+    }
+
+    async fn unconfirmed_accounts(
+        &self,
+        expected: &[String],
+        warm: &HashMap<&str, WarmExpectation>,
+    ) -> Vec<String> {
         if expected.is_empty() {
             return Vec::new();
         }
@@ -2543,7 +2789,9 @@ impl CodexKernelSupervisor {
             .filter_map(|item| {
                 item.get("ref")
                     .and_then(Value::as_str)
-                    .map(|s| s.trim().to_owned())
+                    .map(str::trim)
+                    .filter(|id| warm.get(id).is_none_or(|w| w.matches(item)))
+                    .map(str::to_owned)
             })
             .filter(|s| !s.is_empty())
             .collect();

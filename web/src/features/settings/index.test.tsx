@@ -166,7 +166,11 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   api,
 }))
 
-const plan = (n: number) => ({ max_concurrency: n, max_sessions: n })
+const plan = (n: number) => ({
+  max_concurrency: n,
+  max_sessions: n,
+  ws_warm_target: 2,
+})
 const vendor = () => ({
   scheduler: { strategy: 'balanced', queue_max: 50, queue_timeout_ms: 30000 },
   session: { enabled: true, session_ttl_seconds: 86400 },
@@ -393,11 +397,18 @@ describe('SettingsPage', () => {
     expect(render('openai-scheduler')).toMatch(
       /aria-checked="true"[^>]*>标准<\/button>/
     )
+    expect(render()).toContain('每账号 WS 预热数')
+    expect(render()).not.toContain('WebSocket 预热目标')
     button('高并发').run()
     expect(render()).toContain('OpenAI · 改了 2 项')
     reply({
       capacity_defaults: { openai_plus: plan(6) },
-      capacity_stats: { updated: 3, skipped: 1, failed: 0 },
+      capacity_stats: {
+        updated: 3,
+        skipped: 1,
+        failed: 0,
+        ws_warm_status: 'applied',
+      },
     })
     await press('保存 OpenAI')
     expect(bodies()).toEqual([

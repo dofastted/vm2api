@@ -417,10 +417,10 @@ pub fn websocket(body: &Value) -> VResult {
             if !allowed.contains(&k.as_str()) {
                 return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
             }
-            if k == "warm_target" && !matches!(v.as_u64(), Some(0..=128)) {
+            if k == "warm_target" && v.as_u64() != Some(0) {
                 return Err(bad(
                     code,
-                    "codex.ws_limits.warm_target 必须是 0 到 128 的整数",
+                    "全局 WS 预热已停用，请在 OpenAI 套餐或单账号中设置",
                 ));
             }
             if !v.is_u64() {

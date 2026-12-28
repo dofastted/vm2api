@@ -2,6 +2,25 @@ import type { Vm } from '@/types/panel-vm'
 import { expect, it } from 'vitest'
 import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 
+it('keeps explicit WS zero separate from clearing an OpenAI override', () => {
+  const vm = {
+    id: 'slot',
+    platform: 'openai',
+    family: 'codex',
+    ws_warm_target: 10,
+    ws_warm_effective: 5,
+  } as Vm
+  const draft = draftOf(vm)
+  expect(draft.warm).toEqual({ own: false, value: 10 })
+  draft.warm = { own: true, value: 0 }
+  expect(patchOf(vm, draft)).toEqual({ ws_warm_target: 0 })
+  expect(patchOf({ id: 'claude' }, draft)).not.toHaveProperty('ws_warm_target')
+  vm.ws_warm_target_override = true
+  vm.ws_warm_target = 0
+  draft.warm.own = false
+  expect(patchOf(vm, draft)).toEqual({ ws_warm_target: null })
+})
+
 it('edits only supported Codex windows and clears the final override', () => {
   const vm = {
     id: 'slot',

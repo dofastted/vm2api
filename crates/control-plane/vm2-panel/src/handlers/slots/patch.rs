@@ -54,6 +54,9 @@ pub trait SlotPatchRuntime: Send + Sync {
     async fn sync_auth_scheme(&self, vm: &Value, scheme: &str) -> Result<(), String>;
     /// `projectSlotKernelConfig(vm)` after a timezone change → `changed` (kernel hot-reloads it).
     async fn project_kernel_config(&self, vm: &Value) -> bool;
+    async fn sync_account_warm(&self, _id: &str) -> Value {
+        json!({"status":"unsupported"})
+    }
     /// `pushLiveSlotTimezoneSync` for a running KVM slot.
     async fn push_live_timezone(&self, vm: &Value);
     /// `syncVmTimezoneFromProxy(..., { force: true, persist })` → `Ok(zone)` / `Err(reason)`.
@@ -481,6 +484,10 @@ async fn run_patch(
             .or(b.get("maxConcurrency"))
             .is_some_and(|v| !v.is_null());
     let has_max_sessions = has(&b, "max_sessions");
+    let has_warm = has(&b, "ws_warm_target");
+    if has_warm && !is_codex {
+        return bad("WS 预热仅支持 OpenAI 账号");
+    }
     let has_primary = has(&b, "max_primary_sessions");
     let has_sub = has(&b, "max_subagents_per_session");
     let inherit_conc = b.get("max_concurrency") == Some(&Value::Null);
@@ -521,6 +528,7 @@ async fn run_patch(
         && !inherit_rpm
         && !has_slots
         && !has_max_sessions
+        && !has_warm
         && !has_primary
         && !has_sub
         && !has_quota
@@ -567,6 +575,13 @@ async fn run_patch(
     let vendor = if is_codex { "openai" } else { "anthropic" };
     let session_max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let checks: Vec<(bool, &Value, f64, f64, &str)> = vec![
+        (
+            has_warm && !b["ws_warm_target"].is_null(),
+            b.get("ws_warm_target").unwrap_or(&Value::Null),
+            0.,
+            128.,
+            "ws_warm_target",
+        ),
         (
             has_conc && !next_conc.is_null(),
             &next_conc,
@@ -786,8 +801,31 @@ async fn run_patch(
         }
     };
     let tiers = resolve_inherit(&routing, &cur);
-    if has_conc || has_slots || has_sub || has_primary {
+    if has_conc || has_slots || has_sub || has_primary || has_warm || has_max_sessions {
         let Some(record) = policy_patch(lc, id, |p| {
+            if let Some(value) = b.get("ws_warm_target") {
+                if value.is_null() {
+                    p.remove("wsWarmTarget");
+                } else {
+                    p.set("wsWarmTarget", from_serde(value));
+                }
+            }
+            if let Some(value) = b.get("max_sessions") {
+                p.set("sessionsOverride", !value.is_null());
+                if value.is_null() {
+                    let pol = super::summary::normalize_openai_quota_policy(path_v(
+                        &routing,
+                        &["codex", "quota"],
+                    ));
+                    if let Some(v) = pol.get("max_sessions").filter(|v| !v.is_null()) {
+                        p.set("maxSessions", from_serde(v));
+                    } else {
+                        p.remove("maxSessions");
+                    }
+                } else {
+                    p.set("maxSessions", from_serde(value));
+                }
+            }
             if has_conc {
                 p.set(
                     "maxConcurrency",
@@ -851,33 +889,18 @@ async fn run_patch(
             p.set("rpmOverride", false);
         });
     }
-    if has_conc || has_rpm {
+    if has_conc || has_rpm || has_max_sessions {
         notify(rt, lc);
     }
-    if has_max_sessions && is_codex {
-        let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
-        let openai_pol =
-            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]));
-        policy_patch(lc, id, |p| {
-            if raw_ms.is_null() {
-                p.set("sessionsOverride", false);
-                match openai_pol.get("max_sessions") {
-                    Some(v) if !v.is_null() => p.set("maxSessions", from_serde(v)),
-                    _ => {
-                        p.remove("maxSessions");
-                    }
-                }
-            } else {
-                let v = number(Some(&raw_ms)).clamp(0.0, 256.0);
-                p.set("maxSessions", v);
-                p.set("sessionsOverride", true);
-            }
-        });
-        notify(rt, lc);
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
+    let warm_reload =
+        if is_codex && (has_warm || has_max_sessions || has_primary || has_conc || has_slots) {
+            Some(match rt {
+                Some(runtime) => runtime.sync_account_warm(id).await,
+                None => json!({"status":"unsupported"}),
+            })
+        } else {
+            None
+        };
     if let Some(q) = &quota {
         let q = q.clone();
         policy_patch(lc, id, |p| {
@@ -1235,6 +1258,9 @@ async fn run_patch(
         return crate::response::internal_error();
     };
     if let Some(d) = detail.get_mut("data").and_then(Value::as_object_mut) {
+        if let Some(reload) = warm_reload {
+            d.insert("ws_warm_reload".into(), reload);
+        }
         if let Some(r) = &engine_switch {
             if r.reclaim_pending {
                 d.insert("reclaim_pending".into(), json!(true));

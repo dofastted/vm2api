@@ -620,6 +620,7 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
                 "anthropic_to_codex": true
             },
             "ws_limits": {
+                "warm_target": 30,
                 "fallback_after_ms": 650,
                 "proxy_retries_per_second": 12
             },
@@ -630,6 +631,8 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         }
     });
     let (rt, _) = routing_fixture("codex-limits", seed);
+    let disk: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    assert_eq!(disk["codex"]["ws_limits"]["warm_target"], 0);
     let saved = rt
         .put(json!({ "codex": { "user_agent": "codex_cli_rs/0.180.0 (linux x86_64)" } }))
         .await
@@ -645,7 +648,7 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
             .is_none()
     );
 
-    assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 10);
+    assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 0);
     assert_eq!(
         saved["vendors"]["openai"]["session"]["session_ttl_seconds"],
         3600
@@ -654,15 +657,21 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         saved["vendors"]["anthropic"]["session"]["session_ttl_seconds"],
         86400
     );
+    rt.put(json!({"vendors":{"openai":{"session":{"session_ttl_seconds":7200}}}}))
+        .await
+        .unwrap();
+    let mut rows = rt.view().await["data"]["capacity_defaults"].clone();
     for target in [0, 128, 50] {
-        let saved = rt
-            .put(json!({
-                "codex": {"ws_limits": {"warm_target": target}},
-                "vendors": {"openai": {"session": {"session_ttl_seconds": 7200}}}
-            }))
-            .await
-            .unwrap();
-        assert_eq!(saved["codex"]["ws_limits"]["warm_target"], target);
+        rows["openai_pro"]["ws_warm_target"] = json!(target);
+        let saved = rt.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":rows})).await.unwrap();
+        assert_eq!(
+            saved["capacity_defaults"]["openai_pro"]["ws_warm_target"],
+            target
+        );
+        assert_eq!(
+            config::load_vendor_routing(&rt.path).unwrap()["capacity_defaults"],
+            rows
+        );
     }
     // Partial patch merges within ws_limits without dropping sibling fields.
     let patched = rt
@@ -671,7 +680,14 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         .unwrap();
     assert_eq!(patched["codex"]["ws_limits"]["fallback_after_ms"], 650);
     assert_eq!(patched["codex"]["ws_limits"]["idle_ttl_ms"], 120_000);
-    assert_eq!(patched["codex"]["ws_limits"]["warm_target"], 50);
+    assert_eq!(patched["codex"]["ws_limits"]["warm_target"], 0);
+    assert_eq!(
+        rt.put(json!({"codex":{"ws_limits":{"warm_target":30}}}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
     assert_eq!(
         patched["vendors"]["openai"]["session"]["session_ttl_seconds"],
         7200
@@ -679,6 +695,8 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
     for invalid in [json!(-1), json!(129), json!(1.5), json!("50"), Value::Null] {
         let bad = json!({"codex":{"ws_limits":{"warm_target":invalid}}});
         assert_eq!(rt.put(bad).await.unwrap_err().status, 400);
+        rows["openai_pro"]["ws_warm_target"] = invalid;
+        assert_eq!(rt.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":rows})).await.unwrap_err().status,400);
     }
 
     // Invalid limits and retired quota keys are rejected with 400.
