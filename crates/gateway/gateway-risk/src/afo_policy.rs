@@ -1,4 +1,4 @@
-//! HeyRoute AFO downstream risk-governance policy helpers.
+//! AFO downstream risk-governance policy helpers.
 //!
 //! Kept in a dedicated module to minimize merge surface against upstream `vm2api`
 //! (`rules.rs` / `pre_dispatch.rs` / `vm2-gate`) and provide a single source of truth

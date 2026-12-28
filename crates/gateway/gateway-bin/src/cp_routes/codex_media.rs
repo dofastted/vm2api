@@ -1,4 +1,5 @@
-//! Usage rows and per-call charges of the Codex media routes: video, `/v1/files` and live calls.
+//! Usage rows and per-call charges of the Codex media routes: video, Sound, `/v1/files` and live
+//! calls.
 //!
 //! Bodies on these routes carry signed upload and download URLs, so a row gets the operation, the
 //! account and an error code, never a body or an upstream message.
@@ -15,6 +16,7 @@ use compact_str::CompactString;
 use futures_util::future::BoxFuture;
 use gateway_ir::WireProtocol;
 use gateway_store::{ApiKeyAuthRecord, ConcurrencyPermit, RpmReservation, VmRuntimeRecord};
+use gateway_upstream::CodexFileOwnership;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -45,6 +47,8 @@ pub(super) struct MediaCall {
     pub(super) attempts: usize,
     /// Set when the upstream answered 2xx but the operation itself failed.
     pub(super) failure: Option<&'static str>,
+    /// Ownership record to put back if the client leaves before it is charged.
+    pub(super) unpaid: Option<(String, CodexFileOwnership)>,
     operation: MediaOperation,
     method: &'static str,
     path: String,
@@ -72,6 +76,7 @@ impl MediaCall {
             served_by: None,
             attempts: 0,
             failure: None,
+            unpaid: None,
             operation,
             method: if method == Method::GET { "GET" } else { "POST" },
             path: uri.path().to_owned(),
@@ -104,7 +109,15 @@ impl MediaCall {
                 Some(Ok(resp) | Err(resp)) if !tx.is_closed() => {
                     let _ = tx.send(self.finish(resp).await);
                 }
-                _ => self.record(499, Some("client_cancelled".to_owned())).await,
+                _ => {
+                    if let Some((id, owner)) = self.unpaid.take() {
+                        let files = self.dp.failover.codex_file_registry();
+                        if files.record(&id, owner).await.is_err() {
+                            tracing::warn!(request_id = %self.req_id, "unpaid task stays marked");
+                        }
+                    }
+                    self.record(499, Some("client_cancelled".to_owned())).await;
+                }
             }
         });
         rx.await.unwrap_or_else(|_| {
@@ -149,6 +162,17 @@ impl MediaCall {
                 Err(resp)
             }
         }
+    }
+
+    /// Moves the row to another media channel, once the file shows which one it belongs to.
+    pub(super) fn set_channel(&mut self, protocol: &'static str, via: &'static str) {
+        self.operation.protocol = protocol;
+        self.operation.via = via;
+    }
+
+    /// The key has paid for this result before, so the call only leaves a row.
+    pub(super) fn waive_charge(&mut self) {
+        self.operation.billing = MediaBilling::LogOnly;
     }
 
     pub(super) fn tried(&mut self, vm: &VmRuntimeRecord) {

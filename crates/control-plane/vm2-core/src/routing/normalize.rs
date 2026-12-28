@@ -709,16 +709,25 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
 
 // ---------------------------------------------------------------- anthropic
 
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const MAX_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 100_000_000;
+
 /// protocol/anthropic-brand-sanitizer.mjs:337 `normalizeAnthropicBrandSanitizerConfig`.
 pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let enabled = is_true(prop(src, "enabled"));
+    let scrub_third_party_agent_headers = match prop(src, "scrub_third_party_agent_headers") {
+        Some(Value::Bool(b)) => *b,
+        _ => enabled,
+    };
     let mode = one_of(
         as_str(prop(src, "replacement_mode")),
         &["claude", "blank"],
         "claude",
     );
     json!({
-        "enabled": not_false(prop(src, "enabled")),
+        "enabled": enabled,
+        "scrub_third_party_agent_headers": scrub_third_party_agent_headers,
         "replacement_mode": mode,
         "clean_competitor_brands": not_false(prop(src, "clean_competitor_brands")),
         "clean_open_source_models": not_false(prop(src, "clean_open_source_models")),
@@ -814,8 +823,35 @@ pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
-    let bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
+    let mut bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
+    let third_party_system_prompt_scrub = match prop(src, "third_party_system_prompt_scrub") {
+        Some(Value::Bool(b)) => {
+            if let Some(obj) = bs.as_object_mut() {
+                obj.insert("scrub_third_party_agent_headers".into(), Value::Bool(*b));
+            }
+            *b
+        }
+        _ => bs
+            .get("scrub_third_party_agent_headers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let max_context_tokens = match as_num(prop(src, "max_context_tokens")) {
+        Some(v)
+            if is_safe_integer(v)
+                && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
+        {
+            v as u64
+        }
+        _ => DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS,
+    };
     set(&mut out, "brand_sanitizer", bs);
+    set(
+        &mut out,
+        "third_party_system_prompt_scrub",
+        Value::Bool(third_party_system_prompt_scrub),
+    );
+    set(&mut out, "max_context_tokens", json!(max_context_tokens));
     let tsp = normalize_anthropic_thinking_signature_pool(prop(src, "thinking_signature_pool"));
     set(&mut out, "thinking_signature_pool", tsp);
     Value::Object(out)
@@ -959,19 +995,13 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
+/// `routing.vm.default_computer_os` when absent or legacy/invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
-pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
-/// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
-
-/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
-        "macos" | "darwin" => Some("macos"),
         "linux" => Some("linux"),
-        "windows" | "win32" => Some("windows"),
-        "auto" => Some("auto"),
         _ => None,
     }
 }
@@ -1339,17 +1369,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+    fn vm_config_default_computer_os_coerces_legacy_values_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
-        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
-        assert_eq!(pick(json!({})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
+        assert_eq!(pick(json!({})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "macos"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
-        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "auto"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "linux");
     }
 
     #[test]
@@ -1419,6 +1450,82 @@ mod tests {
         assert_eq!(
             zero.get("unbound_idle_first_window_seconds"),
             Some(&json!(0))
+        );
+    }
+
+    #[test]
+    fn anthropic_routing_defaults_brand_scrub_off_and_normalizes_context_limit() {
+        let def = normalize_anthropic_routing(None);
+        assert_eq!(def["brand_sanitizer"]["enabled"], json!(false));
+        assert_eq!(
+            def["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(def["third_party_system_prompt_scrub"], json!(false));
+        assert_eq!(
+            def["max_context_tokens"],
+            json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+        );
+
+        let opt_in = normalize_anthropic_routing(Some(&json!({
+            "third_party_system_prompt_scrub": true,
+            "max_context_tokens": 0
+        })));
+        assert_eq!(opt_in["brand_sanitizer"]["enabled"], json!(false));
+        assert_eq!(
+            opt_in["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(opt_in["third_party_system_prompt_scrub"], json!(true));
+        assert_eq!(opt_in["max_context_tokens"], json!(0));
+
+        let top_override_off = normalize_anthropic_routing(Some(&json!({
+            "third_party_system_prompt_scrub": false,
+            "brand_sanitizer": {
+                "enabled": true,
+                "scrub_third_party_agent_headers": true
+            }
+        })));
+        assert_eq!(
+            top_override_off["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(
+            top_override_off["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+
+        let legacy_brand_on = normalize_anthropic_routing(Some(&json!({
+            "brand_sanitizer": { "enabled": true }
+        })));
+        assert_eq!(legacy_brand_on["brand_sanitizer"]["enabled"], json!(true));
+        assert_eq!(
+            legacy_brand_on["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(
+            legacy_brand_on["third_party_system_prompt_scrub"],
+            json!(true)
+        );
+
+        let explicit_disable = normalize_anthropic_routing(Some(&json!({
+            "brand_sanitizer": {
+                "enabled": true,
+                "scrub_third_party_agent_headers": false
+            },
+            "max_context_tokens": -5
+        })));
+        assert_eq!(
+            explicit_disable["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(
+            explicit_disable["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+        assert_eq!(
+            explicit_disable["max_context_tokens"],
+            json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
         );
     }
 }

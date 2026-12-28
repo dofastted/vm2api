@@ -22,7 +22,7 @@ function billingBandLabels(row: VmBillingModelRow): string[] {
   return out
 }
 
-/** 按模型 × 计费档位的官方价费用拆分（累计）。 */
+/** 按模型 × 计费档位的实扣费用拆分（累计）。 */
 export function VmCostByModel({
   rows,
   compact = false,
@@ -37,7 +37,7 @@ export function VmCostByModel({
       <CardHeader className={compact ? 'px-3.5' : undefined}>
         <CardTitle className='text-sm'>按模型费用</CardTitle>
         <p className='text-xs text-muted-foreground'>
-          官方价 · 保留日志 · 按计费档位拆分
+          实扣 · 保留日志 · 按计费档位拆分
         </p>
       </CardHeader>
       <CardContent
@@ -47,11 +47,11 @@ export function VmCostByModel({
           <TableHeader>
             <TableRow>
               <TableHead>模型</TableHead>
+              <TableHead className='text-right'>费用</TableHead>
               <TableHead>档位</TableHead>
               <TableHead className='text-right'>请求</TableHead>
               <TableHead className='text-right'>输入 / 输出</TableHead>
               <TableHead className='text-right'>缓存 读 / 写</TableHead>
-              <TableHead className='text-right'>费用</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -64,6 +64,14 @@ export function VmCostByModel({
                 >
                   <TableCell className='font-mono text-xs'>
                     {row.model}
+                  </TableCell>
+                  <TableCell className='text-right tabular-nums'>
+                    {fmtUsd(row.total_cost, 2)}
+                    {unpriced > 0 ? (
+                      <div className='text-xs text-[color:var(--status-caution)]'>
+                        {fmtNum(unpriced)} 笔未估价
+                      </div>
+                    ) : null}
                   </TableCell>
                   <TableCell>
                     {labels.length ? (
@@ -89,14 +97,6 @@ export function VmCostByModel({
                   <TableCell className='text-right tabular-nums'>
                     {fmtNum(row.cache_read_tokens)} /{' '}
                     {fmtNum(row.cache_creation_tokens)}
-                  </TableCell>
-                  <TableCell className='text-right tabular-nums'>
-                    {fmtUsd(row.total_cost, 2)}
-                    {unpriced > 0 ? (
-                      <div className='text-xs text-[color:var(--status-caution)]'>
-                        {fmtNum(unpriced)} 笔未估价
-                      </div>
-                    ) : null}
                   </TableCell>
                 </TableRow>
               )

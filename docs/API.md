@@ -110,6 +110,26 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **账号权限**：不少账号没有视频权限。创建阶段会换账号重试；除上游 401 按账号登录失效处理外，视频失败对账号健康没有影响：不冷却账号，也不清除已有的失败记录。上游拒绝返回 `video_request_failed`，保留状态码（上游 401 转为 502，避免误认为是调用方的 Key 失效），不透出上游正文。
 - 用量日志与计费见 [Codex 媒体用量与计费](#codex-媒体用量与计费)。
 
+### Codex Sound 声音生成 `/v1/openai/backend-api/ps/mcp`
+
+与视频共用上面的地址和请求步骤，默认关闭，由 `codex.media.sound` 控制。需要内核声明 `sound_mcp_v1`，即 0.5.26 及以上；缺失时 Sound 请求返回 `501 codex_kernel_capability_unsupported`，视频不受影响。调用示例见 [Codex Sound 声音生成](codex-sound-mcp.md)。
+
+| 工具 | 网关检查的参数 |
+|------|------|
+| `sound.generate_audio` | 可选 `retry_task_id`；不接受 `source_state`、`voice_id` |
+| `sound.extend_audio` | `source_state`（`file_id` + `download_url`）与 `voice_id` 必须且只能给一个；可选 `retry_task_id` |
+| `sound.get_audio_result` | `task_id` |
+| `sound.list_voices` | 只接受 `{"source":"voicecaster"}` |
+| `sound.get_voice` | `voice_id` |
+
+- **开关**：关闭时 `tools/list` 不含 Sound 工具，直接调用或创建续写文件返回 `403 codex_sound_disabled`。已创建的上传仍可确认。视频和 Sound 都打开时，网关分别向内核查询再合并成一份列表；其中一类查询失败就只返回另一类。
+- **续写文件**：创建时加 `"codex_connector_id":"connector_openai_audiogen"` 和 `"codex_action_name":"extend_audio"`，文件名以 `.dat` 结尾；上传和确认与视频相同。视频文件不能当续写文件用，反过来也不行。
+- **公开音色**：使用 `voice_id` 前，内核在同一账号的同一会话里核对公开目录，不在目录里的返回 `400 sound_request_failed`，因此用不到账号的私人音色。
+- **账号**：只选付费账号，免费和套餐未知的都排除。密钥可用范围内没有付费账号时返回 `503 sound_account_unavailable`。
+- **归属**：任务和文件都绑定 API Key、槽位、上游账号和 `binding_generation`，存放与有效期同 `/v1/files`。不存在、已过期、属于其他 Key 或槽位已换绑时，任务返回 `404 sound_task_unavailable`，文件返回 `404 sound_file_unavailable`，不发往上游。
+- **不重发**：生成和续写只发送一次。超时、429、5xx 或连接中断都直接返回错误，不换账号，也不重试，因为上游可能已经开始生成。
+- **任务 ID**：网关从回包的结构化 `task_id`，或资源链接旁唯一的 `Task ID:` 文本登记任务；`isError` 为 `true` 时不登记。
+
 ### Codex Realtime 语音 `/v1/realtime/*`
 
 仅 Rust 网关提供（需启用 Codex 数据面平台，且 `kin-codex-kernel` 声明 `realtime_calls` 能力；缺失返回 `501 codex_kernel_capability_unsupported`）。
@@ -117,24 +137,28 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 - **建链 `POST /v1/realtime/calls`（别名 `/realtime/calls`）**：先鉴权/配额/并发再读体，透传 `application/json`、`application/sdp`、`text/plain`（SDP 文本）或 `multipart/form-data` 及查询参数（如 `?intent=quicksilver&architecture=avas`）至内核；成功后从 `x-kin-realtime-call-id` / `Location` 解析 `call_id`，以 1 小时有界 TTL 登记 `call_id -> (api_key_id, node_id/account_ref, env_generation, binding_generation)`。
 - **Sideband `GET /v1/realtime?call_id=…` 与 `GET /v1/realtime/calls/:call_id`（WebSocket Upgrade）**：普通 HTTP GET 返回 `426 websocket_upgrade_required`。升级前先鉴权并强制比对 `call_id` 归属（未知返回 `404 realtime_call_not_found`，跨 Key 返回 `403 realtime_call_forbidden`），再按登记的账号与 `binding_generation` 精准路由至原内核实例，经 UDS HTTP/1.1 WebSocket 双向透传所有帧；上游 404/410 立即清理登记，断连释放并发与连接句柄。支持 `?style=realtime_query|realtime_calls|live`。
 - **挂断 `POST /v1/realtime/calls/:call_id/hangup`（别名 `/realtime/calls/:call_id/hangup`）**：先鉴权并强制比对 `call_id` 归属（跨 Key 返回 `403 realtime_call_forbidden`），精准路由至原内核账号；上游 2xx/404/410 立即清理登记。
-- **额度用完后**：建链用掉密钥最后的请求数或金额额度后，这通电话仍可由原 Key 连接 sideband 和挂断；新建通话照常返回 429。密钥停用、过期和 RPM 限制不受此影响。
+- **额度用完后**：建链用掉密钥最后的额度后，这通电话仍可由原 Key 连接 sideband 和挂断。这里的额度包括请求数、总金额，以及 5 小时、1 天、7 天的周期金额限额。新建通话照常返回 429。密钥停用、过期和 RPM 限制不受此影响。
 
 ### Codex 媒体用量与计费
 
-适用于上面三节的 `/v1/files`、视频和 Realtime 接口。每次操作在用量日志里记一行，渠道分别为 `codex-files`、`codex-video`、`codex-live`，模型列显示工具名（通话显示实际的 Live 模型）。日志和调试记录不保存正文，因此不会留下签名地址。
+适用于上面几节的 `/v1/files`、视频、Sound 和 Realtime 接口。每次操作在用量日志里记一行，渠道分别为 `codex-files`、`codex-video`、`codex-sound`、`codex-live`，模型列显示工具名（通话显示实际的 Live 模型）。日志和调试记录不保存正文，因此不会留下签名地址。
 
 | 操作 | 费用 | 请求数额度 |
 |------|------|------------|
 | `video_understanding.video_view` 成功 | `codex.media_prices.video_view` | 计 1 次 |
 | Realtime 建链成功 | `codex.media_prices.live_call` | 计 1 次 |
-| 创建和确认上传、`/v1/files`、`get_metadata`、`initialize`、`tools/list`、sideband、挂断 | 0 | 不计 |
+| `sound.generate_audio` 成功 | `codex.media_prices.sound_generate` | 计 1 次 |
+| `sound.extend_audio` 成功 | `codex.media_prices.sound_extend` | 计 1 次 |
+| 创建和确认上传、`/v1/files`、`get_metadata`、`get_audio_result`、`list_voices`、`get_voice`、`initialize`、`tools/list`、sideband、挂断 | 0 | 不计 |
 | 本地应答的 `ping`、`notifications/initialized` | 不记日志 | 不计 |
 
-- **单价**：在面板「设置 → OpenAI → 接入 → 媒体」填写，单位美元/次，默认都是 0，不能为负。实际扣费为单价 × 密钥倍率。单价为 0 时不扣钱，仍计 1 次请求数。`sound_generate`、`sound_extend` 两项为 Sound 预留，目前不生效。
+- **单价**：在面板「设置 → OpenAI → 接入 → 媒体」填写，单位美元/次，默认都是 0，不能为负。实际扣费为单价 × 密钥倍率。单价为 0 时不扣钱，仍计 1 次请求数。
+- **Sound 任务只收一次**：上游受理并把结果交给客户端时收费，之后任务失败不退。只有返回的任务就是请求里 `retry_task_id` 指定的那个、且这把 Key 已付过费时，才记 0 元、不计请求数；没带 `retry_task_id` 或返回别的任务都正常收费。`retry_task_id` 只用于 `unconfirmed` 回执（10 分钟内、参数不变、只重试一次），超时或状态不明时先用 `get_audio_result` 查询。
+- **额度用完后**：仍可用 `get_audio_result` 取回这把 Key 已生成的音频，其他调用照常返回 429。他人的或不存在的任务仍返回 404，密钥停用、过期和 RPM 限制不受此影响。
 - **失败**：记 0 元和 `error_code`，不计请求数。JSON-RPC 返回 `error` 或 `result.isError` 为 `true` 也算失败：客户端仍收到上游的 HTTP 200，日志里记 502 与 `mcp_error` / `mcp_tool_error`。
-- **客户端提前断开**：结果交回之前断开的，记 499 `client_cancelled`、0 元，不计请求数。已发出的 `video_view` 和建链会在后台执行完，期间仍占用并发。
+- **客户端提前断开**：结果交回之前断开的，记 499 `client_cancelled`、0 元，不计请求数。已发出的 `video_view`、Sound 生成和续写、建链会在后台执行完，期间仍占用并发。
 - 在确定要执行哪项操作之前就被拒绝的请求（密钥无效、额度已用完、RPM 不足、开关已关、正文不合法）不记用量日志。通过这些检查后，收费操作在预留请求数时才发现额度已被占满的，返回 `429 api_key_quota_exhausted`，并记一行 0 元日志。
-- **SLA 统计**：`mcp_error`、`mcp_tool_error` 是工具拒绝了请求，仍显示为失败，但不拉低 SLA。
+- **SLA 统计**：`mcp_tool_error` 是工具拒绝了请求，仍显示为失败，但不拉低 SLA。`mcp_error` 会拉低 SLA：内核把上游的所有 JSON-RPC 错误合并成同一个错误码，其中可能有真正的服务故障。
 - 重新计算价格时跳过这些记录。
 
 ### Anthropic 工具续接
@@ -565,12 +589,14 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 ### Claude 订阅账号的外来会话检查
 
-管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。应用到草稿并保存后生效。建议升级后先观察，再根据请求日志中的「风控与审核裁决」决定是否强制执行。升级时不从旧日志或调度粘性记录推断可信会话，已有会话可能需要新建。
+管理面板 `/console#/settings/anthropic-session` →「详细设置」→「外来会话」。全局策略和信任记录保留时间随「保存 Anthropic」一起提交。展开后可查看各池继承的全局策略或本池指定的策略。点击池旁的「配置」可单独保存该池的策略，恢复继承时使用已保存的全局值。
+
+建议升级后先观察。请求详情的「会话信息」在「思考强度」之后显示外来会话标记，缺少思考强度也会显示已有的标记。可在「风控与审核裁决」核对结果。历史未验证只表示没有匹配的信任记录，不能据此确定历史来自其他平台。升级时不从旧日志或调度粘性记录补登记，已有会话可能反复被标记。没有标记也不能证明已通过验证。
 
 `PUT /api/panel/routing` 示例
 
 ```json
-{"pool":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}
+{"vendors":{"anthropic":{"session":{"reject_foreign_session":"observe","foreign_session_retention_days":30}}}}
 ```
 
 | 模式 | 遇到没有本地可信记录的历史会话 |
@@ -685,6 +711,8 @@ stateDiagram-v2
 - 5h/7d 闸（`routing.quota`）：用量进入闸线下 `critical_band`（默认 5 个百分点）起为「临近闸线」，一直到闸线上 `gate_overshoot`（默认 5 个百分点）。这一段里已入座的 device 留在原 VM，此区不额外限制同账号的并发请求；同一调度等级内，新 device 优先开到其他正常 VM，用量已过闸线时不再开新席位。用量达到闸线 + `gate_overshoot` 才让出席位换 VM；上游 rejected / 100% / 429 冷却始终立即换。
 - Claude 号池重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。Web 设置的 `failover.max_accounts_per_request` 严格限制单请求账号总数（含首号，`1–16`，默认 `4`），`max_account_switches` 严格限制切号次数；达到任一上限就不再尝试新账号，返回最后一次错误。`max_total_attempts` 限制同号重试，整个请求仍受 `total_retry_deadline_ms` 限制。上游 400 `refusal_guard` 直接终止，不修复重试、不切号。
 - 流空闲上限：上游流连续无事件超过 `failover.stream_idle_timeout_ms`（默认 180 秒，面板「设置 → 对应厂牌 → 调度 → 详细设置 → 超时与保活」可调，30 秒–60 分钟）即判超时。网关、槽内 kernel 的流空闲上限和 job 看门狗（kernel 读的是不带前缀的环境变量 `JOB_IDLE_SECS`，由 kernel 启动脚本从 `kernel.json` 读取并导出；`KIN_JOB_IDLE_SECS` 不生效）共用这个值。保存后立即热写入各槽 `kernel.json`；job 看门狗只在 kernel 启动时读取，所以值变化后各运行中的 Claude 槽会在没有任务时自动重启 kernel（有任务则等它结束，另每 15 秒复查一次）。不带 `eager_input_streaming` 时，上游会把大工具入参（如长 `Write` 内容）整段缓冲，期间可能静默数分钟。未配置时用环境变量 `KIN_STREAM_IDLE_TIMEOUT`。
+- 上游中途断流：HTTP 200 开始下发后，上游连接异常中断或空闲超时，网关不会补 `response.completed`、`[DONE]` 或 `message_stop`。Responses（HTTP SSE 与 WebSocket）改发一条 `response.failed`，Chat Completions 改发一条 `data: {"error":…}`；`code` 为 `stream_timeout`（超时）或 `server_error`（其他断流），客户端可以重试。Anthropic Messages 与 Gemini 保持直接断流：Claude Code 遇到断流会自行重试，收到错误事件反而会改发非流式请求或直接报错。
+- Codex kernel 读空闲上限：`codex.ws_limits.read_idle_ms`，默认 1200000（20 分钟）。kernel 只在启动时读取，修改后要重启 kernel 才生效。实际生效的是它和 `failover.stream_idle_timeout_ms` 中较小的一个。
 - 排队保活（仅 Claude `stream: true`）：选席、同会话串行、失败重试都发生在上游尝试开始之前，这段时间原先不下发任何字节。Cloudflare 约 100 秒收不到响应会回 524。`failover.queue_keepalive_delay_ms`（默认 60 秒，上限 90 秒，也可用 `KIN_QUEUE_KEEPALIVE_DELAY`）过后开始写 SSE `event: ping`，间隔与 `stream_keepalive_ms` 相同，并一直持续到首个内容事件。延迟之内失败仍返回对应的 HTTP 状态码。一旦写出 ping，状态码不能再改，后续失败改为 SSE `event: error`。同会话排队另有号池级 `session_queue_timeout_ms`（号池中心配置，默认 60 秒），超时按 429 `pool_overloaded` 返回，不会和仍在跑的上一轮并发。Codex / OpenAI 路径不变。
 - 流内保活帧：流开始后上游静默时定期下发保活（间隔 15 秒）。OpenAI 协议默认是 SSE 注释 `: keepalive`；Responses 协议上的 Codex（User-Agent 以 originator 开头，如 `codex_cli_rs/`、`codex-tui/`、`codex_exec/`、`codex_vscode/`、`codex_chatgpt_desktop/`、`Codex Desktop/`）改为收到不带 `response` 负载的 `response.in_progress` 事件：HTTP SSE 使用 `event:` / `data:` 帧，WebSocket 使用 JSON 事件；Rust 编码器沿用同一事件序号递增，并在终止后停止保活。Codex 的 `stream_idle_timeout_ms`（默认 300 秒）只认 SSE 事件，注释不会重置它：上游长时间静默（例如模型一次生成很大的工具参数）时，即使注释保活一直在发，Codex 也会判定空闲、断开并整轮重试。Codex 解析并忽略 `response.in_progress`，只用它重置空闲计时。
 - 工具参数流式下发：`failover.eager_tool_streaming`（默认开，面板「设置 → Anthropic → 调度 → 详细设置 → 连接」开关；显式 `false` 关闭）。开启后给所有自定义工具加 `eager_input_streaming: true`（服务端工具不动），上游边生成边下发大参数，不再长时间静默。这与官方 Claude Code 开启细粒度工具流式时的形态一致：官方只在直连官方 base URL 且服务端开关 `tengu_fgts` 打开，或设置 `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=1` 时给全部工具加这个字段，所以经中转的客户端默认不带。客户端自己带了这个布尔值时以客户端为准。参数在 `max_tokens` 截断时可能是不完整的 JSON。OpenAI chat/responses 入口的 function 工具在转成 Anthropic 后同样加这个字段。

@@ -52,11 +52,6 @@ pub static BLOCKABLE_CLIENTS: [BlockableClient; 2] = [
     },
 ];
 
-/// `isBlockableClientId(id)`.
-pub fn is_blockable_client_id(id: &str) -> bool {
-    BLOCKABLE_CLIENTS.iter().any(|c| c.id == id)
-}
-
 /// `tools.map(tool => tool?.name ?? tool?.function?.name).filter(string)`.
 fn tool_names(body: &Value) -> Vec<&str> {
     let Some(tools) = js::as_array(js::prop(Some(body), "tools")) else {
@@ -93,11 +88,6 @@ fn find_blockable_client<'c>(
                 .iter()
                 .any(|t| client.system_markers.iter().any(|re| re.is_match(t)))
     })
-}
-
-/// `detectBlockableClient(body)`: the known client this request comes from, switch or not.
-pub fn detect_blockable_client(body: &Value) -> Option<&'static BlockableClient> {
-    find_blockable_client(body, BLOCKABLE_CLIENTS.iter())
 }
 
 /// `blockedClientFor(body, routing)` with the switches already read: only enabled signatures are matched, so

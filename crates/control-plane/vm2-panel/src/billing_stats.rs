@@ -585,7 +585,7 @@ pub fn rollup_query(b: &Bounds<'_>) -> Query {
           COALESCE(output_cost, 0) AS output_cost,
           COALESCE(cache_read_cost, 0) AS cache_read_cost,
           COALESCE(cache_creation_cost, 0) AS cache_creation_cost,
-          COALESCE(total_cost, 0) AS total_cost
+          COALESCE(actual_cost, 0) AS total_cost
         FROM usage_logs
       ),
       scoped AS MATERIALIZED (
@@ -908,7 +908,7 @@ pub fn agg_rollup_query(
           COALESCE(u.output_cost, 0)::double precision AS output_cost,
           COALESCE(u.cache_read_cost, 0)::double precision AS cache_read_cost,
           COALESCE(u.cache_creation_cost, 0)::double precision AS cache_creation_cost,
-          COALESCE(u.total_cost, 0)::double precision AS total_cost
+          COALESCE(u.actual_cost, 0)::double precision AS total_cost
         FROM usage_logs u
         WHERE {where_sql}",
             vm = canonical_vm_id_sql("u.vm_id", "u.via"),
@@ -2361,6 +2361,7 @@ mod tests {
                'claude-sonnet-5-5', 'claude-sonnet-5-5', 70, 7, 0.31, 0.31),
                ('a2v1', 'qa2v1', '{}', 200, 'vm-1', 'claude', 'acct-2', 'acct-2', 'acct-1',
                'claude-fable-5-2', 'claude-sonnet-5-5', 90, 9, 0.47, 0.47);
+             UPDATE usage_logs SET actual_cost = total_cost * 1.5;
              INSERT INTO settings (key, value) VALUES ('dashboard_rollup_schema_version', '2')
                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
             iso(now - 26 * 3_600_000 - 11 * 60_000),

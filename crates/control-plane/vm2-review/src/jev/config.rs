@@ -380,7 +380,7 @@ pub fn default_jev_config(b: &JevBuiltins) -> Value {
     o.set("enabled", Value::Bool(false));
     o.set("hard_regex_enabled", Value::Bool(true));
     o.set("openai_platform_enabled", Value::Bool(false));
-    o.set("google_platform_enabled", Value::Bool(true));
+    o.set("google_platform_enabled", Value::Bool(false));
     o.set("account_types", arr(vec![]));
     o.set("account_plan_types", arr(vec![]));
     o.set("account_platform_plans", arr(vec![]));
@@ -483,7 +483,7 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     );
     o.set(
         "google_platform_enabled",
-        Value::Bool(not_false(get(raw, "google_platform_enabled"))),
+        Value::Bool(is_true(get(raw, "google_platform_enabled"))),
     );
     o.set("account_types", str_arr(&account_types));
     o.set("account_plan_types", str_arr(&account_plan_types));
@@ -678,7 +678,7 @@ impl JevConfig {
             enabled: is_true(v.get("enabled")),
             hard_regex_enabled: not_false(v.get("hard_regex_enabled")),
             openai_platform_enabled: is_true(v.get("openai_platform_enabled")),
-            google_platform_enabled: not_false(v.get("google_platform_enabled")),
+            google_platform_enabled: is_true(v.get("google_platform_enabled")),
             account_platform_plans: strs_of(v.get("account_platform_plans")),
             account_ids: strs_of(v.get("account_ids")),
             provider: provider_of(v.get("provider")).0,
@@ -967,7 +967,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     defaults.set("expand_base64", Value::Bool(true));
     defaults.set("strip_reminders", Value::Bool(true));
     defaults.set("openai_platform_enabled", Value::Bool(false));
-    defaults.set("google_platform_enabled", Value::Bool(true));
+    defaults.set("google_platform_enabled", Value::Bool(false));
     for key in [
         "account_types",
         "account_plan_types",

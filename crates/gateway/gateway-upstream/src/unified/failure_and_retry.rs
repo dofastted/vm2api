@@ -123,6 +123,9 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 /// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
 pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
 
+/// Every key of the channel is bound to a proxy that was deleted, disabled or has no address.
+pub(super) const KEY_PROXY_UNAVAILABLE: &str = "api_key_proxy_unavailable";
+
 /// Cooldown expiry can be days away; clients must not sleep that long.
 const BUSY_RETRY_AFTER_MAX_SEC: u64 = 60;
 
@@ -530,6 +533,17 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
+    /// tier: one long silent step must not ban a healthy account.
+    pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
+        self.error_class = ErrorClass::Transport;
+        self.retry_after_sec = Some(cooldown_sec);
+        self.scheduler_signature = Some(CompactString::const_new(
+            super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
+        ));
+        self
+    }
+
     /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
     /// another node, and stamp the scheduler signature that cools this model on this node.
     /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
@@ -816,6 +830,8 @@ pub(super) struct AttemptDiagnostics {
     pub(super) request_id: Option<String>,
     pub(super) fallback_id: Option<String>,
     pub(super) upstream_type: Option<String>,
+    /// Why reading the upstream body failed, when it did.
+    pub(super) stream_transport_error: Option<crate::error::UpstreamTransportKind>,
     pub(super) error_details: serde_json::Map<String, Value>,
 }
 
@@ -1054,6 +1070,7 @@ pub(super) struct RawAttemptTelemetry {
     pub(super) observed_extra_billing: ExtraBillingUsage,
     pub(super) observed_service_tier: Option<String>,
     pub(super) observed_stop_reason: Option<String>,
+    pub(super) observed_tool_use_ids: Vec<String>,
 }
 
 impl RawAttemptTelemetry {
@@ -1098,6 +1115,20 @@ impl RawAttemptTelemetry {
         };
         if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
+        }
+        if self.observed_tool_use_ids.len() < 64
+            && (name.as_deref() == Some("content_block_start") || data.contains("\"tool_use\""))
+            && let Ok(val) = serde_json::from_str::<Value>(&data)
+            && let Some(cb) = val.get("content_block")
+            && cb.get("type").and_then(Value::as_str) == Some("tool_use")
+            && let Some(id) = cb
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !self.observed_tool_use_ids.iter().any(|seen| seen == id)
+        {
+            self.observed_tool_use_ids.push(id.to_owned());
         }
         observe_sse_billing_frame(
             name.as_deref(),
@@ -1887,7 +1918,10 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
-        || pending.canonical.code.as_str() == "model_not_found"
+        || matches!(
+            pending.canonical.code.as_str(),
+            "model_not_found" | KEY_PROXY_UNAVAILABLE
+        )
         || pending.scheduler_signature.as_deref()
             == Some(scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
         || account_model_unsupported;
@@ -2450,9 +2484,9 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
-    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
-    // conversation opens with the same sentence and is not this fault.
-    let lower = body_text.to_ascii_lowercase().replace('`', "");
+    // Anthropic may quote `signature` and `thinking` with backticks or single quotes. A thinking
+    // block bound to a different conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace(['`', '\''], "");
     status == StatusCode::BAD_REQUEST
         && lower.contains("invalid signature in thinking")
         && !lower.contains("bound to a different conversation")
@@ -2461,6 +2495,33 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
 #[cfg(test)]
 mod diagnostic_enrichment_tests {
     use super::*;
+
+    #[test]
+    fn invalid_thinking_signature_400_matches_backticks_single_quotes_and_plain() {
+        for msg in [
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            "messages.1.content.0: Invalid 'signature' in 'thinking' block",
+            "messages.1.content.0: Invalid signature in thinking block",
+        ] {
+            assert!(
+                is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, msg),
+                "expected match for {msg}"
+            );
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                "non-400 must not match {msg}"
+            );
+        }
+        for excluded in [
+            "Invalid `signature` in `thinking` block: bound to a different conversation",
+            "Invalid 'signature' in 'thinking' block: bound to a different conversation",
+        ] {
+            assert!(
+                !is_invalid_thinking_signature_400(StatusCode::BAD_REQUEST, excluded),
+                "different-conversation fault must not match {excluded}"
+            );
+        }
+    }
 
     fn verification_pending() -> PendingAttemptFailure {
         PendingAttemptFailure {

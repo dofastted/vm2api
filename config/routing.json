@@ -9,7 +9,8 @@
   },
   "concurrency": {
     "default_key_concurrency": 2,
-    "default_max_rpm": 0
+    "default_max_rpm": 0,
+    "small_pool_key_cap": false
   },
   "quota": {
     "safety_ratio": 0.85,
@@ -79,7 +80,9 @@
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 50000,
     "eager_tool_streaming": true,
-    "signature_repair": false
+    "signature_repair": true,
+    "account_auto_stop": false,
+    "refusal_account_cooldown": false
   },
   "websocket": {
     "enabled": true
@@ -185,13 +188,16 @@
 
   "anthropic": {
     "brand_sanitizer": {
-      "enabled": true,
+      "enabled": false,
+      "scrub_third_party_agent_headers": false,
       "replacement_mode": "claude",
       "clean_competitor_brands": true,
       "clean_open_source_models": true,
       "sanitize_tools_description": true,
       "custom_rules": []
     },
+    "third_party_system_prompt_scrub": false,
+    "max_context_tokens": 1000000,
     "thinking_signature_pool": {
       "enabled": false,
       "signatures": [],
@@ -215,7 +221,7 @@
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
-    "preserve_thinking_signatures": true,
+    "preserve_thinking_signatures": false,
     "preserve_thinking_signatures_on_switch": false,
     "tool_result_prune_cache_mib": 32,
     "materialize_remote_images": true,

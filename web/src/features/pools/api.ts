@@ -7,7 +7,7 @@ import type {
   SchedulerPoolMemberInput,
   SchedulerStickyBinding,
 } from '@/types/panel-pools'
-import { api, isApiError, panelFetch } from '@/lib/api'
+import { ApiError, api, isApiError, panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { parseSseFrames } from '@/features/vm/use-pool-seat-stream'
 import {
@@ -18,6 +18,7 @@ import {
   normalizePromptMaskMode,
   normalizePromptMaskOverride,
   normalizeProviderScope,
+  normalizeThinkingSignatureReplaceMode,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
 } from './pool-rules'
@@ -42,6 +43,10 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
         .filter(Boolean)
     }
   }
+  const systemPromptMode: SchedulerPool['system_prompt_mode'] = locked
+    ? 'passthrough'
+    : (raw.system_prompt_mode as SchedulerPool['system_prompt_mode']) ||
+      defaultSystemPromptModeForProvider(provider_scope)
   const members = Array.isArray(raw.members)
     ? (raw.members as SchedulerPoolMember[]).map((m) => ({
         ...m,
@@ -116,10 +121,7 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     unbound_idle_first_window_seconds: normalizeOptionalIdleFirstWindowSeconds(
       raw.unbound_idle_first_window_seconds
     ),
-    system_prompt_mode: locked
-      ? 'passthrough'
-      : (raw.system_prompt_mode as SchedulerPool['system_prompt_mode']) ||
-        defaultSystemPromptModeForProvider(provider_scope),
+    system_prompt_mode: systemPromptMode,
     system_prompt_preset: normalizePoolPromptPreset(raw.system_prompt_preset),
     system_prompt_text: locked ? '' : String(raw.system_prompt_text || ''),
     client_system_policy:
@@ -147,6 +149,12 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     prompt_mask_mode: locked
       ? 'off'
       : normalizePromptMaskMode(raw.prompt_mask_mode),
+    thinking_signature_replace_mode:
+      locked || systemPromptMode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            raw.thinking_signature_replace_mode
+          ),
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
@@ -180,13 +188,14 @@ export const POOLS_BACKEND_NOT_READY =
   '分组池后端未就绪（/api/panel/pools 返回 404）'
 
 export async function listSchedulerPools(
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  refresh = false
 ): Promise<SchedulerPool[]> {
   try {
     const res = await api<
       | { pools?: Record<string, unknown>[]; items?: Record<string, unknown>[] }
       | Record<string, unknown>[]
-    >('/api/panel/pools', { signal })
+    >(`/api/panel/pools${refresh ? '?refresh=1' : ''}`, { signal })
     const rawList = Array.isArray(res) ? res : (res?.pools ?? res?.items ?? [])
     return rawList.map(normalizePool)
   } catch (err) {
@@ -220,18 +229,38 @@ export async function getSchedulerPool(
   return normalizePool(payload || { id })
 }
 
+/** 老账号要转入零注入时后端先返回 409；用户确认后带上确认标记重发一次。 */
+async function savePool<T>(
+  path: string,
+  method: string,
+  body: Record<string, unknown>
+): Promise<T> {
+  const send = (payload: Record<string, unknown>) =>
+    api<T>(path, { method, body: JSON.stringify(payload) })
+  try {
+    return await send(body)
+  } catch (error) {
+    if (!isApiError(error) || error.code !== 'legacy_persona_switch_blocked')
+      throw error
+    if (
+      !window.confirm(
+        '这次保存会让创建满 3 天的老账号转入零注入。以往这样切换的 7 个老账号全部失效。仍要继续吗？'
+      )
+    )
+      throw new ApiError('已取消，没有保存', error.status, error.code)
+    return send({ ...body, confirm_legacy_persona_switch: true })
+  }
+}
+
 export async function createSchedulerPool(
   body: Record<string, unknown>
 ): Promise<SchedulerPool> {
-  const res = await api<
+  const res = await savePool<
     { pool?: Record<string, unknown>; item?: Record<string, unknown> } & Record<
       string,
       unknown
     >
-  >('/api/panel/pools', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  >('/api/panel/pools', 'POST', body)
   return normalizePool(
     (res?.pool as Record<string, unknown>) ??
       (res?.item as Record<string, unknown>) ??
@@ -243,15 +272,12 @@ export async function updateSchedulerPool(
   id: string,
   patch: Record<string, unknown>
 ): Promise<SchedulerPool> {
-  const res = await api<
+  const res = await savePool<
     { pool?: Record<string, unknown>; item?: Record<string, unknown> } & Record<
       string,
       unknown
     >
-  >(`/api/panel/pools/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  })
+  >(`/api/panel/pools/${encodeURIComponent(id)}`, 'PATCH', patch)
   return normalizePool(
     (res?.pool as Record<string, unknown>) ??
       (res?.item as Record<string, unknown>) ??
@@ -275,15 +301,12 @@ export async function replacePoolMembers(
   members: SchedulerPoolMemberInput[],
   onWarning?: (message: string) => void
 ): Promise<SchedulerPool> {
-  const res = await api<
+  const res = await savePool<
     { pool?: Record<string, unknown>; item?: Record<string, unknown> } & Record<
       string,
       unknown
     >
-  >(`/api/panel/pools/${encodeURIComponent(id)}/members`, {
-    method: 'PUT',
-    body: JSON.stringify({ members }),
-  })
+  >(`/api/panel/pools/${encodeURIComponent(id)}/members`, 'PUT', { members })
   if (Array.isArray(res?.warnings)) {
     for (const warning of res.warnings) {
       if (typeof warning?.message === 'string') onWarning?.(warning.message)

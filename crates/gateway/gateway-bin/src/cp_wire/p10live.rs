@@ -227,7 +227,7 @@ pub fn format_account(
         }
     }
     let mut o = Map::new();
-    for k in ["account_id", "vm_id", "email"] {
+    for k in ["account_id", "vm_id", "email", "org_uuid"] {
         put_some(&mut o, k, a.get(k));
     }
     o.insert("inflight".into(), n(inflight));

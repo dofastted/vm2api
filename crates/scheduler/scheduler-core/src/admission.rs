@@ -45,6 +45,8 @@ pub struct NodeClassification {
     pub restriction_until_ms: Option<u64>,
     /// True when this node may be dispatched right now (for this request or in general).
     pub dispatchable_now: bool,
+    /// Only the plan window blocks this slot, and its last positive credit reading expired.
+    pub stale_codex_credits: bool,
     /// True when blocked ONLY by seat saturation (concurrency/sessions/primary/RPM/kernel_busy)
     /// and therefore eligible to wait in `PoolAdmissionQueue`.
     pub waitable_seats: bool,
@@ -1342,6 +1344,7 @@ pub fn classify_node_with_state(
         restricted_band: 0,
         restriction_until_ms: None,
         dispatchable_now: true,
+        stale_codex_credits: false,
         waitable_seats: false,
         exclude_reason: None,
         exclude_detail: None,
@@ -1732,13 +1735,19 @@ pub fn classify_node_with_state(
             ) {
                 let (lim5, lim7, block5, block7) =
                     effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
+                cls.stale_codex_credits = node.node_type == NodeType::CodexVm
+                    && cls.dispatchable_now
+                    && !cls.ban_probe
+                    && metrics.has_free_slot()
+                    && codex_credit_expiry(node, st_opt).is_some_and(|exp| exp < now_ms);
                 if park_reason == Some("all_api_keys_cooling") {
                     cls.push_restrict(RestrictReason::RateLimited429);
                 } else {
                     cls.push_restrict(RestrictReason::QuotaGateReached);
                 }
                 cls.restricted_band = cls.restricted_band.max(2);
-                cls.dispatchable_now = false;
+                // Defer this one rejection until the independent gates below have run.
+                cls.dispatchable_now = cls.stale_codex_credits;
                 let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
                 let spent = codex_week_spent(node, metrics.quota_util_7d_pct);
                 let hit7 = spent || (block7 && metrics.quota_util_7d_pct >= lim7);
@@ -1956,6 +1965,11 @@ pub fn classify_node_with_state(
         }
     }
 
+    if cls.stale_codex_credits {
+        cls.stale_codex_credits = cls.dispatchable_now;
+        cls.dispatchable_now = false;
+    }
+
     // 2g. Soft restrictions (`restricted_band = 1`, dispatchable fallback ONLY after ALL unrestricted across ALL tiers):
     // - Soft 429 sink (`sink_seq > 0 && sink_is_rate_limit` without active cooldown; pre-commit timeout sink stays intra-tier)
     // - Legacy >=85% high-quota warning ONLY when no explicit provider quota policy governs the node
@@ -2022,8 +2036,9 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
-/// The gateway routes image-model bridges through `openai.images` and Skydive realtime WebRTC
-/// desktop sessions through `openai.skydive`; both remain fully functional on Codex Pro slots whose
+/// The gateway routes image-model bridges through `openai.images`, Skydive realtime WebRTC
+/// desktop sessions through `openai.skydive`, and Codex native audio transcriptions through
+/// `openai.transcriptions`; all three remain functional on Codex slots whose
 /// `/backend-api/codex/responses` coding model was degraded (`openai-degraded`). Image inputs and
 /// tool declarations on ordinary conversations keep their original protocol.
 pub(crate) fn openai_degraded_blocks(
@@ -2034,7 +2049,10 @@ pub(crate) fn openai_degraded_blocks(
     node.node_type == NodeType::CodexVm
         && st.openai_degraded_restricted
         && !req.is_some_and(|r| {
-            r.is_admin_diagnostic || r.protocol == "openai.images" || r.protocol == "openai.skydive"
+            r.is_admin_diagnostic
+                || r.protocol == "openai.images"
+                || r.protocol == "openai.skydive"
+                || r.protocol == "openai.transcriptions"
         })
 }
 
@@ -2109,6 +2127,7 @@ pub fn classify_node(
                         restricted_band: 0,
                         restriction_until_ms: None,
                         dispatchable_now: true,
+                        stale_codex_credits: false,
                         waitable_seats: false,
                         exclude_reason: None,
                         exclude_detail: None,
@@ -2303,6 +2322,41 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     suppress_short_probe_window_ms: u64,
     collect_explain: bool,
     accounts: Option<&AccountConcurrency>,
+) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
+    filter_members_for_selection(
+        snap,
+        pool,
+        req,
+        nodes,
+        daily_ledger,
+        daily_image_ledger,
+        now_ms,
+        continuing_node,
+        own_continuing_node,
+        pool_last_probe_at_ms,
+        suppress_short_probe_window_ms,
+        collect_explain,
+        accounts,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_members_for_selection<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    daily_ledger: Option<&DailySessionLedger>,
+    daily_image_ledger: Option<&DailyImageLedger>,
+    now_ms: u64,
+    continuing_node: Option<&NodeKey>,
+    own_continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
+    suppress_short_probe_window_ms: u64,
+    collect_explain: bool,
+    accounts: Option<&AccountConcurrency>,
+    mut stale_credits: impl FnMut(&BackendNodeConfig),
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
@@ -2614,6 +2668,9 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
         };
 
         if !cls.dispatchable_now {
+            if cls.stale_codex_credits {
+                stale_credits(node);
+            }
             let excluded_idx = excluded.len();
             if collect_explain || cls.probe_eligible_until_ms.is_some() {
                 excluded.push(ExcludedEntry {
@@ -2784,7 +2841,7 @@ pub fn request_matches_static_node(
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
 
 #[inline]
-fn tenant_owner_mismatch(
+pub fn tenant_owner_mismatch(
     req_owner: Option<&str>,
     strict_tenant_only: bool,
     node_owner: Option<&str>,
@@ -3132,9 +3189,13 @@ pub(crate) fn codex_has_spendable_credits(
     st: Option<&NodeMutable>,
     now_ms: u64,
 ) -> bool {
-    if !is_codex_node(node) {
-        return false;
-    }
+    is_codex_node(node) && codex_credit_expiry(node, st).is_some_and(|exp| now_ms <= exp)
+}
+
+pub(crate) fn codex_credit_expiry(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+) -> Option<u64> {
     let (spendable, expires_at_ms) = match st {
         Some(s) if s.has_spendable_credits_live.is_some() => (
             s.has_spendable_credits_live == Some(true),
@@ -3145,7 +3206,7 @@ pub(crate) fn codex_has_spendable_credits(
             node.codex_credits_expires_at_ms,
         ),
     };
-    spendable && expires_at_ms.is_some_and(|exp| exp > 0 && now_ms <= exp)
+    expires_at_ms.filter(|&exp| spendable && exp > 0)
 }
 
 pub(crate) fn codex_probe_blocked(
@@ -3194,7 +3255,7 @@ pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool 
     node.node_type == NodeType::CodexVm && used_pct >= 100.0
 }
 
-fn quota_soft_exhausted_with_state(
+pub(crate) fn quota_soft_exhausted_with_state(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
@@ -4322,13 +4383,21 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Images and Skydive realtime desktop sessions are eligible without a node pin. Resource scope still limits access.
+        // 2b. Images, Skydive realtime desktop sessions, and native audio transcriptions are
+        // eligible without a node pin. Resource scope still limits access.
         let mut regular_sd_req = regular_req.clone();
         regular_sd_req.protocol = CompactString::const_new("openai.skydive");
         regular_sd_req.model = CompactString::const_new("gpt-realtime");
         let (adm_reg_sd, _) =
             filter_members(&snap, &snap.raw.pools[0], &regular_sd_req, &nodes, now);
         assert_eq!(adm_reg_sd.len(), 1);
+
+        let mut regular_stt_req = regular_req.clone();
+        regular_stt_req.protocol = CompactString::const_new("openai.transcriptions");
+        regular_stt_req.model = CompactString::const_new("whisper-1");
+        let (adm_reg_stt, _) =
+            filter_members(&snap, &snap.raw.pools[0], &regular_stt_req, &nodes, now);
+        assert_eq!(adm_reg_stt.len(), 1);
 
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
@@ -4764,7 +4833,7 @@ mod api_endpoint_protocol_tests {
                     ..Default::default()
                 },
                 PoolConfig {
-                    id: CompactString::const_new("pool_official_1"),
+                    id: CompactString::const_new("pool_shared_1"),
                     enabled: true,
                     exclusive_members: false,
                     members: vec![mk_member("claude_vm:cf-official", 0)],
@@ -4897,7 +4966,7 @@ mod api_endpoint_protocol_tests {
                     ..Default::default()
                 },
                 PoolConfig {
-                    id: CompactString::const_new("pool_official_1"),
+                    id: CompactString::const_new("pool_shared_1"),
                     enabled: true,
                     exclusive_members: false,
                     members: vec![

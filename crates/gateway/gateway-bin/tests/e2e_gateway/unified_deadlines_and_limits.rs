@@ -66,6 +66,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
                     status: CompactString::const_new("active"),
                     rpm: self.rpm_limit.load(Ordering::SeqCst),
                     max_concurrency: Some(4),
+                    allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
                     ..Default::default()
                 }))
             } else {
@@ -237,7 +238,8 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
                 "failover": {
                     "max_account_switches": 0,
                     "total_retry_deadline_ms": 150
-                }
+                },
+                "concurrency": { "small_pool_key_cap": true }
             }),
         })),
     });

@@ -134,12 +134,6 @@ pub fn capabilities_for_role(role: PanelRole) -> &'static [&'static str] {
     }
 }
 
-/// `hasCapability(role, cap)`.
-pub fn has_capability(role: PanelRole, cap: &str) -> bool {
-    let caps = capabilities_for_role(role);
-    caps.contains(&"*") || caps.contains(&cap)
-}
-
 /// `canViewPage(role, view)`.
 pub fn can_view_page(role: PanelRole, view: &str) -> bool {
     views_for_role(role).contains(&view)
@@ -609,6 +603,20 @@ mod tests {
         assert!(allowed("POST", path, "admin"));
         for role in ["user", "super"] {
             assert!(!allowed("POST", path, role), "{role}");
+        }
+    }
+
+    #[test]
+    fn proxy_pool_is_admin_only() {
+        for (m, p) in [
+            ("GET", "/api/panel/proxies"),
+            ("GET", "/api/panel/proxies/config"),
+            ("PUT", "/api/panel/proxies/config"),
+            ("POST", "/api/panel/proxies/import"),
+        ] {
+            assert!(allowed(m, p, "admin"), "admin {m} {p}");
+            assert!(!allowed(m, p, "user"), "user {m} {p}");
+            assert!(!allowed(m, p, "super"), "super {m} {p}");
         }
     }
 

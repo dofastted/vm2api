@@ -27,6 +27,13 @@ pub trait AuthStore: Send + Sync {
         key.needs_request_hold()
     }
 
+    /// The outcome of this handle's own reserved request, for as long as it is billed.
+    fn settlement_receipt(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<crate::auth::SettlementOutcome>> {
+        None
+    }
+
     fn has_request_reservation(&self) -> bool {
         false
     }
@@ -287,6 +294,11 @@ pub trait FleetSnapshotStore: Send + Sync {
     /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
     /// sync and for nodes without a slot.
     fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
+    /// Raw model ids the last probe of a Google account returned (`gemini_env:*`). `None` when it
+    /// has not been probed or the operator switched the account off.
+    fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
         None
     }
 }

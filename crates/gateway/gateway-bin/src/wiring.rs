@@ -1088,6 +1088,7 @@ trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
+    fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn load_codex_daily_images_used(
         &self,
@@ -1113,6 +1114,10 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
         self.store.runtime_view.set_scope_accounts(accounts);
+    }
+
+    fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.store.runtime_view.set_gemini_models(models);
     }
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -1391,6 +1396,77 @@ fn resolve_day_key_in_tz(now_ms: u64, reset_tz: &str) -> String {
     let z = vm2_sched_helpers::panel::tz::zone(tz_name);
     let (year, month, day, _, _, _) = vm2_sched_helpers::panel::tz::zoned_parts(&z, now_ms as i64);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn build_proxy_latency_ms_by_vm(raw_vms: &[Value], proxies: &[Value]) -> HashMap<String, u32> {
+    let parse_latency = |v: Option<&Value>| -> Option<u32> {
+        let raw = v?.as_u64().or_else(|| {
+            v?.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f.round() as u64)
+        })?;
+        (1..=60_000).contains(&raw).then_some(raw as u32)
+    };
+    let mut by_proxy_id: HashMap<String, u32> = HashMap::new();
+    let mut by_vm_bound: HashMap<String, u32> = HashMap::new();
+    for row in proxies {
+        if row.get("enabled") == Some(&Value::Bool(false))
+            || row.get("status").and_then(Value::as_str) == Some("dead")
+        {
+            continue;
+        }
+        let Some(lat) = parse_latency(row.get("latency_ms")) else {
+            continue;
+        };
+        if let Some(pid) = row
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_proxy_id.insert(pid.to_owned(), lat);
+        }
+        if let Some(vid) = row
+            .get("bound_vm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            by_vm_bound.insert(vid.to_owned(), lat);
+        }
+        if let Some(arr) = row.get("bound_vm_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(vid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    by_vm_bound.insert(vid.to_owned(), lat);
+                }
+            }
+        }
+    }
+    let mut out: HashMap<String, u32> = HashMap::new();
+    for vm in raw_vms {
+        let Some(vm_id) = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pid = vm
+            .pointer("/proxy/id")
+            .and_then(Value::as_str)
+            .or_else(|| vm.get("proxy_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lat = pid
+            .and_then(|id| by_proxy_id.get(id).copied())
+            .or_else(|| by_vm_bound.get(vm_id).copied())
+            .or_else(|| parse_latency(vm.pointer("/proxy/latency_ms")));
+        if let Some(ms) = lat {
+            out.insert(vm_id.to_owned(), ms);
+        }
+    }
+    out
 }
 
 fn json_proxy_rows_to_js_objects(rows: &[Value]) -> Vec<JsObject> {
@@ -1990,6 +2066,7 @@ impl RustTopologyController {
         let codex_runtime = pg.codex_runtime;
         let gemini_owners = Some(pg.gemini_owners);
         let proxy_rows = json_proxy_rows_to_js_objects(&pg.proxies);
+        let proxy_latency_ms_by_vm = build_proxy_latency_ms_by_vm(&disk.raw_vms, &pg.proxies);
         let risk_audit_policy = pg.risk_audit_policy;
         let ipv6_enabled = pg
             .proxy_cfg
@@ -2126,6 +2203,7 @@ impl RustTopologyController {
         let input = TopologyInput {
             vms,
             codex_runtime,
+            proxy_latency_ms_by_vm,
             live_reset_7d_ms,
             api_endpoints,
             accounts,
@@ -2245,8 +2323,37 @@ impl RustTopologyController {
             .set_scope_accounts(slots.chain(envs).collect());
     }
 
+    /// Hand the probed models of every Google account to the model list. While the host cannot be
+    /// read the last answer stays, so the list does not shrink with it.
+    fn publish_gemini_models(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        let models = gathered.input.gemini_envs.iter().filter_map(|env| {
+            let id = env.get("id")?.as_str()?;
+            if gathered
+                .input
+                .gemini_prefs
+                .get(id)
+                .and_then(|p| p.get("schedulable"))
+                == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            let models: Vec<String> = env
+                .get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            (!models.is_empty()).then(|| (format!("gemini_env:{id}"), Arc::new(models)))
+        });
+        self.inner.data_port.set_gemini_models(models.collect());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
+        self.publish_gemini_models(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff {
             let current = self.inner.engine.config_snapshot();
@@ -2268,10 +2375,11 @@ impl RustTopologyController {
             omit_gemini_dynamic: gathered.gemini_retry.is_some(),
             pool: Some(pool_cfg),
         };
-        let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {
+        // A successful empty PG read means the last exit was removed. Query errors abort gather.
+        let proxy_view = ProxyView {
             rows: &gathered.proxy_rows,
             ipv6_enabled: gathered.ipv6_enabled,
-        });
+        };
         let live_sources = self.inner.live_sources.get();
         let foreign_external = live_sources
             .and_then(|ls| (ls.foreign)())
@@ -2380,7 +2488,7 @@ impl RustTopologyController {
         };
         let batch_live = BatchLive {
             ipv6_enabled: gathered.ipv6_enabled,
-            proxy_pool: proxy_view.as_ref(),
+            proxy_pool: Some(&proxy_view),
             ctx: &live_ctx,
             omit_codex_dynamic: true,
             slot_live: &slot_live,
@@ -2512,6 +2620,25 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
+        // Team members share chatgpt_account_id. As in batch import, conflicting
+        // known emails rule out a reimport without changing the quota or billing key.
+        for node in &snap.nodes {
+            if node.node_type == NodeType::CodexVm
+                && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
+                && let Some(email) = vm
+                    .pointer("/codex/email")
+                    .or_else(|| vm.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                snap.codex_member_hashes.insert(
+                    node.node_key.clone(),
+                    Sha256::digest(email.to_ascii_lowercase()).into(),
+                );
+            }
+        }
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }
@@ -4809,13 +4936,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -7511,6 +7640,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn proxy_readiness_follows_the_slot_across_pool_changes() {
+        let tmp = std::env::temp_dir().join(format!("topology-exit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-test.json"),
+            serde_json::json!({
+                "id":"vm-test", "platform":"codex", "status":"running", "codex":{},
+                "proxy":{"id":"px-local", "host":"local", "scheme":"local"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(vec![], vec![], None)),
+        });
+        let (ctrl, _) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        let local = serde_json::json!({"id":"px-local", "enabled":1, "status":"ok"});
+        let mut ready = Vec::new();
+        for rows in [
+            vec![local.clone()],
+            vec![serde_json::json!({"id":"px-local", "enabled":0, "status":"dead"})],
+            vec![serde_json::json!({"id":"px-other", "enabled":1, "bound_vm_id":"vm-test"})],
+            vec![],
+            vec![local],
+        ] {
+            port.state.lock().proxies_res = Ok(rows);
+            assert!(ctrl.sync_topology("resync_wake").await);
+            let pushed = ctrl.inner.pushed.lock().by_key["codex_vm:vm-test"].clone();
+            let update: NodeTelemetryUpdate = serde_json::from_str(&pushed).unwrap();
+            ready.push(update.proxy_ready.unwrap());
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert_eq!(ready, [true, false, false, false, true]);
     }
 
     #[tokio::test]

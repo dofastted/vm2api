@@ -379,11 +379,15 @@ pub fn write_record_keep_exit(
     })
 }
 
+/// Told about a record whose `owner_user_id` a patch changed: `(before, after)`.
+pub type OwnerChangeHook = Box<dyn Fn(&JsObject, &JsObject) + Send + Sync>;
+
 /// The slot-record store rooted at a project directory (`P/vms`).
 pub struct VmStore {
     project_root: String,
     clock: Arc<dyn Clock>,
     hook: Option<Arc<dyn VmWriteHook>>,
+    owner_hook: std::sync::OnceLock<OwnerChangeHook>,
     hook_failures: AtomicU64,
     exit_kept: AtomicU64,
     /// The records the exit door read since its last write, per slot ([`Self::read_exit_base`]).
@@ -396,6 +400,7 @@ impl VmStore {
             project_root: project_root.into(),
             clock,
             hook: None,
+            owner_hook: Default::default(),
             hook_failures: AtomicU64::new(0),
             exit_kept: AtomicU64::new(0),
             exit_base: Default::default(),
@@ -416,6 +421,12 @@ impl VmStore {
     pub fn with_write_hook(mut self, hook: Arc<dyn VmWriteHook>) -> Self {
         self.hook = Some(hook);
         self
+    }
+
+    /// Install the listener for changes of a slot's tenant. Every management entry point assigns
+    /// the owner through [`Self::patch`]; it runs after the write, without the record lock.
+    pub fn on_owner_change(&self, hook: OwnerChangeHook) {
+        let _ = self.owner_hook.set(hook);
     }
 
     pub fn project_root(&self) -> &str {
@@ -682,7 +693,8 @@ impl VmStore {
         F: FnOnce(&mut JsObject) -> Patch,
     {
         let path = self.checked_path(id)?;
-        with_record_lock(&path, || {
+        let mut owner_changed = None;
+        let out = with_record_lock(&path, || {
             let Some(mut vm) = self.read(id)? else {
                 return Ok(None);
             };
@@ -697,8 +709,18 @@ impl VmStore {
             }
             vm.set("updated_at", iso_from_ms(self.clock.now_ms()));
             self.atomic_write_json(&path, &JsValue::Object(vm.clone()), Some(0o600))?;
+            let owner = |r: &JsObject| crate::lifecycle::normalize_owner_id(r.get("owner_user_id"));
+            if owner(&before) != owner(&vm) {
+                owner_changed = Some(before);
+            }
             Ok(Some(vm))
-        })
+        });
+        if let (Some(before), Ok(Some(after)), Some(hook)) =
+            (&owner_changed, &out, self.owner_hook.get())
+        {
+            hook(before, after);
+        }
+        out
     }
 
     /// `patchVmRecord(projectRoot, id, { ...fields })`.

@@ -44,6 +44,7 @@ import {
   PoolRoleBadge,
   PromptModeBadge,
   ProviderScopeBadge,
+  ThinkingSignatureReplaceBadge,
 } from './pool-badges'
 import { PoolFormDialog } from './pool-form-dialog'
 import { poolSummaryMetrics } from './pool-rules'
@@ -227,6 +228,10 @@ export function PoolDetailPage() {
               <PromptModeBadge
                 providerScope={pool.provider_scope}
                 mode={pool.system_prompt_mode}
+              />
+              <ThinkingSignatureReplaceBadge
+                promptMode={pool.system_prompt_mode}
+                mode={pool.thinking_signature_replace_mode}
               />
               <PoolModelsBadge allowedModels={pool.allowed_models} />
               {pool.exclusive_members ? (

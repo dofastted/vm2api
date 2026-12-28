@@ -7,6 +7,5 @@ pub const FULL_OAUTH_SCOPE: &str =
     "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 /// Browser consent links carry `org:create_api_key` ahead of the full set (official `ALL_OAUTH_SCOPES`).
 pub const BROWSER_OAUTH_SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
-pub const INFERENCE_ONLY_SCOPE: &str = "user:inference";
 /// Per-request ceiling for each exchange hop.
 pub const OAUTH_REQUEST_TIMEOUT_MS: u64 = 60_000;

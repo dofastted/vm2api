@@ -11,7 +11,6 @@
 //! - [`policy`]: the panel policy (`refusalGuardPolicy`, ban steps, validation).
 //! - [`identity`]: the inbound device / machine / session the strikes are counted under.
 //! - [`replay400`]: the fork's exact-resend guard that replaces upstream's 10-minute session ban.
-//! - [`streamed`]: the mid-stream refusal stamper and the streamed assistant text.
 //! - [`index`] / [`writer`]: `RiskIndex` (in-memory, loaded from PostgreSQL, updated after every
 //!   committed write) and `RiskWriter` (16 lanes, one subject always on the same lane).
 //! - [`gate`]: the gate decisions that read or write risk state (`matchStoredRefusal`,
@@ -33,6 +32,5 @@ pub mod js;
 pub mod policy;
 pub mod replay400;
 pub mod store;
-pub mod streamed;
 pub mod upstream;
 pub mod writer;

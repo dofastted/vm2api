@@ -243,6 +243,37 @@ pub struct NativeRedactor {
     panel_allow: HashSet<String>,
 }
 
+/// Collect only matched identity atoms while a platform sanitizer borrows the draft.
+/// Use the same wire grammar as NativeRedactor so later detection skips these tokens
+/// and the existing JSON and streaming restorers need no alternate lookup path.
+#[derive(Default)]
+pub(crate) struct IdentityMasks {
+    tokens: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    nonce: std::cell::OnceCell<u128>,
+}
+
+impl IdentityMasks {
+    pub(crate) fn mask(&self, atom: &str) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        let nonce = self.nonce.get_or_init(|| {
+            let state = RandomState::new();
+            (u128::from(state.hash_one(0u8)) << 64) | u128::from(state.hash_one(1u8))
+        });
+        let mut tokens = self.tokens.borrow_mut();
+        let n = tokens.len() + 1;
+        tokens
+            .entry(atom.to_owned())
+            .or_insert_with(|| format!("[[KIN_REDACT_{n:04}_{nonce:032X}]]"))
+            .clone()
+    }
+
+    pub(crate) fn commit(self, ids: &mut AttemptIdMap) {
+        for (atom, token) in self.tokens.into_inner() {
+            ids.record_redaction(token, atom);
+        }
+    }
+}
+
 impl NativeRedactor {
     /// Scope placeholders to one request when the upstream retains masked history.
     pub fn with_request_nonce(mut self, nonce: u128) -> Self {
@@ -1334,6 +1365,7 @@ impl SseRedactionRestorer {
                     flushed_before_terminal,
                 );
             }
+            FlatStreamEvent::ItemMeta { .. } => {}
             FlatStreamEvent::TextSignature { index, .. } => {
                 self.flush_event_buffer(
                     StreamBufKey::Text(*index),
@@ -1464,6 +1496,14 @@ impl SseRedactionRestorer {
         });
     }
 
+    fn unmask_fragment(ids: &AttemptIdMap, is_json_args: bool, text: &str) -> String {
+        if is_json_args {
+            ids.unmask_redacted_json_fragment(text)
+        } else {
+            ids.unmask_redacted_text(text)
+        }
+    }
+
     fn push_into_buf(
         buf: &mut String,
         chunk: &str,
@@ -1484,7 +1524,7 @@ impl SseRedactionRestorer {
                 .min();
             match redact_hold {
                 Some(pos) if pos > 0 => {
-                    let head = id_map.unmask_redacted_text(&buf[..pos]);
+                    let head = Self::unmask_fragment(id_map, is_json_args, &buf[..pos]);
                     let tail = buf[pos..].to_owned();
                     buf.clear();
                     buf.push_str(&head);
@@ -1492,7 +1532,7 @@ impl SseRedactionRestorer {
                 }
                 Some(_) => {}
                 None => {
-                    *buf = id_map.unmask_redacted_text(buf);
+                    *buf = Self::unmask_fragment(id_map, is_json_args, buf);
                 }
             }
         }
@@ -1575,7 +1615,7 @@ impl SseRedactionRestorer {
             return String::new();
         }
         let raw = std::mem::take(buf);
-        let unmasked = id_map.unmask_redacted_text(&raw);
+        let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw);
         let unmasked = if is_json_args {
             id_map.restore_virtual_paths_in_json(&unmasked)
         } else {

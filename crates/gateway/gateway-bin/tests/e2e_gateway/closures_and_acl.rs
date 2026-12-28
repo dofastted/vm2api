@@ -439,7 +439,7 @@ pub(crate) async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_re
 }
 
 #[tokio::test]
-async fn pool_patch_checks_replacement_members_before_writing() {
+async fn pool_patch_judges_subnet_risk_on_replacement_members() {
     use super::fixtures::http::resp_json_and_status;
     use vm2_panel::{
         config::{Env, PanelConfig},
@@ -505,9 +505,11 @@ async fn pool_patch_checks_replacement_members_before_writing() {
     let app = vm2_panel::app::panel_app(state);
     let a = json!({"node_type":"claude_vm","node_id":"vm-a"});
     let b = json!({"node_type":"claude_vm","node_id":"vm-b"});
-    for (members, expected, saved) in [
-        (json!([a, b]), StatusCode::CONFLICT, "old"),
-        (json!([a]), StatusCode::OK, "vm-a"),
+    // `/24` sharing only warns unless `KIN_PROXY_RISK_ENFORCE` is set, and it is judged on the
+    // replacement members: the second patch no longer shares a subnet, so it carries no warning.
+    for (members, saved, warned) in [
+        (json!([a, b]), vec!["vm-a", "vm-b"], true),
+        (json!([a]), vec!["vm-a"], false),
     ] {
         let req = Request::patch("/api/panel/pools/p")
             .header("authorization", "Bearer sk-pool-patch")
@@ -515,13 +517,15 @@ async fn pool_patch_checks_replacement_members_before_writing() {
             .body(Body::from(json!({"members":members}).to_string()))
             .unwrap();
         let (status, _, body) = resp_json_and_status(app.clone().oneshot(req).await.unwrap()).await;
-        assert_eq!(status, expected, "{body}");
-        if status == StatusCode::CONFLICT {
-            assert_eq!(body["error"]["code"], "proxy_subnet_conflict");
-        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let conflict = body["data"]["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w["code"] == "proxy_subnet_conflict"));
+        assert_eq!(conflict, warned, "{body}");
         let pool = store.scheduler_pools().get("p").await.unwrap().unwrap();
-        assert_eq!(pool.members.len(), 1);
-        assert_eq!(pool.members[0].node_id, saved);
+        let mut ids: Vec<_> = pool.members.iter().map(|m| m.node_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, saved);
     }
     pg.cleanup().await;
 }
@@ -1792,7 +1796,7 @@ pub(crate) async fn closure_1_6_sideband_observability_evidence_and_atomic_windo
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false}"#,
+        r#"{"claude_code_only":false,"evidence":{"snapshot_enabled":true}}"#,
     )
     .unwrap();
 

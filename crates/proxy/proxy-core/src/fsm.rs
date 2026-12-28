@@ -268,10 +268,6 @@ impl ExitFsm {
         (was_active, inner.is_active())
     }
 
-    pub fn is_policy_blocked(&self) -> bool {
-        self.inner.lock().policy_blocked
-    }
-
     pub fn is_manually_disabled(&self) -> bool {
         matches!(self.inner.lock().state, ExitHealthState::ManuallyDisabled)
     }

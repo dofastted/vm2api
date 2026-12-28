@@ -976,7 +976,13 @@ mod mutation_cache_tests {
         fn proxy_row(&self, _: &str) -> Option<Value> {
             Some(json!({"enabled":true}))
         }
-        async fn rebind_exit(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        async fn rebind_exit(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            degraded_switch: bool,
+        ) -> Result<(), String> {
+            assert!(!degraded_switch, "a manual rebind is not held to the list");
             Err("rebind_failed".into())
         }
         fn user_exists(&self, _: &str) -> bool {
@@ -1092,6 +1098,49 @@ mod mutation_cache_tests {
             ],
             |r| r,
         )
+    }
+
+    struct EchoRecovery;
+
+    #[async_trait::async_trait]
+    impl crate::handlers::remediation::RemediationRecoveryHook for EchoRecovery {
+        async fn recover(
+            &self,
+            platform: &str,
+            node_id: &str,
+            _: bool,
+            _: bool,
+        ) -> Result<Value, (StatusCode, &'static str, String)> {
+            Ok(json!({ "platform": platform, "node_id": node_id }))
+        }
+    }
+
+    #[tokio::test]
+    async fn remediation_recovery_accepts_every_platform_it_can_recover() {
+        let app = panel_app(
+            builder(Arc::default())
+                .remediation_recovery(Arc::new(EchoRecovery))
+                .build(),
+        );
+        for (platform, status) in [
+            ("claude", StatusCode::OK),
+            ("gemini", StatusCode::OK),
+            ("codex", StatusCode::OK),
+            ("openai", StatusCode::OK),
+            ("grok", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/panel/remediation/recover")
+                .header("x-api-key", "test-master-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "platform": platform, "node_id": "n1" }).to_string(),
+                ))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status, "{platform}");
+        }
     }
 
     async fn send(app: &axum::Router, method: &str, uri: &str) -> Response {

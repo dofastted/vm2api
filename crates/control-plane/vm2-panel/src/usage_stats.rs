@@ -1,7 +1,7 @@
 //! PANELSTATS: the usage-log reads behind the stats dialogs.
 //!
 //! Ports usage-logs-repo.mjs (2.0.148.3):
-//! - `costByModel({ vmId, accountId, since, until })` (:1690) — official cost grouped by upstream
+//! - `costByModel({ vmId, accountId, since, until })` (:1690) — settled cost grouped by upstream
 //!   model and billing band (slot detail `billing.by_model`, Gemini `/environments/:id/stats`);
 //! - `vmUsageStats({ vmId, days })` (:1746) and `keyUsageStats({ apiKeyId, days })` (:1757) over the
 //!   shared `_usageWindow` (:1929) — per-Shanghai-day history plus model / endpoint / slot ranks
@@ -37,7 +37,7 @@ const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_toke
 /// `UNPRICED_MODEL` (usage-log-preds.mjs:12).
 const UNPRICED_MODEL: &str = "unpriced";
 /// The model column of `costByModel` / `_usageWindow`'s `models` rank.
-const MODEL_EXPR: &str =
+pub(crate) const MODEL_EXPR: &str =
     "COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), NULLIF(requested_model, ''), '—')";
 const DAY_MS: i64 = 86_400_000;
 
@@ -119,7 +119,7 @@ pub fn cost_by_model_sql(cond: &str) -> String {
              COALESCE(SUM(output_cost), 0) AS output_cost,
              COALESCE(SUM(cache_read_cost), 0) AS cache_read_cost,
              COALESCE(SUM(cache_creation_cost), 0) AS cache_creation_cost,
-             COALESCE(SUM(total_cost), 0) AS total_cost
+             COALESCE(SUM(actual_cost), 0) AS total_cost
       FROM usage_logs {cond}
       GROUP BY 1, 2, 3, 4
       ORDER BY total_cost DESC, requests DESC
@@ -140,7 +140,7 @@ pub fn history_sql(cond: &str) -> String {
              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
              COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost,
+             COALESCE(SUM(actual_cost), 0) AS total_cost,
              COALESCE(SUM(duration_ms), 0) AS duration_ms_sum,
              SUM(CASE WHEN duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS duration_n
       FROM usage_logs {cond}
@@ -157,7 +157,7 @@ pub fn group_sql(expr: &str, cond: &str, limit: u32) -> String {
       SELECT {expr} AS name,
              COUNT(*) AS requests,
              COALESCE(SUM({TOTAL_TOKENS_SQL}), 0) AS tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost
+             COALESCE(SUM(actual_cost), 0) AS total_cost
       FROM usage_logs {cond}
       GROUP BY name ORDER BY requests DESC, total_cost DESC LIMIT {limit}
     "
@@ -233,7 +233,7 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
 }
 
 /// `costByModel`'s row mapping.
-fn cost_row(r: &Value) -> Value {
+pub(crate) fn cost_row(r: &Value) -> Value {
     obj(vec![
         ("model", r.get("model").cloned().unwrap_or(Value::Null)),
         ("service_tier", or_null(r, "service_tier")),
@@ -254,7 +254,7 @@ fn cost_row(r: &Value) -> Value {
     ])
 }
 
-fn history_row(r: &Value) -> Value {
+pub(crate) fn history_row(r: &Value) -> Value {
     obj(vec![
         ("day", r.get("day").cloned().unwrap_or(Value::Null)),
         ("requests", n(r, "requests")),
@@ -270,7 +270,7 @@ fn history_row(r: &Value) -> Value {
     ])
 }
 
-fn group_row(r: &Value) -> Value {
+pub(crate) fn group_row(r: &Value) -> Value {
     obj(vec![
         ("name", r.get("name").cloned().unwrap_or(Value::Null)),
         ("requests", n(r, "requests")),

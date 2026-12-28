@@ -351,20 +351,6 @@ pub struct TelemetryBatchResponse {
     pub updated: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CacheInvalidateRequest {
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheInvalidateResponse {
-    pub ok: bool,
-    pub invalidated: usize,
-}
-
 /// Persistent daily session creation row mirroring `vm_daily_session_creations`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailySessionCreationDto {
@@ -374,21 +360,6 @@ pub struct DailySessionCreationDto {
     pub session_id: CompactString,
     pub vm_id: CompactString,
     pub created_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesQuery {
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub platform: Option<CompactString>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesResponse {
-    pub ok: bool,
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -510,6 +481,9 @@ pub struct AcquireRequest {
     /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
+    /// Gateway-verified self-contained Responses history, never a wire hint.
+    #[serde(skip)]
+    pub self_contained_responses: bool,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -597,6 +571,7 @@ impl Default for AcquireRequest {
             is_tool_continuation: false,
             has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,

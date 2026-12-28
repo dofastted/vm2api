@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   localProxyFitsNode,
+  normalizeProxySearchTerms,
   proxiesForVmBind,
   proxyIsControlLocal,
   proxyIsLocal,
@@ -158,6 +159,190 @@ describe('proxyMatchesQuery', () => {
     const prx = { ...base, label: 'Tokyo Box' }
     expect(proxyMatchesQuery(prx, 'tokyo', () => '')).toBe(true)
     expect(proxyMatchesQuery(prx, 'osaka', () => '')).toBe(false)
+  })
+
+  it('finds proxies by host IPv4, IPv6, exit IPv4/IPv6, and proxy ID', () => {
+    const v4 = {
+      ...base,
+      id: 'px-26c98007',
+      host: '198.51.100.22',
+      port: 1080,
+      geo: { ip: '203.0.113.45', country: 'Japan' },
+      geo_v6: { ip: '2001:db8:cafe::88', country: 'Japan' },
+    }
+    const v6 = {
+      id: 'px-v6',
+      host: '2001:db8::1',
+      port: 10808,
+    }
+    expect(proxyMatchesQuery(v4, '198.51.100.22', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '198.51.100.22:1080', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '198.51.100.22:1081', () => '')).toBe(false)
+    expect(proxyMatchesQuery(v4, '203.0.113.45', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, '2001:db8:cafe::88', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v4, 'px-26c98007', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '2001:db8::1', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '[2001:db8::1]', () => '')).toBe(true)
+    expect(proxyMatchesQuery(v6, '[2001:db8::1]:10808', () => '')).toBe(true)
+    for (const query of [
+      '[2001:db8::1]:9999',
+      '[2001:db8::1]:1080',
+      'socks5://user:pass@[2001:db8::1]:9999',
+    ]) {
+      expect(proxyMatchesQuery(v6, query, () => '')).toBe(false)
+    }
+  })
+
+  it('keeps only the endpoint from pasted import lines', () => {
+    for (const [query, endpoint] of [
+      ['[2001:db8::1]:10808:user:pass', '[2001:db8::1]:10808'],
+      ['user:pass@[2001:db8::1]:10808', '[2001:db8::1]:10808'],
+      ['user:pass@198.51.100.22:1080', '198.51.100.22:1080'],
+      ['user:pass:198.51.100.22:1080', '198.51.100.22:1080'],
+    ]) {
+      expect(normalizeProxySearchTerms(query)).toEqual([endpoint])
+    }
+  })
+
+  // Same cases as `proxy_query_terms_follow_the_importer` (vm2-panel).
+  it.each<[string, string[]]>([
+    // An IPv6 address without a port searches by host, also in the stored spelling.
+    ['[2001:db8::1]', ['2001:db8::1']],
+    ['socks5://alice:secret@[2001:db8::1]', ['2001:db8::1']],
+    ['2001:0db8::1', ['2001:0db8::1', '2001:db8::1']],
+    ['[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
+    ['socks5://alice:secret@[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
+    // `user:pass@IP` without a port: an IP is never the domain of an e-mail address.
+    ['alice:secret@198.51.100.11', ['198.51.100.11']],
+    ['alice:secret@[2001:0db8::1]', ['2001:0db8::1', '2001:db8::1']],
+    ['"198.51.100.11"', ['198.51.100.11']],
+    // With a port only the endpoint matches.
+    ['[2001:db8::1]:10808', ['[2001:db8::1]:10808']],
+    ['[2001:0db8::1]:10808', ['[2001:db8::1]:10808']],
+    ['socks5://alice:secret@[2001:db8::1]:9999', ['[2001:db8::1]:9999']],
+    ['socks5://alice:secret@[2001:0db8::1]:10808', ['[2001:db8::1]:10808']],
+    // Import lines.
+    ['[2001:db8::1]:10808:alice:secret', ['[2001:db8::1]:10808']],
+    ['[2001:0DB8:0::1]:10808:alice:secret', ['[2001:db8::1]:10808']],
+    ['alice:secret@[2001:db8::1]:10808', ['[2001:db8::1]:10808']],
+    ['alice:secret@[2001:0db8::1]:10808', ['[2001:db8::1]:10808']],
+    ['alice:secret@198.51.100.11:1080', ['198.51.100.11:1080']],
+    ['alice:se@cr:et@proxy.example:1080', ['proxy.example:1080']],
+    ['alice:secret:198.51.100.11:1080', ['198.51.100.11:1080']],
+    ['alice:se:cret:198.51.100.11:1080', ['198.51.100.11:1080']],
+    ['198.51.100.11:1080:alice:secret', ['198.51.100.11:1080']],
+    ['198.51.100.11:01080:alice:secret', ['198.51.100.11:1080']],
+    ["'198.51.100.11:1080:alice:secret'", ['198.51.100.11:1080']],
+    ['"alice:secret@198.51.100.11:1080"', ['198.51.100.11:1080']],
+    ['"[2001:0db8::1]:10808:alice:secret"', ['[2001:db8::1]:10808']],
+    // `host:port:user:pass` wins when both ends fit, as in the importer.
+    ['198.51.100.11:1080:relay:9999', ['198.51.100.11:1080']],
+    ['alice:1234:198.51.100.11:1080', ['alice:1234']],
+    // Not importable: stays a keyword.
+    ['[2001:db8::1]:0:alice:secret', ['[2001:db8::1]:0:alice:secret']],
+    ['alice:secret@198.51.100.11:65536', ['alice:secret@198.51.100.11:65536']],
+    ['alice:secret:198.51.100.11:0', ['alice:secret:198.51.100.11:0']],
+    ['alice:secret@2001:db8::1', ['alice:secret@2001:db8::1']],
+    ['alice:secret@198.51.100.256', ['alice:secret@198.51.100.256']],
+    ['alice:secret:[2001:db8::1]:10808', ['alice:secret:[2001:db8::1]:10808']],
+    ['2001:db8:1:2:3:4:5:cafe:1080', ['2001:db8:1:2:3:4:5:cafe:1080']],
+    ['2001:db8:cafe:1234', ['2001:db8:cafe:1234']],
+    ['jp:01', ['jp:01']],
+    ['jp:01:a:b', ['jp:01:a:b']],
+    ['[jp] tokyo', ['[jp] tokyo']],
+    ['ops@tokyo', ['ops@tokyo']],
+    ['tom@example.com', ['tom@example.com']],
+    // No address left: the input itself, never an empty term that matches every row.
+    ['alice:secret@', ['alice:secret@']],
+    ['socks5://', ['socks5://']],
+    ['socks5://alice:secret@', ['socks5://alice:secret@']],
+    ['ftp:///a@proxy.example:80', ['ftp:///a@proxy.example:80']],
+    ['""', ['""']],
+    ['  ', []],
+  ])('reads %s as %j', (query, terms) => {
+    expect(normalizeProxySearchTerms(query)).toEqual(terms)
+  })
+
+  // Same cases as `proxy_list_search_finds_the_pasted_proxy` (vm2-panel).
+  it.each<[string, string | null]>([
+    ['2001:0db8::1', 'px-2'],
+    ['[2001:db8::1]', 'px-2'],
+    ['[2001:0db8::1]', 'px-2'],
+    ['[2001:db8::1]:10808', 'px-2'],
+    ['[2001:db8::1]:1080', null],
+    ['[2001:db8::1]:9999', null],
+    ['[2001:0db8::1]:1080', null],
+    ['socks5://alice:secret@[2001:0db8::1]:10808', 'px-2'],
+    ['socks5://alice:secret@[2001:0db8::1]:9999', null],
+    ['[2001:0db8::1]:10808:alice:secret', 'px-2'],
+    ['[2001:0db8::1]:1080:alice:secret', null],
+    ['alice:secret@[2001:0db8::1]:10808', 'px-2'],
+    ['alice:secret@[2001:0db8::1]:9999', null],
+    ['alice:secret@198.51.100.11:1080', 'px-1'],
+    ['alice:secret@198.51.100.11:9999', null],
+    ['alice:secret:198.51.100.11:1080', 'px-1'],
+    ['alice:secret:198.51.100.11:9999', null],
+    ["'198.51.100.11:1080:alice:secret'", 'px-1'],
+    ['"alice:secret@198.51.100.11:1080"', 'px-1'],
+    ['alice:secret@', null],
+    ['socks5://', null],
+    ['ftp:///a@proxy.example:80', null],
+    ['tom@example.com', 'px-1'],
+    ['bob@example.com', 'px-3'],
+  ])('search %s finds %s', (query, id) => {
+    const rows = [
+      {
+        id: 'px-1',
+        host: '198.51.100.11',
+        port: 1080,
+        label: 'tom@example.com',
+      },
+      { id: 'px-2', host: '2001:db8::1', port: 10808, label: 'Osaka' },
+      {
+        id: 'px-3',
+        host: '203.0.113.33',
+        port: 3128,
+        label: 'bob@example.com',
+      },
+    ]
+    expect(
+      rows.filter((p) => proxyMatchesQuery(p, query, () => '')).map((p) => p.id)
+    ).toEqual(id ? [id] : [])
+  })
+
+  it('reads an IPv6 address in browsers without URL.canParse', () => {
+    const canParse = vi.spyOn(URL, 'canParse').mockImplementation(() => {
+      throw new TypeError('URL.canParse is not a function')
+    })
+    try {
+      expect(normalizeProxySearchTerms('2001:db8::1')).toEqual(['2001:db8::1'])
+    } finally {
+      canParse.mockRestore()
+    }
+  })
+
+  it('matches pasted proxy URIs and import lines without requiring credentials', () => {
+    const prx = { ...base, host: '198.51.100.22', port: 1080 }
+    expect(
+      proxyMatchesQuery(
+        prx,
+        'socks5://alice:secret@198.51.100.22:1080',
+        () => ''
+      )
+    ).toBe(true)
+    expect(proxyMatchesQuery(prx, 'http://198.51.100.22:1080/', () => '')).toBe(
+      true
+    )
+    expect(
+      proxyMatchesQuery(prx, '198.51.100.22:1080:alice:secret', () => '')
+    ).toBe(true)
+    expect(
+      proxyMatchesQuery(
+        prx,
+        'socks5://alice:secret@198.51.100.22:9999',
+        () => ''
+      )
+    ).toBe(false)
   })
 })
 

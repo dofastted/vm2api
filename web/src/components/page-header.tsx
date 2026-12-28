@@ -26,9 +26,9 @@ export function PageHeader({
 
   return (
     <Main fluid={fluid} className={className}>
-      <div className='mb-4 flex min-w-0 flex-wrap items-start justify-between gap-2 sm:items-end'>
+      <div className='mb-4 flex min-w-0 flex-wrap items-center justify-between gap-2'>
         <div className='max-w-full min-w-0'>
-          <h1 className='text-2xl font-bold tracking-tight text-balance break-words'>
+          <h1 className='text-lg font-semibold text-balance break-words'>
             {title}
           </h1>
           {description ? (

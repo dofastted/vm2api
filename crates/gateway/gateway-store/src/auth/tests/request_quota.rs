@@ -2651,3 +2651,631 @@ async fn administrator_lock_is_not_starved_by_continuous_reservations() {
     released(&pg).await;
     pg.cleanup().await;
 }
+
+/// Keys with their own token and dollar amounts. The first letter names the group.
+async fn add_keys(pg: &IsolatedPgSchema, group: &str, count: i32) {
+    let db = pg.pool.get().await.unwrap();
+    db.execute(
+        "INSERT INTO api_keys(id,key,quota_requests)
+         SELECT $1::text||lpad(i::text,3,'0'),'stub-'||$1::text||i::text,0 FROM generate_series(0,$2::int-1) i",
+        &[&group, &count],
+    )
+    .await
+    .unwrap();
+    // The ledger table is otherwise created by the first settlement.
+    ensure_billing_ops_table_pg(&db, &AtomicBool::new(false))
+        .await
+        .unwrap();
+}
+
+fn usage_of(key: &str) -> BillingDelta {
+    let i: u64 = key[1..].parse().unwrap();
+    BillingDelta {
+        api_key_id: key.into(),
+        requests: 1,
+        tokens_in: 100 + i,
+        tokens_out: 7 * i,
+        cache_read: 3 * i,
+        cache_write: i,
+        cost_usd: 0.01 * (i + 1) as f64,
+        ..Default::default()
+    }
+}
+
+async fn hold_keys(
+    auth: &Arc<GatewayAuthStore>,
+    keys: impl IntoIterator<Item = String>,
+) -> Vec<(String, Arc<dyn AuthStore>)> {
+    let mut held = Vec::new();
+    for key in keys {
+        let hold = auth
+            .reserve_request_quota(&key, "batch")
+            .await
+            .unwrap()
+            .unwrap();
+        held.push((key, hold));
+    }
+    held
+}
+
+/// Queue every operation while another batch runs, then let one owner take them.
+async fn settle_together(
+    auth: &Arc<GatewayAuthStore>,
+    held: &[(String, Arc<dyn AuthStore>)],
+) -> BTreeMap<String, Result<(), StoreError>> {
+    let turn = auth.settlements.turn.lock().await;
+    let mut calls = tokio::task::JoinSet::new();
+    for (key, hold) in held {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+        let (key, hold) = (key.clone(), hold.clone());
+        calls.spawn(async move {
+            let result = hold
+                .record_billing_delta_with_stage(usage_of(&key), true)
+                .await;
+            (key, result)
+        });
+    }
+    drop(turn);
+    let mut results = BTreeMap::new();
+    while let Some(done) = calls.join_next().await {
+        let (key, result) = done.unwrap();
+        results.insert(key, result);
+    }
+    results
+}
+
+/// Requests, used units, ledger entries and open holds of one key.
+async fn charged(pg: &IsolatedPgSchema, key: &str) -> [i64; 4] {
+    let row = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT requests::bigint,quota_requests_used::bigint,
+             (SELECT count(*) FROM billing_applied_ops WHERE api_key_id=$1),
+             (SELECT count(*) FROM request_quota_holds WHERE api_key_id=$1)
+             FROM api_keys WHERE id=$1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    std::array::from_fn(|i| row.get(i))
+}
+
+fn outcome(hold: &Arc<dyn AuthStore>) -> SettlementOutcome {
+    *hold.settlement_receipt().unwrap().borrow()
+}
+
+#[tokio::test]
+async fn hundred_keys_share_commits_and_match_single_settlement_exactly() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 100).await;
+    add_keys(&pg, "s", 100).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "CREATE TABLE journal_commits(key_id text, xid xid8);
+         CREATE FUNCTION note_journal() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO journal_commits VALUES (NEW.api_key_id,pg_current_xact_id());
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER note_journal AFTER UPDATE OF terminal_delta ON request_quota_holds
+           FOR EACH ROW EXECUTE FUNCTION note_journal();",
+    )
+    .await
+    .unwrap();
+    let commits = || async {
+        let row = db
+            .query_one(
+                "SELECT (SELECT count(DISTINCT xid::text) FROM journal_commits WHERE key_id LIKE 'b%'),
+                 (SELECT count(DISTINCT xmin::text) FROM billing_applied_ops WHERE api_key_id LIKE 'b%')",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    };
+    let keys = |group: &'static str| (0..100).map(move |i| format!("{group}{i:03}"));
+
+    // Everything queued behind one batch is one journal and one accounting commit.
+    let held = hold_keys(&auth, keys("b")).await;
+    let results = settle_together(&auth, &held).await;
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    assert_eq!(results.len(), 100);
+    assert_eq!(commits().await, (1, 1));
+
+    // Without help the pace alone bounds the number of batches.
+    let held = hold_keys(&auth, keys("b")).await;
+    let started = std::time::Instant::now();
+    let mut calls = tokio::task::JoinSet::new();
+    for (key, hold) in held {
+        calls.spawn(async move { hold.record_billing_delta(usage_of(&key)).await });
+    }
+    while let Some(done) = calls.join_next().await {
+        done.unwrap().unwrap();
+    }
+    let allowed = (started.elapsed().as_millis() / billing::BATCH_GAP.as_millis()) as i64 + 1;
+    let (journals, charges) = commits().await;
+    assert!(
+        journals > 1 && journals - 1 <= allowed && charges - 1 <= allowed,
+        "{journals} {charges} of {allowed}"
+    );
+
+    // The reference: every operation in its own two commits.
+    let single = store(&pg);
+    for _ in 0..2 {
+        let held = hold_keys(&single, keys("s")).await;
+        for (key, _hold) in &held {
+            let op: String = db
+                .query_one(
+                    "SELECT op_id FROM request_quota_holds WHERE api_key_id=$1",
+                    &[key],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let delta = AccumulatedBillingDelta::from_billing_delta(&usage_of(key));
+            let applied = single
+                .commit_billing_ops_to_db(&[(op, delta)], &now_iso(), true)
+                .await
+                .unwrap();
+            assert_eq!(applied, std::slice::from_ref(key));
+        }
+    }
+    let differing: i64 = db
+        .query_one(
+            "SELECT count(*) FROM api_keys b JOIN api_keys s ON s.id='s'||substr(b.id,2)
+             WHERE b.id LIKE 'b%' AND NOT (
+               b.requests=2 AND b.tokens_in>0 AND b.quota_used>0 AND
+               (b.requests,b.quota_requests_used,b.tokens_in,b.tokens_out,b.cache_read_tokens,
+                b.cache_creation_tokens,b.quota_used,b.usage_5h,b.usage_1d,b.usage_7d,b.status)
+               IS NOT DISTINCT FROM
+               (s.requests,s.quota_requests_used,s.tokens_in,s.tokens_out,s.cache_read_tokens,
+                s.cache_creation_tokens,s.quota_used,s.usage_5h,s.usage_1d,s.usage_7d,s.status))",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(differing, 0);
+    assert_eq!(charged(&pg, "b042").await, [2, 2, 2, 0]);
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(auth.pending_overlay.is_empty());
+    assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn bad_operations_fail_alone_and_are_charged_once_after_repair() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 8).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD CONSTRAINT refuse_one CHECK(id<>'b002' OR requests=0)",
+    )
+    .await
+    .unwrap();
+    let held = hold_keys(&auth, (0..8).map(|i| format!("b{i:03}"))).await;
+    // Evidence which nobody can read, and an operation which no hold can cover.
+    db.execute(
+        "UPDATE request_quota_holds SET terminal_delta='{}',recover_after=now()+interval '1 hour'
+         WHERE api_key_id='b005'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let mut malformed = operation("req:malformed").1;
+    malformed.key_id = "b006".into();
+    malformed.requests = 2;
+    auth.accumulate_local_dirty_with_op("req:malformed", &malformed);
+
+    let results = settle_together(&auth, &held).await;
+    for (key, hold) in &held {
+        let (state, row) = match key.as_str() {
+            "b002" => (SettlementOutcome::Journaled, [0, 0, 0, 1]),
+            "b005" => (SettlementOutcome::Unresolved, [0, 0, 0, 1]),
+            _ => (SettlementOutcome::Applied, [1, 1, 1, 0]),
+        };
+        assert_eq!(outcome(hold), state, "{key}");
+        assert_eq!(results[key].is_ok(), row[0] == 1, "{key}");
+        assert_eq!(charged(&pg, key).await, row, "{key}");
+    }
+    assert_eq!(auth.pending_local_dirty_count(), 1);
+
+    // The refused key stays apart and cannot spoil the next shared batch.
+    let next = hold_keys(&auth, ["b000".to_owned(), "b001".to_owned()]).await;
+    let results = settle_together(&auth, &next).await;
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    assert_eq!(charged(&pg, "b002").await, [0, 0, 0, 1]);
+
+    db.batch_execute("ALTER TABLE api_keys DROP CONSTRAINT refuse_one")
+        .await
+        .unwrap();
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, "b002").await, [1, 1, 1, 0]);
+    assert_eq!(outcome(&held[2].1), SettlementOutcome::Applied);
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn repeated_database_error_on_one_key_does_not_stop_the_others() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 8).await;
+    let held = hold_keys(&auth, (0..8).map(|i| format!("b{i:03}"))).await;
+    let db = pg.pool.get().await.unwrap();
+    // RAISE without a code reports P0001.
+    db.batch_execute(
+        "CREATE FUNCTION raise_one() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refused by a trigger'; END $$;
+         CREATE TRIGGER raise_one BEFORE UPDATE ON api_keys FOR EACH ROW
+           WHEN (NEW.id='b002' AND NEW.requests>0) EXECUTE FUNCTION raise_one();",
+    )
+    .await
+    .unwrap();
+    let results = settle_together(&auth, &held).await;
+    for (key, hold) in &held {
+        let (state, row) = if key == "b002" {
+            (SettlementOutcome::Journaled, [0, 0, 0, 1])
+        } else {
+            (SettlementOutcome::Applied, [1, 1, 1, 0])
+        };
+        assert_eq!(outcome(hold), state, "{key}");
+        assert_eq!(results[key].is_ok(), row[0] == 1, "{key}");
+        assert_eq!(charged(&pg, key).await, row, "{key}");
+    }
+    let isolated: Vec<_> = auth.settlements.isolated.lock().keys().cloned().collect();
+    assert_eq!(isolated, ["b002"]);
+
+    db.batch_execute("DROP TRIGGER raise_one ON api_keys")
+        .await
+        .unwrap();
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, "b002").await, [1, 1, 1, 0]);
+    assert_eq!(outcome(&held[2].1), SettlementOutcome::Applied);
+    assert!(auth.settlements.isolated.lock().is_empty());
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn journaled_but_uncharged_batch_replays_to_exactly_one_charge() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 3).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("ALTER TABLE api_keys ADD CONSTRAINT refuse_all CHECK(requests=0)")
+        .await
+        .unwrap();
+    let held = hold_keys(&auth, (0..3).map(|i| format!("b{i:03}"))).await;
+    let results = settle_together(&auth, &held).await;
+    assert!(results.values().all(Result::is_err), "{results:?}");
+    for (key, hold) in &held {
+        assert_eq!(outcome(hold), SettlementOutcome::Journaled);
+        assert_eq!(charged(&pg, key).await, [0, 0, 0, 1]);
+    }
+    db.batch_execute(
+        "ALTER TABLE api_keys DROP CONSTRAINT refuse_all;
+         UPDATE request_quota_holds SET recover_after=now()-interval '1 second'",
+    )
+    .await
+    .unwrap();
+    // A peer finishes the journal while the origin replays its queue.
+    let peer = store(&pg);
+    let (recovered, drained) = tokio::join!(
+        peer.recover_requests(),
+        auth.drain_billing_with_timeout(Duration::from_secs(5))
+    );
+    recovered.unwrap();
+    drained.unwrap();
+    for _ in 0..3 {
+        for (key, hold) in &held {
+            hold.record_billing_delta(usage_of(key)).await.unwrap();
+            assert_eq!(outcome(hold), SettlementOutcome::Applied);
+            assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+        }
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_gateways_settle_the_same_keys_without_deadlock_or_double_charge() {
+    let Some(pg) = fixture().await else { return };
+    add_keys(&pg, "b", 40).await;
+    let (a, b) = (store(&pg), store(&pg));
+    for round in 1..=3 {
+        let left = hold_keys(&a, (0..40).map(|i| format!("b{i:03}"))).await;
+        let right = hold_keys(&b, (0..40).rev().map(|i| format!("b{i:03}"))).await;
+        // Both also replay every operation, in opposite orders.
+        let mut replay: Vec<_> = pg
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .query("SELECT op_id,api_key_id FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let delta = AccumulatedBillingDelta::from_billing_delta(&usage_of(row.get(1)));
+                (row.get::<_, String>(0), delta)
+            })
+            .collect();
+        assert_eq!(replay.len(), 80);
+        let forward = replay.clone();
+        replay.reverse();
+        let now = now_iso();
+        let (x, y, p, q) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                settle_together(&a, &left),
+                settle_together(&b, &right),
+                a.commit_billing_ops_to_db(&forward, &now, true),
+                b.commit_billing_ops_to_db(&replay, &now, true)
+            )
+        })
+        .await
+        .expect("settlements blocked each other");
+        // A deadlock or lock timeout would surface as an error here.
+        p.unwrap();
+        q.unwrap();
+        for (key, result) in x.iter().chain(&y) {
+            assert!(result.is_ok(), "{key} {result:?}");
+        }
+        for i in 0..40 {
+            let key = format!("b{i:03}");
+            let n = 2 * round;
+            assert_eq!(charged(&pg, &key).await, [n, n, n, 0], "{key}");
+        }
+    }
+    pg.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_and_settlement_of_one_hold_have_a_single_winner() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let mut settled = 0;
+    for round in 0..40 {
+        let (key, hold) = hold_keys(&auth, ["b000".to_owned()]).await.remove(0);
+        let op: String = pg
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT op_id FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let release = async {
+            // Cover both fixed orders as well as the race between them.
+            if round == 1 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            super::request_quota::release(&pg.pool, &key, &op, &auth.instance_id).await
+        };
+        let settle = async {
+            if round == 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            hold.record_billing_delta(usage_of(&key)).await
+        };
+        let (released, result) = tokio::join!(release, settle);
+        released.unwrap();
+        settled += i64::from(result.is_ok());
+        let expected = if result.is_ok() {
+            SettlementOutcome::Applied
+        } else {
+            SettlementOutcome::Unresolved
+        };
+        assert_eq!(outcome(&hold), expected);
+        if round < 2 {
+            assert_eq!(result.is_ok(), round == 1);
+        }
+        assert_eq!(charged(&pg, &key).await, [settled, settled, settled, 0]);
+        // A late repeat cannot change the answer.
+        let again = hold.record_billing_delta(usage_of(&key)).await;
+        assert_eq!(again.is_ok(), expected == SettlementOutcome::Applied);
+        assert_eq!(charged(&pg, &key).await, [settled, settled, settled, 0]);
+    }
+    assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn backlog_of_one_refused_key_stops_only_that_key() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 2).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD CONSTRAINT refuse_one CHECK(id<>'b001' OR requests=0)",
+    )
+    .await
+    .unwrap();
+    let count = billing::MAX_KEY_BACKLOG;
+    let mut held = Vec::with_capacity(count);
+    while held.len() < count {
+        let mut calls = tokio::task::JoinSet::new();
+        for i in held.len()..count.min(held.len() + 32) {
+            let auth = auth.clone();
+            calls.spawn(async move {
+                let request = format!("batch{i}");
+                auth.reserve_request_quota("b001", &request).await
+            });
+        }
+        while let Some(hold) = calls.join_next().await {
+            held.push(hold.unwrap().unwrap().unwrap());
+        }
+    }
+    for hold in &held {
+        assert!(hold.stage_billing_overlay(&usage_of("b001")));
+    }
+    // PG refuses every attempt, and nothing of the finished work is dropped.
+    let refused = held[0].record_billing_delta(usage_of("b001")).await;
+    assert!(refused.is_err());
+    assert!(auth.reserve_request_quota("b001", "late").await.is_err());
+    let backlog = &auth.settlements.backlog;
+    assert_eq!(backlog.load(Ordering::Acquire), count);
+
+    let other = hold_keys(&auth, ["b000".to_owned()]).await;
+    let results = settle_together(&auth, &other).await;
+    assert!(results["b000"].is_ok(), "{results:?}");
+    assert_eq!(charged(&pg, "b000").await, [1, 1, 1, 0]);
+    let count = count as i64;
+    assert_eq!(charged(&pg, "b001").await, [0, 0, 0, count]);
+
+    db.batch_execute("ALTER TABLE api_keys DROP CONSTRAINT refuse_one")
+        .await
+        .unwrap();
+    auth.drain_billing_with_timeout(Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    assert_eq!(charged(&pg, "b001").await, [count, count, count, 0]);
+    let next = auth.reserve_request_quota("b001", "next").await.unwrap();
+    assert!(next.is_some());
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn charged_requests_leave_the_backlog_before_their_cache_refresh() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 2).await;
+    let held = hold_keys(&auth, ["b000".to_owned(), "b001".to_owned()]).await;
+    let backlog = &auth.settlements.backlog;
+    let cache = auth.post_commit_cache_lock.lock().await;
+    let mut calls = tokio::task::JoinSet::new();
+    for (key, hold) in &held {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+        let (key, hold) = (key.clone(), hold.clone());
+        calls.spawn(async move {
+            hold.record_billing_delta_with_stage(usage_of(&key), true)
+                .await
+        });
+    }
+    assert_eq!(backlog.load(Ordering::Acquire), 2);
+    for (_, hold) in &held {
+        let mut receipt = hold.settlement_receipt().unwrap();
+        let charged = receipt.wait_for(|o| *o == SettlementOutcome::Applied);
+        tokio::time::timeout(Duration::from_secs(3), charged)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Still held in memory, but nothing is left to charge.
+    assert_eq!(auth.pending_overlay.len(), 2);
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    drop(cache);
+    while let Some(done) = calls.join_next().await {
+        done.unwrap().unwrap();
+    }
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    // The refresh does not count them a second time.
+    assert!(auth.pending_overlay.is_empty());
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let queue = |key: &str, round: usize| {
+        let (_, mut delta) = operation("op");
+        delta.key_id = key.to_owned();
+        auth.accumulate_local_dirty_with_op(&format!("{key}:{round}"), &delta);
+    };
+    for i in 0..20 {
+        queue(&format!("b{i:03}"), 0);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 1..=6 {
+        let ops = auth.take_local_ops(None, None, true, 4);
+        assert_eq!(ops.len(), 4);
+        for (_, delta) in ops {
+            queue(&delta.key_id, round);
+            seen.insert(delta.key_id);
+        }
+    }
+    assert_eq!(seen.len(), 20);
+    // A batch with room takes everything, also what came in meanwhile, although
+    // it starts in the middle of a pass.
+    assert_eq!(auth.take_local_ops(None, None, true, 100).len(), 20);
+    assert!(auth.local_dirty_queue.is_empty());
+    // A key which fills a batch alone keeps the rest for the next one.
+    for round in 0..6 {
+        queue("b000", round);
+    }
+    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 4);
+    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 2);
+    assert!(auth.local_dirty_queue.is_empty());
+    pg.cleanup().await;
+}
+
+#[test]
+fn refresh_passes_over_no_key_while_others_stay_busy() {
+    let mut refresh = billing::Refresh::default();
+    let queue = |refresh: &mut billing::Refresh, count: usize| {
+        for i in 0..count {
+            let (op, mut delta) = operation("op");
+            delta.key_id = format!("b{i:03}");
+            let queued = refresh.pending.entry(delta.key_id.clone()).or_default();
+            queued.push((op, delta));
+        }
+    };
+    queue(&mut refresh, 40);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (keys, _) = refresh.next_keys().unwrap();
+        seen.extend(keys);
+        queue(&mut refresh, 20);
+    }
+    assert_eq!(seen.len(), 40);
+    // What came in meanwhile is not lost.
+    assert_eq!(refresh.next_keys().unwrap().1.len(), 16 * 3);
+    assert_eq!(refresh.next_keys().unwrap().1.len(), 4 * 3);
+    assert!(refresh.next_keys().is_none());
+}
+
+#[tokio::test]
+async fn full_settlement_backlog_refuses_new_requests_but_keeps_finished_ones() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let held = hold_keys(&auth, ["b000".to_owned()]).await;
+    let backlog = &auth.settlements.backlog;
+    backlog.fetch_add(billing::MAX_BACKLOG, Ordering::AcqRel);
+    assert!(auth.reserve_request_quota("b000", "late").await.is_err());
+    held[0]
+        .1
+        .record_billing_delta(usage_of("b000"))
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, "b000").await, [1, 1, 1, 0]);
+    backlog.fetch_sub(billing::MAX_BACKLOG, Ordering::AcqRel);
+    assert_eq!(backlog.load(Ordering::Acquire), 0);
+    assert!(
+        auth.reserve_request_quota("b000", "next")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    pg.cleanup().await;
+}

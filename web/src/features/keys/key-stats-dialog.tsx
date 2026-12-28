@@ -141,7 +141,7 @@ function StatsBody({
             : item.group_type === 'gemini'
               ? 'Gemini'
               : '全局'}
-        {' · '}近 {usage?.days ?? 30} 天 · 官方价
+        {' · '}近 {usage?.days ?? 30} 天 · 实扣
       </div>
       {q.isLoading ? (
         <div className='space-y-3'>

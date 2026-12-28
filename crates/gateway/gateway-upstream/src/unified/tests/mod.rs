@@ -35,6 +35,11 @@ fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {
 }
 
 #[test]
+fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress() {
+    streaming_and_tail::keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress();
+}
+
+#[test]
 fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
     streaming_and_tail::responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents();
 }
@@ -387,6 +392,11 @@ fn gemini_compact_overflow_retryable_and_draft_trimmer_preserve_head_tail_utf8()
 async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_deadline() {
     gemini_policy_and_tools::gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_deadline()
         .await;
+}
+
+#[tokio::test]
+async fn upstream_refusals_pause_the_account_only_when_switched_on() {
+    failover_and_routing::upstream_refusals_pause_the_account_only_when_switched_on().await;
 }
 
 #[tokio::test]

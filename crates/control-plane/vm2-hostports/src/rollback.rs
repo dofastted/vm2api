@@ -83,11 +83,12 @@ pub fn prepare_crag_rollback(
     project_root: &Path,
     trust: &FsPackageTrust,
     vm: &Value,
+    routing: &JsValue,
     license_check: &dyn Fn(&Value) -> Value,
 ) -> Result<Option<Rollback>, String> {
     let env = trust.env();
     let dest = env.installed_root(vm);
-    let crag_slot = crate::materialize::is_crag_inference_slot(env, vm);
+    let crag_slot = crate::materialize::is_crag_inference_slot(env, vm, routing);
     if !crag_slot {
         return Ok(None);
     }
@@ -506,7 +507,7 @@ mod tests {
         fs::write(&wrapper, crate::node_boot::crag_v2_kernel_wrapper_script()).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let allow_license = |_: &Value| json!({ "ok": true });
-        let rb = prepare_crag_rollback(&root, &trust, &vm, &allow_license)
+        let rb = prepare_crag_rollback(&root, &trust, &vm, &JsValue::Null, &allow_license)
             .expect("prepare_crag_rollback must succeed")
             .expect("prepare_crag_rollback must return Some(Rollback)");
 
@@ -589,21 +590,28 @@ mod tests {
         fs::write(&wrapper, vm2_kernelops::wrap::wrap_kernel_wrapper_script()).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let rb = prepare_crag_rollback(&root, &trust, &wrap_vm, &allow_license).expect(
-            "wrap slot with auth-only CRAG tree must not fail with crag_rollback_unverified",
-        );
+        let rb = prepare_crag_rollback(&root, &trust, &wrap_vm, &JsValue::Null, &allow_license)
+            .expect(
+                "wrap slot with auth-only CRAG tree must not fail with crag_rollback_unverified",
+            );
         assert!(rb.is_none());
 
         // Active CRAG slot with non-CRAG wrapper must still fail closed.
+        // Whether CRAG is its own dataplane or the global one it inherits.
         let crag_vm = json!({
             "id": "vm-wrap-rb",
             "kernel": "ubuntu-24.04",
             "dataplane": "crag",
             "runtime": { "type": "docker", "arch": "amd64" },
         });
-        let err = prepare_crag_rollback(&root, &trust, &crag_vm, &allow_license)
-            .expect_err("active CRAG slot with non-CRAG wrapper must fail closed");
-        assert_eq!(err, UNVERIFIED);
+        let mut inherited = crag_vm.clone();
+        inherited["dataplane"] = json!("inherit");
+        let crag_routing = from_serde(&json!({ "inference": { "dataplane": "crag" } }));
+        for (vm, routing) in [(&crag_vm, &JsValue::Null), (&inherited, &crag_routing)] {
+            let err = prepare_crag_rollback(&root, &trust, vm, routing, &allow_license)
+                .expect_err("active CRAG slot with non-CRAG wrapper must fail closed");
+            assert_eq!(err, UNVERIFIED);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

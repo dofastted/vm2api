@@ -1654,25 +1654,15 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     }));
     req.tools.push(fetch);
 
-    // 2. Advisor tool carrying bogus third-party model vs valid Claude model
-    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
-    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
-    adv_bad.raw_server_spec = Some(json!({
-        "type": "advisor_20260301",
-        "name": "advisor",
-        "model": "group/ds-km",
-        "max_uses": 2,
-        "extra_flag": true
-    }));
-    req.tools.push(adv_bad);
-
-    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor_ok", None, Value::Null);
+    // 2. Valid advisor tool carrying unknown extension flag `extra_flag` (stripped by allowlist)
+    let mut adv_ok = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
     adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
     adv_ok.raw_server_spec = Some(json!({
         "type": "advisor_20260301",
-        "name": "advisor_ok",
+        "name": "advisor",
         "model": "claude-opus-4-6",
-        "max_uses": 1
+        "max_uses": 1,
+        "extra_flag": true
     }));
     req.tools.push(adv_ok);
 
@@ -1693,7 +1683,7 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-wl");
     let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
     let tools = outbound.payload.tools.expect("tools present");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 3);
 
     assert_eq!(tools[0]["type"], "web_fetch_20250910");
     assert_eq!(tools[0]["max_uses"], 3);
@@ -1701,12 +1691,273 @@ fn cc_native_strips_non_standard_tool_model_and_extension_fields() {
     assert!(tools[0].get("vendor_ext").is_none());
 
     assert_eq!(tools[1]["type"], "advisor_20260301");
-    assert!(tools[1].get("model").is_none());
+    assert_eq!(tools[1]["model"], "claude-opus-4-6");
     assert!(tools[1].get("extra_flag").is_none());
 
-    assert_eq!(tools[2]["model"], "claude-opus-4-6");
+    assert_eq!(tools[2]["name"], "Read");
+    assert_eq!(tools[2]["allowed_callers"], json!(["direct"]));
+    assert!(tools[2].get("model").is_none());
 
-    assert_eq!(tools[3]["name"], "Read");
-    assert_eq!(tools[3]["allowed_callers"], json!(["direct"]));
-    assert!(tools[3].get("model").is_none());
+    // 4. Advisor tool carrying bogus third-party model is rejected locally with InvalidDraft.
+    let mut bad_adv_req = NormalizedFlatRequest::default();
+    bad_adv_req.facts.requested_model = "claude-opus-5-5".to_owned();
+    bad_adv_req
+        .items
+        .push(FlatItem::user_text(0, "review code"));
+    let mut adv_bad = gateway_ir::FlatToolDef::function("advisor", None, Value::Null);
+    adv_bad.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_bad.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "group/ds-km",
+        "max_uses": 2,
+        "extra_flag": true
+    }));
+    bad_adv_req.tools.push(adv_bad);
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_adv_req)), &ctx)
+            .is_err(),
+        "advisor with non-Claude router model must be rejected locally"
+    );
+}
+
+pub(super) fn cc_native_scrubs_dirty_tool_model_validates_advisor_and_flattens_root_schema_unions()
+{
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-dirty");
+
+    // 1. Strip `model: "group/master"` on non-advisor server tools + flatten root `type: "object"`
+    //    with top-level `oneOf` / nested `allOf` + normalize invalid `server_tool_use.id`.
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    req.items.push(FlatItem::user_text(0, "inspect"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": "call-bad.server/id",
+                    "name": "web_search",
+                    "input": { "query": "rust" }
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "call-bad.server/id",
+                    "content": []
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem::user_text(2, "next"));
+
+    let mut bash = FlatToolDef::function("bash", None, Value::Null);
+    bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
+    bash.raw_server_spec = Some(json!({
+        "type": "bash_20250124",
+        "name": "bash",
+        "model": "group/master",
+        "description": "dirty"
+    }));
+    req.tools.push(bash);
+
+    let mut adv_ok = FlatToolDef::function("advisor", None, Value::Null);
+    adv_ok.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    adv_ok.raw_server_spec = Some(json!({
+        "type": "advisor_20260301",
+        "name": "advisor",
+        "model": "claude-opus-5.5",
+        "max_uses": 3,
+        "caching": { "type": "ephemeral" },
+        "defer_loading": true,
+        "input_schema": { "type": "object" },
+        "extra_dirty_key": "drop_me"
+    }));
+    req.tools.push(adv_ok);
+
+    req.tools.push(FlatToolDef::function(
+        "fetch_resource",
+        Some("Fetch URL or file".to_owned()),
+        json!({
+            "type": "object",
+            "properties": { "timeout": { "type": "integer" } },
+            "oneOf": [
+                { "required": ["url"], "properties": { "url": { "type": "string" } } },
+                { "required": ["file_path"], "properties": { "file_path": { "type": "string" } } }
+            ]
+        }),
+    ));
+    req.after_parse();
+
+    let out = CcNativeBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+        .unwrap();
+    let tools = out.payload.tools.as_ref().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools[0].get("model").is_none(),
+        "non-advisor model stripped"
+    );
+    assert_eq!(tools[1]["type"], "advisor_20260301");
+    assert_eq!(tools[1]["model"], "claude-opus-5-5");
+    assert_eq!(tools[1]["max_uses"], 3);
+    assert!(tools[1].get("input_schema").is_none());
+    assert!(tools[1].get("extra_dirty_key").is_none());
+
+    let fetch_schema = &tools[2]["input_schema"];
+    assert_eq!(fetch_schema["type"], "object");
+    assert!(fetch_schema.get("oneOf").is_none());
+    assert!(fetch_schema.get("allOf").is_none());
+    assert!(fetch_schema.get("anyOf").is_none());
+    assert!(fetch_schema["properties"].get("timeout").is_some());
+    assert!(fetch_schema["properties"].get("url").is_some());
+    assert!(fetch_schema["properties"].get("file_path").is_some());
+
+    // Defense-in-depth server_tool_use.id normalized consistently across use + result.
+    let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+    let norm_id = asst_blocks[0]["id"].as_str().unwrap();
+    assert!(gateway_proto::is_valid_anthropic_server_tool_use_id(
+        norm_id
+    ));
+    assert_eq!(asst_blocks[1]["tool_use_id"], norm_id);
+
+    // 2. Reject invalid advisor definitions locally with InvalidDraft (never reach upstream).
+    let bad_advisors: Vec<(&str, &str, Value)> = vec![
+        (
+            "router_group_master",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "group/master"}),
+        ),
+        (
+            "router_group_dskm",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "group/ds-km"}),
+        ),
+        (
+            "missing_model",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor"}),
+        ),
+        (
+            "unversioned_type",
+            "advisor",
+            json!({"type": "advisor", "name": "advisor", "model": "claude-opus-4-6"}),
+        ),
+        (
+            "wrong_name",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "my_advisor", "model": "claude-opus-4-6"}),
+        ),
+        (
+            "zero_max_uses",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-6", "max_uses": 0}),
+        ),
+        (
+            "bad_caching",
+            "advisor_20260301",
+            json!({"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-6", "caching": {"type": "persistent"}}),
+        ),
+    ];
+    for (label, srv_ty, spec_val) in bad_advisors {
+        let mut bad_req = NormalizedFlatRequest::default();
+        bad_req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+        bad_req.items.push(FlatItem::user_text(0, "hi"));
+        let mut t = FlatToolDef::function("advisor", None, Value::Null);
+        t.server_tool_type = Some(CompactString::from(srv_ty));
+        t.raw_server_spec = Some(spec_val);
+        bad_req.tools.push(t);
+        bad_req.after_parse();
+        assert!(
+            CcNativeBuilder::new()
+                .fill(&AttemptDraft::from_shared(Arc::new(bad_req)), &ctx)
+                .is_err(),
+            "advisor case `{label}` must be rejected locally"
+        );
+    }
+
+    // 3. Reject advisor tool with missing `raw_server_spec` (no `model`) locally.
+    let mut no_spec_adv = NormalizedFlatRequest::default();
+    no_spec_adv.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    no_spec_adv.items.push(FlatItem::user_text(0, "hi"));
+    let mut adv_no_spec = FlatToolDef::function("advisor", None, Value::Null);
+    adv_no_spec.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+    no_spec_adv.tools.push(adv_no_spec);
+    no_spec_adv.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(no_spec_adv)), &ctx)
+            .is_err(),
+        "advisor tool without raw_server_spec/model must be rejected locally"
+    );
+
+    // 4. Reject duplicate advisor tools locally.
+    let mut dup_req = NormalizedFlatRequest::default();
+    dup_req.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    dup_req.items.push(FlatItem::user_text(0, "hi"));
+    for _ in 0..2 {
+        let mut t = FlatToolDef::function("advisor", None, Value::Null);
+        t.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        t.raw_server_spec = Some(json!({
+            "type": "advisor_20260301",
+            "name": "advisor",
+            "model": "claude-opus-4-6"
+        }));
+        dup_req.tools.push(t);
+    }
+    dup_req.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(dup_req)), &ctx)
+            .is_err(),
+        "duplicate advisor tools must be rejected locally"
+    );
+
+    // 5. Reject top-level `oneOf` with non-object branches even when root `"type": "object"` is set.
+    let mut bad_union = NormalizedFlatRequest::default();
+    bad_union.facts.requested_model = "claude-sonnet-5-5".to_owned();
+    bad_union.items.push(FlatItem::user_text(0, "hi"));
+    bad_union.tools.push(FlatToolDef::function(
+        "bad_union_tool",
+        None,
+        json!({
+            "type": "object",
+            "oneOf": [
+                { "type": "string" },
+                { "type": "number" }
+            ]
+        }),
+    ));
+    bad_union.after_parse();
+    assert!(
+        CcNativeBuilder::new()
+            .fill(&AttemptDraft::from_shared(Arc::new(bad_union)), &ctx)
+            .is_err(),
+        "root oneOf with non-object branches must be rejected locally"
+    );
 }

@@ -162,31 +162,6 @@ pub fn egress_container_spec(i: &ContainerSpecInput<'_>) -> EgressContainerSpec 
     EgressContainerSpec { name, digest, args }
 }
 
-/// `parseEgressInspect(name, r)` on CLI output (`None` = no such container).
-pub fn parse_egress_inspect(
-    ok: bool,
-    stdout: &str,
-    stderr: &str,
-) -> Result<Option<EgressContainerState>, String> {
-    if !ok {
-        let e = stderr.to_lowercase();
-        if e.contains("no such object") || e.contains("no such container") {
-            return Ok(None);
-        }
-        return Err("egress_container_inspect_unavailable".into());
-    }
-    let f: Vec<&str> = stdout.trim().split('|').collect();
-    let g = |i: usize| f.get(i).copied().unwrap_or("");
-    Ok(Some(EgressContainerState {
-        running: g(0) == "true",
-        restarting: g(1) == "true",
-        pid: g(2).trim().parse().unwrap_or(0),
-        digest: g(3).trim().to_string(),
-        bin: g(4).trim().to_string(),
-        reload: g(5).trim().to_string(),
-    }))
-}
-
 /// `egressContainerHealthy(info)`: running and not in a restart loop.
 pub fn egress_container_healthy(info: Option<&EgressContainerState>) -> bool {
     info.is_some_and(|i| i.running && !i.restarting)

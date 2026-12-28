@@ -7,7 +7,7 @@ Node 路径都指线上同版 `src/lib/`。
 
 | # | Node（文件:行） | Node 行为 | Rust 行为 | 理由 / 测试 |
 |---|---|---|---|---|
-| 1 | transport/slot-oauth.mjs:379-382 | 旧程序拒绝 `--attempt-guard` 时再次执行刷新 | 进程内刷新始终维护日志，guard-probe 直接返回 true，巡检可解除旧的 `worker_upgrade_required` | `guard_probe_needs_neither_executable_nor_config` |
+| 1 | transport/slot-oauth.mjs:379-382 | 旧程序拒绝 `--attempt-guard` 时再次执行刷新 | 进程内刷新始终维护尝试日志。巡检在写入时复核并清除旧的 `worker_upgrade_required`，保留其他错误。 | `monitor_clears_only_the_old_worker_park_without_refreshing` |
 | 2 | oauth-credentials.mjs:121-194（进程内 Promise 链） | 同槽串行只在本进程内；Redis 锁生产不用 | 另加跨进程宿主锁 `data/run/oauth-refresh/<槽>.lock`（flock），可选 PG 咨询锁（`OauthStore`，vm2-store 接入前为空实现）；锁内重读凭据，已轮换/未到期就跳过刷新 | 蓝绿重叠时第二个 vm2d 会复用新凭据。`two_processes_start_one_refresh`；对照组 `control_without_shared_host_lock_double_refreshes` 证明测试有效 |
 | 3 | （无） | 启动不看 `.refresh-attempt` | 启动自检：在与 Go 共用的 `credentials.json.lock` 下读 journal，若记的是当前 RT（或文件写坏）就挂起该槽刷新并上报，直到重新授权换了 RT 自动解除；过期日志由下一次刷新在文件锁内清除 | 设计 §4.3。`unresolved_journal_blocks_refresh_until_reimport` |
 | 4 | oauth-credentials.mjs:1055 / go-worker-client.mjs `importWorkerCredential` | 导入只持进程内锁 | 导入还持宿主锁 + Go 的 `credentials.json.lock` | 防止另一进程正在刷新旧号，刷新结果在导入之后落盘把新导入的号盖掉 |

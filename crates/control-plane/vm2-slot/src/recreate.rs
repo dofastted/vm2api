@@ -20,9 +20,7 @@
 //! | `KvmEnvIncomplete` | `kvmContainerEnvIncomplete` (`vm/kvm-machine.mjs:138`) :2113 |
 //! | `KvmDiskDrift` | `kvmContainerDiskDrift` (`vm/kvm-machine.mjs:145`) :2114, custom-erofs only |
 //! | `VsockCidConflict` | `reconcileStoppedKvmContainerCid` :1870 / :2116-2123, custom-erofs only |
-//!
-//! Dropped: the Codex `codexContainerStale` branch (:767, Codex is out of scope;
-//! a Codex record is refused).
+//! | `CodexContainerStale` | `codexContainerStale` :767 on both start and reload |
 //!
 //! **Extra conservative rule** (DIFFERENCES.md D10): a KVM slot whose base
 //! image is not pinned (`vm.machine.kvm_image_id`) never gets an image reason
@@ -46,7 +44,7 @@ use crate::naming::{
     pinned_kvm_image, slot_network_for_vm,
 };
 use crate::spec::{
-    CUSTOM_OS_STORE_GUEST_DIR, ContainerSpec, HostFacts, ImageChoice, ImageSource, SeccompProfile,
+    CUSTOM_OS_STORE_GUEST_DIR, HostFacts, ImageChoice, ImageSource, SeccompProfile,
     crag_docker_apparmor_profile, disk_serial_ok, is_v4_custom_os_docker_slot, mac_ok,
     shared_store_dir, start_image,
 };
@@ -95,26 +93,6 @@ impl RecreateReason {
             self,
             RecreateReason::ImageTagMismatch { .. } | RecreateReason::ImageIdMismatch { .. }
         )
-    }
-
-    pub fn code(&self) -> &'static str {
-        match self {
-            RecreateReason::Explicit => "explicit",
-            RecreateReason::CrashLoop => "crash_loop",
-            RecreateReason::KernelDead => "kernel_dead",
-            RecreateReason::NetworkMismatch { .. } => "network_mismatch",
-            RecreateReason::SandboxMismatch => "sandbox_mismatch",
-            RecreateReason::VsockSandboxMismatch => "vsock_sandbox_mismatch",
-            RecreateReason::CragHostMountMissing => "crag_host_mount_missing",
-            RecreateReason::CustomOsStoreMountMissing => "custom_os_store_mount_missing",
-            RecreateReason::ImageTagMismatch { .. } => "image_tag_mismatch",
-            RecreateReason::ImageIdMismatch { .. } => "image_id_mismatch",
-            RecreateReason::RuntimeMismatch { .. } => "runtime_mismatch",
-            RecreateReason::KvmEnvIncomplete => "kvm_env_incomplete",
-            RecreateReason::KvmDiskDrift { .. } => "kvm_disk_drift",
-            RecreateReason::VsockCidConflict => "vsock_cid_conflict",
-            RecreateReason::CodexContainerStale => "codex_container_stale",
-        }
     }
 }
 
@@ -186,15 +164,6 @@ impl Desired {
         Self {
             image: start_image(vm, env),
             network: slot_network_for_vm(vm),
-            runtime: runtime_kind(vm),
-        }
-    }
-
-    /// From a built spec.
-    pub fn from_spec(vm: &JsValue, spec: &ContainerSpec) -> Self {
-        Self {
-            image: spec.image.clone(),
-            network: spec.network().to_string(),
             runtime: runtime_kind(vm),
         }
     }
@@ -318,55 +287,6 @@ pub fn slot_container_network_mismatch(info: Option<&InspectInfo>, vm: &JsValue)
         return false;
     }
     info.and_then(|i| i.network_mode.as_deref()).unwrap_or("") != want
-}
-
-/// `shouldReplaceSlotContainer({ existing, recreate, network, image, imageId, runtime })`
-/// exactly as Node (:1212; `None` = argument absent/null). This is Node's
-/// predicate, kept for reference and golden tests; the Rust decision is
-/// [`evaluate`], which additionally never acts on an image change of an
-/// unpinned KVM runner (D10).
-pub fn should_replace_slot_container(
-    existing: Option<&InspectInfo>,
-    recreate: bool,
-    network: Option<&str>,
-    image: Option<&str>,
-    image_id: Option<&str>,
-    runtime: Option<&str>,
-) -> bool {
-    let Some(e) = existing else {
-        return false;
-    };
-    if recreate || e.restarting {
-        return true;
-    }
-    if e.running {
-        return false;
-    }
-    let differs = |want: Option<&str>, have: Option<&str>| matches!((want, have), (Some(w), Some(h)) if !h.is_empty() && h != w);
-    let wrong_net = differs(network, e.network_mode.as_deref());
-    let wrong_img = differs(image, e.image.as_deref()) || differs(image_id, e.image_id.as_deref());
-    let have_runtime = e
-        .runtime
-        .as_deref()
-        .filter(|r| !r.is_empty())
-        .unwrap_or("docker");
-    let wrong_runtime = runtime.is_some_and(|r| r != have_runtime);
-    wrong_net || wrong_img || wrong_runtime
-}
-
-/// `slotWorkerNeedsRecreate(existing, vm, paths)` (:960).
-pub fn slot_worker_needs_recreate(
-    existing: Option<&InspectInfo>,
-    vm: &JsValue,
-    kernel_socket_exists: bool,
-) -> bool {
-    let Some(e) = existing else {
-        return false;
-    };
-    e.restarting
-        || codex_container_stale(e, vm)
-        || !slot_kernel_alive(e, vm, kernel_socket_exists)
-        || slot_container_network_mismatch(Some(e), vm)
 }
 
 fn security_opts(info: &InspectInfo) -> Vec<&JsValue> {
@@ -956,7 +876,6 @@ mod tests {
             vsock_device: false,
             lxcfs_files: false,
             sys_dmi_id: false,
-            worker_bin: false,
             kernel_bin: false,
             oauth_helper: false,
         }
@@ -986,6 +905,23 @@ mod tests {
                 JsValue::from(seccomp),
             ]),
             init: true,
+        }
+    }
+
+    #[test]
+    fn seccomp_accepts_old_paths_and_engine_profiles() {
+        let host = host_facts();
+        for profile in [SeccompProfile::CragV2, SeccompProfile::KvmVsock] {
+            let old = JsValue::from(format!(
+                "seccomp={}/{}",
+                host.seccomp_dir,
+                profile.file_name()
+            ));
+            assert!(seccomp_matches(&[&old], &host, profile));
+
+            let option = crate::spec::SecurityOpt::Seccomp(profile).engine_value();
+            assert!(option.starts_with("seccomp={"));
+            assert!(seccomp_matches(&[&JsValue::from(option)], &host, profile));
         }
     }
 

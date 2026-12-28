@@ -123,6 +123,18 @@ impl Harness {
         let db = StoreDatabase::Postgres(pg.pool.clone());
         let risk =
             RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        // AFO leaves the refusal learner off unless the policy turns it on.
+        pg.pool
+            .get()
+            .await
+            .expect("pg client")
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('risk_audit_policy', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&json!({ "auto_backfill_enabled": true }).to_string()],
+            )
+            .await
+            .expect("set risk audit policy");
         set_jev(&pg, &risk, &jev).await;
         let store = Vm2RiskStore::new(db, cache);
         let root = TempDir::new("vm2-guard-release");
@@ -216,7 +228,7 @@ async fn upstream_refuses(gate: &UnifiedPreDispatchGate, inbound: &Value, reques
         inbound_json: inbound,
         headers: &headers,
         request_id,
-        http_status: 200,
+        http_status: 400,
         error_code: None,
         error_message: "",
         stop_reason: Some("refusal"),
@@ -338,7 +350,7 @@ fn learn_event(
         device_id: None,
         model: "claude-opus-5-5".to_owned(),
         platform: "claude".to_owned(),
-        http_status: 200,
+        http_status: 400,
         error_code: None,
         error_message: "refusal".to_owned(),
         stop_reason: Some("refusal".to_owned()),
@@ -370,10 +382,10 @@ async fn ban_identity(gate: &UnifiedPreDispatchGate, request_id: &str) {
     gate.record_upstream_400_refusal_or_session_ban(
         &principal("author"),
         request_id,
-        200,
+        400,
         None,
-        "",
-        Some("refusal"),
+        "Output blocked by content filtering policy",
+        None,
     )
     .await
     .expect("record ban");
@@ -386,7 +398,7 @@ async fn cool_device(gate: &UnifiedPreDispatchGate, inbound: &Value, request_id:
         inbound_json: inbound,
         headers: &headers,
         request_id,
-        http_status: 200,
+        http_status: 400,
         error_code: None,
         error_message: "",
         stop_reason: Some("refusal"),
@@ -697,7 +709,7 @@ pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
     gate.record_upstream_400_refusal_or_session_ban(
         &principal("author"),
         "req-refused",
-        200,
+        400,
         None,
         "",
         marker,
@@ -709,7 +721,7 @@ pub(crate) async fn legitimate_verdict_lifts_a_reasoning_extraction_ban() {
         inbound_json: &inbound,
         headers: &headers,
         request_id: "req-refused",
-        http_status: 200,
+        http_status: 400,
         error_code: None,
         error_message: "",
         stop_reason: marker,
@@ -760,7 +772,7 @@ pub(crate) async fn legitimate_verdict_lifts_a_session_only_ban() {
     gate.record_upstream_400_refusal_or_session_ban(
         &who,
         "req-refused",
-        200,
+        400,
         None,
         "",
         Some("refusal"),
@@ -1030,7 +1042,7 @@ pub(crate) async fn legitimate_adjudication_removes_the_guard_when_body_differs_
                 body: Some(&body_js),
                 headers: None,
             },
-            result: &js(&json!({ "ok": false, "status": 200, "stopReason": "refusal" })),
+            result: &js(&json!({ "ok": false, "status": 400, "stopReason": "refusal" })),
             log_bag: None,
             request_id: Some("req-guard-rewrite"),
             refusal_enabled: true,

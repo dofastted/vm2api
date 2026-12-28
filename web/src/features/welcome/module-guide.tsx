@@ -132,9 +132,9 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         title: 'API',
         view: 'api',
         to: '/api',
-        summary: '配置 Anthropic 与 OpenAI 的上游 API 渠道。',
+        summary: '用自己的 API Key 接 Anthropic、OpenAI 和 Gemini。',
         detail:
-          '保存地址、密钥和模型后，渠道选择 API 的客户端密钥从这里调用，不使用 OAuth 虚拟机。客户端密钥本身在密钥页。',
+          '第一次来会带着做完三步：填上游密钥、生成调用密钥、测试一次。一个渠道可以放多把上游密钥，每把单独选代理、单独测试。调用密钥本身在密钥页管理。',
       },
     ],
   },

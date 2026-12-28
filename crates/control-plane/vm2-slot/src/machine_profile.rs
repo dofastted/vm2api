@@ -31,24 +31,16 @@ pub const SLOT_MACHINE_PROFILE_SCHEMA: &str = "kin-slot-machine-profile/1";
 pub const MACHINE_PROFILE_PEPPER_SETTINGS_KEY: &str = "slot_machine_profile_pepper";
 pub const DEFAULT_OBSERVED_AT: &str = "2026-11-09T15:53:28.000Z";
 const STANDARD_LOCALE: &str = "en_US.UTF-8";
-const OS_FAMILIES: [&str; 3] = ["darwin", "win32", "linux"];
 const SECRET_SEED_KEYS: [&str; 4] = ["tool_id_seed", "session_id_seed", "cwd_seed", "account_key"];
 const CATALOG_JSON: &str = include_str!("../data/machine_profile_catalog.json");
 const TIMEZONES_JSON: &str = include_str!("../data/timezones.json");
 
 struct Catalog {
-    darwin_hardware: Vec<JsValue>,
     pc_dmi: Vec<JsValue>,
-    windows_releases: Vec<JsValue>,
     linux_distros: Vec<JsValue>,
     first_names: Vec<String>,
     last_names: Vec<String>,
-    apple_ouis: Vec<String>,
-    apple_serial_chars: Vec<char>,
-    intel_mac_plants: Vec<String>,
-    darwin_terminals: Vec<String>,
     linux_terminals: Vec<String>,
-    win32_terminals: Vec<String>,
     disallowed_usernames: Vec<String>,
     us_timezones: Vec<String>,
 }
@@ -75,23 +67,11 @@ fn catalog() -> &'static Catalog {
                 .unwrap_or_default()
         };
         Catalog {
-            darwin_hardware: arr("darwin_hardware"),
             pc_dmi: arr("pc_dmi"),
-            windows_releases: arr("windows_releases"),
             linux_distros: arr("linux_distros"),
             first_names: strings(&v, "first_names"),
             last_names: strings(&v, "last_names"),
-            apple_ouis: strings(&v, "apple_ouis"),
-            apple_serial_chars: v
-                .get("apple_serial_chars")
-                .and_then(JsValue::as_str)
-                .unwrap_or_default()
-                .chars()
-                .collect(),
-            intel_mac_plants: strings(&v, "intel_mac_plants"),
-            darwin_terminals: strings(&v, "darwin_terminals"),
             linux_terminals: strings(&v, "linux_terminals"),
-            win32_terminals: strings(&v, "win32_terminals"),
             disallowed_usernames: strings(&v, "disallowed_persona_usernames"),
             us_timezones: strings(&v, "us_timezones"),
         }
@@ -201,14 +181,41 @@ pub(crate) fn normalize_email(raw: &str) -> String {
     if s.contains('@') { s } else { String::new() }
 }
 
-/// `normalizeOsFamily`.
+/// `normalizeOsFamily`: 3-OS emulation is retired, so only `"linux"` is emitted.
 pub fn normalize_os_family(raw: &str) -> &'static str {
     match js_trim(raw).to_lowercase().as_str() {
-        "darwin" | "macos" | "mac" => "darwin",
-        "win32" | "windows" | "win" => "win32",
         "linux" => "linux",
         _ => "",
     }
+}
+
+/// Whether `raw` is `"linux"` or one of the retired legacy 3-OS families (`darwin`/`win32`).
+pub fn is_known_legacy_os_family(raw: &str) -> bool {
+    matches!(
+        js_trim(raw).to_lowercase().as_str(),
+        "linux" | "darwin" | "macos" | "mac" | "win32" | "windows" | "win"
+    )
+}
+
+/// Whether a persisted path belongs to a retired macOS (`/Users/...`, `/Volumes/...`,
+/// `/Applications/...`, `/Library/...`) or Windows (`C:\...`, `\\...`, backslash) layout.
+pub fn is_non_linux_home_path(path: &str) -> bool {
+    let trimmed = js_trim(path);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let b = trimmed.as_bytes();
+    let is_win =
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || trimmed.contains('\\');
+    let is_mac_users = trimmed.eq_ignore_ascii_case("/users")
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/users/"));
+    let is_mac = is_mac_users
+        || trimmed.starts_with("/Volumes/")
+        || trimmed.starts_with("/Applications/")
+        || trimmed.starts_with("/Library/");
+    is_win || is_mac
 }
 
 pub(crate) fn to_posix_locale(locale: &str) -> String {
@@ -258,29 +265,6 @@ fn uuid_v4_from(buf: &[u8]) -> String {
 fn mac_from_oui(oui: &str, buf: &[u8], offset: usize) -> String {
     let b = |i: usize| format!("{:02x}", buf[(offset + i) % buf.len()]);
     format!("{}:{}:{}:{}", oui.to_lowercase(), b(0), b(1), b(2))
-}
-
-fn apple_serial(hw: &JsValue, buf: &[u8]) -> String {
-    let c = catalog();
-    let chars = &c.apple_serial_chars;
-    let ch = |i: usize| chars[(buf[i] as usize) % chars.len()];
-    if hw.get("arch").and_then(JsValue::as_str) == Some("x64") {
-        let plant = pick(buf, 0, &c.intel_mac_plants).clone();
-        let codes: Vec<String> = match hw.get("model_codes") {
-            Some(JsValue::Array(a)) => a.iter().map(|x| x.to_js_string()).collect(),
-            _ => vec!["MD6N".into()],
-        };
-        let model = pick(buf, 12, &codes).clone();
-        return format!(
-            "{plant}{}{}{}{}{}{model}",
-            ch(4),
-            ch(5),
-            ch(6),
-            ch(7),
-            ch(8)
-        );
-    }
-    (0..10).map(ch).collect()
 }
 
 fn pc_serial(buf: &[u8]) -> String {
@@ -340,69 +324,19 @@ fn hostname_ok(s: &str) -> bool {
         && b.iter().all(|c| alnum(c) || *c == b'-')
 }
 
-fn derive_hostname(os: &str, p: &Persona, slug: &str, buf: &[u8]) -> (String, String) {
-    match os {
-        "darwin" => {
-            let raw: String = format!("{}s-{slug}", p.first_lower)
-                .to_lowercase()
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let hostname = if hostname_ok(&raw) {
-                raw
-            } else {
-                format!("{}-mac", p.first_lower)
-            };
-            let words: Vec<String> = slug
-                .split('-')
-                .map(|w| {
-                    if w == "imac" {
-                        "iMac".to_string()
-                    } else {
-                        title_case_word(w)
-                    }
-                })
-                .collect();
-            (
-                hostname,
-                format!(
-                    "{}s-{}.local",
-                    title_case_word(&p.first_lower),
-                    words.join("-")
-                ),
-            )
-        }
-        "win32" => {
-            let chars: Vec<char> = "0123456789abcdefghijklmnopqrstuvwxyz".chars().collect();
-            let tag: String = (0..7)
-                .map(|i| chars[(buf[i] as usize) % chars.len()])
-                .collect();
-            (
-                format!("desktop-{tag}"),
-                format!("DESKTOP-{}", tag.to_uppercase()),
-            )
-        }
-        _ => {
-            let tag = hex::encode(&buf[0..2]);
-            let cand: String = format!("{}-{slug}-{tag}", p.first_lower)
-                .chars()
-                .take(32)
-                .collect();
-            let cand = cand.trim_end_matches('-').to_string();
-            let h = if hostname_ok(&cand) {
-                cand
-            } else {
-                format!("workstation-{tag}")
-            };
-            (h.clone(), h)
-        }
-    }
+fn derive_linux_hostname(p: &Persona, slug: &str, buf: &[u8]) -> (String, String) {
+    let tag = hex::encode(&buf[0..2]);
+    let cand: String = format!("{}-{slug}-{tag}", p.first_lower)
+        .chars()
+        .take(32)
+        .collect();
+    let cand = cand.trim_end_matches('-').to_string();
+    let h = if hostname_ok(&cand) {
+        cand
+    } else {
+        format!("workstation-{tag}")
+    };
+    (h.clone(), h)
 }
 
 /// Inputs of `deriveSlotMachineProfile` (all optional strings as in Node).
@@ -416,49 +350,20 @@ pub struct ProfileInput {
     /// Resolved installation pepper.
     pub pepper: String,
     pub os_family: String,
-    /// `is3OsDistributionOptInEnabled(input)` already evaluated (see [`three_os_opt_in`]).
+    /// Retired 3-OS flag (always ignored; Linux-only profiles are emitted).
     pub three_os: bool,
     pub timezone_hint: String,
     pub locale: String,
     pub observed_at: Option<String>,
 }
 
-/// `is3OsDistributionOptInEnabled(input)` from its flags and the env.
-///
-/// Linux slots default to Linux PC identity (`false`) so `X-Stainless-OS` and `# Environment`
-/// stay coherent with the real Linux runtime/TLS stack. Cross-OS 3-OS selection (`darwin`/`win32`)
-/// requires an explicit opt-in (`KIN_SLOT_MACHINE_3OS=1|true` or explicit `enable3Os` /
-/// `machine_profile_mode == "3os"`), never an implicit `slot_machine_profile_v1` capability.
-pub fn three_os_opt_in(input: &JsValue, env: &SlotEnv) -> bool {
-    if matches!(input, JsValue::Object(_)) {
-        let is_linux = |k: &str| {
-            input
-                .get(k)
-                .and_then(JsValue::as_str)
-                .is_some_and(|v| js_trim(v).eq_ignore_ascii_case("linux"))
-        };
-        if is_linux("osMode") || is_linux("os_mode") || is_linux("machine_profile_mode") {
-            return false;
-        }
-    }
-    let e = js_trim(env.get_or_empty("KIN_SLOT_MACHINE_3OS")).to_lowercase();
-    if e == "1" || e == "true" {
-        return true;
-    }
-    if !matches!(input, JsValue::Object(_)) {
-        return false;
-    }
-    let t = |k: &str| input.get(k) == Some(&JsValue::Bool(true));
-    let s = |k: &str| input.get(k).and_then(JsValue::as_str) == Some("3os");
-    t("enable3Os")
-        || t("enable_3os")
-        || t("optIn")
-        || s("osMode")
-        || s("os_mode")
-        || s("machine_profile_mode")
+/// 3-OS cross-OS spoofing is retired: always returns `false` (ignores `KIN_SLOT_MACHINE_3OS`,
+/// `enable3Os`, `enable_3os`, and `machine_profile_mode == "3os"`).
+pub fn three_os_opt_in(_input: &JsValue, _env: &SlotEnv) -> bool {
+    false
 }
 
-/// `deriveSlotMachineProfile(input)`.
+/// `deriveSlotMachineProfile(input)` — always derives a Linux PC identity.
 pub fn derive_slot_machine_profile(input: &ProfileInput) -> JsObject {
     let c = catalog();
     let (root, account_key, ephemeral, nonce) = compute_root_key(
@@ -470,15 +375,7 @@ pub fn derive_slot_machine_profile(input: &ProfileInput) -> JsObject {
     );
     let has_account = !ephemeral;
 
-    let os_buf = hmac_buf(&root, "os-family-select-v1");
-    let explicit = normalize_os_family(&input.os_family);
-    let os_family = if !explicit.is_empty() {
-        explicit
-    } else if input.three_os {
-        OS_FAMILIES[(read_u32_be(&os_buf, 0) as usize) % 3]
-    } else {
-        "linux"
-    };
+    let os_family = "linux";
     let p = persona(&root);
     let hw_buf = hmac_buf(&root, "hardware-select-v1");
     let serial_buf = hmac_buf(&root, "hardware-serial-v1");
@@ -507,244 +404,88 @@ pub fn derive_slot_machine_profile(input: &ProfileInput) -> JsObject {
         .unwrap_or_else(|| DEFAULT_OBSERVED_AT.into());
     let sv = |v: &JsValue, k: &str| v.get(k).cloned().unwrap_or(JsValue::Null);
 
-    let (
-        platform,
-        platform_raw,
-        deploy,
-        arch,
-        st_os,
-        st_arch,
-        os_id,
-        os_pretty,
-        os_version,
-        kernel_release,
+    let h = pick(&hw_buf, 0, &c.pc_dmi);
+    let oui = h.get("oui").map(|v| v.to_js_string()).unwrap_or_default();
+    let mac = mac_from_oui(&oui, &mac_buf, 4);
+    let serial = pc_serial(&serial_buf);
+    let version_or = |fallback: &str| match h.get("version") {
+        Some(v) if v.truthy() => v.clone(),
+        _ => sv(h, fallback),
+    };
+    let distro = pick(&hw_buf, 4, &c.linux_distros).clone();
+    let kernels = distro
+        .get("kernels")
+        .and_then(JsValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let kernel = pick(&hw_buf, 8, &kernels).to_js_string();
+    let platform = "linux";
+    let platform_raw = "linux";
+    let deploy = "unknown-linux";
+    let os_id = distro
+        .get("id")
+        .map(|v| v.to_js_string())
+        .unwrap_or_default();
+    let os_pretty = distro
+        .get("os_pretty")
+        .map(|v| v.to_js_string())
+        .unwrap_or_default();
+    let kernel_release = kernel.clone();
+    let os_version = format!("Linux {kernel}");
+    let lx_id = os_id.clone();
+    let lx_ver = distro
+        .get("version_id")
+        .map(|v| v.to_js_string())
+        .unwrap_or_default();
+    let lx_kernel = kernel;
+    let shell = "bash";
+    let terminal = pick(&env_buf, 4, &c.linux_terminals).clone();
+    let package_managers = distro
+        .get("package_managers")
+        .map(|v| v.to_js_string())
+        .unwrap_or_default();
+    let runtimes = "node,python3";
+    let path_sep = "/";
+    let machine_home = format!("/home/{}", p.username);
+    let ls_group = p.username.clone();
+    let hostnames = derive_linux_hostname(
+        &p,
+        h.get("host_slug").and_then(JsValue::as_str).unwrap_or(""),
+        &env_buf,
     );
-    let (mut lx_id, mut lx_ver, mut lx_kernel) = (String::new(), String::new(), String::new());
-    let (shell, terminal, package_managers, runtimes, path_sep, machine_home, ls_group, hostnames);
+    let arch = "x64".to_string();
+    let st_os = "Linux";
+    let st_arch = "x64".to_string();
+    let mem = h.get("memory_gb").and_then(JsValue::as_f64).unwrap_or(0.0);
     let mut hw = JsObject::new();
-    match os_family {
-        "darwin" => {
-            let h = pick(&hw_buf, 0, &c.darwin_hardware);
-            let releases = h
-                .get("releases")
-                .and_then(JsValue::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let rel = pick(&hw_buf, 4, &releases).clone();
-            let mems = h
-                .get("memory_gb_options")
-                .and_then(JsValue::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mem = pick(&hw_buf, 8, &mems).as_f64().unwrap_or(0.0);
-            let oui = pick(&mac_buf, 0, &c.apple_ouis).clone();
-            let mac = mac_from_oui(&oui, &mac_buf, 4);
-            let serial = apple_serial(h, &serial_buf);
-            let a = h
-                .get("arch")
-                .and_then(JsValue::as_str)
-                .unwrap_or("x64")
-                .to_string();
-            platform = "macos";
-            platform_raw = "darwin";
-            deploy = "unknown-darwin";
-            arch = a.clone();
-            st_os = "MacOS";
-            st_arch = a.clone();
-            os_id = "macos".to_string();
-            os_pretty = rel
-                .get("os_pretty")
-                .map(|v| v.to_js_string())
-                .unwrap_or_default();
-            kernel_release = rel
-                .get("kernel")
-                .map(|v| v.to_js_string())
-                .unwrap_or_default();
-            os_version = format!("Darwin {kernel_release}");
-            shell = "zsh";
-            terminal = pick(&env_buf, 4, &c.darwin_terminals).clone();
-            package_managers = if env_buf[8] % 2 == 0 {
-                "homebrew,npm"
-            } else {
-                "homebrew,npm,pnpm"
-            }
-            .to_string();
-            runtimes = "node,python3";
-            path_sep = "/";
-            machine_home = format!("/Users/{}", p.username);
-            ls_group = "staff".to_string();
-            hostnames = derive_hostname(
-                "darwin",
-                &p,
-                h.get("host_slug").and_then(JsValue::as_str).unwrap_or(""),
-                &env_buf,
-            );
-            hw.set("observed_at", observed_at.clone());
-            hw.set("model_id", sv(h, "model_id"));
-            hw.set("model_name", sv(h, "model_name"));
-            hw.set("manufacturer", "Apple Inc.");
-            hw.set("cpu_model", sv(h, "cpu_model"));
-            hw.set("cpu_cores", sv(h, "cpu_cores"));
-            hw.set("memory_gb", mem);
-            hw.set("memory_bytes", mem * 1024f64.powi(3));
-            hw.set("root_disk", sv(h, "root_disk"));
-            hw.set(
-                "gpu_model",
-                if a == "arm64" {
-                    format!(
-                        "{} GPU",
-                        h.get("cpu_model")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_default()
-                    )
-                } else {
-                    "AMD Radeon Pro 5300M".into()
-                },
-            );
-            hw.set("mac", mac);
-            hw.set("board_name", sv(h, "board_name"));
-            hw.set("bios_version", sv(h, "bios_version"));
-            hw.set("serial", serial.clone());
-            hw.set("hardware_uuid", hardware_uuid.clone());
-            hw.set("machine_id", guest_machine_id.clone());
-            hw.set("shell", shell);
-            hw.set("package_managers", package_managers.clone());
-            hw.set("runtimes", runtimes);
-            let mut dmi = JsObject::new();
-            dmi.set("manufacturer", "Apple Inc.");
-            dmi.set("product", sv(h, "model_id"));
-            dmi.set("version", sv(h, "model_name"));
-            dmi.set("family", sv(h, "family"));
-            dmi.set("serial", serial);
-            dmi.set("uuid", hardware_uuid.clone());
-            hw.set("dmi", dmi);
-        }
-        _ => {
-            let h = pick(&hw_buf, 0, &c.pc_dmi);
-            let oui = h.get("oui").map(|v| v.to_js_string()).unwrap_or_default();
-            let mac = mac_from_oui(&oui, &mac_buf, 4);
-            let serial = pc_serial(&serial_buf);
-            let version_or = |fallback: &str| match h.get("version") {
-                Some(v) if v.truthy() => v.clone(),
-                _ => sv(h, fallback),
-            };
-            if os_family == "win32" {
-                let rel = pick(&hw_buf, 4, &c.windows_releases).clone();
-                platform = "windows";
-                platform_raw = "win32";
-                deploy = "unknown-win32";
-                os_id = "windows".to_string();
-                os_pretty = rel
-                    .get("os_pretty")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                kernel_release = rel
-                    .get("kernel_release")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                os_version = rel
-                    .get("os_version")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                shell = "bash";
-                terminal = pick(&env_buf, 4, &c.win32_terminals).clone();
-                package_managers = if env_buf[8] % 2 == 0 {
-                    "winget,npm"
-                } else {
-                    "npm,pnpm"
-                }
-                .to_string();
-                runtimes = "node,python";
-                path_sep = "\\";
-                machine_home = format!("C:\\Users\\{}", p.username);
-                ls_group = p.username.clone();
-                hostnames = derive_hostname(
-                    "win32",
-                    &p,
-                    h.get("host_slug").and_then(JsValue::as_str).unwrap_or(""),
-                    &env_buf,
-                );
-            } else {
-                let distro = pick(&hw_buf, 4, &c.linux_distros).clone();
-                let kernels = distro
-                    .get("kernels")
-                    .and_then(JsValue::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let kernel = pick(&hw_buf, 8, &kernels).to_js_string();
-                platform = "linux";
-                platform_raw = "linux";
-                deploy = "unknown-linux";
-                os_id = distro
-                    .get("id")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                os_pretty = distro
-                    .get("os_pretty")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                kernel_release = kernel.clone();
-                os_version = format!("Linux {kernel}");
-                lx_id = os_id.clone();
-                lx_ver = distro
-                    .get("version_id")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                lx_kernel = kernel;
-                shell = "bash";
-                terminal = pick(&env_buf, 4, &c.linux_terminals).clone();
-                package_managers = distro
-                    .get("package_managers")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_default();
-                runtimes = "node,python3";
-                path_sep = "/";
-                machine_home = format!("/home/{}", p.username);
-                ls_group = p.username.clone();
-                hostnames = derive_hostname(
-                    "linux",
-                    &p,
-                    h.get("host_slug").and_then(JsValue::as_str).unwrap_or(""),
-                    &env_buf,
-                );
-            }
-            arch = "x64".to_string();
-            st_os = if os_family == "win32" {
-                "Windows"
-            } else {
-                "Linux"
-            };
-            st_arch = "x64".to_string();
-            let mem = h.get("memory_gb").and_then(JsValue::as_f64).unwrap_or(0.0);
-            hw.set("observed_at", observed_at.clone());
-            hw.set("model_id", sv(h, "product"));
-            hw.set("model_name", version_or("product"));
-            hw.set("manufacturer", sv(h, "manufacturer"));
-            hw.set("cpu_model", sv(h, "cpu_model"));
-            hw.set("cpu_cores", sv(h, "cpu_cores"));
-            hw.set("memory_gb", sv(h, "memory_gb"));
-            hw.set("memory_bytes", mem * 1024f64.powi(3));
-            hw.set("root_disk", sv(h, "root_disk"));
-            hw.set("gpu_model", sv(h, "gpu_model"));
-            hw.set("mac", mac);
-            hw.set("board_name", sv(h, "board_name"));
-            hw.set("bios_version", sv(h, "bios_version"));
-            hw.set("serial", serial.clone());
-            hw.set("hardware_uuid", hardware_uuid.clone());
-            hw.set("machine_id", guest_machine_id.clone());
-            hw.set("shell", shell);
-            hw.set("package_managers", package_managers.clone());
-            hw.set("runtimes", runtimes);
-            let mut dmi = JsObject::new();
-            dmi.set("manufacturer", sv(h, "manufacturer"));
-            dmi.set("product", sv(h, "product"));
-            dmi.set("version", version_or("bios_version"));
-            dmi.set("family", sv(h, "family"));
-            dmi.set("serial", serial);
-            dmi.set("uuid", hardware_uuid.clone());
-            hw.set("dmi", dmi);
-        }
-    }
+    hw.set("observed_at", observed_at.clone());
+    hw.set("model_id", sv(h, "product"));
+    hw.set("model_name", version_or("product"));
+    hw.set("manufacturer", sv(h, "manufacturer"));
+    hw.set("cpu_model", sv(h, "cpu_model"));
+    hw.set("cpu_cores", sv(h, "cpu_cores"));
+    hw.set("memory_gb", sv(h, "memory_gb"));
+    hw.set("memory_bytes", mem * 1024f64.powi(3));
+    hw.set("root_disk", sv(h, "root_disk"));
+    hw.set("gpu_model", sv(h, "gpu_model"));
+    hw.set("mac", mac);
+    hw.set("board_name", sv(h, "board_name"));
+    hw.set("bios_version", sv(h, "bios_version"));
+    hw.set("serial", serial.clone());
+    hw.set("hardware_uuid", hardware_uuid.clone());
+    hw.set("machine_id", guest_machine_id.clone());
+    hw.set("shell", shell);
+    hw.set("package_managers", package_managers.clone());
+    hw.set("runtimes", runtimes);
+    let mut dmi = JsObject::new();
+    dmi.set("manufacturer", sv(h, "manufacturer"));
+    dmi.set("product", sv(h, "product"));
+    dmi.set("version", version_or("bios_version"));
+    dmi.set("family", sv(h, "family"));
+    dmi.set("serial", serial);
+    dmi.set("uuid", hardware_uuid.clone());
+    hw.set("dmi", dmi);
+
     let claude_config_dir = format!("{machine_home}{path_sep}.claude");
     let work_root = format!("{machine_home}{path_sep}work");
     let mut o = JsObject::new();
@@ -763,11 +504,9 @@ pub fn derive_slot_machine_profile(input: &ProfileInput) -> JsObject {
     o.set("os_pretty", os_pretty);
     o.set("os_version", os_version);
     o.set("kernel_release", kernel_release);
-    if os_family == "linux" {
-        o.set("linux_distro_id", lx_id);
-        o.set("linux_distro_version", lx_ver);
-        o.set("linux_kernel", lx_kernel);
-    }
+    o.set("linux_distro_id", lx_id);
+    o.set("linux_distro_version", lx_ver);
+    o.set("linux_kernel", lx_kernel);
     o.set("node_version", "v26.12.1");
     o.set("shell", shell);
     o.set("terminal", terminal);
@@ -801,6 +540,78 @@ pub fn derive_slot_machine_profile(input: &ProfileInput) -> JsObject {
     o
 }
 
+/// Coerce any legacy persisted non-Linux (`darwin`/`win32`/macOS/Windows paths) profile into a
+/// clean Linux profile while preserving stable identity keys (`device_id`, `account_key`,
+/// `reseed_nonce`, `timezone`, `locale`, seeds, and `git_persona`).
+pub fn coerce_legacy_profile_to_linux(profile: &JsObject, fallback_seed: &str) -> JsObject {
+    let s = |k: &str| {
+        profile
+            .get(k)
+            .and_then(JsValue::as_str)
+            .map(js_trim)
+            .unwrap_or("")
+    };
+    let clean_linux = s("os_family") == "linux"
+        && matches!(s("platform"), "" | "linux")
+        && matches!(s("platform_raw"), "" | "linux")
+        && matches!(s("stainless_os"), "" | "Linux")
+        && !is_non_linux_home_path(s("machine_home"))
+        && !is_non_linux_home_path(s("work_root"))
+        && !is_non_linux_home_path(s("claude_config_dir"));
+    if clean_linux {
+        return profile.clone();
+    }
+    let dev = s("device_id");
+    let seed = if !dev.is_empty() {
+        dev
+    } else if !fallback_seed.is_empty() {
+        fallback_seed
+    } else {
+        "legacy-slot"
+    };
+    let mut out = derive_slot_machine_profile(&ProfileInput {
+        reseed_nonce: s("reseed_nonce").to_string(),
+        fallback_seed: seed.to_string(),
+        pepper: "legacy-linux-coerce".to_string(),
+        timezone_hint: s("timezone").to_string(),
+        locale: s("locale").to_string(),
+        ..ProfileInput::default()
+    });
+    if let Some(v @ JsValue::Bool(_)) = profile.get("ephemeral") {
+        out.set("ephemeral", v.clone());
+    }
+    for k in [
+        "device_id",
+        "account_key",
+        "machine_id",
+        "guest_machine_id",
+        "cwd_seed",
+        "tool_id_seed",
+        "session_id_seed",
+    ] {
+        if let Some(JsValue::String(v)) = profile.get(k) {
+            if !js_trim(v).is_empty() {
+                out.set(k, js_trim(v));
+            }
+        }
+    }
+    if let Some(JsValue::Object(g)) = profile.get("git_persona") {
+        let mut merged = match out.get("git_persona") {
+            Some(JsValue::Object(base)) => base.clone(),
+            _ => JsObject::new(),
+        };
+        for gk in ["name", "email", "handle", "feistel_seed"] {
+            if let Some(JsValue::String(v)) = g.get(gk) {
+                if !js_trim(v).is_empty() {
+                    merged.set(gk, js_trim(v));
+                }
+            }
+        }
+        out.set("git_persona", merged);
+    }
+    out
+}
+
 /// `toPublicSlotMachineProfile(profile)`: drop seeds, the account tag, `linux_*`
 /// on non-Linux profiles and `git_persona.feistel_seed`.
 pub fn to_public_slot_machine_profile(profile: &JsObject) -> JsObject {
@@ -830,55 +641,29 @@ pub fn to_public_slot_machine_profile(profile: &JsObject) -> JsObject {
     out
 }
 
-/// `buildTelemetryIdentityFromProfile(profile)`.
+/// `buildTelemetryIdentityFromProfile(profile)` — coerced to Linux.
 pub fn build_telemetry_identity_from_profile(profile: &JsObject) -> JsObject {
+    let coerced = coerce_legacy_profile_to_linux(profile, "telemetry");
     let s = |k: &str| {
-        profile
+        coerced
             .get(k)
             .filter(|v| v.truthy())
             .map(|v| v.to_js_string())
-    };
-    let mut fam = normalize_os_family(
-        &s("os_family")
-            .or_else(|| s("platform_raw"))
-            .unwrap_or_default(),
-    );
-    if fam.is_empty() {
-        fam = "linux";
-    }
-    let (platform, deploy) = match fam {
-        "darwin" => ("macos", "unknown-darwin"),
-        "win32" => ("windows", "unknown-win32"),
-        _ => ("linux", "unknown-linux"),
     };
     let mut o = JsObject::new();
     let device = s("device_id").unwrap_or_default();
     o.set("device_id", device.clone());
     o.set("user_id", device);
-    o.set("platform", platform);
-    o.set("platform_raw", fam);
-    o.set("deployment_environment", deploy);
-    o.set(
-        "arch",
-        s("arch")
-            .or_else(|| s("stainless_arch"))
-            .unwrap_or_else(|| "x64".into()),
-    );
+    o.set("platform", "linux");
+    o.set("platform_raw", "linux");
+    o.set("deployment_environment", "unknown-linux");
+    o.set("arch", "x64");
     o.set(
         "node_version",
         s("node_version").unwrap_or_else(|| "v26.12.1".into()),
     );
     o.set("is_running_with_bun", true);
-    o.set(
-        "shell",
-        s("shell").unwrap_or_else(|| {
-            if fam == "darwin" {
-                "zsh".into()
-            } else {
-                "bash".into()
-            }
-        }),
-    );
+    o.set("shell", s("shell").unwrap_or_else(|| "bash".into()));
     o.set(
         "terminal",
         s("terminal").unwrap_or_else(|| "unknown".into()),
@@ -888,16 +673,14 @@ pub fn build_telemetry_identity_from_profile(profile: &JsObject) -> JsObject {
         s("package_managers").unwrap_or_default(),
     );
     o.set("runtimes", s("runtimes").unwrap_or_else(|| "node".into()));
-    if fam == "linux" {
-        if let Some(v) = s("linux_distro_id") {
-            o.set("linux_distro_id", v);
-        }
-        if let Some(v) = s("linux_distro_version") {
-            o.set("linux_distro_version", v);
-        }
-        if let Some(v) = s("linux_kernel").or_else(|| s("kernel_release")) {
-            o.set("linux_kernel", v);
-        }
+    if let Some(v) = s("linux_distro_id") {
+        o.set("linux_distro_id", v);
+    }
+    if let Some(v) = s("linux_distro_version") {
+        o.set("linux_distro_version", v);
+    }
+    if let Some(v) = s("linux_kernel").or_else(|| s("kernel_release")) {
+        o.set("linux_kernel", v);
     }
     o
 }
@@ -907,44 +690,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_os_opt_in_defaults_to_linux_even_with_profile_capability() {
-        let env = SlotEnv::default();
+    fn three_os_is_retired_and_always_emits_linux_profiles() {
+        let env = SlotEnv::empty().with("KIN_SLOT_MACHINE_3OS", "1");
         let with_cap = JsValue::Object(JsObject::new().with(
             "capabilities",
             JsValue::Array(vec![JsValue::from("slot_machine_profile_v1")]),
         ));
+        let explicit_3os = JsValue::Object(
+            JsObject::new()
+                .with("machine_profile_mode", "3os")
+                .with("enable3Os", true)
+                .with("enable_3os", true),
+        );
+        assert!(!three_os_opt_in(&with_cap, &env));
+        assert!(!three_os_opt_in(&explicit_3os, &env));
+
+        for req_os in ["", "linux", "darwin", "win32"] {
+            let profile = derive_slot_machine_profile(&ProfileInput {
+                account_uuid: format!("acct-test-{req_os}"),
+                pepper: "test-pepper".into(),
+                os_family: req_os.into(),
+                three_os: true,
+                ..Default::default()
+            });
+            assert_eq!(profile.get("os_family"), Some(&JsValue::from("linux")));
+            assert_eq!(profile.get("platform"), Some(&JsValue::from("linux")));
+            assert_eq!(profile.get("stainless_os"), Some(&JsValue::from("Linux")));
+            assert_eq!(profile.get("arch"), Some(&JsValue::from("x64")));
+            let home = profile
+                .get("machine_home")
+                .and_then(JsValue::as_str)
+                .unwrap_or("");
+            assert!(home.starts_with("/home/"), "unexpected home: {home}");
+        }
+
+        // Legacy darwin profile on disk is transparently coerced to Linux while preserving identity.
+        let mut legacy = JsObject::new();
+        legacy.set("schema", SLOT_MACHINE_PROFILE_SCHEMA);
+        legacy.set("os_family", "darwin");
+        legacy.set("platform", "macos");
+        legacy.set("stainless_os", "MacOS");
+        legacy.set("machine_home", "/Users/alice");
+        legacy.set("work_root", "/Users/alice/work");
+        legacy.set("device_id", "a".repeat(64));
+        legacy.set("account_key", "b".repeat(64));
+        legacy.set("reseed_nonce", "n7");
+        legacy.set("timezone", "America/Chicago");
+        legacy.set("locale", "ja_JP.UTF-8");
+        let coerced = coerce_legacy_profile_to_linux(&legacy, "vm-66");
+        assert_eq!(coerced.get("os_family"), Some(&JsValue::from("linux")));
+        assert_eq!(coerced.get("stainless_os"), Some(&JsValue::from("Linux")));
+        assert_eq!(
+            coerced.get("device_id"),
+            Some(&JsValue::from("a".repeat(64)))
+        );
+        assert_eq!(
+            coerced.get("account_key"),
+            Some(&JsValue::from("b".repeat(64)))
+        );
+        assert_eq!(coerced.get("reseed_nonce"), Some(&JsValue::from("n7")));
+        assert_eq!(
+            coerced.get("timezone"),
+            Some(&JsValue::from("America/Chicago"))
+        );
+        assert_eq!(coerced.get("locale"), Some(&JsValue::from("ja_JP.UTF-8")));
         assert!(
-            !three_os_opt_in(&with_cap, &env),
-            "slot_machine_profile_v1 capability alone must not force cross-OS darwin/win32 spoofing"
-        );
-
-        let profile = derive_slot_machine_profile(&ProfileInput {
-            account_uuid: "acct-linux-default-test".into(),
-            pepper: "test-pepper".into(),
-            three_os: three_os_opt_in(&with_cap, &env),
-            ..Default::default()
-        });
-        assert_eq!(
-            profile.get("os_family"),
-            Some(&JsValue::from("linux")),
-            "default Linux slot profile must match real Linux runtime"
-        );
-        assert_eq!(profile.get("stainless_os"), Some(&JsValue::from("Linux")));
-
-        // Explicit opt-in and explicit os_family remain supported.
-        let explicit_3os = JsValue::Object(JsObject::new().with("machine_profile_mode", "3os"));
-        assert!(three_os_opt_in(&explicit_3os, &env));
-
-        let explicit_darwin = derive_slot_machine_profile(&ProfileInput {
-            account_uuid: "acct-explicit-darwin".into(),
-            pepper: "test-pepper".into(),
-            os_family: "darwin".into(),
-            three_os: false,
-            ..Default::default()
-        });
-        assert_eq!(
-            explicit_darwin.get("os_family"),
-            Some(&JsValue::from("darwin"))
+            coerced
+                .get("machine_home")
+                .and_then(JsValue::as_str)
+                .is_some_and(|h| h.starts_with("/home/"))
         );
     }
 }

@@ -646,6 +646,9 @@ pub struct ConfigSnapshot {
     pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
+    /// Local-only discriminator for different members of one ChatGPT workspace.
+    #[serde(skip)]
+    pub codex_member_hashes: BTreeMap<NodeKey, [u8; 32]>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,6 +773,8 @@ pub struct PoolConfig {
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
+    #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
 
@@ -834,6 +839,7 @@ impl Default for PoolConfig {
             allowed_models: Vec::new(),
             image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             members: Vec::new(),
         }
     }

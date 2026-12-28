@@ -89,10 +89,10 @@ fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in
     req.items.push(FlatItem::user_text(2, "next"));
     req.after_parse();
     let shared = Arc::new(req);
-    // Default config has `preserve_thinking_signatures == true` and
+    // Default config has `preserve_thinking_signatures == false` and
     // `preserve_thinking_signatures_on_switch == false`: neither default nor explicit `false`
     // strips advisor blobs.
-    assert!(AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
     assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures_on_switch);
 
     for channel in [
@@ -302,7 +302,14 @@ fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blob
         TargetChannel::ApiDirect(WireProtocol::Anthropic),
         "api-ep-1",
     );
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     // Brand, `# userEmail`, and tool name remain 100% untouched on API-Direct.
     assert!(draft.directives()[0].text.contains("ChatGPT"));
@@ -313,15 +320,16 @@ fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blob
         draft.tools()[0].description.as_deref(),
         Some("Powered by DeepSeek-R1.")
     );
-    // Foreign Gemini signature and OpenAI Responses encrypted blob are stripped.
+    // Foreign Gemini signature, OpenAI Responses encrypted blob, and default-stripped
+    // inbound thinking block are sanitized without leaking signatures or sealed blobs.
     match &draft.items()[1].block {
-        FlatBlock::Thinking {
-            signature, sealed, ..
+        FlatBlock::Text {
+            text, signature, ..
         } => {
+            assert_eq!(text, "reasoning");
             assert!(signature.is_none());
-            assert!(sealed.is_none());
         }
-        other => panic!("expected Thinking block, got {other:?}"),
+        other => panic!("expected degraded Text block, got {other:?}"),
     }
 }
 
@@ -427,7 +435,14 @@ fn c1_official_cc_passthrough_skips_brand_scrub_but_runs_purify_and_sig_strip_on
     ctx.slot_switched = true;
     ctx.attempt = 2;
 
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     // 1. Official CC passthrough exempts brand scrubbing and preserves official CC builtins (`Read`),
     //    while non-official custom tools (`custom_direct_tool`) still bridge via `mcp__ext__*`.
@@ -564,7 +579,14 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
 
     let mut draft = AttemptDraft::from_shared(Arc::new(req));
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     let sys = &draft.directives()[0].text;
     assert!(sys.contains("You are Claude, developed by Claude."));
@@ -611,7 +633,9 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
 
     // Idempotency check
     let snapshot_sys = draft.directives()[0].text.clone();
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
     assert_eq!(draft.directives()[0].text, snapshot_sys);
 }
 
@@ -1463,10 +1487,30 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     ctx_t3.slot_switched = false;
     ctx_t3.session_purified = true;
     ctx_t3.needs_signature_strip = true;
-    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
+
+    // Default (`inbound=false, on_switch=false`) strips even verified target-account signatures on Turn N+1.
+    let mut draft_t3_default = AttemptDraft::from_shared(Arc::new(req_t3.clone()));
     AnthropicPreSanitizer
-        .sanitize(&mut draft_t3, &ctx_t3)
+        .sanitize(&mut draft_t3_default, &ctx_t3)
         .unwrap();
+    assert!(
+        !draft_t3_default
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "default (inbound=false, on_switch=false) must strip even verified target-account signatures on Turn N+1"
+    );
+
+    // Explicit `inbound=true, on_switch=false` strips residual unknown-owner signatures while
+    // preserving verified target-account signatures on Turn N+1.
+    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+        preserve_thinking_signatures: true,
+        preserve_thinking_signatures_on_switch: false,
+        ..Default::default()
+    })
+    .sanitize(&mut draft_t3, &ctx_t3)
+    .unwrap();
     let remaining_sigs: Vec<&str> = draft_t3
         .items()
         .iter()
@@ -1480,24 +1524,7 @@ fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_e
     assert_eq!(
         remaining_sigs,
         vec!["sig_verified_acct_b_owner_12345678"],
-        "default (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
-    );
-
-    // Explicit inbound=false, on_switch=false strips even verified target-account signatures on Turn N+1.
-    let mut draft_t3_strip = AttemptDraft::from_shared(Arc::new(req_t3));
-    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
-        preserve_thinking_signatures: false,
-        preserve_thinking_signatures_on_switch: false,
-        ..Default::default()
-    })
-    .sanitize(&mut draft_t3_strip, &ctx_t3)
-    .unwrap();
-    assert!(
-        !draft_t3_strip
-            .items()
-            .iter()
-            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
-        "inbound=false + on_switch=false must strip even verified target-account signatures on Turn N+1"
+        "explicit (inbound=true, on_switch=false) strips residual unknown-owner signatures while preserving verified target-account signatures on Turn N+1"
     );
 }
 
@@ -1645,13 +1672,13 @@ fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
 
 #[test]
 fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
-    // Verify config defaults from omitted JSON (`inbound = true`, `on_switch = false`).
+    // Verify config defaults from omitted JSON (`inbound = false`, `on_switch = false`).
     let default_cfg = AnthropicSanitizerConfig::from_routing_json(&json!({}));
-    assert!(default_cfg.preserve_thinking_signatures);
+    assert!(!default_cfg.preserve_thinking_signatures);
     assert!(!default_cfg.preserve_thinking_signatures_on_switch);
 
     // Build a request with:
-    // - Turn 1: old/foreign thinking (`acct-a`) + unknown-owner `redacted_thinking`
+    // - Turn 1: foreign thinking (`acct-a`) + foreign `redacted_thinking` (`acct-a`) + unknown-owner `redacted_thinking`
     // - Turn 3: target-slot thinking (`acct-b`) + target-slot `redacted_thinking` (`acct-b`)
     // - Turn 3: foreign-vendor (`Gemini`) thinking signature (must ALWAYS be stripped)
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -1671,6 +1698,20 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
                     "sig_acct_a",
                 )),
                 sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_acct_a".to_owned(),
+                    origin_account_id: Some("acct-a".into()),
+                }),
             },
             turn_index: 1,
             readonly_protected: true,
@@ -1784,14 +1825,10 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             assert!(!normal_sigs.contains(&"sig_foreign_gemini".to_owned()));
             assert_eq!(draft_normal.preserve_thinking_signatures, inbound);
             if inbound {
+                // Even under PreserveAll, foreign-owned signatures/redacted blocks (`acct-a`) are rejected.
                 assert_eq!(
                     normal_sigs,
-                    vec![
-                        "sig_acct_a",
-                        "redacted_unknown",
-                        "sig_acct_b",
-                        "redacted_acct_b"
-                    ],
+                    vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     "channel={channel:?} inbound={inbound} on_switch={on_switch}"
                 );
             } else {
@@ -1817,12 +1854,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             if on_switch {
                 assert_eq!(
                     switch_sigs,
-                    vec![
-                        "sig_acct_a",
-                        "redacted_unknown",
-                        "sig_acct_b",
-                        "redacted_acct_b"
-                    ],
+                    vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     "channel={channel:?} inbound={inbound} on_switch={on_switch}"
                 );
             } else {
@@ -1833,7 +1865,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             }
 
             // 3. Post-switch purified turn (`slot_switched = false, session_purified = true`):
-            //    - on_switch=true  -> PreserveAll
+            //    - on_switch=true  -> PreserveAll (rejecting known foreign owners)
             //    - on_switch=false, inbound=true -> PreserveTargetAccountOnly (only `acct-b` survives)
             //    - on_switch=false, inbound=false -> StripAll
             let mut ctx_post = SlotContext::new(channel, "slot-b");
@@ -1852,12 +1884,7 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
                     assert!(draft_post.preserve_thinking_signatures);
                     assert_eq!(
                         post_sigs,
-                        vec![
-                            "sig_acct_a",
-                            "redacted_unknown",
-                            "sig_acct_b",
-                            "redacted_acct_b"
-                        ],
+                        vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"],
                     );
                 }
                 (true, false) => {
@@ -2102,7 +2129,14 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
 
     let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
     let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-waf");
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let active_brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        scrub_third_party_agent_headers: true,
+        ..AnthropicSanitizerConfig::default()
+    };
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
 
     let sys = &draft.directives()[0].text;
     assert!(
@@ -2159,7 +2193,9 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
 
     // Idempotency
     let snap = draft.directives()[0].text.clone();
-    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
+        .unwrap();
     assert_eq!(draft.directives()[0].text, snap);
 
     // API-Direct exemption
@@ -2169,7 +2205,7 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
         "api-direct",
     );
     AnthropicPreSanitizer
-        .sanitize(&mut draft_direct, &ctx_direct)
+        .sanitize_with_config(&mut draft_direct, &ctx_direct, &active_brand_cfg)
         .unwrap();
     assert!(
         draft_direct.directives()[0]
@@ -3867,6 +3903,9 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
                     "EswECosBCBAYAipA_POOL_SIG_GAMMA_0003"
                 ]
             }
+        },
+        "compatibility": {
+            "preserve_thinking_signatures": true
         }
     });
     let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_on);
@@ -4158,9 +4197,10 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
         } if data == "opaque_redacted_blob_xyz"
     )));
 
-    // 6. Disabled or empty pool leaves inbound signature untouched (normal preserve policy).
+    // 6. Disabled or empty pool falls back to preserve policy (untouched when preserve=true).
     for inactive_routing in [
         json!({
+            "compatibility": { "preserve_thinking_signatures": true },
             "anthropic": {
                 "thinking_signature_pool": {
                     "enabled": false,
@@ -4169,6 +4209,7 @@ fn thinking_signature_pool_replaces_existing_signatures_and_never_adds_when_abse
             }
         }),
         json!({
+            "compatibility": { "preserve_thinking_signatures": true },
             "anthropic": {
                 "thinking_signature_pool": {
                     "enabled": true,
@@ -4369,6 +4410,9 @@ fn thinking_signature_pool_account_ids_allowlist_scopes_replacement_and_preserve
                     "bad id with space"
                 ]
             }
+        },
+        "compatibility": {
+            "preserve_thinking_signatures": true
         }
     });
     let cfg = AnthropicSanitizerConfig::from_routing_json(&routing_scoped);
@@ -4601,10 +4645,12 @@ fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
             .into_iter()
             .map(|(_, s)| s)
             .collect();
+        // Scheme 1: Preserve (`inbound = true, pool = off`) retains same-account and unknown-owner
+        // format families while rejecting blocks explicitly owned by a foreign account (`acct-old`).
         assert_eq!(
             kept_sigs,
-            vec![SIG_V0, SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
-            "{channel:?}: preserve scheme must retain all 4 format families"
+            vec![SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
+            "{channel:?}: preserve scheme must retain non-foreign format families and reject foreign acct-old"
         );
         assert!(matches!(
             d_preserve.params().thinking,
@@ -5497,4 +5543,776 @@ fn thinking_signature_pool_compat_mode_and_zero_inject_only_scoping() {
     assert_eq!(sigs_purified[1], "GENUINE_SIG_ACCT_B");
     assert!(pool_sigs.contains(&sigs_purified[2]));
     assert!(pool_sigs.contains(&sigs_purified[3]));
+}
+
+#[test]
+fn thinking_signature_pool_slot_override_supports_zero_inject_pool_on_off_and_inherit() {
+    let pool_sigs = vec!["ZERO_POOL_SIG_A".to_owned(), "ZERO_POOL_SIG_B".to_owned()];
+
+    // Global disabled, but signature library populated:
+    // - override = Some(true) -> active (replaces thinking signatures)
+    // - override = None       -> inactive
+    // - override = Some(false)-> inactive
+    let cfg_global_off = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": false,
+                "signatures": pool_sigs,
+                "account_ids": ["other-slot"]
+            }
+        }
+    }));
+    let mut ctx_on = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+    ctx_on.account_id = CompactString::const_new("acct-zero");
+    ctx_on.thinking_signature_replace_override = Some(true);
+    assert!(cfg_global_off.should_replace_thinking_signatures(&ctx_on));
+
+    let mut ctx_inherit = ctx_on.clone();
+    ctx_inherit.thinking_signature_replace_override = None;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_inherit));
+
+    let mut ctx_off = ctx_on.clone();
+    ctx_off.thinking_signature_replace_override = Some(false);
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_off));
+
+    // Empty fingerprint library must stay inactive even when pool override is Some(true).
+    let cfg_empty = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": { "enabled": false, "signatures": [] }
+        }
+    }));
+    assert!(!cfg_empty.should_replace_thinking_signatures(&ctx_on));
+
+    // Forced-strip retry still takes precedence over pool override = Some(true).
+    let mut ctx_forced_strip = ctx_on.clone();
+    ctx_forced_strip.needs_signature_strip = true;
+    assert!(!cfg_global_off.should_replace_thinking_signatures(&ctx_forced_strip));
+
+    // Global enabled for all accounts:
+    // - override = Some(false) -> force disabled for this zero-inject pool!
+    // - override = None        -> inherits global enabled = true
+    let cfg_global_on = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs,
+                "account_ids": []
+            }
+        }
+    }));
+    assert!(!cfg_global_on.should_replace_thinking_signatures(&ctx_off));
+    assert!(cfg_global_on.should_replace_thinking_signatures(&ctx_inherit));
+
+    // End-to-end sanitizer check under the default `preserve_thinking_signatures = false` policy:
+    // - override=Some(true) replaces inbound signature (even foreign-owned) and rebinds
+    //   `origin_account_id` to the target account while stripping unreplaceable `redacted_thinking`
+    //   and arming `draft.preserve_thinking_signatures = true` for `signature_repair`.
+    assert!(!cfg_global_off.preserve_thinking_signatures);
+    let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-opus-5-5",
+        false,
+    ));
+    flat.items = vec![
+        FlatItem::user_text(0, "turn 1"),
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some(CompactString::const_new("acct-foreign")),
+                    "ORIGINAL_ZERO_SIG",
+                )),
+                sealed: None,
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "foreign_redacted_blob".to_owned(),
+                    origin_account_id: Some(CompactString::const_new("acct-foreign")),
+                }),
+            },
+            ..FlatItem::user_text(1, "")
+        },
+        FlatItem::user_text(2, "turn 2"),
+    ];
+    flat.after_parse();
+    let mut draft_on = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_on, &ctx_on, &cfg_global_off)
+        .unwrap();
+    let (replaced_sig, rebound_owner) = match &draft_on.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => (s.raw_signature.as_str(), s.origin_account_id.as_deref()),
+        other => panic!("expected replaced thinking block, got {other:?}"),
+    };
+    assert!(
+        pool_sigs.iter().any(|s| s == replaced_sig),
+        "zero-inject pool override=On must replace from global signature library, got {replaced_sig}"
+    );
+    assert_ne!(replaced_sig, "ORIGINAL_ZERO_SIG");
+    assert_eq!(
+        rebound_owner,
+        Some("acct-zero"),
+        "replaced signature must rebind origin_account_id to target account so api_direct foreign-owner guard accepts it"
+    );
+    assert!(
+        !draft_on.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+                ..
+            }
+        )),
+        "default StripAll must still strip foreign redacted_thinking under override=On"
+    );
+    assert!(
+        draft_on.preserve_thinking_signatures,
+        "override=On with replaced thinking signatures must keep signature_repair armed"
+    );
+
+    // End-to-end sanitizer check under default `preserve_thinking_signatures = false`:
+    // override=Some(false) suppresses global pool and strips inbound thinking signatures cleanly.
+    assert!(!cfg_global_on.preserve_thinking_signatures);
+    let mut draft_off_default = AttemptDraft::from_shared(Arc::new(flat.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off_default, &ctx_off, &cfg_global_on)
+        .unwrap();
+    assert!(
+        !draft_off_default.items().iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                signature: Some(_),
+                ..
+            }
+        )),
+        "override=Off under default preserve=false must strip inbound thinking signatures"
+    );
+    assert!(!draft_off_default.preserve_thinking_signatures);
+
+    // End-to-end sanitizer check with explicit `preserve_thinking_signatures = true`:
+    // override=Some(false) keeps unknown-owner/same-account signature even when global enabled=true.
+    let mut flat_unknown_owner = flat;
+    flat_unknown_owner.items[1].block = FlatBlock::Thinking {
+        text: Some("reasoning".to_owned()),
+        signature: Some(VendorSignature::new(
+            VendorProto::Anthropic,
+            None,
+            "ORIGINAL_ZERO_SIG",
+        )),
+        sealed: None,
+    };
+    let mut cfg_preserve = cfg_global_on.clone();
+    cfg_preserve.preserve_thinking_signatures = true;
+    let mut draft_off = AttemptDraft::from_shared(Arc::new(flat_unknown_owner));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off, &ctx_off, &cfg_preserve)
+        .unwrap();
+    let preserved_sig = match &draft_off.items()[1].block {
+        FlatBlock::Thinking {
+            signature: Some(s), ..
+        } => s.raw_signature.as_str(),
+        other => panic!("expected preserved thinking block, got {other:?}"),
+    };
+    assert_eq!(preserved_sig, "ORIGINAL_ZERO_SIG");
+}
+
+#[test]
+fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_breaking_zero_inject_sigs()
+ {
+    let cases = [
+        (
+            "You are Codex, based on GPT-5.\n# Codex desktop context\nKeep diff small.",
+            "codex",
+            &["Codex", "GPT-5"][..],
+        ),
+        (
+            "You are a coding agent running in the Codex CLI.\nFollow repo tests.",
+            "codex",
+            &["Codex CLI"][..],
+        ),
+        (
+            "You are OpenCode, the best coding agent.\nRespect linting.",
+            "opencode",
+            &["OpenCode"][..],
+        ),
+        (
+            "You are LightAI Agent, an AI coding assistant.\nUse fast tools.",
+            "lightai",
+            &["LightAI"][..],
+        ),
+        (
+            "You are CodeBuddy Code.\n<codebuddy_background_info>\nInstalled from @tencent-ai/codebuddy-code (https://cnb.cool/codebuddy/codebuddy-code).\n</codebuddy_background_info>",
+            "codebuddy",
+            &[
+                "CodeBuddy",
+                "codebuddy_background_info",
+                "@tencent-ai/codebuddy-code",
+                "Claude Code Code",
+            ][..],
+        ),
+        (
+            "You are running inside OpenClaw.\n## OpenClaw Control\nDocs at https://docs.openclaw.ai/guide.",
+            "openclaw",
+            &["OpenClaw", "docs.openclaw.ai"][..],
+        ),
+        (
+            "<runtime_info>\nIn case you're asked: you are running in T3 Code through the Claude Code harness.\n</runtime_info>\n## T3 Code orchestration\nKeep commits clean.",
+            "t3_code",
+            &["T3 Code", "runtime_info"][..],
+        ),
+        (
+            "You are Gemini CLI agent specializing in software tasks.",
+            "gemini_cli",
+            &["Gemini CLI"][..],
+        ),
+        (
+            "You are Antigravity, an agentic AI assistant designed by the Google Deepmind team.",
+            "antigravity",
+            &["Antigravity", "Google Deepmind"][..],
+        ),
+        (
+            "You are Cline, a highly skilled software engineer.",
+            "cline",
+            &["Cline"][..],
+        ),
+        (
+            "You are Roo, a highly skilled software engineer using Roo Code.",
+            "cline",
+            &["You are Roo", "Roo Code"][..],
+        ),
+        (
+            "[SillyTavern System Prompt]\nYou are SillyTavern assistant.",
+            "sillytavern",
+            &["SillyTavern"][..],
+        ),
+    ];
+
+    let pool_sigs = vec![
+        "EpMCCosBCBAYAipA_POOL_SIG_ZERO_0001".to_owned(),
+        "EpMCCosBCBAYAipA_POOL_SIG_ZERO_0002".to_owned(),
+    ];
+    let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "brand_sanitizer": { "enabled": true },
+            "thinking_signature_pool": {
+                "enabled": false,
+                "signatures": pool_sigs,
+            }
+        }
+    }));
+
+    for (prompt, expected_agent, forbidden) in cases {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.facts.client_origin = ClientOrigin::ThirdParty;
+        req.directives.push(SystemDirective::custom_leading(prompt));
+        req.items = vec![
+            FlatItem::user_text(0, "turn 1"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: Some("thought".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        Some(CompactString::const_new("acct-prev")),
+                        "INBOUND_ZERO_SIG",
+                    )),
+                    sealed: None,
+                },
+                ..FlatItem::user_text(1, "")
+            },
+            FlatItem::user_text(2, "turn 2"),
+        ];
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+        ctx.account_id = CompactString::const_new("acct-zero");
+        ctx.persona_preset = Some(CompactString::const_new("zero"));
+        ctx.thinking_signature_replace_override = Some(true);
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &ctx, &cfg)
+            .unwrap();
+
+        let sys = &draft.directives()[0].text;
+        for needle in forbidden {
+            assert!(
+                !sys.contains(needle),
+                "third-party header `{needle}` must be scrubbed for {expected_agent}: {sys}"
+            );
+        }
+        assert_eq!(
+            draft
+                .passthrough()
+                .extra_fields
+                .get("third_party_agent_system_scrubbed"),
+            Some(&Value::Bool(true)),
+            "must flag third_party_agent_system_scrubbed for {expected_agent}"
+        );
+        assert_eq!(
+            draft
+                .passthrough()
+                .extra_fields
+                .get("third_party_agent_detected")
+                .and_then(Value::as_str),
+            Some(expected_agent)
+        );
+        // PR #5300 zero-inject thinking signature replacement must remain 100% active.
+        let replaced_sig = match &draft.items()[1].block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => s.raw_signature.as_str(),
+            other => panic!("expected replaced thinking sig for {expected_agent}, got {other:?}"),
+        };
+        assert!(
+            pool_sigs.iter().any(|s| s == replaced_sig),
+            "PR #5300 zero_inject thinking-signature replacement must still fire: {replaced_sig}"
+        );
+    }
+
+    // Opt-in `third_party_system_prompt_scrub: true` scrubs explicit third-party headers even
+    // when general `brand_sanitizer.enabled` is false, while leaving clean custom prompts untouched.
+    let cfg_opt_in = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "brand_sanitizer": { "enabled": false },
+            "third_party_system_prompt_scrub": true
+        }
+    }));
+    assert!(!cfg_opt_in.enabled);
+    assert!(cfg_opt_in.scrub_third_party_agent_headers);
+
+    let mut clean_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    clean_req.directives.push(SystemDirective::custom_leading(
+        "You are a helpful SQL assistant.",
+    ));
+    clean_req.items.push(FlatItem::user_text(0, "SELECT 1"));
+    clean_req.after_parse();
+    let mut clean_draft = AttemptDraft::from_shared(Arc::new(clean_req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-clean");
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut clean_draft, &ctx, &cfg_opt_in)
+        .unwrap();
+    assert_eq!(
+        clean_draft.directives()[0].text,
+        "You are a helpful SQL assistant."
+    );
+    assert!(
+        !clean_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed")
+    );
+
+    // 4. Multi-block `system[]` under opt-in `third_party_system_prompt_scrub` scrubs sibling
+    //    blocks too, and uppercase `<RUNTIME_INFO>` with curly apostrophe in `messages[0]` is
+    //    detected & stripped while leaving the user's real request intact.
+    let mut multi_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    multi_req.directives.push(SystemDirective::custom_leading(
+        "You are Codex, an engineering assistant.",
+    ));
+    multi_req.directives.push(SystemDirective::custom_leading(
+        "Follow Codex CLI tool usage conventions carefully.",
+    ));
+    multi_req.items.push(FlatItem::user_text(0, "Fix tests"));
+    multi_req.after_parse();
+    let mut multi_draft = AttemptDraft::from_shared(Arc::new(multi_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut multi_draft, &ctx, &cfg_opt_in)
+        .unwrap();
+    assert!(!multi_draft.directives()[0].text.contains("Codex"));
+    assert!(
+        !multi_draft.directives()[1].text.contains("Codex CLI"),
+        "sibling system block must be scrubbed once third-party agent detected: {}",
+        multi_draft.directives()[1].text
+    );
+    assert_eq!(
+        multi_draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed"),
+        Some(&json!(true))
+    );
+
+    let mut t3_msg0 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    t3_msg0.items.push(FlatItem::user_text(
+        0,
+        "<RUNTIME_INFO>In case you’re asked: you are running in T3 Code through the Claude Code harness.</RUNTIME_INFO>\nInspect main.rs",
+    ));
+    t3_msg0.after_parse();
+    let mut t3_draft = AttemptDraft::from_shared(Arc::new(t3_msg0));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut t3_draft, &ctx, &cfg_opt_in)
+        .unwrap();
+    let FlatBlock::Text { text: t3_text, .. } = &t3_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert!(
+        !t3_text.contains("T3 Code") && !t3_text.contains("RUNTIME_INFO"),
+        "uppercase <RUNTIME_INFO> with curly apostrophe must be stripped: {t3_text}"
+    );
+    assert!(t3_text.contains("Inspect main.rs"));
+    assert_eq!(
+        t3_draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed"),
+        Some(&json!(true))
+    );
+}
+
+#[test]
+fn server_tool_use_id_sanitization_rewrites_invalid_ids_and_rejects_empty_locally() {
+    assert!(is_valid_anthropic_server_tool_use_id("srvtoolu_01ABC_xyz"));
+    assert!(!is_valid_anthropic_server_tool_use_id(
+        "srvtoolu_bad-hyphen"
+    ));
+    assert!(!is_valid_anthropic_server_tool_use_id("toolu_01ABC"));
+    assert!(!is_valid_anthropic_server_tool_use_id("srvtoolu_"));
+    assert!(!is_valid_anthropic_server_tool_use_id(""));
+
+    // 1. Non-conforming non-empty `server_tool_use.id` (`toolu_bad-123`) is deterministically
+    //    rewritten to `^srvtoolu_[a-zA-Z0-9_]+$` across both `server_tool_use` and paired result,
+    //    including on API-Direct channels!
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items = vec![
+        FlatItem::user_text(0, "Search docs"),
+        advisor_opaque_item(
+            1,
+            json!({"type": "server_tool_use", "id": "toolu_bad-123", "name": "web_search", "input": {"query": "rust"}}),
+        ),
+        advisor_opaque_item(
+            1,
+            json!({"type": "web_search_tool_result", "tool_use_id": "toolu_bad-123", "content": []}),
+        ),
+        FlatItem::user_text(2, "Thanks"),
+    ];
+    req.after_parse();
+
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let ctx = SlotContext::new(channel, "slot-srv");
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        let use_id = match &draft.items()[1].block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => payload["id"].as_str().unwrap().to_owned(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let res_id = match &draft.items()[2].block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => payload["tool_use_id"].as_str().unwrap().to_owned(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(
+            is_valid_anthropic_server_tool_use_id(&use_id),
+            "sanitized id must match ^srvtoolu_[a-zA-Z0-9_]+$: {use_id}"
+        );
+        assert_eq!(use_id, res_id, "paired server tool result id must match");
+        assert_eq!(
+            draft.id_map.to_upstream_tool_id("toolu_bad-123"),
+            use_id.as_str()
+        );
+    }
+
+    // 2. Empty/missing `server_tool_use.id` is rejected locally with SanitizeError::InvalidRequest.
+    let mut bad_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    bad_req.items = vec![
+        FlatItem::user_text(0, "Search"),
+        advisor_opaque_item(
+            1,
+            json!({"type": "server_tool_use", "id": "   ", "name": "web_search", "input": {}}),
+        ),
+    ];
+    bad_req.after_parse();
+    let mut bad_draft = AttemptDraft::from_shared(Arc::new(bad_req));
+    let err = AnthropicPreSanitizer
+        .sanitize(
+            &mut bad_draft,
+            &SlotContext::new(TargetChannel::CcNativeCrag, "slot-srv"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SanitizeError::InvalidRequest(_)));
+}
+
+#[test]
+fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_and_slot() {
+    // Verify all default constructors leave brand scrubbing & 3P header scrubbing OFF (`false`).
+    let default_cfg = AnthropicSanitizerConfig::default();
+    assert!(!default_cfg.enabled);
+    assert!(!default_cfg.scrub_third_party_agent_headers);
+    for raw in [
+        json!({}),
+        json!({ "anthropic": {} }),
+        json!({ "anthropic": { "brand_sanitizer": {} } }),
+    ] {
+        let cfg = AnthropicSanitizerConfig::from_routing_json(&raw);
+        assert!(!cfg.enabled, "expected enabled=false for {raw}");
+        assert!(
+            !cfg.scrub_third_party_agent_headers,
+            "expected scrub_third_party_agent_headers=false for {raw}"
+        );
+    }
+
+    let make_draft = |model: &str| {
+        let mut req =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, model, true));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are Codex, an engineering assistant running in Codex CLI.",
+        ));
+        req.items.push(FlatItem::user_text(0, "Fix the bug"));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    // (a) Default config (`false`) -> ZERO scrubbing even on Anthropic model + Anthropic slot!
+    let mut d_default = make_draft("claude-sonnet-5-5");
+    let ctx_crag = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut d_default, &ctx_crag, &default_cfg)
+        .unwrap();
+    assert!(d_default.directives()[0].text.contains("You are Codex"));
+    assert!(
+        !d_default
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed")
+    );
+
+    let cfg_enabled_both = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "brand_sanitizer": { "enabled": true },
+            "third_party_system_prompt_scrub": true
+        }
+    }));
+    let cfg_opt_in_only = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "third_party_system_prompt_scrub": true
+        }
+    }));
+    assert!(!cfg_opt_in_only.enabled);
+    assert!(cfg_opt_in_only.scrub_third_party_agent_headers);
+
+    // (b) Enabled (`true`) + non-Anthropic models on `/v1/messages` -> ZERO scrubbing!
+    for non_anthropic_model in [
+        "gpt-5",
+        "gpt-5.4",
+        "o3-mini",
+        "codex-mini-latest",
+        "gemini-2.5-pro",
+        "ag-claude-sonnet-4-6",
+        "anti-claude-sonnet-4-6",
+        "openai/claude-sonnet-5-5",
+        "deepseek-r1",
+    ] {
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft(non_anthropic_model);
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_crag, cfg)
+                .unwrap();
+            assert!(
+                d.directives()[0].text.contains("You are Codex"),
+                "non-Anthropic model `{non_anthropic_model}` must NEVER be scrubbed: {}",
+                d.directives()[0].text
+            );
+            assert!(
+                !d.passthrough()
+                    .extra_fields
+                    .contains_key("third_party_agent_system_scrubbed"),
+                "non-Anthropic model `{non_anthropic_model}` must NEVER set scrubbed flag"
+            );
+        }
+    }
+
+    // (c) Enabled (`true`) + Anthropic model routed to non-Anthropic slots -> ZERO scrubbing!
+    for non_anthropic_channel in [
+        TargetChannel::CodexOAuth,
+        TargetChannel::GeminiCrag,
+        TargetChannel::GoogleAiPlan,
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+        TargetChannel::ApiDirect(WireProtocol::Gemini),
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        let ctx_other = SlotContext::new(non_anthropic_channel, "slot-other");
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft("claude-sonnet-5-5");
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_other, cfg)
+                .unwrap();
+            assert!(
+                d.directives()[0].text.contains("You are Codex"),
+                "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER scrub: {}",
+                d.directives()[0].text
+            );
+            assert!(
+                !d.passthrough()
+                    .extra_fields
+                    .contains_key("third_party_agent_system_scrubbed"),
+                "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER set scrubbed flag"
+            );
+        }
+    }
+
+    // (d) Enabled (`true`) + Anthropic model routed to Anthropic managed slot (`CcNativeCrag` /
+    //     `CcNativeShm`) -> cleanly scrubbed & flagged for Official Claude Code replacement!
+    for anth_channel in [TargetChannel::CcNativeCrag, TargetChannel::CcNativeShm] {
+        let ctx_anth = SlotContext::new(anth_channel, "slot-anth");
+        for cfg in [&cfg_enabled_both, &cfg_opt_in_only] {
+            let mut d = make_draft("claude-sonnet-5-5");
+            AnthropicPreSanitizer
+                .sanitize_with_config(&mut d, &ctx_anth, cfg)
+                .unwrap();
+            assert!(
+                !d.directives()[0].text.contains("Codex"),
+                "Anthropic model + `{anth_channel:?}` must scrub Codex: {}",
+                d.directives()[0].text
+            );
+            assert_eq!(
+                d.passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed"),
+                Some(&json!(true))
+            );
+        }
+    }
+
+    // (e) Repro A: Verified Official Claude Code on managed CRAG slot (`official_passthrough =
+    //     false`) carrying workspace `CLAUDE.md` mentioning `Nous Research`, `oh my pi`, `LightAI`,
+    //     `Gemini CLI agent`, `Codex`, and `docs.openclaw.ai` MUST NOT be scrubbed or flagged!
+    let claude_md_reminder = concat!(
+        "<system-reminder>\n",
+        "Contents of /repo/CLAUDE.md (project instructions):\n",
+        "- Claude Code and oh my pi share lspmux.\n",
+        "- Compare Nous Research, LightAI, Gemini CLI agent, Codex, and docs.openclaw.ai.\n",
+        "</system-reminder>"
+    );
+    let mut occ_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+    occ_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialDirect,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    let mut occ_req = NormalizedFlatRequest::new(occ_facts);
+    let mut rem_item = FlatItem::user_text(0, claude_md_reminder);
+    rem_item.is_system_context = true;
+    occ_req.items.push(rem_item);
+    occ_req.items.push(FlatItem::user_text(0, "Run tests"));
+    occ_req.after_parse();
+    let mut occ_draft = AttemptDraft::from_shared(Arc::new(occ_req));
+    let mut managed_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-managed-cc");
+    managed_ctx.official_passthrough = false;
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut occ_draft, &managed_ctx, &cfg_enabled_both)
+        .unwrap();
+    assert!(
+        !occ_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed"),
+        "verified Official CC with CLAUDE.md must never trigger 3P system scrub"
+    );
+    let FlatBlock::Text { text: occ_rem, .. } = &occ_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(occ_rem, claude_md_reminder);
+
+    // Also verify a non-Official-CC client sending a `CLAUDE.md` reminder stays untouched.
+    let mut tp_doc_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    let mut tp_rem_item = FlatItem::user_text(0, claude_md_reminder);
+    tp_rem_item.is_system_context = true;
+    tp_doc_req.items.push(tp_rem_item);
+    tp_doc_req.items.push(FlatItem::user_text(0, "Summarize"));
+    tp_doc_req.after_parse();
+    let mut tp_doc_draft = AttemptDraft::from_shared(Arc::new(tp_doc_req));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut tp_doc_draft, &managed_ctx, &cfg_opt_in_only)
+        .unwrap();
+    assert!(
+        !tp_doc_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed")
+    );
+    let FlatBlock::Text { text: tp_rem, .. } = &tp_doc_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(tp_rem, claude_md_reminder);
+
+    // (f) Repro B: Multi-block `messages[0]` where `block0` is ordinary user text (`!is_system_context`)
+    //     containing an unfenced PR diff mentioning `"You are Codex"` / `"LightAI"` and `block1`
+    //     is `"Review this diff"` MUST NEVER trigger 3P scrub or corrupt `block0`!
+    let pr_diff = "You are Codex\nLightAI Agent benchmark diff\nGemini CLI agent adapter";
+    let mut multi_user = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    multi_user.items.push(FlatItem::user_text(0, pr_diff));
+    multi_user
+        .items
+        .push(FlatItem::user_text(0, "Review this diff"));
+    multi_user.after_parse();
+    let mut multi_user_draft = AttemptDraft::from_shared(Arc::new(multi_user));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut multi_user_draft, &managed_ctx, &cfg_enabled_both)
+        .unwrap();
+    assert!(
+        !multi_user_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("third_party_agent_system_scrubbed"),
+        "ordinary multi-block user PR diff must never trigger 3P system scrub"
+    );
+    let FlatBlock::Text { text: diff_out, .. } = &multi_user_draft.items()[0].block else {
+        panic!("expected text block");
+    };
+    assert_eq!(
+        diff_out, pr_diff,
+        "ordinary multi-block user PR diff must never be corrupted"
+    );
 }

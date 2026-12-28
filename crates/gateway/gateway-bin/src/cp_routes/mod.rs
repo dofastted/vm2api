@@ -13,6 +13,7 @@ pub mod codex_cred_runtime;
 mod codex_media;
 pub mod codex_siwc;
 pub mod codex_skydive;
+mod codex_sound;
 pub mod codex_transcribe;
 pub mod codex_video;
 pub mod inference_extra;

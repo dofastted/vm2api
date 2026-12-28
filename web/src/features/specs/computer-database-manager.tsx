@@ -82,7 +82,9 @@ export function ComputerDatabaseManager() {
         <div className='flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-sm'>
           <span className='font-medium tabular-nums'>共 {total} 条模板</span>
           <span className='text-xs text-muted-foreground tabular-nums'>
-            macOS {data.distribution.macos} · PC {data.distribution.pc}
+            {data.distribution.macos > 0
+              ? `PC ${data.distribution.pc} · 旧 macOS ${data.distribution.macos}`
+              : `PC ${data.distribution.pc}`}
           </span>
           <span className='text-xs text-muted-foreground'>
             最近更新 {formatTime(data.updated_at)}
@@ -137,7 +139,7 @@ export function ComputerDatabaseManager() {
       ) : null}
       {data && !total ? (
         <p className='text-sm text-muted-foreground'>
-          共享真机数据库还是空的。导入 macOS / PC
+          共享真机数据库还是空的。导入 PC（Linux）
           真机规格表后，所有成员建槽时都可选「共享真机数据库」或「合并」。
         </p>
       ) : null}

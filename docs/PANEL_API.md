@@ -151,7 +151,7 @@
 | POST | `/codex/batch/preview` | 仅 admin。`{ files: [{ name, text }] }`，识别其中的 Codex 账号，只读、不换票；最多 200 个，超出返回 400 `too_many_accounts`。返回 `items[]`：`source`（文件序号）、`pointer`（账号在文件里的 JSON Pointer）、`status`（`ready` / `exists` / `duplicate` / `invalid`）、`message`、`email`，不含令牌 |
 | GET | `/codex/batch/capacity` | 仅 admin。`?proxy_id=` 可选。返回 `{ max, available, message }`：还能新建多少个本机 Codex 槽，取出口空位、共享内核账号上限和节点内存三者的最小值，`message` 说明卡在哪一项 |
 | POST | `/vms/:id/shell-ticket` | 管理员获取 30 秒单次票据和 `cli_bin`。`{login:true}` 申请专用登录终端，要求绑定可用出口 |
-| WS | `/vms/:id/shell?ticket=&cols=&rows=` | 运维票据打开槽内 shell；登录票据须附 `login=1`，只运行包内原生 `claude auth login`。输入 `{"t":"d","d":"…"}`，尺寸 `{"t":"r","c":列,"r":行}`；二进制帧为终端输出，文本帧为 `exit` / `error`。保存并同步成功后登录会话发送 `{"t":"login","ok":true,"official_cc_bootstrap":…}`，不返回 token |
+| WS | `/vms/:id/shell?ticket=&cols=&rows=` | 运维票据打开槽内 shell；登录票据须附 `login=1`，只运行包内原生 `claude auth login`。输入 `{"t":"d","d":"…"}`，尺寸 `{"t":"r","c":列,"r":行}`；二进制帧为终端输出，文本帧为 `exit` / `error`。远端槽缺少 Claude Code 且自动补推未成功时，`error` 帧带 `reason`：`remote_push_failed`（SSH/SFTP 推送失败）、`crag_package_missing_for_arch`（控制面缺该架构的包）、`crag_package_invalid`（控制面的包损坏或校验失败）、`remote_cli_still_missing`（已推送但仍不可用）、`active_crag_slot_protected`（槽正用 CRAG 推理，不覆盖）、`slot_changed`（槽已迁移、重建或删除，或节点上的目录属于另一代槽）。读取槽记录失败、该槽不支持推送、连不上 Docker 等情况可能没有 `reason`，此时按 `error` 帧的错误文字处理。保存并同步成功后登录会话发送 `{"t":"login","ok":true,"official_cc_bootstrap":…}`，不返回 token |
 | GET | `/vms/:id/desktop` | 伴生浏览器桌面状态 `{enabled, supported, state: running\|stale\|absent\|unsupported, image, container}`（见 [slot-desktop.md](slot-desktop.md)） |
 | POST | `/vms/:id/desktop` | `{enabled: boolean}` 开关伴生桌面；开启时槽在运行即拉起，未运行返回 `state: pending_slot_start`，下次启动槽时自动拉起。关闭只删容器，保留浏览器资料卷 |
 | POST | `/vms/:id/desktop-ticket` | 管理员获取 30 秒单次票据；先确保伴生容器跟上槽位当前网络命名空间 |
@@ -439,7 +439,7 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 |------|------|----------|
 | `websocket.enabled` | `true` | 全局推理 WS 总闸，不影响面板终端或集群连接 |
 | `codex.websocket.enabled` | `true` | GPT 推理 WS 子闸；必须与总闸同时开启 |
-| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接 |
+| `codex.upstream_transport` | `prefer_websocket` | `prefer_websocket` 或 `http`；入站与上游传输不是同一段连接。选 `prefer_websocket` 时的失败处理见下方「Codex WebSocket 失败处理」 |
 | `codex.user_agent` | `auto` | 手动填写时优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录版本），不读取下游用户的系统信息；originator/version 由内核按所选画像生成，调用方不能覆盖。手填值同样作用于控制面自己发往上游的请求：OAuth 换票与授权码兑换、额度探测与重置、搜索/生图的直连兜底（`auto` 时这些请求保持原有头）；这几处的 originator/version 取自手填 UA 的第一个产品标记。共享内核的账户操作（search / images / usage）沿用该账号最近一次推理所用的 UA，内核重启后到首次推理前仍是内置值 |
 | `codex.catalog_client_version` | `auto` | 模型目录同步的客户端版本，与推理 UA 分开 |
 | `codex.session_isolation_by_key` | `false` | 开启后把客户端自带的会话标识按 API Key 换成各自独立的值再发往 Codex 账号，不同 Key 传相同标识时互不共用；同一 Key 的同一会话保持稳定，切换时已有会话的缓存重建一次。`x-codex-turn-state`、`previous_response_id` 与轮次编号由上游签发或只标识单次请求，保持原样 |
@@ -447,6 +447,12 @@ OpenAI 的配置在「设置 → OpenAI」（`#/settings/openai-scheduler`）。
 | `codex.analytics.enabled` | `false` | 显式开启后独立上报运行环境 Analytics，不是推理成功的前提 |
 | `codex.workspace_privacy.enabled` | `false` | 开启后从发往上游的 turn 元数据中移除 `workspaces`（仓库绝对路径）、`associated_remote_urls`、`latest_git_commit_hash`、`has_changes`；覆盖推理（HTTP / WebSocket）、搜索、生图与 Live 建链。与脱敏总开关无关，不影响原生直通；不处理对话正文与工具参数中的路径 |
 | `codex.model_mappings` | 见下 | 入站 `model` 精确别名 → 上游 GPT id（对标 [codex-proxy-rs `modelMappings`](https://github.com/zyycn/codex-proxy-rs)）；保存后随 `routing.json` 热读，无需重启 Node |
+
+**Codex WebSocket 失败处理**（固定行为，无设置项；状态只在内存，重启清空）：
+
+- **HTTP 重发**：上游 WebSocket 在产生输出前断开、空闲超时，或迟迟没有首个事件（派发超时；连不上本机内核不算）时，完整请求改用 HTTP 重发，每个请求最多一次，且距请求截止时间至少还有 5 秒。`response.created`、`response.in_progress`、额度帧和元数据帧不算输出。已有输出的流不重发；带未展开 `previous_response_id` 的增量请求和 `generate: false` 预热请求也不重发。
+- **槽位改走 HTTP**：发生上述失败，或流已开始但还没有正文时断开或超时，该槽位随后 5 分钟的完整请求走 HTTP，来不及重发时也一样。增量和预热请求仍按设置走 WebSocket。
+- **停顿隔离**：上游已返回 `response.created`，之后没有正文直到空闲超时，计为一次停顿；同一请求在同一槽位最多计一次，HTTP 上的停顿也计。带客户端心跳的流式请求若先到首个输出前的截止时间，且上游至少静默了整个时限的一半，同样计入。非流式或无心跳请求的短截止时间不计。同一槽位 3 小时内累计 3 次，隔离 60 秒；期间有一次成功即清零。首个输出前发生停顿、有其他可用槽位且未到截止时间时，请求换槽继续；会话固定在本槽时不换。
 
 **`codex.model_mappings`（MVP）**：键为客户端请求的模型 id（精确匹配，含 Codex CLI 硬编码的 `codex-auto-review`），值为出站 GPT 模型 id。未配置或空对象时仍应用内置默认：`codex-auto-review` → `gpt-6-luna`；若显式将该键设为空字符串，则回退 `gpt-6.1-sol`。其它别名需自行添加映射；未命中键的请求模型保持原样（不会默认透传未知 id）。目标必须是已启用的 `gpt*`；否则 400（`codex_model_mapping_invalid` / `model_disabled`），且不会误判为 Anthropic。映射在 `detectInboundPlatform` 之前执行；日志 `requested_model` 保留客户端值，`upstream_model` 为映射结果，计费按上游模型。
 
@@ -549,6 +555,8 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 | `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护 Markdown 围栏代码块与签名 `thought` 块。仅在 CRAGGemini 账号通道的 `normalizeGeminiOutboundPrompt` 与 `canonicalizeInboundForAntigravity`（四协议）生效，Google API Key 直连通道豁免 |
 
 与现有 `compatibility.craggemini_inbound_system_mode` / `craggemini_system_prompt_rules`（`keyword_replace`）及 `craggemini_system_placement` 的关系：两者均仅作用于 CRAGGemini 账号通道（Google API Key 直连通道完全豁免 WAF 与身份改写，原样透传）。当 `compatibility.craggemini_persona_preset` 为 `zero`（零注入）时，面板隐藏并运行时忽略入站内容策略（`strict_pure` / `keyword_replace`）与 `contents` 落位通道，所有系统提示词（可选全局系统提示词 + 调用方 system）一律经 WAF 清洗去除第三方厂牌身份后直接写入 custom agent 系统提示词；在 `official_full` 模式下，入站策略先于全局提示词合并运行、仅处理入站 `system` 原文（支持正则），`gemini.waf_sanitizer` 在其后运行，负责跨系统提示词、对话消息与工具描述的 WAF 429 前置净化，两者职责正交、互不冲突。仅修改 `gemini.waf_sanitizer` 保存时在 Node 侧热生效，不触发 `gemini-host.py` 重同步。校验失败返回 HTTP `400`（`code: "invalid_gemini_waf_sanitizer"`）。
+
+`compatibility.craggemini_prompt_normalization` 不为 `off` 时，系统提示词里明确的模型或 Agent 自我身份声明（如 `You are claude-…`、`You are powered by the model named …`、`你是 Claude …`）会改写为中性身份。普通用户文本只处理开头独立成段的声明，模型历史只处理开头的自我介绍；提问、引用、代码、网址、路径和模型选择保持原样。工具名、定义、调用和结果不受这条规则影响。
 
 - **`POST /api/panel/gemini/waf-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "craggemini" | "google_direct", normalization_mode?: "auto" | "strict" | "off", prompt?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, normalization_mode, effective_config, before, after, changed, prompt_changed, user_message_changed, tool_description_changed, rules_applied, custom_matches, invariants }`。当 `channel === "google_direct"` 时返回原样豁免透传结果（`changed: false`、`before === after`、`rules_applied: []`、`custom_matches: []`、`effective_config.apply_to_google_direct: false`）。
 
@@ -709,14 +717,16 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api-endpoints` | `{ items[], presets[] }`。`items` 为脱敏视图（key 掩码）；`presets` 为内置 kind 模板 |
-| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（池内代理 id）：写入每条 `api_key_entries[].proxy_id` 并解析为 `proxy_url`；忽略客户端自填的裸 `proxy_url` 时仍可通过 `proxy_id` 绑定。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
-| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 同时写该 key 的 `proxy_id`/`proxy_url`；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
+| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（代理页里的 id），作为没写 `proxy_id` 的 `api_key_entries[]` 的默认值；某条写了空 `proxy_id` 表示这把直连。走法见下方「上游密钥的代理」。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
+| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 改该 key 的代理，空串为直连（`proxy_id`、`proxy_url` 一起清空）；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
 | DELETE | `/api-endpoints/:id` | 删除 endpoint |
 | POST | `/api-endpoints/:id/keys` | `{ api_key, proxy_id?, … }` 增 key |
-| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`） |
+| PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`，空串为直连） |
 | DELETE | `/api-endpoints/:id/keys/:keyId` | 删 key |
-| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。`proxy_id` 优先于行内 `proxy_url`；body 显式带 `proxy_id`（含空串）时按 id 解析，否则用已存 key 的 `proxy_url` |
+| POST | `/api-endpoints/fetch-models` | 未保存草稿拉模型：`kind` / `protocol` / `base_url` / `api_key` 等；`key_id` 从库加载已存 key（可不再输入明文）。body 带了 `proxy_id` 或 `proxy_url`（含空串）就按 body 的走，都没带时用已存 key 的代理 |
 | POST | `/api-endpoints/:id/fetch-models` | 对已保存 endpoint 拉上游 `/v1/models`（可选 `key_id` 指定条目，`apply: false` 只返回不合并） |
+
+上游密钥的代理（真实请求、测试、拉模型都按这条走）：有 `proxy_id` 用代理页里现在的地址，`px-local*` 是直连；没有 `proxy_id` 但有 `proxy_url` 就走这个地址；都没有就直连。绑定的代理被删除或人工停用时，这把密钥不可用，不会改成直连；探测标成 `dead` 的仍照常试。渠道里所有密钥都因此不可用时，调用方收到 `503 api_key_proxy_unavailable`，不向上游发请求，也不记冷却。
 
 列表/详情里每条 key 含 `proxy_id`（池 id，持久化）与 `proxy_url`（解析后的转发地址，不回显账密）。
 
@@ -791,7 +801,11 @@ kin-egress 的 UDP DNS 与 TCP 一致：上游全部不可达或解析失败时�
 
 自定义 URL 必须以小写 `https://` 开头，百分号编码必须有效；域名大小写不受限制。设置会保留原 URL 字符串，不做隐式改写。
 
-`GET /proxies` 和 `GET /proxies/config` 仅向管理员返回 `dns_primary`；租户响应省略该字段（自定义 URL 的路径 / 查询参数可能包含私有令牌），其它配置字段保持不变。
+`PUT /proxies/config` 的 `degraded_pool_ids`（字符串数组，默认空）：「OpenAI 降级检测」的专属代理池，每次整体替换。非空时，账号达到阈值自动换代理只在这些代理里选；都不可用时不换（`NO_ALT_PROXY`），不退回整个代理池。名单内的代理不参与新槽位和 Gemini 环境的自动分配，已有绑定和手动绑定不受影响。保存时去掉空项和重复项；`null` 或不传表示不修改，`[]` 表示清空。错误码：`invalid_degraded_pool_ids`（不是字符串数组）、`degraded_pool_proxy_not_found`（新编号不存在）、`degraded_pool_local_unsupported`（本地代理），后两个在 `details.proxy_id` 给出编号。删除代理不改名单，已在名单里的编号可以继续保存。
+
+`POST /proxies/import` 的 `degraded_pool`（可选布尔，仅管理员会话有效，集成令牌传了不生效）：为 `true` 时，把新增的代理和重复行对应的已有代理都加入 `degraded_pool_ids`，与导入同一次保存；重复按地址加账密判断。响应的 `degraded_pool_added` 是这次新加入名单的数量；`matched_ids` 是重复行对应的代理编号（可能有重复，也可能是本次刚新增的代理），只在 `degraded_pool` 生效时返回。`skip_details` 里 `parse_failed` 的条目不含原始行。
+
+`GET /proxies` 和 `GET /proxies/config` 仅向管理员返回 `dns_primary` 与 `degraded_pool_ids`；租户响应省略这两个字段（自定义 URL 的路径 / 查询参数可能包含私有令牌），其它配置字段保持不变。
 
 ### 本地代理（每台 VPS 一条）
 

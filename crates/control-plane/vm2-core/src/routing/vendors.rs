@@ -455,7 +455,7 @@ pub fn legacy_policy(doc: &Value, vendor: &str) -> Value {
                     .or_else(|| doc["compatibility"]["eager_tool_streaming"].as_bool())
                     .unwrap_or(true)
             );
-            scheduler["signature_repair"] = json!(fail["signature_repair"] == true);
+            scheduler["signature_repair"] = json!(fail["signature_repair"] != false);
             scheduler["fable_requires_max"] = json!(pool["fable_requires_max"] != false);
             scheduler["fable_7d_gate"] = json!(pool["fable_7d_gate"] == true);
             session["reject_foreign_session"] =
@@ -648,7 +648,17 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
                 if block != "redaction" && !valid_field(vendor, key, value) {
                     return Err(format!("invalid {path}.{key}"));
                 }
-                target[key] = value.clone();
+                // A partial PATCH of one detector must not reset its siblings to
+                // their defaults. Retain explicit null/empty-object reset semantics.
+                if block == "redaction"
+                    && key == "kinds"
+                    && let Some(changes) = value.as_object().filter(|m| !m.is_empty())
+                    && let Some(kinds) = target[key].as_object_mut()
+                {
+                    kinds.extend(changes.clone());
+                } else {
+                    target[key] = value.clone();
+                }
             }
             if block == "redaction" {
                 *target = normalize_redaction(Some(target)).map_err(|e| format!("{path}: {e}"))?;
@@ -662,4 +672,50 @@ pub fn merge(current: &Value, patch: &Value) -> Result<Value, String> {
         }
     }
     Ok(next)
+}
+
+#[test]
+fn redaction_patch_isolates_vendor_and_detector() {
+    let mut doc = json!({});
+    migrate(&mut doc).unwrap();
+    for vendor in NAMES {
+        let mut policies = doc["vendors"].clone();
+        let baseline = policies.clone();
+        for on in [true, false, true] {
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "enabled": on, "kinds": {"ssn": false, "ip": on}
+                }}}),
+            )
+            .unwrap();
+            policies = merge(
+                &policies,
+                &json!({(vendor): {"redaction": {
+                    "kinds": {"home": on}
+                }}}),
+            )
+            .unwrap();
+            let snapshot = json!({"vendors": policies});
+            for other in NAMES {
+                let projected = project(&snapshot, other);
+                if other == vendor {
+                    assert_eq!(projected["redaction"]["enabled"], on);
+                    assert_eq!(
+                        projected["redaction"]["kinds"],
+                        json!({"ssn":false,"ip":on,"home":on})
+                    );
+                } else {
+                    assert_eq!(projected["redaction"], baseline[other]["redaction"]);
+                }
+            }
+        }
+        assert!(
+            merge(
+                &policies,
+                &json!({(vendor): {"redaction": {"kinds": {"ip": 1}}}})
+            )
+            .is_err()
+        );
+    }
 }

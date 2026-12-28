@@ -158,6 +158,10 @@ impl ProxyPoolView for ProxySnapshot {
         self.inner.bind_limit_gemini()
     }
 
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        self.inner.degraded_pool_ids()
+    }
+
     fn label_of(&self, id: &str) -> Option<Option<String>> {
         self.inner.label_of(id)
     }
@@ -518,6 +522,10 @@ impl GeminiPanel {
             ),
             None => None,
         };
+        let billing_restarted = match batch {
+            Some(b) => b.billing_restarted.contains(id),
+            None => self.deps.slot_sync.billing_restarted(id),
+        };
         let (stored, mut pref, global) = match ctx {
             Some(c) => (
                 c.prefs.get(id),
@@ -567,6 +575,7 @@ impl GeminiPanel {
             supplier_tag,
             slot_identity,
             credential_lifecycle,
+            billing_restarted,
             credential_aggregate: opts.credential_aggregate,
             credential_history: opts.credential_history,
             lifetime_accounts: opts.lifetime,
@@ -675,6 +684,7 @@ impl GeminiPanel {
                 .and_then(|b| b.identities.get(id).cloned())
                 .unwrap_or(Value::Null),
             lifecycle.cloned().unwrap_or(Value::Null),
+            Value::Bool(batch.is_some_and(|b| b.billing_restarted.contains(id))),
             Value::Array(archive),
         ])
         .to_string()
@@ -1434,6 +1444,7 @@ mod tests {
                 .collect();
             Box::pin(async move {
                 Some(SlotReadBatch {
+                    billing_restarted: Default::default(),
                     identities,
                     lifecycles: HashMap::new(),
                     format_lifecycle: |_, _| None,

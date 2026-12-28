@@ -133,27 +133,6 @@ impl FileOwner {
     }
 }
 
-/// `slotUidGidFromHomeDir(homeDir)`: id from `/<id>/cli-home[/]`.
-pub fn slot_owner_from_home_dir(home_dir: &str, env: &SlotEnv) -> Option<SlotOwner> {
-    let norm = home_dir.replace('\\', "/");
-    let lower = norm.to_lowercase();
-    let stripped_len = if lower.ends_with("/cli-home/") {
-        norm.len() - "/cli-home/".len()
-    } else if lower.ends_with("/cli-home") {
-        norm.len() - "/cli-home".len()
-    } else {
-        return None;
-    };
-    let head = &norm[..stripped_len];
-    let id = &head[head.rfind('/')? + 1..];
-    if id.is_empty() {
-        return None;
-    }
-    let mut vm = crate::jscompat_local::json::JsObject::new();
-    vm.set("id", id);
-    Some(slot_runtime_owner(&JsValue::Object(vm), env))
-}
-
 /// `socksUidFor(vm)` — `String(UID_BASE + n)` with the module-load `UID_BASE`
 /// (`Number(KIN_VM_UID_BASE || 10000)`, no finiteness fallback).
 pub fn socks_uid_for(vm: &JsValue, env: &SlotEnv) -> String {

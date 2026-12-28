@@ -289,8 +289,16 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
                 .get(&claude::format_node_key("codex_vm", &id))
                 .copied();
             let runtime = input.codex_runtime.get(&id);
-            if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &codex_ctx)
-            {
+            let proxy_latency_ms = input.proxy_latency_ms_by_vm.get(&id).copied();
+            if let Some(out) = codex::build_codex_node_with_proxy_latency(
+                vm,
+                runtime,
+                i,
+                acct,
+                live_reset,
+                &codex_ctx,
+                proxy_latency_ms,
+            ) {
                 if let Some(version) = codex::grant_version(vm) {
                     codex_grant_versions
                         .insert(claude::format_node_key("codex_vm", &id), json!(version));
@@ -480,7 +488,12 @@ pub struct TopologyInput {
     pub vms: Vec<Value>,
     /// `#resolveCodexRuntime(vmId)`: the decoded `codex_slot_runtime` row per Codex slot id (shape
     /// documented on [`codex::build_codex_node`]).
+    /// `codex_slot_runtime` rows keyed by `vm_id`, ready for `vm2_schedcfg::TopologyInput`.
     pub codex_runtime: std::collections::HashMap<String, Value>,
+    /// Probed proxy latency (`proxies.latency_ms`, positive ms) keyed by slot `vm_id`.
+    /// When a Codex slot has no explicit manual weight, this feeds default `sub_weight`
+    /// so new sessions prefer faster nearby proxies without touching sticky routing.
+    pub proxy_latency_ms_by_vm: std::collections::HashMap<String, u32>,
     /// `liveResetByKey` (:3189): the engine's live `quota_reset_7d_at_ms` per node key (> 0 only).
     pub live_reset_7d_ms: std::collections::HashMap<String, f64>,
     /// `#loadApiEndpoints()`: the API direct endpoints in Node's `ep` shape (see [`api`]).

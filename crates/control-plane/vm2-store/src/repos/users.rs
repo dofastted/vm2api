@@ -293,21 +293,4 @@ impl UsersRepo {
             .await?;
         Ok(row.get::<_, i32>(0) as i64)
     }
-
-    /// Atomic balance credit/debit (negative delta = charge).
-    pub async fn add_balance(&self, id: &str, delta: f64) -> Result<Option<UserRecord>> {
-        let delta = if delta.is_finite() { delta } else { 0.0 };
-        let prev = self.get_by_id(id).await?;
-        let now = self.store.now_iso();
-        let c = self.store.db().write().await?;
-        let row = c
-            .query_opt(
-                "UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL RETURNING *",
-                &[&delta, &now, &id],
-            )
-            .await?;
-        drop(c);
-        self.invalidate(Some(id), prev.as_ref().map(|p| p.username.as_str()), None);
-        Ok(row.as_ref().map(UserRecord::from_row))
-    }
 }

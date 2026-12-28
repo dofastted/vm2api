@@ -60,8 +60,8 @@ pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 25;
 pub const DEFAULT_WS_IDLE_TTL_MS: u64 = 240_000;
 /// Default max lifetime of a single pooled WebSocket (55 minutes).
 pub const DEFAULT_WS_MAX_AGE_MS: u64 = 3_300_000;
-/// Default stream read idle timeout (300 seconds).
-pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 300_000;
+/// Default stream read idle timeout (1200 seconds, same as the kernel `ws_limits.read_idle_ms`).
+pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 1_200_000;
 /// Default graceful drain timeout after sending `response.cancel` on direct WS (5 seconds).
 pub const DEFAULT_WS_CANCEL_DRAIN_MS: u64 = 5_000;
 
@@ -1406,64 +1406,52 @@ impl CodexDirectWsHttpTransport {
                     }
                 };
 
-                match msg {
-                    WsMessage::Text(text) => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let ev_type = extract_ws_event_type(trimmed);
-                        let is_terminal = matches!(
-                            ev_type.as_deref(),
-                            Some(
-                                "response.completed"
-                                    | "response.done"
-                                    | "response.incomplete"
-                                    | "response.failed"
-                                    | "error"
-                            )
-                        );
-                        let sse_frame = match ev_type.as_deref() {
-                            Some(t) => format!("event: {t}\ndata: {trimmed}\n\n"),
-                            None => format!("data: {trimmed}\n\n"),
-                        };
-                        let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
-                        if is_terminal {
-                            if !cancel_sent
-                                && matches!(
-                                    ev_type.as_deref(),
-                                    Some(
-                                        "response.completed"
-                                            | "response.done"
-                                            | "response.incomplete"
-                                    )
-                                )
-                            {
-                                pool.park_idle(socket_key, socket).await;
-                            } else {
-                                socket.client.send_close().await;
-                            }
-                            return;
-                        }
-                        if sent.is_err() {
-                            break;
-                        }
-                    }
-                    WsMessage::Binary(bin) => {
-                        if let Ok(text) = std::str::from_utf8(&bin) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                let sse = format!("data: {trimmed}\n\n");
-                                if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                let text = match &msg {
+                    WsMessage::Text(text) => text.as_str(),
+                    WsMessage::Binary(bin) => match std::str::from_utf8(bin) {
+                        Ok(text) => text,
+                        Err(_) => continue,
+                    },
                     WsMessage::Close => {
                         socket.client.send_close().await;
                         return;
                     }
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let ev_type = extract_ws_event_type(trimmed);
+                let is_terminal = matches!(
+                    ev_type.as_deref(),
+                    Some(
+                        "response.completed"
+                            | "response.done"
+                            | "response.incomplete"
+                            | "response.failed"
+                            | "error"
+                    )
+                );
+                let sse_frame = match ev_type.as_deref() {
+                    Some(t) => format!("event: {t}\ndata: {trimmed}\n\n"),
+                    None => format!("data: {trimmed}\n\n"),
+                };
+                let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
+                if is_terminal {
+                    if !cancel_sent
+                        && matches!(
+                            ev_type.as_deref(),
+                            Some("response.completed" | "response.done" | "response.incomplete")
+                        )
+                    {
+                        pool.park_idle(socket_key, socket).await;
+                    } else {
+                        socket.client.send_close().await;
+                    }
+                    return;
+                }
+                if sent.is_err() {
+                    break;
                 }
             }
 
@@ -1895,9 +1883,13 @@ mod tests {
     }
 
     async fn write_server_ws_text(stream: &mut TcpStream, text: &str) {
+        write_server_ws_data(stream, OP_TEXT, text).await;
+    }
+
+    async fn write_server_ws_data(stream: &mut TcpStream, opcode: u8, text: &str) {
         let b = text.as_bytes();
         let mut frame = Vec::with_capacity(10 + b.len());
-        frame.push(0x80 | OP_TEXT);
+        frame.push(0x80 | opcode);
         if b.len() <= 125 {
             frame.push(b.len() as u8);
         } else if b.len() <= u16::MAX as usize {
@@ -1956,8 +1948,9 @@ mod tests {
                     &format!(r#"{{"type":"response.output_text.delta","delta":"turn-{turn}"}}"#),
                 )
                 .await;
-                write_server_ws_text(
+                write_server_ws_data(
                     &mut sock,
+                    if turn == 1 { OP_BINARY } else { OP_TEXT },
                     &format!(
                         r#"{{"type":"response.completed","response":{{"id":"resp-{turn}","status":"completed"}}}}"#
                     ),
@@ -1994,6 +1987,7 @@ mod tests {
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
         assert_eq!(r1.headers["x-request-id"], "upgrade-1");
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
+        assert!(String::from_utf8_lossy(&b1).contains("event: response.completed\n"));
 
         // Yield briefly so reader task parks the socket back into idle pool.
         tokio::time::sleep(Duration::from_millis(30)).await;

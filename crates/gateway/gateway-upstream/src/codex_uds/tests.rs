@@ -1586,10 +1586,30 @@ fn video_ownership() -> CodexFileOwnership {
         env_generation: 2,
         binding_generation: None,
         video: Some(CodexVideoFile {
+            kind: CodexMediaKind::Video,
             model: "gpt-5.4".into(),
             download_hash: Some("00ff".into()),
         }),
+        sound_task: None,
     }
+}
+
+#[test]
+fn file_records_without_a_kind_are_videos() {
+    let mut old = serde_json::to_value(video_ownership()).unwrap();
+    old["video"].as_object_mut().unwrap().remove("kind");
+    assert!(old.get("sound_task").is_none());
+    let read: CodexFileOwnership = serde_json::from_value(old).unwrap();
+    assert_eq!(read, video_ownership());
+
+    let mut sound = video_ownership();
+    sound.video.as_mut().unwrap().kind = CodexMediaKind::Sound;
+    sound.sound_task = Some(CodexSoundTask { charged: true });
+    let raw = serde_json::to_string(&sound).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CodexFileOwnership>(&raw).unwrap(),
+        sound
+    );
 }
 
 #[tokio::test]
@@ -1655,6 +1675,7 @@ async fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq
         env_generation: 2,
         binding_generation: Some(7),
         video: None,
+        sound_task: None,
     };
     file_reg
         .record("sediment://file_1", own_a.clone())
@@ -2292,6 +2313,7 @@ async fn codex_uds_files_never_reach_kernels_without_login_bindings() {
                 account_id: Some("W1".into()),
                 binding_generation,
                 video: None,
+                sound_task: None,
                 ..video_ownership()
             };
             let mut envelope = sample_codex_envelope();
@@ -2428,6 +2450,7 @@ async fn codex_uds_files_stay_local_when_the_slot_moves_to_another_node_mid_requ
         account_id: Some("W1".into()),
         binding_generation: Some(7),
         video: None,
+        sound_task: None,
         ..video_ownership()
     };
     let timeout = Duration::from_secs(2);
@@ -2594,4 +2617,27 @@ async fn shared_takeover_reconnects_before_sending_and_respects_the_dial_budget(
     let err = timed.checkout_or_dial(&sock).await.err().unwrap();
     assert!(err.to_string().contains("timed out"), "{err}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn responses_negotiate_error_trailers_and_every_code_is_a_failure() {
+    let headers = responses_headers();
+    assert_eq!(headers[TE], "trailers");
+    assert_eq!(headers["x-kin-stream-error"], "v1");
+    assert_eq!(headers[CONTENT_TYPE], "application/json");
+
+    let kind = |code: &'static str| {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-tap-turn-timing", HeaderValue::from_static("{}"));
+        trailers.insert("x-kin-stream-error", HeaderValue::from_static(code));
+        kernel_stream_error(&trailers).map(|err| err.kind)
+    };
+    for code in ["ws_read_idle_timeout", "http_read_idle_timeout"] {
+        assert_eq!(kind(code), Some(UpstreamTransportKind::IdleTimeout));
+    }
+    for code in ["ws_close", "ws_reset", "http_body_error", "added_later"] {
+        assert_eq!(kind(code), Some(UpstreamTransportKind::StreamReset));
+    }
+    assert_eq!(kind(""), None);
+    assert!(kernel_stream_error(&HeaderMap::new()).is_none());
 }

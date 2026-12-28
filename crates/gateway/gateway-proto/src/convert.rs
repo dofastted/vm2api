@@ -255,6 +255,7 @@ impl ParsedInbound {
         Ok(arc)
     }
 
+    #[cfg(test)]
     /// Owned normalized request for callers that mutate it (e.g. `previous_response_id` expansion,
     /// image materialization): clones the cached [`Self::normalized`] result when present, otherwise
     /// parses fresh without populating the cache (no parse + clone on the single-consumer path).

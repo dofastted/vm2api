@@ -50,6 +50,10 @@ const SKYDIVE_DEFAULT_MODEL: &str = "gpt-realtime";
 /// Plan A supplier settlement rate: $3.00 official-equivalent USD/min on `vm2api` Codex slots,
 /// which accrues `3.00 * ¥0.12/$1 = ¥0.36/min` (~$0.05/min) to the supplier in `afo-claudify`.
 const DEFAULT_SKYDIVE_SUPPLIER_USD_PER_MIN: f64 = 3.0;
+/// Pure audio Realtime Calls (`protocol = "openai.realtime"`) supplier settlement rate:
+/// $1.00 official-equivalent USD/min on `vm2api` Codex slots, which accrues
+/// `1.00 * ¥0.12/$1 = ¥0.12/min` (~$0.0179/min) to the supplier in `afo-claudify`.
+const DEFAULT_REALTIME_SUPPLIER_USD_PER_MIN: f64 = 1.0;
 const DEFAULT_SKYDIVE_INITIAL_BILLED_SEC: u64 = 180;
 const MIN_SKYDIVE_BILLED_SEC: u64 = 1;
 const MAX_SKYDIVE_BILLED_SEC: u64 = 1800;
@@ -81,6 +85,21 @@ fn effective_skydive_supplier_usd_per_min() -> f64 {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
         .unwrap_or(DEFAULT_SKYDIVE_SUPPLIER_USD_PER_MIN)
+}
+
+fn effective_realtime_supplier_usd_per_min() -> f64 {
+    std::env::var("KIN_REALTIME_SUPPLIER_USD_PER_MIN")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0)
+        .unwrap_or(DEFAULT_REALTIME_SUPPLIER_USD_PER_MIN)
+}
+
+pub(crate) fn supplier_usd_per_min_for_protocol(protocol: &str) -> f64 {
+    match protocol.trim() {
+        "openai.realtime" => effective_realtime_supplier_usd_per_min(),
+        _ => effective_skydive_supplier_usd_per_min(),
+    }
 }
 
 fn effective_skydive_initial_billed_sec() -> u64 {
@@ -226,7 +245,7 @@ async fn record_skydive_supplier_usage(
     billed_seconds: u64,
     session_id: Option<String>,
 ) -> f64 {
-    let usd_per_min = effective_skydive_supplier_usd_per_min();
+    let usd_per_min = supplier_usd_per_min_for_protocol(protocol);
     let equiv_usd = compute_skydive_supplier_usd(billed_seconds, usd_per_min);
     let rate_mult = if api_key.rate_multiplier.is_finite() && api_key.rate_multiplier > 0.0 {
         api_key.rate_multiplier
@@ -545,6 +564,7 @@ async fn handle_codex_skydive_inner(
         true,
         action_deadline,
         format!("Codex skydive pre-commit deadline ({deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -1209,6 +1229,10 @@ mod tests {
         assert_eq!(compute_skydive_supplier_usd(180, 3.0), 9.0);
         assert_eq!(compute_skydive_supplier_usd(15, 3.0), 0.75);
         assert_eq!(compute_skydive_supplier_usd(0, 3.0), 0.0);
+        assert_eq!(supplier_usd_per_min_for_protocol("openai.skydive"), 3.0);
+        assert_eq!(supplier_usd_per_min_for_protocol("openai.realtime"), 1.0);
+        assert_eq!(compute_skydive_supplier_usd(60, 1.0), 1.0);
+        assert_eq!(compute_skydive_supplier_usd(10, 1.0), 0.166667);
 
         let mut hdrs = HeaderMap::new();
         assert_eq!(resolve_skydive_billed_seconds(&hdrs, 180), 180);

@@ -451,6 +451,18 @@ impl ControlPlaneRuntime {
             cat_settings,
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
+        let gemini_policy = Arc::clone(&policy_store.gemini);
+        let _ = wired
+            .dataplane
+            .failover
+            .gemini_model_disabled
+            .set(Arc::new(move |model| {
+                vm2_catalog::gemini_policy::catalog::gemini_model_switch(
+                    &gemini_policy.load(),
+                    model,
+                    None,
+                ) == Some(false)
+            }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
@@ -626,6 +638,7 @@ impl ControlPlaneRuntime {
                 data_dir: cfg.data_dir.clone(),
                 store: &vm2_store,
                 lifecycle_flusher: lifecycle_flusher.clone(),
+                costs: Arc::clone(&wired.store.observability),
                 sched: Arc::clone(&engine),
                 role: Arc::clone(&role),
                 on_resync: Arc::clone(&on_resync),
@@ -941,6 +954,7 @@ impl ControlPlaneRuntime {
             supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
+        CodexCooldownRevalidator::attach(&cp_routes_state);
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
         {
@@ -996,6 +1010,10 @@ impl ControlPlaneRuntime {
             Arc::clone(&notify_backend),
             Arc::clone(&on_resync),
             public_base_url.clone(),
+            {
+                let runtime = Arc::clone(&wired.store.runtime_view);
+                Arc::new(move || runtime.routing().raw.clone())
+            },
         );
         remediation_rt.attach_vm_planes(
             Arc::clone(&slot_plane),
@@ -1055,7 +1073,6 @@ impl ControlPlaneRuntime {
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
-            http_client: http_direct.clone(),
             pg_notify_active,
             remediation_recovery: Some(Arc::clone(&remediation_rt)
                 as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>),
@@ -1506,7 +1523,13 @@ impl ControlPlaneRuntime {
 
         let boot_store = self.vm2_store.clone();
         let boot_state = self.panel_state.clone();
+        let boot_slots = Arc::clone(&self.slots);
         handles.push(tokio::spawn(async move {
+            // Before the owner backfill, which goes by the slot's current owner.
+            boot_slots
+                .owner_changes
+                .reconcile(&boot_slots.records())
+                .await;
             crate::cp_wire::panelwb::boot(&boot_store, &boot_state).await;
         }));
 
@@ -1651,7 +1674,7 @@ impl ControlPlaneRuntime {
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
         self.cluster.demote(false).await;
-        let _ = self.quota_flusher.flush().await;
+        crate::cp_wire::jobs::flush_quota_on_demote(&self.quota_flusher).await;
         let _ = crate::cp_wire::slots::flush_lifecycles(
             &self.slots.tracker,
             &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),

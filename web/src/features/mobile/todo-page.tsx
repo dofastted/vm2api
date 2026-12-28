@@ -221,8 +221,8 @@ export function TodoPage() {
             {todo.length
               ? `${todo.length} 台要你处理`
               : slots.length
-                ? '没有要处理的机器'
-                : '还没有机器'}
+                ? '没有要处理的虚拟机'
+                : '还没有虚拟机'}
           </h1>
           <p>
             {[

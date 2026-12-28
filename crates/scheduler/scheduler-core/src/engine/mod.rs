@@ -52,7 +52,7 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
@@ -89,6 +89,8 @@ struct WaitablePoolPlan {
 /// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
 #[derive(Default)]
 struct SelectionProbeBudget {
+    credit_check: Option<watch::Receiver<bool>>,
+    allow_credit_check: bool,
     probed: SmallVec<[NodeKey; 8]>,
     blocked: SmallVec<[NodeKey; 8]>,
     /// The part of `blocked` where only the shared board has no unit left.
@@ -242,8 +244,8 @@ pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
     /// Percentage (`0..=90`) of healthy pool concurrency reserved against
-    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` reserves
-    /// 30% for `3384` against `3428` spikes). `0` disables the reservation.
+    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` keeps
+    /// 30% free for them). `0` disables the reservation.
     pub reserved_headroom_pct: u8,
     /// API key IDs that yield new requests once free healthy capacity falls to
     /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
@@ -306,7 +308,15 @@ struct SessionLink {
     publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
 }
 
+/// Start or join the gateway's read-only quota query. Dropping the receiver never cancels it.
+pub type CodexCreditRecheck =
+    dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
+
+pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
+
 pub struct SchedulerEngine {
+    pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
+    pub codex_reimport_refresh: std::sync::OnceLock<Box<CodexReimportRefresh>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
@@ -383,6 +393,8 @@ impl SchedulerEngine {
             Arc::clone(&clock),
         ));
         Self {
+            codex_credit_recheck: Default::default(),
+            codex_reimport_refresh: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),

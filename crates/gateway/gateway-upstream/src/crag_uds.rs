@@ -610,6 +610,7 @@ pub struct CragDispatchRequest {
 }
 
 impl CragDispatchRequest {
+    #[cfg(test)]
     pub fn build_envelope_bytes(&self) -> Result<Bytes, GatewayError> {
         self.build_envelope_bytes_with_prompt_spec(None, None)
     }
@@ -1095,6 +1096,7 @@ impl CragUdsClient {
         &self.config
     }
 
+    #[cfg(test)]
     pub fn pooled_idle_connections(&self, socket_path: &Path) -> usize {
         self.pool.get(socket_path).map(|q| q.len()).unwrap_or(0)
     }
@@ -1313,6 +1315,7 @@ impl CragUdsClient {
         entry.pop_front()
     }
 
+    #[cfg(test)]
     /// Dispatch a streaming or non-streaming Anthropic Messages request to `kin-kernel` over UDS.
     ///
     /// Strictly enforces `CragLicenseVerifier::check_slot` BEFORE touching the socket (fail-closed).
@@ -1563,6 +1566,7 @@ impl CragUdsClient {
         Ok(status)
     }
 
+    #[cfg(test)]
     /// Hot-reload CRAG's active protocol spec over the slot's UDS socket
     /// (`POST /internal/v1/spec/reload` with `x-kin-internal-token` / `x-internal-token`).
     pub async fn reload_spec(

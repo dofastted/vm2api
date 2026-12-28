@@ -30,6 +30,11 @@ impl Drop for SharedDepth {
     }
 }
 
+fn should_wait_for_credit_check(req: &AcquireRequest, explain: &DecisionExplain) -> bool {
+    // Image-only grants cannot be replanned across a topology sync caused by the read.
+    !req.no_queue && req.api_key_scope.image_model_ids.is_none() && !explain.admitted_before_rank
+}
+
 impl SchedulerEngine {
     fn prioritize_session_account(
         &self,
@@ -456,7 +461,7 @@ impl SchedulerEngine {
                     timeout_ms
                 };
                 let first_wait_ms = self
-                    .claude_spill_wait_ms(&snap, start_pool, &gate_key, &req)
+                    .early_spill_wait_ms(&snap, start_pool, &gate_key, &req)
                     .filter(|wait| {
                         wait.saturating_add(start_pool.slot_switch_enqueue_buffer_ms.max(1))
                             < normal_wait_ms
@@ -578,6 +583,7 @@ impl SchedulerEngine {
             };
             let mut overflow_req = req.clone();
             overflow_req.no_queue |= early_spill;
+            overflow_req.self_contained_responses &= early_spill;
             if !overflow_req.exclude_nodes.contains(&holder_node) {
                 overflow_req.exclude_nodes.push(holder_node.clone());
             }
@@ -958,7 +964,15 @@ impl SchedulerEngine {
         })
     }
 
-    fn claude_spill_wait_ms(
+    fn healthy_codex_stand_in(candidate: &AdmittedCandidate<'_>) -> bool {
+        candidate.node_type == NodeType::CodexVm
+            && !candidate.is_probe_one
+            && !candidate.is_ban_probe
+            && candidate.restricted_band == 0
+            && candidate.metrics.has_free_seat()
+    }
+
+    fn early_spill_wait_ms(
         &self,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
@@ -967,9 +981,16 @@ impl SchedulerEngine {
     ) -> Option<u64> {
         const FIRST_SPILL_MS: u64 = 3_000;
         const REUSE_STAND_IN_MS: u64 = 1;
-        if req.model_family != ModelFamily::Claude
+        let codex = req.model_family == ModelFamily::Openai
+            && req.self_contained_responses
+            && !req.has_trailing_tool_results
+            && req.codex_response_node.is_none()
+            && req.pin_node_key.is_none()
+            && pool.session_overflow_policy != SessionOverflowPolicy::Strict;
+        let claude = req.model_family == ModelFamily::Claude
+            && pool.session_overflow_policy == SessionOverflowPolicy::SpillImmediately;
+        if !(codex || claude)
             || req.is_tool_continuation
-            || pool.session_overflow_policy != SessionOverflowPolicy::SpillImmediately
             || self.session_gates.peek(gate_key) != (true, 0)
         {
             return None;
@@ -977,6 +998,9 @@ impl SchedulerEngine {
         let (_, _, holder, true, _, _) = self.find_session_gate_holder(gate_key)? else {
             return None;
         };
+        if codex && snap.get_node(&holder)?.node_type != NodeType::CodexVm {
+            return None;
+        }
         let now = self.now_ms();
         let stick = affinity::get_live_session_stick(&self.session_sticks, gate_key, now)
             .filter(|stick| pool.session_sticky_enabled && stick.pinned_node == holder);
@@ -995,6 +1019,16 @@ impl SchedulerEngine {
             false,
             Some(&self.account_caps),
         );
+        if codex {
+            // Same-session FIFO, not Scenario C (other sessions occupying a sticky node).
+            // WaitThenSpill always grants the full grace period, even on a reused stand-in.
+            return admitted
+                .iter()
+                .any(|candidate| {
+                    candidate.node_key != holder && Self::healthy_codex_stand_in(candidate)
+                })
+                .then_some(FIRST_SPILL_MS);
+        }
         let stand_in = stick.and_then(|entry| entry.stand_in_node);
         admitted
             .iter()
@@ -1328,11 +1362,13 @@ impl SchedulerEngine {
         let mut refreshed = false;
         let mut spill_waited = false;
         let mut carried = None;
+        let mut allow_credit_check = !dry_run && !req.is_ephemeral_probe;
         loop {
             if let Some(w) = waiter.as_mut() {
                 turns.append(&mut w.take_turns());
             }
             let mut probes = SelectionProbeBudget {
+                allow_credit_check,
                 carried: carried.take(),
                 spill_waited,
                 queue_on_snapshot_change: spill_waited && refreshed,
@@ -1375,6 +1411,23 @@ impl SchedulerEngine {
                 }
                 _ => round.await,
             };
+            if let Some(mut check) = probes.credit_check.take() {
+                allow_credit_check = false;
+                if let Err(ScheduleError::PoolExhausted { explain, .. }) = &result
+                    && should_wait_for_credit_check(req, explain)
+                {
+                    let budget = queue_deadline.or(req_deadline);
+                    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+                    let deadline = budget.map_or(end, |d| d.min(end));
+                    // Even a negative, closed or timed-out read must restore the recovery
+                    // queue skipped on the first pass. Admission checks the live balance.
+                    let _ = tokio::time::timeout_at(deadline, check.changed()).await;
+                    if budget.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return result;
+                    }
+                    continue;
+                }
+            }
             if probes.deferred_seats > 0 {
                 tracing::debug!(target: "gateway_execution::deferred_seats",
                     request_id = %req.request_id, count = probes.deferred_seats);
@@ -1746,7 +1799,7 @@ impl SchedulerEngine {
                 0
             };
             let (mut admitted, excluded, pool_earliest_until) =
-                admission::filter_members_detailed_with_recovery_window(
+                admission::filter_members_for_selection(
                     snap,
                     cur_pool,
                     req,
@@ -1760,7 +1813,23 @@ impl SchedulerEngine {
                     eff_recovery_wait_ms,
                     true,
                     Some(&self.account_caps),
+                    |node| {
+                        if probe_budget.allow_credit_check
+                            && probe_budget.credit_check.is_none()
+                            && let Some(check) = self.codex_credit_recheck.get()
+                            && let Some(grant) = snap.codex_grant(&node.node_key)
+                        {
+                            probe_budget.credit_check = check(&node.node_id, grant);
+                        }
+                    },
                 );
+            // Recheck after the FIFO grace period and switch buffer. Losing a free seat
+            // must resume FIFO, not select a degraded account or a fallback pool early.
+            if session_gate_overflow_node.is_some() && req.self_contained_responses {
+                admitted.retain(|candidate| {
+                    cur_pool.id == start_pool.id && Self::healthy_codex_stand_in(candidate)
+                });
+            }
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
             if !req.is_ephemeral_probe && !admitted.is_empty() {
@@ -3047,7 +3116,11 @@ impl SchedulerEngine {
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             let mut image_limited = self.daily_image_limit_exhausted(snap, &scanned_pools, req);
-            if !waitable_pools.is_empty() && !image_limited {
+            // Return to the caller to join the credit check before the recovery queue
+            // spends the request budget waiting for a distant plan reset.
+            let checking_credits =
+                probe_budget.credit_check.is_some() && should_wait_for_credit_check(req, &explain);
+            if !waitable_pools.is_empty() && !image_limited && !checking_credits {
                 let queue_started = Instant::now();
                 let (queue_kind, won) = self
                     .wait_joint_pool_queues(
@@ -3392,7 +3465,7 @@ mod headroom_tests {
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
         req.is_tool_continuation = false;
 
-        // Non-yielding primary key can use the reserved 30%.
+        // A non-yielding key can use the reserved 30%.
         req.api_key_scope.api_key_id = CompactString::const_new("key_primary");
         assert!(!engine.reserved_headroom_blocks_request(&req, &free_3, false));
     }

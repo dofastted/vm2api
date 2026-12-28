@@ -16,7 +16,9 @@
 
 use super::{P10Deps, deps};
 use crate::handlers::RequestMeta;
-use crate::handlers::slots::billing::{apply_lifetime_usage, index_lifetime_accounts};
+use crate::handlers::slots::billing::{
+    apply_lifetime_usage, index_lifetime_accounts, scoped_billing_uuid,
+};
 use crate::response::ok;
 use crate::routes::spec::Method;
 use crate::state::PanelState;
@@ -421,17 +423,28 @@ pub fn attach_billing_meta(billing: Option<&Value>, accounts: &[Value]) -> Value
 
 /// `liveAccounts(accounts, vms)`.
 fn live_accounts(accounts: &[Value], vms: &[Value]) -> Vec<Value> {
-    let ids: std::collections::HashSet<String> = vms
+    let index = crate::handlers::slots::view::AccountIndex::new(accounts);
+    let slots: std::collections::HashMap<_, _> = vms
         .iter()
-        .filter_map(|v| v.get("id").map(to_js_string))
+        .filter_map(|v| Some((to_js_string(v.get("id")?), v)))
         .collect();
     accounts
         .iter()
-        .filter(|a| match a.get("vm_id").filter(|v| truthy(v)) {
-            None => true,
-            Some(v) => ids.contains(&to_js_string(v)),
+        .filter_map(|a| {
+            let Some(id) = a.get("vm_id").filter(|v| truthy(v)) else {
+                return Some(a.clone());
+            };
+            let vm = slots.get(&to_js_string(id))?;
+            let Some(uuid) = scoped_billing_uuid(vm) else {
+                return Some(a.clone());
+            };
+            if index.find(accounts, vm)?.get("account_id") != a.get("account_id") {
+                return None;
+            }
+            let mut row = a.clone();
+            row["account_uuid"] = uuid.clone();
+            Some(row)
         })
-        .cloned()
         .collect()
 }
 
@@ -498,6 +511,9 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
                 None => json!({}),
             },
         };
+        if scoped_billing_uuid(&vm).is_some() {
+            continue;
+        }
         let q = d.accounts.quota_view(acc, false);
         seen.insert(key_of(acc.get("account_id"), acc.get("vm_id")));
         out.push(window(
@@ -520,8 +536,8 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
         }
         let acc = super::pools::find_account_in(snap, vm);
         let q = acc.map_or(json!({}), |a| d.accounts.quota_view(a, false));
-        let aid = acc
-            .and_then(|a| a.get("account_id"))
+        let aid = scoped_billing_uuid(vm)
+            .or_else(|| acc.and_then(|a| a.get("account_id")))
             .filter(|v| truthy(v))
             .or(vm_acct)
             .or_else(|| vm.get("id"))

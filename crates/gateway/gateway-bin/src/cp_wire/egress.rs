@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use vm2_core::EnvMap;
 use vm2_slot::docker_engine::{Engine, UnixConnector};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::from_serde;
 
 /// `resolveEgressBin({ projectRoot, cluster })` (egress.mjs:91): explicit env first, then the
@@ -81,11 +82,13 @@ pub struct EgressHost {
 }
 
 /// Reads the pool's `proxy_pool_config`.
-pub type PoolConfigFn = Arc<
-    dyn Fn() -> vm2_hostports::BoxFut<'static, Option<vm2_slot::jscompat_local::json::JsObject>>
-        + Send
-        + Sync,
->;
+pub type PoolConfigFn =
+    Arc<dyn Fn() -> vm2_hostports::BoxFut<'static, Option<JsObject>> + Send + Sync>;
+
+/// `proxy_pool_config.ipv6_enabled`; a config that cannot be read counts as off.
+pub fn ipv6_enabled(pool_config: Option<&JsObject>) -> bool {
+    pool_config.and_then(|c| c.get("ipv6_enabled")) == Some(&JsValue::Bool(true))
+}
 
 impl EgressHost {
     /// Check-only (no executor).
@@ -97,26 +100,33 @@ impl EgressHost {
         }
     }
 
+    /// The pool's config as it is now (`None` = cannot be read). One start or reload reads it once
+    /// and hands it to every step, so the steps agree when the settings change meanwhile.
+    pub async fn pool_config(&self) -> Option<JsObject> {
+        match &self.pool_config {
+            Some(f) => f().await,
+            None => None,
+        }
+    }
+
     /// The start path (`startVmRuntimeAdmitted` :2026, BOOT-A11 closed): `{ ok: true, network }`
     /// once the slot's bound exit is up on its network; otherwise Node's refusal
     /// (`ipv6_disabled` / `egress network missing; refusing host fallback` / the executor's
     /// error). Without an executor: [`Self::check_for_vm`].
-    pub async fn ensure_for_vm(&self, vm: &Value) -> Value {
+    pub async fn ensure_for_vm(&self, vm: &Value, pool_config: Option<&JsObject>) -> Value {
         if let Some(exec) = &self.exec {
-            let cfg = match &self.pool_config {
-                Some(f) => f().await,
-                None => None,
-            };
-            return exec.ensure_for_vm(vm, cfg.as_ref()).await;
+            return exec.ensure_for_vm(vm, pool_config).await;
         }
-        self.check_for_vm(vm).await
+        self.check_for_vm(vm, pool_config).await
     }
 
     /// Check only: the exit is usable and its network exists (never builds anything). The
     /// reload path uses this — Node's `reloadSlotWorker` never runs the exit executor.
-    pub async fn check_for_vm(&self, vm: &Value) -> Value {
+    pub async fn check_for_vm(&self, vm: &Value, pool_config: Option<&JsObject>) -> Value {
         let js = from_serde(vm);
-        if let Some(reason) = vm2_slot::socks::proxy_blocked_reason(js.get("proxy"), false) {
+        let reason =
+            vm2_slot::socks::proxy_blocked_reason(js.get("proxy"), ipv6_enabled(pool_config));
+        if let Some(reason) = reason {
             return json!({ "ok": false, "status": 409, "code": "proxy_unavailable", "error": reason });
         }
         let network = vm2_slot::naming::slot_network_for_vm(&js);

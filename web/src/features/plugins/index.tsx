@@ -53,6 +53,7 @@ import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { DegradedProxyPool } from './degraded-proxy-pool'
 import { DubiasFingerprintPanel } from './dubias-panel'
 import { PelicanBicyclePanel } from './pelican-panel'
 import { ProbeAudioPanel } from './probe-audio'
@@ -192,6 +193,23 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     },
   })
 
+  const scheduledProbeMutation = useMutation({
+    mutationFn: (scheduled_probe_enabled: boolean) =>
+      updatePlugin(plugin.id, { config: { scheduled_probe_enabled } }),
+    onSuccess: (updated) => {
+      qc.setQueryData(['panel', 'plugins', plugin.id, 50], updated)
+      invalidateAll()
+      toast.success(
+        (updated.config.scheduled_probe_enabled ?? true)
+          ? '定时检测已开启'
+          : '定时检测已关闭（被动检测和手动测试仍可用）'
+      )
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || '切换定时检测状态失败')
+    },
+  })
+
   const runMutation = useMutation({
     mutationFn: (vmId?: string) => runPlugin(plugin.id, vmId),
     onMutate: (vmId) => {
@@ -311,6 +329,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   }
 
   const isBusy = plugin.running || runMutation.isPending
+  const scheduledProbeEnabled = plugin.config.scheduled_probe_enabled ?? true
   const threshold = plugin.config.degraded_threshold
   const groupCounts = countSlotGroups(plugin.slots)
   const visibleSlots = filterSlots(plugin.slots, slotFilter)
@@ -400,41 +419,67 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   定时检测间隔
                 </h3>
                 <p className='text-xs text-muted-foreground'>
-                  定时和批量检测只测降级、受限和未探测的账号；正常账号请单独测试。
+                  {scheduledProbeEnabled
+                    ? '定时和批量检测只测降级、受限和未探测的账号；正常账号请单独测试。'
+                    : '已关闭定时探测，仅保留实时被动流量检测和手动测试；重新开启后按下方间隔继续运行。'}
                 </p>
               </div>
-              <dl className='flex flex-wrap gap-x-4 gap-y-1 text-xs'>
-                <div className='flex items-center gap-1'>
-                  <dt className='text-muted-foreground'>下次定时</dt>
-                  <dd
-                    className='font-medium tabular-nums'
-                    data-slot='next-scheduled-run'
-                    title={nextRunAt ? fmtExpiresAt(nextRunAt) : undefined}
+              <div className='flex flex-wrap items-center gap-x-4 gap-y-2'>
+                <dl className='flex flex-wrap gap-x-4 gap-y-1 text-xs'>
+                  <div className='flex items-center gap-1'>
+                    <dt className='text-muted-foreground'>下次定时</dt>
+                    <dd
+                      className='font-medium tabular-nums'
+                      data-slot='next-scheduled-run'
+                      title={
+                        scheduledProbeEnabled && nextRunAt
+                          ? fmtExpiresAt(nextRunAt)
+                          : undefined
+                      }
+                    >
+                      {!plugin.enabled
+                        ? '已停用'
+                        : !scheduledProbeEnabled
+                          ? '已关闭'
+                          : nextRunAt
+                            ? fmtIn(nextRunAt, now)
+                            : '—'}
+                    </dd>
+                  </div>
+                  <div className='flex items-center gap-1'>
+                    <dt className='text-muted-foreground'>本轮将检测</dt>
+                    <dd
+                      className='font-medium tabular-nums'
+                      data-slot='scheduled-target-count'
+                    >
+                      {targetCount} 个
+                    </dd>
+                  </div>
+                </dl>
+                <div className='flex items-center gap-2 rounded-md border bg-background px-2.5 py-1'>
+                  <Label
+                    htmlFor='scheduled-probe-switch'
+                    className='cursor-pointer text-xs text-muted-foreground'
                   >
-                    {!plugin.enabled
-                      ? '已停用'
-                      : nextRunAt
-                        ? fmtIn(nextRunAt, now)
-                        : '—'}
-                  </dd>
+                    {scheduledProbeEnabled ? '定时检测已开' : '定时检测已关'}
+                  </Label>
+                  <Switch
+                    id='scheduled-probe-switch'
+                    checked={scheduledProbeEnabled}
+                    disabled={scheduledProbeMutation.isPending}
+                    onCheckedChange={(checked) =>
+                      scheduledProbeMutation.mutate(checked)
+                    }
+                  />
                 </div>
-                <div className='flex items-center gap-1'>
-                  <dt className='text-muted-foreground'>本轮将检测</dt>
-                  <dd
-                    className='font-medium tabular-nums'
-                    data-slot='scheduled-target-count'
-                  >
-                    {targetCount} 个
-                  </dd>
-                </div>
-              </dl>
+              </div>
             </div>
             <div className='flex flex-wrap items-center gap-2'>
               <Segmented<IntervalChoice>
                 label='定时检测间隔'
                 value={selectedChoice}
                 onChange={handleIntervalChoice}
-                disabled={intervalMutation.isPending}
+                disabled={!scheduledProbeEnabled || intervalMutation.isPending}
                 itemClassName='h-11 xl:h-7'
                 options={[
                   ...INTERVAL_PRESETS.map((p) => ({
@@ -468,6 +513,9 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       max={MAX_INTERVAL_SEC}
                       className='h-8 w-36'
                       value={draft.interval_sec}
+                      disabled={
+                        !scheduledProbeEnabled || intervalMutation.isPending
+                      }
                       aria-invalid={customErr ? true : undefined}
                       aria-describedby='cfg-interval-hint'
                       onChange={(e) =>
@@ -494,6 +542,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     className='mt-5'
                     onClick={handleSaveCustomInterval}
                     disabled={
+                      !scheduledProbeEnabled ||
                       !!customErr ||
                       Number(draft.interval_sec) === plugin.config.interval_sec
                     }
@@ -699,7 +748,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <CardHeader>
               <CardTitle className='text-sm'>检测与处置参数</CardTitle>
               <CardDescription>
-                定时间隔在上方「定时检测间隔」直接切换即生效；这里的参数点「保存配置」后生效。
+                定时开关和间隔在上方「定时检测间隔」直接切换即生效；这里的参数点「保存配置」后生效。
               </CardDescription>
             </CardHeader>
             <CardContent className='space-y-5'>
@@ -953,6 +1002,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     />
                   </div>
                 </div>
+                <DegradedProxyPool />
               </fieldset>
 
               <div className='flex flex-wrap items-center gap-2 pt-2'>

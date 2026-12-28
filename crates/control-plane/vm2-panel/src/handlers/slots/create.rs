@@ -23,7 +23,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::create::{Caller, CreateSpec, RecordFactory};
@@ -34,8 +33,8 @@ pub trait SlotCreateRuntime: Send + Sync {
     /// The record factory for this request (vm2-slot `BodyFactory` over the vm2d `CreateEnv`, with
     /// the routing config and the AFO defaults resolved).
     async fn factory(&self, body: &JsObject, caller: Caller) -> Box<dyn RecordFactory + '_>;
-    /// Ids a new slot must not take: account rows of deleted slots (`accountQuota.snapshot()`).
-    fn historic_ids(&self) -> Vec<String>;
+    /// Ids a new slot must not take: account rows, slot identities, and Codex history of deleted slots.
+    async fn historic_ids(&self) -> Vec<String>;
     async fn codex_id_in_use(&self, id: &str) -> Result<bool, String>;
     /// `panelUsers.getById(id).vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
@@ -148,7 +147,7 @@ pub async fn create(
             .get("id")
             .filter(|v| truthy(Some(v)))
             .map(|v| super::js::string(Some(v))),
-        historic_ids: rt.historic_ids(),
+        historic_ids: rt.historic_ids().await,
         ..CreateSpec::default()
     };
     if let Some(raw) = &spec.requested_id
@@ -257,6 +256,3 @@ pub async fn create(
     }
     json(StatusCode::OK, &json!({ "ok": true, "data": data }))
 }
-
-/// Keep the shared pointer type nameable by vm2d.
-pub type CreateRuntimeHandle = Arc<dyn SlotCreateRuntime>;

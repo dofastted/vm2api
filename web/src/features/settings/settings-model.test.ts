@@ -116,6 +116,8 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     inference.prewarm_enabled inference.mode_b_builder_profile
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules
+    anthropic.third_party_system_prompt_scrub
+    anthropic.max_context_tokens
     anthropic.thinking_signature_pool.enabled
     anthropic.thinking_signature_pool.signatures
     anthropic.thinking_signature_pool.account_ids
@@ -772,24 +774,26 @@ describe('settings input', () => {
     expect(serverValue(unloaded, 'anthropic', onSwitch)).toBeUndefined()
     expect(closedParent(unloaded, {}, 'anthropic', repair)).toBeNull()
 
-    // routing.json 缺省时对齐后端默认值：入站不剥离(true)、切槽剥离(false)。
+    // routing.json 缺省时对齐后端默认值：入站剥离(false)、切槽剥离(false)。
+    const lockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
     const omitted = docsOf({ compatibility: {} })
-    expect(serverValue(omitted, 'anthropic', inbound)).toBe(true)
+    expect(serverValue(omitted, 'anthropic', inbound)).toBe(false)
     expect(serverValue(omitted, 'anthropic', onSwitch)).toBe(false)
-    expect(displayValue(inboundRow, true)).toBe('不剥离')
+    expect(displayValue(inboundRow, false)).toBe('剥离')
     expect(displayValue(switchRow, false)).toBe('剥离')
-    expect(closedParent(omitted, {}, 'anthropic', repair)).toBeNull()
+    expect(closedParent(omitted, {}, 'anthropic', repair)?.hint).toBe(lockHint)
     // 改回缺省值不算改动；改到另一侧只提交该字段的布尔值。
     expect(
-      withChange({}, omitted, 'anthropic', inbound, true).anthropic
+      withChange({}, omitted, 'anthropic', inbound, false).anthropic
     ).toEqual({})
     expect(
       buildRequests(
         omitted,
-        edit(omitted, 'anthropic', { [inbound]: false }),
+        edit(omitted, 'anthropic', { [inbound]: true }),
         'anthropic'
       ).routing
-    ).toEqual({ compatibility: { preserve_thinking_signatures: false } })
+    ).toEqual({ compatibility: { preserve_thinking_signatures: true } })
     expect(
       buildRequests(
         omitted,
@@ -801,8 +805,6 @@ describe('settings input', () => {
     })
 
     // 四种显式组合：仅两项都剥离且随机替换关闭时禁用签名报错自动修复；任一开启即解锁。
-    const lockHint =
-      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
     const matrix: readonly [boolean, boolean, boolean][] = [
       [true, false, false],
       [false, true, false],
@@ -1616,6 +1618,64 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
       ok: true,
       signatures: [v0, v16, v15Empty, v2O5],
       ignored: 0,
+    })
+  })
+
+  it('defaults Anthropic brand / 3P system prompt scrub OFF and validates max_context_tokens', () => {
+    const brandPath = 'anthropic.brand_sanitizer.enabled'
+    const scrubPath = 'anthropic.third_party_system_prompt_scrub'
+    const maxCtxPath = 'anthropic.max_context_tokens'
+
+    // Routing not yet loaded: never guess defaults.
+    const unloaded: ServerDocs = { routing: undefined }
+    expect(serverValue(unloaded, 'anthropic', brandPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'anthropic', scrubPath)).toBeUndefined()
+    expect(serverValue(unloaded, 'anthropic', maxCtxPath)).toBeUndefined()
+
+    // Loaded routing omitting `anthropic`: strict opt-in OFF defaults + 1,000,000 context limit.
+    const omitted = docsOf({ anthropic: {} })
+    expect(serverValue(omitted, 'anthropic', brandPath)).toBe(false)
+    expect(serverValue(omitted, 'anthropic', scrubPath)).toBe(false)
+    expect(serverValue(omitted, 'anthropic', maxCtxPath)).toBe(1_000_000)
+
+    // Standalone 3P prompt scrub toggle submits cleanly even while brand_sanitizer.enabled stays false.
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [scrubPath]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      anthropic: { third_party_system_prompt_scrub: true },
+    })
+
+    // Copy clearly scopes 3P prompt scrub to Anthropic model + Anthropic slot.
+    const scrubRow = findRow('anthropic', scrubPath)!
+    expect(scrubRow.label).toContain('Claude Code')
+    expect(scrubRow.hint).toContain('Anthropic 模型')
+    expect(scrubRow.hint).toContain('Anthropic 托管槽位')
+
+    // Local context limit accepts 0 (disable) and positive integers up to 100M, rejecting invalid inputs.
+    const maxCtxRow = findRow('anthropic', maxCtxPath) as NumRow
+    expect(parseNumber('0', maxCtxRow, maxCtxRow.scale)).toEqual({
+      ok: true,
+      value: 0,
+    })
+    expect(parseNumber('1000000', maxCtxRow, maxCtxRow.scale)).toEqual({
+      ok: true,
+      value: 1_000_000,
+    })
+    expect(parseNumber('-1', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
+    expect(parseNumber('100000001', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
+    expect(parseNumber('100.5', maxCtxRow, maxCtxRow.scale).ok).toBe(false)
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [maxCtxPath]: 0 }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      anthropic: { max_context_tokens: 0 },
     })
   })
 })

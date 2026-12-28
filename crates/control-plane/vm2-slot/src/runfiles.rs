@@ -34,7 +34,7 @@ use crate::kind::{ModeOpts, RuntimeKind, runtime_kind, slot_claude_dir};
 use crate::naming::{is_local_egress_proxy, slot_network_for_vm};
 use crate::owner::FileOwner;
 use crate::socks::{ProxyUrlError, bound_proxy_url, proxy_blocked_reason};
-use crate::util::{Clock, random_hex};
+use crate::util::Clock;
 
 pub const MAX_RESPONSE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 pub const MAX_EVENT_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -310,11 +310,6 @@ pub struct KernelConfigInput {
     pub locale: String,
     pub anthropic_base_url: String,
     pub oauth_token_url: String,
-}
-
-/// Idle seconds as Node computes them: `Math.ceil(ms / 1000)`.
-pub fn idle_seconds(idle_ms: f64) -> f64 {
-    (idle_ms / 1000.0).ceil()
 }
 
 /// `normalizeAutoCompactWindow` (rust-kernel-supervisor.mjs:105).
@@ -643,10 +638,6 @@ pub fn write_config_if_changed(
     Ok(true)
 }
 
-fn chmod_quiet(path: &str, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-}
-
 /// `mkdirSync(runDir, { recursive, mode }) + chmod + chown` (both writers).
 pub fn ensure_run_dir(
     run_dir: &str,
@@ -666,63 +657,6 @@ pub fn ensure_run_dir(
     };
     let _ = chown_opt(run_dir, ids);
     Ok(())
-}
-
-/// Read `internal.token` (trimmed) or mint `randomBytes(32).hex` (writeWorkerFiles).
-pub fn read_or_mint_token(token_path: &str) -> std::io::Result<String> {
-    let existing = fs::read_to_string(token_path)
-        .map(|s| jsjson::js_trim(&s).to_string())
-        .unwrap_or_default();
-    if !existing.is_empty() {
-        return Ok(existing);
-    }
-    random_hex(32)
-}
-
-/// Results of one `writeWorkerFiles` run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrittenRunFiles {
-    pub run_dir: String,
-    pub token: String,
-    pub worker_changed: bool,
-    pub kernel_changed: bool,
-}
-
-/// Write token + worker.json + kernel.json the way `writeWorkerFiles` does,
-/// given already-built configs (`kernel` must carry the same token).
-#[allow(clippy::too_many_arguments)]
-pub fn write_run_files(
-    run_dir: &str,
-    token: &str,
-    worker: &JsObject,
-    kernel: &JsObject,
-    owner: FileOwner,
-    privilege: Privilege,
-    clock: &dyn Clock,
-) -> std::io::Result<WrittenRunFiles> {
-    ensure_run_dir(run_dir, owner, privilege)?;
-    let token_path = crate::jscompat_local::path::join(&[run_dir, "internal.token"]);
-    let worker_path = crate::jscompat_local::path::join(&[run_dir, "worker.json"]);
-    let kernel_path = crate::jscompat_local::path::join(&[run_dir, "kernel.json"]);
-    let file_mode = privilege.file_mode();
-    replace_slot_owned_file(&token_path, &format!("{token}\n"), owner, clock)?;
-    chmod_quiet(&token_path, file_mode);
-    let worker_changed = write_config_if_changed(&worker_path, &config_text(worker), owner, clock)?;
-    chmod_quiet(&worker_path, file_mode);
-    // writeKernelConfig: same dir handling, then the token again (same bytes).
-    ensure_run_dir(run_dir, owner, privilege)?;
-    replace_slot_owned_file(&token_path, &format!("{token}\n"), owner, clock)?;
-    let kernel_changed = write_config_if_changed(&kernel_path, &config_text(kernel), owner, clock)?;
-    chmod_quiet(&kernel_path, file_mode);
-    chmod_quiet(&token_path, 0o600);
-    chmod_quiet(&worker_path, file_mode);
-    chmod_quiet(&kernel_path, file_mode);
-    Ok(WrittenRunFiles {
-        run_dir: run_dir.to_string(),
-        token: token.to_string(),
-        worker_changed,
-        kernel_changed,
-    })
 }
 
 #[cfg(test)]

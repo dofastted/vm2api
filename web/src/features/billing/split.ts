@@ -63,10 +63,12 @@ export function splitBilling(
   let claude = emptyTotals()
   let gpt = emptyTotals()
   let gemini = emptyTotals()
+  let other = emptyTotals()
   for (const item of rows) {
     if (item.kind === 'codex') gpt = addItem(gpt, item.row)
     else if (item.kind === 'gemini') gemini = addItem(gemini, item.row)
     else if (item.kind === 'claude') claude = addItem(claude, item.row)
+    else if (groupBy === 'vm') other = addItem(other, item.row)
   }
-  return { rows, claude, gpt, gemini }
+  return { rows, claude, gpt, gemini, other }
 }

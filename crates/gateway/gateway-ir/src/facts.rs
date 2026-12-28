@@ -125,6 +125,7 @@ impl RoutingFacts {
         self.tail_text_8kb = truncate_utf8_tail(raw, MAX_TAIL_TEXT_BYTES).to_owned();
     }
 
+    #[cfg(test)]
     /// Builder-style helper for setting bounded `tail_text_8kb`.
     pub fn with_tail_text(mut self, raw: &str) -> Self {
         self.set_tail_text_truncated(raw);
@@ -265,6 +266,13 @@ pub struct SlotContext {
     /// Optional previous Anthropic `message.id` (`msg_...`) for `--resume` / multi-turn `diagnostics.previous_message_id`.
     #[serde(default)]
     pub previous_message_id: Option<String>,
+    /// Optional pool-level override for Anthropic thinking-signature pool replacement
+    /// (populated only for `zero_inject` pools):
+    /// - `None`: inherit global `routing.anthropic.thinking_signature_pool` (`enabled` + `account_ids`)
+    /// - `Some(true)`: force enable when global signature library is non-empty
+    /// - `Some(false)`: force disable even when global `enabled` is true
+    #[serde(default)]
+    pub thinking_signature_replace_override: Option<bool>,
 }
 
 impl Default for SlotContext {
@@ -294,6 +302,7 @@ impl Default for SlotContext {
             persona_preset: None,
             model_override: None,
             previous_message_id: None,
+            thinking_signature_replace_override: None,
         }
     }
 }
@@ -335,6 +344,7 @@ impl SlotContext {
             && !self.slot_rewrite_required
             && !self.needs_signature_strip
             && !self.needs_advisor_strip
+            && self.thinking_signature_replace_override != Some(true)
             && self.sticky_rejected_betas.is_empty()
             && !facts.has_remote_images
     }

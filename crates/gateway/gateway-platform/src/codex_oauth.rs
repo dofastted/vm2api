@@ -851,20 +851,13 @@ impl CodexOAuthBuilder {
             raw_passthrough: Some(obj),
         })
     }
-}
 
-impl PlatformBuilder for CodexOAuthBuilder {
-    type NativePayload = CodexOAuthPayload;
-
-    fn builder_name(&self) -> &'static str {
-        "codex_oauth_responses"
-    }
-
-    fn fill(
+    /// Typed dispatch avoids materializing a second JSON copy of the complete request.
+    pub fn fill_payload(
         &self,
         draft: &AttemptDraft,
         ctx: &SlotContext,
-    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+    ) -> Result<CodexOAuthPayload, BuildError> {
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -978,8 +971,24 @@ impl PlatformBuilder for CodexOAuthBuilder {
             }
         };
 
+        Ok(payload)
+    }
+}
+
+impl PlatformBuilder for CodexOAuthBuilder {
+    type NativePayload = CodexOAuthPayload;
+
+    fn builder_name(&self) -> &'static str {
+        "codex_oauth_responses"
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let payload = self.fill_payload(draft, ctx)?;
         let envelope = self.build_kernel_envelope(draft, ctx, payload);
-        let payload = envelope.body.clone();
         let wire_headers = btree_headers_to_header_map(&envelope.headers);
         let endpoint_path = if self.envelope_config.use_packed {
             CompactString::const_new(CODEX_KERNEL_RESPONSES_PACKED_PATH)
@@ -989,7 +998,7 @@ impl PlatformBuilder for CodexOAuthBuilder {
         let transport_envelope = Some(serde_json::to_value(&envelope)?);
 
         Ok(OutboundRequest {
-            payload,
+            payload: envelope.body,
             headers: wire_headers,
             endpoint_path,
             transport_envelope,
@@ -2161,6 +2170,7 @@ pub fn ensure_uuid_v4_installation_id(raw: Option<&str>, seed: &str) -> String {
     gateway_proto::uuid_from_seed(&format!("codex-install:{seed}")).to_string()
 }
 
+#[cfg(test)]
 /// Default Linux `x86_64` `client_environment` matching official Codex CLI TUI facts.
 pub fn default_codex_client_environment() -> Value {
     json!({
@@ -2170,6 +2180,7 @@ pub fn default_codex_client_environment() -> Value {
     })
 }
 
+#[cfg(test)]
 /// Default Linux `x86_64` `telemetry_runtime` matching official Codex CLI analytics runtime.
 pub fn default_codex_telemetry_runtime() -> Value {
     json!({
@@ -3161,8 +3172,8 @@ pub fn should_keep_responses_instructions(draft: &AttemptDraft) -> bool {
     has_leading_sys && !has_top_level_instructions
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_responses_instructions_and_input(
+#[cfg(test)]
+fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
     instructions_kept: bool,
 ) -> (Option<String>, Vec<Value>) {

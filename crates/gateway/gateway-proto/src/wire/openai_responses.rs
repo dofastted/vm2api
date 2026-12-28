@@ -2427,6 +2427,7 @@ enum ActiveResponsesItem {
         text_buf: String,
         phase: Option<CompactString>,
         annotations: Vec<Value>,
+        has_logprobs: bool,
     },
 }
 
@@ -2665,6 +2666,9 @@ pub struct OpenAiResponsesStreamEncoder {
     custom_tool_names: HashSet<String>,
     namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pending_reasoning_item_ids: HashMap<u32, String>,
+    pending_item_ids: HashMap<u32, String>,
+    pending_revised_prompts: HashMap<u32, String>,
+    pending_text_logprobs: HashSet<u32>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -2856,14 +2860,19 @@ impl OpenAiResponsesStreamEncoder {
                     self.emit_event(out, "response.reasoning_summary_part.done", done_part);
                 }
 
-                let summary_arr: Vec<Value> = if !text_buf.is_empty() {
-                    vec![json!({ "type": "summary_text", "text": text_buf })]
-                } else {
+                let use_preset = !preset_summary.is_empty()
+                    && (text_buf.is_empty()
+                        || (preset_summary.len() > 1 && preset_summary.concat() == text_buf));
+                let summary_arr: Vec<Value> = if use_preset {
                     preset_summary
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .map(|s| json!({ "type": "summary_text", "text": s }))
                         .collect()
+                } else if !text_buf.is_empty() {
+                    vec![json!({ "type": "summary_text", "text": text_buf })]
+                } else {
+                    Vec::new()
                 };
 
                 let mut item_obj = Map::new();
@@ -2890,6 +2899,7 @@ impl OpenAiResponsesStreamEncoder {
                 text_buf,
                 phase,
                 annotations,
+                has_logprobs,
                 ..
             } => {
                 let mut done_txt = Map::new();
@@ -2902,11 +2912,14 @@ impl OpenAiResponsesStreamEncoder {
                 done_txt.insert("text".to_owned(), Value::String(text_buf.clone()));
                 self.emit_event(out, "response.output_text.done", done_txt);
 
-                let part_val = json!({
-                    "type": "output_text",
-                    "text": text_buf,
-                    "annotations": annotations,
-                });
+                let mut part_obj = Map::new();
+                part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+                part_obj.insert("text".to_owned(), Value::String(text_buf));
+                part_obj.insert("annotations".to_owned(), Value::Array(annotations));
+                if has_logprobs {
+                    part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+                }
+                let part_val = Value::Object(part_obj);
                 let mut done_part = Map::new();
                 done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
                 done_part.insert(
@@ -3158,9 +3171,35 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     }
                 }
             }
+            FlatStreamEvent::ItemMeta {
+                index,
+                item_id,
+                revised_prompt,
+                has_output_logprobs,
+            } => {
+                if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+                    self.pending_item_ids.insert(index, id);
+                }
+                if let Some(rp) = revised_prompt.filter(|s| !s.is_empty()) {
+                    self.pending_revised_prompts.insert(index, rp);
+                }
+                if has_output_logprobs {
+                    if let Some(ActiveResponsesItem::Message {
+                        upstream_index,
+                        has_logprobs,
+                        ..
+                    }) = self.active_item.as_mut()
+                        && *upstream_index == index
+                    {
+                        *has_logprobs = true;
+                    } else {
+                        self.pending_text_logprobs.insert(index);
+                    }
+                }
+            }
             FlatStreamEvent::SearchResult { .. } => {}
 
-            FlatStreamEvent::MediaOutput { media, .. } => {
+            FlatStreamEvent::MediaOutput { index, media } => {
                 if let MediaSource::Base64 { data } = media.source {
                     let trimmed = data.trim();
                     if !trimmed.is_empty() {
@@ -3169,7 +3208,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
 
                         let output_index = self.next_output_index;
                         self.next_output_index += 1;
-                        let item_id = self.ids.synth("ig_", output_index);
+                        let item_id = self
+                            .pending_item_ids
+                            .remove(&index)
+                            .unwrap_or_else(|| self.ids.synth("ig_", output_index));
+                        let revised_prompt = self.pending_revised_prompts.remove(&index);
 
                         let mut added = Map::new();
                         added.insert(
@@ -3194,12 +3237,18 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         ig_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
                         self.emit_event(out, "response.image_generation_call.completed", ig_done);
 
-                        let done_item_val = json!({
-                            "id": item_id,
-                            "type": "image_generation_call",
-                            "status": "completed",
-                            "result": trimmed,
-                        });
+                        let mut done_obj = Map::new();
+                        done_obj.insert("id".to_owned(), Value::String(item_id));
+                        done_obj.insert(
+                            "type".to_owned(),
+                            Value::String("image_generation_call".to_owned()),
+                        );
+                        done_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+                        if let Some(rp) = revised_prompt {
+                            done_obj.insert("revised_prompt".to_owned(), Value::String(rp));
+                        }
+                        done_obj.insert("result".to_owned(), Value::String(trimmed.to_owned()));
+                        let done_item_val = Value::Object(done_obj);
                         let mut done_item = Map::new();
                         done_item.insert(
                             "output_index".to_owned(),
@@ -3539,7 +3588,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.close_active_item(out);
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = self.ids.synth("msg_", output_index);
+                    let item_id = self
+                        .pending_item_ids
+                        .remove(&index)
+                        .unwrap_or_else(|| self.ids.synth("msg_", output_index));
+                    let has_logprobs = self.pending_text_logprobs.remove(&index);
 
                     let mut added_item = Map::new();
                     added_item.insert("type".to_owned(), Value::String("message".to_owned()));
@@ -3559,6 +3612,13 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     added.insert("item".to_owned(), Value::Object(added_item));
                     self.emit_event(out, "response.output_item.added", added);
 
+                    let mut part_obj = Map::new();
+                    part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+                    part_obj.insert("text".to_owned(), Value::String(String::new()));
+                    part_obj.insert("annotations".to_owned(), Value::Array(Vec::new()));
+                    if has_logprobs {
+                        part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+                    }
                     let mut part_added = Map::new();
                     part_added.insert("item_id".to_owned(), Value::String(item_id.clone()));
                     part_added.insert(
@@ -3566,14 +3626,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         Value::Number(output_index.into()),
                     );
                     part_added.insert("content_index".to_owned(), Value::Number(0.into()));
-                    part_added.insert(
-                        "part".to_owned(),
-                        json!({
-                            "type": "output_text",
-                            "text": "",
-                            "annotations": [],
-                        }),
-                    );
+                    part_added.insert("part".to_owned(), Value::Object(part_obj));
                     self.emit_event(out, "response.content_part.added", part_added);
 
                     self.active_item = Some(ActiveResponsesItem::Message {
@@ -3583,6 +3636,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         text_buf: String::new(),
                         phase: norm_phase.clone(),
                         annotations: Vec::new(),
+                        has_logprobs,
                     });
                 }
 
@@ -3656,9 +3710,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 } else {
                     call_id
                 };
-                let item_id = self
-                    .ids
-                    .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index);
+                let item_id = self.pending_item_ids.remove(&index).unwrap_or_else(|| {
+                    self.ids
+                        .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index)
+                });
 
                 let mut added = Map::new();
                 added.insert(
@@ -4030,27 +4085,41 @@ impl OpenAiResponsesResponseRenderer {
 
         let mut pending_phase: Option<CompactString> = None;
         let mut pending_annotations = Vec::<Value>::new();
+        let mut pending_msg_id: Option<String> = None;
+        let mut pending_has_logprobs = false;
         let flush_text = |text_open: &mut bool,
                           pending_text: &mut String,
                           pending_phase: &mut Option<CompactString>,
                           pending_annotations: &mut Vec<Value>,
+                          pending_msg_id: &mut Option<String>,
+                          pending_has_logprobs: &mut bool,
                           output_items: &mut Vec<Value>| {
             if !*text_open {
                 return;
             }
-            let msg_id = ids.synth("msg_", output_items.len());
+            let msg_id = pending_msg_id
+                .take()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| ids.synth("msg_", output_items.len()));
             let txt = std::mem::take(pending_text);
+            let has_logprobs = std::mem::take(pending_has_logprobs);
             *text_open = false;
+            let mut part_obj = Map::new();
+            part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+            part_obj.insert("text".to_owned(), Value::String(txt));
+            part_obj.insert(
+                "annotations".to_owned(),
+                Value::Array(std::mem::take(pending_annotations)),
+            );
+            if has_logprobs {
+                part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+            }
             let mut msg = json!({
                 "type": "message",
                 "id": msg_id,
                 "role": "assistant",
                 "status": "completed",
-                "content": [{
-                    "type": "output_text",
-                    "text": txt,
-                    "annotations": std::mem::take(pending_annotations),
-                }]
+                "content": [Value::Object(part_obj)]
             });
             if let Some(phase) = pending_phase.take() {
                 msg["phase"] = Value::String(phase.to_string());
@@ -4077,6 +4146,8 @@ impl OpenAiResponsesResponseRenderer {
                             &mut pending_text,
                             &mut pending_phase,
                             &mut pending_annotations,
+                            &mut pending_msg_id,
+                            &mut pending_has_logprobs,
                             &mut output_items,
                         );
                         output_items.push(payload.clone());
@@ -4113,20 +4184,27 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_text,
                         &mut pending_phase,
                         &mut pending_annotations,
+                        &mut pending_msg_id,
+                        &mut pending_has_logprobs,
                         &mut output_items,
                     );
                     let rs_id = item_id
                         .filter(|id| !id.trim().is_empty())
                         .or_else(|| response.reasoning_item_ids.get(&idx).cloned())
                         .unwrap_or_else(|| ids.synth("rs_", output_items.len()));
-                    let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
-                        vec![json!({ "type": "summary_text", "text": thought_txt })]
-                    } else {
+                    let use_preset = !preset_sum.is_empty()
+                        && (thought_txt.is_empty()
+                            || (preset_sum.len() > 1 && preset_sum.concat() == thought_txt));
+                    let summary_arr: Vec<Value> = if use_preset {
                         preset_sum
                             .into_iter()
                             .filter(|s| !s.is_empty())
                             .map(|s| json!({ "type": "summary_text", "text": s }))
                             .collect()
+                    } else if !thought_txt.is_empty() {
+                        vec![json!({ "type": "summary_text", "text": thought_txt })]
+                    } else {
+                        Vec::new()
                     };
                     let mut r_obj = Map::new();
                     r_obj.insert("type".to_owned(), Value::String("reasoning".to_owned()));
@@ -4151,18 +4229,29 @@ impl OpenAiResponsesResponseRenderer {
                     }
                     if !text.is_empty() {
                         let norm_phase = phase.as_ref().filter(|s| !s.trim().is_empty()).cloned();
-                        if text_open && pending_phase != norm_phase {
+                        let block_msg_id = response.item_ids.get(&idx).cloned();
+                        let block_has_logprobs = response.text_logprobs_blocks.contains(&idx);
+                        if text_open
+                            && (pending_phase != norm_phase
+                                || (block_msg_id.is_some() && pending_msg_id != block_msg_id))
+                        {
                             flush_text(
                                 &mut text_open,
                                 &mut pending_text,
                                 &mut pending_phase,
                                 &mut pending_annotations,
+                                &mut pending_msg_id,
+                                &mut pending_has_logprobs,
                                 &mut output_items,
                             );
                         }
                         if !text_open {
                             pending_phase = norm_phase;
+                            pending_msg_id = block_msg_id;
+                        } else if pending_msg_id.is_none() {
+                            pending_msg_id = block_msg_id;
                         }
+                        pending_has_logprobs |= block_has_logprobs;
                         if let Some(citations) = response.text_citations.get(&idx) {
                             let offset = pending_text.chars().count() as u64;
                             for value in citations.iter().filter(|v| is_response_annotation(v)) {
@@ -4200,6 +4289,8 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_text,
                         &mut pending_phase,
                         &mut pending_annotations,
+                        &mut pending_msg_id,
+                        &mut pending_has_logprobs,
                         &mut output_items,
                     );
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
@@ -4218,7 +4309,12 @@ impl OpenAiResponsesResponseRenderer {
                     let is_custom = response.custom_tool_blocks.contains(&idx)
                         || custom_tool_names.contains(name.as_str());
                     if is_custom {
-                        let ctc_id = ids.synth("ctc_", output_items.len());
+                        let ctc_id = response
+                            .item_ids
+                            .get(&idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| ids.synth("ctc_", output_items.len()));
                         let raw_input = extract_custom_tool_raw_input(args_json);
                         let mut ctc_obj = Map::new();
                         ctc_obj.insert(
@@ -4235,7 +4331,12 @@ impl OpenAiResponsesResponseRenderer {
                         ctc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
                         output_items.push(Value::Object(ctc_obj));
                     } else {
-                        let fc_id = ids.synth("fc_", output_items.len());
+                        let fc_id = response
+                            .item_ids
+                            .get(&idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| ids.synth("fc_", output_items.len()));
                         let args = if args_json.trim().is_empty() {
                             "{}"
                         } else {
@@ -4263,15 +4364,30 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_text,
                                 &mut pending_phase,
                                 &mut pending_annotations,
+                                &mut pending_msg_id,
+                                &mut pending_has_logprobs,
                                 &mut output_items,
                             );
-                            let ig_id = ids.synth("ig_", output_items.len());
-                            output_items.push(json!({
-                                "id": ig_id,
-                                "type": "image_generation_call",
-                                "status": "completed",
-                                "result": trimmed,
-                            }));
+                            let ig_id = response
+                                .item_ids
+                                .get(&idx)
+                                .filter(|s| !s.trim().is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| ids.synth("ig_", output_items.len()));
+                            let mut ig_obj = Map::new();
+                            ig_obj.insert("id".to_owned(), Value::String(ig_id));
+                            ig_obj.insert(
+                                "type".to_owned(),
+                                Value::String("image_generation_call".to_owned()),
+                            );
+                            ig_obj
+                                .insert("status".to_owned(), Value::String("completed".to_owned()));
+                            if let Some(rp) = response.image_revised_prompts.get(&idx) {
+                                ig_obj
+                                    .insert("revised_prompt".to_owned(), Value::String(rp.clone()));
+                            }
+                            ig_obj.insert("result".to_owned(), Value::String(trimmed.to_owned()));
+                            output_items.push(Value::Object(ig_obj));
                         }
                     }
                 }
@@ -4283,6 +4399,8 @@ impl OpenAiResponsesResponseRenderer {
             &mut pending_text,
             &mut pending_phase,
             &mut pending_annotations,
+            &mut pending_msg_id,
+            &mut pending_has_logprobs,
             &mut output_items,
         );
         if let Some(fallback_sig) = fallback_gemini_sig {

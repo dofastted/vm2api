@@ -526,6 +526,7 @@ fn resolved_prompt_policy_omits_none_fields() {
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
         source: PromptPolicySource::Pool,
     };
     let val = serde_json::to_value(&pol).unwrap();
@@ -1029,7 +1030,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
 }
 
 #[test]
-fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
+fn telemetry_source_defaults_to_full_and_accepts_plane_names() {
     let legacy: TelemetryBatchRequest =
         serde_json::from_str(r#"{"nodes":[{"node_key":"claude_vm:vm1"}]}"#).unwrap();
     assert_eq!(legacy.source, TelemetrySource::Full);
@@ -1043,28 +1044,10 @@ fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
     let dp: TelemetryBatchRequest =
         serde_json::from_str(r#"{"source":"data_plane","nodes":[]}"#).unwrap();
     assert_eq!(dp.source, TelemetrySource::DataPlane);
-
-    let inv_req = CacheInvalidateRequest {
-        prefixes: vec!["apikey:".to_owned(), "entity:".to_owned()],
-        reason: Some("sqlite_restore".to_owned()),
-    };
-    let raw = serde_json::to_string(&inv_req).unwrap();
-    let parsed: CacheInvalidateRequest = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed.prefixes, vec!["apikey:", "entity:"]);
-    assert_eq!(parsed.reason.as_deref(), Some("sqlite_restore"));
-
-    let inv_resp = CacheInvalidateResponse {
-        ok: true,
-        invalidated: 2,
-    };
-    let resp_raw = serde_json::to_string(&inv_resp).unwrap();
-    let resp_parsed: CacheInvalidateResponse = serde_json::from_str(&resp_raw).unwrap();
-    assert!(resp_parsed.ok);
-    assert_eq!(resp_parsed.invalidated, 2);
 }
 
 #[test]
-fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
+fn daily_session_creation_roundtrips_through_bootstrap_and_drain() {
     let dto = DailySessionCreationDto {
         platform: CompactString::const_new("anthropic"),
         account_key: CompactString::const_new("acc-1"),
@@ -1090,16 +1073,6 @@ fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
     let dr_raw = serde_json::to_string(&dr).unwrap();
     let dr_decoded: DrainResponse = serde_json::from_str(&dr_raw).unwrap();
     assert_eq!(dr_decoded.daily_session_creations, vec![dto]);
-
-    let cont = ContinuingNodesResponse {
-        ok: true,
-        session_id: CompactString::const_new("sess-1"),
-        continuing_node_keys: vec![CompactString::const_new("claude_vm:vm1")],
-    };
-    let cont_raw = serde_json::to_string(&cont).unwrap();
-    let cont_decoded: ContinuingNodesResponse = serde_json::from_str(&cont_raw).unwrap();
-    assert!(cont_decoded.ok);
-    assert_eq!(cont_decoded.continuing_node_keys, vec!["claude_vm:vm1"]);
 }
 
 #[test]
@@ -1130,7 +1103,7 @@ fn pool_config_allowed_models_contract_roundtrip() {
 fn prompt_mask_mode_and_policy_serde_roundtrip() {
     use scheduler_proto::{
         ClientSystemPolicy, PoolConfig, PoolMemberConfig, PromptMaskMode, PromptPolicySource,
-        ResolvedPromptPolicy, SystemPromptMode,
+        ResolvedPromptPolicy, SystemPromptMode, ThinkingSignatureReplaceMode,
     };
 
     for (variant, wire) in [
@@ -1184,12 +1157,58 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         text: None,
         client_system_policy: Some(ClientSystemPolicy::PrependPool),
         prompt_mask_mode: PromptMaskMode::On,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
         source: PromptPolicySource::Pool,
     };
     let policy_val = serde_json::to_value(&policy).unwrap();
     assert_eq!(policy_val["prompt_mask_mode"], "on");
     let decoded_policy: ResolvedPromptPolicy = serde_json::from_value(policy_val).unwrap();
     assert_eq!(decoded_policy.prompt_mask_mode, PromptMaskMode::On);
+    assert_eq!(
+        decoded_policy.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Inherit
+    );
+
+    // ThinkingSignatureReplaceMode roundtrip on PoolConfig and ResolvedPromptPolicy.
+    for (variant, wire) in [
+        (ThinkingSignatureReplaceMode::Inherit, "inherit"),
+        (ThinkingSignatureReplaceMode::On, "on"),
+        (ThinkingSignatureReplaceMode::Off, "off"),
+    ] {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, serde_json::json!(wire));
+        let decoded: ThinkingSignatureReplaceMode = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(
+        pool_default.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Inherit
+    );
+    let pool_zero_sig: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-zero-sig",
+        "slug": "pool-zero-sig",
+        "name": "Zero Inject Sig Pool",
+        "system_prompt_mode": "zero_inject",
+        "thinking_signature_replace_mode": "on"
+    }))
+    .unwrap();
+    assert_eq!(
+        pool_zero_sig.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::On
+    );
+    let zero_policy = ResolvedPromptPolicy {
+        mode: SystemPromptMode::ZeroInject,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Off,
+        source: PromptPolicySource::Pool,
+        ..Default::default()
+    };
+    let zero_val = serde_json::to_value(&zero_policy).unwrap();
+    assert_eq!(zero_val["thinking_signature_replace_mode"], "off");
+    let decoded_zero: ResolvedPromptPolicy = serde_json::from_value(zero_val).unwrap();
+    assert_eq!(
+        decoded_zero.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Off
+    );
 }
 
 #[test]

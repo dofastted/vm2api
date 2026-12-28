@@ -125,6 +125,7 @@ impl FailoverRunner {
     pub(super) async fn dispatch_built_attempt_with_sub_key(
         &self,
         hop_request_id: &mut Option<String>,
+        codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -156,6 +157,7 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
+        codex_http_fallback.begin_attempt();
         // The upstream can take minutes to send headers. Publish the built request's
         // identity now, then let the response refine it (notably on Gemini).
         let mut publish_session = |session: Option<&str>| {
@@ -825,7 +827,7 @@ impl FailoverRunner {
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
-                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
+                let mut payload = builder.fill_payload(draft, slot_ctx).map_err(|e| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
                 })?;
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
@@ -835,19 +837,28 @@ impl FailoverRunner {
                     || slot_ctx.slot_switched
                     || slot_ctx.session_purified;
                 if force_rebuild_pck
-                    || outbound
-                        .payload
+                    || payload
                         .prompt_cache_key
                         .as_deref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    outbound
-                        .payload
-                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
+                    payload.set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
-                let upstream_model = outbound.payload.model.clone();
-                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let upstream_model = payload.model.clone();
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, payload);
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
+                codex_http_fallback.apply(
+                    envelope.options.as_mut(),
+                    super::codex_ws_fallback::is_complete_request(
+                        draft.passthrough(),
+                        envelope.body.raw_passthrough.as_ref(),
+                    ),
+                    super::codex_ws_fallback::slot_ws_cooling_at(
+                        self.codex_ws_recovery(),
+                        slot_ctx.slot_id.as_str(),
+                        Instant::now(),
+                    ),
+                );
                 let outbound_session_id = session_id_for_log(
                     envelope
                         .session

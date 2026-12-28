@@ -1279,17 +1279,23 @@ async fn reset_quota(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
-    let rec = match owned(data, &auth, &id).await {
-        Ok(r) => r,
-        Err(r) => return *r,
-    };
-    match apply_update(data, &rec, &json!({ "reset_quota": true }), None).await {
-        Ok(Some(updated)) => json(
-            StatusCode::OK,
-            &json!({ "ok": true, "item": Value::Object(public_key_view(&updated, false, data)) }),
-        ),
-        Ok(None) => not_found(),
-        Err(e) => key_failure(e, None),
+    let mut attempt = 0_u8;
+    loop {
+        let rec = match owned(data, &auth, &id).await {
+            Ok(r) => r,
+            Err(r) => return *r,
+        };
+        match apply_update(data, &rec, &json!({ "reset_quota": true }), None).await {
+            Ok(Some(updated)) => {
+                let item = Value::Object(public_key_view(&updated, false, data));
+                return json(StatusCode::OK, &json!({ "ok": true, "item": item }));
+            }
+            Ok(None) => return not_found(),
+            Err(e) if e.code.as_deref() == Some("key_config_conflict") && attempt < 3 => {
+                attempt += 1;
+            }
+            Err(e) => return key_failure(e, None),
+        }
     }
 }
 
@@ -2090,8 +2096,9 @@ async fn update_key(
     let data = scoped.as_ref().unwrap_or(data);
     // Derive the PATCH exclusively from one row + bindings snapshot. Bind both this read and
     // the dispatcher's earlier approval to the locked preimage, including for global editors.
+    let delegated = is_delegated(&auth);
     let mut snapshot_data;
-    let (data, current, bound) = if is_delegated(&auth) {
+    let (base_data, mut current, bound) = if delegated {
         let (key, ids) = match data.store.api_keys().panel_keys(Some(&id)).await {
             Ok(mut rows) => match rows.pop() {
                 Some(row) => row,
@@ -2113,90 +2120,110 @@ async fn update_key(
         };
         (data, current, None)
     };
-    let mut body = match image::read_body(body).await {
+    let raw_body = match image::read_body(body).await {
         Ok(body) => body,
         Err(e) => return key_failure(e, None),
     };
-    let prepared = match prepare_key_write(&state, data, &auth, Some(&current), &mut body, false) {
-        Ok(d) => d,
-        Err(e) => return key_failure(e, None),
-    };
-    let data = &prepared;
-    if body
-        .get("key_mode")
-        .is_some_and(|mode| mode != &current["key_mode"])
-    {
-        return key_failure(
-            KeyError::new("key_mode_reissue_required", "密钥用途不可修改，请另行签发")
-                .with_status(409),
-            None,
-        );
-    }
-    if current["key_mode"] == "image_only" {
-        // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
-        if !is_delegated(&auth)
-            && body.as_object().is_some_and(|map| map.len() == 1)
-            && body["quota"].as_f64().is_some_and(|v| v >= 0.)
-            && meta.headers.get("if-match").is_none()
-        {
-            return match apply_update(data, &current, &body, None).await {
-                Ok(Some(updated)) => {
-                    data.key_list_cache.clear();
-                    json(
-                        StatusCode::OK,
-                        &json!({"ok":true,"item":public_key_view(&updated,false,data)}),
-                    )
-                }
-                Ok(None) => not_found(),
-                Err(e) => key_failure(e, None),
+    let mut attempt = 0_u8;
+    loop {
+        let mut body = raw_body.clone();
+        let prepared =
+            match prepare_key_write(&state, base_data, &auth, Some(&current), &mut body, false) {
+                Ok(d) => d,
+                Err(e) => return key_failure(e, None),
             };
+        let data = &prepared;
+        if body
+            .get("key_mode")
+            .is_some_and(|mode| mode != &current["key_mode"])
+        {
+            return key_failure(
+                KeyError::new("key_mode_reissue_required", "密钥用途不可修改，请另行签发")
+                    .with_status(409),
+                None,
+            );
         }
-        return image::save(
-            &state,
-            data,
-            &auth,
-            body,
-            Some((&id, meta.headers.get("if-match"))),
-        )
-        .await
-        .unwrap_or_else(|e| key_failure(e, None));
-    }
-    if let Err(e) = image::standard(&body) {
-        return key_failure(e, None);
-    }
-    let ident = auth.identity();
-    let admin = ident.role.as_str() == "admin";
-    if !admin
-        && (ks::normalize_group_type(get(&body, "group_type"), Some("all")).as_deref()
-            == Some("gemini")
-            || get(&current, "group_type") == Some(&json!("gemini")))
-    {
-        return forbidden("gemini_key_forbidden", "只有管理员可以修改 Gemini 密钥");
-    }
-    let non_empty = |k: &str| {
-        let v = get(&body, k);
-        !is_nullish(v) && !js_trim(&js_string(v)).is_empty()
-    };
-    let touches_binding = has_own(&body, "pool_binding_mode")
-        || has_own(&body, "default_pool_id")
-        || has_own(&body, "allowed_pool_ids");
-    let has_admin_pool = non_empty("vm_pool_id")
-        || non_empty("default_pool_id")
-        || get(&body, "allowed_pool_ids")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        || get(&body, "pool_binding_mode") == Some(&json!("strict_pool"))
-        || (get(&current, "pool_binding_mode") == Some(&json!("strict_pool")) && touches_binding);
-    if !admin && has_admin_pool {
-        return forbidden("key_pool_forbidden", "只有管理员可以设置账号池");
-    }
-    let cat = category_text(get(&body, "category"));
-    if !admin && (cat == "api" || cat == "all") {
-        return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
-    }
-    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
-        Ok(r) => r,
-        Err(e) => key_failure(e, None),
+        if current["key_mode"] == "image_only" {
+            // PR3's legacy quota-only PATCH uses USD here. It cannot alter the model or price policy.
+            if !delegated
+                && body.as_object().is_some_and(|map| map.len() == 1)
+                && body["quota"].as_f64().is_some_and(|v| v >= 0.)
+                && meta.headers.get("if-match").is_none()
+            {
+                return match apply_update(data, &current, &body, None).await {
+                    Ok(Some(updated)) => {
+                        data.key_list_cache.clear();
+                        json(
+                            StatusCode::OK,
+                            &json!({"ok":true,"item":public_key_view(&updated,false,data)}),
+                        )
+                    }
+                    Ok(None) => not_found(),
+                    Err(e) => key_failure(e, None),
+                };
+            }
+            return image::save(
+                &state,
+                data,
+                &auth,
+                body,
+                Some((&id, meta.headers.get("if-match"))),
+            )
+            .await
+            .unwrap_or_else(|e| key_failure(e, None));
+        }
+        if let Err(e) = image::standard(&body) {
+            return key_failure(e, None);
+        }
+        let ident = auth.identity();
+        let admin = ident.role.as_str() == "admin";
+        if !admin
+            && (ks::normalize_group_type(get(&body, "group_type"), Some("all")).as_deref()
+                == Some("gemini")
+                || get(&current, "group_type") == Some(&json!("gemini")))
+        {
+            return forbidden("gemini_key_forbidden", "只有管理员可以修改 Gemini 密钥");
+        }
+        let non_empty = |k: &str| {
+            let v = get(&body, k);
+            !is_nullish(v) && !js_trim(&js_string(v)).is_empty()
+        };
+        let touches_binding = has_own(&body, "pool_binding_mode")
+            || has_own(&body, "default_pool_id")
+            || has_own(&body, "allowed_pool_ids");
+        let has_admin_pool = non_empty("vm_pool_id")
+            || non_empty("default_pool_id")
+            || get(&body, "allowed_pool_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || get(&body, "pool_binding_mode") == Some(&json!("strict_pool"))
+            || (get(&current, "pool_binding_mode") == Some(&json!("strict_pool"))
+                && touches_binding);
+        if !admin && has_admin_pool {
+            return forbidden("key_pool_forbidden", "只有管理员可以设置账号池");
+        }
+        let cat = category_text(get(&body, "category"));
+        if !admin && (cat == "api" || cat == "all") {
+            return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
+        }
+        match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
+            Ok(r) => return r,
+            Err(e)
+                if !delegated
+                    && e.code.as_deref() == Some("key_config_conflict")
+                    && attempt < 3 =>
+            {
+                attempt += 1;
+                if let Some(ext) = &state.extension {
+                    ext.refresh_key_meta().await;
+                }
+                current = match owned(base_data, &auth, &id).await {
+                    Ok(r) => r,
+                    Err(r) => return *r,
+                };
+            }
+            Err(e) => return key_failure(e, None),
+        }
     }
 }
 

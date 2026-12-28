@@ -226,13 +226,12 @@ fn zero_entry(id: &str, name: &str) -> Map<String, Value> {
 
 #[derive(Default, Clone)]
 struct Acc {
-    v: [f64; 15],
+    v: [f64; 14],
 }
 
-const ACC_KEYS: [&str; 15] = [
+const ACC_KEYS: [&str; 14] = [
     "requests",
     "errors",
-    "cost",
     "actual_cost",
     "input_tokens",
     "output_tokens",
@@ -258,7 +257,6 @@ impl Acc {
         let vals = [
             g("total_requests"),
             g("error_requests"),
-            g("total_cost"),
             g("actual_cost"),
             i,
             g("output_tokens"),
@@ -287,7 +285,7 @@ impl Acc {
         json!({
             "requests": number_value(g("requests")),
             "errors": number_value(g("errors")),
-            "cost": number_value(g("cost")),
+            "cost": number_value(g("actual_cost")),
             "actualCost": number_value(g("actual_cost")),
             "tokens": number_value(g("input_tokens") + g("output_tokens") + g("cache_read_tokens") + g("cache_creation_tokens")),
             "inputTokens": number_value(g("input_tokens")),
@@ -316,7 +314,7 @@ fn finalize_totals_row(r: &Value) -> Value {
     json!({
         "requests": number_value(g("requests")),
         "errors": number_value(g("errors")),
-        "cost": number_value(g("cost")),
+        "cost": number_value(g("actual_cost")),
         "actualCost": number_value(g("actual_cost")),
         "tokens": number_value(i + o + cr + cc),
         "inputTokens": number_value(i),
@@ -382,7 +380,6 @@ fn tail_sql() -> String {
     format!(
         "SELECT COUNT(*) AS requests,
               COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
-              COALESCE(SUM(total_cost), 0) AS cost,
               COALESCE(SUM(actual_cost), 0) AS actual_cost,
               COALESCE(SUM(input_tokens), 0) AS input_tokens,
               COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -403,7 +400,6 @@ fn tail_sql() -> String {
 
 const PRE_TOTAL_COLS: &str = "COALESCE(SUM(total_requests), 0) AS total_requests,
                       COALESCE(SUM(error_requests), 0) AS error_requests,
-                      COALESCE(SUM(total_cost), 0) AS total_cost,
                       COALESCE(SUM(actual_cost), 0) AS actual_cost,
                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -577,7 +573,6 @@ async fn totals(
     let sql = format!(
         "SELECT COUNT(*) AS requests,
               COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
-              COALESCE(SUM(total_cost), 0) AS cost,
               COALESCE(SUM(actual_cost), 0) AS actual_cost,
               COALESCE(SUM(input_tokens), 0) AS input_tokens,
               COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -717,7 +712,7 @@ pub async fn statistics_data(
                 let sql = format!(
                     "SELECT {col} AS sid, {PG_SLOT_SQL} AS slot,
                 COUNT(*) AS requests,
-                COALESCE(SUM(total_cost), 0) AS cost,
+                COALESCE(SUM(actual_cost), 0) AS cost,
                 COALESCE(SUM({TOKENS_SQL}), 0) AS tokens
          FROM usage_logs {cond}
          GROUP BY sid, slot"
@@ -911,7 +906,7 @@ async fn model_series_from_pre_agg(
         "SELECT CASE WHEN model = '__unknown__' THEN NULL ELSE model END AS sid,
                 to_char(bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI') AS slot,
                 total_requests AS requests,
-                total_cost AS cost,
+                actual_cost AS cost,
                 (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS tokens
          FROM usage_dashboard_hourly_models
          WHERE bucket_start >= $1::timestamptz AND bucket_start < $2::timestamptz",
@@ -927,7 +922,7 @@ async fn model_series_from_pre_agg(
         let tail = format!(
             "SELECT model AS sid, {PG_SLOT_SQL} AS slot,
                       COUNT(*) AS requests,
-                      COALESCE(SUM(total_cost), 0) AS cost,
+                      COALESCE(SUM(actual_cost), 0) AS cost,
                       COALESCE(SUM({TOKENS_SQL}), 0) AS tokens
                FROM usage_logs
                WHERE created_at >= $1 AND created_at < $2
@@ -1105,8 +1100,8 @@ async fn model_leaderboard_from_pre_agg(
         })
         .collect();
     out.sort_by(|a, b| {
-        b.1[10]
-            .partial_cmp(&a.1[10])
+        b.1[11]
+            .partial_cmp(&a.1[11])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(
                 b.1[0]
@@ -1202,7 +1197,7 @@ pub async fn leaderboard_data(
                 AVG(first_token_ms) AS avg_ttft_ms
          FROM usage_logs {cond}
          GROUP BY COALESCE({col}, '')
-         ORDER BY cost DESC, requests DESC
+         ORDER BY actual_cost DESC, requests DESC
          {limit_clause}",
             success_pred(),
             error_pred()
@@ -1319,8 +1314,8 @@ pub async fn leaderboard_data(
         }
         entries.sort_by(|a, b| {
             let f = |e: &Map<String, Value>, k: &str| num(e.get(k));
-            f(b, "totalCost")
-                .partial_cmp(&f(a, "totalCost"))
+            f(b, "totalActualCost")
+                .partial_cmp(&f(a, "totalActualCost"))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(
                     f(b, "totalRequests")
@@ -1572,7 +1567,7 @@ pub async fn billing_data(
              SUM(CASE WHEN {} THEN 1 ELSE 0 END) AS fail,
              COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS tokens_in,
              COALESCE(SUM(output_tokens), 0) AS tokens_out,
-             COALESCE(SUM(COALESCE(actual_cost, total_cost, 0)), 0) AS cost_usd,
+             COALESCE(SUM(actual_cost), 0) AS cost_usd,
              COALESCE(SUM(COALESCE(total_cost, 0)), 0) AS official_cost_usd
       FROM usage_logs {cond}
       GROUP BY 1

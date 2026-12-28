@@ -141,44 +141,20 @@ afterEach(() => {
   ui.active = false
 })
 
-describe('导入页组件：模拟计算机系统选择进入实际导入请求', () => {
-  it('在页面上选 macOS 后点创建：请求体 vm.computer_os / target_computer_os = macos', async () => {
-    const html = paste(claudePkg())
-    expect(html).toContain('模拟计算机系统')
-    expect(html).toContain('槽位本身仍是 Linux 容器 / 虚拟机')
-    expect(html).not.toContain('真机')
-    ;(find(osPicker).onChange as (v: string) => void)('macos')
-    const after = render()
-    expect(after).toContain('模拟 macOS')
-    expect(after).toContain('不是真实 Apple 硬件或 macOS 主机')
-    expect(after).not.toContain('真机')
-    const body = await submitted()
-    expect(body.vm.computer_os).toBe('macos')
-    expect(body.vm.target_computer_os).toBe('macos')
-    expect(body.vm.platform).toBe('anthropic')
-  })
-
-  it('不选：请求体与粘贴的包完全一致（非 macOS 回归）', async () => {
+describe('导入页组件：3-OS 下线后不渲染模拟计算机系统选择器', () => {
+  it('Claude 包：不显示模拟计算机系统选择器，请求体与粘贴的包一致', async () => {
     const doc = claudePkg({ name: '合成槽' })
-    paste(doc)
+    const html = paste(doc)
+    expect(html).not.toContain('模拟计算机系统')
+    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
     expect(await submitted()).toEqual(doc)
   })
 
-  it('改选 Linux 覆盖包里的 macOS', async () => {
-    paste(claudePkg({ computer_os: 'macos', target_computer_os: 'macos' }))
-    ;(find(osPicker).onChange as (v: string) => void)('linux')
-    render()
-    const body = await submitted()
-    expect(body.vm.computer_os).toBe('linux')
-    expect(body.vm.target_computer_os).toBe('linux')
-  })
-
-  it('换了包内容后之前的选择失效，不会带到新包', async () => {
-    paste(claudePkg())
-    ;(find(osPicker).onChange as (v: string) => void)('macos')
-    render()
-    const doc = claudePkg({ name: '另一个' })
-    paste(doc)
+  it('带历史 macOS 字段的旧包：不显示选择器，安全提交由后端归一到 Linux', async () => {
+    const doc = claudePkg({ computer_os: 'macos', target_computer_os: 'macos' })
+    const html = paste(doc)
+    expect(html).not.toContain('模拟计算机系统')
+    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
     expect(await submitted()).toEqual(doc)
   })
 

@@ -29,6 +29,684 @@ fn crag_audit(
 }
 
 #[test]
+fn redaction_panel_switches_mask_and_restore_only_selected_values() {
+    let samples = [
+        ("ssn", "SSN: 123-45-6789", "123-45-6789"),
+        ("passport", "护照号: E12345678", "E12345678"),
+        (
+            "iban",
+            "IBAN DE89370400440532013000",
+            "DE89370400440532013000",
+        ),
+        ("birthday", "生日：1998-01-12", "1998-01-12"),
+        ("mac", "MAC 02:00:00:11:22:33", "02:00:00:11:22:33"),
+        ("serial", "Serial: DEVICE_9988", "DEVICE_9988"),
+        ("home", "/Users/replayuser/dev", "replayuser"),
+        ("userhost", "ssh replayuser@buildbox", "replayuser@buildbox"),
+        ("ip", "addr 8.8.4.4", "8.8.4.4"),
+        ("bucket", "s3://replay-bucket/a", "replay-bucket"),
+    ];
+    let check = |policy: Value, text: &str, needle: &str, mask: bool| {
+        let (enabled, engine) = build_redactor_from_routing(&json!({"redaction":policy}));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "panel");
+        ctx.redaction_enabled = enabled;
+        let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, text));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        engine.sanitize(&mut draft, &ctx).unwrap();
+        let FlatBlock::Text { text: clean, .. } = &draft.items()[0].block else {
+            panic!()
+        };
+        assert_eq!(!clean.contains(needle), mask, "{needle}");
+        assert_eq!(draft.id_map.unmask_redacted_text(clean), text);
+    };
+    for on in [false, true] {
+        for (kind, text, needle) in samples {
+            check(
+                json!({"enabled":true,"personal":true,"kinds":{(kind):on}}),
+                text,
+                needle,
+                on,
+            );
+        }
+        check(
+            json!({"enabled":on,"words":["TestWord"]}),
+            "TestWord",
+            "TestWord",
+            on,
+        );
+        check(
+            json!({"enabled":true,"secrets":on}),
+            "Bearer replay_only_synthetic_1234",
+            "replay_only_synthetic_1234",
+            on,
+        );
+        check(
+            json!({"enabled":true,"personal":on,"kinds":{"ip":true}}),
+            "8.8.4.4",
+            "8.8.4.4",
+            on,
+        );
+        check(
+            json!({"enabled":true,"words":["TestWord"],"wordsAnyCase":on}),
+            "testWORD",
+            "testWORD",
+            on,
+        );
+        check(
+            json!({"enabled":true,"words":["TestWord"],"allow":if on {vec!["testword"]} else {vec![]}}),
+            "TestWord",
+            "TestWord",
+            !on,
+        );
+        check(
+            json!({"enabled":true,"rules":if on {vec![json!({"regex":"team=(ALPHA)"})]} else {vec![]}}),
+            "team=ALPHA",
+            "ALPHA",
+            on,
+        );
+    }
+}
+
+#[test]
+fn privacy_switch_reload_does_not_reuse_stale_system_or_tools() {
+    let raw = json!({"model":"claude-sonnet-4-6","max_tokens":128,
+        "system":"You are Cursor.\nYou are powered by Llama 3.\nAlways read_file before edit_file.\nUse codemode.\nx-custom-billing-header: cc_version=2.1.337\nExampleClient",
+        "tools":[{"name":"inspect","description":"You are Cursor.\nExampleClient", "input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"Check the database cursor."}]});
+    let parsed = Arc::new(
+        parse_inbound_normalized(
+            &InboundEndpointKind::AnthropicMessages,
+            &serde_json::to_vec(&raw).unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap(),
+    );
+    for (channel, field, needle, tool) in [
+        (TargetChannel::CcNativeCrag, "enabled", "Cursor", false),
+        (
+            TargetChannel::CcNativeCrag,
+            "clean_competitor_brands",
+            "Cursor",
+            false,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "clean_open_source_models",
+            "Llama",
+            false,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "sanitize_tools_description",
+            "Cursor",
+            true,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "custom_rules",
+            "ExampleClient",
+            false,
+        ),
+        (TargetChannel::GeminiCrag, "enabled", "codemode", false),
+        (
+            TargetChannel::GeminiCrag,
+            "strip_billing_headers",
+            "cc_version=2.1.337",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "rewrite_agent_guidelines",
+            "read_file",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "rewrite_codemode",
+            "codemode",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "sanitize_tools_description",
+            "Cursor",
+            true,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "custom_rules",
+            "ExampleClient",
+            true,
+        ),
+    ] {
+        for preset in ["official_full", "zero"] {
+            let mut slot = SlotContext::new(channel, "switch-test");
+            slot.persona_preset = Some(preset.into());
+            let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+            for (now, on) in [(1, false), (2, true), (3, false), (4, true)] {
+                let value = if field == "custom_rules" {
+                    json!([{"id":"r1","scope":"all","enabled":on,"pattern":"ExampleClient","replacement":"neutral"}])
+                } else {
+                    json!(on)
+                };
+                let mut policy = json!({"compatibility":{"craggemini_system_placement":"system_prompt_append"},"anthropic":{"third_party_system_prompt_scrub":false,"brand_sanitizer":{"enabled":true}},"gemini":{"waf_sanitizer":{(field):value}}});
+                policy["anthropic"]["brand_sanitizer"][field] = value;
+                let mut draft = AttemptDraft::from_shared(parsed.clone());
+                let pending = run_sanitizer_with_prefix_cache(
+                    &cache,
+                    channel,
+                    &mut draft,
+                    &slot,
+                    &AnthropicSanitizerConfig::from_routing_json(&policy),
+                    &GeminiWafConfig::from_routing_json(&policy),
+                    "key",
+                    Some("same-session"),
+                    now,
+                )
+                .unwrap();
+                if let Some((kind, mut commit)) = pending {
+                    cache
+                        .lock()
+                        .unwrap()
+                        .confirm_for_channel(kind, &mut commit, now, None);
+                }
+                let wire = if channel == TargetChannel::GeminiCrag {
+                    serde_json::to_value(
+                        GeminiNativeBuilder::default()
+                            .fill(&draft, &slot)
+                            .unwrap()
+                            .payload,
+                    )
+                    .unwrap()
+                } else {
+                    serde_json::to_value(
+                        CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload,
+                    )
+                    .unwrap()
+                };
+                let area = if tool {
+                    wire["tools"].clone()
+                } else {
+                    json!([
+                        wire["system"],
+                        wire["systemInstruction"],
+                        wire["messages"],
+                        wire["contents"]
+                    ])
+                };
+                assert_eq!(
+                    !area.to_string().contains(needle),
+                    on,
+                    "{channel:?} {preset} {field} turn={now}: {area}"
+                );
+                assert!(wire.to_string().contains("database cursor"));
+            }
+        }
+    }
+}
+
+#[test]
+fn third_party_header_and_brand_switches_are_independent_on_reload() {
+    let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are Codex, an engineering assistant.\nPanelMarker",
+    ));
+    req.items.push(FlatItem::user_text(0, "Check this."));
+    req.after_parse();
+    let shared = Arc::new(req);
+    for reversible in [false, true] {
+        let cache = Mutex::default();
+        let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "header-switch");
+        slot.redaction_enabled = reversible;
+        for (now, (brand, header)) in [
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({"anthropic":{
+                "third_party_system_prompt_scrub":header,
+                "brand_sanitizer":{"enabled":brand,"custom_rules":[{"pattern":"PanelMarker","replacement":"CleanMarker","enabled":true,"scope":"prompt"}]}
+            }}));
+            let mut draft = AttemptDraft::from_shared(shared.clone());
+            let now = now as u64 + 1;
+            let pending = run_sanitizer_with_prefix_cache(
+                &cache,
+                slot.channel,
+                &mut draft,
+                &slot,
+                &cfg,
+                &GeminiWafConfig::default(),
+                "key",
+                Some("test"),
+                now,
+            )
+            .unwrap();
+            if let Some((kind, mut commit)) = pending {
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(kind, &mut commit, now, None);
+            }
+            let wire =
+                serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                    .unwrap();
+            assert_eq!(
+                draft
+                    .passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed")
+                    == Some(&json!(true)),
+                header
+            );
+            assert_eq!(wire.contains("PanelMarker"), !brand);
+            assert_eq!(wire.contains("CleanMarker"), brand);
+            assert_eq!(wire.contains("You are Codex"), !(brand || header));
+            assert!(wire.contains("Check this."));
+        }
+    }
+}
+
+#[test]
+fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
+    for channel in [TargetChannel::CcNativeCrag, TargetChannel::GeminiCrag] {
+        let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+            WireProtocol::Anthropic,
+            if channel == TargetChannel::CcNativeCrag {
+                "claude-sonnet-4-6"
+            } else {
+                "gemini-4-neon"
+            },
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are Cursor.\nYou are ChatGPT.\nKeep this line.",
+        ));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut slot = SlotContext::new(channel, "multi-brand");
+        slot.redaction_enabled = true;
+        run_sanitizer_with_prefix_cache(
+            &Mutex::default(),
+            channel,
+            &mut draft,
+            &slot,
+            &AnthropicSanitizerConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            &GeminiWafConfig::default(),
+            "key",
+            Some("same"),
+            1,
+        )
+        .unwrap();
+        let wire = if channel == TargetChannel::GeminiCrag {
+            serde_json::to_string(
+                &GeminiNativeBuilder::default()
+                    .fill(&draft, &slot)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap()
+        } else {
+            serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                .unwrap()
+        };
+        assert!(
+            !wire.contains("Cursor"),
+            "{channel:?}: Cursor left in payload"
+        );
+        assert!(
+            !wire.contains("ChatGPT"),
+            "{channel:?}: ChatGPT left in payload"
+        );
+        assert!(
+            wire.contains("Keep this line."),
+            "{channel:?}: lost ordinary text"
+        );
+        let ids = &draft.id_map;
+        if channel == TargetChannel::GeminiCrag {
+            assert!(wire.contains("You are a coding assistant."), "{wire}");
+            assert!(!ids.has_redactions(), "{wire}");
+            continue;
+        }
+        let first = ids.placeholder_for_secret("Cursor").unwrap();
+        let second = ids.placeholder_for_secret("ChatGPT").unwrap();
+        assert_ne!(first, second);
+        assert!(wire.contains(first) && wire.contains(second));
+        assert_eq!(
+            ids.unmask_redacted_text(&format!("Claude: {second}, {first}, {second}")),
+            "Claude: ChatGPT, Cursor, ChatGPT"
+        );
+    }
+}
+
+/// `CLI_REPLAY_ROOT=/path/to/cli-replay cargo test -p gateway-upstream --lib cli_replay_crag_privacy -- --ignored --nocapture`
+/// Capture real wire requests only on loopback. No external provider, raw body log or persistent data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires sibling cli-replay binary and wire corpus"]
+async fn cli_replay_crag_privacy() {
+    use http_body_util::{BodyExt, Full};
+    let root =
+        std::path::PathBuf::from(std::env::var_os("CLI_REPLAY_ROOT").expect("CLI_REPLAY_ROOT"));
+    let mut counts = [0usize; 4];
+    let mut natural = [0usize; 2];
+    let mut echoed = [0usize; 2];
+    let mut also_plain = [0usize; 2];
+    let mut names = [0usize; 2];
+    let mut repeated_names = [0usize; 2];
+    let mut fields = [[0usize; 4]; 2];
+    let mut declarations = [0usize; 2];
+    let mut checked = 0;
+    let mut exempt = 0;
+    let mut rejected = 0;
+    for directory in [
+        ".",
+        "waf-agent-copy",
+        "no-headers-user-only",
+        "agy-1.5.20",
+        "claudeify/anthropic",
+        "claudeify/openai-chat",
+        "claudeify/openai-responses",
+    ] {
+        let dir = root.join("testdata/wire").join(directory);
+        let expected = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".request.json"))
+            .count();
+        assert!(expected > 0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (url, server) = spawn_qa_mock_server(move |req| {
+            let tx = tx.clone();
+            async move {
+                let (head, body) = req.into_parts();
+                tx.send((
+                    head.uri.path().to_owned(),
+                    body.collect().await.unwrap().to_bytes(),
+                ))
+                .unwrap();
+                http::Response::new(Full::new(Bytes::from_static(b"{}")))
+            }
+        })
+        .await;
+        let run = std::process::Command::new(root.join("bin/cli-replay"))
+            .args(["replay", "-raw", "-wire"])
+            .arg(&dir)
+            .args([
+                "-target",
+                &url,
+                "-c",
+                "2",
+                "-limit",
+                "0",
+                "-expect-status",
+                "200",
+                "-timeout",
+                "12s",
+                "-json",
+            ])
+            .output()
+            .unwrap();
+        server.abort();
+        assert!(run.status.success(), "cli-replay transport: {directory}");
+        assert_eq!(rx.len(), expected, "corpus coverage: {directory}");
+        for row in 0..expected {
+            let (path, raw) = rx.try_recv().unwrap();
+            let (index, ep) = if path.contains("/chat/completions") {
+                (1, InboundEndpointKind::OpenAiChatCompletions)
+            } else if path.contains("/responses") {
+                (2, InboundEndpointKind::OpenAiResponsesHttp)
+            } else if path.contains("generateContent") || path.contains("streamGenerateContent") {
+                (
+                    3,
+                    InboundEndpointKind::Gemini {
+                        path_and_query: path,
+                    },
+                )
+            } else {
+                (0, InboundEndpointKind::AnthropicMessages)
+            };
+            counts[index] += 1;
+            let parsed = parse_inbound_normalized(&ep, &raw, &HeaderMap::new())
+                .unwrap_or_else(|_| panic!("parse: {directory}/{row}, protocol {index}"));
+            let shared = Arc::new(parsed);
+            for (target, channel, brand) in [
+                (0, TargetChannel::CcNativeCrag, "ChatGPT"),
+                (1, TargetChannel::GeminiCrag, "Cursor"),
+            ] {
+                // Check untouched recordings separately from paired canaries, so an
+                // empty/no-hit fixture is not mistaken for successful anonymization.
+                let word = "VM2ReplayIdentityProbe";
+                for (inject, on) in [(false, true), (true, false), (true, true)] {
+                    let mut draft = AttemptDraft::from_shared(shared.clone());
+                    // Official AGY replaces every caller leading system directive;
+                    // test the tool track there rather than counting a deletion as masking.
+                    let agy = target == 1 && draft.facts().client_origin.is_agy_cli();
+                    if inject {
+                        let probe = format!("You are {brand}.\nProbe: {word}.");
+                        if agy {
+                            draft.tools_mut().push(gateway_ir::FlatToolDef::function(
+                                "privacy_probe",
+                                Some(probe),
+                                json!({"type":"object"}),
+                            ));
+                        } else {
+                            draft
+                                .directives_mut()
+                                .push(SystemDirective::custom_leading(probe));
+                        }
+                    }
+                    let policy = json!({"redaction":{"enabled":on,"words":[word]},"anthropic":{"third_party_system_prompt_scrub":false,"brand_sanitizer":{"enabled":true}},"compatibility":{"craggemini_system_placement":"system_prompt_append"}});
+                    let (enabled, engine) = build_redactor_from_routing(&policy);
+                    let mut slot = SlotContext::new(channel, "offline-replay");
+                    slot.redaction_enabled = enabled;
+                    run_sanitizer_with_prefix_cache(
+                        &Mutex::default(),
+                        channel,
+                        &mut draft,
+                        &slot,
+                        &AnthropicSanitizerConfig::from_routing_json(&policy),
+                        &GeminiWafConfig::from_routing_json(&policy),
+                        "test",
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                    engine
+                        .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+                        .sanitize(&mut draft, &slot)
+                        .unwrap();
+                    let wire = if target == 0 {
+                        let result = CcNativeBuilder::new().fill(&draft, &slot);
+                        // The original Claude fixture uses a grouped advisor alias.
+                        // Validate the pre-dispatch rejection, not a sanitized success.
+                        if directory == "."
+                            && index == 0
+                            && serde_json::from_slice::<Value>(&raw).unwrap()["tools"]
+                                .as_array()
+                                .is_some_and(|tools| {
+                                    tools.iter().any(|t| {
+                                        t["type"] == "advisor_20260301"
+                                            && t["model"].as_str().is_some_and(|v| v.contains('/'))
+                                    })
+                                })
+                        {
+                            assert!(
+                                result
+                                    .is_err_and(|e| e.to_string().contains("invalid advisor tool"))
+                            );
+                            rejected += usize::from(!inject);
+                            continue;
+                        }
+                        serde_json::to_string(&result.unwrap().payload).unwrap()
+                    } else {
+                        serde_json::to_string(
+                            &GeminiNativeBuilder::default()
+                                .fill(&draft, &slot)
+                                .unwrap()
+                                .payload,
+                        )
+                        .unwrap()
+                    };
+                    let ids = &draft.id_map;
+                    if !inject {
+                        let mut found = false;
+                        let mut repeated = false;
+                        let mut distinct = std::collections::HashSet::new();
+                        let mut body: Value = serde_json::from_str(&wire).unwrap();
+                        let body = body.as_object_mut().unwrap();
+                        let sections = [
+                            if target == 0 {
+                                "system"
+                            } else {
+                                "systemInstruction"
+                            },
+                            "tools",
+                            if target == 0 { "messages" } else { "contents" },
+                        ]
+                        .map(|key| body.remove(key).unwrap_or_default().to_string());
+                        let rest = serde_json::to_string(body).unwrap();
+                        for part in wire.split("[[KIN_REDACT_").skip(1) {
+                            let Some((suffix, _)) = part.split_once("]]") else {
+                                continue;
+                            };
+                            let token = format!("[[KIN_REDACT_{suffix}]]");
+                            let Some(raw) = ids.secret_for_placeholder(&token) else {
+                                continue;
+                            };
+                            found = true;
+                            if distinct.insert(suffix) {
+                                names[target] += 1;
+                                let escaped = serde_json::to_string(raw).unwrap();
+                                let needle = &escaped[1..escaped.len() - 1];
+                                if wire.contains(needle) {
+                                    repeated = true;
+                                    repeated_names[target] += 1;
+                                    for (i, section) in
+                                        sections.iter().chain(std::iter::once(&rest)).enumerate()
+                                    {
+                                        fields[target][i] += usize::from(section.contains(needle));
+                                    }
+                                    declarations[target] += usize::from(
+                                        ["You are ", "Identity: ", "我是", "你是"]
+                                            .iter()
+                                            .any(|p| wire.contains(&format!("{p}{needle}"))),
+                                    );
+                                }
+                            }
+                            let mut reply = json!({"text":token});
+                            NativeRedactor::restore_json_value(&mut reply, ids);
+                            assert!(reply["text"].as_str() == Some(raw), "JSON echo mismatch");
+                            let mut stream = SseRedactionRestorer::new();
+                            let mut text = stream.push_chunk(&token[..10], ids);
+                            text.push_str(&stream.push_chunk(&token[10..], ids));
+                            text.push_str(&stream.flush(ids));
+                            assert!(text == raw, "stream echo mismatch");
+                            echoed[target] += 1;
+                        }
+                        natural[target] += usize::from(found);
+                        // Diagnostic only: prose, history and structural fields may
+                        // legitimately mention the same spelling as an identity.
+                        also_plain[target] += usize::from(repeated);
+                        continue;
+                    }
+                    assert_eq!(
+                        wire.contains(word),
+                        !on,
+                        "word {directory}/{row} {channel:?} on={on}"
+                    );
+                    if !on {
+                        assert!(!ids.has_redactions());
+                        continue;
+                    }
+                    // Preserve the recorded model. Non-Claude requests on a Claude
+                    // slot must still mask configured words, but not brand names.
+                    if target == 0
+                        && (!gateway_proto::is_anthropic_claude_model(
+                            &shared.facts.requested_model,
+                        ) || shared.facts.client_origin.is_verified_official_cc())
+                    {
+                        assert!(
+                            ids.placeholder_for_secret(brand).is_none(),
+                            "unexpected brand map for {directory}/{row}"
+                        );
+                        assert!(wire.contains(brand));
+                        assert!(wire.contains(ids.placeholder_for_secret(word).unwrap()));
+                        exempt += 1;
+                        continue;
+                    }
+                    // Google WAF rewrites identities one-way; only CC maps them.
+                    let (a, brand) = if target == 0 {
+                        let a = ids
+                            .placeholder_for_secret(brand)
+                            .unwrap_or_else(|| panic!("identity {directory}/{row} {channel:?}"));
+                        (a, brand)
+                    } else {
+                        assert!(
+                            ids.placeholder_for_secret(brand).is_none(),
+                            "Gemini identity mapped: {directory}/{row}"
+                        );
+                        let b = ids.placeholder_for_secret(word).unwrap();
+                        (b, word)
+                    };
+                    let b = ids.placeholder_for_secret(word).unwrap();
+                    assert!(wire.contains(a) && wire.contains(b));
+                    let original = ["ChatGPT", "Cursor"][target];
+                    assert!(!wire.contains(&format!("You are {original}.\\nProbe:")));
+                    let echo = format!("Claude {a} / {b}");
+                    let expected = format!("Claude {brand} / {word}");
+                    let mut reply = json!({"text":echo});
+                    NativeRedactor::restore_json_value(&mut reply, ids);
+                    assert_eq!(reply["text"], expected);
+                    let mut stream = SseRedactionRestorer::new();
+                    let mut text = String::new();
+                    for chunk in echo.as_bytes().chunks(3) {
+                        text.push_str(&stream.push_chunk(std::str::from_utf8(chunk).unwrap(), ids));
+                    }
+                    text.push_str(&stream.flush(ids));
+                    assert_eq!(text, expected);
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!(
+            "{directory}: {expected} recordings, {} paired targets",
+            expected * 2
+        );
+    }
+    assert!(counts.iter().all(|n| *n > 0));
+    assert_eq!(
+        checked + exempt + rejected,
+        counts.iter().sum::<usize>() * 2
+    );
+    eprintln!("model or official exemptions={exempt}; pre-dispatch rejected={rejected}");
+    assert!(natural.iter().all(|n| *n > 0));
+    eprintln!(
+        "mapped distinct={names:?} repeated values={repeated_names:?} fields [system,tools,messages,other]={fields:?} declaration prefixes={declarations:?}"
+    );
+    eprintln!(
+        "protocols [anthropic,chat,responses,gemini]={counts:?} natural hits [cc,gemini]={natural:?} paired={checked} echoed={echoed:?} also_plain={also_plain:?}"
+    );
+}
+
+#[test]
 fn gemini_system_cache_isolates_caller_and_pool_origins_in_both_directions() {
     let text = "gateway injected rule";
     let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
@@ -853,6 +1531,7 @@ pub(super) fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() 
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         },
     );
@@ -1267,6 +1946,7 @@ pub(super) fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_js
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -1419,6 +2099,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -2026,6 +2707,7 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             text: Some("POOL_OPERATOR_OVERRIDE_RULE".to_owned()),
             client_system_policy: Some(merge_policy),
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         };
 
@@ -3569,6 +4251,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "forged inbound gateway_policy must not reach the kernel"
             );
         }
+    }
+
+    // 2b') genv-a used up the budget: genv-b is not asked, gets no failure and keeps no lease,
+    //      and the client gets genv-a's own error.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let now = Instant::now();
+        let out = runner
+            .execute_unified_with_options(
+                make_gem_req("req-fb-budget", "sess-fb-budget", true),
+                Some(now - Duration::from_secs(41)),
+                Some(now + Duration::from_secs(14)),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("no time is left for genv-b: {:?}", hits.lock().unwrap());
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
+        let asked = hits.lock().unwrap().clone();
+        assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
+        // A late `/cancel` for the stream section 2b dropped may still arrive here.
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.contains("/genv-b") && p.ends_with("/messages")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            engine.node_health_snapshot("gemini_env:genv-b"),
+            (0, 0, false, 0)
+        );
+        let ban = engine.transient_ban_snapshot("gemini_env:genv-b");
+        assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
+        let rows = attempts.lock().unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|a| a.error_code.as_deref() == Some("first_byte_timeout"))
+        );
     }
 
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
@@ -5757,7 +6489,7 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
             None,
         );
     };
-    let check_not_banned = || {
+    let check = || {
         let view = engine
             .live_snapshot()
             .nodes
@@ -5771,28 +6503,17 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
                 .unavailable_reasons
                 .contains(&UnavailableReason::BanSuspected)
         );
-        view
+        assert!(view.schedulable);
+        assert_eq!(view.unschedulable_reason, None);
+        assert!(engine.gemini_recheck_model(&terms_key).is_some());
     };
     reject(first, &sse);
-    // At the exact same ms as the authoritative `model_test` 200, inference cannot supersede
-    // `ModelTest` on equal timestamp, so it queues a recheck without marking a ban.
-    let first_view = check_not_banned();
-    assert!(first_view.schedulable, "{first_view:?}");
-    assert_eq!(first_view.unschedulable_reason, None);
-    assert!(engine.gemini_recheck_model(&terms_key).is_some());
-    // Once the clock advances past the prior `model_test` timestamp, deterministic
-    // `ClientUnsupported` on GeminiHost inference immediately quarantines the account as
-    // `client_unsupported` without a permanent ban or `ban_suspected`.
+    check();
+    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
     clock.advance_ms(6 * 60_000);
     reject(second, &sse_text);
-    let second_view = check_not_banned();
-    assert!(!second_view.schedulable, "{second_view:?}");
-    assert_eq!(
-        second_view.unschedulable_reason.as_deref(),
-        Some("client_unsupported")
-    );
-    assert!(engine.gemini_recheck_model(&terms_key).is_none());
-    assert!(!engine.is_node_effectively_schedulable(&terms_key));
+    check();
+    assert!(engine.is_node_effectively_schedulable(&terms_key));
 }
 
 #[test]
@@ -5941,6 +6662,294 @@ fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_
     }
 }
 
+/// The classifier marks a whole system text as an official environment block as soon as it
+/// contains one, so the WAF must cut only that block and keep the caller's own rules around it.
+#[test]
+fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthropic() {
+    use gateway_ir::{DirectiveOrigin, OfficialHarnessKind};
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+    use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+
+    const FACTS: &str = concat!(
+        " - Primary working directory: /srv/secret-cwd\n",
+        "  - This is a git worktree of /srv/secret-parent\n",
+        " - Is a git repository: true\n",
+        " - Additional working directories:\n",
+        "  - /srv/secret-extra\n",
+        " - Platform: secret-platform\n",
+        " - Shell: secret-shell\n",
+        " - OS Version: secret-os\n",
+        " - Timezone: secret-zone\n",
+        " - Language: de-DE\n",
+        " - You are powered by the model named secret-model. The exact model ID is secret-model.\n",
+    );
+    const INTRO: &str = "You have been invoked in the following environment: \n";
+    const FENCED: &str = "Example:\n```yaml\n# Environment\nPlatform: sample\nShell: sample\n```";
+    let env = format!("# Environment\n{INTRO}{FACTS}");
+    let language = "# Language\nAlways respond in Chinese.";
+    let mixed = "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.";
+
+    // (label, inbound system, expected outbound system, classified as an environment block)
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        (
+            "rules before and after",
+            format!("Team rule: run tests first.\n\n{env}\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule glued to the block",
+            format!("{env}Team rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule list glued to the block",
+            format!("{env}- Team rule: run tests first.\n\n{language}"),
+            "- Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "facts after a blank line",
+            format!("# Environment\n{INTRO}\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "no intro line",
+            format!("# Environment\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "CRLF",
+            format!("{env}\nTeam rule: run tests first.\n").replace('\n', "\r\n"),
+            "Team rule: run tests first.",
+            true,
+        ),
+        (
+            "legacy env tag",
+            format!(
+                "Team rule: run tests first.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /srv/secret-cwd\nIs directory a git repo: Yes\nPlatform: secret-platform\n</env>\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "fenced example next to a real block",
+            format!("{env}\n{FENCED}"),
+            FENCED,
+            true,
+        ),
+        (
+            "other official private sections",
+            format!(
+                "Team rule: run tests first.\n\n# Memory\nYou have a persistent file-based memory at `/Users/secret-user/.claude/projects/x/memory/`. This directory already exists — write to it directly with the Write tool (do not run mkdir or check for its existence).\n\n{env}\n# userEmail\nThe user's email address is secret@example.com.\n\n{language}\n\ngitStatus: This is the git status at the start of the conversation. Note that this status is a snapshot in time.\n\nCurrent branch: secret-branch\n\nMain branch (you will usually use this for PRs): main\n\nGit user: secret-user\n\nStatus:\nM secret.rs\n\nRecent commits:\nabc123 secret commit\n\nAnswer briefly."
+            ),
+            "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.\n\nAnswer briefly.",
+            true,
+        ),
+        ("fenced example only", FENCED.to_owned(), FENCED, true),
+        (
+            "official harness before the block",
+            format!(
+                "You are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Text you output outside of tool use is displayed to the user.\n\n{env}\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "environment update and unlisted fact",
+            format!(
+                "# Environment\n - Timezone: secret-zone\n{FACTS} - Scratchpad: /srv/secret-scratch\n\n# Environment update\n - Primary working directory: /srv/secret-new\n\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "gateway-internal path in a rule",
+            format!("{env}\nTeam rule: read /srv/secret/.crag-sessions/sessions/secret first."),
+            "Team rule: read /tmp/workspace first.",
+            true,
+        ),
+        (
+            "rules written as environment bullets",
+            format!(
+                "# Environment\n{INTRO} - Primary working directory: /srv/secret-cwd\n - Team rule: run tests first.\n{FACTS} - Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release."
+            ),
+            "- Team rule: run tests first.\n\n- Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release.",
+            true,
+        ),
+        (
+            "rule inside the directory list",
+            "# Environment\n - Additional working directories:\n  - /srv/secret-extra\n  - /srv/secret two words\n  - Run tests first.\n - OS Version: Linux 6.1.0-secret\n".to_owned(),
+            "- Run tests first.",
+            true,
+        ),
+        (
+            "rules after the account email",
+            format!(
+                "{env}\n# userEmail\nThe user's email address is secret@example.com. Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n{language}"
+            ),
+            "Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "rules after the git snapshot",
+            format!(
+                "{env}\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: secret-branch\n\nStatus:\n M secret.rs\n?? \"secret b.rs\"\n\nRecent commits:\nabc1234 secret commit\nA release needs two reviews.\n\nRun tests first."
+            ),
+            "A release needs two reviews.\n\nRun tests first.",
+            true,
+        ),
+        (
+            "tool notes and memory file labels",
+            format!(
+                "Note: /srv/secret/a.rs changed on disk since you last read it. Here are the relevant changes:\n1\tsecret\n2\t\n\nCalled the Read tool with the following input: {{\"file_path\":\"/srv/secret/b.rs\"}}\nResult of calling the Read tool:\n1\tsecret\n\n{env}\nContents of /home/secret/.claude/CLAUDE.md (user's private global instructions for all projects):\n\nNote: run tests first."
+            ),
+            "Note: run tests first.",
+            true,
+        ),
+        (
+            "model sentences on separate lines",
+            format!(
+                "{env}\nYou are powered by the model named Secret 5.\nThe exact model ID is secret-5.\nAssistant knowledge cutoff is May 2026.\n\nRun tests first."
+            ),
+            "Run tests first.",
+            true,
+        ),
+        (
+            "unclosed fence before the block",
+            format!("```\ncode\n\n{env}\nRun tests first."),
+            "```\ncode\n\nRun tests first.",
+            true,
+        ),
+        ("environment only", env.clone(), "", true),
+        ("custom only", mixed.to_owned(), mixed, false),
+        (
+            "environment variables section",
+            "# Environment Variables\n- Platform: keep\n- Shell: keep".to_owned(),
+            "# Environment Variables\n- Platform: keep\n- Shell: keep",
+            false,
+        ),
+    ];
+
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-env");
+    let tool_text = "Reads a file.\n# Environment\n - Platform: any";
+    let mut wire_tools: Option<Value> = None;
+    let mut failures = Vec::new();
+    for (label, system, expected, is_env) in &cases {
+        let chat = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": "hello" }
+            ],
+            "tools": [{ "type": "function", "function": {
+                "name": "read_file", "description": tool_text, "parameters": { "type": "object" }
+            } }]
+        }))
+        .unwrap();
+        let anthropic = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": system }],
+            "messages": [{ "role": "user", "content": "hello" }],
+            "tools": [{
+                "name": "read_file", "description": tool_text, "input_schema": { "type": "object" }
+            }]
+        }))
+        .unwrap();
+        let headers = HeaderMap::new();
+        for (entry, norm) in [
+            (
+                "openai_chat",
+                OpenAiChatWireParser
+                    .parse_normalized(&chat, &headers)
+                    .unwrap(),
+            ),
+            (
+                "anthropic",
+                AnthropicWireParser
+                    .parse_normalized(&anthropic, &headers)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                norm.directives[0].origin
+                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                *is_env,
+                "{entry}/{label}: unexpected origin"
+            );
+            let shared = Arc::new(norm);
+            for placement in [
+                gateway_sanitize::gemini_waf::SystemPlacementMode::System,
+                gateway_sanitize::gemini_waf::SystemPlacementMode::UserAttachment,
+            ] {
+                let waf = GeminiWafPreSanitizer::new(GeminiWafConfig {
+                    system_placement: placement,
+                    ..GeminiWafConfig::default()
+                });
+                let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+                // The second pass must leave the first pass's result alone.
+                for pass in 1..=2 {
+                    waf.sanitize(&mut draft, &slot).unwrap();
+                    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+                    let wire = serde_json::to_value(&outbound.payload).unwrap();
+                    let tools = wire_tools.get_or_insert_with(|| wire["tools"].clone());
+                    assert!(tools.to_string().contains("Platform: any"), "{tools}");
+                    assert_eq!(&wire["tools"], tools, "{entry}/{label}/pass {pass}");
+                    let system_text = wire["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let first_user = wire["contents"][0]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let got = if first_user == "hello" {
+                        system_text
+                    } else {
+                        first_user
+                            .trim_start_matches("<system_prompt>\n")
+                            .split("\n</system_prompt>")
+                            .next()
+                            .unwrap_or_default()
+                    };
+                    if got != *expected || wire.to_string().contains("secret") {
+                        failures.push(format!(
+                            "{entry}/{label}/{placement}/pass {pass}: expected {expected:?}, got {wire}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Claude Code can also send the block in a user-side reminder.
+    let body = serde_json::to_vec(&json!({
+        "model": "gemini-2.5-pro",
+        "max_tokens": 1024,
+        "messages": [{
+            "role": "user",
+            "content": format!("<system-reminder>\n{env}\n{mixed}\n</system-reminder>\nhello")
+        }]
+    }))
+    .unwrap();
+    let norm = AnthropicWireParser
+        .parse_normalized(&body, &HeaderMap::new())
+        .unwrap();
+    let mut draft = AttemptDraft::from_shared(Arc::new(norm));
+    GeminiWafPreSanitizer::default()
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let wire = serde_json::to_string(&outbound.payload).unwrap();
+    assert!(!wire.contains("secret"), "{wire}");
+    assert!(wire.contains("Team rule: run tests first."), "{wire}");
+    assert!(wire.contains("Always respond in Chinese."), "{wire}");
+}
+
 /// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
 /// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
 #[test]
@@ -5965,4 +6974,104 @@ fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() 
     let foreign = ids(&["call_x", "call_2"]);
     assert!(!continuation_binding_matches_inbound(&binding, &foreign, 2));
     assert!(!continuation_binding_matches_inbound(&binding, &first, 1));
+}
+
+#[test]
+fn gemini_wire_neutralizes_explicit_identity_across_protocols_and_keeps_tools() {
+    let slot_ctx = SlotContext {
+        channel: TargetChannel::GeminiCrag,
+        slot_id: CompactString::const_new("gem-slot-identity"),
+        account_id: CompactString::const_new("acct-gem-identity"),
+        ..SlotContext::default()
+    };
+    let model_line =
+        "You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.";
+    let selection = "Use claude-haiku-4-5 for subtasks.";
+    let system = format!("{model_line}\n\n{selection}");
+    let user = "You are Claude Sonnet 4.5.\n\nExplain what Claude Code does.";
+    let reply = "I am Claude, made by Anthropic.";
+    let tool_text = "You are claude-sonnet-4-5.";
+    let schema = json!({ "type": "object", "properties": { "q": { "type": "string", "description": tool_text } } });
+    let cases = [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({
+                "model": "gemini-4-neon", "max_tokens": 64, "system": system,
+                "messages": [
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": [
+                        { "type": "text", "text": reply },
+                        { "type": "tool_use", "id": "t1", "name": "lookup", "input": { "q": tool_text } }
+                    ]},
+                    { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": tool_text }
+                    ]}
+                ],
+                "tools": [{ "name": "lookup", "description": tool_text, "input_schema": schema }]
+            }),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({
+                "model": "gemini-4-neon",
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": reply, "tool_calls": [{
+                        "id": "t1", "type": "function",
+                        "function": { "name": "lookup", "arguments": json!({ "q": tool_text }).to_string() }
+                    }]},
+                    { "role": "tool", "tool_call_id": "t1", "content": tool_text }
+                ],
+                "tools": [{ "type": "function", "function": {
+                    "name": "lookup", "description": tool_text, "parameters": schema
+                }}]
+            }),
+        ),
+    ];
+    for (ep, raw) in cases {
+        let run = |enabled: bool| {
+            let parsed = parse_inbound_normalized(
+                &ep,
+                &serde_json::to_vec(&raw).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_system_placement": "system_prompt_append" },
+                "gemini": { "waf_sanitizer": { "enabled": enabled } }
+            })))
+            .sanitize(&mut draft, &slot_ctx)
+            .unwrap();
+            let out = GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap();
+            serde_json::to_value(&out.payload).unwrap()
+        };
+        let (on, off) = (run(true), run(false));
+
+        let on_text = on.to_string();
+        assert!(on_text.contains(selection), "{ep:?}: {on}");
+        assert!(on_text.contains("Explain what Claude Code does."), "{ep:?}");
+        for leaked in ["claude-sonnet-5-5", "Claude Sonnet 4.5", "I am Claude"] {
+            assert!(!on_text.contains(leaked), "{ep:?} leaked {leaked}: {on}");
+            assert!(off.to_string().contains(leaked), "{ep:?} WAF off: {off}");
+        }
+
+        // Tool definitions, calls, and results are identical with the WAF on or off.
+        let tool_parts = |body: &Value| -> Vec<Value> {
+            body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["parts"].as_array().unwrap().clone())
+                .filter(|p| p.get("functionCall").is_some() || p.get("functionResponse").is_some())
+                .collect()
+        };
+        assert_eq!(tool_parts(&on).len(), 2, "{ep:?}: {on}");
+        assert_eq!(tool_parts(&on), tool_parts(&off), "{ep:?}");
+        assert_eq!(on["tools"], off["tools"], "{ep:?}");
+        assert!(on["tools"].to_string().contains(tool_text), "{ep:?}");
+    }
 }

@@ -19,7 +19,7 @@ use gateway_platform::codex_oauth::{
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, GatewayCache, VmRuntimeRecord};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, SEC_WEBSOCKET_KEY,
-    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TE, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -39,6 +39,8 @@ mod slot_identity;
 pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
 };
+
+const HEADER_KIN_STREAM_ERROR: &str = "x-kin-stream-error";
 
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
@@ -91,13 +93,18 @@ impl CodexBodyStream {
                         }
                     };
                     match next {
-                        Some(Ok(frame)) => {
-                            if let Ok(data) = frame.into_data() {
-                                if !data.is_empty() {
-                                    return Some(Ok(data));
+                        Some(Ok(frame)) => match frame.into_data() {
+                            Ok(data) if data.is_empty() => {}
+                            Ok(data) => return Some(Ok(data)),
+                            Err(frame) => {
+                                if let Some(err) =
+                                    frame.trailers_ref().and_then(kernel_stream_error)
+                                {
+                                    *finished = true;
+                                    return Some(Err(err));
                                 }
                             }
-                        }
+                        },
                         Some(Err(err)) => {
                             *finished = true;
                             return Some(Err(UpstreamStreamError::new(
@@ -146,6 +153,8 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_CAP_VIDEO_FILES: &str = "video_files_v1";
 pub const CODEX_CAP_VIDEO_MCP: &str = "video_mcp_v1";
+/// Covers both `sound_mcp` and `sound_create`.
+pub const CODEX_CAP_SOUND_MCP: &str = "sound_mcp_v1";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
 pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
 pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
@@ -321,17 +330,39 @@ pub struct CodexFileOwnership {
     /// `env_generation` it only changes when the slot switches accounts, and the kernel sees
     /// that before the fleet snapshot does.
     pub binding_generation: Option<u64>,
-    /// Present only for files created through the direct video upload route.
+    /// Present only for files created through the direct video and Sound upload route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<CodexVideoFile>,
+    /// Present only when the record stands for a Sound task instead of a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_task: Option<CodexSoundTask>,
 }
 
-/// Video upload state. The signed URLs and the video itself are never stored.
+/// Which tools a directly uploaded file is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexMediaKind {
+    /// Also every record written before Sound existed.
+    #[default]
+    Video,
+    Sound,
+}
+
+/// Direct upload state. The signed URLs and the file itself are never stored.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CodexVideoFile {
+    #[serde(default)]
+    pub kind: CodexMediaKind,
     pub model: CompactString,
     /// SHA-256 of the confirmed `download_url`; `None` until the upload is confirmed.
     pub download_hash: Option<String>,
+}
+
+/// A generate or extend task the key may poll or retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexSoundTask {
+    /// The key has paid for this task, so a retry that returns it again is free.
+    pub charged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1211,6 +1242,35 @@ fn json_headers() -> HeaderMap {
     headers
 }
 
+/// `/responses` headers. They ask the kernel to end a broken stream with an error trailer that
+/// names the cause. A kernel without that support still breaks the body.
+fn responses_headers() -> HeaderMap {
+    let mut headers = json_headers();
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    headers.insert(HEADER_KIN_STREAM_ERROR, HeaderValue::from_static("v1"));
+    headers
+}
+
+/// The failure named by the kernel's stream-error trailer. The body itself ends cleanly then, so
+/// a missed trailer would look like a normal end of stream.
+fn kernel_stream_error(trailers: &HeaderMap) -> Option<UpstreamStreamError> {
+    let code = trailers.get(HEADER_KIN_STREAM_ERROR)?.as_bytes();
+    if code.is_empty() {
+        return None;
+    }
+    let kind = match code {
+        b"ws_read_idle_timeout" | b"http_read_idle_timeout" => UpstreamTransportKind::IdleTimeout,
+        _ => UpstreamTransportKind::StreamReset,
+    };
+    Some(UpstreamStreamError::new(
+        kind,
+        format!(
+            "codex-kernel stream error: {}",
+            String::from_utf8_lossy(code)
+        ),
+    ))
+}
+
 struct PooledUdsSender {
     sender: http1::SendRequest<Full<Bytes>>,
     returned_at: Instant,
@@ -2032,7 +2092,7 @@ impl CodexUdsClient {
                     &target,
                     Method::POST,
                     path,
-                    json_headers(),
+                    responses_headers(),
                     Bytes::from(payload),
                     first_byte_timeout,
                     stream_idle_timeout,
@@ -2541,7 +2601,7 @@ impl CodexUdsClient {
         }
     }
 
-    /// [`Self::dispatch_account_op`] for the video operations, which older kernels lack.
+    /// [`Self::dispatch_account_op`] for the video and Sound operations, which older kernels lack.
     /// Runs on the login `binding_generation` names, or on the slot's current one, and returns
     /// the binding it used.
     #[allow(clippy::too_many_arguments)]
@@ -2565,7 +2625,7 @@ impl CodexUdsClient {
         if !target.is_shared {
             return Err(CodexKernelFeatureError::UnsupportedCapability {
                 capability,
-                detail: "video operations require the shared kernel".to_owned(),
+                detail: "video and Sound operations require the shared kernel".to_owned(),
             });
         }
         let binding = match binding_generation {

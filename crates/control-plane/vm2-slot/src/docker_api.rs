@@ -162,30 +162,6 @@ impl MemoryDocker {
         Self::default()
     }
 
-    pub fn add_container(&self, name: &str, c: FakeContainer) {
-        self.state
-            .lock()
-            .unwrap()
-            .containers
-            .insert(name.to_string(), c);
-    }
-
-    pub fn add_image(&self, reference: &str, id: &str) {
-        self.state
-            .lock()
-            .unwrap()
-            .images
-            .insert(reference.to_string(), id.to_string());
-    }
-
-    pub fn add_network(&self, n: NetworkInfo) {
-        self.state.lock().unwrap().networks.push(n);
-    }
-
-    pub fn set_faults(&self, f: Faults) {
-        self.state.lock().unwrap().faults = f;
-    }
-
     pub fn calls(&self) -> Vec<String> {
         self.state.lock().unwrap().calls.clone()
     }

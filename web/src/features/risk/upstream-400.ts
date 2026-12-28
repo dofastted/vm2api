@@ -1,3 +1,5 @@
+import type { HardRulesPolicy, RiskAuditPolicy } from '@/types/panel-routing'
+
 /**
  * Mirrors `UPSTREAM_400_CATEGORIES` in `vm2-risk/src/upstream.rs`.
  */
@@ -44,6 +46,115 @@ export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
 
 export const DEFAULT_SESSION_BLOCK_MINUTES = 10
 export const DEFAULT_BAN_STEPS = [10, 30, 1440, 0] as const
+export const DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD = 95
+export const UPSTREAM_400_SIMILARITY_MIN = 60
+export const UPSTREAM_400_SIMILARITY_MAX = 100
+export const UPSTREAM_400_SIMILARITY_PRESETS = [80, 85, 90, 95, 100] as const
+
+export const DEFAULT_HIGH_RISK_MAX_RPM = 20
+export const HIGH_RISK_MAX_RPM_MIN = 1
+export const HIGH_RISK_MAX_RPM_MAX = 100_000
+export const DEFAULT_HIGH_RISK_RPM_WINDOW_SEC = 60
+export const HIGH_RISK_RPM_WINDOW_MIN = 1
+export const HIGH_RISK_RPM_WINDOW_MAX = 3_600
+
+export function validateUpstream400SimilarityThreshold(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= UPSTREAM_400_SIMILARITY_MIN &&
+    value <= UPSTREAM_400_SIMILARITY_MAX
+  )
+}
+
+export function resolveUpstream400SimilarityThreshold(
+  value?: number | null
+): number {
+  const n = Number(value)
+  return validateUpstream400SimilarityThreshold(n)
+    ? n
+    : DEFAULT_UPSTREAM_400_SIMILARITY_THRESHOLD
+}
+
+export function validateHighRiskRpmConfig(
+  maxRpm: number,
+  windowSec: number
+): boolean {
+  return (
+    Number.isInteger(maxRpm) &&
+    maxRpm >= HIGH_RISK_MAX_RPM_MIN &&
+    maxRpm <= HIGH_RISK_MAX_RPM_MAX &&
+    Number.isInteger(windowSec) &&
+    windowSec >= HIGH_RISK_RPM_WINDOW_MIN &&
+    windowSec <= HIGH_RISK_RPM_WINDOW_MAX
+  )
+}
+
+export type Tier2Draft = {
+  hard_rules_enabled: boolean
+  block_system_prompt_rewrite: boolean
+  hard_rules: Required<
+    Pick<
+      HardRulesPolicy,
+      | 'distill_enabled'
+      | 'nsfw_enabled'
+      | 'malicious_enabled'
+      | 'rpm_enabled'
+      | 'concurrency_enabled'
+      | 'duplicate_enabled'
+      | 'max_rpm'
+      | 'max_concurrency'
+      | 'duplicate_window_sec'
+      | 'duplicate_max_repeats'
+      | 'high_risk_rpm_enabled'
+      | 'high_risk_max_rpm'
+      | 'high_risk_rpm_window_sec'
+    >
+  >
+}
+
+export function tier2DraftOf(policy: RiskAuditPolicy): Tier2Draft {
+  const hr = policy.hard_rules ?? {}
+  const highRiskMaxRpm =
+    typeof hr.high_risk_max_rpm === 'number' &&
+    Number.isInteger(hr.high_risk_max_rpm) &&
+    hr.high_risk_max_rpm >= HIGH_RISK_MAX_RPM_MIN &&
+    hr.high_risk_max_rpm <= HIGH_RISK_MAX_RPM_MAX
+      ? hr.high_risk_max_rpm
+      : DEFAULT_HIGH_RISK_MAX_RPM
+  const highRiskWindowSec =
+    typeof hr.high_risk_rpm_window_sec === 'number' &&
+    Number.isInteger(hr.high_risk_rpm_window_sec) &&
+    hr.high_risk_rpm_window_sec >= HIGH_RISK_RPM_WINDOW_MIN &&
+    hr.high_risk_rpm_window_sec <= HIGH_RISK_RPM_WINDOW_MAX
+      ? hr.high_risk_rpm_window_sec
+      : DEFAULT_HIGH_RISK_RPM_WINDOW_SEC
+  return {
+    hard_rules_enabled: policy.hard_rules_enabled !== false,
+    block_system_prompt_rewrite: policy.block_system_prompt_rewrite !== false,
+    hard_rules: {
+      distill_enabled: hr.distill_enabled !== false,
+      nsfw_enabled: hr.nsfw_enabled !== false,
+      malicious_enabled: hr.malicious_enabled !== false,
+      rpm_enabled: hr.rpm_enabled !== false,
+      concurrency_enabled: hr.concurrency_enabled !== false,
+      duplicate_enabled: hr.duplicate_enabled !== false,
+      max_rpm: typeof hr.max_rpm === 'number' ? hr.max_rpm : 120,
+      max_concurrency:
+        typeof hr.max_concurrency === 'number' ? hr.max_concurrency : 16,
+      duplicate_window_sec:
+        typeof hr.duplicate_window_sec === 'number'
+          ? hr.duplicate_window_sec
+          : 60,
+      duplicate_max_repeats:
+        typeof hr.duplicate_max_repeats === 'number'
+          ? hr.duplicate_max_repeats
+          : 5,
+      high_risk_rpm_enabled: hr.high_risk_rpm_enabled === true,
+      high_risk_max_rpm: highRiskMaxRpm,
+      high_risk_rpm_window_sec: highRiskWindowSec,
+    },
+  }
+}
 
 export function validateBanSteps(steps: readonly number[]): boolean {
   if (!Array.isArray(steps) || steps.length === 0 || steps.length > 10) {

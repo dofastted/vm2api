@@ -373,14 +373,11 @@ impl GeminiPanel {
                 merged.insert(k.clone(), v.clone());
             }
             if pref_patch.get("schedulable") == Some(&Value::Bool(true)) {
-                self.retest(id, None, None).await?;
+                self.retest_for_enable(id).await?;
             }
             self.deps.prefs.patch(id, &merged).map_err(prefs_err)?;
             if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
-                match o {
-                    Some(n) => owners.set_owner(id, Some(n)),
-                    None => owners.remove(id),
-                }
+                owners.change_owner(id, o.as_deref());
             }
             if let (Some((net, geo, ip, true)), Some(i)) = (&synced, self.deps.identity.as_ref())
                 && truthy(net)
@@ -485,10 +482,7 @@ impl GeminiPanel {
             }
             if meta_attempted {
                 if let Some(owners) = self.deps.owners.as_ref() {
-                    match &previous_owner {
-                        Some(o) => owners.set_owner(id, Some(o)),
-                        None => owners.remove(id),
-                    }
+                    owners.change_owner(id, previous_owner.as_deref());
                 }
                 if let Some(s) = self.deps.supplier_tags.as_ref() {
                     s.set(id, previous_tag.as_ref());

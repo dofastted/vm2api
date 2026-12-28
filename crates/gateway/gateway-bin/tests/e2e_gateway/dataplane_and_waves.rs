@@ -770,11 +770,14 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
     let _ = release_tx.send(true);
     let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body1).contains("message_stop"));
-    assert_eq!(
-        handover.in_flight_count(),
-        0,
-        "InflightGuard must release after SSE EOF"
-    );
+    // EOF goes out before billing; the stream task keeps the guard until its writes finish.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handover.in_flight_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("InflightGuard must release after SSE EOF");
 
     // 6. Request #3 now succeeds cleanly because ConcurrencyPermit was released
     let resp3 = app
@@ -794,7 +797,13 @@ pub(crate) async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streami
         .unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
     let _ = resp3.into_body().collect().await.unwrap();
-    assert_eq!(handover.in_flight_count(), 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handover.in_flight_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("InflightGuard must release after SSE EOF");
 
     wired.stop_background_jobs();
     up_task.abort();

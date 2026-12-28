@@ -37,6 +37,114 @@ pub(super) fn is_model_only_from_overlay(
         || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
 }
 
+// Only inline text history can move without resolving response, tool or file ownership.
+fn self_contained_responses_history(body: &Value) -> bool {
+    if body.get("store") != Some(&Value::Bool(false))
+        || body.get("generate").is_some_and(|v| v != true)
+        || body.get("background").is_some_and(|v| v != false)
+        || body.get("tools").is_some_and(|tools| {
+            !tools
+                .as_array()
+                .is_some_and(|items| items.iter().all(|tool| tool["type"] == "function"))
+        })
+        || [
+            "previous_response_id",
+            "conversation",
+            "prompt",
+            "response_id",
+            "encrypted_content",
+            "turn_state",
+            "response",
+        ]
+        .iter()
+        .any(|key| body.get(key).is_some())
+        || body
+            .pointer("/client_metadata/x-codex-turn-state")
+            .is_some()
+    {
+        return false;
+    }
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saw_user = false;
+    for item in items {
+        if item.get("type").is_some_and(|kind| kind != "message")
+            || item.get("id").is_some()
+            || item.get("encrypted_content").is_some()
+            || item.get("call_id").is_some()
+            || item.get("tool_calls").is_some()
+        {
+            return false;
+        }
+        match item.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") => (),
+            Some("user") => saw_user = true,
+            Some("assistant") if saw_user => (),
+            _ => return false,
+        }
+        match item.get("content") {
+            Some(Value::String(text)) if !text.is_empty() => (),
+            Some(Value::Array(parts))
+                if !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("input_text" | "output_text")
+                        ) && part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                    }) => {}
+            _ => return false,
+        }
+    }
+    items.last().is_some_and(|item| item["role"] == "user")
+}
+
+#[test]
+fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
+    use serde_json::json;
+    let message = |role: &str| {
+        json!({"type":"message", "role":role,
+        "content":[{"type":"input_text", "text":"context"}]})
+    };
+    let mut body = json!({"store":false, "tools":[{"type":"function","name":"lookup"}], "input":[message("developer"), message("developer"), message("user")]});
+    assert!(self_contained_responses_history(&body));
+    body["input"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant", "content":[{"type":"output_text","text":"answer"}]}),
+        message("user"),
+        message("user"),
+    ]);
+    assert!(self_contained_responses_history(&body));
+    for extra in [
+        json!({"previous_response_id":"resp_unknown"}),
+        json!({"conversation":"conv_1"}),
+        json!({"generate":false}),
+        json!({"background":true}),
+        json!({"store":true}),
+        json!({"tools":[{"type":"file_search"}]}),
+        json!({"client_metadata":{"x-codex-turn-state":"state"}}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(!self_contained_responses_history(&invalid));
+    }
+    for item in [
+        json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+        json!({"type":"function_call_output","call_id":"call_1"}),
+        json!({"type":"item_reference","id":"msg_1"}),
+        json!({"role":"user","content":[{"type":"input_file","file_id":"file_1"}]}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["input"].as_array_mut().unwrap().insert(3, item);
+        assert!(!self_contained_responses_history(&invalid));
+    }
+}
+
 pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) ctx: &'a UnifiedRequestContext,
     pub(super) facts: &'a gateway_ir::RoutingFacts,
@@ -46,6 +154,8 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
     pub(super) panel_diagnostics: bool,
     pub(super) pinned_node_key: Option<&'a NodeKey>,
+    /// The model is switched off for Google accounts; only API endpoints may serve it.
+    pub(super) exclude_gemini_accounts: bool,
     pub(super) codex_slot_pin: Option<&'a NodeKey>,
     pub(super) codex_response_node: Option<&'a NodeKey>,
     pub(super) sched_model: &'a str,
@@ -607,7 +717,21 @@ impl FailoverRunner {
             }
         };
 
-        // Universal Fail-Closed Native Redactor
+        // CRAG can echo retained history. Never let an old numbered token resolve
+        // against this attempt's secrets. Other channels own their replay policy.
+        let scoped_redactor = (slot_ctx.redaction_enabled
+            && matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag
+                    | TargetChannel::CcNativeShm
+                    | TargetChannel::GeminiCrag
+            ))
+        .then(|| {
+            native_redactor
+                .clone()
+                .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+        });
+        let native_redactor = scoped_redactor.as_ref().unwrap_or(native_redactor);
         if let Err(red_err) = native_redactor.sanitize(&mut draft, slot_ctx) {
             let err = CanonicalStreamError {
                 code: CompactString::const_new("redaction_failed_closed"),
@@ -921,6 +1045,17 @@ impl FailoverRunner {
             } else {
                 None
             },
+            thinking_signature_replace_override: if acquired.prompt_policy.mode
+                == scheduler_proto::SystemPromptMode::ZeroInject
+            {
+                match acquired.prompt_policy.thinking_signature_replace_mode {
+                    scheduler_proto::ThinkingSignatureReplaceMode::On => Some(true),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Off => Some(false),
+                    scheduler_proto::ThinkingSignatureReplaceMode::Inherit => None,
+                }
+            } else {
+                None
+            },
         };
         AssembledAttemptSlotContext {
             sticky_switched,
@@ -1123,6 +1258,13 @@ impl FailoverRunner {
                 excluded.push(nk.clone());
             }
         }
+        if acq.exclude_gemini_accounts {
+            for n in &self.engine().config_snapshot().raw.nodes {
+                if n.node_type == NodeType::GeminiEnv && !excluded.contains(&n.node_key) {
+                    excluded.push(n.node_key.clone());
+                }
+            }
+        }
         // Google AI Plan / dual-transport candidate filtering:
         // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
         // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
@@ -1262,6 +1404,14 @@ impl FailoverRunner {
             is_tool_continuation: acq.is_tool_continuation,
             has_trailing_tool_results: acq.has_trailing_tool_results,
             codex_response_node: acq.codex_response_node.cloned(),
+            self_contained_responses: !skip_session_gate
+                && acq.model_family == ModelFamily::Openai
+                && acq.inbound_proto == WireProtocol::OpenAiResponses
+                && !acq.has_previous_response_id
+                && !acq.is_tool_continuation
+                && acq.codex_slot_pin.is_none()
+                && !acq.ctx.headers.contains_key("x-codex-turn-state")
+                && self_contained_responses_history(acq.inbound_body_json),
             // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
             // never misclassify `claude-opus-*` as Max-only Fable!
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),

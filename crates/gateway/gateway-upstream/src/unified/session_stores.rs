@@ -3833,6 +3833,536 @@ impl GeminiSystemPrefixAffinityStore {
     }
 }
 
+const NON_RESUMABLE_TOOL_ID_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_NON_RESUMABLE_TOOL_IDS: usize = 16_384;
+const MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN: usize = 64;
+const TOOL_CONTINUATION_BREAKER_WINDOW: Duration = Duration::from_secs(5 * 60);
+const TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD: u32 = 2;
+const MAX_TOOL_CONTINUATION_BREAKER_SESSIONS: usize = 4_096;
+
+/// Why a client tool-continuation request (`messages` ending in `tool_result`) was short-circuited
+/// locally before reaching CRAG / Anthropic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolContinuationBlockReason {
+    NonResumableToolId { tool_use_id: String },
+    SessionCircuitOpen { retry_after_sec: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct SessionContinuationStrike {
+    strikes: u32,
+    first_strike_at: Instant,
+    blocked_until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct NonResumableToolContinuationState {
+    blocked_tool_ids: HashMap<String, Instant>,
+    tool_id_order: VecDeque<String>,
+    session_strikes: HashMap<String, SessionContinuationStrike>,
+    session_order: VecDeque<String>,
+    tool_id_ttl: Duration,
+    max_tool_ids: usize,
+    breaker_window: Duration,
+    max_sessions: usize,
+}
+
+impl Default for NonResumableToolContinuationState {
+    fn default() -> Self {
+        Self {
+            blocked_tool_ids: HashMap::new(),
+            tool_id_order: VecDeque::new(),
+            session_strikes: HashMap::new(),
+            session_order: VecDeque::new(),
+            tool_id_ttl: NON_RESUMABLE_TOOL_ID_TTL,
+            max_tool_ids: MAX_NON_RESUMABLE_TOOL_IDS,
+            breaker_window: TOOL_CONTINUATION_BREAKER_WINDOW,
+            max_sessions: MAX_TOOL_CONTINUATION_BREAKER_SESSIONS,
+        }
+    }
+}
+
+/// True when a `tool_use_id` carries enough random entropy (e.g. Anthropic `toolu_01...`,
+/// OpenAI `call_<random24>`, UUIDs) that it will not collide across unrelated users sharing
+/// the same relay API key. Short or sequential IDs (`call_1`, `toolu_1`, `tool_call_0001`)
+/// return `false` and are therefore scoped to `(api_key_id, session_scope)`.
+fn is_high_entropy_tool_id(id: &str) -> bool {
+    if id.len() < 16 {
+        return false;
+    }
+    let tail = id.rsplit_once('_').map_or(id, |(_, t)| t);
+    if tail.len() < 10 || tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut seen = [false; 128];
+    let mut distinct = 0u8;
+    for b in tail.bytes() {
+        if b.is_ascii() && !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct = distinct.saturating_add(1);
+            if distinct >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scoped_tool_id_key(
+    api_key_id: &str,
+    session_scope: Option<&str>,
+    raw_id: &str,
+) -> Option<String> {
+    let id = raw_id.trim();
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    let key = api_key_id.trim();
+    let tenant = if key.is_empty() { "anon" } else { key };
+    if is_high_entropy_tool_id(id) {
+        return Some(format!("{tenant}\0{id}"));
+    }
+    // Short / deterministic IDs (`call_1`, `toolu_1`) MUST be bound to a session scope so
+    // unrelated users sharing a multi-user relay API key never block each other's tool calls.
+    let scope = session_scope.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{tenant}\0s:{scope}\0{id}"))
+}
+
+impl NonResumableToolContinuationState {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.tool_id_order.front() {
+            match self.blocked_tool_ids.get(front) {
+                None => {
+                    self.tool_id_order.pop_front();
+                }
+                Some(&stored_at) if now.duration_since(stored_at) > self.tool_id_ttl => {
+                    if let Some(oldest) = self.tool_id_order.pop_front() {
+                        self.blocked_tool_ids.remove(&oldest);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        while let Some(front) = self.session_order.front() {
+            match self.session_strikes.get(front) {
+                None => {
+                    self.session_order.pop_front();
+                }
+                Some(entry) => {
+                    let window_expired =
+                        now.duration_since(entry.first_strike_at) > self.breaker_window;
+                    let block_expired = entry.blocked_until.is_none_or(|until| now >= until);
+                    if window_expired && block_expired {
+                        if let Some(oldest) = self.session_order.pop_front() {
+                            self.session_strikes.remove(&oldest);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_tool_id(
+        &mut self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        raw_id: &str,
+        now: Instant,
+    ) {
+        let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, raw_id) else {
+            return;
+        };
+        if let Some(ts) = self.blocked_tool_ids.get_mut(&scoped_key) {
+            *ts = now;
+            return;
+        }
+        while self.blocked_tool_ids.len() >= self.max_tool_ids {
+            let Some(oldest) = self.tool_id_order.pop_front() else {
+                break;
+            };
+            self.blocked_tool_ids.remove(&oldest);
+        }
+        self.tool_id_order.push_back(scoped_key.clone());
+        self.blocked_tool_ids.insert(scoped_key, now);
+    }
+}
+
+/// Bounded in-memory circuit-breaker stopping client tool-continuation retry loops after an
+/// upstream Claude refusal / non-tool stop or a `"provider stop did not authorize tool continuation"`
+/// HTTP 400 (Cloudify audit: 16/16 occurrences hit confirmed banned accounts).
+#[derive(Debug, Default)]
+pub struct NonResumableToolContinuationStore {
+    inner: parking_lot::Mutex<NonResumableToolContinuationState>,
+}
+
+impl NonResumableToolContinuationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        tool_id_ttl: Duration,
+        max_tool_ids: usize,
+        breaker_window: Duration,
+        max_sessions: usize,
+    ) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(NonResumableToolContinuationState {
+                tool_id_ttl,
+                max_tool_ids: max_tool_ids.max(1),
+                breaker_window,
+                max_sessions: max_sessions.max(1),
+                ..NonResumableToolContinuationState::default()
+            }),
+        }
+    }
+
+    /// Proactively records `tool_use` IDs emitted by a Claude turn whose terminal `stop_reason`
+    /// did not authorize tool continuation (e.g. `refusal`, `max_tokens`, `end_turn`).
+    /// High-entropy IDs are scoped to `api_key_id`; short/deterministic IDs (`call_1`, `toolu_1`)
+    /// are scoped to `(api_key_id, session_scope)` so shared multi-user relay API keys never
+    /// collide across users.
+    pub fn record_non_resumable_tool_ids<I, S>(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        tool_ids: I,
+    ) where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut iter = tool_ids
+            .into_iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+            .peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in iter {
+            state.insert_tool_id(api_key_id, session_scope, id.as_ref(), now);
+        }
+    }
+
+    /// Reactively records a `"provider stop did not authorize tool continuation"` HTTP 400:
+    /// immediately blocks all trailing `tool_use_id`s from this request (scoped to `api_key_id`,
+    /// plus `session_scope` for short/deterministic IDs) and tracks per-session strikes (opening
+    /// a 5-minute session tool-continuation circuit breaker on the 2nd strike). Returns `true`
+    /// when the session-level breaker is now open.
+    pub fn record_unauthorized_continuation_400(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> bool {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in trailing_tool_ids
+            .iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+        {
+            state.insert_tool_id(api_key_id, session_scope, id, now);
+        }
+        let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let breaker_window = state.breaker_window;
+        if let Some(entry) = state.session_strikes.get_mut(scope) {
+            if now.duration_since(entry.first_strike_at) > breaker_window
+                && entry.blocked_until.is_none_or(|u| now >= u)
+            {
+                entry.strikes = 1;
+                entry.first_strike_at = now;
+                entry.blocked_until = None;
+            } else {
+                entry.strikes = entry.strikes.saturating_add(1);
+                if entry.strikes >= TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD {
+                    entry.blocked_until = Some(now + breaker_window);
+                }
+            }
+            return entry.blocked_until.is_some_and(|u| u > now);
+        }
+        while state.session_strikes.len() >= state.max_sessions {
+            let Some(oldest) = state.session_order.pop_front() else {
+                break;
+            };
+            state.session_strikes.remove(&oldest);
+        }
+        let entry = SessionContinuationStrike {
+            strikes: 1,
+            first_strike_at: now,
+            blocked_until: None,
+        };
+        state.session_order.push_back(scope.to_owned());
+        state.session_strikes.insert(scope.to_owned(), entry);
+        false
+    }
+
+    /// Checks whether an inbound Claude tool-continuation request (`has_trailing_tool_results`)
+    /// must be rejected locally before reaching CRAG / Anthropic.
+    pub fn check_blocked(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> Option<ToolContinuationBlockReason> {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in trailing_tool_ids {
+            let trimmed = id.trim();
+            if let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, trimmed)
+                && let Some(&stored_at) = state.blocked_tool_ids.get(&scoped_key)
+                && now.duration_since(stored_at) <= state.tool_id_ttl
+            {
+                return Some(ToolContinuationBlockReason::NonResumableToolId {
+                    tool_use_id: trimmed.to_owned(),
+                });
+            }
+        }
+        if let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(entry) = state.session_strikes.get(scope)
+            && let Some(until) = entry.blocked_until
+            && until > now
+        {
+            let retry_after_sec = until.duration_since(now).as_secs().max(1);
+            return Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec });
+        }
+        None
+    }
+}
+
+/// Scopes the tool-continuation circuit breaker to `(api_key_id, session_id)` without Device ID.
+pub(crate) fn tool_continuation_session_scope(
+    api_key_id: &str,
+    effective_pre_session_id: Option<&str>,
+    facts_session_key: Option<&str>,
+) -> Option<String> {
+    let sid = effective_pre_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| facts_session_key.map(str::trim).filter(|s| !s.is_empty()))?;
+    let key = api_key_id.trim();
+    if key.is_empty() {
+        Some(sid.to_owned())
+    } else {
+        Some(format!("{key}:{sid}"))
+    }
+}
+
+/// True when an upstream HTTP 4xx error indicates a non-authorized tool continuation
+/// (e.g. CRAG `crag-runtime/src/runtime/tools.rs:1058` `"provider stop did not authorize tool continuation"`).
+pub(crate) fn is_unauthorized_tool_continuation_error(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
+    if !matches!(status, 400 | 409 | 422) {
+        return false;
+    }
+    if let Some(c) = code {
+        let cl = c.trim().to_ascii_lowercase();
+        if cl == "tool_continuation_not_authorized" || cl.contains("did_not_authorize_tool") {
+            return true;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("did not authorize tool continuation")
+        || lower.contains("tool continuation not authorized")
+        || lower.contains("tool_continuation_not_authorized")
+        || (lower.contains("tool") && lower.contains("not resumable"))
+}
+
+/// True when a completed Claude turn's terminal `stop_reason` does NOT authorize the client to
+/// reply with `tool_result` blocks for any `tool_use` emitted in that turn.
+pub(crate) fn stop_reason_denies_tool_continuation(
+    stop_reason: Option<&str>,
+    ended_as_refusal: bool,
+) -> bool {
+    if ended_as_refusal {
+        return true;
+    }
+    let Some(sr) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !sr.eq_ignore_ascii_case("tool_use") && !sr.eq_ignore_ascii_case("tool_calls")
+}
+
+#[cfg(test)]
+mod non_resumable_tool_continuation_tests {
+    use super::*;
+
+    #[test]
+    fn proactive_and_reactive_continuation_breaker_blocks_retries_without_locking_normal_turns() {
+        let store = NonResumableToolContinuationStore::with_limits(
+            Duration::from_secs(60),
+            8,
+            Duration::from_secs(60),
+            4,
+        );
+
+        // Valid `tool_use` stop authorizes continuation; refusal / end_turn / max_tokens deny it.
+        assert!(!stop_reason_denies_tool_continuation(
+            Some("tool_use"),
+            false
+        ));
+        assert!(!stop_reason_denies_tool_continuation(None, false));
+        assert!(stop_reason_denies_tool_continuation(Some("refusal"), false));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("end_turn"),
+            false
+        ));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("max_tokens"),
+            false
+        ));
+        assert!(stop_reason_denies_tool_continuation(Some("tool_use"), true));
+
+        // Exact CRAG error classifier.
+        assert!(is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"provider stop did not authorize tool continuation"}}"#
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            500,
+            Some("internal_error"),
+            "provider stop did not authorize tool continuation"
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            "messages.0.content: field required"
+        ));
+
+        // Proactive capture blocks immediate retry with a short/deterministic tool_use_id ONLY
+        // for the same `(api_key_id, session_scope)` — unrelated users sharing a multi-user relay
+        // API key (`key1` with `sess2`) must NOT be blocked by `sess1`'s refused `"call_1"`.
+        store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), ["call_1"]);
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "call_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_1".to_owned()]),
+            None,
+            "short deterministic tool IDs must be isolated per session on shared relay API keys"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess1"), &["call_1".to_owned()]),
+            None,
+            "blocked tool_use_ids must be isolated per API key"
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["toolu_other_ok".to_owned()]),
+            None
+        );
+
+        // Short/deterministic IDs without a session scope must NEVER poison an API key globally.
+        store.record_non_resumable_tool_ids("key1", None, ["call_9"]);
+        assert_eq!(
+            store.check_blocked("key1", None, &["call_9".to_owned()]),
+            None
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_9".to_owned()]),
+            None
+        );
+
+        // High-entropy random tool IDs block retries on the same API key even without session scope,
+        // while staying strictly isolated from other API keys.
+        let high_entropy_id = "toolu_01AbCdEfGhIjKlMnOpQrSt";
+        store.record_non_resumable_tool_ids("key1", None, [high_entropy_id]);
+        assert_eq!(
+            store.check_blocked("key1", None, &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess2"), &[high_entropy_id.to_owned()]),
+            None
+        );
+
+        // Reactive 400: 1st strike blocks those tool_use_ids immediately; 2nd strike opens session breaker.
+        assert!(!store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_1".to_owned()]
+        ));
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_spam_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "toolu_spam_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked(
+                "key1",
+                Some("key1:sess_other"),
+                &["toolu_spam_1".to_owned()]
+            ),
+            None,
+            "reactive short tool_use_id must not leak across sessions on the same shared API key"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_spam_1".to_owned()]),
+            None
+        );
+        assert!(store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_2".to_owned()]
+        ));
+        assert!(matches!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec })
+                if retry_after_sec >= 1
+        ));
+        // Other API key with same session ID is isolated.
+        assert_eq!(
+            store.check_blocked(
+                "key2",
+                Some("key2:sess_spam"),
+                &["toolu_mutated_3".to_owned()]
+            ),
+            None
+        );
+
+        // Capacity bound evicts oldest tool_use_ids cleanly.
+        for i in 0..12 {
+            store.record_non_resumable_tool_ids(
+                "key1",
+                Some("key1:sess_cap"),
+                [format!("toolu_cap_{i}")],
+            );
+        }
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_0".to_owned()]),
+            None
+        );
+        assert!(
+            store
+                .check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_11".to_owned()])
+                .is_some()
+        );
+    }
+}
+
 #[cfg(test)]
 mod gemini_system_prefix_affinity_tests {
     use super::*;

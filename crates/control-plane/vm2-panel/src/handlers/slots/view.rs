@@ -21,6 +21,7 @@ use super::quota::{
 use super::summary::{active_hours_zone_of, evaluate_active_hours};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use vm2_sched_helpers::claude;
 use vm2_slot::json_bridge::from_serde;
 
 /// Everything `buildVmList` / `buildVmDetail` read from live state, gathered once per request.
@@ -71,6 +72,9 @@ pub struct ListInputs {
     pub slot_identities: Option<HashMap<String, Value>>,
     /// `lifecycleTracker.prefetchSlotLifecycleSummariesAsync`; `None` = no tracker (field omitted).
     pub lifecycles: Option<HashMap<String, Value>>,
+    /// Slots that changed tenants with their account unchanged: only their current lifecycle
+    /// counts, archived account totals include the previous tenant's spend.
+    pub billing_restarted: std::collections::HashSet<String>,
     /// `dailySessionGate.statusForVm(vm, now)` results by vm id (`None` = no live gate).
     pub daily_sessions: Option<HashMap<String, Value>>,
     /// Kernel watchdog faults (`kernelFaults`) by vm id.
@@ -150,6 +154,12 @@ fn is_seed_account_row(a: &Value) -> bool {
 
 /// `findAccount(accountQuota, vm, snap)`.
 pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+    let key = claude::account_session_key_for_vm(vm);
+    if claude::scoped_identity(&key).is_some() {
+        return claude::lookup(&key, vm["id"].as_str().unwrap_or_default(), |k| {
+            accs.iter().find(|a| a["account_id"] == k)
+        });
+    }
     let uuid = or(&[
         vm.get("account_uuid"),
         path(Some(vm), &["claude", "account_uuid"]),
@@ -219,6 +229,10 @@ impl AccountIndex {
         if accs.len() != self.len {
             return find_account(accs, vm);
         }
+        let key = claude::account_session_key_for_vm(vm);
+        if claude::scoped_identity(&key).is_some() {
+            return claude::lookup(&key, id, |k| self.first_account(accs, k));
+        }
         let uuid_s = uuid.and_then(Value::as_str);
         if let Some(a) = uuid_s.and_then(|u| self.first_account(accs, u)) {
             if !is_seed_account_row(a) {
@@ -270,7 +284,15 @@ static LEFTOVER_ERR_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock:
 /// `findRuntime(...)` + `freshenRuntimeState(state, vm)` (panel-api.mjs:3395-3491).
 fn find_runtime(i: &ListInputs, vm: &Value, acc: Option<&Value>, now: f64) -> Option<Value> {
     let map = i.runtime_by_id.as_ref()?;
-    let keys = [vm.get("account_uuid"), at(acc, "account_id"), vm.get("id")];
+    let key = claude::account_session_key_for_vm(vm);
+    let scoped = claude::scoped_identity(&key)
+        .is_some()
+        .then_some(json!(key));
+    let keys = [
+        scoped.as_ref().or_else(|| vm.get("account_uuid")),
+        at(acc, "account_id"),
+        vm.get("id"),
+    ];
     for key in keys.into_iter().filter(|k| truthy(*k)) {
         let Some(state) = map.get(&string(key)) else {
             continue;
@@ -574,32 +596,23 @@ impl ProxyIndex {
         if proxies.len() != self.len {
             return find_proxy_linear(proxies, vid, id);
         }
-        if !vid.is_empty()
-            && let Some(&n) = self.by_vm.get(vid)
-        {
-            return Some(&proxies[n]);
-        }
         if truthy(id) {
             if let Some(Value::String(s)) = id {
                 return self.by_id.get(s.as_str()).map(|&n| &proxies[n]);
             }
             return proxies.iter().find(|p| p.get("id") == id);
         }
-        None
+        self.by_vm.get(vid).map(|&n| &proxies[n])
     }
 }
 
 fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) -> Option<&'a Value> {
+    if truthy(id) {
+        return proxies.iter().find(|p| p.get("id") == id);
+    }
     proxies
         .iter()
         .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
-        .or_else(|| {
-            if truthy(id) {
-                proxies.iter().find(|p| p.get("id") == id)
-            } else {
-                None
-            }
-        })
 }
 
 /// `mergeVmProxy(v, poolSnap, { role, nodes })`.
@@ -611,7 +624,7 @@ fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) 
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let id = or(&[v.get("proxy_id"), path(Some(v), &["proxy", "id"])]);
+    let id = or(&[path(Some(v), &["proxy", "id"]), v.get("proxy_id")]);
     let vid = string(v.get("id"));
     let hit = if list.is_empty() {
         None
@@ -2197,16 +2210,13 @@ pub fn enrich_vm_with(
         && gate_zone(number(Some(&u5)), codex_safety, quota_gate) != GATE_OPEN)
         || (present(Some(&u7))
             && gate_zone(number(Some(&u7)), codex_weekly_safety, quota_gate) != GATE_OPEN);
-    let quota_observations = if at(acc, "account_id")
-        != or(&[
-            v.get("account_uuid"),
-            path(Some(&v), &["claude", "account_uuid"]),
-            v.get("id"),
-        ]) {
-        Value::Null
-    } else {
-        q.get("quota_observations").cloned().unwrap_or(Value::Null)
-    };
+    let key = claude::account_session_key_for_vm(&v);
+    let quota_observations =
+        if acc.is_some_and(|a| a["account_id"] == key || claude::scoped_identity(&key).is_some()) {
+            q.get("quota_observations").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
 
     let mut o = Obj::new();
     o.set("id", v.get("id").cloned().unwrap_or(Value::Null))
@@ -2357,12 +2367,18 @@ pub fn enrich_vm_with(
     if let Some(h) = &ex.history {
         o.set("credential_history", h.clone());
     }
+    if i.billing_restarted.contains(&vid) {
+        o.set("billing_restarted", true).set(
+            "lifetime_usage",
+            json!({ "cost": 0, "tokens": 0, "requests": 0 }),
+        );
+    }
     if let Some(lc) = &cred_lifecycle {
         if truthy(Some(lc)) {
             o.set(
                 "lifetime_usage",
                 json!({
-                    "cost": num(number_or0(lc.get("total_cost"))),
+                    "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
                     "tokens": num(number_or0(lc.get("total_tokens"))),
                     "requests": num(number_or0(lc.get("requests"))),
                 }),
@@ -3821,5 +3837,13 @@ mod codex_computer_profile_tests {
         );
         assert!(i.proxy_index.get().is_some());
         assert_eq!(out["proxy"]["host"], "2.2.2.2");
+        // A leftover reverse listing must not replace the slot's current or deleted exit.
+        for id in ["px-free", "px-missing"] {
+            let vm = json!({"id":"vm-2", "proxy_id":"px-2", "proxy":{"id":id}});
+            let out = enrich_vm(&vm, &i, "admin", 0.0);
+            assert_eq!(out["proxy_id"], id);
+            assert_ne!(out["proxy"]["host"], "2.2.2.2");
+            assert_eq!(ix.find(&proxies[..2], "vm-2", Some(&json!(id))), None);
+        }
     }
 }

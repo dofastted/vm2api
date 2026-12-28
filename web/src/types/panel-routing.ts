@@ -132,6 +132,10 @@ export type HardRulesPolicy = {
   max_concurrency?: number
   duplicate_window_sec?: number
   duplicate_max_repeats?: number
+  high_risk_rpm_enabled?: boolean
+  high_risk_max_rpm?: number
+  high_risk_rpm_window_sec?: number
+  high_risk_rpm_patterns?: string[]
   [key: string]: unknown
 }
 
@@ -151,6 +155,8 @@ export type RiskAuditPolicy = {
   hard_rules_enabled?: boolean
   hard_rules?: HardRulesPolicy
   auto_backfill_enabled?: boolean
+  upstream_400_similarity_enabled?: boolean
+  upstream_400_similarity_threshold?: number
 }
 
 export type RiskDynamicRuleCategory =
@@ -827,8 +833,8 @@ export type VmRoutingSmbios = {
 
 export type VmDefaultPlatform = 'anthropic' | 'openai'
 export type VmDefaultDataplane = 'wrap' | 'crag'
-/** 槽位模拟的计算机系统；`auto` 按槽位 3-OS 抽签落到三者之一。 */
-export type ComputerOsOption = 'macos' | 'linux' | 'windows' | 'auto'
+/** 3-OS 模拟已下线，槽位计算机系统统一为 Linux。 */
+export type ComputerOsOption = 'linux'
 
 export type VmRoutingConfig = {
   default_platform: VmDefaultPlatform

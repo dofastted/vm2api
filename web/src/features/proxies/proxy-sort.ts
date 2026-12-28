@@ -335,32 +335,138 @@ export function proxyInFilter(
   return proxyHealthKey(prx) === filter
 }
 
+/** 与 Rust `Ipv4Addr` 一致：四段，每段 0–255，不许前导零。 */
+const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!$)|$)){4}$/
+
+/** 合法 IPv6 返回压缩写法（与导入器入库的写法一致），否则 null。 */
+function canonicalIpv6(host: string): string | null {
+  if (!/^[0-9a-f.]*:[0-9a-f:.]*$/.test(host)) return null
+  try {
+    return new URL(`http://[${host}]`).hostname.slice(1, -1)
+  } catch {
+    return null
+  }
+}
+
 /**
- * 搜索命中：地址、代理名称、绑定槽位名、出口地理。账密不在列表响应里，天然搜不到。
- * `query` 需已 trim + 小写。
+ * 导入器（vm2-slot `parse_socks5_line`）认得的行 → `host:port`，分支顺序与它一致。
+ * 后端 `import_line_endpoint` 直接调用导入器，改规则时两边一起改。
+ */
+function importLineEndpoint(line: string): string | null {
+  // 没输完的 IPv6（`2001:db8:cafe:1234`）也像 `user:pass:host:port`，按关键字处理。
+  if (line.split(':').every((g) => /^[0-9a-f]{0,4}$/.test(g))) return null
+  if (line.startsWith('#')) return null
+
+  const isPort = (s: string) => {
+    const n = Number(s)
+    return Number.isInteger(n) && n >= 1 && n <= 65535
+  }
+  const isHost = (s: string) => !!s.trim() && !/^\d+$/.test(s.trim())
+  const endpoint = (rawHost: string, port: string) => {
+    if (!isPort(port)) return null
+    const v6 = canonicalIpv6(rawHost.replace(/^\[(.*)\]$/, '$1'))
+    if (v6) return `[${v6}]:${Number(port)}`
+    const host = rawHost.trim()
+    if (!isHost(host) || /[\s[\]:/@?#\\]/.test(host)) return null
+    // 名称 `jp:01` 若读成 `jp:1` 就搜不到了；只有 IP 和域名才改写端口。
+    const text = `${host}:${Number(port)}`
+    return host.includes('.') || line.includes(text) ? text : null
+  }
+
+  const at = line.lastIndexOf('@')
+  if (at > 0) {
+    const m = line.slice(at + 1).match(/^(\[[^\]]+\]|[^:]+):(\d+)$/)
+    return m ? endpoint(m[1], m[2]) : null
+  }
+  if (/[[\]]/.test(line)) {
+    const m = line.match(/^\[([^\]]+)\]:(\d+)(?::.*)?$/)
+    return m && canonicalIpv6(m[1]) ? endpoint(m[1], m[2]) : null
+  }
+  // 没加方括号的 `IPv6:端口` 有歧义，导入器不收。
+  if (canonicalIpv6(line.slice(0, line.lastIndexOf(':')))) return null
+  const parts = line.split(':')
+  const n = parts.length
+  if (n === 2) return endpoint(parts[0], parts[1])
+  if (n >= 3 && isHost(parts[0]) && isPort(parts[1])) {
+    return endpoint(parts[0], parts[1])
+  }
+  if (n >= 4 && isHost(parts[n - 2]) && isPort(parts[n - 1])) {
+    return endpoint(parts[n - 2], parts[n - 1])
+  }
+  return null
+}
+
+/**
+ * 搜索词 → 匹配词，与后端 `normalize_proxy_query_terms` 同一套规则。
+ * 认得出的代理 URI、导入行和 IP（可带 `user:pass@`）只留地址，此时才去掉账密；
+ * 认不出的原样当关键字，里面若有账密也会留在匹配词里（只在内存中比较）。
+ */
+export function normalizeProxySearchTerms(rawQuery: string): string[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return []
+  const text = q.replace(/^['"\s]+|['"\s]+$/g, '')
+  const uri = text.match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/)
+  const uriHost = uri ? uri[1].slice(uri[1].lastIndexOf('@') + 1) : ''
+  // 空匹配词会命中全部代理。
+  if (uri && !uriHost) return [q]
+  const candidate = uriHost || text
+
+  // 不带端口的 `user:pass@IP`：邮箱域名不会是裸 IP，可以截断。
+  const host = candidate.slice(candidate.lastIndexOf('@') + 1)
+  if (IPV4.test(host)) return [host]
+  // 不带端口的 IPv6 按地址搜，原写法和压缩写法都算；带端口时必须连端口一起命中。
+  // `@` 后的 IPv6 要有方括号才截断，否则分不清端口。
+  const bare = /^\[.*\]$/.test(host) ? host.slice(1, -1) : candidate
+  const v6 = canonicalIpv6(bare)
+  if (v6) return bare === v6 ? [v6] : [bare, v6]
+
+  return [importLineEndpoint(candidate) || uriHost || q]
+}
+
+/**
+ * 搜索命中：代理 ID、配置 IP/地址、出口 IP（IPv4/IPv6）、代理名称、绑定槽位、节点与出口地理。
+ * 账密不在列表响应里，天然搜不到。
  */
 export function proxyMatchesQuery(
   prx: VmProxySnap,
   query: string,
   vmName: (id: string) => string
 ): boolean {
-  if (!query) return true
+  const terms = normalizeProxySearchTerms(query)
+  if (!terms.length) return true
   const hay = [
+    prx.id,
+    prx.host,
     proxyHostText(prx),
     prx.label,
     ...proxyBoundIds(prx).flatMap((id) => [id, vmName(id)]),
     prx.node_name,
     prx.node_id,
     proxyIsLocal(prx) ? proxyHostText(prx) : null,
+    prx.geo?.ip,
     prx.geo?.country,
     prx.geo?.country_code,
     prx.geo?.city,
     prx.geo?.region,
     prx.geo?.timezone,
-    prx.geo?.ip,
     prx.geo?.isp,
+    prx.geo_v6?.ip,
+    prx.geo_v6?.country,
+    prx.geo_v6?.country_code,
+    prx.geo_v6?.city,
+    prx.geo_v6?.region,
+    prx.geo_v6?.timezone,
+    prx.geo_v6?.isp,
   ]
-  return hay.some((s) => !!s && s.toLowerCase().includes(query))
+  return hay.some((s) => {
+    if (!s) return false
+    const lower = s.toLowerCase()
+    return terms.some((term) =>
+      term.startsWith('[') && term.includes(']:')
+        ? lower === term
+        : lower.includes(term)
+    )
+  })
 }
 
 export function readPositive(

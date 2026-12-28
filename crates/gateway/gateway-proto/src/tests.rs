@@ -2259,6 +2259,47 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
 }
 
 #[test]
+fn web_fetch_chunks_require_an_exact_prefix_under_claude_code_only() {
+    let fixture = official_cc_compatibility_fixture();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let headers = build_headers_with_ua(
+        "claude-cli/2.1.358 (external, cli, agent-sdk/0.3.346)",
+        session,
+        false,
+    );
+    let routing = json!({"compatibility": {"claude_code_only": true}});
+    let device = "a".repeat(64);
+    for case in fixture["webFetchPrefixes"].as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let valid = case["valid"].as_bool().unwrap();
+        let fp3 = compute_fingerprint_from_text_utf16(text, "2.1.358");
+        let body = json!({
+            "model": "claude-haiku-5-5",
+            "metadata": {"user_id": format!("user_{device}_account__session_{session}")},
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version=2.1.358.{fp3}; cc_entrypoint=cli;")},
+                {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}
+            ],
+            "tools": [],
+            "messages": [{"role": "user", "content": text}]
+        });
+        assert_eq!(
+            is_official_auxiliary_request(&body, None),
+            valid,
+            "{text:?}"
+        );
+        let req = parse_anthropic_inbound(body.to_string().into()).unwrap();
+        match evaluate_inbound_gates(&headers, &req, &routing, false) {
+            InboundGateOutcome::Allowed { verdict, .. } if valid => {
+                assert_eq!(verdict.tier, OfficialCcTier::OfficialAuxiliary);
+            }
+            InboundGateOutcome::ClaudeCodeOnlyRejected { .. } if !valid => {}
+            other => panic!("unexpected WebFetch verdict for {text:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
     let routing_fixed = json!({
         "compatibility": {
@@ -5760,4 +5801,122 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         evaluate_inbound_gates(&proxied_headers, &req, &routing_proxied, false),
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
+}
+
+#[test]
+fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_positives() {
+    let positives = [
+        ("You are Codex, an engineering assistant.", "codex"),
+        ("# Codex desktop context\nWorkspace: /repo", "codex"),
+        ("You are a coding agent running in the Codex CLI.", "codex"),
+        ("You are OpenCode, the best coding agent.", "opencode"),
+        ("You are LightAI Agent, an AI coding assistant.", "lightai"),
+        ("You are CodeBuddy Code.", "codebuddy"),
+        ("You are running inside OpenClaw.", "openclaw"),
+        ("## T3 Code orchestration\nKeep commits atomic.", "t3_code"),
+        ("You are Gemini CLI agent for coding tasks.", "gemini_cli"),
+        (
+            "You are Antigravity, an agentic AI assistant.",
+            "antigravity",
+        ),
+        ("You are Cline, a skilled engineer.", "cline"),
+        ("You are Roo, a highly skilled software engineer.", "cline"),
+        (
+            "You are SillyTavern, an interactive frontend.",
+            "sillytavern",
+        ),
+        ("[SillyTavern System Prompt]\nStay concise.", "sillytavern"),
+    ];
+    for (text, expected) in positives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            Some(expected),
+            "expected clone signature `{expected}` for: {text}"
+        );
+    }
+
+    let negatives = [
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are a helpful SQL assistant.",
+        "Please explain how Codex CLI and SillyTavern format JSON.",
+        "Help the user migrate away from LightAI to standard APIs.",
+    ];
+    for text in negatives {
+        assert_eq!(
+            text_matches_clone_signature(text),
+            None,
+            "benign prompt must not match clone signature: {text}"
+        );
+    }
+
+    // Strict system-header matcher detects anchored agent headers while sparing workspace docs
+    // mentioning Nous Research, oh my pi, RFC 2119 keywords, docs.openclaw.ai, or bare tool names.
+    for (text, expected) in positives {
+        assert_eq!(
+            text_matches_third_party_agent_system_header(text),
+            Some(expected),
+            "strict header matcher must detect `{expected}` for: {text}"
+        );
+    }
+    for doc_text in [
+        "LightAI benchmark notes for Q4.",
+        "The Gemini CLI agent integration uses JSON-RPC.",
+        "We evaluated models from Nous Research and Anthropic.",
+        "Claude Code and oh my pi share lspmux on port 27631.",
+        "Spec uses RFC 2119 keywords: MUST, REQUIRED, SHOULD.",
+        "See https://docs.openclaw.ai/api for webhook schema.",
+        "Keli Agent migration notes in CHANGELOG.",
+    ] {
+        assert_eq!(
+            text_matches_third_party_agent_system_header(doc_text),
+            None,
+            "workspace doc prose must not match strict 3P system header: {doc_text}"
+        );
+    }
+}
+
+#[test]
+fn is_anthropic_claude_model_accepts_only_anthropic_models() {
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-opus-4-6[1m]",
+        "anthropic/claude-opus-4-6",
+        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "sonnet",
+        "opus-4-6",
+        "haiku-4-5",
+        "fable-5-2",
+        "mythos-1",
+        "auto",
+    ] {
+        assert!(
+            is_anthropic_claude_model(model),
+            "expected Anthropic model `{model}` to match"
+        );
+    }
+    for model in [
+        "",
+        "   ",
+        "gpt-5",
+        "gpt-5.4",
+        "chatgpt-4o-latest",
+        "codex-mini-latest",
+        "o1",
+        "o3-mini",
+        "o4-mini",
+        "gemini-2.5-pro",
+        "ag-claude-sonnet-4-6",
+        "anti-claude-sonnet-4-6",
+        "antigravity-claude-opus-4-6",
+        "openai/claude-sonnet-5-5",
+        "google/claude-opus-4-6",
+        "group/master",
+        "deepseek-r1",
+        "qwen2.5-coder",
+    ] {
+        assert!(
+            !is_anthropic_claude_model(model),
+            "non-Anthropic model `{model}` must be rejected"
+        );
+    }
 }

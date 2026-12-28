@@ -26,6 +26,7 @@ pub use auto_mode_classifier::{
 };
 pub use clone_classifier::{
     blocked_client_for, detect_clone_harness, text_matches_clone_signature,
+    text_matches_third_party_agent_system_header,
 };
 pub use system_classifier::{
     has_foreign_official_system, is_cli_naming_block, is_foreign_official_system_block,
@@ -199,6 +200,10 @@ static DESKTOP_PROBE_MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^claude-(?:haiku|sonnet|opus)-[a-z0-9.-]+$").unwrap());
 static WEB_SEARCH_VERSIONED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^web_search_\d+$").unwrap());
+// Later WebFetch chunks prepend their position to the page marker (#5270).
+static WEB_FETCH_CHUNK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^The content below is one part of a longer page: it starts [0-9]+ characters into the page's [0-9]+\.\n\nWeb page content:\n---\n").unwrap()
+});
 
 const CCH_VERIFY_CACHE_MAX: usize = 512;
 
@@ -2293,7 +2298,8 @@ fn is_side_query_body(
         _ => return false,
     };
     if tools.is_empty() {
-        return text.starts_with("\nWeb page content:\n---\n");
+        return text.starts_with("\nWeb page content:\n---\n")
+            || WEB_FETCH_CHUNK_PREFIX.is_match(text);
     }
     tools.len() == 1
         && WEB_SEARCH_VERSIONED_RE

@@ -209,11 +209,6 @@ impl ApiKeyRecord {
         hex::encode(Sha256::digest(config.to_string()))
     }
 
-    /// Only oauth keys are served by the Rust build (direct-API categories were dropped).
-    pub fn is_oauth(&self) -> bool {
-        self.category.as_deref().unwrap_or("oauth") == "oauth"
-    }
-
     fn json_list(raw: &Option<String>) -> Vec<String> {
         raw.as_deref()
             .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
@@ -229,9 +224,6 @@ impl ApiKeyRecord {
     }
     pub fn allowed_models_list(&self) -> Vec<String> {
         Self::json_list(&self.allowed_models)
-    }
-    pub fn allowed_gemini_envs_list(&self) -> Vec<String> {
-        Self::json_list(&self.allowed_gemini_envs)
     }
 }
 
@@ -681,18 +673,6 @@ impl ApiKeysRepo {
         }
     }
 
-    /// Plaintext legacy keys only (`listLegacyPlaintextAsync`).
-    pub async fn list_legacy_plaintext(&self) -> Result<Vec<ApiKeyRecord>> {
-        let c = self.store.db().heavy().await?;
-        let rows = c
-            .query(
-                "SELECT * FROM api_keys WHERE deleted_at IS NULL AND (key IS NULL OR key NOT LIKE 'hmac:%') ORDER BY created_at",
-                &[],
-            )
-            .await?;
-        Self::rows(&rows)
-    }
-
     /// Pool deletion and key edits must take these locks before any pool or key row locks.
     pub(super) async fn acquire_pool_ref_advisory_locks_in_tx(
         &self,
@@ -766,6 +746,8 @@ impl ApiKeysRepo {
                 || locked.owner_id != expected.owner_id
                 || locked.default_pool_id != expected.default_pool_id
                 || locked.key_mode != expected.key_mode
+                || locked.name != expected.name
+                || locked.status != expected.status
             {
                 return Err(StoreError::rejected(
                     "key_config_conflict",

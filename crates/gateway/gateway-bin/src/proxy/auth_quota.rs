@@ -385,15 +385,30 @@ pub(crate) async fn authenticate_call_control(
         None,
         KeyOperation::Other,
         None,
-        Some(call_id),
+        Some(PaidWork::Call(call_id)),
     )
     .await
     .map(|(rec, _, _)| rec)
 }
 
-/// The quota verdict on a key steering its own open call. A used-up key is reported as such before
-/// its expiry is looked at, so that is checked here.
-fn open_call_verdict(
+/// What a key that used up its quota may still be let in for.
+#[derive(Clone, Copy)]
+pub(crate) enum PaidWork<'a> {
+    /// Steering this Live call, if the key started it.
+    Call(&'a str),
+    /// Only the body tells. The caller must ask [`used_up_refusal`] once it has read that.
+    Unread,
+}
+
+/// The refusal [`PaidWork::Unread`] put off.
+pub(crate) fn used_up_refusal(api_key: &ApiKeyAuthRecord, proto: WireProtocol) -> Option<Response> {
+    let now_ms = current_time_ms();
+    quota_refusal(proto, check_api_key_quota(api_key, now_ms), now_ms)
+}
+
+/// The quota verdict on a key that is let in for work it already paid for. A used-up key is
+/// reported as such before its expiry is looked at, so that is checked here.
+fn paid_work_verdict(
     api_key: &ApiKeyAuthRecord,
     verdict: QuotaCheckVerdict,
     now_ms: u64,
@@ -519,6 +534,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
     consume_rpm: bool,
     deadline: tokio::time::Instant,
     timeout_msg: String,
+    paid_work: Option<PaidWork<'_>>,
 ) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
     authenticate_and_gate_quota_inner(
         dp,
@@ -531,10 +547,53 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         None,
         KeyOperation::Other,
         None,
-        None,
+        paid_work,
     )
     .await
     .map(|(key, rpm, _)| (key, rpm))
+}
+
+/// `None` when the key may go on.
+fn quota_refusal(proto: WireProtocol, verdict: QuotaCheckVerdict, now_ms: u64) -> Option<Response> {
+    let (status, code, message) = match verdict {
+        QuotaCheckVerdict::Allowed => return None,
+        QuotaCheckVerdict::StatusDisabled { status } => (
+            403,
+            "api_key_disabled",
+            format!("API key status is {status}"),
+        ),
+        QuotaCheckVerdict::Expired { expires_at } => (
+            403,
+            "api_key_expired",
+            format!("API key expired at {expires_at}"),
+        ),
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => (
+            429,
+            "api_key_quota_exhausted",
+            format!("API key request quota exhausted ({used}/{limit})"),
+        ),
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            (429, "quota_exhausted", "API key quota exhausted".to_owned())
+        }
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Some(resp);
+        }
+    };
+    Some(localized_error_response(proto, status, code, message))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,7 +608,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
     operation: KeyOperation,
     ingress: Option<&str>,
-    open_call: Option<&str>,
+    paid_work: Option<PaidWork<'_>>,
 ) -> Result<
     (
         ApiKeyAuthRecord,
@@ -675,68 +734,22 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     let now_ms = current_time_ms();
     let mut verdict = check_api_key_quota(&api_key, now_ms);
     if verdict != QuotaCheckVerdict::Allowed
-        && let Some(call_id) = open_call
-        && matches!(
-            dp.failover
-                .codex_realtime_registry()
-                .lookup_checked(call_id, &api_key.id)
-                .await,
-            CodexRealtimeLookupResult::Owned(_)
-        )
+        && let Some(work) = paid_work
+        && match work {
+            PaidWork::Call(call_id) => matches!(
+                dp.failover
+                    .codex_realtime_registry()
+                    .lookup_checked(call_id, &api_key.id)
+                    .await,
+                CodexRealtimeLookupResult::Owned(_)
+            ),
+            PaidWork::Unread => true,
+        }
     {
-        verdict = open_call_verdict(&api_key, verdict, now_ms);
+        verdict = paid_work_verdict(&api_key, verdict, now_ms);
     }
-    match verdict {
-        QuotaCheckVerdict::Allowed => {}
-        QuotaCheckVerdict::StatusDisabled { status } => {
-            return Err(localized_error_response(
-                proto,
-                403,
-                "api_key_disabled",
-                format!("API key status is {status}"),
-            ));
-        }
-        QuotaCheckVerdict::Expired { expires_at } => {
-            return Err(localized_error_response(
-                proto,
-                403,
-                "api_key_expired",
-                format!("API key expired at {expires_at}"),
-            ));
-        }
-        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
-            return Err(localized_error_response(
-                proto,
-                429,
-                "api_key_quota_exhausted",
-                format!("API key request quota exhausted ({used}/{limit})"),
-            ));
-        }
-        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
-            return Err(localized_error_response(
-                proto,
-                429,
-                "quota_exhausted",
-                "API key quota exhausted",
-            ));
-        }
-        QuotaCheckVerdict::WindowExceeded {
-            window,
-            reset_at_ms,
-            ..
-        } => {
-            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
-            let mut resp = localized_error_response(
-                proto,
-                429,
-                "rate_limit_exceeded",
-                format!("API key {window} spend limit exceeded"),
-            );
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
-            }
-            return Err(resp);
-        }
+    if let Some(resp) = quota_refusal(proto, verdict, now_ms) {
+        return Err(resp);
     }
 
     if let Some(request_id) = ingress {
@@ -762,7 +775,12 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                     // A lost Redis reply can leave the original permit in use. Apply the
                     // watermark before issuing it, keeping the authenticated record intact.
                     let mut key = api_key.clone();
-                    key.max_concurrency = effective_key_concurrency(dp, &api_key, proto);
+                    key.max_concurrency = effective_key_concurrency(
+                        &dp.fleet_store.routing().raw,
+                        &dp.engine,
+                        &api_key,
+                        proto,
+                    );
                     (key, id.to_owned())
                 });
                 let submitted = Instant::now();
@@ -920,13 +938,18 @@ fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response
     Some(resp)
 }
 
+/// `concurrency.small_pool_key_cap` (off by default) shrinks a key's concurrency while its bound
+/// Claude pools are short of usable accounts.
 fn effective_key_concurrency(
-    dp: &GatewayDataPlane,
+    routing: &serde_json::Value,
+    engine: &scheduler_core::SchedulerEngine,
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Option<u32> {
     let base_max: u32 = api_key.max_concurrency.unwrap_or(0);
-    let effective_max: u32 = if proto == WireProtocol::Anthropic {
+    let enabled =
+        routing.pointer("/concurrency/small_pool_key_cap") == Some(&serde_json::Value::Bool(true));
+    let effective_max: u32 = if enabled && proto == WireProtocol::Anthropic {
         let mut pool_ids: Vec<String> = api_key
             .allowed_pool_ids
             .iter()
@@ -938,7 +961,7 @@ fn effective_key_concurrency(
                 pool_ids.push(def_s);
             }
         }
-        dp.engine
+        engine
             .dynamic_key_concurrency_cap(
                 &pool_ids,
                 i64::from(base_max),
@@ -968,7 +991,9 @@ pub(crate) async fn acquire_key_and_user_conc_or_429(
     api_key: &ApiKeyAuthRecord,
     proto: WireProtocol,
 ) -> Result<ConcurrencyPermit, Response> {
-    let effective_max = effective_key_concurrency(dp, api_key, proto).unwrap_or(0);
+    let effective_max =
+        effective_key_concurrency(&dp.fleet_store.routing().raw, &dp.engine, api_key, proto)
+            .unwrap_or(0);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
     loop {
         match dp
@@ -1024,6 +1049,49 @@ pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requeste
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_pool_key_cap_needs_the_switch_and_a_bound_pool() {
+        let engine = scheduler_core::SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "nodes": [{
+                "node_key": "claude_vm:vm1", "node_type": "claude_vm", "node_id": "vm1",
+                "provider": "anthropic", "enabled": true, "weight_tier": 5, "sub_weight": 10,
+                "capacity": { "max_concurrency": 4 }
+            }],
+            "pools": [{
+                "id": "small",
+                "members": [{
+                    "node_key": "claude_vm:vm1", "node_type": "claude_vm", "node_id": "vm1",
+                    "enabled": true, "member_order": 1
+                }]
+            }]
+        }))
+        .unwrap();
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-key-cap"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snapshot,
+            ..Default::default()
+        });
+        let key = |pools: &[&str]| ApiKeyAuthRecord {
+            max_concurrency: Some(128),
+            allowed_pool_ids: pools.iter().map(|p| CompactString::from(*p)).collect(),
+            ..Default::default()
+        };
+        let cap = |routing: serde_json::Value, key: &ApiKeyAuthRecord| {
+            effective_key_concurrency(&routing, &engine, key, WireProtocol::Anthropic).unwrap()
+        };
+        let on = serde_json::json!({ "concurrency": { "small_pool_key_cap": true } });
+        let off = serde_json::json!({ "concurrency": { "small_pool_key_cap": false } });
+
+        assert_eq!(cap(serde_json::json!({}), &key(&["small"])), 128);
+        assert_eq!(cap(off, &key(&["small"])), 128);
+        assert!(cap(on.clone(), &key(&["small"])) < 128);
+        assert_eq!(cap(on, &key(&[])), 128, "a key bound to no pool");
+    }
 
     #[test]
     fn only_a_full_scope_is_a_concurrency_refusal() {

@@ -322,6 +322,21 @@ impl SchedulerEngine {
             && st.effective_crag_license_ok()
     }
 
+    /// The health verdict has let this Google account in: its credential works, even while a
+    /// quota or a cooldown holds it back right now. Unlike [`Self::is_node_effectively_schedulable`]
+    /// it does not flip with short limits. Accounts without a verdict count as working.
+    pub fn is_gemini_account_verified(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st
+                .gemini_health
+                .as_ref()
+                .is_none_or(|h| matches!(h.status, "available" | "restricted"))
+    }
+
     fn sync_overlay_runtime_flags(
         &self,
         bypass_crag_license_nodes: &HashSet<NodeKey>,
@@ -704,6 +719,8 @@ impl SchedulerEngine {
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
+        let mut reimports = Vec::new();
+        let current = self.config.load();
         for node in &indexed.raw.nodes {
             if node.node_type == NodeType::GeminiEnv {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
@@ -736,12 +753,28 @@ impl SchedulerEngine {
                     .resolve(&node.node_key, &grant)
                     .unwrap_or(grant);
                 self.health_tracker.bind_codex(&node.node_key, &grant);
-                self.get_or_ensure_node_state(&node.node_key)
-                    .bind_codex_grant(grant);
+                let member_changed = current
+                    .raw
+                    .codex_member_hashes
+                    .get(&node.node_key)
+                    .zip(indexed.raw.codex_member_hashes.get(&node.node_key))
+                    .is_some_and(|(old, new)| old != new);
+                if self
+                    .get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(&grant, now, member_changed)
+                {
+                    reimports.push((node.node_id.clone(), grant));
+                }
             }
         }
-        indexed.inherit_node_generations(&self.config.load());
+        indexed.inherit_node_generations(&current);
         let previous = self.config.swap(Arc::new(indexed));
+        // A probe must see the published grant or its answer will be rejected as stale.
+        if let Some(refresh) = self.codex_reimport_refresh.get() {
+            for (id, grant) in reimports {
+                refresh(id, grant);
+            }
+        }
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }
 
@@ -1140,7 +1173,7 @@ impl SchedulerEngine {
         }
         self.health_tracker.bind_codex(key, owner);
         self.get_or_ensure_node_state(key)
-            .bind_codex_grant(owner.clone());
+            .bind_codex_grant(owner, self.now_ms(), false);
     }
 
     #[inline]

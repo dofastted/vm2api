@@ -4,6 +4,7 @@ pub mod codex_grant;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod endpoint_proxy;
 pub mod error;
 pub mod log_sink;
 pub mod migrations;
@@ -22,6 +23,7 @@ pub use cache::*;
 pub use config::*;
 pub use crypto::*;
 pub use db::*;
+pub use endpoint_proxy::*;
 pub use error::*;
 pub use log_sink::*;
 pub use migrations::*;
@@ -126,6 +128,7 @@ impl GatewayStore {
             Some(Arc::clone(&cache)),
             config.data_dir.clone(),
         );
+        observability.attach_routing(runtime_view.clone());
         let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
         let vm2_risk = vm2_risk_repo::Vm2RiskStore::new(db.clone(), Arc::clone(&cache));
 
