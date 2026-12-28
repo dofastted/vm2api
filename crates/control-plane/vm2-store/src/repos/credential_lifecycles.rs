@@ -62,7 +62,7 @@ const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycl
      end_detail = COALESCE(EXCLUDED.end_detail, credential_lifecycles.end_detail), \
      actor = COALESCE(EXCLUDED.actor, credential_lifecycles.actor), \
      last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at \
-     WHERE credential_lifecycles.status = 'active' OR EXCLUDED.status <> 'active'";
+     WHERE credential_lifecycles.status = 'active'";
 
 const APPLY_DELTAS_SQL: &str = "UPDATE credential_lifecycles AS t SET active_ms = t.active_ms + d.active_ms_delta, \
      refresh_count = t.refresh_count + d.refresh_count, refresh_fail_count = t.refresh_fail_count + d.refresh_fail_count, \
