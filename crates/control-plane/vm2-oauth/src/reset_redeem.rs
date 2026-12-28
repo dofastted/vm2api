@@ -23,9 +23,10 @@ use std::sync::{Arc, LazyLock};
 use crate::js::{self, truthy};
 use crate::mode::{is_api_key_mode, normalize_mode_value};
 use crate::reset_credits::{
-    CALL_TIMEOUT_MS, canonical_uuid, claim_outcome, claude_reset_card_ref, claude_reset_grant_kind,
-    claude_reset_grant_redeemable, claude_reset_operation_id, claude_reset_org_id,
-    parse_claude_reset_status, project_claude_reset_credits, redeem_body, worker_problem,
+    CALL_TIMEOUT_MS, canonical_uuid, claim_not_sent, claim_outcome, claude_reset_card_ref,
+    claude_reset_grant_kind, claude_reset_grant_redeemable, claude_reset_operation_id,
+    claude_reset_org_id, parse_claude_reset_status, project_claude_reset_credits, redeem_body,
+    worker_problem,
 };
 
 const LEASE_TTL_MS: i64 = 90_000;
@@ -714,6 +715,31 @@ async fn write_fence(host: &dyn ResetHost, org_key: &str, marker: Value) -> Resu
     .map(|_| ())
 }
 
+/// Put back what `operation`'s fence replaced; a fence written by another operation stays.
+async fn undo_fence(
+    host: &dyn ResetHost,
+    org_key: &str,
+    operation: &str,
+    previous: Value,
+) -> Result<(), Value> {
+    let (k, op) = (org_key.to_owned(), operation.to_owned());
+    mutate_state(host, move |state| {
+        if state["fences"][&k]["operation"] != json!(op) {
+            return (false, Value::Null);
+        }
+        if let Some(Value::Object(f)) = state.get_mut("fences") {
+            if previous.is_null() {
+                f.remove(&k);
+            } else {
+                f.insert(k, previous);
+            }
+        }
+        (true, Value::Null)
+    })
+    .await
+    .map(|_| ())
+}
+
 /// `redeemOnce({ projectRoot, vmId, operation, card, exec, transport, now })`.
 async fn redeem_once(
     host: &dyn ResetHost,
@@ -809,6 +835,12 @@ async fn redeem_org_leased(
     }
     let body = redeem_body(org, &js::to_string(grant.get("id")), operation);
     let res = call_worker(t, vm_id, "reset-redeem", Some(&body)).await;
+    if let Some((code, msg, st)) = claim_not_sent(&res) {
+        return match undo_fence(host, org_key, operation, fence).await {
+            Ok(()) => fail(code, msg, st),
+            Err(e) => e,
+        };
+    }
     let mut claimed = claim_outcome(&res);
     claimed["kind"] = json!(kind);
     let mut marker = Map::new();

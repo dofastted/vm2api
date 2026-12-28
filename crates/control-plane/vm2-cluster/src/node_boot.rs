@@ -71,7 +71,8 @@ pub trait NodeBootEnv: Send + Sync {
     fn routing(&self) -> JsValue;
     /// `writeWorkerFiles(vm, projectRoot, { transparent: true, routing })`: write run/
     /// (kernel.json, worker.json, internal.token) for a baked-kernel node host; `Err` = Node's throw.
-    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String>;
+    /// `ipv6` is the pool switch this boot read ([`Self::ipv6_enabled`]).
+    fn write_worker_files(&self, vm: &JsValue, ipv6: bool) -> Result<(), String>;
     /// `ensureGuestMachineIdFile(projectRoot, vm)`: `vms/<id>/machine-id` = the record's
     /// `fingerprint.guest_machine_id` (32 hex), rewritten only when it differs.
     fn ensure_machine_id(&self, vm: &JsValue) {
@@ -139,8 +140,10 @@ pub trait NodeBootEnv: Send + Sync {
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         None
     }
-    fn ipv6_enabled(&self) -> bool {
-        false
+    /// `proxy_pool_config.ipv6_enabled` as the pool holds it now. A boot reads it once, waiting
+    /// for the pool as long as it takes: a guessed "off" would mark the slot as failed to start.
+    fn ipv6_enabled(&self) -> crate::ssh::session::BoxFut<'_, bool> {
+        Box::pin(async { false })
     }
     /// `readCragClusterSubscription(projectRoot, vm)`.
     fn subscription_files(&self, vm: &JsValue) -> Option<SubscriptionFiles> {
@@ -494,6 +497,12 @@ pub struct Egress {
     pub ip: String,
 }
 
+/// The pool's IPv6 switch for one boot; only a slot bound to an IPv6 proxy depends on it.
+async fn boot_ipv6(env: &dyn NodeBootEnv, vm: &JsValue) -> bool {
+    vm2_slot::socks::proxy_blocked_reason(vm.get("proxy"), false).is_some()
+        && env.ipv6_enabled().await
+}
+
 /// `ensureRemoteEgress` (per-VM SOCKS exit or the node's local masquerading bridge). The
 /// shared-helper mode (`runtime.egress_mode === 'shared'`) is not supported on nodes here
 /// (S10-15): it is refused instead of falling back to a per-VM bridge.
@@ -503,9 +512,10 @@ pub async fn ensure_remote_egress(
     vm: &JsValue,
     image_ref: &str,
     binary_digest: &str,
+    ipv6: bool,
 ) -> Result<Egress, BootResult> {
     let proxy = vm.get("proxy");
-    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(proxy, env.ipv6_enabled()) {
+    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(proxy, ipv6) {
         return Err(BootResult::fail(b, b));
     }
     if vm2_slot::naming::is_shared_mode_vm(vm) && !is_local_egress_proxy(proxy) {
@@ -544,7 +554,7 @@ pub async fn ensure_remote_egress(
         .and_then(|p| p.get("id"))
         .filter(|v| v.truthy())
         .map(JsValue::to_js_string);
-    let proxy_url = vm2_slot::socks::bound_proxy_url(proxy, env.ipv6_enabled()).unwrap_or_default();
+    let proxy_url = vm2_slot::socks::bound_proxy_url(proxy, ipv6).unwrap_or_default();
     let (Some(proxy_id), false) = (proxy_id, proxy_url.is_empty()) else {
         return Err(BootResult::fail(
             "proxy_required",
@@ -1093,8 +1103,23 @@ pub async fn start_remote_slot(
     vm: &mut JsValue,
     args: &StartArgs,
 ) -> BootResult {
+    start_with_ipv6(bs, st, env, images, relays, vm, args, None).await
+}
+
+/// [`start_remote_slot`]; `ipv6` is the switch when a reload has already read it.
+#[allow(clippy::too_many_arguments)]
+async fn start_with_ipv6(
+    bs: &BootSession<'_>,
+    st: &BootState,
+    env: &dyn NodeBootEnv,
+    images: &dyn ImageSource,
+    relays: &dyn RelayPort,
+    vm: &mut JsValue,
+    args: &StartArgs,
+    ipv6: Option<bool>,
+) -> BootResult {
     let mut backup: Option<Backup> = None;
-    let r = start_inner(bs, st, env, images, relays, vm, args, &mut backup).await;
+    let r = start_inner(bs, st, env, images, relays, vm, args, ipv6, &mut backup).await;
     match r {
         Ok(b) => b,
         Err(e) => {
@@ -1132,6 +1157,7 @@ async fn start_inner(
     relays: &dyn RelayPort,
     vm: &mut JsValue,
     args: &StartArgs,
+    ipv6: Option<bool>,
     backup: &mut Option<Backup>,
 ) -> Result<BootResult, BootResult> {
     let fail = |e: ClusterError| BootResult::from_err(&e);
@@ -1211,7 +1237,11 @@ async fn start_inner(
         }
     }
     let digest = push_slot_binaries(bs, st, env, vm).await.map_err(fail)?;
-    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest).await {
+    let ipv6 = match ipv6 {
+        Some(v) => v,
+        None => boot_ipv6(env, vm).await,
+    };
+    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest, ipv6).await {
         Ok(e) => e,
         Err(r) => return Ok(r),
     };
@@ -1325,7 +1355,7 @@ async fn start_inner(
         }
         existing = None;
     }
-    env.write_worker_files(vm)
+    env.write_worker_files(vm, ipv6)
         .map_err(|e| BootResult::fail("remote_slot_failed", e))?;
     env.ensure_machine_id(vm);
     push_slot_files(bs, st, env, vm, &["run", "seed"])
@@ -1754,7 +1784,8 @@ async fn reload_inner(
         && resolve_kernel_dataplane(vm, &routing) == Some("crag")
         && env.subscription_files(vm).is_some();
     let digest = push_slot_binaries(bs, st, env, vm).await.map_err(fail)?;
-    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest).await {
+    let ipv6 = boot_ipv6(env, vm).await;
+    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest, ipv6).await {
         Ok(e) => e,
         Err(r) => return Ok(r),
     };
@@ -1788,14 +1819,14 @@ async fn reload_inner(
             recreate: existing.is_some(),
             pinned_image_id: None,
         };
-        return Ok(start_remote_slot(bs, st, env, images, relays, vm, &args).await);
+        return Ok(start_with_ipv6(bs, st, env, images, relays, vm, &args, Some(ipv6)).await);
     }
     let ex = existing.unwrap();
     update_restart_policy(bs.docker(), &ex, remote_slot_restart_policy(vm, &routing))
         .await
         .map_err(fail)?;
     let relay = relays.ensure(bs.node_id(), &id).await.map_err(fail)?;
-    env.write_worker_files(vm)
+    env.write_worker_files(vm, ipv6)
         .map_err(|e| BootResult::fail("remote_slot_failed", e))?;
     push_slot_files(bs, st, env, vm, &["run", "seed"])
         .await
@@ -2193,7 +2224,7 @@ mod tests {
         fn routing(&self) -> JsValue {
             self.routing.clone()
         }
-        fn write_worker_files(&self, _: &JsValue) -> Result<(), String> {
+        fn write_worker_files(&self, _: &JsValue, _: bool) -> Result<(), String> {
             Ok(())
         }
         fn live_wrap_files(&self, _: bool) -> Result<Option<Vec<BinFile>>, (String, String)> {
