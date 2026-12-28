@@ -324,9 +324,39 @@ resolve_host_pg_module() {
   fi
 }
 
+# 做完才返回，Ctrl-C 和断开 SSH 都打断不了（与 bg-deploy.sh 的 uninterrupted 相同）。只用 trap '' 不够：
+# docker 和 git 自己接管 Ctrl-C，所以放进单独的进程组。里面是子 shell：改的变量带不出来。
+uninterrupted() {
+  local rc=0
+  # TTOU：终端开了 stty tostop 时，别的进程组往终端写会被挂起
+  trap '' INT TERM HUP PIPE TTOU
+  set -m
+  { set +m; { "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1 | relay; } </dev/null &
+  set +m
+  wait $! || rc=$?
+  trap - INT TERM HUP PIPE TTOU
+  return "$rc"
+}
+relay() { cat 2>/dev/null || cat >/dev/null; }
+
+# 回滚只停当前颜色。另一个颜色还在运行（多半是上次部署后在排空，最长 1 小时）时会继续写 PostgreSQL，
+# bg-deploy.sh --restart 也会因为它拒绝启动。停它会切断还没跑完的请求，所以不代为决定，停服前就拒绝。
+require_other_color_stopped() {
+  local c="${SERVICE_NAME}-blue" state
+  [ "$1" != blue ] || c="${SERVICE_NAME}-green"
+  state="$(docker inspect -f '{{.State.Running}}' "$c" 2>&1)" || true
+  case "$state" in
+    false | *"o such object"* | *"o such container"*) return 0 ;;
+    true) err "$c 还在运行（可能在排空上次部署前的请求，最长 1 小时），未回滚，服务和配置没有改动。请等它退出后重试；不想等就先执行 docker stop -t 20 $c（会断开它剩下的请求）" ;;
+    *) err "无法确认 $c 是否还在运行，未回滚，服务和配置没有改动: ${state}" ;;
+  esac
+  return 1
+}
+
 # 蓝绿默认等请求最长 1 小时。第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，
 # 60 秒内不退出才强杀（与 bg-deploy.sh 的 stop_for_restart 相同）。
 # 停不掉，或等待期间按了 Ctrl-C（等于取消回滚）时返回非 0，并让原容器重新运行。
+# 返回后信号一直是忽略的：停好之后不能再被打断，由 do_rollback 的 uninterrupted 接着做完。
 stop_bluegreen() {
   local c="$1" i rc=0 before cancelled=0
   before="$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" || true
@@ -357,7 +387,6 @@ stop_bluegreen() {
       STOP_FAILURE+="；但控制面 $c 没能重新启动，服务现在不可用，请执行 docker start $c"
     fi
   fi
-  trap - INT TERM HUP PIPE
   return "$rc"
 }
 
@@ -678,19 +707,16 @@ show_status() {
   fi
 }
 
-do_rollback() {
-  local mode latest_backup_dir port bg_active
-  BACKUP_ROOT="$(resolve_host_data_dir)/backups"
-  mode="$(detect_mode)"
-  bg_active="$(detect_bluegreen_active)"
-  latest_backup_dir="$(select_rollback_backup)" || return 1
-  verify_rollback_sqlite "$latest_backup_dir" || return 1
-  rollback_git_checkout "$latest_backup_dir" verify || return 1
-  info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
-
+stop_for_rollback() {
   stop_control_plane "$mode" "$bg_active" || {
     err "${STOP_FAILURE:-无法停止控制面，配置保持不变；请用 --status 确认服务是否在运行}"; return 1;
   }
+}
+
+# 从停好到重新启动。被打断时选做完，不退回：SQLite 已核对与备份一致，配置照备份重放；
+# 而切换前的配置没有另存，切到一半没有东西可退。
+switch_to_sqlite() {
+  [ -n "$bg_active" ] || stop_for_rollback || return 1
   # Recheck after stopping: another writer may have changed the source since preflight.
   if ! verify_rollback_sqlite "$latest_backup_dir" ||
      ! rollback_git_checkout "$latest_backup_dir" apply; then
@@ -701,6 +727,23 @@ do_rollback() {
 
   # Rollback to SQLite must NEVER depend on PG/Redis containers.
   start_control_plane "$mode" "$bg_active" 1
+}
+
+do_rollback() {
+  local mode latest_backup_dir port bg_active
+  BACKUP_ROOT="$(resolve_host_data_dir)/backups"
+  mode="$(detect_mode)"
+  bg_active="$(detect_bluegreen_active)"
+  [ "$mode" != systemd ] || bg_active=""
+  latest_backup_dir="$(select_rollback_backup)" || return 1
+  verify_rollback_sqlite "$latest_backup_dir" || return 1
+  rollback_git_checkout "$latest_backup_dir" verify || return 1
+  [ -z "$bg_active" ] || require_other_color_stopped "$bg_active" || return 1
+  info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
+
+  # 蓝绿等容器退出期间按 Ctrl-C 还能取消，所以这一步在外面
+  [ -z "$bg_active" ] || stop_for_rollback || return 1
+  uninterrupted switch_to_sqlite
 
   port="$(resolve_control_plane_port "$mode")"
   for _ in $(seq 1 30); do

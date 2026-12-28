@@ -15,6 +15,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 ```
 
 - 部署命令在旧实例开始排空后就返回，收尾在后台进行，结果写进 `bluegreen/deploy.log`。要在前台等到收尾完成，加 `--wait`。
+- 部署过程中按 Ctrl-C 或断开 SSH：日志出现 `handing over` 之前会停下，旧实例照常服务（可能留下还没接班的新颜色，再次部署报 `still running` 时先 `docker stop` 它）；之后脚本会把切换做完，或者让旧实例重新做 leader。`--restart` 从通知容器停止起，会做到新容器建好（建不起来就重新启动原容器）。命令行可能先断开，结果看 `bluegreen/deploy.log`。
 - 旧实例还没退出时再次部署会被拒绝（`still running`），等它跑完长流即可。
 - 蓝绿安装后**不要再直接 `docker compose up -d`**：控制面容器会拒绝以单容器方式启动（日志 `vm2api_bluegreen_install`），避免和当前颜色抢锁。手工 compose 操作请照脚本里的 `dc()` 带齐 `-p` 和 `-f`。
 
@@ -104,9 +105,11 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 
 `--restart`、部署失败后重启旧实例，都是先发一次停止信号，留最后 20 秒发第二次，之后才强杀。`replace-db-to-pg.sh --rollback` 相同，总共 60 秒。**第二次信号要正在运行的旧容器支持才有用**：第一次从不支持的旧版本重启时，到时没跑完的请求仍会被强杀，可能漏扣、占住额度；从下一次重启起生效。正常蓝绿切换不受影响，旧实例照常排空。
 
-部署失败后重启旧实例时，脚本要看到旧容器在运行、而且启动时间变了，才算成功；这期间按 Ctrl-C 或断开 SSH 不影响它做完。等不到就在 `deploy.log` 写 `does not start; the service is down`，这时要手动 `docker start`。
+部署失败后重启旧实例时，脚本要看到旧容器在运行、而且启动时间变了，才算成功。等不到就在 `deploy.log` 写 `does not start; the service is down`，这时要手动 `docker start`。
 
-`replace-db-to-pg.sh --rollback` 等控制面停止期间按 Ctrl-C，等于取消回滚：不切库、不改配置，重新启动原容器。停止失败时也一样。最后的提示会写明控制面有没有重新启动。
+`replace-db-to-pg.sh --rollback` 等控制面停止期间按 Ctrl-C，等于取消回滚：不切库、不改配置，重新启动原容器。停止失败时也一样。最后的提示会写明控制面有没有重新启动。容器停好之后再按 Ctrl-C 或断开 SSH 就不能取消了：脚本会切完配置并启动控制面。切换前的配置没有另存，切到一半退不回去；而 SQLite 已经核对过和备份一致，做完才能保证数据库和配置对得上。单容器和 systemd 安装从开始停止起就不能取消。
+
+`replace-db-to-pg.sh --rollback` 发现另一个颜色还在运行（多半在排空），或者查不到它的状态时，会在停服前拒绝，什么都不改。它会继续写 PostgreSQL，`--restart` 也会因为它拒绝启动。等它退出后重试；不想等就先 `docker stop -t 20 <另一个颜色的容器>`，会断开它剩下的请求。
 
 ## 失败与恢复
 
