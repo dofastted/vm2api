@@ -1,6 +1,6 @@
 import type { HostMemoryPressure } from './panel-cluster'
 import type { ErrorCollection } from './panel-logs'
-import type { QuotaTierPolicy, Vm } from './panel-vm'
+import type { Vm } from './panel-vm'
 
 /** `dashboard.host`。宿主进程资源，来自后端的 `host_stats`。 */
 export type HostStats = {
@@ -14,33 +14,12 @@ export type HostStats = {
   mem_used?: number
   mem_pct?: number
   rss?: number
-  heap_used?: number
-  heap_total?: number
   uptime?: number
   proc_uptime?: number
   memory_pressure?: HostMemoryPressure | null
 }
 
-/** `dashboard.billing.accounts[]` / `billing.total`/`billing.today` 的一行。 */
-export type BillingAccountRow = {
-  account_id?: string
-  vm_id?: string
-  email?: string
-  today_cost?: number
-  total_cost?: number
-  [key: string]: unknown
-}
-
-export type BillingSnapshot = {
-  source?: string
-  currency?: string
-  today?: { total_cost?: number; [key: string]: unknown }
-  total?: { total_cost?: number; [key: string]: unknown }
-  window_5h?: Record<string, unknown>
-  accounts?: BillingAccountRow[]
-}
-
-/** 单个模型家族在 `by_model` 聚合后的一行（index.html `opsModelFamilyRows` 的等价物）。 */
+/** 单个模型家族在 `by_model` 聚合后的一行。 */
 export type OpsModelRow = {
   model?: string
   requests?: number
@@ -50,7 +29,7 @@ export type OpsModelRow = {
   avg_duration_ms?: number | null
 }
 
-export type LatencySummary = {
+type LatencySummary = {
   samples?: number
   p50_ms?: number | null
   p90_ms?: number | null
@@ -60,8 +39,10 @@ export type LatencySummary = {
   max_ms?: number | null
 }
 
-/** `GET /request-logs/stats` 的 `window`，也是 `dashboard.ops` 的回落形状。 */
+/** `GET /request-logs/stats` 的 `window`，也是 `dashboard.ops` 的形状。 */
 export type OpsWindow = {
+  /** 窗口起点，ISO 时间。 */
+  since?: string | null
   requests?: number
   success?: number
   errors?: number
@@ -78,14 +59,15 @@ export type OpsWindow = {
   /** 窗口内实扣合计。 */
   total_cost?: number
   cache_hit_rate?: number | null
-  sticky?: { selections?: number; hits?: number; rate?: number | null }
+  /** 查询失败时为 null。 */
+  sticky?: { selections?: number; hits?: number; rate?: number | null } | null
   qps?: { current?: number; peak?: number; avg?: number }
   tps?: { current?: number; peak?: number; avg?: number }
   duration?: LatencySummary
   ttft?: LatencySummary
   by_model?: OpsModelRow[]
-  error_collection?: ErrorCollection
-  error?: string
+  /** 查询失败时为 null。 */
+  error_collection?: ErrorCollection | null
 }
 
 /**
@@ -116,16 +98,15 @@ export type RequestLogStats = {
 export type Dashboard = {
   vms?: Vm[]
   summary?: Record<string, unknown>
-  gateway_stats?: Record<string, unknown>
   health?: { base_url?: string }
   host?: HostStats
-  proxy_pool?: Record<string, unknown>
-  ops?: OpsWindow
+  /** 近 1 小时；查询失败时为 null。 */
+  ops?: OpsWindow | null
   muted_error_classes?: string[]
-  billing?: BillingSnapshot
-  routing?: {
-    tiers?: Record<string, QuotaTierPolicy>
-    [key: string]: unknown
-  }
+  /** 今日（北京时间）与累计实扣；查询失败时为 null。 */
+  billing?: {
+    today?: { total_cost?: number }
+    total?: { total_cost?: number }
+  } | null
   error?: string
 }

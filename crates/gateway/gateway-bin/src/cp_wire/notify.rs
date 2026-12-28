@@ -1031,8 +1031,8 @@ fn cpu_pct_between(a: (f64, f64), b: (f64, f64)) -> f64 {
     round1(((b.0 - a.0) / total * 100.0).clamp(0.0, 100.0))
 }
 
-/// `hostStats()` (panel-api.mjs) from the local `/proc`: measured CPU %, memory, process RSS and
-/// uptimes. `heap_*` are the process RSS (no JS heap); `memory_pressure` is null.
+/// Local host figures from `/proc`: measured CPU %, memory, process RSS and uptimes;
+/// `memory_pressure` is null.
 pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
     let n = vm2_notify::js::num;
     let [l1, l5, l15] = loadavg();
@@ -1056,8 +1056,6 @@ pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": null,
