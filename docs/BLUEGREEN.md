@@ -16,6 +16,7 @@ deploy/bluegreen/bg-deploy.sh --restart  # 普通重启当前颜色：带需要�
 
 - 部署命令在旧实例开始排空后就返回，收尾在后台进行，结果写进 `bluegreen/deploy.log`。要在前台等到收尾完成，加 `--wait`。
 - 部署过程中按 Ctrl-C 或断开 SSH：日志出现 `handing over` 之前会停下，旧实例照常服务（可能留下还没接班的新颜色，再次部署报 `still running` 时先 `docker stop` 它）；之后脚本会把切换做完，或者让旧实例重新做 leader。`--restart` 从通知容器停止起，会做到新容器建好（建不起来就重新启动原容器）。命令行可能先断开，结果看 `bluegreen/deploy.log`。
+- 同一个安装目录同时只能有一次部署、`--restart`、`--cutover`、`--bootstrap` 或 `replace-db-to-pg.sh --rollback`。上一次还没做完时再执行会立刻被拒绝（`still running; nothing was changed`），什么都不改。断线后上一次可能还在后台做，先看 `--status`、`bluegreen/deploy.log`，回滚看 `data/backups/` 下最新的 `rollback-*`。排空旧实例的后台收尾不算在内。锁在做完、进程被杀或主机重启后自动释放，不用清理。系统里没有 `flock`（util-linux）时只打警告，不拦。
 - 旧实例还没退出时再次部署会被拒绝（`still running`），等它跑完长流即可。
 - 蓝绿安装后**不要再直接 `docker compose up -d`**：控制面容器会拒绝以单容器方式启动（日志 `vm2api_bluegreen_install`），避免和当前颜色抢锁。手工 compose 操作请照脚本里的 `dc()` 带齐 `-p` 和 `-f`。
 
@@ -62,7 +63,7 @@ echo 'BG_HOST=203.0.113.10' > bluegreen/bg.env
 deploy/bluegreen/bg-deploy.sh --bootstrap
 ```
 
-`--bootstrap` 校验 haproxy 配置，停掉单容器，以 `vm2api-blue` 启动，再启动（或重载）haproxy 并指向 blue。这一次会中断一次。
+`--bootstrap` 校验 haproxy 配置，停掉单容器，以 `vm2api-blue` 启动，再启动（或重载）haproxy 并指向 blue。这一次会中断一次。从停单容器起，按 Ctrl-C 或断开 SSH 也会做完。单容器等 blue 正常后才删；blue 起不来时会停掉 blue，重新启动单容器，原因看 `docker logs vm2api-blue`。要用 root 执行：启动 haproxy 的命令脱离终端运行，不能输密码，它的输出在 `bluegreen/deploy.log`。blue 正常但 haproxy 起不来时，修好后直接启动 haproxy，不用重跑 `--bootstrap`。
 
 ## 配置
 
@@ -132,6 +133,7 @@ v2.0.282 及更早的版本不认第二次停止信号：`docker stop -t 20` 到
 | 旧实例开始让权（已报 `handover-jobs-stopped`）但 20 秒内没报 `handover-released` | 删掉新颜色，**重启**旧实例做回 leader（中断一次） | 看旧实例日志；多半是数据库慢，落盘没在 20 秒内做完 |
 | 新实例没激活，或激活信号发不出去 | 同上 | 看新实例日志里的 `standby-activate-failed` |
 | haproxy 切不过去（重试 5 次） | `exit 3`：新实例已是 leader，旧实例 draining 但照常接流量（面板 503） | 修好 haproxy 后 `bg-deploy.sh --cutover <旧色> <新色>` |
+| `--bootstrap` 时 blue 起不来 | 停掉 blue，重新启动原来的单容器，`exit 1`；单容器也起不来时 `deploy.log` 里有 `the service is down` | 看 `docker logs vm2api-blue`，修好后重跑 `--bootstrap` |
 | `--restart` 时新容器建不起来 | 原容器还在就重新启动并恢复重启策略，`exit 1`；起不来时 `deploy.log` 里有 `the service is down` | 看 `deploy.log` 和 `--status`，修好后重跑 `--restart` |
 | 流量已切到新实例，但关不掉旧实例的重启策略或发不出停止信号 | `exit 3`：新实例正常服务，旧实例可能还在运行，收尾没有开始；`deploy.log` 写明原因 | Docker 恢复后 `bg-deploy.sh --cutover <旧色> <新色>` |
 | 带需要停机的新迁移 | `exit 2`，什么都不动；日志写明是哪条语句 | `bg-deploy.sh --restart` |

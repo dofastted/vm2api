@@ -340,6 +340,32 @@ uninterrupted() {
 }
 relay() { cat 2>/dev/null || cat >/dev/null; }
 
+# 同一个安装目录同时只能有一次改动，bg-deploy.sh 锁的也是这个目录（不能锁 data/，运行中的控制面锁着它）。
+# 锁跟着描述符 9 走：uninterrupted 里的命令继承它，外层没了也占着，进程都结束后自动释放。
+lock_install() {
+  local rc=0
+  if ! command -v flock >/dev/null 2>&1; then
+    warn "系统里没有 flock，无法阻止同时执行两次部署或回滚，继续回滚"
+    return 0
+  fi
+  # 打开失败也返回 1，换成 2，和 flock 的“已被占用”分开
+  { exec 9<"$INSTALL_DIR"; } 2>/dev/null || rc=2
+  [ "$rc" != 0 ] || flock -n 9 || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      err "已有一次部署、重启、续切、初始化或回滚还没做完，这次什么都没有改。按过 Ctrl-C 或断开过 SSH，它也会继续做完。看进度：
+  - bash $(printf '%q' "$INSTALL_DIR")/deploy/replace-db-to-pg.sh --status（蓝绿另有 deploy/bluegreen/bg-deploy.sh --status）
+  - 蓝绿部署日志 deploy.log（默认在 ${INSTALL_DIR}/bluegreen/）
+  - 回滚日志：${BACKUP_ROOT}/ 下最新的 rollback-*"
+      return 1
+      ;;
+    *) warn "没能锁住 ${INSTALL_DIR}，无法阻止同时执行两次部署或回滚，继续回滚" ;;
+  esac
+}
+# git 可能留下常驻进程（core.fsmonitor），不能让它占着锁
+git() { command git "$@" 9>&-; }
+
 # 断开 SSH 后回滚仍会做完，结果要能事后查到，所以写进 data/backups/ 下的日志。写不了不影响回滚。
 ROLLBACK_LOG=""
 open_rollback_log() {
@@ -473,7 +499,8 @@ start_control_plane() {
     systemctl start "$SYSTEMD_UNIT"
   elif [ -n "$bg_active" ]; then
     if [ -x "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" ]; then
-      bash "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" --restart
+      # 锁已经在手里，由它沿用
+      VM2API_DEPLOY_LOCKED=1 bash "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" --restart
     else
       docker start "${SERVICE_NAME}-${bg_active}"
     fi
@@ -610,7 +637,7 @@ rollback_staged_checkout_safe() (
   paths="$(mktemp)" || return 1
   trap 'rm -f -- "$paths"' EXIT
   git -C "$INSTALL_DIR" diff --cached --no-renames --name-only -z "$current" -- >"$paths" || return 1
-  [ ! -s "$paths" ] || xargs -0 git -C "$INSTALL_DIR" --literal-pathspecs diff --quiet "$current" "$prev" -- <"$paths" || {
+  [ ! -s "$paths" ] || xargs -0 git -C "$INSTALL_DIR" --literal-pathspecs diff --quiet "$current" "$prev" -- <"$paths" 9>&- || {
     err "检出原提交会覆盖或消耗已暂存的修改，未回滚"; return 1;
   }
 )
@@ -798,6 +825,7 @@ switch_configuration() {
 do_rollback() {
   local mode latest_backup_dir port bg_active head_before
   BACKUP_ROOT="$(resolve_host_data_dir)/backups"
+  lock_install || return 1
   mode="$(detect_mode)"
   bg_active="$(detect_bluegreen_active)"
   [ "$mode" != systemd ] || bg_active=""
