@@ -3069,6 +3069,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flush_whose_caller_leaves_is_written_once_and_keeps_its_connection() {
+        let Some((dir, pg, store)) = setup_pg_obs_store("obs_cut").await else {
+            return;
+        };
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-cut".to_string(),
+            provider: "anthropic".to_string(),
+            http_status: 200,
+            is_success: true,
+            timestamp_iso: "2026-12-17T01:00:00.000Z".to_string(),
+            ..Default::default()
+        });
+        let locker = pg.pool.get().await.unwrap();
+        locker
+            .batch_execute("BEGIN; LOCK TABLE credential_lifecycles IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let mut flush = Box::pin(store.flush());
+        let reached = async {
+            while locker
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE relation=to_regclass('credential_lifecycles') AND NOT granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut flush => panic!("the flush did not wait for the lock: {result:?}"),
+            () = reached => {}
+        }
+        drop(flush);
+        let (mut busy, mut idle) = (0, Vec::new());
+        for _ in 0..pg.pool.status().available {
+            let client = pg.pool.get().await.unwrap();
+            let answer = client.simple_query("SELECT 1");
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(1), answer).await;
+            busy += usize::from(answer.is_err());
+            idle.push(client);
+        }
+        drop(idle);
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        // The final flush of a stop: it has to find the batch, or wait for its writer.
+        store.flush().await.unwrap();
+        let written: Vec<i64> = locker
+            .query(
+                "SELECT requests FROM credential_lifecycles WHERE slot_id='vm-cut'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            (busy, written),
+            (0, vec![1]),
+            "busy clients in the pool; requests per stored row"
+        );
+        drop(locker);
+        drop(store);
+        pg.cleanup().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn flush_failure_restores_and_accumulates_lifecycle_deltas_within_max_pending() {
         let lazy_pg = StoreDatabase::Postgres(
             crate::db::build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2)
