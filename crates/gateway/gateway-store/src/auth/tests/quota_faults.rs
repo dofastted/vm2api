@@ -23,6 +23,8 @@ struct Fault {
     fired: AtomicUsize,
     /// Every connection closes at its next use, and new ones at once.
     down: AtomicBool,
+    stick: parking_lot::Mutex<Option<&'static str>>,
+    stuck: AtomicUsize,
 }
 
 impl Fault {
@@ -43,6 +45,32 @@ impl Fault {
 
     fn fired(&self) -> usize {
         self.fired.load(Ordering::SeqCst)
+    }
+
+    /// One shot: the connection which sends this SQL stays open, but neither
+    /// this nor anything later gets through. All other connections work.
+    fn stick(&self, sql: &'static str) {
+        *self.stick.lock() = Some(sql);
+    }
+
+    fn sticks(&self, sent: &[u8]) -> bool {
+        let mut stick = self.stick.lock();
+        let found = stick.is_some_and(|sql| sent.windows(sql.len()).any(|w| w == sql.as_bytes()));
+        if found {
+            *stick = None;
+            self.stuck.fetch_add(1, Ordering::SeqCst);
+        }
+        found
+    }
+
+    async fn until_stuck(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.stuck.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no connection sent the statement");
     }
 }
 
@@ -84,6 +112,7 @@ async fn forward(
     let mut frames = Vec::new();
     let mut tags: Vec<String> = Vec::new();
     let mut broken = false;
+    let mut stuck = false;
     loop {
         tokio::select! {
             n = client.read(&mut up) => {
@@ -95,9 +124,12 @@ async fn forward(
                 {
                     return Ok(());
                 }
-                server.write_all(sent).await?;
+                stuck = stuck || fault.sticks(sent);
+                if !stuck {
+                    server.write_all(sent).await?;
+                }
             }
-            n = server.read(&mut down) => {
+            n = server.read(&mut down), if !stuck => {
                 let n = n?;
                 if n == 0 {
                     return Ok(());
@@ -494,6 +526,256 @@ async fn database_outage_isolates_no_key_and_charges_once_after_it() {
         assert!(matches!(class, CommitError::Retry(_)), "{code} {class:?}");
     }
     drop(db);
+    pg.cleanup().await;
+}
+
+/// A finished request of a gateway which died before it could charge: one due
+/// row per key.
+async fn leave_uncharged(pg: &IsolatedPgSchema, keys: &[&str]) {
+    let dead = store(pg);
+    let db = pg.pool.get().await.unwrap();
+    for key in keys {
+        let hold = dead.reserve_request_quota(key, "a").await.unwrap().unwrap();
+        let mut delta = operation("op").1;
+        delta.key_id = (*key).to_owned();
+        let left = db
+            .execute(
+                "UPDATE request_quota_holds SET terminal_delta=$2,
+                   recover_after=now()-interval '1 second' WHERE api_key_id=$1",
+                &[key, &serde_json::to_string(&delta).unwrap()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(left, 1);
+        drop(hold);
+    }
+}
+
+async fn until_charged(pg: &IsolatedPgSchema, key: &str, limit: Duration) {
+    let done = tokio::time::timeout(limit, async {
+        while charged(pg, key).await[0] == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "{key} is not charged after {limit:?}");
+}
+
+type Flusher = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+);
+
+fn flusher(auth: &Arc<GatewayAuthStore>) -> Flusher {
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let tick = Duration::from_millis(250);
+    (
+        stop,
+        auth.spawn_billing_flusher_with_shutdown(tick, 256, stopped),
+    )
+}
+
+const CLAIM: &str = "WITH expired AS";
+
+#[tokio::test]
+async fn stuck_recovery_claim_never_returns_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    leave_uncharged(&pg, &["k"]).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    fault.stick(CLAIM);
+    let (stop, flushing) = flusher(&auth);
+    fault.until_stuck(1).await;
+    // Past every limit, but before the next round.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    pool_answers(auth.db.pool()).await;
+    until_charged(&pg, "k", Duration::from_secs(10)).await;
+    stop.send_replace(true);
+    flushing.await.unwrap();
+    assert_eq!(ledger(&pg).await, [1, 1, 21, 1, 0, 0]);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn stuck_recovery_delays_neither_other_charges_nor_the_exit() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    leave_uncharged(&pg, &["k"]).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    fault.stick(CLAIM);
+    let (stop, flushing) = flusher(&auth);
+    fault.until_stuck(1).await;
+    // Without a hold, so only the background flush charges it.
+    assert!(auth.stage_billing_overlay(&BillingDelta {
+        api_key_id: "other".into(),
+        ..usage()
+    }));
+    until_charged(&pg, "other", Duration::from_millis(1500)).await;
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), flushing)
+        .await
+        .expect("the exit waits for the recovery")
+        .unwrap();
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, "other").await, [1, 1, 1, 0]);
+    // The claim never reached PG, so the next gateway takes the row over.
+    assert_eq!(store(&pg).recover_requests().await.unwrap(), 1);
+    assert_eq!(ledger(&pg).await, [1, 1, 21, 1, 0, 0]);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn stuck_recovered_charge_ends_the_round_and_is_repeated_once() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    leave_uncharged(&pg, &["k", "other"]).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    // The accounting transaction of the first row, whichever that is.
+    fault.stick("DELETE FROM request_quota_holds h USING due");
+    let round = tokio::time::timeout(Duration::from_secs(15), auth.recover_requests())
+        .await
+        .expect("the recovery never ended");
+    assert!(round.is_err());
+    assert_eq!(fault.stuck.load(Ordering::SeqCst), 1);
+    // The time of the round is used up, so the second row was not started.
+    for key in ["k", "other"] {
+        assert_eq!(charged(&pg, key).await, [0, 0, 0, 1], "{key}");
+    }
+    pool_answers(auth.db.pool()).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute("UPDATE request_quota_holds SET recover_after=now()-interval '1 second'")
+        .await
+        .unwrap();
+    assert_eq!(auth.recover_requests().await.unwrap(), 2);
+    assert_eq!(auth.recover_requests().await.unwrap(), 0);
+    for key in ["k", "other"] {
+        assert_eq!(charged(&pg, key).await, [1, 1, 1, 0], "{key}");
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn authentication_stuck_before_its_snapshot_ends_and_closes_the_connection() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    for (i, sql) in [
+        "CREATE TABLE IF NOT EXISTS billing_applied_ops",
+        "START TRANSACTION",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fault.stick(sql);
+        let read = auth.authenticate_with_mvcc_reconcile("settled", "settled", 1);
+        let read = tokio::time::timeout(Duration::from_secs(6), read)
+            .await
+            .unwrap_or_else(|_| panic!("the authentication never ended: {sql}"));
+        assert_eq!(fault.stuck.load(Ordering::SeqCst), i + 1, "{sql}");
+        assert!(matches!(read, Err(StoreError::Database(_))), "{read:?}");
+        pool_answers(auth.db.pool()).await;
+        let key = auth
+            .authenticate_with_mvcc_reconcile("settled", "settled", 1)
+            .await
+            .unwrap();
+        assert_eq!(key.unwrap().id.as_str(), "k", "{sql}");
+    }
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let hash = auth.hash_api_key("sk-lookup");
+    let db = pg.pool.get().await.unwrap();
+    db.execute("UPDATE api_keys SET key_hash=$1 WHERE id='k'", &[&hash])
+        .await
+        .unwrap();
+    drop(db);
+    let pool = auth.db.pool();
+    let mut busy = Vec::new();
+    for _ in 0..pool.status().max_size {
+        busy.push(pool.get().await.unwrap());
+    }
+    let mut first = Box::pin(auth.authenticate_api_key("sk-lookup"));
+    let mut second = Box::pin(auth.authenticate_api_key("sk-lookup"));
+    {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+    }
+    // One checkout for both, so the second one shares the stuck read.
+    assert_eq!(pool.status().waiting, 1);
+    fault.stick("WHERE k.key_hash IN");
+    drop(busy);
+    let (first, second) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("the lookup never ended");
+    assert_eq!(fault.stuck.load(Ordering::SeqCst), 1);
+    assert!(matches!(first, Err(StoreError::Database(_))), "{first:?}");
+    assert_eq!(second.unwrap().unwrap().id.as_str(), "k");
+    // An unknown answer is not "no such key".
+    assert!(!auth.cache.is_neg_cached(&hash));
+    pool_answers(pool).await;
+    assert!(auth.pending_reads.lock().is_empty());
+    pg.cleanup().await;
+}
+
+/// A request without a bill ends while PG is away, for longer than its own
+/// attempts to give the unit back.
+async fn refund_during_outage(auth: &Arc<GatewayAuthStore>, fault: &Fault, outage: Duration) {
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    fault.down.store(true, Ordering::SeqCst);
+    drop(held);
+    tokio::time::sleep(outage).await;
+    fault.down.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn refund_after_a_long_outage_frees_the_unit_without_a_charge() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let (stop, flushing) = flusher(&auth);
+    refund_during_outage(&auth, &fault, Duration::from_secs(10)).await;
+    let freed = tokio::time::timeout(Duration::from_secs(12), async {
+        while ledger(&pg).await[4] != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(freed.is_ok(), "never refunded: {:?}", ledger(&pg).await);
+    assert_eq!(ledger(&pg).await, [0, 0, 0, 0, 0, 0]);
+    stop.send_replace(true);
+    flushing.await.unwrap();
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_refund_is_repeated_on_exit() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    refund_during_outage(&auth, &fault, Duration::from_secs(3)).await;
+    assert_eq!(ledger(&pg).await, [0, 0, 0, 0, 1, 1]);
+    auth.drain_billing_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(ledger(&pg).await, [0, 0, 0, 0, 0, 0]);
     pg.cleanup().await;
 }
 
