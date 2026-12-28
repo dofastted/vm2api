@@ -41,6 +41,11 @@ set -euo pipefail
 
 BG_PROJECT_DIR=${BG_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 BG_STATE_DIR=${BG_STATE_DIR:-$BG_PROJECT_DIR/bluegreen}
+# 后面会 cd，相对路径到时就找不到了
+SELF=${BASH_SOURCE[0]:-$0}
+SELF=$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")
+# 输出接的管道断了也接着做完：写失败由 log 和 relay 处理
+[[ ${1:-} == --status ]] || trap '' PIPE
 # bg.env 只补环境里没给的：命令行临时 BG_X=... 优先
 if [[ -f $BG_STATE_DIR/bg.env ]]; then
   bg_env_given=$(declare -p $(compgen -v BG_) 2>/dev/null || true)
@@ -78,7 +83,29 @@ compose_args=(-f "$KIT_DIR/compose.bluegreen.yml")
 [[ -f $BG_STATE_DIR/override.yml ]] && compose_args+=(-f "$BG_STATE_DIR/override.yml")
 LOG=$BG_STATE_DIR/deploy.log
 
-log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
+# 先写文件再写终端：输出接了管道时，Ctrl-C 会先结束读的一方。写失败不算错，脚本接着做
+log() {
+  local line
+  line="[bg $(date -u +%FT%TZ)] $*"
+  echo "$line" >>"$LOG" || true
+  echo "$line" >&2 || true
+}
+# 做完才返回，Ctrl-C 和断开 SSH 都打断不了。只用 trap '' 不够：docker 命令行自己接管 Ctrl-C，
+# 所以放进单独的进程组，终端的信号到不了那里。输出由 relay 转发，终端没了命令也不会因为写不出去而退出。
+# 里面是子 shell：改的变量带不出来，exit 只结束它自己，由返回值带出。
+uninterrupted() {
+  local rc=0
+  # TTOU：终端开了 stty tostop 时，别的进程组往终端写会被挂起
+  trap '' INT TERM HUP PIPE TTOU
+  set -m
+  { set +m; { "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1 | relay; } </dev/null &
+  set +m
+  wait $! || rc=$?
+  # PIPE 仍然忽略：后面还有结果要写
+  trap - INT TERM HUP TTOU
+  return "$rc"
+}
+relay() { cat 2>/dev/null || cat >/dev/null; }
 # 只警告、不退出：replace-db-to-pg.sh --rollback 停了控制面才调用 --restart，在这里退出服务就停着
 if [[ ! $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]]; then
   bad_grace="WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds; using 100"
@@ -133,9 +160,10 @@ dc() { # dc <color> <compose args...>
   shift
   for f in $BG_COMPOSE_FILES; do files+=(-f "$f"); done
   nip=$(node_internal_port "$c")
-  BG_COLOR=$c BG_PORT=$(port "$c") BG_NODE_INTERNAL_PORT=$nip BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
+  # compose 的进度写不出去就会退出，所以 stderr 经过 relay；stdout 原样交给调用者
+  { BG_COLOR=$c BG_PORT=$(port "$c") BG_NODE_INTERNAL_PORT=$nip BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
     VM2API_CONTAINER_NAME=$(cname "$c") \
-    docker compose -p "$(cname "$c")" "${files[@]}" "${compose_args[@]}" "$@"
+    docker compose -p "$(cname "$c")" "${files[@]}" "${compose_args[@]}" "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1
 }
 healthz() { curl -fsS -m 3 "http://$BG_HOST:$(port "$1")/healthz" 2>/dev/null; }
 # 网关模式下 /healthz 与 /health 由 Rust 立即返回 200，但托管 Node 可能仍在迁移/初始化；
@@ -221,7 +249,8 @@ cutover() { # cutover <old> <new>
   point_container "$new"
   rm -f "data/run/bg-active-$old"
   log "traffic on $new (:$(port "$new")); $old draining"
-  docker update --restart=no "$(cname "$old")" >/dev/null
+  # 没关掉重启策略就不发信号：它退出后会被重新拉起来
+  docker update --restart=no "$(cname "$old")" >/dev/null || cutover_unfinished "its restart policy could not be switched off"
   # 第二次 TERM 表示不再等，会切断正在排空的请求：同一个容器的同一次运行只发一次。
   # 不能看 role=draining：让权之后、第一次 TERM 之前就已经是 draining。
   run=$(docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(cname "$old")" 2>/dev/null) || run=
@@ -229,8 +258,14 @@ cutover() { # cutover <old> <new>
     log "$old was already told to stop; not signalling it again"
     return 0
   fi
-  docker kill --signal=TERM "$(cname "$old")" >/dev/null
+  # 已经自己退出的容器也会让 kill 报错，那就不用再通知
+  docker kill --signal=TERM "$(cname "$old")" >/dev/null || [[ $(run_of "$old") == false* ]] ||
+    cutover_unfinished "it could not be told to stop"
   echo "$run" >"$BG_STATE_DIR/draining"
+}
+cutover_unfinished() { # cutover_unfinished <reason>；old、new 是 cutover 的
+  log "FAILED: traffic is on $new, but $old may keep running: $1. Check docker, then run: $0 --cutover $old $new"
+  exit 3
 }
 
 run_of() { docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$(cname "$1")" 2>/dev/null; }
@@ -238,6 +273,7 @@ run_of() { docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$(cname 
 # 第一次信号让请求继续跑，等到容器退出或只剩最后 STOP_LAST 秒。第二次信号由随后的 docker stop / docker restart 发：
 # 网关马上结算剩余请求再退出，最后才强杀。
 # STOPPED_RUN 是停之前那次运行的启动时间，start_again 靠它分清“还没停”和“已经重新启动”。
+# 从这里到容器重新运行都要在 uninterrupted 里。
 ask_to_stop() { # ask_to_stop <color>
   local c i
   c=$(cname "$1")
@@ -266,11 +302,10 @@ stop_for_restart() { # stop_for_restart <color>
 }
 
 # ask_to_stop / stop_for_restart 之后让原容器重新运行，恢复重启策略。
-# Docker 命令可能先于容器结束：命令行 27.0 起自己接管 Ctrl-C，trap '' 挡不住，而后台还在停容器。
-# 这时 docker start 什么都不做却返回 0，所以不看退出码，只认“在运行，而且启动时间变了”。
+# Docker 命令可能先于容器结束（例如停止失败，而后台还在停容器）。这时 docker start 什么都不做却返回 0，
+# 所以不看退出码，只认“在运行，而且启动时间变了”。
 start_again() { # start_again <color>
   local c i run retry=0 rc=1
-  trap '' INT TERM HUP
   c=$(cname "$1")
   for ((i = 0; i < 90; i++)); do
     run=$(run_of "$1") || run=
@@ -300,11 +335,37 @@ start_again() { # start_again <color>
   return "$rc"
 }
 
-# 部署失败后让旧实例重新做 leader。中途按 Ctrl-C 或断开 SSH 也要做完，否则旧实例停着没人启动。
+# 部署失败后让旧实例重新做 leader
 restart_as_leader() { # restart_as_leader <color>
-  trap '' INT TERM HUP
   ask_to_stop "$1"
   start_again "$1" || log "FAILED: $(cname "$1") does not start; the service is down"
+}
+
+# --restart：停掉容器并重建
+recreate() { # recreate <color>
+  # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
+  stop_for_restart "$1"
+  dc "$1" up -d --no-deps --force-recreate "$BG_SERVICE" || {
+    # 停之前关掉了重启策略。原容器还在就恢复策略并重新启动，不留着停机状态退出
+    if start_again "$1"; then
+      log "FAILED: could not recreate $1; started $(cname "$1") again, check --status"
+    else
+      log "FAILED: could not recreate $1 and $(cname "$1") does not start; the service is down"
+    fi
+    exit 1
+  }
+}
+
+# 4–5 加上 6 的后台收尾
+cutover_and_watch() { # cutover_and_watch <old> <new>
+  cutover "$1" "$2"
+  [[ $mode != --wait ]] || return 0
+  # 收尾最长等 1 小时，不能继承 uninterrupted 忽略的信号，否则之后 kill 不掉
+  (
+    trap - INT TERM HUP PIPE TTOU
+    exec nohup setsid "$SELF" --finish "$1" "$2"
+  ) >/dev/null 2>&1 &
+  log "drain watcher running in background (pid $!); see $LOG"
 }
 
 active=$(cat "$BG_STATE_DIR/active" 2>/dev/null || echo none)
@@ -331,20 +392,10 @@ case "$mode" in
   other_c=$(other "$active")
   alive "$other_c" && { echo "$(cname "$other_c") is still running (drain not finished); wait for it first" >&2; exit 1; }
   dc "$active" config -q || { echo "compose config for $active does not render" >&2; exit 1; }
-  log "restart: $active in place (haproxy holds requests until it is back)"
+  log "restart: $active in place (haproxy holds requests until it is back; Ctrl-C does not stop it once $active is told to stop)"
   dc "$active" pull -q "$BG_SERVICE" || true
   node_preflight "$active"
-  # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
-  stop_for_restart "$active"
-  dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE" || {
-    # 停之前关掉了重启策略。原容器还在就恢复策略并重新启动，不留着停机状态退出
-    if start_again "$active"; then
-      log "FAILED: could not recreate $active; started $(cname "$active") again, check --status"
-    else
-      log "FAILED: could not recreate $active and $(cname "$active") does not start; the service is down"
-    fi
-    exit 1
-  }
+  uninterrupted recreate "$active"
   for _ in $(seq 1 180); do ready_for_traffic "$active" && break; sleep 1; done
   ready_for_traffic "$active" || { log "FAILED: $active did not come back; see docker logs $(cname "$active")"; exit 1; }
   log "restart done: $active on :$(port "$active")"
@@ -353,9 +404,7 @@ case "$mode" in
 --cutover)
   [[ ${2:-} =~ ^(blue|green)$ && ${3:-} == "$(other "${2:-}")" ]] || { echo "usage: $0 --cutover <old> <new>" >&2; exit 1; }
   [[ $(role "$3") == "" ]] && healthz "$3" >/dev/null || { echo "$3 is not serving as leader" >&2; exit 1; }
-  cutover "$2" "$3"
-  nohup setsid "${BASH_SOURCE[0]}" --finish "$2" "$3" >/dev/null 2>&1 &
-  log "drain watcher running in background (pid $!); see $LOG"
+  uninterrupted cutover_and_watch "$2" "$3"
   exit 0
   ;;
 --bootstrap)
@@ -484,42 +533,43 @@ else
   log "$new did not report standby-warm within 90s; activating anyway"
 fi
 
-# 2 旧实例让出领导权
-since=$(date -u +%Y-%m-%dT%H:%M:%S)
-docker kill --signal=USR1 "$(cname "$old")" >/dev/null
-if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true' 20; then
-  # 收到 USR1 后它先停后台任务、打 handover-jobs-stopped，再落盘、释放锁。只要它开始了让权，
-  # 无论锁放没放，都要重启才能重新做完整的 leader（会中断一次）；只删新颜色会让它停着后台任务，
-  # 落盘慢完后又转 draining、放掉锁，没有任何主控
-  if [[ $(role "$old") == draining ]] || log_has "$(cname "$old")" "$since" '"event":"handover-(jobs-stopped|released)"'; then
-    log "FAILED: $old did not release the lock cleanly; removing $new and restarting $old as leader"
+# 旧实例一收到 SIGUSR1 就不再是完整的 leader：从这里到流量切完、收尾进程起来，或者旧实例重新做 leader，都要做完
+hand_over() {
+  local since
+  # 2 旧实例让出领导权
+  since=$(date -u +%Y-%m-%dT%H:%M:%S)
+  docker kill --signal=USR1 "$(cname "$old")" >/dev/null
+  if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true' 20; then
+    # 收到 USR1 后它先停后台任务、打 handover-jobs-stopped，再落盘、释放锁。只要它开始了让权，
+    # 无论锁放没放，都要重启才能重新做完整的 leader（会中断一次）；只删新颜色会让它停着后台任务，
+    # 落盘慢完后又转 draining、放掉锁，没有任何主控
+    if [[ $(role "$old") == draining ]] || log_has "$(cname "$old")" "$since" '"event":"handover-(jobs-stopped|released)"'; then
+      log "FAILED: $old did not release the lock cleanly; removing $new and restarting $old as leader"
+      dc "$new" down --timeout 5 || true
+      restart_as_leader "$old"
+      exit 1
+    fi
+    abort "$old did not react to SIGUSR1"
+  fi
+
+  # 3 新实例激活（marker 先写：之后新容器若重启，直接以 leader 启动）
+  touch "data/run/bg-active-$new"
+  since=$(date -u +%Y-%m-%dT%H:%M:%S)
+  if ! docker kill --signal=USR2 "$(cname "$new")" >/dev/null ||
+    ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
+    # 旧实例已停后台任务、没有锁：重启它（会中断一次）让它重新做 leader
+    rm -f "data/run/bg-active-$new"
     dc "$new" down --timeout 5 || true
+    log "FAILED: $new did not activate; restarting $old as leader"
     restart_as_leader "$old"
     exit 1
   fi
-  abort "$old did not react to SIGUSR1"
-fi
+  log "$new is leader"
 
-# 3 新实例激活（marker 先写：之后新容器若重启，直接以 leader 启动）
-touch "data/run/bg-active-$new"
-since=$(date -u +%Y-%m-%dT%H:%M:%S)
-docker kill --signal=USR2 "$(cname "$new")" >/dev/null
-if ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
-  # 旧实例已停后台任务、没有锁：重启它（会中断一次）让它重新做 leader
-  rm -f "data/run/bg-active-$new"
-  dc "$new" down --timeout 5 || true
-  log "FAILED: $new did not activate; restarting $old as leader"
-  restart_as_leader "$old"
-  exit 1
-fi
-log "$new is leader"
+  # 4 切流量；5 旧实例长排空（不阻塞）
+  cutover_and_watch "$old" "$new"
+}
+log "handing over: $old -> $new (Ctrl-C does not stop it from here on)"
+uninterrupted hand_over
 
-# 4 切流量；5 旧实例长排空（不阻塞）
-cutover "$old" "$new"
-
-if [[ $mode == --wait ]]; then
-  finish "$old" "$new"
-else
-  nohup setsid "${BASH_SOURCE[0]}" --finish "$old" "$new" >/dev/null 2>&1 &
-  log "drain watcher running in background (pid $!); see $LOG"
-fi
+[[ $mode != --wait ]] || finish "$old" "$new"
