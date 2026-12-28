@@ -3941,3 +3941,50 @@ async fn full_settlement_backlog_refuses_new_requests_but_keeps_finished_ones() 
     );
     pg.cleanup().await;
 }
+
+#[tokio::test]
+async fn blocked_stop_refund_ends_in_time_and_closes_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    // Its own pool, so that the counts below are only about the refund.
+    let pool = crate::build_pg_pool(&pg.url, 2).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .execute(
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id)
+             VALUES ('req:unbilled','k','a',$1)",
+            &[&auth.instance_id],
+        )
+        .await
+        .unwrap();
+    // One open connection, which the refund has to take.
+    drop(pool.get().await.unwrap());
+    assert_eq!((pool.status().size, pool.status().available), (1, 1));
+    locker
+        .batch_execute("BEGIN; LOCK TABLE request_quota_holds IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let refund = auth.refund_unbilled_holds(Duration::from_secs(1));
+    let refunded = tokio::time::timeout(Duration::from_secs(3), refund)
+        .await
+        .expect("the refund has no limit of its own");
+    assert!(
+        matches!(refunded, Err(StoreError::Database(_))),
+        "{refunded:?}"
+    );
+    assert_eq!(pool.status().size, 0, "a busy connection went back");
+
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Given up means given up: the first statement does not refund later.
+    assert!(live_op(&pg).await.is_some());
+    let refund = auth.refund_unbilled_holds(Duration::from_secs(3));
+    assert_eq!(refund.await.unwrap(), 1);
+    assert!(live_op(&pg).await.is_none());
+    assert_eq!((pool.status().size, pool.status().available), (1, 1));
+    drop(locker);
+    pg.cleanup().await;
+}

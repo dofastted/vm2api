@@ -164,6 +164,8 @@ pub(super) struct Settlements {
     /// Keys kept out of shared batches: failures so far and the next retry.
     pub(super) isolated: parking_lot::Mutex<HashMap<String, (u32, std::time::Instant)>>,
     refresh: parking_lot::Mutex<Refresh>,
+    /// Reported for review. Their holds are the evidence, so a stop must not refund them.
+    pub(super) for_review: parking_lot::Mutex<Vec<String>>,
     pub(super) backlog: AtomicUsize,
     refused: AtomicU64,
     refused_by_key: AtomicU64,
@@ -1181,6 +1183,10 @@ impl GatewayAuthStore {
         if ops.is_empty() {
             return;
         }
+        self.settlements
+            .for_review
+            .lock()
+            .extend(ops.iter().filter(|op| op.starts_with("req:")).cloned());
         for (op, receipt) in receipts {
             if ops.contains(op) {
                 advance(receipt, SettlementOutcome::Unresolved);

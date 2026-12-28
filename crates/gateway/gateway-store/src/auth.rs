@@ -40,6 +40,7 @@ mod request_quota;
 pub use request_quota::SettlementOutcome;
 mod self_usage;
 mod slot_lease;
+mod stop_refund;
 
 use billing::StagedOverlayOp;
 
