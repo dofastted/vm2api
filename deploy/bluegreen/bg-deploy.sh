@@ -60,6 +60,7 @@ BG_SERVICE=${BG_SERVICE:-vm2api}
 BG_NAME=${BG_NAME:-vm2api}
 BG_DRAIN_MS=${BG_DRAIN_MS:-3600000}
 BG_RESTART_GRACE=${BG_RESTART_GRACE:-100}
+[[ $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]] || { echo "BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds" >&2; exit 1; }
 BG_ADDITIVE_MIGRATIONS=${BG_ADDITIVE_MIGRATIONS:-1}
 BG_MIGRATION_INDEX_MAX_ROWS=${BG_MIGRATION_INDEX_MAX_ROWS:-100000}
 KIT_DIR=$BG_PROJECT_DIR/deploy/bluegreen
@@ -227,35 +228,76 @@ cutover() { # cutover <old> <new>
   echo "$run" >"$BG_STATE_DIR/draining"
 }
 
-# 第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，最后才强杀。
-stop_for_restart() { # stop_for_restart <color>
-  local c i last=$SETTLE_GRACE
+run_of() { docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$(cname "$1")" 2>/dev/null; }
+
+# 第一次信号让请求继续跑，等到容器退出或只剩最后 STOP_LAST 秒。第二次信号由随后的 docker stop / docker restart 发：
+# 网关马上结算剩余请求再退出，最后才强杀。
+# STOPPED_RUN 是停之前那次运行的启动时间，start_again 靠它分清“还没停”和“已经重新启动”。
+ask_to_stop() { # ask_to_stop <color>
+  local c i
   c=$(cname "$1")
+  STOP_LAST=$SETTLE_GRACE
   ((BG_RESTART_GRACE >= MIN_SETTLE)) ||
     log "WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is below ${MIN_SETTLE}s; unfinished requests may be killed before they are settled" || true
-  ((BG_RESTART_GRACE >= last)) || last=$BG_RESTART_GRACE
+  ((BG_RESTART_GRACE >= STOP_LAST)) || STOP_LAST=$BG_RESTART_GRACE
+  for i in 1 2 3; do
+    STOPPED_RUN=$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null) && break
+    sleep 1
+  done
   # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 或 start_again 恢复策略
   docker update --restart=no "$c" >/dev/null 2>&1 || true
   docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
-  for ((i = BG_RESTART_GRACE - last; i > 0; i--)); do
-    alive "$1" || return 0
+  [[ -n $STOPPED_RUN ]] || return 0
+  for ((i = BG_RESTART_GRACE - STOP_LAST; i > 0; i--)); do
+    # 查询失败（例如被 Ctrl-C 打断）不等于已经停了
+    [[ $(run_of "$1") != false* ]] || return 0
     sleep 1
   done
-  alive "$1" || return 0
-  docker stop -t "$last" "$c" >/dev/null 2>&1 || true
 }
 
-# stop_for_restart 之后重新启动原容器。策略恢复不了也要启动。
+stop_for_restart() { # stop_for_restart <color>
+  ask_to_stop "$1"
+  [[ $(run_of "$1") == false* ]] || docker stop -t "$STOP_LAST" "$(cname "$1")" >/dev/null 2>&1 || true
+}
+
+# ask_to_stop / stop_for_restart 之后让原容器重新运行，恢复重启策略。
+# Docker 命令可能先于容器结束：命令行 27.0 起自己接管 Ctrl-C，trap '' 挡不住，而后台还在停容器。
+# 这时 docker start 什么都不做却返回 0，所以不看退出码，只认“在运行，而且启动时间变了”。
 start_again() { # start_again <color>
-  docker update --restart=unless-stopped "$(cname "$1")" >/dev/null ||
-    log "FAILED: could not restore the restart policy of $(cname "$1")" || true
-  docker start "$(cname "$1")" >/dev/null
+  local c i run retry=0 rc=1
+  trap '' INT TERM HUP
+  c=$(cname "$1")
+  for ((i = 0; i < 90; i++)); do
+    run=$(run_of "$1") || run=
+    # 停之前没读到启动时间：现在这次运行就当作停之前的，宁可多重启一次
+    [[ -n $STOPPED_RUN || $run != true* ]] || STOPPED_RUN=${run#* }
+    if [[ -z $run ]]; then
+      [[ $(docker inspect "$c" 2>&1) != *"o such "* ]] || break # 容器已经不在了，等也没用
+    elif [[ $run == false* ]]; then
+      docker start "$c" >/dev/null || true
+    elif [[ $run == "true $STOPPED_RUN" ]]; then
+      # 停和启由 Docker 后台一次做完，命令行被打断也不影响。45 秒还没停才再发一次
+      if ((i >= retry)); then
+        docker restart -t "$STOP_LAST" "$c" >/dev/null || true
+        retry=$((i + 45))
+      fi
+    else
+      rc=0
+      break
+    fi
+    sleep 1
+  done
+  # 等容器起来（或放弃）后再恢复：策略恢复不了也已经启动
+  docker update --restart=unless-stopped "$c" >/dev/null ||
+    docker update --restart=unless-stopped "$c" >/dev/null ||
+    log "FAILED: could not restore the restart policy of $c" || true
+  return "$rc"
 }
 
 # 部署失败后让旧实例重新做 leader。中途按 Ctrl-C 或断开 SSH 也要做完，否则旧实例停着没人启动。
 restart_as_leader() { # restart_as_leader <color>
   trap '' INT TERM HUP
-  stop_for_restart "$1"
+  ask_to_stop "$1"
   start_again "$1" || log "FAILED: $(cname "$1") does not start; the service is down"
 }
 
