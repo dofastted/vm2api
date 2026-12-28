@@ -1429,7 +1429,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         if tx.send(frozen).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            lease_guard.client_disconnected(
+                !limiter_triggered && !decoder.responses_has_emitted_stop() && !saw_error_event,
+            );
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1551,7 +1553,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
                     // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    lease_guard.client_disconnected(true);
                     // The human is gone: no more reply translation work on this stream.
                     if let Some(stream) = reply_stream.as_ref() {
                         stream.cancel();
@@ -1739,7 +1741,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                         if tx.send(frozen).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                            lease_guard.client_disconnected(
+                                !truncated
+                                    && !limiter_triggered
+                                    && !decoder.responses_has_emitted_stop()
+                                    && !saw_error_event,
+                            );
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {

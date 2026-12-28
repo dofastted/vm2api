@@ -1133,6 +1133,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "schedule_level_manual",
             manual_schedule_level_of(Some(vm))
+                .filter(|_| !is_codex)
                 .map(num)
                 .unwrap_or(Value::Null),
         )
@@ -1351,6 +1352,20 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     );
     let mut out = o.build();
     limits.project(&mut out, is_codex);
+    if is_codex {
+        let routing = routing.unwrap_or(&Value::Null);
+        let warm = vm2_schedcfg::codex::account_warm(
+            routing,
+            vm,
+            &limits,
+            gateway_proto::codex_upstream_transport_is_http(routing),
+        );
+        out["scheduling_inherited"]["ws_warm_target"] = json!(warm.plan);
+        out["ws_warm_target"] = json!(warm.own.unwrap_or(warm.plan));
+        out["ws_warm_target_override"] = json!(warm.own.is_some());
+        out["ws_warm_effective"] = json!(warm.effective);
+        out["ws_warm_reasons"] = json!(warm.reasons);
+    }
     out
 }
 

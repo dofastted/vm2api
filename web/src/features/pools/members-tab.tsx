@@ -92,7 +92,7 @@ export type CandidateNode = {
   runtime_kind: 'crag' | 'cli-node' | 'codex' | 'gemini' | 'api'
   dataplane?: string | null
   protocol?: string | null
-  weight_tier_mode: 'manual' | 'auto'
+  weight_tier_mode: 'manual' | 'auto' | 'fixed'
   base_weight_tier: number
   base_sub_weight: number
   inflight: number
@@ -161,9 +161,20 @@ export function buildCandidates(
       runtime_kind,
       dataplane,
       protocol: codex ? 'openai' : 'anthropic',
-      weight_tier_mode: vm.schedule_level_mode === 'manual' ? 'manual' : 'auto',
-      base_weight_tier:
-        Number.isInteger(lvl) && lvl >= 1 && lvl <= 10 ? lvl : 5,
+      weight_tier_mode:
+        codex && vm.schedule_level_mode === 'manual'
+          ? 'auto'
+          : (vm.schedule_level_mode ?? 'auto'),
+      base_weight_tier: codex
+        ? (vm.schedule_level_mode ?? 'auto') === 'auto' &&
+          Number.isInteger(lvl) &&
+          lvl >= 1 &&
+          lvl <= 7
+          ? lvl
+          : 1
+        : Number.isInteger(lvl) && lvl >= 1 && lvl <= 10
+          ? lvl
+          : 5,
       base_sub_weight: Number(vm.weight) > 0 ? Number(vm.weight) : 10,
       inflight: Number(vm.inflight) || 0,
       max_concurrency: Number(vm.max_concurrency) || 0,
@@ -387,11 +398,15 @@ export function PoolMembersTab({
     return draft.map((m) => {
       const key = m.node_key || nodeKeyOf(m.node_type, m.node_id)
       const c = candidateMap.get(key)
-      const baseTier = m.base_weight_tier ?? c?.base_weight_tier ?? 5
-      const effectiveTier =
-        m.weight_tier_override ?? m.effective_weight_tier ?? baseTier
+      const baseTier =
+        m.base_weight_tier ??
+        c?.base_weight_tier ??
+        (m.node_type === 'codex_vm' ? 1 : 5)
+      const override =
+        m.node_type === 'codex_vm' ? null : m.weight_tier_override
+      const effectiveTier = override ?? m.effective_weight_tier ?? baseTier
       const mode =
-        m.weight_tier_override != null
+        override != null
           ? 'manual'
           : (m.weight_tier_mode ?? c?.weight_tier_mode ?? 'auto')
       const conflict = analyzeMemberConflicts({
@@ -480,7 +495,7 @@ export function PoolMembersTab({
   // 检测混用 auto 与 manual=5（PRD §4.2 混排标尺提示）
   const hasMixedAutoAndManual5 = useMemo(() => {
     const hasAuto = enriched.some(
-      (i) => i.member.weight_tier_override == null && i.weightMode !== 'manual'
+      (i) => i.weightMode === 'auto' || i.weightMode === 'auto_7d_reset'
     )
     const hasManual5 = enriched.some(
       (i) => i.weightMode === 'manual' && i.effectiveTier === 5
@@ -671,7 +686,10 @@ export function PoolMembersTab({
                           <WeightTierBadge
                             tier={row.effectiveTier}
                             mode={row.weightMode}
-                            override={row.member.weight_tier_override != null}
+                            override={
+                              row.member.node_type !== 'codex_vm' &&
+                              row.member.weight_tier_override != null
+                            }
                           />
                           {row.sinkSeq > 0 ? (
                             <Badge
@@ -778,34 +796,36 @@ export function PoolMembersTab({
 
                       {/* 行内编辑：权重等级覆盖 / sub_weight / active-standby / enabled */}
                       <div className='flex flex-wrap items-center gap-2'>
-                        <Select
-                          value={
-                            row.member.weight_tier_override == null
-                              ? 'inherit'
-                              : String(row.member.weight_tier_override)
-                          }
-                          onValueChange={(v) =>
-                            updateMember(row.key, {
-                              weight_tier_override:
-                                v === 'inherit' ? null : Number(v),
-                            })
-                          }
-                        >
-                          <SelectTrigger
-                            className='h-8 w-28 text-xs'
-                            aria-label={`权重等级覆盖：${rowLabel}`}
+                        {row.member.node_type !== 'codex_vm' && (
+                          <Select
+                            value={
+                              row.member.weight_tier_override == null
+                                ? 'inherit'
+                                : String(row.member.weight_tier_override)
+                            }
+                            onValueChange={(v) =>
+                              updateMember(row.key, {
+                                weight_tier_override:
+                                  v === 'inherit' ? null : Number(v),
+                              })
+                            }
                           >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value='inherit'>跟随节点</SelectItem>
-                            {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
-                              <SelectItem key={n} value={String(n)}>
-                                覆盖 T{n}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                            <SelectTrigger
+                              className='h-8 w-28 text-xs'
+                              aria-label={`权重等级覆盖：${rowLabel}`}
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value='inherit'>跟随节点</SelectItem>
+                              {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
+                                <SelectItem key={n} value={String(n)}>
+                                  覆盖 T{n}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
 
                         <div className='flex items-center gap-1'>
                           <Label

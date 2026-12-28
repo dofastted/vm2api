@@ -216,9 +216,13 @@ impl SchedulerEngine {
                 .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
-                    let weight_tier = cfg
-                        .effective_base_weight_tier_at(st.quota_reset_7d_at_ms, now)
-                        .clamp(1, 10);
+                    let codex = cfg.node_type == NodeType::CodexVm;
+                    let reset = if codex {
+                        st.codex_weight_reset_ms()
+                    } else {
+                        st.quota_reset_7d_at_ms
+                    };
+                    let weight_tier = cfg.effective_base_weight_tier_at(reset, now);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -378,6 +382,7 @@ impl SchedulerEngine {
                         session_queue_depth,
                         recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
+                        openai_degraded: codex.then(|| st.codex_degraded()),
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
@@ -449,6 +454,7 @@ impl SchedulerEngine {
                         session_queue_depth,
                         recent_rpm: 0,
                         weight_tier,
+                        openai_degraded: None,
                         sub_weight,
                         quota_util_5h_pct: 0.0,
                         quota_util_7d_pct: 0.0,

@@ -125,7 +125,7 @@ impl SchedulerEngine {
                     .as_ref()
                     .is_some_and(|prior| prior != slot.node_key));
         let lease = ActiveLease {
-            lifecycle: Default::default(),
+            lifecycle: std::sync::Arc::new(parking_lot::Mutex::new(slot.publication)),
             codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
             image_scope: req
                 .api_key_scope
@@ -434,7 +434,10 @@ impl SchedulerEngine {
             );
         }
 
-        if !lease_snapshot.is_ephemeral_probe
+        if !matches!(
+            publication.as_deref(),
+            Some(SessionPublication::CodexBranch { .. })
+        ) && !lease_snapshot.is_ephemeral_probe
             && let Some(pool) = snap.get_vendor_pool(
                 &lease_snapshot.resolved_pool_id,
                 lease_snapshot.settings_family,
@@ -746,7 +749,13 @@ impl SchedulerEngine {
         // Parent verification reads leases before held seats. Keep the lease visible
         // through publication, without nesting a leases shard with the sticky shard.
         let lease = self.leases.get(lease_id)?.clone();
-        if !lease.is_ephemeral_probe {
+        if let SessionPublication::CodexBranch { holder, followup } = *published {
+            if lease.committed
+                && let Some(history) = followup
+            {
+                self.remember_codex_history(&lease.session_key, &lease, history, Some(holder));
+            }
+        } else if !lease.is_ephemeral_probe {
             self.publish_completed_turn(&lease, *published, self.now_ms(), before_publish);
         }
         self.leases.remove(lease_id).map(|(_, lease)| lease)
@@ -832,7 +841,71 @@ impl SchedulerEngine {
         let Some(lease) = lease else {
             return false;
         };
+        self.finish_release(lease, outcome, failure, ttft_ms, expired_at)
+    }
 
+    pub fn is_codex_branch(&self, lease_id: &str) -> bool {
+        let lifecycle = self
+            .leases
+            .get(lease_id)
+            .map(|lease| lease.lifecycle.clone());
+        lifecycle
+            .is_some_and(|state| matches!(*state.lock(), SessionPublication::CodexBranch { .. }))
+    }
+
+    fn remember_codex_history(
+        &self,
+        key: &ScopedSessionKey,
+        lease: &ActiveLease,
+        history: [u8; 32],
+        holder: Option<crate::GateToken>,
+    ) {
+        const LIMIT: usize = 4096;
+        let now = self.now_ms();
+        let mut turns = self.cancelled_turns.lock();
+        // A late completion must never overwrite a newer cancellation.
+        if turns.contains_key(key) && holder.is_some()
+            || turns.len() >= LIMIT && !turns.contains_key(key)
+        {
+            return;
+        }
+        turns.insert(
+            key.clone(),
+            super::CancelledTurn {
+                history,
+                expires_at_ms: now.saturating_add(10_000),
+                node: lease.node_key.clone(),
+                grant: lease.codex_grant.clone(),
+                holder,
+            },
+        );
+    }
+
+    /// Only a downstream cancellation during a live Codex turn can create a resume.
+    /// A timeout, rejected draft or duplicate release must never arm the next request.
+    pub fn cancel_codex_turn(&self, lease_id: &str, history: [u8; 32]) -> bool {
+        let Some(lease) = self.take_lease(lease_id, None) else {
+            return false;
+        };
+        if let Some((key, _)) = &lease.gate_hold
+            && lease.node_type == NodeType::CodexVm
+            && !lease.strict_session_overflow
+            && !key.api_key_id.is_empty()
+        {
+            self.remember_codex_history(key, &lease, history, None);
+        }
+        self.finish_release(lease, ReleaseOutcome::Aborted, None, None, None)
+    }
+
+    fn finish_release(
+        &self,
+        lease: ActiveLease,
+        outcome: ReleaseOutcome,
+        failure: Option<&FailureReport>,
+        ttft_ms: Option<u64>,
+        expired_at: Option<u64>,
+    ) -> bool {
+        let lease_id = &lease.lease_id;
         let now = self.now_ms();
         let failed_probe_ts =
             if lease.is_probe_one && !lease.committed && outcome != ReleaseOutcome::Ok {

@@ -23,6 +23,7 @@ pub struct LeaseGuard {
     node_key: Option<NodeKey>,
     exit_id: Option<String>,
     committed: AtomicBool,
+    pub(crate) codex_turn: Option<[u8; 32]>,
     released: bool,
     pub(crate) after_attribution: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// Quota reading parsed from this attempt's in-stream rate-limit frames (#4496), already
@@ -40,6 +41,7 @@ impl LeaseGuard {
             node_key: None,
             exit_id: None,
             committed: AtomicBool::new(false),
+            codex_turn: None,
             released: false,
             after_attribution: None,
             frame_quota: None,
@@ -54,6 +56,7 @@ impl LeaseGuard {
             node_key: Some(node_key),
             exit_id: None,
             committed: AtomicBool::new(false),
+            codex_turn: None,
             released: false,
             after_attribution: None,
             frame_quota: None,
@@ -220,6 +223,15 @@ impl LeaseGuard {
         })
     }
 
+    pub(crate) fn client_disconnected(mut self, interrupted: bool) {
+        if interrupted && let Some(history) = self.codex_turn {
+            self.released = true;
+            self.engine.cancel_codex_turn(&self.lease_id, history);
+            return;
+        }
+        self.release_aborted(Some("client_disconnected".into()));
+    }
+
     /// Release the lease with a failure report (`ReleaseOutcome::Error` or `Timeout`).
     pub fn release_failure(
         self,
@@ -334,6 +346,16 @@ impl LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        // Only armed while awaiting dispatch / first output. After commit the
+        // stream task reports a disconnect explicitly, before draining usage.
+        if !self.released
+            && !self.is_committed()
+            && !std::thread::panicking()
+            && let Some(history) = self.codex_turn
+        {
+            self.released = true;
+            self.engine.cancel_codex_turn(&self.lease_id, history);
+        }
         if !self.released {
             self.released = true;
             let _ = self.engine.release(ReleaseRequest {

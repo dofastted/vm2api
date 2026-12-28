@@ -483,7 +483,13 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             base_url: Some("https://gw.example.test".to_owned()),
             rewrite_enabled: false,
         });
-    let app = build_gateway_router(state);
+    let router = build_gateway_router(state);
+    // Poll each request independently, as a server would. In debug builds the
+    // proxy connector otherwise shares the stack with this entire fixture.
+    let app = tower::service_fn(move |request: Request<Body>| {
+        let response = router.clone().oneshot(request);
+        async move { tokio::spawn(response).await.expect("gateway request task") }
+    });
 
     // ------------------------------------------------------------------------
     // Bug 1 + Bug 2: Shared CRAGGemini account (`env-shared-proxied`) whose CRAG

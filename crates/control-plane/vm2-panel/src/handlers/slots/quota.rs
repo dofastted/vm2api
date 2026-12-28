@@ -980,6 +980,26 @@ pub fn automatic_schedule_level_from_ms(
     (7.0 - full_days).clamp(1.0, 7.0)
 }
 
+/// List, detail and pool projections share the same clock and plugin verdict. A generic
+/// `restricted` flag includes unrelated quota and concurrency limits.
+pub(crate) fn codex_weight(
+    vm: Option<&Value>,
+    state: Option<&Value>,
+    live: Option<&Value>,
+    now: f64,
+) -> (f64, &'static str) {
+    let degraded = state
+        .map(vm2_schedcfg::codex::needs_recovery)
+        .unwrap_or_else(|| live.is_some_and(|n| n["openai_degraded"] == true));
+    if degraded {
+        return (1.0, "fixed");
+    }
+    let reset = live
+        .and_then(|n| n["quota_reset_7d_at_ms"].as_f64())
+        .or_else(|| vm.and_then(|v| codex_weekly_reset_ms(v, now)));
+    (automatic_schedule_level_from_ms(reset, true, now), "auto")
+}
+
 /// Extract a Codex / OpenAI slot's 7-day quota reset timestamp (epoch ms) from summary,
 /// `codex_usage` (`limits` / `quota` / `windows`), or raw `codex.extra` fields.
 /// Prefers the first valid future (`> now`) candidate so a stale expired `vm.reset_7d` cannot

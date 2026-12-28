@@ -277,6 +277,7 @@ const CAPACITY_FIELDS: Record<string, string> = {
   max_sessions: '会话位',
   max_subagents_per_session: '每会话子代理',
   sticky_overflow: '老会话可超出',
+  ws_warm_target: '每账号 WS 预热数',
 }
 const CAPACITY_PLANS: Record<string, string> = {
   anthropic_pro: 'Pro',
@@ -311,6 +312,7 @@ export function capacityRows(table: unknown, v: VendorId): CapacityTable {
 
 /** 与后端 capacity::validate 一致。 */
 function capacityRange(plan: string, field: string): [number, number] {
+  if (field === 'ws_warm_target') return [0, 128]
   if (field === 'sticky_overflow') {
     return [0, sessionLimitMax(plan.startsWith(CAPACITY_PREFIX.openai))]
   }
@@ -498,7 +500,7 @@ function scheduler(v: VendorId): SettingPage {
     ]),
     more: groups([
       G('账号', [
-        S('快重置的账号先用', p('reset_priority')),
+        !o && S('快重置的账号先用', p('reset_priority')),
         N(
           '主会话上限',
           p('max_primary_sessions'),
@@ -715,6 +717,10 @@ function session(v: VendorId): SettingPage {
         S('同一会话回到原账号', p('enabled')),
         D('保持时长', p('session_ttl_seconds'), g ? 0 : 60, 604800, {
           needs: p('enabled'),
+          hint:
+            v === 'openai'
+              ? '每次实际请求重新计时，心跳和预热不续期。保存后同步热连接保留时长，关闭会话保持后不再延长。'
+              : undefined,
         }),
         C('原账号忙时', p('session_overflow_policy'), [
           ['wait_then_spill', '等一会再换'],

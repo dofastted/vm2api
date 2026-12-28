@@ -1445,6 +1445,14 @@ async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quo
                 node_key: NodeKey::from(nk),
                 quota_util_5h_pct: Some(10.0),
                 quota_util_7d_pct: Some(5.0),
+                quota_reset_7d_at_ms: Some(Some(
+                    engine.now_ms()
+                        + if nk.ends_with("04") {
+                            3_600_000
+                        } else {
+                            180_000_000
+                        },
+                )),
                 ..Default::default()
             })
             .collect(),

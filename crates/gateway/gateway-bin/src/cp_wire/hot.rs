@@ -116,6 +116,16 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({"status":"failed"});
+        };
+        d.host
+            .codex_supervisor
+            .reload_shared_warm_settings(routing)
+            .await
+    }
+
     fn routing_version(&self) -> Option<u64> {
         Some(self.gateway_store.runtime_view.routing().version)
     }
@@ -232,10 +242,14 @@ impl RoutingHooks for ProcessRoutingHooks {
             }
         }
         if vendor == "openai" {
-            d.host
-                .codex_supervisor
-                .reload_shared_request_limit(routing)
-                .await;
+            let supervisor = &d.host.codex_supervisor;
+            let warm = supervisor.reload_shared_warm_settings(routing).await;
+            let status = if failed != 0 {
+                json!("failed")
+            } else {
+                warm["status"].clone()
+            };
+            return json!({"updated":updated,"skipped":skipped,"failed":failed,"ws_warm_status":status});
         }
         if vendor != "google" {
             return json!({"updated":updated,"skipped":skipped,"failed":failed});

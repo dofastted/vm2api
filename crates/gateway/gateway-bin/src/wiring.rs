@@ -744,7 +744,7 @@ struct PushedTelemetryState {
     by_key: HashMap<String, String>,
     last_full_at: u64,
     // Plugin decisions committed after this topology read started supersede its PG snapshot.
-    degraded_changes: HashMap<CompactString, bool>,
+    degraded_changes: HashMap<CompactString, (bool, bool)>,
 }
 
 impl PushedTelemetryState {
@@ -761,8 +761,9 @@ impl PushedTelemetryState {
         if !self.degraded_changes.is_empty() {
             for row in &mut batch {
                 if let Some(key) = row["node_key"].as_str()
-                    && let Some(&restricted) = self.degraded_changes.get(key)
+                    && let Some(&(degraded, restricted)) = self.degraded_changes.get(key)
                 {
+                    row["openai_degraded"] = Value::Bool(degraded);
                     row["openai_degraded_restricted"] = Value::Bool(restricted);
                 }
             }
@@ -1013,7 +1014,7 @@ impl GeminiHostCache {
 type AccountSnapshotRow = (String, Option<Value>, Option<Value>);
 
 struct PgTopologyReads {
-    openai_degraded_restricted_res: Result<Option<HashSet<String>>, String>,
+    openai_degraded_res: Result<Option<HashMap<String, bool>>, String>,
     pools_res: Result<Vec<Value>, String>,
     accounts_res: Result<Vec<AccountSnapshotRow>, String>,
     endpoints_res: Result<Vec<Value>, String>,
@@ -1029,7 +1030,7 @@ struct PgTopologyReads {
 }
 
 struct ValidatedPgTopologyReads {
-    openai_degraded_restricted: Option<HashSet<String>>,
+    openai_degraded: Option<HashMap<String, bool>>,
     db_pools: Vec<Value>,
     account_snaps: Vec<AccountSnapshotRow>,
     api_endpoints: Vec<Value>,
@@ -1055,7 +1056,7 @@ impl PgTopologyReads {
     /// fallback). Adding a new field to `PgTopologyReads` without handling it here is a compile error.
     fn try_into_validated(self) -> Result<ValidatedPgTopologyReads, (&'static str, String)> {
         let Self {
-            openai_degraded_restricted_res,
+            openai_degraded_res,
             pools_res,
             accounts_res,
             endpoints_res,
@@ -1070,8 +1071,7 @@ impl PgTopologyReads {
             cluster_nodes_res,
         } = self;
         Ok(ValidatedPgTopologyReads {
-            openai_degraded_restricted: openai_degraded_restricted_res
-                .map_err(|e| ("openai_degraded_restricted", e))?,
+            openai_degraded: openai_degraded_res.map_err(|e| ("openai_degraded_restricted", e))?,
             db_pools: pools_res.map_err(|e| ("db_pools", e))?,
             account_snaps: accounts_res.map_err(|e| ("account_snapshots", e))?,
             api_endpoints: endpoints_res.map_err(|e| ("api_endpoints", e))?,
@@ -1138,7 +1138,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads {
         let s = &self.store.scheduler_store;
         let (
-            openai_degraded_restricted_res,
+            openai_degraded_res,
             pools_res,
             accounts_res,
             endpoints_res,
@@ -1152,7 +1152,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             daily_used_res,
             cluster_nodes_res,
         ) = tokio::join!(
-            s.load_topology_openai_degraded_restricted(),
+            s.load_topology_openai_degraded(),
             s.load_topology_db_pools(),
             s.load_topology_account_snapshots(),
             s.load_topology_api_endpoints(),
@@ -1167,8 +1167,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             s.load_topology_cluster_node_ids(),
         );
         PgTopologyReads {
-            openai_degraded_restricted_res: openai_degraded_restricted_res
-                .map_err(|e| e.to_string()),
+            openai_degraded_res: openai_degraded_res.map_err(|e| e.to_string()),
             pools_res: pools_res.map_err(|e| e.to_string()),
             accounts_res: accounts_res.map_err(|e| e.to_string()),
             endpoints_res: endpoints_res.map_err(|e| e.to_string()),
@@ -2156,7 +2155,7 @@ impl RustTopologyController {
                 .live_sources
                 .get()
                 .and_then(|ls| ls.health.snapshot_map_nonempty()),
-            openai_degraded_restricted_vm_ids: pg.openai_degraded_restricted,
+            openai_degraded: pg.openai_degraded,
             config_version,
             now_ms: now_f64,
         };
@@ -4743,16 +4742,22 @@ impl WiredGatewayRuntime {
     pub(crate) fn degraded_update_callback(&self) -> crate::cp_wire::plugins::DegradedUpdate {
         let engine = Arc::clone(&self.engine);
         let controller = self.rust_topology_controller.clone();
-        Arc::new(move |node_key, restricted| {
+        Arc::new(move |record| {
+            let node_key = CompactString::from(format!("codex_vm:{}", record.vm_id));
+            let degraded = vm2_monitors::openai_degraded::needs_recovery(record);
+            let restricted = record.restricted;
             let mut pushed = controller.as_ref().map(|ctrl| ctrl.inner.pushed.lock());
             if let Some(state) = &mut pushed {
                 state.by_key.remove(node_key.as_str());
-                state.degraded_changes.insert(node_key.clone(), restricted);
+                state
+                    .degraded_changes
+                    .insert(node_key.clone(), (degraded, restricted));
             }
             engine.update_telemetry(TelemetryBatchRequest {
                 source: TelemetrySource::Full,
                 nodes: vec![NodeTelemetryUpdate {
                     node_key,
+                    openai_degraded: Some(degraded),
                     openai_degraded_restricted: Some(restricted),
                     ..Default::default()
                 }],
@@ -6569,7 +6574,7 @@ mod tests {
         async fn load_pg(&self, _day_key: &str) -> PgTopologyReads {
             let st = self.state.lock();
             PgTopologyReads {
-                openai_degraded_restricted_res: Ok(Some(HashSet::new())),
+                openai_degraded_res: Ok(Some(HashMap::new())),
                 pools_res: st.pools_res.clone(),
                 accounts_res: Ok(Vec::new()),
                 endpoints_res: Ok(Vec::new()),
@@ -7804,15 +7809,16 @@ mod tests {
     #[test]
     fn in_flight_topology_preserves_newer_plugin_restriction_and_recovery() {
         let mut state = PushedTelemetryState::default();
-        for restricted in [true, false] {
+        for (degraded, restricted) in [(true, false), (true, true), (false, false)] {
             state
                 .degraded_changes
-                .insert("codex_vm:a".into(), restricted);
+                .insert("codex_vm:a".into(), (degraded, restricted));
             state.reset();
             let stale = serde_json::json!({
                 "node_key": "codex_vm:a", "openai_degraded_restricted": !restricted
             });
             let selected = state.select(vec![stale], 1, false);
+            assert_eq!(selected[0]["openai_degraded"], degraded);
             assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
         }
     }
@@ -7847,6 +7853,8 @@ mod tests {
         )
         .unwrap();
 
+        std::fs::write(tmp.join("vms/vm-codex-pg18.json"),
+            br#"{"id":"vm-codex-pg18","platform":"openai","status":"running","codex":{},"policy":{"priority":10}}"#).unwrap();
         let admin = gateway_store::build_pg_pool(&base_url, 2).expect("build admin pg pool");
         admin
             .get()
@@ -7987,7 +7995,7 @@ mod tests {
             let validated = reads
                 .try_into_validated()
                 .map_err(|(q, err)| format!("PG query `{q}` failed on real PG18: {err}"))?;
-            if validated.openai_degraded_restricted != Some(HashSet::new()) {
+            if validated.openai_degraded != Some(HashMap::new()) {
                 return Err("expected an authoritative empty plugin restriction set".into());
             }
             if validated.db_pools.len() != 1 {
@@ -8096,12 +8104,34 @@ mod tests {
                 status: "degraded".into(),
                 ..Default::default()
             };
-            store.plugins().upsert_slot_state(&record).await.map_err(|e| e.to_string())?
-                .publish(store.cache().as_ref());
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: "codex_vm:vm-codex-pg18".into(),
+                    quota_reset_7d_at_ms: Some(Some(engine.now_ms() + 36 * 3_600_000)),
+                    ..Default::default()
+                }],
+            });
+            let tier = || engine.live_snapshot().nodes.into_iter()
+                .find(|n| n.node_key == "codex_vm:vm-codex-pg18")
+                .map(|n| (n.weight_tier, n.openai_degraded));
+            if tier() != Some((6, Some(false))) {
+                return Err(format!("expected automatic weekly tier before degradation: {:?}", tier()));
+            }
+            for restricted in [false, true] {
+                let state = vm2_store::repos::plugins::PluginSlotStateRecord { restricted, ..record.clone() };
+                store.plugins().upsert_slot_state(&state).await.map_err(|e| e.to_string())?
+                    .publish(store.cache().as_ref());
+                let loaded = gw.scheduler_store.load_topology_openai_degraded().await.map_err(|e| e.to_string())?;
+                if loaded.as_ref().and_then(|m| m.get(&record.vm_id)) != Some(&restricted)
+                    || !ctrl.sync_topology("resync_wake").await || tier() != Some((1, Some(true))) {
+                    return Err("plugin verdict lost during topology reload".into());
+                }
+            }
             let published = Arc::new(OnceLock::new());
             let seen = Arc::clone(&published);
-            let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |node, value| {
-                seen.set((node, value)).unwrap();
+            let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |rec| {
+                seen.set((rec.vm_id.clone(), vm2_monitors::openai_degraded::needs_recovery(rec))).unwrap();
             });
             crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
                 .await.map_err(|e| e.to_string())?;
@@ -8110,9 +8140,10 @@ mod tests {
                 .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &record.vm_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
-                || gw.scheduler_store.load_topology_openai_degraded_restricted().await
-                    .map_err(|e| e.to_string())? != Some(HashSet::new())
+            if published.get() != Some(&("vm-codex-pg18".into(), false))
+                || !ctrl.sync_topology("resync_wake").await || tier() != Some((6, Some(false)))
+                || gw.scheduler_store.load_topology_openai_degraded().await
+                    .map_err(|e| e.to_string())? != Some(HashMap::new())
                 || !recovered_row.as_ref().is_some_and(|r| {
                     r.status == "normal"
                         && !r.restricted
@@ -8129,7 +8160,7 @@ mod tests {
             admin.get().await.map_err(|e| e.to_string())?
                 .batch_execute(&format!("ALTER TABLE \"{schema}\".plugin_slot_states DROP COLUMN restricted"))
                 .await.map_err(|e| e.to_string())?;
-            if gw.scheduler_store.load_topology_openai_degraded_restricted().await
+            if gw.scheduler_store.load_topology_openai_degraded().await
                 .map_err(|e| e.to_string())?.is_some()
             {
                 return Err("missing restricted column must omit the telemetry field".into());

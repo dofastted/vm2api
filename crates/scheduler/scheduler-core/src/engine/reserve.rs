@@ -1148,6 +1148,7 @@ impl SchedulerEngine {
         }
 
         Some(ReservedSlot {
+            publication: Default::default(),
             lease_id,
             node_key: node.node_key.clone(),
             node_type: node.node_type,

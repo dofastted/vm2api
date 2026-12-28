@@ -19,7 +19,7 @@ import {
 /** 保存时账号已经改用新上限；这里说同步还会影响什么，各家不同。 */
 const SYNC_NOTE: Record<VendorId, string> = {
   anthropic: '同步后内核配置也会更新，重载后生效',
-  openai: '同步只更新账号记录',
+  openai: '同步更新账号记录和已注册账号的内核上限',
   google: '同步后内核也会更新',
 }
 
@@ -31,6 +31,9 @@ export function applySummary(
   const problems = [
     stats.failed > 0 && `${stats.failed} 个没有同步`,
     stats.gemini_synced === false && '本地宿主没有同步',
+    vendor === 'openai' &&
+      stats.ws_warm_status !== 'applied' &&
+      '共享内核未确认账号预热上限，请检查版本和运行状态后重试',
   ].filter(Boolean)
   const done = [
     `已同步 ${stats.updated} 个 ${SCOPE_LABELS[vendor]} 账号`,

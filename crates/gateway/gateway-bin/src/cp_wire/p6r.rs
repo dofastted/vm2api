@@ -3112,7 +3112,7 @@ pub(crate) async fn recover_degraded_slot(
             Some("stale_plugin_probe") => http::StatusCode::CONFLICT,
             _ => http::StatusCode::INTERNAL_SERVER_ERROR,
         })?;
-    update(format!("codex_vm:{vm_id}").into(), false);
+    update(&record);
     committed.publish(store.cache().as_ref());
     Ok(true)
 }
@@ -3918,6 +3918,9 @@ impl SlotOpsRuntime for P6Runtime {
     }
     fn scheduler_config_changed(&self, reason: &str) {
         (self.on_resync)(reason);
+    }
+    fn codex_degraded(&self, vm_id: &str) -> bool {
+        self.engine.codex_degraded(&format!("codex_vm:{vm_id}"))
     }
     fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool) {
         let id = vm2_schedcfg::claude::resolve_account_session_key(vm);
