@@ -3929,7 +3929,61 @@ async fn confirmation_whose_caller_leaves_ends_in_pg_and_closes_its_connection()
     pg.cleanup().await;
 }
 
-/// PG no longer applies statement_timeout once COMMIT has begun.
+/// Holds back every COMMIT with this `event` on a hold until `locker` rolls back. PG no
+/// longer applies statement_timeout once COMMIT has begun.
+async fn block_commits(locker: &deadpool_postgres::Client, event: &str) {
+    locker
+        .batch_execute(&format!(
+            "CREATE TABLE gate(i int);
+             CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN LOCK TABLE gate IN ACCESS SHARE MODE; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_commit AFTER {event} ON request_quota_holds
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()"
+        ))
+        .await
+        .unwrap();
+    // On its own: a BEGIN in the same batch would take the statements above with it.
+    locker
+        .batch_execute("BEGIN; LOCK TABLE gate IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_intent_whose_caller_leaves_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    let pool = crate::build_pg_pool(&pg.url, 4).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let (held, checkout) = auth.prepare_request("k", "a", true).await.unwrap().unwrap();
+    let locker = pg.pool.get().await.unwrap();
+    block_commits(&locker, "UPDATE").await;
+    let mut arm = Box::pin(held.arm_request_impl(checkout, "scheduler"));
+    let reached = async {
+        while lock_waiters(&locker, "gate").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut arm => panic!("the intent did not wait for the lock: {result:?}"),
+        () = reached => {}
+    }
+    drop(arm);
+    let left = left_behind(&locker, "gate", &pool).await;
+    assert_eq!(
+        left,
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    drop((held, locker));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn refund_stuck_in_its_commit_ends_in_pg_as_well() {
     let Some(pg) = fixture().await else { return };
@@ -3938,20 +3992,11 @@ async fn refund_stuck_in_its_commit_ends_in_pg_as_well() {
     locker
         .batch_execute(
             "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id)
-             VALUES ('req:stuck','k','a','me');
-             CREATE TABLE gate(i int);
-             CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN LOCK TABLE gate IN ACCESS SHARE MODE; RETURN NULL; END $$;
-             CREATE CONSTRAINT TRIGGER hold_commit AFTER DELETE ON request_quota_holds
-                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()",
+             VALUES ('req:stuck','k','a','me')",
         )
         .await
         .unwrap();
-    // On its own: a BEGIN in the same batch would take the statements above with it.
-    locker
-        .batch_execute("BEGIN; LOCK TABLE gate IN ACCESS EXCLUSIVE MODE")
-        .await
-        .unwrap();
+    block_commits(&locker, "DELETE").await;
     let refund = super::request_quota::release(&pool, "k", "req:stuck", "me");
     let refund = tokio::time::timeout(Duration::from_secs(6), refund)
         .await
