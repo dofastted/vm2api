@@ -2627,6 +2627,9 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     anthropic_cfg,
                 )?;
             }
+            // 全文本别名脱敏通道（`routing.anthropic.text_alias`，默认关闭）；
+            // 置于 prefix-cache staging 之前，确定性输出保证缓存稳定。
+            gateway_sanitize::anthropic::apply_text_alias(draft, &anthropic_cfg.text_alias);
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)

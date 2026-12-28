@@ -1073,6 +1073,9 @@ pub fn anthropic(body: &Value) -> VResult {
     if let Some(raw) = an.get("brand_sanitizer") {
         brand_sanitizer_patch(raw, "anthropic.brand_sanitizer")?;
     }
+    if let Some(raw) = an.get("text_alias") {
+        text_alias_patch(raw, "anthropic.text_alias")?;
+    }
     if let Some(raw) = an.get("thinking_signature_pool") {
         thinking_signature_pool_patch(raw, "anthropic.thinking_signature_pool")?;
     }
@@ -1245,6 +1248,84 @@ pub fn brand_sanitizer_patch(raw: &Value, p: &str) -> VResult {
         }
     }
     custom_rules(o, p, code)
+}
+
+/// `routing.anthropic.text_alias` 校验（全文本别名脱敏通道）。
+pub fn text_alias_patch(raw: &Value, p: &str) -> VResult {
+    let code = "invalid_anthropic_text_alias";
+    let Some(o) = plain_object(Some(raw)) else {
+        return Err(bad(code, format!("{p} 必须是对象")));
+    };
+    for k in keys(o) {
+        if !matches!(k.as_str(), "enabled" | "rules") {
+            return Err(bad(code, format!("{p}.{k} 不受支持")));
+        }
+    }
+    if o.contains_key("enabled") && !is_bool(o.get("enabled")) {
+        return Err(bad(code, format!("{p}.enabled 必须是布尔值")));
+    }
+    if let Some(v) = o.get("rules") {
+        let Some(list) = v.as_array() else {
+            return Err(bad(code, format!("{p}.rules 必须是数组")));
+        };
+        if list.len() > 64 {
+            return Err(bad(code, format!("{p}.rules 最多允许 64 条规则")));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (i, r) in list.iter().enumerate() {
+            let rp = format!("{p}.rules[{i}]");
+            let Some(rule) = plain_object(Some(r)) else {
+                return Err(bad(code, format!("{rp} 必须是对象")));
+            };
+            for k in keys(rule) {
+                if !matches!(k.as_str(), "id" | "enabled" | "pattern" | "replacement") {
+                    return Err(bad(code, format!("{rp}.{k} 不受支持")));
+                }
+            }
+            if let Some(id) = rule.get("id") {
+                let Value::String(id) = id else {
+                    return Err(bad(code, format!("{rp}.id 必须是字符串")));
+                };
+                let t = trim(id).to_owned();
+                if !t.is_empty() {
+                    if utf16_len(&t) > 64 || !RULE_ID.is_match(&t) {
+                        return Err(bad(
+                            code,
+                            format!("{rp}.id 必须是 1-64 位字母数字及 ._- 标识"),
+                        ));
+                    }
+                    if seen.contains(&t) {
+                        return Err(bad(code, format!("{rp}.id \"{t}\" 重复")));
+                    }
+                    seen.push(t);
+                }
+            }
+            if rule.contains_key("enabled") && !is_bool(rule.get("enabled")) {
+                return Err(bad(code, format!("{rp}.enabled 必须是布尔值")));
+            }
+            let Some(pat) = rule.get("pattern") else {
+                return Err(bad(code, format!("{rp}.pattern 是必填字符串")));
+            };
+            let Value::String(pat) = pat else {
+                return Err(bad(code, format!("{rp}.pattern 必须是字符串")));
+            };
+            if utf16_len(pat) > 8192 {
+                return Err(bad(code, format!("{rp}.pattern 长度不能超过 8192 字符")));
+            }
+            if let Some(rep) = rule.get("replacement") {
+                let Value::String(rep) = rep else {
+                    return Err(bad(code, format!("{rp}.replacement 必须是字符串")));
+                };
+                if utf16_len(rep) > 16384 {
+                    return Err(bad(
+                        code,
+                        format!("{rp}.replacement 长度不能超过 16384 字符"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub const DAILY_TIERS: [&str; 6] = ["default", "pro", "max_5x", "max_20x", "team", "enterprise"];

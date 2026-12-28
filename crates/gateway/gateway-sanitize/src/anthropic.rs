@@ -113,6 +113,36 @@ pub const THINKING_SIGNATURE_POOL_MAX_ENTRIES: usize = 2048;
 pub const THINKING_SIGNATURE_POOL_MAX_CHARS: usize = 32_768;
 pub const THINKING_SIGNATURE_POOL_MAX_ACCOUNT_IDS: usize = 512;
 pub const THINKING_SIGNATURE_POOL_MAX_ACCOUNT_ID_CHARS: usize = 128;
+pub const TEXT_ALIAS_MAX_RULES: usize = 64;
+pub const TEXT_ALIAS_MAX_PATTERN_CHARS: usize = 8192;
+pub const TEXT_ALIAS_MAX_REPLACEMENT_CHARS: usize = 16384;
+
+/// `routing.anthropic.text_alias.rules` 的单条字面量别名规则。
+///
+/// 与 `brand_sanitizer.custom_rules` 互补：custom_rules 只作用于 system 声明面与
+/// 工具描述（刻意不改写普通用户内容），本通道作用于**整份出站草稿**——包括普通
+/// 用户/助手消息与工具参数/结果——用于企业部署的出站脱敏（内部路径、账号名等）。
+/// 替换为确定性字面量子串替换（同输入同输出），prefix-cache 摘要含本配置，
+/// 改规则即换缓存键，不会命中改写前的旧缓存段。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TextAliasRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub pattern: String,
+    #[serde(default)]
+    pub replacement: String,
+}
+
+/// `routing.anthropic.text_alias`：全文本别名脱敏通道（默认关闭）。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TextAliasConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<TextAliasRule>,
+}
 
 pub fn is_valid_thinking_signature_entry(sig: &str) -> bool {
     !sig.is_empty()
@@ -425,6 +455,9 @@ pub struct AnthropicSanitizerConfig {
     pub preserve_thinking_signatures_on_switch: bool,
     #[serde(default)]
     pub thinking_signature_pool: AnthropicThinkingSignaturePool,
+    /// 全文本别名脱敏通道（`routing.anthropic.text_alias`，默认关闭）。
+    #[serde(default)]
+    pub text_alias: TextAliasConfig,
 }
 
 impl Default for AnthropicSanitizerConfig {
@@ -442,6 +475,7 @@ impl Default for AnthropicSanitizerConfig {
             preserve_thinking_signatures: false,
             preserve_thinking_signatures_on_switch: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
+            text_alias: TextAliasConfig::default(),
         }
     }
 }
@@ -535,6 +569,16 @@ impl AnthropicSanitizerConfig {
         {
             config.scrub_third_party_agent_headers = explicit_tp_scrub;
         }
+        // `routing.anthropic.text_alias`（形态不合法时保持默认关闭）。
+        if let Some(raw_alias) = root
+            .get("anthropic")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("text_alias"))
+        {
+            if let Ok(parsed) = serde_json::from_value::<TextAliasConfig>(raw_alias.clone()) {
+                config.text_alias = parsed;
+            }
+        }
         config
     }
 
@@ -568,6 +612,10 @@ impl AnthropicSanitizerConfig {
             "thinking_signature_replace_active": self.is_thinking_signature_replace_active(),
             "thinking_signature_pool_mode": self.thinking_signature_pool.mode.as_str(),
             "thinking_signature_zero_inject_only": self.thinking_signature_pool.zero_inject_only,
+            "text_alias": {
+                "enabled": self.text_alias.enabled,
+                "rules": self.text_alias.rules,
+            },
         })
     }
 
@@ -721,6 +769,7 @@ impl AnthropicSanitizerConfig {
             preserve_thinking_signatures: false,
             preserve_thinking_signatures_on_switch: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
+            text_alias: TextAliasConfig::default(),
         }
     }
 
@@ -2094,6 +2143,81 @@ fn sanitize_brand_sentence<'a>(
         Cow::Borrowed(sentence)
     } else {
         Cow::Owned(cur)
+    }
+}
+
+/// 单块文本的字面量别名替换。返回 `Some(new)` 仅当内容有变。
+fn rewrite_text_alias(text: &str, cfg: &TextAliasConfig) -> Option<String> {
+    if text.is_empty() || !cfg.enabled {
+        return None;
+    }
+    let mut cur: Option<String> = None;
+    for rule in &cfg.rules {
+        if !rule.enabled || rule.pattern.is_empty() {
+            continue;
+        }
+        let base = cur.as_deref().unwrap_or(text);
+        if base.contains(&rule.pattern) {
+            cur = Some(base.replace(&rule.pattern, &rule.replacement));
+        }
+    }
+    match cur {
+        Some(next) if next != text => Some(next),
+        _ => None,
+    }
+}
+
+/// 全文本别名脱敏通道入口：对整份出站草稿应用 `routing.anthropic.text_alias.rules`。
+///
+/// 作用面为 directives、全部 items 的 Text / ToolCall `args_json` / ToolResult
+/// `output_text` 与 tools 的 description——**包括普通用户与助手内容**（这是与
+/// `brand_sanitizer.custom_rules` 的分工：后者刻意不改写普通用户内容）。带签名块
+/// （Thinking、带 vendor signature 的 Text/ToolCall）不动，避免破坏签名校验。
+/// 字面量子串替换是确定性的，同输入同输出，prefix-cache 稳定；策略投影里含
+/// 本配置，改规则自动换缓存键。
+pub fn apply_text_alias(draft: &mut AttemptDraft, cfg: &TextAliasConfig) {
+    if !cfg.enabled || !cfg.rules.iter().any(|r| r.enabled && !r.pattern.is_empty()) {
+        return;
+    }
+    for dir in draft.directives_mut() {
+        if let Some(next) = rewrite_text_alias(&dir.text, cfg) {
+            dir.text = next;
+        }
+    }
+    for item in draft.items_mut() {
+        match &mut item.block {
+            FlatBlock::Text {
+                text,
+                signature: None,
+                ..
+            } => {
+                if let Some(next) = rewrite_text_alias(text, cfg) {
+                    *text = next;
+                }
+            }
+            FlatBlock::ToolCall {
+                args_json,
+                signature: None,
+                ..
+            } => {
+                if let Some(next) = rewrite_text_alias(args_json, cfg) {
+                    *args_json = next;
+                }
+            }
+            FlatBlock::ToolResult { output_text, .. } => {
+                if let Some(next) = rewrite_text_alias(output_text, cfg) {
+                    *output_text = next;
+                }
+            }
+            _ => {}
+        }
+    }
+    for tool in draft.tools_mut() {
+        if let Some(desc) = tool.description.as_mut() {
+            if let Some(next) = rewrite_text_alias(desc, cfg) {
+                *desc = next;
+            }
+        }
     }
 }
 

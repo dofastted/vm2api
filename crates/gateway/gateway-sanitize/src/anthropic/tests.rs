@@ -6316,3 +6316,148 @@ fn thinking_signature_pool_compat_mode_and_zero_inject_only_scoping() {
     assert!(pool_sigs.contains(&sigs_purified[2]));
     assert!(pool_sigs.contains(&sigs_purified[3]));
 }
+
+#[test]
+fn text_alias_rewrites_full_draft_including_ordinary_content() {
+    // 全文本别名：system 指令、普通 user/assistant 内容、tool 参数与结果、工具描述
+    // 全覆盖（与 custom_rules 的分工：后者不改写普通用户内容）；带签名 Thinking 不动；
+    // 默认关闭态是 no-op；from_routing_json 读到配置。
+    let cfg = TextAliasConfig {
+        enabled: true,
+        rules: vec![TextAliasRule {
+            id: "alias-internal".to_owned(),
+            enabled: true,
+            pattern: "internal-user".to_owned(),
+            replacement: "dev".to_owned(),
+        }],
+    };
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "# Environment\n - Primary working directory: /Users/internal-user/workspace",
+    ));
+    req.items.push(FlatItem::user_text(
+        0,
+        "请读 /Users/internal-user/workspace/README.md 并抄送 internal-user@example.com",
+    ));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+            name: "Read".to_owned(),
+            args_json: r#"{"file_path":"/Users/internal-user/workspace/run.sh"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "     1\t# 说明（internal-user 目录）".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 3,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("thinking internal-user".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Gemini,
+                Some(CompactString::const_new("gem-1")),
+                "gem_sig_123456789012345678901234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.tools.push(FlatToolDef::function(
+        "exec_cmd",
+        Some("runs under /Users/internal-user workspace".to_owned()),
+        json!({"type":"object"}),
+    ));
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(std::sync::Arc::new(req));
+    apply_text_alias(&mut draft, &cfg);
+
+    let mut non_signed = vec![draft.directives()[0].text.clone()];
+    for it in draft.items() {
+        match &it.block {
+            FlatBlock::Text { text, .. } => non_signed.push(text.clone()),
+            FlatBlock::ToolCall { args_json, .. } => non_signed.push(args_json.clone()),
+            FlatBlock::ToolResult { output_text, .. } => non_signed.push(output_text.clone()),
+            _ => {}
+        }
+    }
+    for tool in draft.tools() {
+        if let Some(d) = tool.description.as_deref() {
+            non_signed.push(d.to_owned());
+        }
+    }
+    let joined = non_signed.join("\u{1}");
+    assert!(
+        !joined.contains("internal-user"),
+        "alias must cover ordinary content and tool tracks, got: {joined}"
+    );
+    assert!(joined.contains("dev@example.com"));
+    assert!(joined.contains("/Users/dev/workspace"));
+    if let FlatBlock::Thinking { text: Some(t), .. } = &draft.items()[3].block {
+        assert_eq!(t, "thinking internal-user", "signed thinking untouched");
+    } else {
+        panic!("expected thinking block");
+    }
+
+    // 默认关闭 = no-op。
+    let mut req2 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req2.items.push(FlatItem::user_text(0, "a internal-user b"));
+    req2.after_parse();
+    let mut draft2 = AttemptDraft::from_shared(std::sync::Arc::new(req2));
+    apply_text_alias(&mut draft2, &TextAliasConfig::default());
+    let FlatBlock::Text { text: t2, .. } = &draft2.items()[0].block else {
+        panic!("expected text");
+    };
+    assert_eq!(t2, "a internal-user b");
+
+    // from_routing_json 读取。
+    let routing = json!({
+        "anthropic": {
+            "text_alias": {
+                "enabled": true,
+                "rules": [{"id": "r1", "pattern": "x", "replacement": "y"}]
+            }
+        }
+    });
+    let parsed = AnthropicSanitizerConfig::from_routing_json(&routing);
+    assert!(parsed.text_alias.enabled);
+    assert_eq!(parsed.text_alias.rules.len(), 1);
+    assert_eq!(parsed.text_alias.rules[0].pattern, "x");
+    let policy = parsed.prefix_cache_policy_value();
+    assert_eq!(policy["text_alias"]["enabled"], json!(true));
+}
