@@ -104,11 +104,16 @@ export type CandidateNode = {
   cooldown_reason: string | null
 }
 
-export function toPercentUsed(value: number | null | undefined): number | null {
+export function toPercentUsed(
+  value: number | null | undefined,
+  source: 'vm' | 'member' = 'vm'
+): number | null {
   if (value == null) return null
   const n = Number(value)
   if (!Number.isFinite(n)) return null
-  return Math.round(n <= 1 ? n * 100 : n)
+  // 成员 *_pct 的 1 表示 1%，VM utilization 的 1 表示 100%。保留旧版小数比例兼容。
+  const isRatio = n < 1 || (n === 1 && source === 'vm')
+  return Math.round(isRatio ? n * 100 : n)
 }
 
 export const shouldResetPoolMembersDraft = shouldResetPoolDraft
@@ -412,8 +417,10 @@ export function PoolMembersTab({
           10,
         inflight: m.inflight ?? c?.inflight ?? 0,
         maxConcurrency: m.max_concurrency ?? c?.max_concurrency ?? 0,
-        quota5h: toPercentUsed(m.quota_util_5h_pct ?? c?.quota_5h_pct ?? null),
-        quota7d: toPercentUsed(m.quota_util_7d_pct ?? c?.quota_7d_pct ?? null),
+        quota5h:
+          toPercentUsed(m.quota_util_5h_pct, 'member') ?? c?.quota_5h_pct,
+        quota7d:
+          toPercentUsed(m.quota_util_7d_pct, 'member') ?? c?.quota_7d_pct,
         sinkSeq: Number(m.sink_seq) || 0,
         cooldownUntil: m.cooldown_until_ms ?? c?.cooldown_until_ms ?? null,
         cooldownReason: m.cooldown_reason ?? c?.cooldown_reason ?? null,
