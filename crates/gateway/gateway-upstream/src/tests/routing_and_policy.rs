@@ -3202,6 +3202,11 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
                 &tag,
                 None,
                 |cfg| {
+                    // The first turn names its account by pool; weights differ between node types.
+                    let mut first = cfg["pools"][0].clone();
+                    first["id"] = json!("pool-a");
+                    first["members"].as_array_mut().unwrap().truncate(1);
+                    cfg["pools"].as_array_mut().unwrap().push(first);
                     cfg["pools"][0]["id"] = json!("both");
                     let Some(protocol) = protocol else { return };
                     cfg["nodes"][1]["protocol"] = json!(protocol);
@@ -3244,8 +3249,9 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
                 let ok = got.0 == status && sent && refused && tied_to_a();
                 faults.check(&rig, step, ok, &got);
             };
+            let first = key("one", "pool-a");
+            check("marked", rig.send(&first, "s", &marked).await, 200, 1, 0);
             let owner = key("one", "both");
-            check("marked", rig.send(&owner, "s", &marked).await, 200, 1, 0);
             // The key is moved to a pool without that account.
             let moved = key("one", "pool-b");
             for turn in ["moved", "moved again"] {
