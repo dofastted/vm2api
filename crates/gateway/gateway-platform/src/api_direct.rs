@@ -15,7 +15,8 @@
 
 use crate::codex_oauth::{
     build_codex_function_tools, build_responses_instructions_and_input_for_slot,
-    build_responses_text_config, build_responses_tool_choice, strip_billing_header_lines,
+    build_responses_text_config, build_responses_tool_choice, flat_ciphertext_items,
+    refuse_foreign_ciphertext, strip_billing_header_lines,
 };
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
@@ -1857,6 +1858,9 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        // Both shapes send tool arguments as they are, and an endpoint is an account like any other.
+        let sealed = flat_ciphertext_items(draft, self.mode == OpenAiDirectWireMode::Responses);
+        refuse_foreign_ciphertext(&sealed, draft.tools(), ctx, true)?;
 
         match self.mode {
             OpenAiDirectWireMode::ChatCompletions => {
