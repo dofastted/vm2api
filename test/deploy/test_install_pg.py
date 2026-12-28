@@ -1801,7 +1801,7 @@ docker() {
   if [ "${!#}" = vm2api-green ]; then
     case "${OTHER:-absent}" in
       absent) echo "Error response from daemon: No such container: vm2api-green" >&2; return 1 ;;
-      unknown) echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2; return 1 ;;
+      unknown) echo "failed to connect to the docker API at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory" >&2; return 1 ;;
       *) echo "$OTHER"; return 0 ;;
     esac
   fi
