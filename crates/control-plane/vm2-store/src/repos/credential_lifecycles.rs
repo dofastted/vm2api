@@ -1821,13 +1821,20 @@ impl CredentialLifecyclesRepo {
         deltas: &[LifecycleDelta],
         events: &[LifecycleEvent],
     ) -> Result<Committed<(usize, usize, u64)>> {
-        let mut conn = self.store.db().write().await?;
-        let tx = conn.transaction().await?;
-        Self::end_superseded_on(&*tx, structural, &self.store.now_iso()).await?;
-        let s = Self::upsert_structural_on(&*tx, structural).await?;
-        let d = Self::apply_deltas_on(&*tx, deltas).await?;
-        let e = Self::insert_events_on(&*tx, events).await?;
-        tx.commit().await?;
+        let mut conn = gateway_store::InUse::new(self.store.db().write().await?);
+        let written: Result<_> = async {
+            let tx = conn.transaction().await?;
+            Self::end_superseded_on(&*tx, structural, &self.store.now_iso()).await?;
+            let s = Self::upsert_structural_on(&*tx, structural).await?;
+            let d = Self::apply_deltas_on(&*tx, deltas).await?;
+            let e = Self::insert_events_on(&*tx, events).await?;
+            tx.commit().await?;
+            Ok((s, d, e))
+        }
+        .await;
+        // Not reached when the job or a stop gives up on it.
+        drop(conn.release());
+        let (s, d, e) = written?;
         Ok(committed_if((s, d, e), s > 0, TABLES))
     }
 

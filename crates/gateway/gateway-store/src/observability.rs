@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -289,6 +289,7 @@ struct ObservabilityCounters {
 
 /// Concrete sideband observability store wired to `StoreDatabase`, `GatewayCache`, and `<data_dir>/evidence`.
 pub struct GatewayObservabilityStore {
+    weak_self: Weak<Self>,
     db: StoreDatabase,
     cache: Option<Arc<GatewayCache>>,
     evidence_root: PathBuf,
@@ -297,7 +298,7 @@ pub struct GatewayObservabilityStore {
     pin_window_days: u64,
     max_pending: usize,
     pending: Mutex<PendingObservability>,
-    flush_lock: AsyncMutex<()>,
+    flush_lock: Arc<AsyncMutex<()>>,
     counters: ObservabilityCounters,
     routing: OnceLock<Arc<dyn FleetSnapshotStore>>,
 }
@@ -308,7 +309,8 @@ impl GatewayObservabilityStore {
         cache: Option<Arc<GatewayCache>>,
         data_dir: PathBuf,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             db,
             cache,
             evidence_root: data_dir.join("evidence"),
@@ -317,7 +319,7 @@ impl GatewayObservabilityStore {
             pin_window_days: EVIDENCE_DEFAULT_PIN_WINDOW_DAYS,
             max_pending: MAX_PENDING_OBSERVABILITY_ITEMS,
             pending: Mutex::new(PendingObservability::default()),
-            flush_lock: AsyncMutex::new(()),
+            flush_lock: Arc::new(AsyncMutex::new(())),
             counters: ObservabilityCounters::default(),
             routing: OnceLock::new(),
         })
@@ -538,8 +540,27 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         })
     }
 
+    /// The writer owns the lock and the batch it took. A caller which stops waiting does not
+    /// interrupt it, and the next flush waits for it.
     async fn flush(&self) -> Result<usize, StoreError> {
-        let _guard = self.flush_lock.lock().await;
+        let guard = Arc::clone(&self.flush_lock).lock_owned().await;
+        if self.pending_counts() == (0, 0) {
+            return Ok(0);
+        }
+        let store = self.weak_self.upgrade().ok_or_else(|| {
+            StoreError::Config("observability flush requires a shared owner".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _guard = guard;
+            store.flush_locked().await
+        })
+        .await
+        .map_err(|err| StoreError::Database(format!("observability writer failed: {err}")))?
+    }
+}
+
+impl GatewayObservabilityStore {
+    async fn flush_locked(&self) -> Result<usize, StoreError> {
         let (deltas_map, captures, snapshots) = {
             let mut p = self.pending.lock();
             p.snapshot_order.clear();

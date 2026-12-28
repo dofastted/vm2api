@@ -148,7 +148,8 @@ async fn release_before(
     };
     let refunded = timeout_at(end, refund).await;
     let Ok(refunded) = refunded else {
-        drop(deadpool_postgres::Object::take(db));
+        // PG no longer applies its own limit once COMMIT has begun.
+        crate::db::abandon(db);
         return Err(db_error("refund timed out"));
     };
     refunded.map_err(db_error)
@@ -219,6 +220,8 @@ impl GatewayAuthStore {
             .await
             .map_err(|_| timed_out())?
             .map_err(db_error)?;
+        // The caller leaves when its client disconnects.
+        let db = crate::db::InUse::new(db);
         let confirmed = timeout_at(
             deadline,
             db.query_opt(
@@ -231,11 +234,9 @@ impl GatewayAuthStore {
                 &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
             ),
         )
-        .await;
-        let Ok(confirmed) = confirmed else {
-            crate::db::abandon(db);
-            return Err(timed_out());
-        };
+        .await
+        .map_err(|_| timed_out())?;
+        let db = db.release();
         if confirmed.map_err(db_error)?.is_none() {
             return Err(db_error("request commit could not be confirmed"));
         }
