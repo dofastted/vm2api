@@ -206,6 +206,37 @@ fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and
 }
 
 #[test]
+fn multipart_image_edit_integer_fields_pass_the_image_key_checks() {
+    let parse = |partial_images: &str| {
+        let mut raw = Vec::new();
+        for (name, value) in [
+            ("model", "gpt-image-2.6-sunburst"),
+            ("prompt", "Add a hat"),
+            ("stream", "true"),
+            ("partial_images", partial_images),
+            ("output_compression", "80"),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        raw.extend_from_slice(
+            b"--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n0000\r\n--b--\r\n",
+        );
+        let body = normalize_image_edit_body(&raw, "multipart/form-data; boundary=b", false)
+            .expect("multipart image edit must parse");
+        let model = gateway_ir::resolve_image_model("gpt-image-2.6-sunburst").unwrap();
+        ImageRequest::parse(body, model, "/v1/images/edits").is_ok()
+    };
+    assert!(parse("2"));
+    assert!(!parse("1.5"));
+    assert!(!parse("4"));
+}
+
+#[test]
 fn parse_iso_timestamp_handles_multibyte_utf8_timezone() {
     assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—:0").is_none());
     assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—").is_none());
