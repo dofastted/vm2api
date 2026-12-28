@@ -81,15 +81,14 @@ jobs:
             touch /tmp/stop; wait
           }
           for ROUND in 1 2 3 4 5 6; do
-            group A 5 ""
-            group B 8 "$PG_MAIN"
-            group C 8 "$PG_OTHER"
+            group B 10 "$PG_MAIN"
           done
           mkdir -p "$OUT/D"
-          for i in 1 2 3 4 5; do
+          for i in $(seq 12); do
             E2E_DIAG_DIR=$OUT/D VM2API_TEST_PG_URL=$PG_MAIN "$BIN" > "$OUT/D/full-$i.log" 2>&1 || echo "D run $i failed"
           done
-          for g in A B C D; do echo "== $g"; cat "$OUT/$g"/sample-*.txt; [ -e "$OUT/$g/side.txt" ] && cat "$OUT/$g/side.txt"; done
+          psql "$PG_MAIN" -X -c "SELECT count(*) AS databases_left FROM pg_database WHERE datname LIKE 'e2e%'"
+          for g in B D; do echo "== $g"; cat "$OUT/$g"/sample-*.txt; [ -e "$OUT/$g/side.txt" ] && cat "$OUT/$g/side.txt"; done
           true
       - uses: actions/upload-artifact@v7
         if: always()
