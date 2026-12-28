@@ -774,7 +774,7 @@ impl BillingCheckout {
     /// connection instead of handing it to the next borrower.
     pub(super) fn discard(self) {
         if let Some(client) = self.client {
-            drop(deadpool_postgres::Object::take(client));
+            crate::db::abandon(client);
         }
     }
 
@@ -948,12 +948,9 @@ pub(super) async fn journal_billing_ops_pg(
             .await?;
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
         let held: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids];
-        let (_, rows) = tokio::try_join!(
-            biased;
-            journal.execute(&stmt, params),
-            journal.query(&recorded, held)
-        )?;
-        Ok::<_, tokio_postgres::Error>(rows)
+        // A lock timeout aborts the transaction. Do not queue a read behind it.
+        journal.execute(&stmt, params).await?;
+        journal.query(&recorded, held).await
     };
     let (_, rows) = tokio::try_join!(biased; setup, write)?;
     journal.commit().await?;
@@ -1132,10 +1129,11 @@ pub(super) async fn commit_billing_ops_pg(
         &last_used_ats,
     ];
 
-    // Sent together: the accounting snapshot still follows the row locks.
+    // Only send the accounting statement once every key lock succeeded.
     let started = std::time::Instant::now();
     let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
-    let (_, rows) = tokio::try_join!(biased; tx.query(&lock, keys), tx.query(&apply, params))?;
+    tx.query(&lock, keys).await?;
+    let rows = tx.query(&apply, params).await?;
     let updated = std::time::Instant::now();
     let debited: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
     let unpaid: Vec<String> = {
