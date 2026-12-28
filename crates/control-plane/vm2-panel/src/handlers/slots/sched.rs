@@ -178,6 +178,8 @@ pub async fn schedulable(
                 || rt.as_ref().is_some_and(|r| !r.owns_codex(&cur))) {
                 return changed_grant();
             }
+            let watchdog = lc2.deps.watchdog.clone();
+            let mut active_runtime_hold = false;
             let refresh_err = if is_codex {
                 or(&[
                     cur.get("refresh_error"),
@@ -210,9 +212,23 @@ pub async fn schedulable(
             let mut before = None;
             let saved = lc2.deps.store.patch(&id2, |vm| {
                 if is_codex && !same_grant(&cur, vm) { return Patch::Skip; }
+                if on && is_slot_runtime_maintenance_hold(vm) && watchdog.is_held(&id2) {
+                    active_runtime_hold = true;
+                    return Patch::Skip;
+                }
                 if is_codex && on { before = Some(vm.clone()); }
                 migrate_schedule_record(vm);
                 let pending = vm2_slot::lifecycle::pending_auto_stop(vm);
+                if on && should_clear_runtime_hold_for_schedulable(vm, watchdog.is_held(&id2)) {
+                    let tag = vm
+                        .get("schedule_hold")
+                        .and_then(|h| h.get("detail"))
+                        .and_then(|d| d.get("tag"))
+                        .and_then(JsValue::as_str);
+                    if let Some(tag) = tag {
+                        apply_clear_hold(vm, "maintenance", Some(&JsValue::from(tag)), now);
+                    }
+                }
                 apply_schedule_off(vm, !on, reason.as_deref(), now, true);
                 if on && pending.is_some() && vm2_slot::lifecycle::pending_auto_stop(vm).is_none() {
                     cancelled = pending;
@@ -222,6 +238,12 @@ pub async fn schedulable(
             let Some(saved) = saved.ok().flatten() else {
                 return vm_not_found_make();
             };
+            if active_runtime_hold {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "maintenance_in_progress", "message": "槽位正在维护中，请等待维护操作完成" }, "data": { "id": id2, "schedulable": false } }),
+                );
+            }
             if is_codex && !same_grant(&cur, &saved) { return changed_grant(); }
             let summary = summarize_vm(&obj_value(&saved), now as f64);
             let clear_ban = body.get("clear_ban").and_then(Value::as_bool).unwrap_or(false);
@@ -333,6 +355,55 @@ fn is_maintenance_hold(vm: &JsObject, tag: &str) -> bool {
         && vm.get("schedule_disabled_reason").and_then(JsValue::as_str) == Some(tag)
 }
 
+fn is_slot_runtime_maintenance_hold(vm: &JsObject) -> bool {
+    vm.get("schedule_hold")
+        .and_then(|h| h.get("reason"))
+        .and_then(JsValue::as_str)
+        == Some("maintenance")
+        && vm
+            .get("schedule_hold")
+            .and_then(|h| h.get("detail"))
+            .and_then(|d| d.get("tag"))
+            .and_then(JsValue::as_str)
+            .is_some_and(|tag| tag.starts_with("slot-runtime:"))
+}
+
+fn is_resume_candidate(vm: &JsObject, requested_tag: &str, active: bool) -> bool {
+    if active {
+        return false;
+    }
+    if is_slot_runtime_maintenance_hold(vm) {
+        return requested_tag == "maintenance"
+            || vm
+                .get("schedule_hold")
+                .and_then(|h| h.get("detail"))
+                .and_then(|d| d.get("tag"))
+                .and_then(JsValue::as_str)
+                == Some(requested_tag);
+    }
+    is_maintenance_hold(vm, requested_tag)
+}
+
+fn should_clear_runtime_hold_for_schedulable(vm: &JsObject, active: bool) -> bool {
+    is_slot_runtime_maintenance_hold(vm) && !active
+}
+
+fn maintenance_clear_tag(vm: &JsObject, requested_tag: &str) -> JsValue {
+    let actual_tag = vm
+        .get("schedule_hold")
+        .and_then(|h| h.get("detail"))
+        .and_then(|d| d.get("tag"))
+        .and_then(JsValue::as_str);
+    if requested_tag == "maintenance"
+        && actual_tag.is_some_and(|tag| tag.starts_with("slot-runtime:"))
+    {
+        if let Some(tag) = actual_tag {
+            return JsValue::from(tag);
+        }
+    }
+    JsValue::from(requested_tag)
+}
+
 async fn hold_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
     let (lc2, id2, tag2) = (lc.clone(), id.to_owned(), tag.to_owned());
     lc.exec
@@ -362,11 +433,14 @@ async fn resume_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
             let Some(vm) = lc2.deps.store.read(&id2).ok().flatten() else {
                 return false;
             };
-            if !is_maintenance_hold(&vm, &tag2) {
+            if !is_resume_candidate(&vm, &tag2, lc2.deps.watchdog.is_held(&id2)) {
                 return false;
             }
             let now = now_ms(&lc2);
             let saved = lc2.deps.store.patch(&id2, |vm| {
+                if lc2.deps.watchdog.is_held(&id2) {
+                    return Patch::Skip;
+                }
                 migrate_schedule_record(vm);
                 if vm
                     .get("schedule_hold")
@@ -376,7 +450,8 @@ async fn resume_one(lc: &Arc<SlotLifecycle>, id: &str, tag: &str) -> bool {
                 {
                     return Patch::Skip;
                 }
-                apply_clear_hold(vm, "maintenance", Some(&JsValue::from(tag2.clone())), now);
+                let clear_tag = maintenance_clear_tag(vm, &tag2);
+                apply_clear_hold(vm, "maintenance", Some(&clear_tag), now);
                 Patch::Mutated
             });
             saved
@@ -437,7 +512,7 @@ pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Res
     let tag = hold_reason(&body);
     let mut restored = 0;
     for (id, vm) in vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir()).0 {
-        if !is_maintenance_hold(&vm, &tag) {
+        if !is_resume_candidate(&vm, &tag, lc.deps.watchdog.is_held(&id)) {
             continue;
         }
         if resume_one(&lc, &id, &tag).await {
@@ -1153,5 +1228,57 @@ mod cooldown_clear_tests {
             out.pointer("/codex/extra/codex_7d_reset_at"),
             Some(&json!("2026-12-25T00:00:00.000Z"))
         );
+    }
+}
+
+#[cfg(test)]
+mod orphan_maintenance_lock_tests {
+    use super::*;
+
+    fn hold(reason: &str, tag: &str) -> JsObject {
+        let mut detail = JsObject::new();
+        detail.set("tag", tag);
+        let mut h = JsObject::new();
+        h.set("reason", reason);
+        h.set("detail", detail);
+        h
+    }
+
+    #[test]
+    fn maintenance_resume_reclaims_only_inactive_runtime_holds() {
+        let orphan = {
+            let mut vm = JsObject::new();
+            vm.set("schedule_hold", hold("maintenance", "slot-runtime:orphan"));
+            vm
+        };
+        assert!(is_resume_candidate(&orphan, "maintenance", false));
+        assert!(!is_resume_candidate(&orphan, "maintenance", true));
+        assert!(is_resume_candidate(&orphan, "slot-runtime:orphan", false));
+        assert!(!is_resume_candidate(&orphan, "slot-runtime:other", false));
+        let clear_tag = maintenance_clear_tag(&orphan, "maintenance");
+        let mut resumed = orphan.clone();
+        apply_clear_hold(&mut resumed, "maintenance", Some(&clear_tag), 0);
+        assert!(resumed.get("schedule_hold").is_none());
+
+        let non_maintenance = {
+            let mut vm = JsObject::new();
+            vm.set("schedule_hold", hold("proxy", "slot-runtime:orphan"));
+            vm
+        };
+        assert!(!is_resume_candidate(&non_maintenance, "maintenance", false));
+    }
+
+    #[test]
+    fn schedulable_recovery_reports_active_runtime_holds_and_clears_orphans() {
+        let mut vm = JsObject::new();
+        vm.set("schedule_hold", hold("maintenance", "slot-runtime:orphan"));
+        assert!(should_clear_runtime_hold_for_schedulable(&vm, false));
+        assert!(!should_clear_runtime_hold_for_schedulable(&vm, true));
+
+        vm.set(
+            "schedule_hold",
+            hold("kernel_update", "slot-runtime:orphan"),
+        );
+        assert!(!should_clear_runtime_hold_for_schedulable(&vm, false));
     }
 }

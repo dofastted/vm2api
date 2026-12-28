@@ -398,6 +398,9 @@ impl WatchdogPort for HoldsWatchdog {
     fn release(&self, vm_id: &str, tag: &str) {
         self.holds.release(vm_id, tag);
     }
+    fn is_held(&self, vm_id: &str) -> bool {
+        self.holds.is_held(vm_id)
+    }
     fn reset(&self, vm_id: &str) -> bool {
         if let Some(w) = self.watch.get() {
             if let Some(wd) = w.watchdog.upgrade() {
