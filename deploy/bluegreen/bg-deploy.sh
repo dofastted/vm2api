@@ -83,7 +83,8 @@ lock_install() {
     return 0
   fi
   # 回滚调用 --restart 时已经拿着锁，沿用继承来的描述符；重新打开会被它自己挡住
-  [[ ${VM2API_DEPLOY_LOCKED:-} == 1 ]] || { exec 9<.; } 2>/dev/null || rc=$?
+  # 打开失败也返回 1，换成 2，和 flock 的“已被占用”分开
+  [[ ${VM2API_DEPLOY_LOCKED:-} == 1 ]] || { exec 9<.; } 2>/dev/null || rc=2
   unset VM2API_DEPLOY_LOCKED
   [[ $rc != 0 ]] || flock -n 9 || rc=$?
   case $rc in

@@ -348,7 +348,8 @@ lock_install() {
     warn "系统里没有 flock，无法阻止同时执行两次部署或回滚，继续回滚"
     return 0
   fi
-  { exec 9<"$INSTALL_DIR"; } 2>/dev/null || rc=$?
+  # 打开失败也返回 1，换成 2，和 flock 的“已被占用”分开
+  { exec 9<"$INSTALL_DIR"; } 2>/dev/null || rc=2
   [ "$rc" != 0 ] || flock -n 9 || rc=$?
   case "$rc" in
     0) ;;

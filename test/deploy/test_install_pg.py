@@ -1657,6 +1657,11 @@ class RollbackSafetyTests(unittest.TestCase):
 
     def test_no_backup_does_not_stop_or_switch_the_running_backend(self):
         self.assert_untouched(self.run_script())
+        # A mistyped --dir cannot be locked, which is not the same as another run holding the lock.
+        result = self.run_script('INSTALL_DIR="$INSTALL_DIR/missing"; do_rollback')
+        self.assert_untouched(result)
+        self.assertNotIn("已有一次部署", result.stderr)
+        self.assertIn("没能锁住", result.stdout)
 
     def test_missing_original_database_is_not_recreated_as_empty_sqlite(self):
         self.backup()
