@@ -1098,7 +1098,7 @@ const ACCESS_ANTHROPIC: SettingPage = {
         ],
         {
           needs: vg('enabled'),
-          hint: '建议先开 Shadow 观测确认最新版本号拉取与命中范围，再切换强制拒答（403）。',
+          hint: 'Stable 渠道可能落后于 Latest，允许落后的补丁数仅适用于同一主、次版本。建议先用 Shadow 观察命中情况，调整宽限期和补丁数后再开启强制拒答（403）。',
         }
       ),
       N('新版本发布宽限期', vg('grace_minutes'), '分钟', 0, 1440, {

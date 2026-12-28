@@ -92,6 +92,9 @@ impl ClientReleaseTracker {
     /// elapsed or no refresh has been attempted yet.
     pub async fn maybe_refresh(&self, routing: &Value) -> bool {
         let cfg = ClientVersionGateConfig::from_routing(Some(routing));
+        if !cfg.enabled {
+            return false;
+        }
         self.set_refresh_minutes(cfg.refresh_minutes);
         let interval_ms = (cfg.refresh_minutes as i64).saturating_mul(60_000);
         let last = self.last_refresh_attempt_ms.load(Ordering::Relaxed);
@@ -219,6 +222,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disabled_gate_skips_periodic_refresh() {
+        let tracker = ClientReleaseTracker::new(Arc::new(ClientReleaseStore::new()));
+        // Hold the lock so even a regression cannot reach the network.
+        let _guard = tracker.refresh_lock.lock().await;
+        for routing in [
+            serde_json::json!({}),
+            serde_json::json!({"compatibility": {"client_version_gate": {"enabled": false}}}),
+        ] {
+            let attempted = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                tracker.maybe_refresh(&routing),
+            )
+            .await
+            .expect("disabled tick must not enter refresh");
+            assert!(!attempted);
+            assert_eq!(tracker.last_refresh_attempt_ms.load(Ordering::Relaxed), 0);
+        }
+    }
 
     #[tokio::test]
     async fn refresh_falls_back_from_primary_to_secondary_and_preserves_cache_on_error() {

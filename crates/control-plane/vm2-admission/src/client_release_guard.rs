@@ -784,39 +784,31 @@ impl ChannelReleaseSnapshot {
         let Some(next) = normalize_semver(version) else {
             return;
         };
-        let mut moved_up = false;
-        match self.latest.as_deref() {
-            Some(prev_latest) => {
-                if compare_semver(&next, prev_latest) == Some(Ordering::Greater) {
-                    self.previous = Some(prev_latest.to_owned());
-                    self.latest = Some(next);
-                    self.first_seen_at_ms = Some(now_ms);
-                    moved_up = true;
-                } else {
-                    // Never regress on stale mirror responses; keep higher latest.
-                    if compare_semver(&next, prev_latest) == Some(Ordering::Equal) {
-                        if self.first_seen_at_ms.is_none() {
-                            self.first_seen_at_ms = Some(now_ms);
-                        }
-                    }
-                }
-            }
-            None => {
-                self.latest = Some(next);
-                self.first_seen_at_ms = Some(now_ms);
-                moved_up = true;
-            }
-        }
-        if moved_up || self.pub_date_ms.is_none() {
-            if let Some(pd) = pub_date_ms {
-                self.pub_date_ms = Some(pd);
-            } else if moved_up {
-                self.pub_date_ms = None;
-            }
-        }
+        let source = source.into();
+        let order = self
+            .latest
+            .as_deref()
+            .and_then(|latest| compare_semver(&next, latest));
         self.fetched_at_ms = Some(now_ms);
-        self.source = Some(source.into());
         self.last_error = None;
+        match order {
+            Some(Ordering::Less) if self.source.as_deref() != Some(source.as_str()) => {
+                // A lagging mirror must not take ownership of the cached release.
+                return;
+            }
+            Some(Ordering::Equal) => {
+                self.first_seen_at_ms.get_or_insert(now_ms);
+                self.pub_date_ms = self.pub_date_ms.or(pub_date_ms);
+                return;
+            }
+            Some(Ordering::Greater) => self.previous = self.latest.take(),
+            // A withdrawal invalidates the grace window for the superseded release.
+            Some(Ordering::Less) | None => self.previous = None,
+        }
+        self.latest = Some(next);
+        self.first_seen_at_ms = Some(now_ms);
+        self.pub_date_ms = pub_date_ms;
+        self.source = Some(source);
     }
 
     pub fn apply_error(&mut self, error: impl Into<String>, now_ms: i64) {
@@ -963,14 +955,12 @@ pub fn extract_client_version_info(headers: &NodeHeaders, body: &Value) -> Clien
         .and_then(|c| c.get(1))
         .and_then(|m| normalize_semver(m.as_str()));
 
-    let header_desktop_version = if header_client_platform == "desktop_app"
-        || ua_desktop_version.is_some()
-        || (!header_client_version.is_empty() && ua_cli_version.is_none())
-    {
-        normalize_semver(header_client_version)
-    } else {
-        None
-    };
+    let header_desktop_version =
+        if header_client_platform == "desktop_app" || ua_desktop_version.is_some() {
+            normalize_semver(header_client_version)
+        } else {
+            None
+        };
 
     let desktop_version = header_desktop_version.or(ua_desktop_version);
 
@@ -2017,6 +2007,45 @@ mod tests {
         );
         assert_eq!(d_open.action, VersionGateAction::Allow);
         assert_eq!(d_open.reason, "release_unavailable_fail_open");
+    }
+
+    #[test]
+    fn version_header_alone_does_not_identify_desktop() {
+        let h = headers(&[
+            ("user-agent", "custom-client/1.0"),
+            ("anthropic-client-version", "1.0.0"),
+        ]);
+        let body = json!({});
+        assert_eq!(
+            extract_client_version_info(&h, &body).kind,
+            ClientKind::Unknown
+        );
+        let routing = json!({"compatibility": {"client_version_gate": {
+            "enabled": true, "mode": "enforce", "reject_unknown_version": false
+        }}});
+        let now = 1_766_534_400_000;
+        let decision =
+            evaluate_client_version_gate(&h, &body, &routing, &base_snapshot(now), now, false);
+        assert_eq!(decision.action, VersionGateAction::Allow);
+    }
+
+    #[test]
+    fn only_the_source_of_the_latest_release_can_roll_it_back() {
+        let mut channel = ChannelReleaseSnapshot::default();
+        channel.apply_success("2.1.356", Some(10), "gcs", 100);
+        channel.apply_success("2.1.358", None, "gcs", 200);
+        for now in [300, 400] {
+            channel.apply_success("2.1.357", Some(20), "npm", now);
+            assert_eq!(channel.latest.as_deref(), Some("2.1.358"));
+            assert_eq!(channel.source.as_deref(), Some("gcs"));
+            assert_eq!(channel.previous.as_deref(), Some("2.1.356"));
+            assert_eq!(channel.pub_date_ms, None);
+        }
+        channel.apply_success("2.1.357", Some(20), "gcs", 500);
+        assert_eq!(channel.latest.as_deref(), Some("2.1.357"));
+        assert_eq!(channel.previous, None);
+        assert_eq!(channel.first_seen_at_ms, Some(500));
+        assert_eq!(channel.pub_date_ms, Some(20));
     }
 
     #[test]
