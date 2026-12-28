@@ -32,6 +32,7 @@ mod lifecycle;
 mod non_stream_finalize;
 mod pre_dispatch;
 pub(crate) mod quota_reads;
+mod refusal;
 mod request_prep;
 mod response_stream;
 mod session_stores;
@@ -2335,9 +2336,11 @@ impl FailoverRunner {
                 if let Some((guard, _)) = &mut active_lease {
                     guard.codex_turn = turn_history;
                 }
+                // Keep the large dispatch future out of the timeout's inline storage and
+                // the debug poll frame shared by all unified request paths.
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
-                    self.dispatch_built_attempt_with_sub_key(
+                    Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
                         &ctx,
@@ -2360,7 +2363,7 @@ impl FailoverRunner {
                         turn_session.as_deref(),
                         Some(deadline),
                         Some(&mut inflight_guard),
-                    ),
+                    )),
                 )
                 .await
                 {
@@ -3083,6 +3086,39 @@ impl FailoverRunner {
 
                 let codex_ws_hop = target_channel == TargetChannel::CodexOAuth
                     && codex_ws_fallback::sent_over_ws(&up_headers);
+
+                let make_400_guard = || {
+                    let platform = risk_platform.filter(|_| !exempt_refusal_writeback)?;
+                    Some(refusal::Upstream400Guard {
+                        gate: Arc::clone(self.pre_dispatch()),
+                        engine: Arc::clone(self.engine()),
+                        node_key: node.node_key.clone(),
+                        cooldown: routing_snap
+                            .raw
+                            .pointer("/failover/refusal_account_cooldown")
+                            == Some(&Value::Bool(true)),
+                        principal: RiskPrincipal::for_api_key(
+                            &ctx.api_key,
+                            resolve_risk_session_id(
+                                &ctx.headers,
+                                effective_pre_session_id.as_ref(),
+                                facts.session_key.as_deref(),
+                            ),
+                            effective_device_id.clone(),
+                            ctx.client_ip.clone(),
+                        ),
+                        platform,
+                        protocol: inbound_proto,
+                        model: facts.requested_model.clone(),
+                        target: target_channel,
+                        check_state_mismatch: target_channel == TargetChannel::GeminiCrag
+                            && !is_gemini_compact
+                            && attempt_draft_tool_validation.is_self_consistent(),
+                        raw_body: ctx.raw_body.clone(),
+                        inbound_json: inbound_body_json_arc.clone(),
+                        inflight: inflight_token.clone(),
+                    })
+                };
 
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
@@ -3945,205 +3981,19 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
 
-                    // Persist genuine upstream HTTP 400 policy refusals & blockable 400 session
-                    // cooldowns back into the Risk DB (`refusal_device_blocks` /
-                    // `refusal_session_blocks`), and replace client-facing copy with the localized
-                    // 400/refusal explanation. Non-400 statuses never ban sessions/devices.
-                    let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
-                        && matches!(
-                            canonical.code.as_str(),
-                            "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
-                        );
-                    let mut replaced_with_400_copy = false;
-                    if up_status.as_u16() == 400
+                    if up_status == StatusCode::BAD_REQUEST
                         && !image_blocked
-                        && !is_ctx_overflow
-                        && !canonical.retryable
                         && !audio_unsupported
                         && !crag_local_validation
-                        && !skip_gap_refusal
-                        && !exempt_refusal_writeback
-                        && let Some(risk_platform) = risk_platform
+                        && let Some(guard) = make_400_guard()
+                        && let Some(block) = guard
+                            .evaluate(&ctx, &canonical, Some(&err_text), Some(deadline))
+                            .await
                     {
-                        let risk_principal = RiskPrincipal::for_api_key(
-                            &ctx.api_key,
-                            resolve_risk_session_id(
-                                &ctx.headers,
-                                effective_pre_session_id.as_ref(),
-                                facts.session_key.as_deref(),
-                            ),
-                            effective_device_id.clone(),
-                            ctx.client_ip.clone(),
-                        );
-                        let has_risk_session_id = risk_principal
-                            .session_id
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty());
-                        let risk_400_code_override = (target_channel == TargetChannel::GeminiCrag
-                            && !is_gemini_compact
-                            && attempt_draft_tool_validation.is_self_consistent()
-                            && classify_craggemini_stateful_tool_mismatch_400(
-                                up_status.as_u16(),
-                                Some(canonical.code.as_str()),
-                                &err_text,
-                                None,
-                            )
-                            .is_some())
-                        .then_some("state_reference_invalid");
-                        let effective_risk_code =
-                            risk_400_code_override.unwrap_or(canonical.code.as_str());
-                        self.pre_dispatch().remember_upstream_400_replay(
-                            Some(ctx.api_key.id.as_str()),
-                            inbound_proto.as_str(),
-                            ctx.path.as_str(),
-                            ctx.raw_body.as_ref(),
-                            up_status.as_u16(),
-                            Some(effective_risk_code),
-                            &err_text,
-                            None,
-                            ctx.request_id.as_str(),
-                        );
-                        let recorded_ban = self
-                            .record_upstream_refusal_bounded(
-                                risk_principal,
-                                ctx.request_id.to_string(),
-                                up_status.as_u16(),
-                                Some(effective_risk_code.to_owned()),
-                                err_text.clone(),
-                                None,
-                                deadline,
-                                inflight_token.clone(),
-                            )
-                            .await;
-                        if let Some(verdict) = classify_upstream_400_error(
-                            up_status.as_u16(),
-                            Some(effective_risk_code),
-                            &err_text,
-                            None,
-                        ) {
-                            if verdict.is_policy_refusal {
-                                // Off by default: one caller's refusals would pause a shared account.
-                                if !is_auto_mode_classifier
-                                    && routing_snap
-                                        .raw
-                                        .pointer("/failover/refusal_account_cooldown")
-                                        == Some(&Value::Bool(true))
-                                {
-                                    if let Some(until_ms) =
-                                        self.engine().record_node_upstream_refusal(
-                                            node.node_key.as_str(),
-                                            self.engine().now_ms(),
-                                        )
-                                    {
-                                        tracing::warn!(
-                                            node_key = %node.node_key,
-                                            cooldown_until_ms = until_ms,
-                                            reason = %verdict.reason,
-                                            "node entered protective cooldown after repeated upstream refusals"
-                                        );
-                                    }
-                                }
-                                let allow_device_ban = gateway_risk::should_allow_vm2_device_ban(
-                                    None,
-                                    Some(verdict.reason.as_str()),
-                                    recorded_ban.ban().map(|b| b.scope.as_str()),
-                                );
-                                self.remember_vm2_upstream_refusal_bounded(
-                                    inbound_body_json.clone(),
-                                    flatten_headers_lowercase(&ctx.headers),
-                                    ctx.request_id.to_string(),
-                                    up_status.as_u16(),
-                                    Some(effective_risk_code.to_owned()),
-                                    err_text.clone(),
-                                    None,
-                                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
-                                    risk_platform,
-                                    gateway_store::canonical_principal_id(
-                                        &RiskPrincipal::for_api_key(&ctx.api_key, None, None, None),
-                                    )
-                                    .to_string(),
-                                    deadline,
-                                    inflight_token.clone(),
-                                )
-                                .await;
-                            }
-                            if verdict.block_session {
-                                let (expires_at_ms, session_blocked, device_blocked) =
-                                    match &recorded_ban {
-                                        BoundedRefusalRecordOutcome::Recorded(ban) => (
-                                            ban.expires_at_ms,
-                                            ban.scope == "session",
-                                            ban.scope == "device",
-                                        ),
-                                        BoundedRefusalRecordOutcome::NotBlocked => {
-                                            (None, false, false)
-                                        }
-                                        BoundedRefusalRecordOutcome::Unknown => (
-                                            None,
-                                            has_risk_session_id
-                                                && self
-                                                    .pre_dispatch()
-                                                    .upstream_400_session_block_enabled(
-                                                        verdict.is_policy_refusal,
-                                                    ),
-                                            false,
-                                        ),
-                                    };
-                                // Nothing refused and nothing blocked: the caller gets the
-                                // upstream's own code and message.
-                                if verdict.is_policy_refusal || session_blocked || device_blocked {
-                                    let client_msg =
-                                        self.pre_dispatch().resolve_upstream_400_client_message(
-                                            &verdict.reason,
-                                            expires_at_ms,
-                                            session_blocked,
-                                            device_blocked,
-                                        );
-                                    let final_msg = gateway_risk::refusal_copy_for_protocol(
-                                        client_msg,
-                                        inbound_proto.as_str(),
-                                        &facts.requested_model,
-                                    );
-                                    canonical.code =
-                                        CompactString::const_new(if verdict.is_policy_refusal {
-                                            "refusal_guard"
-                                        } else {
-                                            "client_protocol_400_guard"
-                                        });
-                                    canonical.message = if final_msg.trim().is_empty() {
-                                        "Request blocked by the refusal guard.".to_owned()
-                                    } else {
-                                        final_msg
-                                    };
-                                    canonical.status = 400;
-                                    canonical.retryable = false;
-                                    replaced_with_400_copy = true;
-                                    let ban_scope = if device_blocked {
-                                        "device"
-                                    } else if session_blocked {
-                                        "session"
-                                    } else {
-                                        "upstream"
-                                    };
-                                    let ban_key = recorded_ban.ban().map(|b| b.key.as_str());
-                                    refusal_block_details = Some(
-                                        json!({
-                                            "blocked_by": ban_scope,
-                                            "ban_scope": ban_scope,
-                                            "ban_key": ban_key,
-                                            "ban_reason": verdict.reason,
-                                            "category": verdict.category,
-                                            "is_policy_refusal": verdict.is_policy_refusal,
-                                            "upstream_status": 400,
-                                            "expires_at_ms": expires_at_ms,
-                                        })
-                                        .to_string(),
-                                    );
-                                }
-                            }
-                        }
+                        canonical = block.client;
+                        refusal_block_details = Some(block.details.to_string());
                     }
+                    let replaced_with_400_copy = refusal_block_details.is_some();
 
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
@@ -4362,6 +4212,44 @@ impl FailoverRunner {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let upstream_is_sse = content_type_lower.contains("text/event-stream");
+
+                // Only terminal errors from an SSE upstream qualify. Retry/repair decisions
+                // have already run, and the log must retain the original provider message.
+                let finish_sse_failure =
+                    async |mut pending: PendingAttemptFailure,
+                           mut resp: RenderedClientResponse,
+                           mut snap: LastAttemptLogSnapshot| {
+                        if upstream_is_sse
+                            && pending.canonical.status == 400
+                            && pending.error_class != ErrorClass::ContextTooLong
+                            && let Some(guard) = make_400_guard()
+                            && let Some(block) = guard
+                                .evaluate(&ctx, &pending.canonical, None, Some(deadline))
+                                .await
+                        {
+                            snap.upstream_status = Some(i32::from(pending.canonical.status));
+                            snap.upstream_error_message = Some(pending.canonical.message);
+                            snap.upstream_type = Some(pending.canonical.code.to_string());
+                            snap.refusal = block.client.code == "refusal_guard";
+                            snap.error_details = Some(block.details.to_string());
+                            pending.canonical = block.client;
+                            resp = with_no_retry_header(write_error_as(
+                                inbound_proto,
+                                &pending.canonical,
+                            ));
+                        }
+                        self.record_terminal_attempt_failure(
+                            &ctx,
+                            &parsed_inbound,
+                            &facts,
+                            log_cfg,
+                            started_at,
+                            &pending,
+                            &resp,
+                            snap,
+                        );
+                        Ok(UnifiedExecutionOutcome::Immediate(resp))
+                    };
 
                 let effective_cache_ttl = attempt_meta
                     .effective_cache_ttl
@@ -4651,21 +4539,16 @@ impl FailoverRunner {
                                         break;
                                     }
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
-                                        self.record_terminal_attempt_failure(
-                                            &ctx,
-                                            &parsed_inbound,
-                                            &facts,
-                                            log_cfg,
-                                            started_at,
-                                            &pending,
-                                            &resp,
+                                        return finish_sse_failure(
+                                            pending,
+                                            resp,
                                             make_post_dispatch_log_snap(
                                                 Some(up_status.as_u16() as i32),
                                                 None,
                                                 false,
                                             ),
-                                        );
-                                        return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -5157,17 +5040,7 @@ impl FailoverRunner {
                                         false,
                                     );
                                     snap.error_details = gem_nonstream_details;
-                                    self.record_terminal_attempt_failure(
-                                        &ctx,
-                                        &parsed_inbound,
-                                        &facts,
-                                        log_cfg,
-                                        started_at,
-                                        &pending,
-                                        &resp,
-                                        snap,
-                                    );
-                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                    return finish_sse_failure(pending, resp, snap).await;
                                 }
                             }
                         }
@@ -5369,6 +5242,7 @@ impl FailoverRunner {
                                             outcome.error_class.unwrap_or(ErrorClass::Server5xx);
                                         pre_commit_sse_err = Some(PreCommitSseError {
                                             error_class: ec,
+                                            retryable: false,
                                             error_type: CompactString::const_new(
                                                 "upstream_stream_error",
                                             ),
@@ -5556,22 +5430,13 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
-                                    self.record_terminal_attempt_failure(
-                                        &ctx,
-                                        &parsed_inbound,
-                                        &facts,
-                                        log_cfg,
-                                        started_at,
-                                        &pending,
-                                        &resp,
-                                        make_post_dispatch_log_snap(
-                                            (pending.canonical.status > 0)
-                                                .then_some(pending.canonical.status as i32),
-                                            None,
-                                            false,
-                                        ),
+                                    let snap = make_post_dispatch_log_snap(
+                                        (pending.canonical.status > 0)
+                                            .then_some(pending.canonical.status as i32),
+                                        None,
+                                        false,
                                     );
-                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                    return finish_sse_failure(pending, resp, snap).await;
                                 }
                             }
                         }
@@ -5722,7 +5587,7 @@ impl FailoverRunner {
 
                         let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                         let log_sink = Arc::clone(self.log_sink());
-                        let pre_dispatch = Arc::clone(self.pre_dispatch());
+                        let guard_400 = upstream_is_sse.then(make_400_guard).flatten();
                         let price_catalog = Arc::clone(self.price_catalog());
                         let observability = self.observability().cloned();
                         let log_engine = Arc::clone(self.engine());
@@ -5767,17 +5632,6 @@ impl FailoverRunner {
                         let resp_headers_for_debug = resp_headers.clone();
                         let raw_outbound_capture = attempt_outbound_capture;
                         let raw_persona_hide = attempt_persona_hide;
-                        let risk_principal = RiskPrincipal::for_api_key(
-                            &ctx.api_key,
-                            resolve_risk_session_id(
-                                &ctx.headers,
-                                effective_pre_session_id.as_ref(),
-                                facts.session_key.as_deref(),
-                            ),
-                            effective_device_id.clone(),
-                            ctx.client_ip.clone(),
-                        );
-
                         let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
                             Some(&routing_snap.raw),
                             Some(15_000),
@@ -5792,7 +5646,7 @@ impl FailoverRunner {
                         let stream_inflight = inflight_token.clone();
                         let raw_logged_vm_id = logged_vm_id.clone();
                         let raw_logged_usage_account_id = logged_usage_account_id.clone();
-                        tokio::spawn(stream_tasks::run_raw_sse_stream_task(
+                        stream_tasks::spawn_raw_sse_stream_task(
                             stream_tasks::RawSseStreamTaskArgs {
                                 history,
                                 stream_inflight,
@@ -5839,9 +5693,7 @@ impl FailoverRunner {
                                 quota_hdrs,
                                 pending_read,
                                 raw_persona_hide,
-                                risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
-                                pre_dispatch,
-                                risk_principal,
+                                guard_400,
                                 inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
@@ -5861,7 +5713,7 @@ impl FailoverRunner {
                                 ),
                                 raw_id_map: draft.id_map.clone(),
                             },
-                        ));
+                        );
 
                         return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
                             status: StatusCode::OK,
@@ -6261,17 +6113,7 @@ impl FailoverRunner {
                                         false,
                                     );
                                     snap.error_details = gem_stream_details;
-                                    self.record_terminal_attempt_failure(
-                                        &ctx,
-                                        &parsed_inbound,
-                                        &facts,
-                                        log_cfg,
-                                        started_at,
-                                        &pending,
-                                        &resp,
-                                        snap,
-                                    );
-                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                    return finish_sse_failure(pending, resp, snap).await;
                                 }
                             }
                         }
@@ -6395,7 +6237,7 @@ impl FailoverRunner {
                     };
                     let auth_store = Arc::clone(cancel_state.billing_store(self.auth_store()));
                     let log_sink = Arc::clone(self.log_sink());
-                    let pre_dispatch = Arc::clone(self.pre_dispatch());
+                    let guard_400 = upstream_is_sse.then(make_400_guard).flatten();
                     let price_catalog = Arc::clone(self.price_catalog());
                     let observability = self.observability().cloned();
                     let log_engine = Arc::clone(self.engine());
@@ -6445,15 +6287,6 @@ impl FailoverRunner {
                         response_stream::kernel_prompt_audit(&decoder)
                             .map(|(hide, mask)| (hide.cloned(), mask.cloned()))
                             .unwrap_or((attempt_persona_hide, attempt_persona_mask));
-                    let risk_principal = RiskPrincipal::for_api_key(
-                        &ctx.api_key,
-                        effective_pre_session_id
-                            .clone()
-                            .or_else(|| facts.session_key.as_deref().map(CompactString::from)),
-                        effective_device_id.clone(),
-                        ctx.client_ip.clone(),
-                    );
-
                     let conv_keepalive_interval_ms =
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let stream_inflight = inflight_token.clone();
@@ -6479,7 +6312,7 @@ impl FailoverRunner {
                                 ),
                             }
                         });
-                    tokio::spawn(stream_tasks::run_decoded_stream_task(
+                    stream_tasks::spawn_decoded_response_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
                             reply_injection: reply_translation.take(),
@@ -6549,9 +6382,7 @@ impl FailoverRunner {
                             history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
-                            risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
-                            pre_dispatch,
-                            risk_principal,
+                            guard_400,
                             inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,
@@ -6584,7 +6415,7 @@ impl FailoverRunner {
                                 self.non_resumable_tool_continuations(),
                             ),
                         },
-                    ));
+                    );
 
                     return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
                         status: StatusCode::OK,

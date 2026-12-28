@@ -1,7 +1,7 @@
 //! Usage/billing recording, terminal/gate/stop-loss logging, health-probe short-circuiting, and refusal accounting.
 
 use super::{
-    AdvisorIterationUsage, Arc, AttemptDiagnostics, BTreeMap, BillingDelta, CONTENT_TYPE,
+    AdvisorIterationUsage, Arc, AttemptDiagnostics, BillingDelta, CONTENT_TYPE,
     CancelledUsageBilling, CanonicalStreamError, CodexOverload, CompactString,
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, Duration, FailoverRunner,
     FlatStreamEvent, FlatUsage, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
@@ -665,11 +665,21 @@ pub(super) async fn record_usage_and_billing_impl(
                 upstream_type: None,
                 final_state: Some(final_state.to_owned()),
                 error_code: meta.error_code,
+                upstream_400_message: meta
+                    .error_message
+                    .clone()
+                    .filter(|_| meta.diagnostics.refusal_details.is_some()),
                 error_message: meta.error_message,
                 error_details: merge_notable_gemini_lineage_telemetry(
                     meta.codex_degradation
                         .as_ref()
-                        .and_then(|obs| obs.merge_into_error_details_json(None)),
+                        .and_then(|obs| obs.merge_into_error_details_json(None))
+                        .or_else(|| {
+                            meta.diagnostics
+                                .refusal_details
+                                .as_ref()
+                                .map(Value::to_string)
+                        }),
                     &meta.diagnostics,
                 ),
                 input_tokens: in_tok as i64,
@@ -1724,20 +1734,20 @@ impl FailoverRunner {
             None,
         );
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
+impl super::refusal::Upstream400Guard {
     pub(super) async fn record_upstream_refusal_bounded(
         &self,
-        principal: RiskPrincipal,
         request_id: String,
         http_status: u16,
         error_code: Option<String>,
         err_text: String,
-        stop_reason: Option<&'static str>,
         deadline: Instant,
-        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> BoundedRefusalRecordOutcome {
-        let pre_dispatch = Arc::clone(self.pre_dispatch());
+        let pre_dispatch = Arc::clone(&self.gate);
+        let principal = self.principal.clone();
+        let inflight_token = self.inflight.clone();
         let req_id_log = request_id.clone();
         let mut risk_task = tokio::spawn(async move {
             let _inflight = inflight_token;
@@ -1748,7 +1758,7 @@ impl FailoverRunner {
                     http_status,
                     error_code.as_deref(),
                     err_text.as_str(),
-                    stop_reason,
+                    None,
                 )
                 .await
         });
@@ -1800,62 +1810,59 @@ impl FailoverRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn remember_vm2_upstream_refusal_bounded(
         &self,
-        inbound_json: Value,
-        headers: BTreeMap<String, String>,
-        request_id: String,
+        ctx: &UnifiedRequestContext,
         http_status: u16,
-        error_code: Option<String>,
-        error_message: String,
-        stop_reason: Option<&'static str>,
+        code: &str,
+        message: &str,
         device_trusted: bool,
-        platform: &'static str,
-        principal_id: String,
         deadline: Instant,
-        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
-        if !self.pre_dispatch().has_vm2_engine() {
-            // Without `vm2_engine`, `remember_upstream_refusal_body` only performs synchronous
-            // T+0 auto-backfill ingestion (`ArcSwap` + bounded `try_send(256)`), so execute
-            // inline without spawning an extra `inflight_token`-retaining task.
-            let _ = self
-                .pre_dispatch()
+        let pre_dispatch = Arc::clone(&self.gate);
+        let has_engine = pre_dispatch.has_vm2_engine();
+        let inbound_json = self.inbound_json.clone();
+        let headers = super::flatten_headers_lowercase(&ctx.headers);
+        let request_id = ctx.request_id.clone();
+        let error_code = code.to_owned();
+        let error_message = message.to_owned();
+        let platform = self.platform;
+        let principal_id = gateway_store::canonical_principal_id(&RiskPrincipal::for_api_key(
+            &ctx.api_key,
+            None,
+            None,
+            None,
+        ))
+        .to_string();
+        let remember = async move {
+            if let Err(err) = pre_dispatch
                 .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: &inbound_json,
+                    inbound_json: inbound_json.as_deref().unwrap_or(&Value::Null),
                     headers: &headers,
                     request_id: request_id.as_str(),
                     http_status,
-                    error_code: error_code.as_deref(),
-                    error_message: error_message.as_str(),
-                    stop_reason,
+                    error_code: Some(&error_code),
+                    error_message: &error_message,
+                    stop_reason: None,
                     device_trusted,
                     is_auto_mode_classifier: false,
                     platform,
                     principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(%request_id, error = %err, "failed remembering upstream refusal body");
+            }
+        };
+        // Without vm2 the gate only enqueues a bounded in-memory backfill.
+        if !has_engine {
+            remember.await;
             return;
         }
-        let pre_dispatch = Arc::clone(self.pre_dispatch());
+        let inflight_token = self.inflight.clone();
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;
-            let _ = pre_dispatch
-                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
-                    inbound_json: &inbound_json,
-                    headers: &headers,
-                    request_id: request_id.as_str(),
-                    http_status,
-                    error_code: error_code.as_deref(),
-                    error_message: error_message.as_str(),
-                    stop_reason,
-                    device_trusted,
-                    is_auto_mode_classifier: false,
-                    platform,
-                    principal_id: (!principal_id.is_empty()).then_some(principal_id.as_str()),
-                })
-                .await;
+            remember.await;
         });
         const MAX_VM2_REFUSAL_WAIT_MS: u64 = 500;
         let wait_until = std::cmp::min(
@@ -1866,7 +1873,9 @@ impl FailoverRunner {
             let _ = tokio::time::timeout_at(wait_until, &mut task).await;
         }
     }
+}
 
+impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_and_render_gemini_429_stop_loss(
         &self,
