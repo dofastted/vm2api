@@ -107,9 +107,21 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 
 部署失败后重启旧实例时，脚本要看到旧容器在运行、而且启动时间变了，才算成功。等不到就在 `deploy.log` 写 `does not start; the service is down`，这时要手动 `docker start`。
 
-`replace-db-to-pg.sh --rollback` 等控制面停止期间按 Ctrl-C，等于取消回滚：不切库、不改配置，重新启动原容器。停止失败时也一样。最后的提示会写明控制面有没有重新启动。容器停好之后再按 Ctrl-C 或断开 SSH 就不能取消了：脚本会切完配置并启动控制面。切换前的配置没有另存，切到一半退不回去；而 SQLite 已经核对过和备份一致，做完才能保证数据库和配置对得上。单容器和 systemd 安装从开始停止起就不能取消。
+`replace-db-to-pg.sh --rollback` 等控制面停止期间按 Ctrl-C，等于取消回滚：不切库、不改配置，重新启动原容器。停止失败时也一样。最后的提示会写明控制面有没有重新启动。容器停好之后再按 Ctrl-C 或断开 SSH 就不能取消了：脚本会切完配置并启动控制面（停服后再次核对不通过时例外：不改配置，控制面保持停止）。切换前的配置没有另存，切到一半退不回去；而 SQLite 已经核对过和备份一致，做完才能保证数据库和配置对得上。单容器和 systemd 安装从开始停止起就不能取消。
 
-`replace-db-to-pg.sh --rollback` 发现另一个颜色还在运行（多半在排空），或者查不到它的状态时，会在停服前拒绝，什么都不改。它会继续写 PostgreSQL，`--restart` 也会因为它拒绝启动。等它退出后重试；不想等就先 `docker stop -t 20 <另一个颜色的容器>`，会断开它剩下的请求。
+回滚的过程和结果写进 `data/backups/rollback-<时间>.log.<随机后缀>`，开始时会打印路径，断线后看它。控制面停着时，里面有恢复服务的命令。启动命令自己的报错只打印在终端，不写进日志，因为 compose 读不懂 `.env` 时会把那一行原样打印出来。
+
+停止命令一直不返回（Docker 或 systemd 没有响应）时，Ctrl-C 和普通的 `kill` 都不起作用。用 `ps -eo pid,pgid,ppid,args` 找到卡住的那条停止命令（`docker stop`、`docker compose … stop` 或 `systemctl stop`），只对它的 PID 执行 `kill -9`。回滚会按“停止失败”处理，不改配置；单容器会接着再试一次 `docker stop`，可能要杀两次。不要杀脚本本身，也不要杀整个进程组，否则可能停在没有主控的状态。之后用 `--status` 确认服务是否在运行。
+
+`replace-db-to-pg.sh --rollback` 发现另一个颜色还在运行，或者查不到它的状态时，会在停服前拒绝，什么都不改。它会继续写 PostgreSQL，`--restart` 也会因为它拒绝启动。先执行 `bg-deploy.sh --status`，看另一个颜色那一行：
+
+| 状态 | 是什么 | 怎么办 |
+|---|---|---|
+| `http=down` 或 `role=draining` | 在排空上次部署前的请求 | 等它退出，最长 1 小时；`deploy.log` 末尾有 `FAILED` 时先照提示做。不想等就 `docker stop -t 20 <容器>`，会断开剩下的请求 |
+| `role=leader` | 已经是主控，只是流量没切过去，不会自己退出 | 修好 haproxy，执行 `bg-deploy.sh --cutover <当前颜色> <另一个颜色>`，再等当前颜色退出 |
+| `role=standby` | 上次部署中断留下的，没有接班，不会自己退出 | `docker stop -t 20 <容器>`，它没有在处理请求 |
+
+v2.0.282 及更早的版本不认第二次停止信号：`docker stop -t 20` 到时会强杀，没跑完的请求可能漏扣、占住额度。
 
 ## 失败与恢复
 
@@ -118,9 +130,10 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | 新颜色起不来 / 不是 standby | 删掉新颜色，旧实例原样服务 | 看 `docker logs <新容器>` |
 | 旧实例对 `SIGUSR1` 没反应（20 秒内连 `handover-jobs-stopped` 都没有） | 同上 | 看旧实例日志 |
 | 旧实例开始让权（已报 `handover-jobs-stopped`）但 20 秒内没报 `handover-released` | 删掉新颜色，**重启**旧实例做回 leader（中断一次） | 看旧实例日志；多半是数据库慢，落盘没在 20 秒内做完 |
-| 新实例没激活 | 同上 | 看新实例日志里的 `standby-activate-failed` |
+| 新实例没激活，或激活信号发不出去 | 同上 | 看新实例日志里的 `standby-activate-failed` |
 | haproxy 切不过去（重试 5 次） | `exit 3`：新实例已是 leader，旧实例 draining 但照常接流量（面板 503） | 修好 haproxy 后 `bg-deploy.sh --cutover <旧色> <新色>` |
 | `--restart` 时新容器建不起来 | 原容器还在就重新启动并恢复重启策略，`exit 1`；起不来时 `deploy.log` 里有 `the service is down` | 看 `deploy.log` 和 `--status`，修好后重跑 `--restart` |
+| 流量已切到新实例，但关不掉旧实例的重启策略或发不出停止信号 | `exit 3`：新实例正常服务，旧实例可能还在运行，收尾没有开始；`deploy.log` 写明原因 | Docker 恢复后 `bg-deploy.sh --cutover <旧色> <新色>` |
 | 带需要停机的新迁移 | `exit 2`，什么都不动；日志写明是哪条语句 | `bg-deploy.sh --restart` |
 
 排查时看 `bluegreen/deploy.log`、`--status`，以及两个颜色日志里的事件：`standby-warm`、`handover-jobs-stopped`、`handover-released`、`standby-activated`、`handover-peer-gone`、`handover-exclusive`。

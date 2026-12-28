@@ -41,6 +41,11 @@ set -euo pipefail
 
 BG_PROJECT_DIR=${BG_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 BG_STATE_DIR=${BG_STATE_DIR:-$BG_PROJECT_DIR/bluegreen}
+# 后面会 cd，相对路径到时就找不到了
+SELF=${BASH_SOURCE[0]:-$0}
+SELF=$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")
+# 输出接的管道断了也接着做完：写失败由 log 和 relay 处理
+[[ ${1:-} == --status ]] || trap '' PIPE
 # bg.env 只补环境里没给的：命令行临时 BG_X=... 优先
 if [[ -f $BG_STATE_DIR/bg.env ]]; then
   bg_env_given=$(declare -p $(compgen -v BG_) 2>/dev/null || true)
@@ -78,7 +83,7 @@ compose_args=(-f "$KIT_DIR/compose.bluegreen.yml")
 [[ -f $BG_STATE_DIR/override.yml ]] && compose_args+=(-f "$BG_STATE_DIR/override.yml")
 LOG=$BG_STATE_DIR/deploy.log
 
-# 先写文件再写终端：输出接了管道时，Ctrl-C 会先结束读的一方。两处都写不了也不能让部署停在半路
+# 先写文件再写终端：输出接了管道时，Ctrl-C 会先结束读的一方。写失败不算错，脚本接着做
 log() {
   local line
   line="[bg $(date -u +%FT%TZ)] $*"
@@ -96,7 +101,8 @@ uninterrupted() {
   { set +m; { "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1 | relay; } </dev/null &
   set +m
   wait $! || rc=$?
-  trap - INT TERM HUP PIPE TTOU
+  # PIPE 仍然忽略：后面还有结果要写
+  trap - INT TERM HUP TTOU
   return "$rc"
 }
 relay() { cat 2>/dev/null || cat >/dev/null; }
@@ -154,9 +160,10 @@ dc() { # dc <color> <compose args...>
   shift
   for f in $BG_COMPOSE_FILES; do files+=(-f "$f"); done
   nip=$(node_internal_port "$c")
-  BG_COLOR=$c BG_PORT=$(port "$c") BG_NODE_INTERNAL_PORT=$nip BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
+  # compose 的进度写不出去就会退出，所以 stderr 经过 relay；stdout 原样交给调用者
+  { BG_COLOR=$c BG_PORT=$(port "$c") BG_NODE_INTERNAL_PORT=$nip BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
     VM2API_CONTAINER_NAME=$(cname "$c") \
-    docker compose -p "$(cname "$c")" "${files[@]}" "${compose_args[@]}" "$@"
+    docker compose -p "$(cname "$c")" "${files[@]}" "${compose_args[@]}" "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1
 }
 healthz() { curl -fsS -m 3 "http://$BG_HOST:$(port "$1")/healthz" 2>/dev/null; }
 # 网关模式下 /healthz 与 /health 由 Rust 立即返回 200，但托管 Node 可能仍在迁移/初始化；
@@ -242,7 +249,8 @@ cutover() { # cutover <old> <new>
   point_container "$new"
   rm -f "data/run/bg-active-$old"
   log "traffic on $new (:$(port "$new")); $old draining"
-  docker update --restart=no "$(cname "$old")" >/dev/null
+  # 没关掉重启策略就不发信号：它退出后会被重新拉起来
+  docker update --restart=no "$(cname "$old")" >/dev/null || cutover_unfinished "its restart policy could not be switched off"
   # 第二次 TERM 表示不再等，会切断正在排空的请求：同一个容器的同一次运行只发一次。
   # 不能看 role=draining：让权之后、第一次 TERM 之前就已经是 draining。
   run=$(docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(cname "$old")" 2>/dev/null) || run=
@@ -250,8 +258,14 @@ cutover() { # cutover <old> <new>
     log "$old was already told to stop; not signalling it again"
     return 0
   fi
-  docker kill --signal=TERM "$(cname "$old")" >/dev/null
+  # 已经自己退出的容器也会让 kill 报错，那就不用再通知
+  docker kill --signal=TERM "$(cname "$old")" >/dev/null || [[ $(run_of "$old") == false* ]] ||
+    cutover_unfinished "it could not be told to stop"
   echo "$run" >"$BG_STATE_DIR/draining"
+}
+cutover_unfinished() { # cutover_unfinished <reason>；old、new 是 cutover 的
+  log "FAILED: traffic is on $new, but $old may keep running: $1. Check docker, then run: $0 --cutover $old $new"
+  exit 3
 }
 
 run_of() { docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$(cname "$1")" 2>/dev/null; }
@@ -349,7 +363,7 @@ cutover_and_watch() { # cutover_and_watch <old> <new>
   # 收尾最长等 1 小时，不能继承 uninterrupted 忽略的信号，否则之后 kill 不掉
   (
     trap - INT TERM HUP PIPE TTOU
-    exec nohup setsid "${BASH_SOURCE[0]}" --finish "$1" "$2"
+    exec nohup setsid "$SELF" --finish "$1" "$2"
   ) >/dev/null 2>&1 &
   log "drain watcher running in background (pid $!); see $LOG"
 }
@@ -541,8 +555,8 @@ hand_over() {
   # 3 新实例激活（marker 先写：之后新容器若重启，直接以 leader 启动）
   touch "data/run/bg-active-$new"
   since=$(date -u +%Y-%m-%dT%H:%M:%S)
-  docker kill --signal=USR2 "$(cname "$new")" >/dev/null
-  if ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
+  if ! docker kill --signal=USR2 "$(cname "$new")" >/dev/null ||
+    ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
     # 旧实例已停后台任务、没有锁：重启它（会中断一次）让它重新做 leader
     rm -f "data/run/bg-active-$new"
     dc "$new" down --timeout 5 || true
