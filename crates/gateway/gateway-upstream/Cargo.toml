@@ -51,6 +51,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 vm2-catalog.workspace = true
 vm2-jscompat.workspace = true
 vm2-risk.workspace = true
